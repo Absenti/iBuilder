@@ -16,6 +16,7 @@ pub mod pyjson;
 pub mod reflect;
 pub mod rx;
 pub mod spv;
+pub mod spv_direct;
 pub mod tess;
 mod tess_text;
 pub mod texts;
@@ -73,11 +74,11 @@ impl Options {
 pub struct Ctx {
     pub chain: String,
     pub opts: Options,
+    pub lazy_variants: bool,
     loc: HashMap<String, (String, i64)>,
     pc_of: HashMap<String, String>,
     pairs: HashMap<String, BTreeSet<String>>,
     bf_want: BTreeSet<String>,
-    dual_want: BTreeSet<String>,
     empty: BTreeSet<String>,
 }
 
@@ -134,7 +135,6 @@ impl Ctx {
             &conflicts,
             &refs,
             &read_text(&dir.join("bf_want.tsv")).unwrap_or_default(),
-            &read_text(&dir.join("dual_want.tsv")).unwrap_or_default(),
         ))
     }
 
@@ -146,7 +146,6 @@ impl Ctx {
         conflicts: &str,
         pairs: &[&str],
         bf_want: &str,
-        dual_want: &str,
     ) -> Ctx {
         let (mut loc, mut pc_of): (HashMap<String, (String, i64)>, HashMap<String, String>) =
             (HashMap::new(), HashMap::new());
@@ -186,20 +185,14 @@ impl Ctx {
             .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
             .map(|l| l.trim().to_string())
             .collect();
-        let dual: BTreeSet<String> = dual_want
-            .lines()
-            .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
-            .filter_map(|l| l.split_whitespace().next())
-            .map(|s| s.to_string())
-            .collect();
         Ctx {
             chain: chain.to_string(),
             opts,
+            lazy_variants: false,
             loc,
             pc_of,
             pairs: pm,
             bf_want: bf,
-            dual_want: dual,
             empty: BTreeSet::new(),
         }
     }
@@ -233,6 +226,8 @@ pub struct Finished {
     pub ps_locs: BTreeSet<u32>,
     /// the `[RED] ...` lines the Python prints for what a shader lost
     pub log: Vec<String>,
+    /// Final SPIR-V bytes after `single_lane` and any 2nd-pass `int_inputs` retranslation (for in-memory AIR emission).
+    pub final_spv: Option<Vec<u8>>,
 }
 
 impl Finished {
@@ -322,6 +317,14 @@ pub fn finish_with_locs(
     finish_partners(ctx, key, work, job, c1, tools, &LocsOnly(paired_locs))
 }
 
+/// Zero-disk in-memory inputs for `finish_partners_mem`.
+pub struct MemShaderInput<'a> {
+    pub spv: &'a [u8],
+    pub reader_spv: Option<&'a [u8]>,
+    pub res_json: &'a [u8],
+    pub code: &'a [u8],
+}
+
 /// `finish(key, w, j, c1)` with the paired shaders given as [`Partners`]
 pub fn finish_partners(
     ctx: &Ctx,
@@ -332,8 +335,23 @@ pub fn finish_partners(
     tools: &dyn ShaderTools,
     partners: &dyn Partners,
 ) -> Finished {
+    finish_partners_mem(ctx, key, work, job, c1, tools, partners, None)
+}
+
+/// Zero-disk in-memory variant of [`finish_partners`]. Falls back to `work` only for `"gs"` or if `tools.spirv_cross_mem` returns `None`.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_partners_mem(
+    ctx: &Ctx,
+    key: &str,
+    work: &Path,
+    job: &mut Value,
+    c1: &[u8],
+    tools: &dyn ShaderTools,
+    partners: &dyn Partners,
+    mem: Option<MemShaderInput<'_>>,
+) -> Finished {
     let mut log = Vec::new();
-    let mut f = match finish_inner(ctx, key, work, job, c1, tools, partners, &mut log) {
+    let mut f = match finish_inner(ctx, key, work, job, c1, tools, partners, &mut log, mem) {
         Ok(f) => f,
         Err(f) => f,
     };
@@ -361,6 +379,22 @@ fn s(p: &Path) -> String {
 
 fn jstr<'a>(j: &'a Value, k: &str) -> Option<&'a str> {
     j.get(k).and_then(|v| v.as_str())
+}
+
+#[allow(clippy::result_large_err)] // Err is the finished-job record (flow control); boxing it would reshape every caller
+fn run_cross_mem(tools: &dyn ShaderTools, key: &str, work: &Path, spv_data: &[u8]) -> R<String> {
+    let args = spv::cross_args(spv_data, key).map_err(|e| Finished::fail("fatal", e))?;
+    if let Some(r) = tools.spirv_cross_mem(spv_data, &args) {
+        if r.rc != 0 {
+            return Err(Finished::fail("MSL failed", t160(r.stderr.trim())));
+        }
+        return Ok(r.stdout);
+    }
+    // no in-memory SPIRV-Cross: through the file. Always written (never kept from an earlier call: the integer-input retranslation makes another SPIR-V under the same name).
+    let spv = work.join(format!("{key}.spv"));
+    let _ = std::fs::create_dir_all(work);
+    write(&spv, spv_data)?;
+    run_cross(tools, key, work)
 }
 
 #[allow(clippy::result_large_err)] // Err is the finished-job record (flow control); boxing it would reshape every caller
@@ -412,6 +446,7 @@ fn finish_inner(
     tools: &dyn ShaderTools,
     partners: &dyn Partners,
     log: &mut Vec<String>,
+    mem: Option<MemShaderInput<'_>>,
 ) -> R<Finished> {
     let stage = jstr(job, "stage").unwrap_or("?").to_string();
     let Some(source) = ctx.source_of(key) else {
@@ -430,19 +465,46 @@ fn finish_inner(
             _ => true,
         })
         .cloned();
-    match stage.as_str() {
-        "ps" | "vs" | "cs" | "hs" | "ds" => {}
-        "gs" => return geometry::finish_gs(ctx, key, work, job, c1, tools, &source, log),
-        other => return Err(Finished::unported(format!("stage {other}"))),
-    }
     let spv_path = work.join(format!("{key}.spv"));
     let msl_path = work.join(format!("{key}.metal"));
+    match stage.as_str() {
+        "ps" | "vs" | "cs" | "hs" | "ds" => {}
+        "gs" => {
+            if let Some(m) = mem {
+                let _ = std::fs::create_dir_all(work);
+                write(&spv_path, m.spv)?;
+                if let Some(r) = m.reader_spv {
+                    write(&work.join(format!("{key}.reader.spv")), r)?;
+                }
+                write(&work.join(format!("{key}.res.json")), m.res_json)?;
+                write(&work.join(format!("{key}.bin")), m.code)?;
+            }
+            return geometry::finish_gs(ctx, key, work, job, c1, tools, &source, log);
+        }
+        other => return Err(Finished::unported(format!("stage {other}"))),
+    }
+    let in_mem = mem.is_some();
     let vs = stage == "vs";
     let ds = stage == "ds";
+    let mut spv_buf: std::borrow::Cow<'_, [u8]> = match mem {
+        Some(ref m) if !(vs || ds) => std::borrow::Cow::Borrowed(m.spv),
+        Some(ref m) => std::borrow::Cow::Owned(m.spv.to_vec()),
+        None => std::borrow::Cow::Owned(read(&spv_path)?),
+    };
+    let mut res_buf: Option<Vec<u8>> = None;
     if vs || ds {
-        single_lane(&spv_path)?;
+        if in_mem {
+            single_lane_bytes(spv_buf.to_mut())?;
+        } else {
+            single_lane(&spv_path)?;
+            spv_buf = std::borrow::Cow::Owned(read(&spv_path)?);
+        }
     } // one-lane subgroups; a domain shader is a vertex function in Metal too
-    let mut src = run_cross(tools, key, work)?;
+    let mut src = if in_mem {
+        run_cross_mem(tools, key, work, &spv_buf)?
+    } else {
+        run_cross(tools, key, work)?
+    };
     if vs {
         // second pass: re-translate with inputs that are only used as integers reported as uint
         let attr_has = |job: &Value, l: &str| job.get("attr").and_then(|a| a.get(l)).is_some();
@@ -466,27 +528,69 @@ fn finish_inner(
                     ),
                 );
             }
-            let jp = work.join(format!("job1_{key}.json"));
-            write(
-                &jp,
-                &serde_json::to_vec(&Value::Array(vec![job.clone()])).unwrap_or_default(),
-            )?;
-            let rx = tools.xlate(&[s(&jp), s(work)]);
-            if rx.rc != 0 || !spv_path.exists() {
-                return Err(Finished::fail(
-                    "translation failed",
-                    t160(&format!(
-                        "integer-input retranslation: {}",
-                        rx.stderr.trim()
-                    )),
-                ));
+            let jobs_bytes =
+                serde_json::to_vec(&Value::Array(vec![job.clone()])).unwrap_or_default();
+            let jobs_str = String::from_utf8_lossy(&jobs_bytes);
+            if let Some(ref m) = mem
+                && let Some(mut mx) = tools.xlate_mem(&jobs_str, &[(key, m.code)])
+            {
+                if mx.rc != 0 {
+                    return Err(Finished::fail(
+                        "translation failed",
+                        t160(&format!(
+                            "integer-input retranslation: {}",
+                            mx.stderr.trim()
+                        )),
+                    ));
+                }
+                let Some(item) = mx.items.remove(key) else {
+                    return Err(Finished::fail(
+                        "translation failed",
+                        t160(&format!(
+                            "integer-input retranslation: {}",
+                            mx.stderr.trim()
+                        )),
+                    ));
+                };
+                spv_buf = std::borrow::Cow::Owned(item.spv);
+                res_buf = Some(item.res_json);
+                single_lane_bytes(spv_buf.to_mut())?;
+                src = run_cross_mem(tools, key, work, &spv_buf)?;
+            } else {
+                if let Some(ref m) = mem {
+                    let _ = std::fs::create_dir_all(work);
+                    write(&work.join(format!("{key}.bin")), m.code)?;
+                }
+                let jp = work.join(format!("job1_{key}.json"));
+                write(&jp, &jobs_bytes)?;
+                let rx = tools.xlate(&[s(&jp), s(work)]);
+                if rx.rc != 0 || !spv_path.exists() {
+                    return Err(Finished::fail(
+                        "translation failed",
+                        t160(&format!(
+                            "integer-input retranslation: {}",
+                            rx.stderr.trim()
+                        )),
+                    ));
+                }
+                single_lane(&spv_path)?;
+                spv_buf = std::borrow::Cow::Owned(read(&spv_path)?);
+                if in_mem {
+                    // the translator wrote the second translation's reflection to disk: it replaces the first one's, which `mem` still holds
+                    res_buf = Some(read(&work.join(format!("{key}.res.json")))?);
+                }
+                src = run_cross(tools, key, work)?;
             }
-            single_lane(&spv_path)?;
-            src = run_cross(tools, key, work)?;
         }
     }
-    let res: Value = serde_json::from_slice(&read(&work.join(format!("{key}.res.json")))?)
-        .map_err(|e| Finished::fail("fatal", format!("{key}.res.json: {e}")))?;
+    let res: Value = if let Some(ref rb) = res_buf {
+        serde_json::from_slice(rb)
+    } else if let Some(ref m) = mem {
+        serde_json::from_slice(m.res_json)
+    } else {
+        serde_json::from_slice(&read(&work.join(format!("{key}.res.json")))?)
+    }
+    .map_err(|e| Finished::fail("fatal", format!("{key}.res.json: {e}")))?;
     let local: Option<Vec<i64>> = job
         .get("local")
         .and_then(|v| v.as_array())
@@ -517,7 +621,6 @@ fn finish_inner(
         local: local.clone(),
         has_tf,
         tf: job.get("tf").filter(|_| has_tf),
-        dual_want: ctx.dual_want.contains(key),
         partner_locs: partner.as_ref(),
         res: Some(&res),
         mesh: mesh_json.is_some(),
@@ -526,18 +629,20 @@ fn finish_inner(
     // the source the reflection reads: the one with only main0 (`src` after vs_depth / before the shared body of a pixel shader); the chain says when it is not `out` itself
     let mut analysis: String = post.analysis.clone().unwrap_or_else(|| post.out.clone());
     let mut msl_text = post.out.clone();
-    write(&msl_path, msl_text.as_bytes())?;
+    if !in_mem {
+        write(&msl_path, msl_text.as_bytes())?;
+    }
     // hull as a plain kernel, domain as a plain vertex function on the host's grid (dmsh_tess.py); an unsupported shape keeps the source and says so in the reflection
     let mut tess: Option<J> = None;
     let mut mesh: Option<meshstage::MeshInfo> = None;
     if (stage == "hs" || stage == "ds") && mesh_json.is_none() {
-        let spv_bytes = read(&spv_path)?;
+        let spv_bytes = &spv_buf;
         let r = if stage == "hs" {
-            tess::hull(&msl_text, &spv_bytes).map(|(s, f)| (s, f.to_j()))
+            tess::hull(&msl_text, spv_bytes).map(|(s, f)| (s, f.to_j()))
         } else {
             tess::domain(
                 &msl_text,
-                &spv_bytes,
+                spv_bytes,
                 job.get("tess_mode")
                     .and_then(tess::Mode::from_json)
                     .as_ref(),
@@ -548,7 +653,9 @@ fn finish_inner(
             Ok((s, facts)) => {
                 msl_text = s;
                 analysis = msl_text.clone();
-                write(&msl_path, msl_text.as_bytes())?;
+                if !in_mem {
+                    write(&msl_path, msl_text.as_bytes())?;
+                }
                 tess = Some(facts);
             }
             Err(e) if e.starts_with(tess::CRASH) => {
@@ -558,6 +665,20 @@ fn finish_inner(
                 ));
             } // an exception the Python's finish does not catch
             Err(e) => tess = Some(J::obj().with("unsupported", t160(&e))),
+        }
+    }
+    if stage == "hs" {
+        // Metal GPU compiler workarounds (dmsh_metalwa): ps and cs took them in the chain; a hull shader takes them after its tessellation rewrite, supported or not
+        match crate::metalwa::apply(&msl_text) {
+            Ok((Some(t), _)) => {
+                msl_text = t;
+                analysis = msl_text.clone();
+                if !in_mem {
+                    write(&msl_path, msl_text.as_bytes())?;
+                }
+            }
+            Ok((None, _)) => {}
+            Err(e) => return Err(Finished::fail("metal workaround rewrite failed", t160(&e))),
         }
     }
     if let Some(mj) = &mesh_json {
@@ -572,7 +693,9 @@ fn finish_inner(
             Ok(t) => {
                 msl_text = t;
                 analysis = msl_text.clone();
-                write(&msl_path, msl_text.as_bytes())?;
+                if !in_mem {
+                    write(&msl_path, msl_text.as_bytes())?;
+                }
             }
             Err(e) => return Err(Finished::fail("mesh stage failed", t160(&e))),
         }
@@ -589,6 +712,10 @@ fn finish_inner(
             msl_text = t;
             changed = true;
         }
+        if let std::borrow::Cow::Owned(t) = crate::steps::sparse_storage_inline(&msl_text, rstage) {
+            msl_text = t;
+            changed = true;
+        }
         if rstage == "ms"
             && let std::borrow::Cow::Owned(t) = crate::steps::mesh_subgroup_noinline(&msl_text)
         {
@@ -597,7 +724,9 @@ fn finish_inner(
         }
         if changed {
             analysis = msl_text.clone();
-            write(&msl_path, msl_text.as_bytes())?;
+            if !in_mem {
+                write(&msl_path, msl_text.as_bytes())?;
+            }
         }
     }
     if ds && matches!(&tess, Some(t) if !t.has("unsupported")) {
@@ -606,7 +735,9 @@ fn finish_inner(
         let (single, full) = crate::vs::vs_depth(&msl_text).map_err(chain_err)?;
         msl_text = format!("{full}{capture}");
         analysis = single;
-        write(&msl_path, msl_text.as_bytes())?;
+        if !in_mem {
+            write(&msl_path, msl_text.as_bytes())?;
+        }
     }
     let rstage: String = mesh
         .as_ref()
@@ -628,7 +759,7 @@ fn finish_inner(
     }
     let mut outputs: Vec<(String, Vec<u8>)> = Vec::new();
     let mut side = J::obj();
-    if stage == "ps" {
+    if stage == "ps" && !(ctx.lazy_variants && !ctx.bf_want.contains(key) && !post.fs_uint) {
         let (files, s) = unit::ps_libraries(key, &msl_text, &binds, ctx.bf_want.contains(key));
         outputs.extend(files);
         side = s;
@@ -639,18 +770,26 @@ fn finish_inner(
     let entry = RE_ENTRY_KIND.captures(&analysis);
     let dr = reflect::drv_reads(&analysis);
     let omap = if stage == "ps" {
-        let code = std::fs::read(work.join(format!("{key}.bin")))
-            .or_else(|_| {
-                jstr(job, "code")
-                    .map(std::fs::read)
-                    .unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into()))
+        if let Some(ref m) = mem {
+            Some(if m.code.len() >= 0x50 {
+                J::Int(u32::from_le_bytes([m.code[72], m.code[73], m.code[74], m.code[75]]) as i64)
+            } else {
+                J::Null
             })
-            .map_err(|e| io_err(e, "code"))?;
-        Some(if code.len() >= 0x50 {
-            J::Int(u32::from_le_bytes([code[72], code[73], code[74], code[75]]) as i64)
         } else {
-            J::Null
-        })
+            let code = std::fs::read(work.join(format!("{key}.bin")))
+                .or_else(|_| {
+                    jstr(job, "code")
+                        .map(std::fs::read)
+                        .unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into()))
+                })
+                .map_err(|e| io_err(e, "code"))?;
+            Some(if code.len() >= 0x50 {
+                J::Int(u32::from_le_bytes([code[72], code[73], code[74], code[75]]) as i64)
+            } else {
+                J::Null
+            })
+        }
     } else {
         None
     };
@@ -669,7 +808,8 @@ fn finish_inner(
                 .with("kind", m.kind.as_str())
                 .with("threads", m.threads)
                 .with("payload", m.payload)
-                .with("task", m.task.unwrap_or(true)),
+                .with("task", m.task.unwrap_or(true))
+                .with_if(m.prim, "prim", 1),
         );
         if m.kind == "ms" {
             refl.set("entry_z", "main0_z");
@@ -734,35 +874,27 @@ fn finish_inner(
     }
     if post.fs_uint {
         refl.set("entry_u", "main0_u");
-        if post.typed_alpha {
+        if post.typed.alpha {
             refl.set("entry_u_alpha", true);
         }
-        if post.typed_logic {
+        if post.typed.logic {
             refl.set("entry_u_logic", true);
         }
-    }
-    if post.fs_dual {
-        refl.set("entry_d", "main0_d");
+        if post.typed.dual {
+            refl.set("entry_u_dual", true);
+        }
+        if post.typed.depth {
+            refl.set("entry_u_depth", true); // nxnative 2b67b381: main0_u's [[depth(...)]] behind DMSH_TYPED_DEPTH_FC
+        }
     }
     if post.blend_zero > 0 {
         refl.set("blend_zero", true);
     }
-    if !post.first_store.is_empty() {
-        let mut fs = Vec::new();
-        for (n, w, v) in &post.first_store {
-            let Some(reg) = binds
-                .iter()
-                .find(|b| b.get("msl_name").and_then(|x| x.as_str()) == Some(n.as_str()))
-                .and_then(|b| b.get("reg").cloned())
-            else {
-                return Err(Finished::fail(
-                    "fatal",
-                    format!("first_store: no binding {n}"),
-                ));
-            };
-            fs.push(J::obj().with("reg", reg).with("word", *w).with("value", *v));
-        }
-        refl.set("first_store", J::Arr(fs));
+    // 100a5f2 (bb260083): `**({'first_store': res['first_store']} if res.get('first_store') else {})`, the translator's [{reg, word, value}] as it wrote them
+    if let Some(fs) = res.get("first_store").map(J::from_value)
+        && fs.is_truthy()
+    {
+        refl.set("first_store", fs);
     }
     if post.tg_spill > 0 {
         // the json's integers are i64: a total past it (saturated by tg_scan) is written as i64::MAX, never as a negative number
@@ -854,12 +986,23 @@ fn finish_inner(
         cut = libs.cut;
     }
     refl.extend(&side);
+    // nxnative 2b67b381: after `refl.update(side)`, `if early_src: refl['entry_early'] = 'main0_early'; if early == 'read_only': refl['early_read_only'] = True`
+    if let Some(early) = post.early {
+        refl.set("entry_early", "main0_early");
+        if early == "read_only" {
+            refl.set("early_read_only", true);
+        }
+    }
     let ps_locs = if stage == "ps" {
         user_locations(&msl_text)
     } else {
         BTreeSet::new()
     };
-    Ok(finalize(ctx, key, refl, outputs, ps_locs, cut))
+    let mut fin = finalize(ctx, key, refl, outputs, ps_locs, cut);
+    if matches!(stage.as_str(), "vs" | "ps" | "cs") {
+        fin.final_spv = Some(spv_buf.into_owned());
+    }
+    Ok(fin)
 }
 
 /// `partner_reads(key)`: {location: component mask} the pixel shaders paired with a mesh shader read (`dmsh_meshstage.to_stage`'s reads), from their SPH input maps; None without pairs.
@@ -923,6 +1066,7 @@ fn finalize(
         outputs,
         ps_locs,
         log: vec![],
+        final_spv: None,
     }
 }
 
@@ -941,7 +1085,16 @@ fn finalize_with(
         outputs,
         ps_locs,
         log: vec![],
+        final_spv: None,
     }
+}
+
+#[allow(clippy::result_large_err)] // Err is the finished-job record (flow control); boxing it would reshape every caller
+fn single_lane_bytes(d: &mut Vec<u8>) -> R<()> {
+    if let Some(n) = spv::spv_single_lane(d).map_err(|e| Finished::fail("fatal", e))? {
+        *d = n;
+    }
+    Ok(())
 }
 
 #[allow(clippy::result_large_err)] // Err is the finished-job record (flow control); boxing it would reshape every caller
@@ -951,4 +1104,41 @@ fn single_lane(p: &Path) -> R<()> {
         write(p, &n)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod mem_tests {
+    use super::*;
+    use crate::tools::ToolRun;
+
+    /// SPIRV-Cross stand-in with no in-memory entry: it "compiles" the file it is given into the MSL file it is told to write, so what it read is what comes back.
+    struct FileOnly;
+    impl ShaderTools for FileOnly {
+        fn xlate(&self, _: &[String]) -> ToolRun {
+            ToolRun::fail(1, "no translator here")
+        }
+        fn spirv_cross(&self, argv: &[String]) -> ToolRun {
+            let out = argv
+                .iter()
+                .position(|a| a == "--output")
+                .and_then(|i| argv.get(i + 1))
+                .expect("--output");
+            let spv = argv.iter().find(|a| a.ends_with(".spv")).expect("a .spv");
+            std::fs::copy(spv, out).unwrap();
+            ToolRun::ok()
+        }
+    }
+
+    /// Without an in-memory SPIRV-Cross the module goes through its file, and the file is the module of THIS call: the integer-input retranslation calls it a second time with another module
+    /// under the same name (it used to keep the first one, which was then translated again).
+    #[test]
+    fn the_file_fallback_of_the_in_memory_cross_never_reads_an_older_module() {
+        let dir = std::env::temp_dir().join(format!("ibshader-mem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = run_cross_mem(&FileOnly, "k", &dir, b"FIRST-MODULE").unwrap();
+        let second = run_cross_mem(&FileOnly, "k", &dir, b"SECOND-MODULE").unwrap();
+        assert_eq!(first, "FIRST-MODULE");
+        assert_eq!(second, "SECOND-MODULE");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

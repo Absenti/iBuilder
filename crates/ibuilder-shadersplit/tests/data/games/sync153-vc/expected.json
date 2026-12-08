@@ -1,0 +1,24 @@
+{
+ "dlc": [],
+ "files": {
+  "pkg/cs_data.bin": "d1549c0e723f496ba3510951d803c5726fe3324facf0b2ba6db2118d32f0f379",
+  "pkg/ps_data.bin": "9922fee7cb9620e9ff504ccb076252f617c9e52eb7b82369e7bc788d8a1811e0",
+  "pkg/ps_main.bin": "089c2b6739f1637fb3d029e82cc5996f002c71085907d250d907df6e4b0a961d",
+  "pkg/vs_data.bin": "fedf913442b00f7e366a30d4754cb4d19f93b21f5d4f4bacdd785e39e87cc071",
+  "pkg/vs_main.bin": "09b6f7a76bb3eca52f4fa61c64bf2b9bf35f5dc7470808cd70700f26292b4c90",
+  "tables/geo_pairs.tsv": "b4989992f12bee31a87641cb7a67c9b8797eac2416099e04537fed339ccdb5ff",
+  "tables/mesh_pairs.tsv": "83289a9d391fc2b28868ab508dd2a0349a3a4a3243df99d9f4c522d4b4159598",
+  "tables/pso_pairs.tsv": "f7ff7877621c87f2aad2cfbdd8d307f55c6b02161dd3e80adb19a3eb2f668d57",
+  "tables/shader_facts.tsv": "d54506d80bb75ddf8c34d3fe98e50aff343b79aab84a991da96242c99f9546b5",
+  "tables/shader_map.tsv": "fe229636048760b849408121a6eb3c5eb669f27f6c2cc6dd52eefc01459d39a9",
+  "tables/shader_pairs.tsv": "5aa0373962553e0efbf27dc253b41c266a952c062b997b4f07f05d24b0e3e7a8"
+ },
+ "log": [
+  "[RED] /Data/vc/0b: the zip cannot be read (File is not a zip file); scanned as one file",
+  "[RED] Data/vc/1B: ValueError: /Data/vc/1B#VC@0x9ad/PS.1234ABCD00000068.shader: decoded shader length or CRC does not match its ZIP entry (its shaders are left out)",
+  "[RED] 1 file(s) could not be read, their shaders are left out (first: Data/vc/1B: ValueError: /Data/vc/1B#VC@0x9ad/PS.1234ABCD00000068.shader: decoded shader length or CRC does not match its ZIP entry)",
+  "shaders: 5 (compute 1, pixel 2, vertex 2); sources data 3, main 2; compute shader answers 1 rows; variation pairs 0"
+ ],
+ "shaders": 5,
+ "updates": []
+}

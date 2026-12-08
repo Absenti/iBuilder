@@ -582,6 +582,10 @@ mod tests {
     fn this_machines_local_env_reads_like_bash() {
         let file = repo_root().join("scripts/local.env");
         let Ok(text) = fs::read_to_string(&file) else {
+            // Under ENV: `skip` appends to the log `SKIP_LOG_ENV` names, and the skip-log test points
+            // that variable at its own file while it counts rows -- without the lock, a machine (or a
+            // worktree) with no local.env lands this row in that file and the count is off by one.
+            let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
             skip("no scripts/local.env on this machine");
             return;
         };

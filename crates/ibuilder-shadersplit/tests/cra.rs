@@ -21,10 +21,15 @@ fn h16(b: &[u8]) -> String {
 /// the decoders' own words for a damaged stream (lz4, libzstd) are not the port's to copy
 fn norm(v: &Value) -> Value {
     match v {
+        // the decoders' own words (since 715a9403 inside cra.Error's text: `an LZ4 member: <lz4>`, `a zstd member: <libzstd>`)
         Value::String(s) => Value::String(if s.starts_with("LZ4BlockError: ") {
             "LZ4BlockError".to_string()
         } else if s.starts_with("ZstdError: ") {
             "ZstdError".to_string()
+        } else if s.starts_with("Error: an LZ4 member: ") {
+            "Error: an LZ4 member".to_string()
+        } else if s.starts_with("Error: a zstd member: ") {
+            "Error: a zstd member".to_string()
         } else {
             s.clone()
         }),

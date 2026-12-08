@@ -123,7 +123,7 @@ struct Pool {
 
 /// `members = re.sub(r'^(\s*)array<(.+), (\d+)> (\w+) \[\[id\(', to_pointer, body, flags=re.M)`: the pool members as pointers, and the pools (in first-seen order, a later
 /// member of the same name taking its place's values, as the Python's dict)
-fn to_pointers(body: &str, pools: &mut Vec<Pool>) -> String {
+fn to_pointers(body: &str, pools: &mut Vec<Pool>) -> Result<String, PostError> {
     let mut members = String::with_capacity(body.len() + 64);
     let mut first = true;
     for l in body.split('\n') {
@@ -134,10 +134,19 @@ fn to_pointers(body: &str, pools: &mut Vec<Pool>) -> String {
         if let Some((lead, elem, d, name, end)) = array_member(l) {
             let n: u64 = d.parse().unwrap_or(u64::MAX);
             if n >= t::POOL_MIN as u64
-                && (name.ends_with("_cb0_40000000")
+                && (pool_fallback(name)
                     || decode_ubo_tex_ok(name.strip_suffix("Smplr").unwrap_or(name)))
             {
-                let marked = elem != "sampler" && name.ends_with("_cb0_40000000");
+                if pool_image(name) && !pool_fallback(name) {
+                    return Err(pool_err(format!(
+                        "{name}: a table of images from a uniform buffer"
+                    )));
+                }
+                // element, length, marked (a texture pool's reads; an image pool's are not: the host fills it with every image-flagged texture, nvn_mtl.m img_pool_gpu)
+                let marked = elem != "sampler"
+                    && !pool_image(name)
+                    && pool_fallback(name)
+                    && !pool_row_fetch(name);
                 if let Some(p) = pools.iter_mut().find(|p| p.name == name) {
                     p.elem = elem.to_string();
                     p.len = n;
@@ -157,7 +166,56 @@ fn to_pointers(body: &str, pools: &mut Vec<Pool>) -> String {
         }
         members.push_str(l);
     }
-    members
+    Ok(members)
+}
+
+/// `dmsh_reflect.pool_fallback` (nxnative 34a7b06, 2fc4e70a): Ryujinx's array for a handle it traced to no slot, `re.fullmatch(r'\w+?_cb0_40000000(?:_\w*)?', name)`
+/// (an image's carries a trailing format suffix: `cp_i3d_cb0_40000000_`)
+pub fn pool_fallback(name: &str) -> bool {
+    let b = name.as_bytes();
+    if !b.iter().all(|&c| is_word(c)) {
+        return false;
+    }
+    // `\w+?_cb0_4000000[01](?:_\w*)?`
+    for pat in ["_cb0_40000000", "_cb0_40000001"] {
+        let mut from = 1;
+        while let Some(i) = find(name, pat, from) {
+            let rest = &name[i + pat.len()..];
+            if rest.is_empty() || rest.starts_with('_') {
+                return true;
+            }
+            from = i + 1;
+        }
+    }
+    false
+}
+
+/// `dmsh_reflect.pool_row_fetch` (v1.5.3): a pool of wrapped 1D fetches
+pub fn pool_row_fetch(name: &str) -> bool {
+    name.ends_with("_cb0_40000001")
+}
+
+/// `dmsh_reflect.pool_index_end`: the end (after the `]`) of an index whose `[` is before `start`
+pub fn pool_index_end(src: &str, start: usize, name: &str) -> Result<usize, PostError> {
+    let b = src.as_bytes();
+    let mut depth = 1i64;
+    for (i, &c) in b.iter().enumerate().skip(start) {
+        if c == b'[' {
+            depth += 1;
+        } else if c == b']' {
+            depth -= 1;
+        }
+        if depth == 0 {
+            return Ok(i + 1);
+        }
+    }
+    Err(pool_err(format!("{name}: unbalanced pool index")))
+}
+
+/// `dmsh_reflect.pool_image`: a pool binding name of a storage image, `re.match(r'[a-z]+_i', name)`
+pub fn pool_image(name: &str) -> bool {
+    let k = name.bytes().take_while(|c| c.is_ascii_lowercase()).count();
+    k > 0 && name[k..].starts_with("_i")
 }
 
 /// `\batomic_\w+_explicit\b`
@@ -172,6 +230,20 @@ fn has_atomic_explicit(s: &str) -> bool {
         let e = word_end(b, p + 7);
         let w = &s[p + 7..e];
         if w.len() > 9 && w.ends_with("_explicit") {
+            return true;
+        }
+    }
+    false
+}
+
+/// `\.atomic_\w+\(`
+fn has_atomic_member(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut from = 0;
+    while let Some(p) = find_b(b, b".atomic_", from) {
+        from = p + 1;
+        let e = word_end(b, p + 8);
+        if e > p + 8 && e < b.len() && b[e] == b'(' {
             return true;
         }
     }
@@ -226,7 +298,9 @@ fn own_side_effects(own: &str) -> bool {
         || bracket_word(own, "sample_mask", true, "]]")
         || bracket_word(own, "stencil", true, "]]")
         || contains(own, ".write(")
+        || count_word(own, "dm_buffer_write") > 0
         || has_atomic_explicit(own)
+        || has_atomic_member(own)
         || device_at_line_start(own)
 }
 
@@ -236,9 +310,9 @@ pub fn pool_arrays(src: &str) -> Result<Cow<'_, str>, PostError> {
     };
     let body = &src[g0..g1];
     // nearly every shader has no pool: look for a qualifying member before copying anything
-    if !contains(body, "array<") || !body.split('\n').any(|l| matches!(array_member(l), Some((_, _, d, n, _)) if d.parse::<u64>().unwrap_or(u64::MAX) >= t::POOL_MIN as u64 && (n.ends_with("_cb0_40000000") || decode_ubo_tex_ok(n.strip_suffix("Smplr").unwrap_or(n))))) { return Ok(Cow::Borrowed(src)); }
+    if !contains(body, "array<") || !body.split('\n').any(|l| matches!(array_member(l), Some((_, _, d, n, _)) if d.parse::<u64>().unwrap_or(u64::MAX) >= t::POOL_MIN as u64 && (pool_fallback(n) || decode_ubo_tex_ok(n.strip_suffix("Smplr").unwrap_or(n))))) { return Ok(Cow::Borrowed(src)); }
     let mut pools: Vec<Pool> = Vec::new();
-    let mut members = to_pointers(body, &mut pools);
+    let mut members = to_pointers(body, &mut pools)?;
     if pools.is_empty() {
         return Ok(Cow::Borrowed(src));
     }
@@ -255,7 +329,7 @@ pub fn pool_arrays(src: &str) -> Result<Cow<'_, str>, PostError> {
             ));
         };
         (st, g0, g1) = d;
-        members = to_pointers(&text[g0..g1], &mut pools);
+        members = to_pointers(&text[g0..g1], &mut pools)?;
     }
     let src: &str = &text;
     // the argument IDs are renumbered in member order, a pointer taking one and any other array its length
@@ -279,10 +353,29 @@ pub fn pool_arrays(src: &str) -> Result<Cow<'_, str>, PostError> {
             None => renum.push_str(l),
         }
     }
-    let mut structs: String = pools
-        .iter()
-        .map(|p| {
-            format!(
+    let mut structs = String::new();
+    for p in &pools {
+        if pool_row_fetch(&p.name) {
+            let el = p
+                .elem
+                .strip_prefix("texture2d<")
+                .and_then(|e| e.strip_suffix('>'))
+                .filter(|e| !e.is_empty() && e.bytes().all(|c| c.is_ascii_lowercase()));
+            let Some(el) = el else {
+                return Err(failed(
+                    "pool_arrays",
+                    format!("{}: unexpected wrapped 1D texture type {}", p.name, p.elem),
+                ));
+            };
+            structs.push_str(&format!(
+                "struct spvPoolRows_{n}\n{{\n    uint n;\n    ulong seen;\n    array<{e}, 1> e;\n}};\n\n\
+                 struct spvPoolBuffers_{n}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<{el}>, 1> e;\n}};\n\n\
+                 struct spvPool_{n}\n{{\n    uint n;\n    constant spvPoolRows_{n}* rows;\n    constant spvPoolBuffers_{n}* buffers;\n}};\n\n",
+                n = p.name,
+                e = p.elem,
+            ));
+        } else {
+            structs.push_str(&format!(
                 "struct spvPool_{}\n{{\n    uint n;\n{}    ulong seen;\n    array<{}, 1> e;\n}};\n\n",
                 p.name,
                 if p.elem.contains("texture_buffer<") {
@@ -291,13 +384,17 @@ pub fn pool_arrays(src: &str) -> Result<Cow<'_, str>, PostError> {
                     ""
                 },
                 p.elem
-            )
-        })
-        .collect();
+            ));
+        }
+    }
     if pools.iter().any(|p| p.elem.contains("texture_buffer<")) {
         structs = format!("{}{structs}", t::BUFFER_POOL_READ);
     }
-    let marked = pools.iter().any(|p| p.marked);
+    let row_fetches = pools.iter().any(|p| pool_row_fetch(&p.name));
+    if row_fetches {
+        structs = format!("{}{structs}", t::ROW_POOL_READ);
+    }
+    let marked = row_fetches || pools.iter().any(|p| p.marked);
     if marked {
         structs = format!("{}{structs}", t::POOL_MARK);
     }
@@ -329,19 +426,7 @@ pub fn pool_arrays(src: &str) -> Result<Cow<'_, str>, PostError> {
                 continue;
             }
             let m_end = d + needle.len();
-            let mut depth = 1i32;
-            let mut j = m_end;
-            while depth != 0 {
-                if j >= b.len() {
-                    return Err(failed("pool_arrays", format!("{nm}: unbalanced index")));
-                }
-                match b[j] {
-                    b'[' => depth += 1,
-                    b']' => depth -= 1,
-                    _ => {}
-                }
-                j += 1;
-            }
+            let j = pool_index_end(&cur, m_end, nm)?;
             let base = format!("{}.{nm}", &cur[s0..d]);
             let index = format!("min(uint({}), {base}->n)", &cur[m_end..j - 1]);
             out.push_str(&cur[pos..s0]);
@@ -367,12 +452,19 @@ pub fn pool_arrays(src: &str) -> Result<Cow<'_, str>, PostError> {
     }
     // a buffer texture pool's element: `.read(c)` / `.get_width()` through its row bias (dm_buffer_read / dm_buffer_width), from the last access back, so that a nested
     // access is already rewritten inside the argument of the one around it
-    if pools.iter().any(|p| p.elem.contains("texture_buffer<")) {
+    if pools
+        .iter()
+        .any(|p| p.elem.contains("texture_buffer<") || pool_row_fetch(&p.name))
+    {
         cur = buffer_pool_operations(cur, &pools)?;
     }
     // the mark stores to memory, so Metal would test this fragment shader against depth after running it: early, unless the shader itself discards / writes depth / stores
     if marked {
-        let own = cur.replace(t::POOL_MARK, "");
+        // what the shader does itself (nxnative 34a7b06: the buffer pool helpers' own `.write(` is not)
+        let own = cur
+            .replace(t::POOL_MARK, "")
+            .replace(t::BUFFER_POOL_READ, "")
+            .replace(t::ROW_POOL_READ, "");
         if !own_side_effects(&own) {
             // re.sub(r'^(?<!\]\] )fragment\s', '[[early_fragment_tests]] fragment ', src, flags=re.M)
             let b = cur.as_bytes();
@@ -826,52 +918,130 @@ fn buffer_pool_operations(mut src: String, pools: &[Pool]) -> Result<String, Pos
     }
     for (start, first, base) in found.into_iter().rev() {
         let name = base.rsplit('.').next().unwrap_or(&base);
+        let row_fetch = pool_row_fetch(name);
         if !pools
             .iter()
-            .any(|p| p.name == name && p.elem.contains("texture_buffer<"))
+            .any(|p| p.name == name && (p.elem.contains("texture_buffer<") || row_fetch))
         {
             continue;
         }
         let b = src.as_bytes();
-        let (mut end, mut depth) = (first, 1i64);
-        while depth != 0 {
-            if end >= b.len() {
-                return Err(pool_err(format!("{name}: unbalanced BUFFER index")));
-            }
-            depth += match b[end] {
-                b'[' => 1,
-                b']' => -1,
-                _ => 0,
-            };
-            end += 1;
-        }
+        let end = pool_index_end(&src, first, name)?;
         let index = src[first..end - 1].to_string();
-        // `\.(read|get_width)\(` at `end`, then the call's argument up to its balanced `)`
-        let read = starts(b, end, ".read(");
-        if !read && !starts(b, end, ".get_width(") {
+        // a fence on the element (before a read of what this thread wrote): no coordinate to move
+        if b.get(end) == Some(&b')') && src[..start].ends_with("spvImageFence(") {
+            continue;
+        }
+        // `\.(read|write|get_width)\(` at `end`, then the call's arguments up to the balanced `)` (brackets and braces counted too, nxnative 34a7b06), a write's split at
+        // its top-level comma
+        let op: String = if starts(b, end, ".read(") {
+            "read".into()
+        } else if starts(b, end, ".write(") {
+            "write".into()
+        } else if starts(b, end, ".get_width(") {
+            "get_width".into()
+        } else if starts(b, end, ".atomic_")
+            && word_end(b, end + 8) > end + 8
+            && b.get(word_end(b, end + 8)) == Some(&b'(')
+        {
+            src[end + 1..word_end(b, end + 8)].to_string()
+        } else {
             return Err(pool_err(format!(
                 "{base}: unsupported BUFFER table operation"
             )));
-        }
-        let a0 = end + if read { 6 } else { 11 };
+        };
+        let a0 = end + op.len() + 2;
         let (mut e, mut depth) = (a0, 1i64);
+        let mut split: Vec<usize> = Vec::new();
         while depth != 0 {
             if e >= b.len() {
                 return Err(pool_err(format!("{base}: unbalanced BUFFER operation")));
             }
-            depth += match b[e] {
-                b'(' => 1,
-                b')' => -1,
+            let c = b[e];
+            if c == b',' && depth == 1 {
+                split.push(e);
+            }
+            depth += match c {
+                b'(' | b'[' | b'{' => 1,
+                b')' | b']' | b'}' => -1,
                 _ => 0,
             };
             e += 1;
         }
-        let rep = if read {
-            format!("dm_buffer_read({base}, {index}, {})", &src[a0..e - 1])
-        } else {
-            format!("dm_buffer_width({base}, {index})")
+        let rep = match op.as_str() {
+            _ if row_fetch => {
+                if op != "read" || split.len() != 1 {
+                    return Err(pool_err(format!("{base}: expected a wrapped 1D fetch")));
+                }
+                format!("dm_pool_read_1d({base}, {index}, {})", &src[a0..e - 1])
+            }
+            "read" => format!("dm_buffer_read({base}, {index}, {})", &src[a0..e - 1]),
+            "get_width" => format!("dm_buffer_width({base}, {index})"),
+            o if o.starts_with("atomic_") => {
+                if split.is_empty() {
+                    return Err(pool_err(format!(
+                        "{base}: unsupported BUFFER atomic arguments"
+                    )));
+                }
+                let coord = py_strip(&src[a0..split[0]]);
+                let rest = py_strip(&src[split[0] + 1..e - 1]);
+                format!(
+                    "(&{base}->e[0])[{index}].{o}(dm_buffer_coord({base}, {index}, {coord}), {rest})"
+                )
+            }
+            _ => {
+                if split.len() != 1 {
+                    return Err(pool_err(format!(
+                        "{base}: unsupported BUFFER write arguments"
+                    )));
+                }
+                let val = py_strip(&src[a0..split[0]]);
+                let coord = py_strip(&src[split[0] + 1..e - 1]);
+                format!("dm_buffer_write({base}, {index}, {val}, {coord})")
+            }
         };
         src.replace_range(start..e, &rep);
     }
     Ok(src)
+}
+
+/// `dmsh_reflect.pool_early_variant` (v1.5.3): whether a fragment shader with host texture read tracking can also get a `[[early_fragment_tests]]` entry point
+/// (`main0_early`): `None`, `Some("read_only")` (it discards: the test may run early only against a read-only depth) or `Some("standard")`
+pub fn pool_early_variant(src: &str) -> Option<&'static str> {
+    if !src.contains(t::POOL_MARK) || src.contains("[[early_fragment_tests]]") {
+        return None;
+    }
+    let own = src
+        .replace(t::POOL_MARK, "")
+        .replace(t::BUFFER_POOL_READ, "")
+        .replace(t::ROW_POOL_READ, "");
+    // the template defines this accessor even when no writable device array is instantiated; the remaining device declarations and stores stay in the proof
+    static ACC: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let acc = ACC.get_or_init(|| {
+        regex::Regex::new(
+            r"(?m)^ +device T& operator \[\] \(size_t pos\) device\n *\{\n *return elements\[pos\];\n *\}",
+        )
+        .unwrap()
+    });
+    let removed = acc.is_match(&own);
+    let own = acc.replace_all(&own, "").into_owned();
+    static CD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let cd = CD.get_or_init(|| regex::Regex::new(r"\bconst\s+device\b").unwrap());
+    static DV: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let dv = DV.get_or_init(|| regex::Regex::new(r"\bdevice\b").unwrap());
+    let writes = bracket_word(&own, "depth(", false, "")
+        || bracket_word(&own, "sample_mask", true, "]]")
+        || bracket_word(&own, "stencil", true, "]]")
+        || contains(&own, ".write(")
+        || count_word(&own, "dm_buffer_write") > 0
+        || has_atomic_explicit(&own)
+        || has_atomic_member(&own)
+        || device_at_line_start(&own);
+    if writes || dv.is_match(&cd.replace_all(&own, "")) {
+        return None;
+    }
+    if count_word(&own, "discard_fragment") > 0 {
+        return Some("read_only");
+    }
+    removed.then_some("standard")
 }

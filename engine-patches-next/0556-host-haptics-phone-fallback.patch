@@ -1,0 +1,24 @@
+# engine-patches-next only: iPhone Taptic Engine fallback for player 1 when a connected controller lacks haptics or localities (DM_PHONE_HAPTICS).
+
+diff --git a/dm/host/haptics_apple.m b/dm/host/haptics_apple.m
+index 5839246..fa28c2b 100644
+--- a/dm/host/haptics_apple.m
++++ b/dm/host/haptics_apple.m
+@@ -921,9 +921,14 @@ static void configure(int p, GCController *controller) {
+                 controller.vendorName.UTF8String ?: "unknown", [[localities.allObjects sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@", "].UTF8String ?: "none", (unsigned long)channels[p].count);
+     }
+ #if TARGET_OS_IPHONE
+-    else if (!p && phoneSupported) {
+-        // Do not initialize the phone's engine before the game's audio session is active.
+-        add_engine(p, -1, @"phone", ^CHHapticEngine *(NSError **e) { return [[CHHapticEngine alloc] initWithAudioSession:AVAudioSession.sharedInstance error:e]; });
++    if (!channels[p].count && !p && phoneSupported) {
++        const char *ph = getenv("DM_PHONE_HAPTICS");
++        if (!(ph && !strcmp(ph, "0"))) {
++            if (controller) fprintf(stderr, "haptics: player 1 controller %s has no haptics; falling back to phone Taptic Engine\n",
++                                    controller.vendorName.UTF8String ?: "unknown");
++            // Do not initialize the phone's engine before the game's audio session is active.
++            add_engine(p, -1, @"phone", ^CHHapticEngine *(NSError **e) { return [[CHHapticEngine alloc] initWithAudioSession:AVAudioSession.sharedInstance error:e]; });
++        }
+     }
+ #endif
+     dm_haptics_route(p, channels[p].count != 0);

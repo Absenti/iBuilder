@@ -47,6 +47,10 @@ pub fn cbnzw(t: u32, frm: i64, to: i64) -> Result<u32> {
     Ok(0x3500_0000 | ((((off >> 2) & 0x7FFFF) as u32) << 5) | t)
 }
 fn pair(base: u32, t: u32, t2: u32, n: u32, off: i64) -> u32 {
+    debug_assert!(
+        off % 8 == 0 && (-512..=504).contains(&off),
+        "A64 ldp/stp offset out of range or unaligned: {off}"
+    );
     base | ((((off.div_euclid(8)) & 0x7F) as u32) << 15) | (t2 << 10) | (n << 5) | t
 }
 /// `stp xt, xt2, [xn, #off]`

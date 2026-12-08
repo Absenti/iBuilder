@@ -1,0 +1,108 @@
+import UIKit
+import UniformTypeIdentifiers
+
+/// Presents the document picker the UIKit way, on the top-most view controller.
+///
+/// Embedding a `UIDocumentPickerViewController` inside a SwiftUI `.sheet` is what the first version
+/// did, and the picker then never reached `viewDidAppear` on a real device: the sheet hosts it as a
+/// child, and its own remote view never comes up.  Presenting it directly from the window's root is
+/// what the documentation assumes, and it is the only path that reliably reports back.
+@MainActor
+final class PickerPresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+    static let shared = PickerPresenter()
+
+    private var onPick: ((URL) -> Void)?
+    private var onCancel: (() -> Void)?
+    private weak var presented: UIDocumentPickerViewController?
+    private var copied = false
+
+    /// The picker's mode follows the signature.  `asCopy: false` asks `fileproviderd` for a sandbox
+    /// extension, and it refuses one when the process's `application-identifier` (checked on its
+    /// `audit_token`, not on a client-supplied value) differs from the bundle id: an explicit profile
+    /// such as FlareStore's.  In that case the picker is opened in copy mode instead of failing
+    /// silently, and the copy is triaged at once by `IncomingFileRouter`.
+    func present(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
+        if let p = presented, p.presentingViewController == nil {
+            let prevCancel = self.onCancel
+            finish()
+            prevCancel?()
+        }
+        guard presented == nil else {
+            onCancel()
+            return
+        }
+        self.onPick = onPick
+        self.onCancel = onCancel
+
+        let signing = SigningInspector.current
+        let copy = signing.hasMismatch || signing.isWildcard
+        copied = copy
+        PickerLog.shared.add("présentation demandée · signé=\(signing.infoPlistBundleID) · entitlement=\(signing.entitledBundleID ?? "illisible") · mode=\(copy ? "copie (profil décalé)" : "sur place")")
+
+        guard let host = Self.topViewController(), !host.isBeingDismissed, host.presentedViewController == nil else {
+            PickerLog.shared.add("aucun contrôleur pour présenter le sélecteur")
+            let cancel = self.onCancel
+            finish()
+            cancel?()
+            return
+        }
+
+        let picker = LoggingDocumentPicker(
+            forOpeningContentTypes: [.ibuilderSwitchArchive, .data],
+            asCopy: copy)
+        picker.delegate = self
+        picker.presentationController?.delegate = self
+        picker.allowsMultipleSelection = true
+        presented = picker
+        host.present(picker, animated: true)
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+        var vc = scene?.windows.first { $0.isKeyWindow }?.rootViewController
+        while let presentedVC = vc?.presentedViewController { vc = presentedVC }
+        return vc
+    }
+
+    private func finish() {
+        presented = nil
+        onPick = nil
+        onCancel = nil
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        PickerLog.shared.add("didPickDocumentsAt: \(urls.map(\.lastPathComponent).joined(separator: ", "))")
+        let handler = onPick
+        finish()
+        guard !urls.isEmpty else { return }
+        guard copied else {
+            for url in urls { handler?(url) }
+            return
+        }
+        // A copy: iOS hands it in a temporary directory that can be purged at any moment, and it is
+        // the archive the chain reads while the game runs.  Adopt it, then rename it into games/.
+        Task { @MainActor in
+            for url in urls {
+                guard let adopted = TemporaryImportCleanup.adopt(url) else { continue }
+                guard let kept = TemporaryImportCleanup.keepInGames(adopted) else { continue }
+                PickerLog.shared.add("copie adoptée → \(kept.lastPathComponent)")
+                handler?(kept)
+            }
+        }
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        PickerLog.shared.add("annulé par l'utilisateur")
+        let handler = onCancel
+        finish()
+        handler?()
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        let handler = onCancel
+        finish()
+        handler?()
+    }
+}

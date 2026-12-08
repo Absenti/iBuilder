@@ -1,0 +1,4 @@
+# actionlint configuration (found automatically in .github/): the custom label of the self-hosted macOS runner used by engine-bump.yml (docs/RELEASE-PIPELINE.md).
+self-hosted-runner:
+  labels:
+    - ibuildernx-engine

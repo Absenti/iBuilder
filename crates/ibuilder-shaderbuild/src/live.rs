@@ -276,7 +276,8 @@ pub fn live_package(
 }
 
 /// `live_translate`: translates shaders the game used in play that its library lacks, with the tables of the game's library (`tables_dir`: `shader_map.tsv` and the others the build reads) and its
-/// profile table (`game_table_dir`: `game.tsv`): a partial build of just those keys. `work` is wiped first. `cas` is the shared cache folder, if there is one.
+/// profile table (`game_table_dir`: `game.tsv`): a partial build of just those keys. `work` is wiped first. `cas` is the shared cache folder, if there is one. `air_emit`: emit AIR as the
+/// library being extended was built (its pack.txt `air_emit` row, `ibuilder_pipeline::shaders::pack_air_emit`), never what a process-wide default says.
 #[allow(clippy::too_many_arguments)]
 pub fn live_translate(
     entries: &[LiveEntry],
@@ -289,7 +290,13 @@ pub fn live_translate(
     make_finisher: FinisherFactory,
     log: &(dyn Fn(&str) + Sync),
     cas: Option<&Path>,
+    air_emit: bool,
 ) -> Result<LiveOut, String> {
+    // as build(): this stage translates for the chain it implements only (the library the play reads is of the host's chain)
+    if let Some(why) = ibuilder_shader::chain_mismatch(chain) {
+        log(&why);
+        return Err(why);
+    }
     let _ = std::fs::remove_dir_all(work);
     let (pkg, tab, prof) = (work.join("pkg"), work.join("tables"), work.join("profile"));
     let gdir = prof.join(game_id);
@@ -366,6 +373,7 @@ pub fn live_translate(
     o.jobs = out.ok.len().clamp(1, 4);
     o.tables = false;
     o.pulling = false;
+    o.air_emit = air_emit;
     o.follow_stop = false; // the game is running: a Pause or Cancel of the chain that came late (after its last check) is not for the shaders the game is waiting on
     let env = BuildEnv {
         tools,

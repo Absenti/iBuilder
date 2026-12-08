@@ -151,3 +151,86 @@ fn zlib_model(data: &[u8], wrap: Wrap, max_out: Option<usize>) -> Result<Inflate
         used: z.used,
     })
 }
+
+/// `zlib.decompressobj(31).decompress(data, max_out)`: ONE gzip member (header, raw deflate, CRC-32 and size), with zlib's results: a header or stream cut short is `eof == false` and no
+/// error; a damaged one is zlib's error text; `used` counts the trailer, so the bytes after it are `unused_data` (f90ba1de, NSGZ records)
+pub fn gzip_member(data: &[u8], max_out: usize) -> Result<Inflated, String> {
+    let err = |m: &str| format!("Error -3 while decompressing data: {m}");
+    let cut = || Inflated {
+        out: Vec::new(),
+        eof: false,
+        used: data.len(),
+    };
+    if data.len() < 10 {
+        if data.first().is_some_and(|&b| b != 0x1f) || data.get(1).is_some_and(|&b| b != 0x8b) {
+            return Err(err("incorrect header check"));
+        }
+        if data.get(2).is_some_and(|&b| b != 8) {
+            return Err(err("unknown compression method"));
+        }
+        if data.get(3).is_some_and(|&b| b & 0xe0 != 0) {
+            return Err(err("unknown header flags set"));
+        }
+        return Ok(cut());
+    }
+    if data[0] != 0x1f || data[1] != 0x8b {
+        return Err(err("incorrect header check"));
+    }
+    if data[2] != 8 {
+        return Err(err("unknown compression method"));
+    }
+    let flags = data[3];
+    if flags & 0xe0 != 0 {
+        return Err(err("unknown header flags set"));
+    }
+    let mut p = 10usize;
+    if flags & 4 != 0 {
+        let Some(x) = data.get(p..p + 2) else {
+            return Ok(cut());
+        };
+        p += 2 + u16::from_le_bytes([x[0], x[1]]) as usize;
+    }
+    for bit in [8u8, 16] {
+        if flags & bit != 0 {
+            match data.get(p..).and_then(|r| r.iter().position(|&b| b == 0)) {
+                Some(z) => p += z + 1,
+                None => return Ok(cut()),
+            }
+        }
+    }
+    if flags & 2 != 0 {
+        p += 2;
+    }
+    if p > data.len() {
+        return Ok(cut());
+    }
+    let body = run_as_zlib(&data[p..], Wrap::Raw, Some(max_out))?;
+    if !body.eof {
+        return Ok(Inflated {
+            out: body.out,
+            eof: false,
+            used: data.len(),
+        });
+    }
+    let t = p + body.used;
+    let Some(trailer) = data.get(t..t + 8) else {
+        return Ok(Inflated {
+            out: body.out,
+            eof: false,
+            used: data.len(),
+        });
+    };
+    let mut crc = flate2::Crc::new();
+    crc.update(&body.out);
+    if u32::from_le_bytes(trailer[..4].try_into().unwrap()) != crc.sum() {
+        return Err(err("incorrect data check"));
+    }
+    if u32::from_le_bytes(trailer[4..].try_into().unwrap()) != body.out.len() as u32 {
+        return Err(err("incorrect length check"));
+    }
+    Ok(Inflated {
+        out: body.out,
+        eof: true,
+        used: t + 8,
+    })
+}

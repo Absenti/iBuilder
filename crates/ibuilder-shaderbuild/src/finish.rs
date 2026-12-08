@@ -8,7 +8,7 @@
 //! * [`ReplayFinisher`]: hands back, for each key, the files a Python build left in a library image (`<key>_b*`), so the driver's own work (digests, batches, pairs, cache, library, tables, stamp)
 //!   is proven byte-identical to the Python's image *independently* of the finish port.
 //! * `finish_adapter::RustFinisher` (feature `f2-finish`): the real thing.
-pub use ibuilder_shader::finish::{Partners, SphReads};
+pub use ibuilder_shader::finish::{MemShaderInput, Partners, SphReads};
 use ibuilder_shader::romfs::Image;
 use ibuilder_shader::tools::ShaderTools;
 use serde_json::{Value, json};
@@ -29,6 +29,8 @@ pub struct Finished {
     pub ps_locs: BTreeSet<u32>,
     /// the `[RED]` lines the Python prints for what a shader lost
     pub log: Vec<String>,
+    /// Final SPIR-V bytes after `single_lane` and any 2nd-pass `int_inputs` retranslation (for in-memory AIR emission).
+    pub final_spv: Option<Vec<u8>>,
 }
 
 /// `re.findall(r'\[\[user\(locn(\d+)\)', msl)`: the input locations a pixel shader's MSL declares
@@ -64,6 +66,7 @@ impl Finished {
             outputs: Vec::new(),
             ps_locs: BTreeSet::new(),
             log: Vec::new(),
+            final_spv: None,
         }
     }
     pub fn is_ok(&self) -> bool {
@@ -100,6 +103,41 @@ pub trait Finisher: Send + Sync {
         partners: &dyn Partners,
     ) -> Finished {
         self.finish(key, work, job, c1, tools, &|ps| partners.locs(ps))
+    }
+
+    /// Zero-disk in-memory variant of `finish_with`. Default fallback materializes `work` for mock finishers.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_with_mem(
+        &self,
+        key: &str,
+        work: &Path,
+        job: &mut Value,
+        c1: &[u8],
+        tools: &dyn ShaderTools,
+        partners: &dyn Partners,
+        mem: MemShaderInput<'_>,
+    ) -> Finished {
+        let _ = std::fs::create_dir_all(work);
+        let _ = std::fs::write(work.join(format!("{key}.spv")), mem.spv);
+        if let Some(r) = mem.reader_spv {
+            let _ = std::fs::write(work.join(format!("{key}.reader.spv")), r);
+        }
+        let _ = std::fs::write(work.join(format!("{key}.res.json")), mem.res_json);
+        let _ = std::fs::write(work.join(format!("{key}.bin")), mem.code);
+        self.finish_with(key, work, job, c1, tools, partners)
+    }
+
+    /// Direct SPIR-V -> AIR plan bypassing `spirv-cross` and MSL rewrites when eligible.
+    #[allow(clippy::too_many_arguments)]
+    fn try_direct_air(
+        &self,
+        _key: &str,
+        _job: &Value,
+        _c1: &[u8],
+        _mem: MemShaderInput<'_>,
+        _need_tables: bool,
+    ) -> Option<ibuilder_shader::finish::spv_direct::DirectAirPlan> {
+        None
     }
 }
 
@@ -159,6 +197,7 @@ impl Finisher for MockFinisher {
             ],
             ps_locs,
             log: Vec::new(),
+            final_spv: None,
         }
     }
 }
@@ -216,6 +255,7 @@ impl Finisher for ReplayFinisher<'_> {
             outputs,
             ps_locs,
             log: Vec::new(),
+            final_spv: None,
         }
     }
 }

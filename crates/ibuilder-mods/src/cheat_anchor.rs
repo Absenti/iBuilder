@@ -1,0 +1,775 @@
+//! Atmosphère dmnt `.txt` cheat auto-anchoring across game updates.
+//!
+//! Parses Atmosphère cheat files, preserves `NO_ADDRESS_FORMS` opcodes verbatim, builds
+//! PC-relative-masked AArch64 instruction fingerprints around static `Main`-relative sites, and
+//! relocates a site to a new NSO image in a single `O(N)` pass when the fingerprint matches
+//! uniquely.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheatSiteKind {
+    /// Type `0` or `1` with `mem_type == 0` (`Main` NSO-relative 40-bit offset) and clean register state.
+    MainRelative { offset: u64 },
+    /// `NO_ADDRESS_FORMS`: heap, alias, register-indexed, loop, keypress, or arithmetic opcodes.
+    NonAddressForm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheatLine {
+    Section(String),
+    Master(String),
+    Code { words: Vec<u32>, raw: String },
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheatFile {
+    pub lines: Vec<CheatLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorFingerprint {
+    /// Offset of the target instruction relative to the start of the window (in bytes).
+    pub target_in_window: usize,
+    /// `(expected_masked_word, mask)` per 4-byte AArch64 instruction in the window.
+    pub pattern: Vec<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SiteOutcome {
+    Relocated { old_offset: u64, new_offset: u64 },
+    Ambiguous { old_offset: u64, matches: usize },
+    NotFound { old_offset: u64 },
+    SkippedNonAddressForm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelocateReport {
+    pub build_id: String,
+    pub relocated_text: String,
+    pub outcomes: Vec<SiteOutcome>,
+    /// Number of opcodes that address `Main` (`mem_type == 0`) in a form we cannot safely
+    /// relocate (e.g. Type 5 pointer-chain head, Type 0 with `R != 0` or dirty `reg[0]`,
+    /// Type A `O in 3..=5` or Type C0 `O in 0..=1` targeting `Main`).
+    pub unrelocatable_main: usize,
+}
+
+fn parse_delimited_header(line: &str, open: char, close: char) -> Option<String> {
+    let rest = line.trim_start_matches([' ', '\t']);
+    let inner = rest.strip_prefix(open)?;
+    let close_idx = inner.find(close)?;
+    let name = inner[..close_idx].trim();
+    let trail = &inner[close_idx + 1..];
+    if name.is_empty() || !trail.chars().all(|c| c == ' ' || c == '\t') {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+pub fn parse_cheat_file(text: &str) -> CheatFile {
+    let mut lines = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(name) = parse_delimited_header(raw_line, '[', ']') {
+            lines.push(CheatLine::Section(name));
+        } else if let Some(name) = parse_delimited_header(raw_line, '{', '}') {
+            lines.push(CheatLine::Master(name));
+        } else if let Some(words) = parse_hex_words(trimmed) {
+            lines.push(CheatLine::Code {
+                words,
+                raw: raw_line.to_string(),
+            });
+        } else {
+            lines.push(CheatLine::Other(raw_line.to_string()));
+        }
+    }
+    CheatFile { lines }
+}
+
+fn parse_hex_words(trimmed: &str) -> Option<Vec<u32>> {
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut words = Vec::with_capacity(parts.len());
+    for p in parts {
+        if p.len() != 8 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        words.push(u32::from_str_radix(p, 16).ok()?);
+    }
+    Some(words)
+}
+
+/// Classify a single dmnt opcode line; only `Type 0` (`0TMR00AA`, `R == 0` and `reg[0]` clean)
+/// and `Type 1` (`1TM000AA`) with `mem_type == 0` (`Main`) and valid width `T ∈ {1,2,4,8}`
+/// matching exact word counts are relocatable. All other forms (`NO_ADDRESS_FORMS`) stay untouched.
+pub fn classify_opcode_with_regs(words: &[u32], dirty_regs: u16) -> CheatSiteKind {
+    if words.is_empty() {
+        return CheatSiteKind::NonAddressForm;
+    }
+    let op_type = (words[0] >> 28) & 0xF;
+    let bit_width = (words[0] >> 24) & 0xF;
+    let mem_type = (words[0] >> 20) & 0xF;
+    let offset_reg = ((words[0] >> 16) & 0xF) as usize;
+    let want_words = match bit_width {
+        1 | 2 | 4 => 3,
+        8 => 4,
+        _ => return CheatSiteKind::NonAddressForm,
+    };
+    if words.len() != want_words || mem_type != 0 {
+        return CheatSiteKind::NonAddressForm;
+    }
+    match op_type {
+        0 => {
+            if offset_reg != 0 || (dirty_regs & 1) != 0 {
+                return CheatSiteKind::NonAddressForm;
+            }
+            let off = (((words[0] & 0xFF) as u64) << 32) | (words[1] as u64);
+            CheatSiteKind::MainRelative { offset: off }
+        }
+        1 => {
+            let off = (((words[0] & 0xFF) as u64) << 32) | (words[1] as u64);
+            CheatSiteKind::MainRelative { offset: off }
+        }
+        _ => CheatSiteKind::NonAddressForm,
+    }
+}
+
+pub fn classify_opcode(words: &[u32]) -> CheatSiteKind {
+    classify_opcode_with_regs(words, 0)
+}
+
+/// True if a dmnt opcode addresses the `Main` NSO (`mem_type == 0`).
+/// Any such opcode that `classify_opcode_with_regs` did not accept as `MainRelative` carries a
+/// build-specific `Main` offset that cannot be safely relocated across game updates.
+pub fn addresses_main(words: &[u32]) -> bool {
+    let Some(&w0) = words.first() else {
+        return false;
+    };
+    let op_type = (w0 >> 28) & 0xF;
+    match op_type {
+        // Type 0 (`0TMR00AA ...`) and Type 1 (`1TMX00AA ...`): mem_type is bits 20..23.
+        0 | 1 => ((w0 >> 20) & 0xF) == 0,
+        // Type 5 (`5TMRO0AA ...`): O == 0 (`[MemType + A]`) or O == 2 (`[MemType + reg[R] + A]`).
+        5 => {
+            let mem_type = (w0 >> 20) & 0xF;
+            let load_from_reg = (w0 >> 12) & 0xF;
+            mem_type == 0 && matches!(load_from_reg, 0 | 2)
+        }
+        // Type A (`ATSRIOXa ...`): O in 3..=5 uses X (bits 4..7) as mem_type.
+        0xA => {
+            let offset_type = (w0 >> 8) & 0xF;
+            let mem_type = (w0 >> 4) & 0xF;
+            matches!(offset_type, 3..=5) && mem_type == 0
+        }
+        // Type C0 (`C0TCSOma ...`): operand_type O in 0..=1 uses m (bits 4..7) as mem_type.
+        0xC => {
+            let sub = (w0 >> 24) & 0xF;
+            if sub == 0 {
+                let operand_type = (w0 >> 8) & 0xF;
+                let mem_type = (w0 >> 4) & 0xF;
+                matches!(operand_type, 0 | 1) && mem_type == 0
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn update_dirty_regs(words: &[u32], dirty_regs: &mut u16) {
+    let Some(&w0) = words.first() else {
+        return;
+    };
+    let op_type = (w0 >> 28) & 0xF;
+    match op_type {
+        // Types 3 (loop), 4 (load static), 5 (load mem), 7 (legacy arith), 9 (arith): write reg[R].
+        3 | 4 | 5 | 7 | 9 => {
+            let r = (w0 >> 16) & 0xF;
+            *dirty_regs |= 1u16 << r;
+        }
+        // Types 6 (`6T0RIor0`) and A (`ATSRIOXa`): only modify reg[R] when increment flag I != 0.
+        6 | 0xA => {
+            let inc = (w0 >> 12) & 0xF;
+            if inc != 0 {
+                let r = (w0 >> 16) & 0xF;
+                *dirty_regs |= 1u16 << r;
+            }
+        }
+        // Extended opcodes (`C*`):
+        // - C1 (`C10D0Sx0`): x == 0 restores saved->reg[D]; x == 1/2 only write saved[];
+        //   x == 3 clears reg[D] to 0 (cannot make a clean reg non-zero, nor safely clear dirty
+        //   inside a conditional block).
+        // - C2 (`C2x0MMMM`): x == 0 restores every bit in 16-bit mask MMMM.
+        // - C3 (`C3000XXx`): XX < 0x80 reads static register XX into reg[x].
+        0xC => {
+            let sub = (w0 >> 24) & 0xF;
+            match sub {
+                1 => {
+                    let op = (w0 >> 4) & 0xF;
+                    if op == 0 {
+                        let d = (w0 >> 16) & 0xF;
+                        *dirty_regs |= 1u16 << d;
+                    }
+                }
+                2 => {
+                    let op = (w0 >> 20) & 0xF;
+                    if op == 0 {
+                        *dirty_regs |= (w0 & 0xFFFF) as u16;
+                    }
+                }
+                3 => {
+                    let idx = (w0 >> 4) & 0xFF;
+                    if idx < 0x80 {
+                        let x = w0 & 0xF;
+                        *dirty_regs |= 1u16 << x;
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_main_offset(words: &[u32], new_off: u64) -> String {
+    let mut out = String::new();
+    let w0 = (words[0] & 0xFFFF_FF00) | (((new_off >> 32) as u32) & 0xFF);
+    let w1 = (new_off & 0xFFFF_FFFF) as u32;
+    let _ = write!(out, "{w0:08X} {w1:08X}");
+    for w in &words[2..] {
+        let _ = write!(out, " {w:08X}");
+    }
+    out
+}
+
+/// Mask PC-relative immediate fields and `ADRP`-paired `:lo12:` page-offset immediates using a
+/// 31-bit live `ADRP` register mask so interleaved/scheduled instructions stay resilient.
+pub fn mask_a64_insn_live(insn: u32, adrp_live: &mut u32) -> (u32, u32) {
+    let rd = (insn & 0x1F) as usize;
+    let rn = ((insn >> 5) & 0x1F) as usize;
+
+    let is_adrp = (insn & 0x9F00_0000) == 0x9000_0000;
+    let is_adr = (insn & 0x9F00_0000) == 0x1000_0000;
+    let is_ldr_lit = (insn & 0x3B00_0000) == 0x1800_0000 && (insn & 0xFF00_0000) != 0xDC00_0000;
+    let is_add_lo12 = (insn & 0xFFC0_0000) == 0x9100_0000;
+    let is_ldst_uimm = (insn & 0x3B00_0000) == 0x3900_0000;
+
+    let rn_has_adrp = rn < 31 && ((*adrp_live & (1u32 << rn)) != 0);
+
+    // One arm per instruction family, even where two families share a mask: the list reads as the A64 encoding table.
+    #[allow(clippy::if_same_then_else)]
+    let mask = if (insn & 0x7C00_0000) == 0x1400_0000 {
+        0xFC00_0000 // B / BL
+    } else if (insn & 0xFF00_0010) == 0x5400_0000 {
+        0xFF00_001F // B.cond
+    } else if (insn & 0x7E00_0000) == 0x3400_0000 {
+        0xFF00_001F // CBZ / CBNZ
+    } else if (insn & 0x7E00_0000) == 0x3600_0000 {
+        0xFFF8_001F // TBZ / TBNZ
+    } else if is_adrp || is_adr {
+        0x9F00_001F // ADRP / ADR
+    } else if is_ldr_lit {
+        0xFF00_001F // LDR (literal, GP & SIMD/FP)
+    } else if rn_has_adrp && (is_add_lo12 || is_ldst_uimm) {
+        0xFFC0_03FF // 64-bit unshifted ADD imm12 / LDR|STR unsigned imm12 paired with ADRP
+    } else {
+        0xFFFF_FFFF
+    };
+
+    if is_adrp || (rn_has_adrp && is_add_lo12) {
+        if rd < 31 {
+            *adrp_live |= 1u32 << rd;
+        }
+    } else {
+        // Clear destination GP register if instruction writes a GP register (exclude branches, stores, FP ops)
+        let is_branch = (insn & 0x7C00_0000) == 0x1400_0000
+            || (insn & 0xFE00_0000) == 0xD600_0000
+            || (insn & 0xFE00_0000) == 0x5400_0000
+            || (insn & 0x7E00_0000) == 0x3400_0000
+            || (insn & 0x7E00_0000) == 0x3600_0000;
+        let is_fp = (insn & 0x1E00_0000) == 0x1E00_0000
+            || (insn & 0x3F00_0000) == 0x3C00_0000
+            || (insn & 0x3F00_0000) == 0x3D00_0000
+            || (insn & 0xFF00_0000) == 0x1C00_0000
+            || (insn & 0xFF00_0000) == 0x5C00_0000;
+        let is_gp_store = (insn & 0x3BC0_0000) == 0x3900_0000;
+        if !is_branch && !is_fp && !is_gp_store && rd < 31 {
+            *adrp_live &= !(1u32 << rd);
+        }
+    }
+
+    (insn & mask, mask)
+}
+
+pub fn mask_a64_insn(insn: u32, prev_was_adrp: bool) -> (u32, u32) {
+    let mut live = if prev_was_adrp { 0x7FFF_FFFF } else { 0 };
+    mask_a64_insn_live(insn, &mut live)
+}
+
+fn read_u32_le(img: &[u8], off: usize) -> Option<u32> {
+    let bytes: [u8; 4] = img.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+pub fn build_anchor(image: &[u8], offset: usize, window_insns: usize) -> Option<AnchorFingerprint> {
+    let aligned_len = image.len() & !3;
+    let end_target = offset.checked_add(4)?;
+    if !offset.is_multiple_of(4) || end_target > aligned_len || window_insns == 0 {
+        return None;
+    }
+    let window_bytes = window_insns.checked_mul(4)?;
+    let half_bytes = (window_insns / 2).checked_mul(4)?;
+    let mut start = offset.saturating_sub(half_bytes);
+    let end = start.saturating_add(window_bytes).min(aligned_len);
+    if end == aligned_len {
+        start = end.saturating_sub(window_bytes);
+    }
+    if end <= offset || end - start < 4 {
+        return None;
+    }
+
+    // Seed ADRP live mask from up to 8 instructions preceding `start`.
+    let mut adrp_live: u32 = 0;
+    let seed_start = start.saturating_sub(8 * 4);
+    let mut p = seed_start;
+    while p < start {
+        if let Some(insn) = read_u32_le(image, p) {
+            let _ = mask_a64_insn_live(insn, &mut adrp_live);
+        }
+        p += 4;
+    }
+
+    let mut pattern = Vec::with_capacity((end - start) / 4);
+    let mut cur = start;
+    while cur < end {
+        let insn = read_u32_le(image, cur)?;
+        pattern.push(mask_a64_insn_live(insn, &mut adrp_live));
+        cur += 4;
+    }
+    Some(AnchorFingerprint {
+        target_in_window: offset - start,
+        pattern,
+    })
+}
+
+fn pick_pivot_index(pattern: &[(u32, u32)]) -> Option<usize> {
+    // Prefer an unmasked instruction that is not a trivial NOP/RET/prologue.
+    let mut best: Option<usize> = None;
+    for (i, &(expected, mask)) in pattern.iter().enumerate() {
+        if mask != 0xFFFF_FFFF {
+            continue;
+        }
+        if expected != 0xD503_201F && expected != 0xD65F_03C0 {
+            return Some(i);
+        }
+        if best.is_none() {
+            best = Some(i);
+        }
+    }
+    best
+}
+
+fn matches_at(words: &[u32], base_idx: usize, fp: &AnchorFingerprint) -> bool {
+    fp.pattern
+        .iter()
+        .enumerate()
+        .all(|(i, &(expected, mask))| (words[base_idx + i] & mask) == expected)
+}
+
+pub fn find_anchor_matches(new_image: &[u8], fp: &AnchorFingerprint) -> Vec<usize> {
+    let n = fp.pattern.len();
+    if n == 0 || new_image.len() < n * 4 {
+        return Vec::new();
+    }
+    let words: Vec<u32> = new_image
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let limit = words.len() - n;
+    let pivot = pick_pivot_index(&fp.pattern);
+    let mut matches = Vec::new();
+    for base in 0..=limit {
+        if let Some(piv) = pivot
+            && words[base + piv] != fp.pattern[piv].0
+        {
+            continue;
+        }
+        if matches_at(&words, base, fp) {
+            matches.push(base * 4 + fp.target_in_window);
+        }
+    }
+    matches
+}
+
+pub fn relocate_cheats(
+    text: &str,
+    old_image: &[u8],
+    new_image: &[u8],
+    new_build_id: &str,
+) -> RelocateReport {
+    let parsed = parse_cheat_file(text);
+    let mut dirty_regs: u16 = 0;
+
+    struct Pending {
+        line_idx: usize,
+        old_offset: u64,
+        words: Vec<u32>,
+        fp: AnchorFingerprint,
+        matches: Vec<usize>,
+    }
+
+    let mut out_lines = Vec::with_capacity(parsed.lines.len());
+    let mut site_slots: Vec<Option<usize>> = Vec::new(); // maps outcome_idx -> pending_idx
+    let mut outcomes = Vec::new();
+    let mut pendings: Vec<Pending> = Vec::new();
+    let mut unrelocatable_main = 0usize;
+
+    for line in parsed.lines {
+        match line {
+            CheatLine::Section(s) => {
+                dirty_regs = 0;
+                out_lines.push(format!("[{s}]"));
+            }
+            CheatLine::Master(m) => {
+                dirty_regs = 0;
+                out_lines.push(format!("{{{m}}}"));
+            }
+            CheatLine::Other(o) => out_lines.push(o),
+            CheatLine::Code { words, raw } => {
+                let kind = classify_opcode_with_regs(&words, dirty_regs);
+                update_dirty_regs(&words, &mut dirty_regs);
+                match kind {
+                    CheatSiteKind::NonAddressForm => {
+                        if addresses_main(&words) {
+                            unrelocatable_main += 1;
+                        }
+                        site_slots.push(None);
+                        outcomes.push(SiteOutcome::SkippedNonAddressForm);
+                        out_lines.push(raw);
+                    }
+                    CheatSiteKind::MainRelative { offset } => {
+                        let fp_opt = usize::try_from(offset)
+                            .ok()
+                            .and_then(|off| build_anchor(old_image, off, 8));
+                        if let Some(fp) = fp_opt {
+                            let p_idx = pendings.len();
+                            let line_idx = out_lines.len();
+                            out_lines.push(raw);
+                            site_slots.push(Some(p_idx));
+                            outcomes.push(SiteOutcome::NotFound { old_offset: offset });
+                            pendings.push(Pending {
+                                line_idx,
+                                old_offset: offset,
+                                words,
+                                fp,
+                                matches: Vec::new(),
+                            });
+                        } else {
+                            site_slots.push(None);
+                            outcomes.push(SiteOutcome::NotFound { old_offset: offset });
+                            out_lines.push(raw);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Single O(N) scan of `new_image` across all pending anchors.
+    if !pendings.is_empty() && new_image.len() >= 4 {
+        let img_words: Vec<u32> = new_image
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let mut by_pivot: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+        let mut fallback: Vec<usize> = Vec::new();
+        for (p_idx, p) in pendings.iter().enumerate() {
+            if p.fp.pattern.is_empty() || img_words.len() < p.fp.pattern.len() {
+                continue;
+            }
+            if let Some(piv) = pick_pivot_index(&p.fp.pattern) {
+                by_pivot
+                    .entry(p.fp.pattern[piv].0)
+                    .or_default()
+                    .push((p_idx, piv));
+            } else {
+                fallback.push(p_idx);
+            }
+        }
+        for (idx, &w) in img_words.iter().enumerate() {
+            if let Some(cands) = by_pivot.get(&w) {
+                for &(p_idx, piv) in cands {
+                    let p = &mut pendings[p_idx];
+                    if idx >= piv {
+                        let base = idx - piv;
+                        if base + p.fp.pattern.len() <= img_words.len()
+                            && matches_at(&img_words, base, &p.fp)
+                        {
+                            let target_off = base * 4 + p.fp.target_in_window;
+                            p.matches.push(target_off);
+                        }
+                    }
+                }
+            }
+            for &p_idx in &fallback {
+                let p = &mut pendings[p_idx];
+                if idx + p.fp.pattern.len() <= img_words.len() && matches_at(&img_words, idx, &p.fp)
+                {
+                    let target_off = idx * 4 + p.fp.target_in_window;
+                    p.matches.push(target_off);
+                }
+            }
+        }
+    }
+
+    for (out_idx, slot) in site_slots.into_iter().enumerate() {
+        let Some(p_idx) = slot else { continue };
+        let p = &pendings[p_idx];
+        if p.matches.len() == 1 {
+            let new_off = p.matches[0] as u64;
+            outcomes[out_idx] = SiteOutcome::Relocated {
+                old_offset: p.old_offset,
+                new_offset: new_off,
+            };
+            out_lines[p.line_idx] = rewrite_main_offset(&p.words, new_off);
+        } else if p.matches.len() > 1 {
+            outcomes[out_idx] = SiteOutcome::Ambiguous {
+                old_offset: p.old_offset,
+                matches: p.matches.len(),
+            };
+        }
+    }
+
+    let mut relocated_text = out_lines.join("\n");
+    if text.ends_with('\n') {
+        relocated_text.push('\n');
+    }
+    RelocateReport {
+        build_id: new_build_id.to_string(),
+        relocated_text,
+        outcomes,
+        unrelocatable_main,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enc_words(insns: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(insns.len() * 4);
+        for w in insns {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn relocates_unique_main_site_across_shift_and_interleaved_adrp() {
+        // Interleaved ADRP X8; MOV W1, #1; ADD X8, X8, #0x10 (tests 31-bit adrp_live mask)
+        let old_fn = [
+            0xD100_43FF, // sub sp, sp, #0x10
+            0x9000_0088, // adrp x8, +...
+            0x5280_0021, // mov w1, #1 (interleaved!)
+            0x9100_4108, // add x8, x8, #0x10
+            0x5280_03C0, // mov w0, #30   <-- target at +0x10 (0x30)
+            0x3400_0040, // cbz w0, +...
+            0xA8C1_7BFD, // ldp x29, x30, [sp], #0x10
+            0xD65F_03C0, // ret
+        ];
+        let mut old_img = vec![0u8; 0x20];
+        old_img.extend_from_slice(&enc_words(&old_fn));
+
+        let new_fn = [
+            0xD100_43FF,
+            0x9000_1208, // different ADRP page
+            0x5280_0021,
+            0x9108_0108, // different ADD pageoff
+            0x5280_03C0, // target at +0x10 -> 0x50
+            0x3400_0120, // different CBZ offset
+            0xA8C1_7BFD,
+            0xD65F_03C0,
+        ];
+        let mut new_img = vec![0u8; 0x40];
+        new_img.extend_from_slice(&enc_words(&new_fn));
+        new_img.resize(0x100, 0);
+
+        let cheat = "[60 FPS]\n04000000 00000030 52800780\n";
+        let report = relocate_cheats(cheat, &old_img, &new_img, "DEAD0001");
+        assert_eq!(
+            report.outcomes,
+            vec![SiteOutcome::Relocated {
+                old_offset: 0x30,
+                new_offset: 0x50
+            }]
+        );
+        assert_eq!(
+            report.relocated_text,
+            "[60 FPS]\n04000000 00000050 52800780\n"
+        );
+    }
+
+    #[test]
+    fn refuses_ambiguous_register_indexed_and_preserves_no_address_forms() {
+        let fn_words = [
+            0xD100_43FF,
+            0x5280_0020,
+            0x5280_03C0, // target at +8
+            0xD65F_03C0,
+            0xD503_201F,
+            0xD503_201F,
+            0xD503_201F,
+            0xD503_201F,
+        ];
+        let old_img = enc_words(&fn_words);
+        let mut new_img = enc_words(&fn_words);
+        new_img.extend_from_slice(&enc_words(&fn_words)); // duplicate!
+
+        let cheat = concat!(
+            "{Master}\n",
+            "04000000 00000008 52800780\n",
+            "04010000 00000008 52800780\n", // R=1 register-indexed: NO_ADDRESS_FORMS
+            "04100000 00000008 00000063\n", // mem_type=1 (Heap): NO_ADDRESS_FORMS
+            "30000000 00000004\n",          // loop: NO_ADDRESS_FORMS
+            "80000001\n",                   // keypress: NO_ADDRESS_FORMS
+        );
+        let report = relocate_cheats(cheat, &old_img, &new_img, "DEAD0002");
+        assert_eq!(
+            report.outcomes,
+            vec![
+                SiteOutcome::Ambiguous {
+                    old_offset: 0x08,
+                    matches: 2
+                },
+                SiteOutcome::SkippedNonAddressForm,
+                SiteOutcome::SkippedNonAddressForm,
+                SiteOutcome::SkippedNonAddressForm,
+                SiteOutcome::SkippedNonAddressForm,
+            ]
+        );
+        assert_eq!(report.relocated_text, cheat);
+    }
+
+    #[test]
+    fn dirty_reg_tracking_matches_dmnt_opcodes_6_a_c1_c2_c3() {
+        // Type 6 (`6T0RIor0`): I=0 must NOT dirty reg[0]; I=1 must dirty R (bits 16..19), not I.
+        let mut dirty = 0u16;
+        update_dirty_regs(&[0x640F_0000, 0, 1], &mut dirty);
+        assert_eq!(dirty, 0, "type 6 with I=0 must leave all regs clean");
+
+        update_dirty_regs(&[0x6400_1000, 0, 1], &mut dirty);
+        assert_eq!(dirty, 1 << 0, "type 6 with R=0, I=1 must dirty reg[0]");
+
+        // Type A (`ATSRIOXa`): I=0 must NOT dirty R; I=1 must dirty R.
+        dirty = 0;
+        update_dirty_regs(&[0xA410_0000], &mut dirty);
+        assert_eq!(dirty, 0, "type A with R=0, I=0 must leave reg[0] clean");
+
+        update_dirty_regs(&[0xA410_1000], &mut dirty);
+        assert_eq!(dirty, 1 << 0, "type A with R=0, I=1 must dirty reg[0]");
+
+        // Type C1 (`C10D0Sx0`): op=1 (save) and op=2 (clear saved) leave reg[D] clean; op=0 restores reg[D].
+        dirty = 0;
+        update_dirty_regs(&[0xC100_0010], &mut dirty);
+        update_dirty_regs(&[0xC100_0020], &mut dirty);
+        update_dirty_regs(&[0xC100_0030], &mut dirty);
+        assert_eq!(dirty, 0, "C1 save/clear ops must not dirty reg[0]");
+
+        update_dirty_regs(&[0xC100_0000], &mut dirty);
+        assert_eq!(dirty, 1 << 0, "C1 restore must dirty reg[D=0]");
+
+        // Type C2 (`C2x0MMMM`): op=1/2/3 leave regs clean; op=0 dirties the 16-bit mask MMMM.
+        dirty = 0;
+        update_dirty_regs(&[0xC210_0001], &mut dirty);
+        update_dirty_regs(&[0xC220_0001], &mut dirty);
+        update_dirty_regs(&[0xC230_0001], &mut dirty);
+        assert_eq!(dirty, 0, "C2 save/clear ops must not dirty regs");
+
+        update_dirty_regs(&[0xC200_0005], &mut dirty);
+        assert_eq!(dirty, 0x0005, "C2 restore must dirty mask bits 0 and 2");
+
+        // Type C3 (`C3000XXx`): XX >= 0x80 writes static reg (no dirty); XX < 0x80 writes reg[x].
+        dirty = 0;
+        update_dirty_regs(&[0xC300_0800], &mut dirty);
+        assert_eq!(dirty, 0, "C3 write-to-static (0x80) must not dirty reg[0]");
+
+        update_dirty_regs(&[0xC300_0010], &mut dirty);
+        assert_eq!(
+            dirty,
+            1 << 0,
+            "C3 read-from-static (0x01) must dirty reg[0]"
+        );
+
+        // End-to-end check: a preceding `640F0000` (I=0) must NOT block relocating a following Type 0 R=0,
+        // whereas `C2000001` (restore reg[0]) and `C3000000` (load static 0 into reg[0]) MUST block it.
+        let old_fn = [
+            0xD100_43FF,
+            0x9000_0088,
+            0x5280_0021,
+            0x9100_4108,
+            0x5280_03C0,
+            0x3400_0040,
+            0xA8C1_7BFD,
+            0xD65F_03C0,
+        ];
+        let mut old_img = vec![0u8; 0x20];
+        old_img.extend_from_slice(&enc_words(&old_fn));
+        let mut new_img = vec![0u8; 0x40];
+        new_img.extend_from_slice(&enc_words(&old_fn));
+
+        let clean_after_type6 = "[Clean]\n640F0000 00000000 00000001\n04000000 00000030 52800780\n";
+        let rep = relocate_cheats(clean_after_type6, &old_img, &new_img, "DEAD0003");
+        assert_eq!(
+            rep.outcomes[1],
+            SiteOutcome::Relocated {
+                old_offset: 0x30,
+                new_offset: 0x50,
+            }
+        );
+
+        let dirty_after_c2 = "[DirtyC2]\nC2000001\n04000000 00000030 52800780\n";
+        let rep = relocate_cheats(dirty_after_c2, &old_img, &new_img, "DEAD0003");
+        assert_eq!(rep.outcomes[1], SiteOutcome::SkippedNonAddressForm);
+
+        let dirty_after_c3 = "[DirtyC3]\nC3000000\n04000000 00000030 52800780\n";
+        let rep = relocate_cheats(dirty_after_c3, &old_img, &new_img, "DEAD0003");
+        assert_eq!(rep.outcomes[1], SiteOutcome::SkippedNonAddressForm);
+        assert_eq!(
+            rep.unrelocatable_main, 1,
+            "Type 0 with dirty reg[0] still addresses Main and must be counted unrelocatable"
+        );
+    }
+
+    #[test]
+    fn addresses_main_flags_unrelocatable_main_opcodes_and_allows_heap_and_reg_deref() {
+        // Type 5: O=0/2 with M=0 address Main; O=1 (reg deref) and M=1 (Heap) do not.
+        assert!(addresses_main(&[0x580F_0000, 0x0000_0030]));
+        assert!(addresses_main(&[0x580F_2000, 0x0000_0030]));
+        assert!(!addresses_main(&[0x580F_1000, 0x0000_0010]));
+        assert!(!addresses_main(&[0x581F_0000, 0x0000_0030]));
+
+        // Type A: O in 3..=5 uses bits 4..7 as mem_type.
+        assert!(addresses_main(&[0xA41F_0300]));
+        assert!(addresses_main(&[0xA41F_0400, 0x0000_0030]));
+        assert!(addresses_main(&[0xA41F_0500, 0x0000_0030]));
+        assert!(!addresses_main(&[0xA41F_0410, 0x0000_0030])); // Heap
+        assert!(!addresses_main(&[0xA41F_0200, 0x0000_0030])); // [reg[R] + A]
+
+        // Type C0: O in 0..=1 uses bits 4..7 as mem_type.
+        assert!(addresses_main(&[0xC041_0000, 0x0000_0030]));
+        assert!(addresses_main(&[0xC041_0100]));
+        assert!(!addresses_main(&[0xC041_0010, 0x0000_0030])); // Heap
+        assert!(!addresses_main(&[0xC041_0400, 0x0000_0001])); // static value
+    }
+}

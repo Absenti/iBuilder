@@ -244,7 +244,8 @@ OUT['frag'] = [unit_case() for _ in range(N(260))]
 # ---------------------------------------------------------------------------------------------- typed-output entry point (fs_uint, typed_ops) and the pixel shader's side libraries
 # Own random stream (the categories after this one keep their inputs): frag_msl's shaders with random colour members (float / uint / int / half of each width, index(0), a
 # colour past 7, members without an attribute), extra parameters (an attachment read refuses the logic operation, buffers 29 and 30 taken), an entry point of another return type
-# or no output struct. Each case: fs_uint, typed_ops, the source post.rs writes (shared body + main0_u + main0_d), its unit and fold, and ps_libraries as shader_device runs it.
+# or no output struct. Each case: fs_uint, typed_ops, the source post.rs writes (shared body + main0_u), its unit and fold, and ps_libraries as shader_device runs it.
+# nxnative 34a7b06 (c25a8670): dual-source blending is part of main0_u (typed_ops' 'dual'); the case's `dual` draw is kept so that the inputs stay those of the earlier fixture.
 _ps_src = open(E + '/dm/gfx/tools/dmsh_build.py').read()
 class _SourceMTL:   # shader_device._source_mode: the unit goes under every cut name
     def compile(self, t, msl, lib): open(lib, 'w').write(open(msl).read())
@@ -253,6 +254,7 @@ class _SourceMTL:   # shader_device._source_mode: the unit goes under every cut 
 _PS = {'re': re, 'os': os, 'subprocess': __import__('subprocess'), 'dmsh_side': S, 'dmsh_fetch': F, 'MTL': _SourceMTL(), 'TARGETS': {'ios'}, 'out': None,
        'SIDE_STATS': collections.Counter(), 'BF_STATS': collections.Counter()}
 exec(_ps_src[_ps_src.index('def ps_libraries'):_ps_src.index('pc_of, loc, RT_KEYS')], _PS)
+_PS['stage_dir'] = lambda t: _PS['out'] if t == 'mac' else _PS['IOSOUT'] or ''   # nxnative a886c5a1 (see _libns below): no scratch folder here
 def ps_libraries_source(key, full, binds, om):
     d = tempfile.mkdtemp(dir=TMP); _PS.update(IOSOUT=d, w=d, BF_WANT={key} if om else set())
     plain = os.path.join(d, 'plain.metal'); open(plain, 'w').write(full)
@@ -279,16 +281,17 @@ def typed_msl(r):
     if r.random() < 0.05: msl = msl.replace('fragment main0_out main0(', 'fragment float4 main0(', 1)
     if r.random() < 0.03: msl = msl.replace('struct main0_out\n', 'struct main0_res\n', 1)
     return msl
-def typed_case(r):
-    msl = typed_msl(r); om, dual = r.random() < 0.3, r.random() < 0.3
+def typed_case(r, msl=None):
+    msl = msl or typed_msl(r); om, dual = r.random() < 0.3, r.random() < 0.3
     saved_rnd = globals()['rnd']; globals()['rnd'] = r
     try: b = binds_for(msl)
     finally: globals()['rnd'] = saved_rnd
-    fu = EN.fs_uint(msl); fd = EN.fs_dual(msl) if dual else None
-    shared = S.shared_body(msl) if fu or fd else None
-    full = shared + (fu or '') + (fd or '') if shared else msl
+    fu = EN.fs_uint(msl)
+    shared = S.shared_body(msl) if fu else None
+    full = shared + fu if shared and fu else msl
     src, info = S.unit(full)
-    ST['typed'] += fu is not None; ST['typed alpha'] += bool(fu and EN.typed_ops(fu)['alpha']); ST['typed logic'] += bool(fu and EN.typed_ops(fu)['logic'])
+    ST['typed'] += fu is not None; ST['typed alpha'] += bool(fu and EN.typed_ops(fu)['alpha']); ST['typed logic'] += bool(fu and EN.typed_ops(fu)['logic']); ST['typed dual'] += bool(fu and EN.typed_ops(fu)['dual'])
+    ST['typed depth'] += bool(fu and EN.typed_ops(fu).get('depth'))
     return {'msl': msl, 'binds': b, 'om_only_ok': om, 'dual': dual, 'fu': dj(fu), 'ops': dj(EN.typed_ops(fu) if fu else None), 'full': dj(full),
             'unit': dj([src, info]), 'fold': attempt(lambda: F.fold(src or full, b, om_only_ok=om)), 'pslib': attempt(ps_libraries_source, 'k0', full, b, om)}
 _trnd = random.Random(20261123)
@@ -383,6 +386,7 @@ _gs_ns = {'re': re, 'subprocess': None, 'SPIRV_CROSS': 'spirv-cross'}
 exec(src[src.index('def gs_slice'):src.index('SG_OPS = ')], _gs_ns)
 def py_gs_slice(glsl):
     _gs_ns['subprocess'] = types.SimpleNamespace(run=lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=glsl, stderr=''))
+    _gs_ns['dmsh_pch'] = types.SimpleNamespace(spawn_run=_gs_ns['subprocess'].run)   # nxnative 442acc37: spirv-cross through dmsh_pch.spawn_run
     return _gs_ns['gs_slice']('x.spv')
 def gs_glsl():
     nin, nout = rnd.randrange(1, 4), rnd.randrange(1, 4)
@@ -598,6 +602,8 @@ class _SrcMTL:
 _LIBDIR = os.path.join(TMP, '_vlib_ios'); _W = os.path.join(TMP, '_vlib_w')
 _libns = {'os': os, 're': re, 'subprocess': __import__('subprocess'), 'collections': collections, 'dmsh_pull': P, 'dmsh_vin': V, 'dmsh_side': S, 'MTL': _SrcMTL(), 'out': os.path.join(TMP, '_vlib_mac'), 'IOSOUT': _LIBDIR,
           'w': _W, 'TARGETS': {'ios'}, 'PULL_STATS': collections.Counter(), 'VIN_STATS': collections.Counter()}
+# nxnative a886c5a1: vs_libraries writes through stage_dir(label) (the exFAT-safe scratch folder, else label_dir); here no scratch folder, so the output folders themselves
+_libns['stage_dir'] = lambda t: _libns['out'] if t == 'mac' else _libns['IOSOUT'] or ''
 exec(compile(_ast.fix_missing_locations(_ast.Module(body=list(_libs.values()), type_ignores=[])), 'dmsh_build.py', 'exec'), _libns)
 def vs_libraries_case(full, pulling):
     for d in (_LIBDIR, _W, _libns['out']): _shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
@@ -674,5 +680,146 @@ def vsentries_case():   # vs_entries on a vs_unit case's source with an entry po
     n = len(m) if VR.random() < 0.5 else VR.randrange(len(m) // 2, len(m) + 1)
     return {'case': i, 'tail': tail, 'len': n, 'expect': _verr(lambda: {k: [v['ret'], v['params'], v['start'], v['body'], v['end']] for k, v in S.vs_entries(m[:n]).items()})}
 OUT['vsentries'] = [vsentries_case() for _ in range(N(60))]
+# ---------------------------------------------------------------------------------------------- nxnative 34a7b06: image pools (2fc4e70a) in the reflection, appended with their own stream
+# A pool member of an image handle traced to no slot (<stage>_i..._cb0_40000000[_fmt], read-only or writable) is KIND_IMG_POOL; a texture pool stays KIND_TEX_POOL, a sampler one SAMP_POOL
+IR = random.Random(20261129)
+def img_pool_case():
+    stage = IR.choice(['ps', 'cs', 'vs'])
+    p = {'ps': 'fp', 'vs': 'vp', 'cs': 'cs'}[stage]
+    ms, pools = [], ''
+    for i in range(IR.randrange(1, 4)):
+        pn = IR.choice([f'{p}_i_cb0_40000000', f'{p}_i3d_cb0_40000000_', f'{p}_i2d_cb0_40000000_rgba8', f'{p}_t_cb0_40000000', f'{p}_s_cb0_40000000', f'{p}_ib_cb0_40000000']) + ('' if i == 0 else f'{i}' * (IR.random() < 0.2))
+        el = 'sampler' if '_s_' in pn else IR.choice(['texture2d<float, access::read_write>', 'texture3d<float, access::write>', 'texture2d<float>', 'texture_buffer<uint, access::read>'])
+        if any(pn == n for _, n in ms): continue
+        ms.append((f'constant spvPool_{pn}*', pn)); pools += f'struct spvPool_{pn}\n{{\n    uint n;\n    ulong seen;\n    array<{el}, 1> e;\n}};\n\n'
+    if IR.random() < 0.5: ms.append(('device _9*', f'{p}_s0'))
+    lines = [f'    {ty} {nm} [[id({i})]];' for i, (ty, nm) in enumerate(ms)]
+    msl = pools + 'struct spvDescriptorSetBuffer0\n{\n' + '\n'.join(lines) + '\n};\n\nkernel void main0()\n{\n}\n'
+    res = {'cbufs': [], 'sbufs': [{'binding': 0, 'slot': 0, 'cb_slot': 0, 'cb_offset': 0x110 // 4, 'flags': IR.choice([0, 1])}], 'textures': [], 'images': [], 'notes': []}
+    ex = attempt(R.reflect, 'k', stage, msl, res)
+    ST['img pool reflect ' + ('ok' if 'ok' in ex else 'err')] += 1
+    for b in attempt.raw or []: KINDS.add(b['kind'])
+    return {'stage': stage, 'msl': msl, 'res': res, 'expect': ex}
+OUT['reflect'] += [img_pool_case() for _ in range(N(80))]
+# ---------------------------------------------------------------------------------------------- nxnative 2b67b381 (NX2Apple v1.5.3), appended with their own streams (the cases above keep their inputs)
+# 1. reflect: the sources pool_arrays makes (row-fetch pools `_cb0_40000001`: spvPoolRows_ / spvPoolBuffers_ and the wrapper; an image pool's texture atomics, which make its entry
+#    atomic + rw, a second ordinary image pool keeping its own usage; an unbalanced pool index), the texture query member (KIND_TEX_QUERY)
+QR = random.Random(20261202)
+def pool_src(r):
+    p = r.choice(['fp', 'cs', 'vp'])
+    mem, body, aid = [], [], 0
+    pools = r.sample([(f'{p}_t_cb0_40000001', 'texture2d<float>', 4096), (f'{p}_t2d_cb0_40000001_x', 'texture2d<uint>', 4096), (f'{p}_i_cb0_40000000', 'texture2d<uint, access::read_write>', 1048576),
+                      (f'{p}_i2d_cb0_40000000_r32', 'texture2d<uint, access::read_write>', 1048576), (f'{p}_i_cb0_40000000_b', 'texture2d<float, access::write>', 1048576),
+                      (f'{p}_t_cb0_40000000', 'texture2d<float>', 1048576), (f'{p}_tb_cb0_40000000', 'texture_buffer<uint, access::read_write>', 1048576)], r.randrange(1, 4))
+    for nm, ty, n in pools:
+        mem.append(f'    array<{ty}, {n}> {nm} [[id({aid})]];'); aid += n
+        for _ in range(r.randrange(1, 4)):
+            idx = r.choice(['_5', 'uint(_6)', '(_7 + 1)', 'a[_5]'])
+            if nm.endswith(('_40000001', '_40000001_x')): body.append(r.choice([f'    float4 _9 = spvDescriptorSet0.{nm}[{idx}].read(uint2(_3, _4), 0);', f'    float4 _9 = spvDescriptorSet0.{nm}[{idx}].read(uint2(_3, _4), uint(_2));']))
+            elif 'texture_buffer' in ty: body.append(r.choice([f'    uint4 _9 = spvDescriptorSet0.{nm}[{idx}].read(uint(_4));', f'    spvDescriptorSet0.{nm}[{idx}].atomic_fetch_add(uint(_3), 1u);']))
+            elif 'access' in ty: body.append(r.choice([f'    uint4 _9 = spvDescriptorSet0.{nm}[{idx}].read(uint2(0));', f'    uint _8 = spvDescriptorSet0.{nm}[{idx}].atomic_fetch_add(uint2(_3, _4), 1u).x;',
+                                                     f'    spvDescriptorSet0.{nm}[{idx}].atomic_store(uint2(0), uint4(2u));', f'    spvDescriptorSet0.{nm}[{idx}].write(uint4(1u), uint2(0));']))
+            else: body.append(f'    float4 _9 = spvDescriptorSet0.{nm}[{idx}].sample(s, float2(0.5));')
+    if r.random() < 0.3: mem.insert(r.randrange(0, len(mem) + 1), f'    constant uint* {abi.TEX_QUERY_MEMBER} [[id({aid})]];'); aid += 1
+    if r.random() < 0.3: mem.append(f'    device _9* {p}_s0 [[id({aid})]];')
+    head = r.choice(['fragment main0_out main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])', 'kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])'])
+    src = 'struct spvDescriptorSetBuffer0\n{\n' + '\n'.join(mem) + '\n};\n\nstruct main0_out\n{\n    float4 c [[color(0)]];\n};\n\n' + head + '\n{\n' + '\n'.join(body) + '\n}\n'
+    stage = {'fp': 'ps', 'cs': 'cs', 'vp': 'vs'}[p]
+    try: msl = R.pool_arrays(src)
+    except ValueError: msl = src
+    k = r.random()
+    if k < 0.08:   # an unbalanced index (the source cut inside a pool access): an error only when an image pool's accesses are looked at up to it
+        cut = [m.end() for m in re.finditer(r'_i\w*_cb0_40000000\w*->e\[0\]\)\[', msl)]
+        if cut: msl = '// .atomic_\n' + msl[:r.choice(cut) + 3]
+    elif k < 0.12: msl = msl.replace('(&spvDescriptorSet0.', '(&xspvDescriptorSet0_', 1)
+    elif k < 0.16: msl += '\nvoid f() { x.atomic_fetch_or(1u); }\n'
+    return stage, msl
+def pool_reflect_case():
+    stage, msl = pool_src(QR)
+    res = {'cbufs': [], 'sbufs': [{'binding': 0, 'slot': 0, 'cb_slot': 0, 'cb_offset': 0x110 // 4, 'flags': QR.choice([0, 1])}], 'textures': [], 'images': [], 'notes': []}
+    ex = attempt(R.reflect, 'k', stage, msl, res)
+    ST['v153 reflect ' + ('ok' if 'ok' in ex else 'err')] += 1
+    for b in attempt.raw or []:
+        KINDS.add(b['kind']); ST['v153 fetch1d'] += bool(b.get('fetch1d')) and b['kind'] == abi.KIND_TEX_POOL; ST['v153 img pool atomic'] += b['kind'] == abi.KIND_IMG_POOL and bool(b.get('atomic'))
+    return {'stage': stage, 'msl': msl, 'res': res, 'expect': ex}
+OUT['reflect'] += [pool_reflect_case() for _ in range(N(160))]
+# 2. fold: screen-space UVs the static proof cannot follow (_screen_uv_vars: gl_FragCoord.x and .y through emulated products, fma, clamps, a reciprocal of an interpolated .w, nested
+#    blocks, bool tests skipped) become 'tiled' calls; one call per (texture register, share key) for every site; proj / frag_pos / tiled take the 32 function constants before plain
+#    varyings; up to NFB (8) outputs
+FR = random.Random(20261203)
+def screen_frag_msl(r):
+    nt = r.choice([1, 2, 3, 5, 8, 20, 34, 40])
+    tex = ''.join(f'    texture2d<float> fp_t_cb2_{20 + i} [[id({i})]];\n    sampler fp_t_cb2_{20 + i}Smplr [[id({100 + i})]];\n' for i in range(nt))
+    ncol = r.choice([1, 2, 4, 5, 8, 8, 9])
+    cols = ''.join(f'\n    float4 m_{3 + i} [[color({i})]];' for i in range(ncol))
+    ins = '\n    float4 m_9 [[user(locn1)]];\n    float4 m_10 [[user(locn2)]];'
+    body = ['    main0_out out = {};']
+    if r.random() < 0.3: body.append('    bool _900 = gl_FragCoord.x > 3.0;')
+    n, uvs = 1000, []
+    def v():
+        nonlocal n; n += 1; return f'_{n}'
+    for i in range(nt):
+        kind = r.choice(['varying', 'varying', 'varying', 'fc_rtz', 'fc_fma', 'fc_xy', 'fc_one', 'w_div', 'w_copy', 'w_scaled', 'nested', 'reassign', 'proj', 'frag', 'reuse', 'other'])
+        if kind == 'reuse' and uvs: uvs.append(r.choice(uvs)); continue
+        ux, uy, uv = v(), v(), v()
+        if kind in ('varying', 'reuse'): body += [f'    float {ux} = in.m_9.x;', f'    float {uy} = in.m_9.y;']
+        elif kind == 'fc_rtz':
+            a, b = v(), v()
+            body += [f'    float {a} = gl_FragCoord.x;', f'    float {b} = gl_FragCoord.y;', f'    float {ux} = dm_rtz_mul({a}, (*spvDescriptorSet0.fp_c4)._m0[1].x);', f'    float {uy} = dm_ftz(dm_rtz_mul({b}, 0.5));']
+        elif kind == 'fc_fma': body += [f'    float {ux} = fma(gl_FragCoord.x, 0.25, (*spvDescriptorSet0.fp_c4)._m0[0].z);', f'    float {uy} = clamp(gl_FragCoord.y * 0.25, 0.0, 1.0);']
+        elif kind == 'fc_one': body += [f'    float {ux} = gl_FragCoord.x * 0.5;', f'    float {uy} = gl_FragCoord.x * 0.25;']
+        elif kind in ('w_div', 'w_copy', 'w_scaled'):
+            w = v(); body.append(f'    float {w} = in.m_10.w;')
+            if kind == 'w_copy': w2 = v(); body.append(f'    float {w2} = {w};'); w = w2
+            if kind == 'w_scaled': w2 = v(); body.append(f'    float {w2} = {w} * 2.0;'); w = w2
+            body += [f'    float {ux} = in.m_10.x / {w};', f'    float {uy} = in.m_10.y / {w};']
+        elif kind == 'nested':
+            body += [f'    float {ux} = in.m_9.x;', f'    float {uy} = in.m_9.y;', '    if (in.m_9.z > 0.5)', '    {', f'        {ux} = gl_FragCoord.x * 2.0;', f'        {uy} = gl_FragCoord.y * 2.0;', '    }']
+        elif kind == 'reassign': body += [f'    float {ux} = gl_FragCoord.x;', f'    float {uy} = gl_FragCoord.y;', f'    {ux} = in.m_9.x;']
+        elif kind == 'proj':
+            w = v(); body += [f'    float {w} = in.m_9.w;', f'    float {ux} = in.m_9.x / {w};', f'    float {uy} = in.m_9.y / {w};']
+        elif kind == 'frag':
+            a, b = v(), v(); body += [f'    float {a} = gl_FragCoord.x;', f'    float {ux} = {a} * (*spvDescriptorSet0.fp_c4)._m0[1].x;', f'    float {b} = gl_FragCoord.y;', f'    float {uy} = (*spvDescriptorSet0.fp_c4)._m0[1].y * {b};']
+        else: body += [f'    float {ux} = in.m_9.x * 2.0;', f'    float {uy} = in.m_9.y;']
+        if kind == 'fc_xy' : body += [f'    float2 {uv} = gl_FragCoord.xy * 0.5;']
+        else: body.append(f'    float2 {uv} = float2({ux}, {uy});')
+        uvs.append(uv)
+    for i in range(nt):
+        t = f'fp_t_cb2_{20 + i}'
+        for _ in range(r.choice([1, 1, 1, 2])):
+            uv = r.choice(uvs) if r.random() < 0.3 else uvs[min(i, len(uvs) - 1)]
+            body.append(f'    float4 {v()} = spvDescriptorSet0.{t}.sample(spvDescriptorSet0.{t}Smplr, select({uv}, float2(0.0), isnan({uv})));')
+        if r.random() < 0.05: body.append(f'    float4 {v()} = spvDescriptorSet0.{t}.read(uint2(0));')
+    for i in range(ncol): body.append(f'    out.m_{3 + i} = float4(1.0);')
+    body.append('    return out;')
+    return ('#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing namespace metal;\n\nstruct main0_out\n{' + cols + '\n};\n\nstruct main0_in\n{' + ins + '\n};\n\n'
+            'struct spvDescriptorSetBuffer0\n{\n' + tex + '    constant _16* fp_c4 [[id(200)]];\n};\n\n'
+            'fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], float4 gl_FragCoord [[position]])\n{\n' + '\n'.join(body) + '\n}\n')
+def screen_unit_case():
+    msl = screen_frag_msl(FR)
+    if FR.random() < 0.3: msl = S.shared_body(msl) or msl
+    src, info = S.unit(msl)
+    b = [{'msl_name': m.group(1), 'msl_type': 'texture2d<float>', 'arg_id': i, 'kind': FR.choice(['tex'] * 8 + ['img']), 'reg': FR.choice([i] * 6 + [i // 2, None])}
+         for i, m in enumerate(re.finditer(r'texture2d<float> (\w+) \[\[id\(\d+\)\]\];', msl))]
+    om = FR.random() < 0.25
+    folded = attempt(lambda: F.fold(src or msl, b, om_only_ok=om))
+    if attempt.raw and attempt.raw[0] is not None:
+        ST['v153 fold ok'] += 1; cs = attempt.raw[1]['calls']
+        ST['v153 fold tiled'] += sum('tiled' in c for c in cs); ST['v153 fold 32 calls'] += len(cs) == 32; ST['v153 fold mixed'] += bool(attempt.raw[1]['mixed_regs'])
+    elif attempt.raw: ST['v153 fold refused'] += 1
+    return {'msl': msl, 'binds': b, 'om_only_ok': om, 'unit': dj([src, info]), 'fold': folded,
+            'shared': dj(S.shared_body(msl)), 'entries': attempt(lambda: [[e['attr'], e['ret'], e['name'], e['params'], e['decl'], e['args']] for e in S.entries(msl)])}
+OUT['frag'] += [screen_unit_case() for _ in range(N(200))]
+# 3. typed outputs: a depth output gated by dm_wd (TYPED_DEPTH_FC, typed_ops' 'depth'), also with no colour at all (fs_uint makes main0_u for a depth-only struct)
+DR = random.Random(20261204)
+def typed_depth_msl(r):
+    msl = typed_msl(r)
+    mem = [f'    float gl_FragDepth [[depth({r.choice(["any", "any", "greater", "less"])})]];']
+    for i in range(r.choice([0, 0, 1, 2])): mem.insert(r.randrange(0, len(mem) + 1), f'    {r.choice(["float4", "uint4", "float"])} m_{3 + i} [[color({i})]];')
+    if r.random() < 0.2: mem.append('    uint gl_SampleMask [[sample_mask]];')
+    if r.random() < 0.1: mem.append('    float gl_FragDepth2 [[depth(unknown)]];')
+    msl = re.sub(r'struct main0_out\n\{.*?\n\};', lambda _: 'struct main0_out\n{\n' + '\n'.join(mem) + '\n};', msl, count=1, flags=re.S)
+    return msl.replace('    return out;\n}', '    out.gl_FragDepth = 0.5;\n    return out;\n}', 1)
+OUT['typed'] += [typed_case(DR, typed_depth_msl(DR)) for _ in range(N(120))]
 json.dump(OUT, sys.stdout, separators=(',', ':'))
 print(json.dumps({'cases': {k: len(v) for k, v in OUT.items()}, 'exercised': dict(ST), 'binding kinds': sorted(KINDS)}), file=sys.stderr)

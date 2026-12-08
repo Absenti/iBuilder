@@ -1,0 +1,24 @@
+{
+ "dlc": [],
+ "files": {
+  "pkg/cs_data.bin": "143d562db166e0c4a608f5130bcb17c88664fb9dd5339b513c26bfd421198410",
+  "pkg/ps_data.bin": "54ef5d62301bb5783e550a7bb74dd7be2c78ce925a8b0b5ef322b6a7762503dc",
+  "pkg/ps_main.bin": "21b1f2e1427163446499da84c724a30ddbacaaa435e4413cdbbe133d7a82201e",
+  "pkg/vs_data.bin": "f0ce7c34803933e7932e933470870609e880ea846c32b5a6b7c01e831a4b3787",
+  "tables/geo_pairs.tsv": "b4989992f12bee31a87641cb7a67c9b8797eac2416099e04537fed339ccdb5ff",
+  "tables/mesh_pairs.tsv": "83289a9d391fc2b28868ab508dd2a0349a3a4a3243df99d9f4c522d4b4159598",
+  "tables/pso_pairs.tsv": "f7ff7877621c87f2aad2cfbdd8d307f55c6b02161dd3e80adb19a3eb2f668d57",
+  "tables/shader_facts.tsv": "fa95a3f6044b9b8585722ce4696f8ffc280ee847cfc9e70d809fbddb4d3f65fe",
+  "tables/shader_map.tsv": "f5de4bbb3df21671e969aa52c2905e8cd8f6810e51e07e368858ff5f2a339f09",
+  "tables/shader_pairs.tsv": "15f511332f7e3c66326d42898ce8ecdd2cd20d61a8a2fbb0ffed2c754ec7102b"
+ },
+ "log": [
+  "[RED] /Data/badoff.emz: invalid EMZ stream offset 0x4 (its shaders are left out)",
+  "[RED] /Data/cut.hspk#NSGZ@0x10: compressed data runs past the package (its shaders are left out)",
+  "[RED] /Data/trail.sarc/t.zs: incomplete or trailing data in a nested zstd frame (its shaders are left out)",
+  "[RED] 3 file(s) could not be read, their shaders are left out (first: /Data/badoff.emz: invalid EMZ stream offset 0x4)",
+  "shaders: 13 (compute 2, pixel 6, vertex 5); sources data 12, main 1; compute shader answers 2 rows; variation pairs 5"
+ ],
+ "shaders": 13,
+ "updates": []
+}

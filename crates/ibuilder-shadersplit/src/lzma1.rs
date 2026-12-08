@@ -120,6 +120,23 @@ impl LenDec {
     }
 }
 
+/// Decode standard 5-byte LZMA1 properties (`[prop_byte, dict_size_le32]`) and decompress up to `max_length`.
+pub fn decompress_props(props: &[u8], data: &[u8], max_length: usize) -> Result<Decoded, String> {
+    if props.len() < 5 {
+        return Err("LZMAError: truncated properties".into());
+    }
+    let pb_lp_lc = props[0] as u32;
+    if pb_lp_lc >= 9 * 5 * 5 {
+        return Err("LZMAError: invalid properties byte".into());
+    }
+    let lc = pb_lp_lc % 9;
+    let rem = pb_lp_lc / 9;
+    let lp = rem % 5;
+    let pb = rem / 5;
+    let dict_size = u32::from_le_bytes([props[1], props[2], props[3], props[4]]);
+    decompress_raw(data, lc, lp, pb, dict_size, max_length)
+}
+
 /// One `decompress(data, max_length)` call on a fresh decoder. `Err` is the `LZMAError` text.
 pub fn decompress_raw(
     data: &[u8],

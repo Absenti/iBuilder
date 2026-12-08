@@ -7,7 +7,8 @@ use crate::log::Log;
 use crate::memory::MemSource;
 use crate::thermal::{Clock, ThermalGate};
 use crate::util::MIB;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 struct State {
     active: usize,
@@ -20,6 +21,7 @@ pub struct ShaderMemoryGate {
     thermal: Option<Arc<ThermalGate>>,
     clock: Arc<dyn Clock>,
     st: Mutex<State>,
+    cv: Condvar,
 }
 
 impl ShaderMemoryGate {
@@ -32,7 +34,7 @@ impl ShaderMemoryGate {
         mem: Arc<dyn MemSource>,
         log: Arc<dyn Log>,
         thermal: Option<Arc<ThermalGate>>,
-        clock: Arc<dyn Clock>,
+        #[allow(dead_code)] clock: Arc<dyn Clock>,
     ) -> ShaderMemoryGate {
         ShaderMemoryGate {
             mem,
@@ -43,6 +45,7 @@ impl ShaderMemoryGate {
                 active: 0,
                 waits: 0,
             }),
+            cv: Condvar::new(),
         }
     }
 
@@ -62,32 +65,59 @@ impl ShaderMemoryGate {
 
     /// Run `f` when the gate lets it through (the Python `wrap(fn)(*args)`).
     pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
-        let mut waited = 0.0f64;
         if let Some(t) = &self.thermal {
-            t.wait(2, "stage 3");
+            // In gentle mode, pause at serious heat (state >= 2) to stay cool in the background.
+            // Otherwise only CRITICAL heat stops new work, governor or not.
+            // Parallelism throttling is handled by `adaptive_parallel_cap()` below without per-call sleeps.
+            t.wait(if t.gentle() { 2 } else { 3 }, "stage 3");
         }
+        let t0 = Instant::now();
+        let mut waited_polls = 0.0f64;
+        let mut noted_wait = false;
         loop {
             // what the app is asked (the memory, a syscall; the thermal cap) is read before the lock, and its log is written after it: the other workers never wait behind them (review r3 §5.4)
             let left = self.left();
-            let cap = self.thermal.as_ref().and_then(|t| t.parallel_cap());
+            let cap = self
+                .thermal
+                .as_ref()
+                .and_then(|t| t.adaptive_parallel_cap());
             let mut say = None;
             {
                 let mut st = self.st.lock().unwrap();
                 let capped = cap.map(|c| st.active >= c).unwrap_or(false);
                 // a pause or cancel (`stop`) lets the job through at once: the build is winding down, and waiting for memory or for the other jobs would only delay it
                 let stopping = crate::stop::requested() != crate::stop::NONE;
+                let elapsed = if self.clock.is_real() {
+                    t0.elapsed().as_secs_f64()
+                } else {
+                    waited_polls
+                };
                 if st.active == 0
                     || stopping
-                    || (!capped && (left == 0 || left >= Self::LOW || waited >= Self::MAX_WAIT_S))
+                    || (!capped && (left == 0 || left >= Self::LOW || elapsed >= Self::MAX_WAIT_S))
                 {
                     st.active += 1;
                     break;
                 }
-                if waited == 0.0 && !capped {
+                if !noted_wait && !capped {
+                    noted_wait = true;
                     st.waits += 1;
                     if matches!(st.waits, 1 | 10 | 100 | 1000) {
                         say = Some(st.waits);
                     }
+                }
+                if say.is_none() {
+                    if self.clock.is_real() {
+                        let (_guard, _) = self
+                            .cv
+                            .wait_timeout(st, Duration::from_millis(250))
+                            .unwrap();
+                    } else {
+                        drop(st);
+                        self.clock.sleep(0.25);
+                        waited_polls += 0.25;
+                    }
+                    continue;
                 }
             }
             if let Some(waits) = say {
@@ -96,13 +126,12 @@ impl ShaderMemoryGate {
                     left / MIB
                 ));
             }
-            self.clock.sleep(0.25);
-            waited += 0.25;
         }
         struct Done<'a>(&'a ShaderMemoryGate);
         impl Drop for Done<'_> {
             fn drop(&mut self) {
                 self.0.st.lock().unwrap().active -= 1;
+                self.0.cv.notify_all();
             }
         }
         let _done = Done(self);
@@ -236,6 +265,122 @@ mod tests {
             0,
             "calls made under the gate's lock"
         );
+        assert_eq!(gate.active(), 0);
+    }
+
+    /// Adaptive thermal pacing (`IBUILDER_ADAPTIVE_THERMAL`, off by default) is read from the BUILD's environment, and its sleep happens before the job takes its slot: a job that sleeps
+    /// for a warm phone must not count as running (it held a place under the cap, and the memory gate's "one always runs").
+    #[test]
+    fn adaptive_pacing_reads_the_builds_env_and_sleeps_without_a_slot() {
+        use crate::env::{Env, MapEnv};
+        let dir = crate::testutil::TempDir::new("gate-pacing");
+        let file = dir.join("gameapp.thermal");
+        std::fs::write(&file, "1 0\n").unwrap(); // fair: a pacing of 0.05 s
+
+        struct SlotClock {
+            gate: OnceLock<Weak<ShaderMemoryGate>>,
+            /// (seconds, jobs running at the time) of each sleep
+            sleeps: Mutex<Vec<(f64, usize)>>,
+        }
+        impl Clock for SlotClock {
+            fn now(&self) -> f64 {
+                0.0
+            }
+            fn sleep(&self, secs: f64) {
+                let active = self
+                    .gate
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .map_or(usize::MAX, |g| g.active());
+                self.sleeps.lock().unwrap().push((secs, active));
+            }
+        }
+        let build = |env: Arc<MapEnv>| {
+            let clock = Arc::new(SlotClock {
+                gate: OnceLock::new(),
+                sleeps: Mutex::new(Vec::new()),
+            });
+            let thermal = Arc::new(ThermalGate::new(
+                &file,
+                Arc::new(crate::log::NullLog),
+                clock.clone(),
+            ));
+            thermal.set_env(env as Arc<dyn Env>);
+            let gate = Arc::new(ShaderMemoryGate::new(
+                Arc::new(crate::memory::FakeMem::new(0)),
+                Arc::new(crate::log::NullLog),
+                Some(thermal),
+                clock.clone(),
+            ));
+            let _ = clock.gate.set(Arc::downgrade(&gate));
+            (gate, clock)
+        };
+
+        // off: no pacing at all (and the process's own environment is not asked)
+        let (gate, clock) = build(Arc::new(MapEnv::new()));
+        assert_eq!(gate.run(|| 1), 1);
+        assert!(clock.sleeps.lock().unwrap().is_empty());
+
+        // on in the build's env: no per-call sleep is injected (throttling uses adaptive_parallel_cap)
+        let env = Arc::new(MapEnv::new());
+        env.set("IBUILDER_ADAPTIVE_THERMAL", "1");
+        let (gate, clock) = build(env);
+        assert_eq!(gate.run(|| 2), 2);
+        let sleeps = clock.sleeps.lock().unwrap().clone();
+        assert!(sleeps.is_empty(), "no per-call sleep: {sleeps:?}");
+        assert_eq!(gate.active(), 0);
+    }
+
+    #[test]
+    fn rapid_notify_all_wakeups_do_not_open_gate_early() {
+        use std::sync::atomic::AtomicBool;
+
+        let gate = Arc::new(ShaderMemoryGate::new(
+            Arc::new(crate::memory::FakeMem::new(1)),
+            Arc::new(crate::log::NullLog),
+            None,
+            crate::thermal::RealClock::new(),
+        ));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let second_entered = Arc::new(AtomicBool::new(false));
+
+        std::thread::scope(|s| {
+            let g1 = &gate;
+            s.spawn(move || {
+                g1.run(|| {
+                    started_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                });
+            });
+            started_rx.recv().unwrap();
+
+            let g2 = &gate;
+            let entered = &second_entered;
+            let h2 = s.spawn(move || {
+                g2.run(|| {
+                    entered.store(true, Ordering::SeqCst);
+                });
+            });
+
+            // Wait until second thread is waiting, then send 50 rapid notify_all() wakeups.
+            while gate.waits() == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for _ in 0..50 {
+                gate.cv.notify_all();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                !second_entered.load(Ordering::SeqCst),
+                "rapid notify_all() wakeups must not advance elapsed time and open the gate early"
+            );
+            assert_eq!(gate.active(), 1);
+
+            release_tx.send(()).unwrap();
+            h2.join().unwrap();
+        });
+        assert!(second_entered.load(Ordering::SeqCst));
         assert_eq!(gate.active(), 0);
     }
 }

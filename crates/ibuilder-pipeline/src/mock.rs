@@ -194,11 +194,16 @@ pub struct MockShaders {
     /// what `split_probe` answers, and how often it was asked
     pub probe: Option<String>,
     pub probes: AtomicUsize,
+    /// the shader chain the backend says it builds (None: it does not say, as before)
+    pub chain: Option<String>,
 }
 
 impl ShaderBackend for MockShaders {
     fn split_version(&self) -> String {
         "mocksplit001".into()
+    }
+    fn shader_chain(&self) -> Option<String> {
+        self.chain.clone()
     }
     fn split_revisions(&self) -> Option<crate::adapters::SplitRevisions> {
         self.revisions.clone()
@@ -289,6 +294,8 @@ pub fn mock_tools() -> ShaderTools {
         xlate: t.clone(),
         spirv_cross: t,
         glslang: None,
+        xlate_mem: None,
+        spirv_cross_mem: None,
     }
 }
 
@@ -344,6 +351,7 @@ impl LauncherBase for MockLauncher {
 pub fn mock_adapters(title_id: &str) -> Adapters {
     Adapters {
         nup: None,
+        nsp: None,
         profile: Arc::new(MockProfile::new(title_id, "main subsdk0 sdk")),
         rewriter: Arc::new(MockRewriter::default()),
         shaders: Some(Arc::new(MockShaders {
@@ -356,5 +364,6 @@ pub fn mock_adapters(title_id: &str) -> Adapters {
         boot: Some(Arc::new(MockBoot::default())),
         launcher: Some(Arc::new(MockLauncher)),
         mods: None,
+        oodle: None,
     }
 }

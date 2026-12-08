@@ -756,6 +756,20 @@ fn a_no_base_container_takes_its_standalone_update_as_the_game_and_a_two_program
     let mut w = BTreeMap::new();
     w.insert("one.bin".to_string(), b"program zero".to_vec());
     check_image(&out3.join("romfs_programs/0.img"), &w);
+    // again with no free space: the space check counts on both images being kept, so neither is unpacked again (the other program's image was
+    // deleted after that check, then unpacked once more: a full re-extraction that can run out of space)
+    let packed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let p2 = packed.clone();
+    let mut full = opts_with(2);
+    full.say = Some(Arc::new(move |l| p2.lock().unwrap().push(l.to_string())));
+    full.free_bytes = Some(Arc::new(|_| Some(0)));
+    extract_application(&nup3, &out3, None, None, None, None, &full).unwrap();
+    let lines = packed.lock().unwrap().clone();
+    assert!(
+        !lines.iter().any(|l| l.starts_with("packing ")),
+        "nothing is unpacked again: {lines:?}"
+    );
+    check_image(&out3.join("romfs_programs/0.img"), &w);
     // --program 0 packs the other one
     let out4 = d.join("e4");
     assert_eq!(
@@ -1678,5 +1692,156 @@ fn an_exefs_folder_is_replaced_by_a_rename_never_deleted_first() {
     let ino = std::fs::metadata(dst.join("main")).unwrap().ino();
     ibuilder_nup::extract::exefs(&n, &k, &dst, &opts_with(1)).unwrap();
     assert_eq!(std::fs::metadata(dst.join("main")).unwrap().ino(), ino);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A DirectArchive pack that fails before its image replaces the old one leaves the old sidecar as it was: the new sidecar was written
+/// over `<img>.src` first, and the old image then read its data through the new container's segments.
+#[test]
+fn a_failed_direct_archive_pack_keeps_the_old_sidecar() {
+    let d = tmp("direct-sidecar-failed-pack");
+    let dlc = Pkg {
+        title_id: APP + 0x1000 + 1,
+        kind: 2,
+        version: 0,
+        flags: 0,
+        meta: vec![],
+        exefs: None,
+        romfs: Some(vec![file("dlc.bin", &bytes(93, 2048))]),
+    };
+    let nup_path = container(&d, "g.nup", &[base(APP, small_tree()), dlc]);
+    let src = ibuilder_nup::FileSource::open(&nup_path).unwrap();
+    let n = Nup::from_source(Box::new(src), Path::new("g.nup")).unwrap();
+    let sc = scan(&n, None).unwrap();
+    let mut o = opts_with(1);
+    o.romfs_source = true;
+    let out = d.join("aoc");
+    std::fs::create_dir_all(&out).unwrap();
+    // the image's place is taken by a non-empty folder: the rename of the new image fails, after the image and its sidecar were written
+    let img = out.join("1.img");
+    std::fs::create_dir_all(img.join("busy")).unwrap();
+    let sidecar = out.join("1.img.src");
+    std::fs::write(&sidecar, b"the old image's sidecar").unwrap();
+    let dlc_romfs = n.packages[*sc.dlc.values().next().unwrap()].romfs;
+    assert!(
+        ibuilder_nup::extract::pack(&n, dlc_romfs, &img, &o).is_err(),
+        "the pack fails"
+    );
+    assert_eq!(
+        std::fs::read(&sidecar).unwrap(),
+        b"the old image's sidecar",
+        "the live sidecar is untouched"
+    );
+    assert!(
+        !out.join("1.img.part").exists() && !out.join("1.img.src.part").exists(),
+        "nothing half-written is left"
+    );
+    // and a pack that succeeds puts its sidecar in place
+    std::fs::remove_dir_all(&img).unwrap();
+    assert_eq!(
+        ibuilder_nup::extract::pack(&n, dlc_romfs, &img, &o).unwrap(),
+        How::Packed
+    );
+    assert_eq!(&std::fs::read(&img).unwrap()[..8], b"DMROMFS2");
+    let (resolved, _) = ibuilder_nup::romfs_src::read_sidecar_within(&d, &sidecar).unwrap();
+    assert_eq!(PathBuf::from(resolved), nup_path);
+    assert!(!out.join("1.img.src.part").exists());
+    // repacking a non-DirectArchive image over that DirectArchive image removes the stale `.src` sidecar
+    let dlc2 = Pkg {
+        title_id: APP + 0x1000 + 1,
+        kind: 2,
+        version: 1,
+        flags: 0,
+        meta: vec![],
+        exefs: None,
+        romfs: Some(vec![file("dlc.bin", &bytes(94, 2048))]),
+    };
+    let nup2_path = container(&d, "g2.nup", &[base(APP, small_tree()), dlc2]);
+    let src2 = ibuilder_nup::FileSource::open(&nup2_path).unwrap();
+    let n2 = Nup::from_source(Box::new(src2), Path::new("g2.nup")).unwrap();
+    let sc2 = scan(&n2, None).unwrap();
+    let mut o_full = opts_with(1);
+    o_full.romfs_source = false;
+    let dlc2_romfs = n2.packages[*sc2.dlc.values().next().unwrap()].romfs;
+    assert_eq!(
+        ibuilder_nup::extract::pack(&n2, dlc2_romfs, &img, &o_full).unwrap(),
+        How::Packed
+    );
+    assert_eq!(&std::fs::read(&img).unwrap()[..8], b"DMROMFS1");
+    assert!(
+        !sidecar.exists(),
+        "stale DirectArchive sidecar must be removed after a full repack"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn pack_dlc_keeps_direct_archive_sidecar_and_repacks_when_missing() {
+    let d = tmp("dlc-direct-sidecar");
+    let dlc = Pkg {
+        title_id: APP + 0x1000 + 1,
+        kind: 2,
+        version: 0,
+        flags: 0,
+        meta: vec![],
+        exefs: None,
+        romfs: Some(vec![file("dlc.bin", &bytes(91, 2048))]),
+    };
+    let nup_path = container(&d, "g.nup", &[base(APP, small_tree()), dlc]);
+    // Open with a Documents-relative path so DirectArchive writes a DMROMFS2 image + DMSRC001 sidecar without touching process env.
+    let src = ibuilder_nup::FileSource::open(&nup_path).unwrap();
+    let n = Nup::from_source(Box::new(src), Path::new("g.nup")).unwrap();
+    let sc = scan(&n, None).unwrap();
+    let aoc = d.join("aoc");
+    let mut o = opts_with(1);
+    o.romfs_source = true;
+
+    // Pass 1: writes 1.img (DMROMFS2), 1.img.src (DMSRC001), and 1.img.inputs.json.
+    ibuilder_nup::pack_dlc(&n, &sc, &aoc, &o).unwrap();
+    let img = aoc.join("1.img");
+    let sidecar = aoc.join("1.img.src");
+    let stamp = aoc.join("1.img.inputs.json");
+    assert_eq!(&std::fs::read(&img).unwrap()[..8], b"DMROMFS2");
+    assert!(sidecar.is_file(), "pass 1 must write 1.img.src");
+    assert!(stamp.is_file());
+    let (resolved, segs) = ibuilder_nup::romfs_src::read_sidecar_within(&d, &sidecar).unwrap();
+    assert_eq!(PathBuf::from(resolved), nup_path);
+    assert_eq!(segs.len(), 1);
+
+    // Plant stale DLC files for an index no longer in the container, then run pass 2.
+    std::fs::write(aoc.join("9.img"), b"stale").unwrap();
+    std::fs::write(aoc.join("9.img.src"), b"stale").unwrap();
+    std::fs::write(aoc.join("9.img.inputs.json"), b"stale").unwrap();
+
+    ibuilder_nup::pack_dlc(&n, &sc, &aoc, &o).unwrap();
+    assert!(sidecar.is_file(), "pass 2 must keep 1.img.src");
+    assert!(img.is_file() && stamp.is_file());
+    assert!(
+        !aoc.join("9.img").exists()
+            && !aoc.join("9.img.src").exists()
+            && !aoc.join("9.img.inputs.json").exists(),
+        "stale DLC image and sidecars must be swept"
+    );
+
+    // When 1.img.src is intact, pack() keeps the image; deleting 1.img.src forces regeneration.
+    let dlc_romfs = n.packages[*sc.dlc.values().next().unwrap()].romfs;
+    assert_eq!(
+        ibuilder_nup::extract::pack(&n, dlc_romfs, &img, &o).unwrap(),
+        How::Kept
+    );
+    std::fs::remove_file(&sidecar).unwrap();
+    assert!(!sidecar.exists());
+    assert_eq!(
+        ibuilder_nup::extract::pack(&n, dlc_romfs, &img, &o).unwrap(),
+        How::Packed
+    );
+    assert!(
+        sidecar.is_file(),
+        "missing 1.img.src must be regenerated on repack"
+    );
+    assert_eq!(&std::fs::read(&img).unwrap()[..8], b"DMROMFS2");
+    let (_, segs2) = ibuilder_nup::romfs_src::read_sidecar_within(&d, &sidecar).unwrap();
+    assert_eq!(segs2, segs);
+
     let _ = std::fs::remove_dir_all(&d);
 }

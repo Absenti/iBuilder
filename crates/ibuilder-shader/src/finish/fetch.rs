@@ -17,47 +17,80 @@ macro_rules! re {
 const NFB: usize = 8;
 const SCALE: &str = "(*spvDescriptorSet0.support_buffer)._m5[0].x";
 
-/// `_once(msl, name)`: `name = ` is assigned exactly once (its declaration), found as text with a look at the character before
-fn once(msl: &str, name: &str) -> bool {
-    let text = format!("{name} = ");
-    let b = msl.as_bytes();
-    let (mut n, mut from) = (0, 0);
-    while let Some(p) = msl[from..].find(&text) {
-        let i = from + p;
-        if i == 0 || !(matches!(b[i - 1], b'.' | b'_') || b[i - 1].is_ascii_alphanumeric()) {
-            n += 1;
-        }
-        from = i + text.len();
-    }
-    n == 1
+struct BodyIndex<'a> {
+    assign_counts: HashMap<&'a str, u8>,
+    float_decls: HashMap<&'a str, Vec<&'a str>>,
 }
 
-/// the leftmost match of `float <var> = <tail>` (the Python's `re.search(rf'float {re.escape(var)} = {tail}', msl)`), without compiling a pattern per variable
-fn decl<'t>(msl: &'t str, var: &str, tail: &str) -> Option<regex::Captures<'t>> {
-    super::rx::lit_then(msl, &format!("float {var} = "), tail)
+impl<'a> BodyIndex<'a> {
+    fn build(msl: &'a str) -> Self {
+        let mut assign_counts: HashMap<&'a str, u8> = HashMap::new();
+        let mut float_decls: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        let b = msl.as_bytes();
+        for i in memchr::memmem::find_iter(b, b" = ") {
+            let mut s = i;
+            while s > 0 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_') {
+                s -= 1;
+            }
+            if s < i && (s == 0 || !matches!(b[s - 1], b'.' | b'_')) {
+                let name = &msl[s..i];
+                let c = assign_counts.entry(name).or_insert(0);
+                *c = c.saturating_add(1);
+                if s >= 6 && &b[s - 6..s] == b"float " {
+                    let rhs_end = memchr::memchr(b'\n', &b[i + 3..])
+                        .map(|n| i + 3 + n)
+                        .unwrap_or(b.len());
+                    float_decls
+                        .entry(name)
+                        .or_default()
+                        .push(&msl[i + 3..rhs_end]);
+                }
+            }
+        }
+        BodyIndex {
+            assign_counts,
+            float_decls,
+        }
+    }
+
+    fn once(&self, name: &str) -> bool {
+        self.assign_counts.get(name).copied() == Some(1)
+    }
+
+    fn decl(&self, var: &str, tail: &str) -> Option<regex::Captures<'a>> {
+        let rhs_list = self.float_decls.get(var)?;
+        let anchored = format!("^(?:{tail})");
+        let re = super::rx::cached(&anchored).ok()?;
+        for rhs in rhs_list {
+            if let Some(c) = re.captures(rhs) {
+                return Some(c);
+            }
+        }
+        None
+    }
 }
 
 /// `_proj(msl, var, comp, locn)` -> the `m_X` name
-fn proj(msl: &str, var: &str, comp: &str, locn: &HashMap<String, i64>) -> Option<String> {
+fn proj(idx: &BodyIndex<'_>, var: &str, comp: &str, locn: &HashMap<String, i64>) -> Option<String> {
     let src = |n: &str, c: &str| -> Option<String> {
-        let m = decl(msl, n, &format!(r"in\.(m_\d+)\.{c};"))?;
-        if once(msl, n) && locn.contains_key(&m[1]) {
+        let m = idx.decl(n, &format!(r"in\.(m_\d+)\.{c};"))?;
+        if idx.once(n) && locn.contains_key(&m[1]) {
             Some(m[1].to_string())
         } else {
             None
         }
     };
-    if !once(msl, var) {
+    if !idx.once(var) {
         return None;
     }
-    if let Some(m) = decl(msl, var, r"(_\d+) \* (_\d+);") {
+    if let Some(m) = idx.decl(var, r"(_\d+) \* (_\d+);") {
         for (x, r) in [
             (m[1].to_string(), m[2].to_string()),
             (m[2].to_string(), m[1].to_string()),
         ] {
-            let d = decl(msl, &r, r"1\.0 / (_\d+);");
+            let d = idx.decl(&r, r"1\.0 / (_\d+);");
             if let Some(d) = d
-                && once(msl, &r)
+                && idx.once(&r)
                 && let (Some(a), Some(b)) = (src(&x, comp), src(&d[1], "w"))
                 && a == b
             {
@@ -66,7 +99,7 @@ fn proj(msl: &str, var: &str, comp: &str, locn: &HashMap<String, i64>) -> Option
         }
         return None;
     }
-    let m = decl(msl, var, r"(_\d+) / (_\d+);")?;
+    let m = idx.decl(var, r"(_\d+) / (_\d+);")?;
     let (a, b) = (src(&m[1], comp), src(&m[2], "w"));
     if a == b { a } else { None }
 }
@@ -78,10 +111,10 @@ re!(
 re!(RE_REGNAME, r"^_\d+$");
 
 /// `_frag_pos(msl, var, comp)` -> [uniform slot, vector, component]
-fn frag_pos(msl: &str, var: &str, comp: &str) -> Option<[i64; 3]> {
+fn frag_pos(idx: &BodyIndex<'_>, var: &str, comp: &str) -> Option<[i64; 3]> {
     let one = |n: &str, pat: &str| -> Option<regex::Captures<'_>> {
-        let m = decl(msl, n, &format!("{pat};"))?;
-        if once(msl, n) { Some(m) } else { None }
+        let m = idx.decl(n, &format!("{pat};"))?;
+        if idx.once(n) { Some(m) } else { None }
     };
     let pixel = |n: &str| -> bool {
         if one(n, &format!(r"gl_FragCoord\.{comp}")).is_some() {
@@ -499,19 +532,31 @@ fn sample_matches(text: &str) -> Vec<SampleMatch<'_>> {
     let mut out = Vec::new();
     let mut p = 0usize;
     let cont_pre = format!(", spvDescriptorSet0.{}, ", abi::BORDER_MEMBER);
+    let (mut at_bs, mut at_set): (Option<Option<usize>>, Option<Option<usize>>) = (None, None);
     while p < b.len() {
-        let rel = {
-            let a = text[p..].find("dm_bs(");
-            let c = text[p..].find("spvDescriptorSet0.");
-            match (a, c) {
-                (Some(x), Some(y)) => Some(x.min(y)),
-                (Some(x), None) => Some(x),
-                (None, Some(y)) => Some(y),
-                _ => None,
+        // the next occurrence of each of the two starts, at or after `p`: kept while still ahead of the scan (a start that is not there any more is not searched for again), so
+        // a body with no `dm_bs(` is not scanned to its end at every match
+        let next = |at: &mut Option<Option<usize>>, lit: &str| -> Option<usize> {
+            match *at {
+                Some(None) => None,
+                Some(Some(q)) if q >= p => Some(q),
+                _ => {
+                    let q = super::rx::find_from(text, lit, p);
+                    *at = Some(q);
+                    q
+                }
             }
         };
-        let Some(rel) = rel else { break };
-        let s = p + rel;
+        let a = next(&mut at_bs, "dm_bs(");
+        let c = next(&mut at_set, "spvDescriptorSet0.");
+        let Some(s) = (match (a, c) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            _ => None,
+        }) else {
+            break;
+        };
         let (wrapped, q) = if text[s..].starts_with("dm_bs(") {
             (true, s + 6)
         } else {
@@ -578,6 +623,110 @@ fn sample_matches(text: &str) -> Vec<SampleMatch<'_>> {
     out
 }
 
+re!(
+    RE_DECL_OR_ASSIGN,
+    r"^(?:(?:float[234]?|half[234]?|int[234]?|uint[234]?)\s+)?(_\d+)\s*=\s*(.+);$"
+);
+re!(RE_FLOAT2, r"^float2\(\s*(_\d+)\s*,\s*(_\d+)\s*\)$");
+re!(RE_DIV_DEN, r"/\s*(_\d+|in\.m_\d+\.[xyzw])\b");
+re!(RE_FCOORD, r"\bgl_FragCoord\.([xyzw]+)\b");
+re!(RE_VAR_REF, r"\b_\d+\b");
+
+/// `_screen_uv_vars(text)` (nxnative 100a5f2, 3c2793ed): the variables of main0's body (`text`, from dm_body_main0's own `{`) whose 2D value comes from screen-space coordinates:
+/// both gl_FragCoord.x and .y, or both components projected by the reciprocal of an interpolated varying component or of a value computed from interpolated varyings (a clip
+/// position's w from a matrix product: Xenoblade Chronicles: Definitive Edition's map decals), through the translator's round-toward-zero products, flushes, fma, clamps,
+/// uniform scales and offsets. One forward pass over the statements; `bool` declarations are skipped, so a screen-space dither or branch test never taints a mesh UV.
+/// fold reads such a sample from the tile as a `tiled` call without a bf_want.tsv entry (nvn_mtl.m fb_tile_plan, after ORDER_FRAGMENTS_TILED).
+/// `var_dep`: the values computed from interpolated varyings (`in.m_X`). Taint bits: 1 = gl_FragCoord.x, 2 = gl_FragCoord.y, 4 = a varying reciprocal, 8 = a confirmed 2D screen UV.
+pub fn screen_uv_vars(text: &str) -> BTreeSet<String> {
+    use super::pycompat::{splitlines, strip};
+    if !text.contains("gl_FragCoord.") && !text.contains('/') {
+        return BTreeSet::new();
+    }
+    // the text starts with the body's own `{`: depth -1 puts the body's top-level statements at depth 0
+    let mut var_dep: BTreeSet<String> = BTreeSet::new();
+    let mut taint: HashMap<String, u32> = HashMap::new();
+    let mut depth: i64 = -1;
+    for raw in splitlines(text) {
+        let s = strip(raw);
+        if s.is_empty() {
+            continue;
+        }
+        if s == "{" {
+            depth += 1;
+            continue;
+        }
+        if s == "}" {
+            depth -= 1;
+            continue;
+        }
+        if s.starts_with("bool ") {
+            continue;
+        }
+        let Some(m) = RE_DECL_OR_ASSIGN.captures(s) else {
+            continue;
+        };
+        let (lhs, rhs) = (m.get(1).unwrap().as_str(), m.get(2).unwrap().as_str());
+        let refs: Vec<&str> = RE_VAR_REF.find_iter(rhs).map(|x| x.as_str()).collect();
+        if rhs.contains("in.m_") || refs.iter().any(|v| var_dep.contains(*v)) {
+            var_dep.insert(lhs.to_string());
+        } else if depth == 0 {
+            var_dep.remove(lhs);
+        }
+        let mut t = 0u32;
+        if let Some(f2) = RE_FLOAT2.captures(rhs) {
+            let ta = taint.get(&f2[1]).copied().unwrap_or(0);
+            let tb = taint.get(&f2[2]).copied().unwrap_or(0);
+            if ta & 3 != 0 && tb & 3 != 0 && (ta | tb) & 3 == 3 {
+                t |= 8;
+            }
+            if ta & 4 != 0 && tb & 4 != 0 {
+                t |= 8;
+            }
+        } else {
+            if rhs.contains("gl_FragCoord.") {
+                for fm in RE_FCOORD.captures_iter(rhs) {
+                    let sw = &fm[1];
+                    if sw.contains('x') && sw.contains('y') {
+                        t |= 8;
+                    } else if sw.contains('x') {
+                        t |= 1;
+                    } else if sw.contains('y') {
+                        t |= 2;
+                    }
+                }
+            }
+            if rhs.contains('/') {
+                for dm in RE_DIV_DEN.captures_iter(rhs) {
+                    let den = &dm[1];
+                    if var_dep.contains(den) || den.starts_with("in.m_") {
+                        t |= 4;
+                    }
+                }
+            }
+            for v in &refs {
+                t |= taint.get(*v).copied().unwrap_or(0);
+            }
+        }
+        if t != 0 {
+            // `taint[lhs] = (taint.get(lhs, 0) | t) if depth else t`: a nested (conditional) assignment adds to what the variable held, a top-level one replaces it
+            let v = if depth != 0 {
+                taint.get(lhs).copied().unwrap_or(0) | t
+            } else {
+                t
+            };
+            taint.insert(lhs.to_string(), v);
+        } else if depth == 0 {
+            taint.remove(lhs);
+        }
+    }
+    taint
+        .into_iter()
+        .filter(|(_, v)| v & 8 != 0)
+        .map(|(k, _)| k)
+        .collect()
+}
+
 /// `fold(msl, bindings, om_only_ok)` -> Ok((the source with main0_f, meta)) or Err(reason)
 pub fn fold(msl: &str, bindings: &[J], om_only_ok: bool) -> Result<(String, J), String> {
     let src = unit::shared_body(msl)
@@ -620,10 +769,18 @@ pub fn fold(msl: &str, bindings: &[J], om_only_ok: bool) -> Result<(String, J), 
         }
     }
     let reg_of = |n: &str| reg.iter().find(|(k, _)| k == n).map(|(_, r)| *r);
-    let (mut calls, mut out_parts, mut pos): (Vec<J>, Vec<String>, usize) =
-        (Vec::new(), Vec::new(), 0);
-    let mut call_regs: Vec<i64> = Vec::new();
-    let mut sels: Vec<String> = Vec::new();
+    // every rewritable sample is collected first, `raw = [(match, tex_reg, how, prio, share_key)]`: prio 0 (proven proj, frag_pos), then 1 (heuristic tiled, nxnative 3c2793ed),
+    // then 2 (a plain varying_locn), so a G-buffer read never loses its function constant to 32 and more mesh UV textures; every site of one (tex_reg, share_key) shares one call
+    let screen_uv = screen_uv_vars(text);
+    struct Raw<'a> {
+        m: SampleMatch<'a>,
+        r: i64,
+        how: J,
+        prio: u8,
+        sk: String,
+    }
+    let body_idx = BodyIndex::build(text);
+    let mut raw: Vec<Raw> = Vec::new();
     for m in sample_matches(text) {
         let (member, var) = (m.member, m.var);
         if !tex.contains(member) || member != m.smp || reg_of(member).is_none() {
@@ -636,69 +793,98 @@ pub fn fold(msl: &str, bindings: &[J], om_only_ok: bool) -> Result<(String, J), 
         );
         let (mut a, mut b) = (None, None);
         if let Some(d) = &d {
-            a = decl(text, &d[1], r"in\.(m_\d+)\.x;").map(|c| c[1].to_string());
-            b = decl(text, &d[2], r"in\.(m_\d+)\.y;").map(|c| c[1].to_string());
+            a = body_idx
+                .decl(&d[1], r"in\.(m_\d+)\.x;")
+                .map(|c| c[1].to_string());
+            b = body_idx
+                .decl(&d[2], r"in\.(m_\d+)\.y;")
+                .map(|c| c[1].to_string());
         }
-        let how: J;
+        let (how, prio, sk): (J, u8, String);
         if let (Some(a), Some(b)) = (&a, &b)
             && a == b
             && locn.contains_key(a)
         {
-            how = J::obj().with("varying_locn", locn[a]);
-            calls_push(
-                &mut calls,
-                &mut call_regs,
-                &mut sels,
-                reg_of(member).unwrap(),
-                how,
-                &mut out_parts,
-                text,
-                &mut pos,
-                &m,
+            (how, prio, sk) = (
+                J::obj().with("varying_locn", locn[a]),
+                2,
+                format!("uv {}", locn[a]),
             );
+        } else {
+            let (mut pa, mut pb, mut fx, mut fy) = (None, None, None, None);
+            if let Some(d) = &d {
+                pa = proj(&body_idx, &d[1], "x", &locn);
+                pb = proj(&body_idx, &d[2], "y", &locn);
+                fx = frag_pos(&body_idx, &d[1], "x");
+                fy = frag_pos(&body_idx, &d[2], "y");
+            }
+            if let Some(pa) = pa.as_ref().filter(|_| pa == pb) {
+                (how, prio, sk) = (
+                    J::obj().with("varying_locn", locn[pa]).with("proj", 1),
+                    0,
+                    format!("proj {}", locn[pa]),
+                );
+            } else if let (Some(x), Some(y)) = (fx, fy) {
+                let arr = |a: [i64; 3]| J::Arr(a.iter().map(|v| J::Int(*v)).collect());
+                (how, prio, sk) = (
+                    J::obj().with("frag_pos", J::Arr(vec![arr(x), arr(y)])),
+                    0,
+                    format!("fpos {x:?} {y:?}"),
+                );
+            } else if screen_uv.contains(var) || om_only_ok {
+                // a screen-derived UV the static proof cannot follow, or a shader bf_want.tsv lists: read from the tile only after an ORDER_FRAGMENTS_TILED barrier
+                (how, prio, sk) = (J::obj().with("tiled", 1), 1, "tiled".to_string());
+            } else {
+                continue;
+            }
+        }
+        let r = reg_of(member).unwrap();
+        raw.push(Raw {
+            m,
+            r,
+            how,
+            prio,
+            sk,
+        });
+    }
+    // up to 32 function constants, prio 0 first; `if len(calls) >= 32: break` stops the pass (and the next ones at their first new key)
+    let mut calls: Vec<J> = Vec::new();
+    let mut slot_fc: HashMap<(i64, String), usize> = HashMap::new();
+    for p in [0u8, 1, 2] {
+        for x in &raw {
+            if x.prio != p || slot_fc.contains_key(&(x.r, x.sk.clone())) {
+                continue;
+            }
             if calls.len() >= 32 {
                 break;
             }
+            let i = calls.len();
+            slot_fc.insert((x.r, x.sk.clone()), i);
+            let mut c = J::obj().with("fc", i).with("tex_reg", x.r);
+            c.extend(&x.how);
+            calls.push(c);
+        }
+    }
+    let (mut out_parts, mut pos): (Vec<String>, usize) = (Vec::new(), 0);
+    // `sites[r]`: the rewritten samples of each slot (the mixed-use test below counts them, not the calls)
+    let mut sites: HashMap<i64, usize> = HashMap::new();
+    for x in &raw {
+        let Some(&i) = slot_fc.get(&(x.r, x.sk.clone())) else {
             continue;
-        }
-        let (mut pa, mut pb, mut fx, mut fy) = (None, None, None, None);
-        if let Some(d) = &d {
-            pa = proj(text, &d[1], "x", &locn);
-            pb = proj(text, &d[2], "y", &locn);
-            fx = frag_pos(text, &d[1], "x");
-            fy = frag_pos(text, &d[2], "y");
-        }
-        if let Some(pa) = pa.as_ref().filter(|_| pa == pb) {
-            how = J::obj().with("varying_locn", locn[pa]).with("proj", 1);
-        } else if let (Some(x), Some(y)) = (fx, fy) {
-            let arr = |a: [i64; 3]| J::Arr(a.iter().map(|v| J::Int(*v)).collect());
-            how = J::obj().with("frag_pos", J::Arr(vec![arr(x), arr(y)]));
-        } else {
-            continue;
-        }
-        calls_push(
-            &mut calls,
-            &mut call_regs,
-            &mut sels,
-            reg_of(member).unwrap(),
-            how,
-            &mut out_parts,
-            text,
-            &mut pos,
-            &m,
-        );
-        if calls.len() >= 32 {
-            break;
-        }
+        };
+        let sel: String = (0..NFB)
+            .map(|k| format!("fx{i} == {k} ? fb{k} : "))
+            .collect();
+        out_parts.push(text[pos..x.m.start].to_string());
+        out_parts.push(format!("({sel}{})", x.m.whole));
+        pos = x.m.end;
+        *sites.entry(x.r).or_insert(0) += 1;
     }
     if calls.is_empty() && !om_only_ok {
         return Err("no rewritable sample".into());
     }
-    // mixed-use slots
-    let mut conv: HashMap<i64, usize> = HashMap::new();
-    for r in &call_regs {
-        *conv.entry(*r).or_insert(0) += 1;
-    }
+    // mixed-use slots: the same texture also has other (non-rewritable) uses
+    let conv = sites;
     let mut mixed: BTreeSet<i64> = BTreeSet::new();
     for (mb, r) in &reg {
         if tex.contains(mb)
@@ -722,8 +908,11 @@ pub fn fold(msl: &str, bindings: &[J], om_only_ok: bool) -> Result<(String, J), 
             )
         })
         .collect();
-    if outs.is_empty() || outs.len() > 4 || !RE_COLOR_OUT.replace_all(omb, "").trim().is_empty() {
-        return Err("the output struct is not plain color outputs (or has more than 4)".into());
+    // nxnative 2b67b381: up to NFB (8) outputs, as many as the tile colours (was 4)
+    if outs.is_empty() || outs.len() > NFB || !RE_COLOR_OUT.replace_all(omb, "").trim().is_empty() {
+        return Err(format!(
+            "the output struct is not plain color outputs (or has more than {NFB})"
+        ));
     }
     let mut rest = src[end..].to_string();
     let sig;
@@ -855,31 +1044,4 @@ pub fn fold(msl: &str, bindings: &[J], om_only_ok: bool) -> Result<(String, J), 
             ),
         );
     Ok((res, meta))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn calls_push(
-    calls: &mut Vec<J>,
-    call_regs: &mut Vec<i64>,
-    sels: &mut Vec<String>,
-    tex_reg: i64,
-    how: J,
-    out_parts: &mut Vec<String>,
-    text: &str,
-    pos: &mut usize,
-    m: &SampleMatch<'_>,
-) {
-    let i = calls.len();
-    let sel: String = (0..NFB)
-        .map(|k| format!("fx{i} == {k} ? fb{k} : "))
-        .collect();
-    sels.push(sel.clone());
-    // out_parts.append(text[pos:m.start()]); out_parts.append(f'({sel}{m.group(0)})'); pos = m.end()
-    out_parts.push(text[*pos..m.start].to_string());
-    out_parts.push(format!("({sel}{})", m.whole));
-    *pos = m.end;
-    let mut c = J::obj().with("fc", i).with("tex_reg", tex_reg);
-    c.extend(&how);
-    calls.push(c);
-    call_regs.push(tex_reg);
 }

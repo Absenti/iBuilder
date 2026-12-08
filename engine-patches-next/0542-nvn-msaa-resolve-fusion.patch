@@ -1,0 +1,1112 @@
+# RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
+# Re-cut note: RECUT: msf_* block kept after the (re-closed) dm_gfx_teardown; tex_mip_skipped replaced by upstream's tex_mip_skip_for
+#
+# --- header of the shipped patch (engine-patches/0542-nvn-msaa-resolve-fusion.patch), unchanged ---
+# 0542 — nvn: DM_NVN_MS_FUSE, multisample resolves fused into the store of the pass that drew the samples, across its draws (off by default)
+#
+# STATUS (2026-11-28, the wide scan, then an external review's rules): COMPILED in the real host build and TESTED on this Mac (M1 Pro, macOS 27.3, Xcode 27.2); NOT run with a
+# game, NOT run on a device, no frame comparison on hardware, the gain not measured.
+#   * scripts/build-host.sh device with the full series 0401..0544 + 0550: every patch applies with 0 fuzz / offset lines (0543 recut on this one, 0544 untouched: this patch's
+#     new lines that precede 0544's hunks replace old ones line for line, and the scan itself sits at the end of nvn_mtl.m, past every later hunk); 78/78 host sources compiled;
+#     exports 3331 -> 3364, none lost (as with the previous series); nvn_mtl.m's 65 warnings, text for text those of the previous series' device build (none in its lines; the
+#     macOS -Wall build of the tests below: the same 65 warnings as the previous 0542).
+#   * HOOKS unchanged from the previous version, so DM_NVN_MS_FUSE unset is the rendering path without this patch (rp_begin_ex_ tests g_msf_mode, 0 after the first pass;
+#     sd_finish and copy_t2t_enc test g_msf_n, which stays 0). HOST_TESTS=1 scripts/build-host.sh device: the engine's 68 self-tests pass with the switches unset and again
+#     with DM_NVN_MS_FUSE=1 DM_NVN_MEMLESS=1 in their environment.
+#   * dm/gfx/tests/t_ms_fuse (rewritten here; make GAME=<id> check_t_ms_fuse): 314 checks on the full series (270 on a tree without 0543, whose case 5 needs it), 0 failed, each
+#     of DM_PSO_MTL4 0/1 x DM_NVN_ENC_THREAD 0/1 x DM_NVN_BARRIER full/game under MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1; every case off
+#     then on, the same records, the resolved bytes compared (NSData isEqual), the render encoders the records open counted:
+#       1  1 draw + an empty barrier + a scissor, 2, 16 and 200 draws, then the Downsample: fused, 1 encoder (off 2), bytes == off; 16 mixed draws (indexed, indirect, an
+#          ORDER_FRAGMENTS barrier, scissors, a program bind): fused; an indirect-count draw among them: that pass refused (its record copy, mdx_run, would split it; the
+#          engine splits it, the pass it opens again fuses), then fused once mdx_prescan copies the record before the pass (off 3 encoders, on 2)
+#       2  draw 9 of 16 samples the destination through its texture binding, and through a handle in a uniform buffer (TEXU): refused (read by a draw), bytes == off; the same
+#          draw sampling another texture, either way: fused
+#       3  an inline uniform update, a clear in the pass, an ORDER_INDIRECT_DATA barrier between the draws: refused; 300 draws: refused (DM_NVN_PASS_SPLIT's 256), the engine
+#          splits the pass and the pass it opens again fuses; bytes == off in each
+#       4  two colour attachments, two Downsamples: both fused in one pass, 1 encoder (off 3), both destinations == off; both into one texture, or the second into a texture not
+#          made yet: neither fused (both or neither); a destination over the storage of an attachment of the pass: refused
+#       5  (0543 in the tree) a 4x colour target + 4x depth, 16 draws a frame, frames 0-7: depth memoryless at frame 3, colour at frame 4 (MultisampleResolve), every frame ==
+#          off, 7 resolves taken, no demotion; frame 8, whose pass an indirect quad draw would cut (ixc_run): 0543 asks msf_cut, both ranges go private before the encoder
+#          opens (2 demotions, 0 lossy), == off
+#       6  2 draws and 4100 scissors before the resolve: refused (scan cap)
+#       7  the review's rules below: the destination sampled by the pass before and by the pass after a fused one, a barrier crossed: fused, the three passes' bytes == off, and
+#          with DM_NVN_BARRIER=game the pass after the first one skips the consumer barrier off and takes it on (3 draw passes with it, 0 without); a TEXU handle's word
+#          updated inline mid-pass to the destination: refused (WORK); the same word updated before the pass, the update deferred: refused (HANDLE); an indirect quad draw
+#          (ixc_run) or 8-bit indices a copy of the submission wrote (wide_run) among the draws: that pass refused (PREP), the one it opens again fused, nothing early or
+#          late; a pass opened by an indirect quad draw whose conversion covers a later one: fused; a CPU-written texture first sampled inside the pass: fused, uploaded
+#     and msf_draw_ok's rules on crafted draws (a binding of the destination, of an attachment, of an unregistered ID, a format view not made, dynamic and TEXD tables, an image
+#     write, a TEXU handle, a wide line, indirect quads, an unaligned stream, a geometry stage bound from another program, a program not loaded). late 0, early 0 in every run.
+#     0541's counters: 16 draws off then on: resolve +2, resolve_later +1, resolve_same +1; two attachments off then on: resolve +4, resolve_later +2, resolve_same +1 (0541
+#     counts resolve_same per pass, resolve per resolve).
+#   * dm/gfx/tests/t_memless (0543) 819 x 4 + 820 and t_memless_ab (0544) 58 x 4 pass again on the tree with this version.
+#   * tools/metal-oracle F / F4 (6, 24 and 48 draws in the pass) and F_mrt / F4_mrt (added in this round: two 4x attachments, both resolved by the drawing pass's deferred store
+#     vs Store + two resolve passes, 24 and 48 draws): byte-identical, no error, no log, under the validation layer with assert; F_cancel / F4_cancel: a resolve target on the
+#     descriptor whose deferred store ends Store is refused ("Store action for color attachment index 0 must be one of MTLStoreActionMultisampleResolve or
+#     MTLStoreActionStoreAndMultisampleResolve"); F_srgb: the sRGB / linear pair differs (2486 of 16384 bytes, by up to 73); F_srgb_mix: refused by Metal.
+#   * The scan's cost on this Mac (the [msf] line's g_msf_scan_ns / g_msf_scan_ops; t_ms_fuse, no validation layer, best of six, the machine idle): 3.5-4.4 us for a pass of
+#     2-16 draws that ends with a resolve (the proof), 11-12 us for 200 draws (about 35 ns a draw), 15 us for the 4096 ops of the cap; 0.1-0.4 us for a pass refused by op code
+#     (most passes: they stop at their first op that is no draw or state); under the validation layer 1.5-2x that. With the machine loaded (load average 38 on 10 cores) the
+#     best of six was 8-23 us for 2-200 draws, 15 us at the cap, 0.2-0.5 us refused by op code.
+#   * docs/env_switches.tsv's DM_NVN_MS_FUSE row is the previous version's text, kept byte for byte: 0543 and 0544 carry it as context of their own rows (changing it would
+#     put fuzz into 0544, which this round does not touch). What it says about "only state in between" is this header's previous scope; the rules below are the switch's.
+#
+# BASE: the tree scripts/build-host.sh builds — $IOSBUILDER_WORKTREE/out-stage/out-engine/engine (nvn_mtl.m 20 792 lines) + engine-patches/0401..0539 + 0541, in name order:
+#   nvn_mtl.m 23 025 lines, blob d43f4ea7391d; docs/env_switches.tsv blob d267113d6409; dm/gfx/tests/Makefile blob 0ac26b8e5176 (the index lines below).
+#
+# WHAT IT DOES
+#   nvnCommandBufferDownsample (and its Tiled / TextureView forms) is recorded as OP_COPY_T2T with DM_COPY_RESOLVE (hle_nvn.c rec_downsample) and copy_t2t_enc resolves it in a
+#   pass of its own: the drawing pass stores the samples (Store), that pass Loads them back and StoreAndMultisampleResolve's them. With DM_NVN_MS_FUSE=1, when a draw opens a
+#   pass, msf_scan reads the ops after it (op_next; nothing written, every read through memcpy) across any number of draws and their state up to the first op that is neither.
+#   When that op is the Downsample of one of this pass's colour attachments — or a run of Downsamples of several of them, state only between — and every one validates, and
+#   every draw crossed provably keeps the pass open and reads nothing a resolve writes, the destinations go on the descriptor (resolveTexture / resolveLevel / resolveSlice),
+#   the slots' deferred stores resolve (sd_finish: Store -> StoreAndMultisampleResolve, DontCare -> MultisampleResolve: the samples stored or not as decided before), and the
+#   run's first Downsample op only ends the pass (msf_take, then copy_t2t's own tail: gsb_store, bcp_after); the later ones of the run take their destination, already made.
+#   The pass ends where it ended without the fusion, so each destination is written at the same point of the stream (nothing between that end and a later op of the run can
+#   read it: state only). The fused pass begins with the full consumer barrier and the next draw pass after it takes it too, as around copy_t2t_enc's resolve pass.
+#
+# THE SWITCH: unset or 0 = off (the default): the rendering path is the one without this patch. 1 = on; ab alternates it with the DM_AB phases (decided per pass at its opening).
+#   [msf] lines (at 1, 10, 100, 1000 and every 10 000 fused passes; while none is fused, at the 1000th and every 100 000th pass scanned) count what was fused, taken, resolved
+#   again, the passes that ended early, why the rest was not fused, and the scan's cost (passes scanned, us and ops each, the most ops once, proofs, draws proven).
+#
+# THE SCAN (msf_scan, at the end of nvn_mtl.m): a fusion cannot be called off once its pass is open (Metal requires the resolve at whatever end the pass gets, F_cancel), so
+#   it is decided at rp_begin_ex_ with nothing guessed. Pass 1, by op code, up to MSF_SCAN_MAX = 4096 ops (and multi-draw draws): draws (OP_DRAW, OP_DRAW_IDX, OP_MULTI_DRAW:
+#   direct, indexed, indirect, indirect-count), the state ops state_op takes (msf_crosses; mtl_exec does nothing else for them, so none ends a pass) and barriers, up to the
+#   first other op. Pass 2, the proof, only for a pass that ends with a resolve run: S, R's scissor and the pipeline / argument-table generations are saved, the crossed state
+#   ops replayed (state_op; a program bind into S.bst alone, so bind_stages makes no combined program the restore could not take back), each draw checked with S as it will be
+#   there (msf_draw_ok, the opening draw too), and everything put back exactly (only the 64-byte blocks of S the replay changed are written back: no argument table marked
+#   dirty, no pipeline looked up again). A draw passes when, on its vertex and fragment stages:
+#     read     no texture, image or texel-buffer binding resolves to a texture ID whose storage overlaps a destination (READ), or an attachment of the pass (FEEDBACK: fb_prepare
+#              would end the pass for a snapshot); a TEXU handle (a word in a uniform buffer) is resolved as encode_args and 0543's read-back observer resolve it — ubo_bind_handle
+#              (or element 8k of an array) -> ubo_tex_id -> the registration tex_fast_rid binds — from memory, refused when an inline update deferred in this pass or a GPU
+#              write queued in this submission covers the word; dynamic, pool and handle tables, TEXD / TEXA / IMGU / TBUFU, an unregistered ID, a program not made yet: HANDLE
+#     path     no geometry, tessellation or mesh stage, primitive 14, mesh tasks, layer output, wide line, rasterizer discard or transform feedback, and (but the opening draw) no
+#              shader write or image atomic: PATH
+#     prep     nothing draw_ would run inside the open pass that ends it: an indirect conversion not made (ixc_run), 8-bit indices to widen (wide_run), an indirect-count draw
+#              whose record copy is not made (mdx_run) or whose count is read on the CPU (mdi_count may wait), an unaligned or padded vertex stream (vbuf_prepare), a texture-ID
+#              view not made whose texture lacks the format-view usage (tex_by_id's upgrade copies through blit()): PREP
+#     updates  with inline updates deferred (g_nubd): none overlaps a buffer it reads but uniform bindings they cover whole (ubd_conflict would end the pass): UBD; a multi-draw
+#              lands them first: UBD
+#   and the pass: no ORDER_INDIRECT_DATA barrier, no ordering barrier after an opening draw that writes from shaders (mtl_exec ends the pass there): BARRIER; the engine's own
+#   split cannot be reached before the resolve (pass_split_try: DM_NVN_PASS_SPLIT draws since the last cut, unless a memoryless attachment holds the pass; a visibility slot
+#   exhausted): SPLIT. Anything else stops the scan with no fusion: a target change, a clear, a copy, a dispatch, a counter, an event, a fence, an inline update, a render-enable
+#   change, DrawTexture, transform-feedback state (WORK), the submission's end or a call stack deeper than 8 (END), the cap (CAP). A pass that ends before its resolve op all the
+#   same (a split the scan did not foresee) resolves at that end, as Metal requires: counted (g_msf_early), its resolve ops take the copy path again (g_msf_late), the bytes
+#   those of the separate resolve; the pass it opens again is scanned anew.
+#
+# AN EXTERNAL REVIEW'S RULES (each checked against the code; t_ms_fuse case 7 for each that applies):
+#   1 barriers (Metal 4 tracks no hazards): APPLIED. The resolve pass of its own began with the full consumer barrier (enc_r_begin) and ended with full barriers (m4_end), so
+#     every earlier read or write of a destination was ordered before its resolve, and the resolve before every later access. The fused pass gets the same on both sides:
+#     msf_scan sets g_last_end_relaxed = 0 once it fuses, so enc_r_begin_pass gives the fused pass the full consumer barrier (DM_NVN_BARRIER=game skips it for a draw pass
+#     right after a relaxed-ended one), and msf_take sets it 0 again when the pass ends, so the next draw pass takes it. With DM_NVN_BARRIER unset every draw pass has it
+#     already. The guest's barriers crossed inside the pass order the pass's draws among themselves (none of them reads a destination); the two that end the pass are refused.
+#   2 inline uniform updates mid-pass: APPLIED, as refusals. An OP_UPDATE_UB between the opening draw and the resolve stops the scan (WORK: not simulated); a handle word that
+#     an update deferred before the pass (g_nubd, not landed) or a GPU write queued in this submission covers: HANDLE. The uniform binds crossed are replayed, so each draw's
+#     handles are read from the buffer it will have bound, at the point of the stream where encode_args reads them.
+#   3 implicit pass cuts between the draws: APPLIED (the prep, read, updates, path, barrier and split rules above are each a place draw_ or mtl_exec ends an open pass:
+#     fb_prepare's snapshot, ixc_run, wide_run, mdx_run / mdi_count, vbuf_prepare, tex_by_id's view upgrade, ubd_conflict, an ordering barrier after shader writes,
+#     pass_split_try, the visibility slots); a CPU-written texture's upload (tex_sync) goes to the upload command buffer (g_up_cb, committed before the main one) and ends no
+#     pass, so it is crossed. The opening draw's own preparation ran before the pass opened. For 0543's memoryless attachments, which need the same (a cut stores nothing of
+#     them): msf_cut (the same proof, no destination, up to an op that ends the pass or the submission's end) is what 0543's mlz_take now asks before a range is attached
+#     memoryless; it had relied on pass_split_try alone (g_mlz_att).
+#
+# THE VALIDATION OF EACH RESOLVE (msf_plan; every refusal keeps the copy path, and one refusal in a run refuses the run):
+#   pass   plain draw pass only (msf_attach): no clear-only pass, no layered / slice-merged / face-split pass, no render area (g_rp_aw), no mirror, no geometry, tessellation,
+#          wide-line, mesh or transform-feedback path, no rasterizer discard, no waiting lazy clears or mesh runs; the pass covers the whole level (pass_dims == the level,
+#          renderTargetArrayLength <= 1)
+#   op     flags == DM_COPY_RESOLVE exactly, whole-level regions (as rec_downsample records them), src.samples > 1, dst.samples == 1, no 3D
+#   source one colour slot of this pass, attached as its own host texture (no view, no shadow), the one tex_mtl_all would give (msf_have: read-only, serial table only); 2D
+#          multisample; not depth, stencil, integer or block-compressed; its level / layer = the copy's
+#   dest   a plain GPU texture already made (msf_have: nothing made or refreshed by the scan); 2D or 2D array, 1 sample, RenderTarget usage, the copy's level and layer exist,
+#          its mip skip 0; not a side of a compressed-alias pair; no storage overlap with any attachment of the pass, nor with another destination of the run
+#   both   pixel formats exactly equal (the sRGB / linear pair refused: F_srgb, F_srgb_mix); the same size at the two levels
+#
+# HOOKS (line numbers in nvn_mtl.m after 0401..0539 + 0541 + this patch, 23 482 lines), each one int test when off:
+#   2557-2561 declarations (g_msf_mode, g_msf_n, msf_attach, msf_store)      2565 mtl_sub_begin: g_msf_n = 0 (a plan names one submission's ops)
+#   7898 rp_begin_ex_, before 0541's mla_pass and the store bookkeeping: if (g_msf_mode) msf_attach(pd)
+#   15986 sd_finish, after 0541's mla_att: if (g_msf_n && !t->depth && msf_store(t->idx)) sa = dead ? MultisampleResolve : StoreAndMultisampleResolve
+#   19613 copy_t2t_enc, first line: if (g_msf_n && (c->flags & DM_COPY_RESOLVE)) { fd = msf_take(c); if (fd) return fd; }
+#   17981-18129 the msf_* block, before csh_dispatch_ahead: the plan g_msf (up to MSF_MAX resolves: op, serials, destination, slot; the pass; done: ended at its first
+#   resolve op or before), the counters, msf_on, msf_log, msf_have, msf_slot, msf_plan, msf_drop, msf_attach, msf_store, msf_fused (0543's mlz_pass), msf_take (the pass's
+#   end, then g_last_end_relaxed = 0); the prototypes of msf_scan and msf_cut
+#   23185-23481 the scan: msf_crosses, msf_prog, msf_bind_program, msf_shaders, msf_ubo_word, msf_tid, msf_ubd_clear, msf_draw_ok, msf_multi_ok, msf_put_back, msf_memless,
+#   msf_prove, msf_open_ok, msf_scan (g_last_end_relaxed = 0 when it fuses), and 0543's cut test: msf_ends, msf_cut. Placed after the last line 0543 and 0544 are cut
+#   against, so they apply where they were cut; every other line of this patch replaces one of the previous version.
+#   Plus: docs/env_switches.tsv one row; dm/gfx/tests/t_ms_fuse.m and its Makefile rule (MTL_SHADER_VALIDATION=1, both DM_NVN_BARRIER modes; -DMSF_MEMLESS when nvn_mtl.m
+#   has 0543's mlz_pass).
+#
+# FOR THE MEMORYLESS PROMOTION THAT BUILDS ON THIS (0543): a fused slot is the only place a multisample target is resolved by the pass that wrote it; msf_fused(slot) says so
+#   at the pass's opening, sd_finish's line 15986 is where its store becomes MultisampleResolve (no store) when the target is memoryless, and msf_plan is where a memoryless
+#   source is taken as its twin. A memoryless target is legal only where that store is MultisampleResolve AND the pass ends at the resolve (C_d2/C_d3, F_cancel): the scan's
+#   proof that no crossed draw ends the pass gives that, 0543 keeps pass_split_try from splitting a pass with a memoryless attachment, and msf_cut gives 0543 the same proof
+#   for a pass with no fusion (a memoryless depth target, a colour twin whose resolve is not fused).
+#
+# NOT VERIFIED (and what does not transfer from this Mac): a game; a device (iPhone16,1, A17 Pro, Apple9: the validation layer's verdicts are the same code, the GPU is not);
+#   the gain (bandwidth, GPU time) and the scan's cost on the iPhone's submit thread (and msf_cut's, once per watched range per pass with DM_NVN_MEMLESS=1); which passes of a
+#   real game end with a resolve the scan can prove (passes with inline uniform updates, compute, clears or copies before their Downsample stay unfused by construction, and
+#   with DM_NVN_MEMLESS such a pass now keeps its ranges private). Residual risk the scan cannot remove: a handle word or a deferred bind's handles the CPU rewrites between
+#   the pass's opening and the draw that reads them (the engine reads both at encode time; NVN forbids changing memory the GPU is to read).
+#
+# Apply with: `patch -p1` at the root of the engine tree, after 0541 (scripts/build-host.sh does, in name order). Regenerate it if that tree moves: the index lines below are the
+# blobs it was cut against.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index c44816e..4c48c3b 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -3046,8 +3046,14 @@ void mtl_prepare(void) {
+ static void movie_trim(int all);
+ static unsigned g_evict_why[5];   // the last trim's packages (pkg_evict_idle): considered, used within PKG_IDLE_DS, of a kind not freed (sparse, placed, a view), GPU-written, held (pin, sharing table, takeover)
+ static int g_fb_tiled_bar;   // the last fragment-ordering barrier in this pass's target sequence had ORDER_FRAGMENTS_TILED without ORDER_FRAGMENTS or ORDER_PRIMITIVES (fb_tile_plan 'tiled' calls)
++// 0542, DM_NVN_MS_FUSE (the msf_* block before csh_dispatch_ahead, its scan msf_scan at the end of this file): multisample resolves fused into the store of the pass that drew the
++// samples. g_msf_mode is 0 when the switch is unset (read at the first pass) and g_msf_n is 0 whenever no plan exists, so each hook below is one int test on the default path
++static int g_msf_mode = -1, g_msf_n;
++static void msf_attach(MTL4RenderPassDescriptor *pd);   // rp_begin_ex_: put the resolves this pass ends with on its descriptor
++static int msf_store(int slot);                          // sd_finish: 1 when that colour slot's store must resolve
+ void mtl_sub_begin(void) {
+     mtl_init(); g_sub_serial++; g_seg = 0; g_vis_need = 1; g_fb_tiled_bar = 0;   // until its first samples-passed reset or report (vis_need_scan)
++    g_msf_n = 0;   // 0542: a plan names an op of one submission's command memory (freed after it; a new one can reuse the address)
+     treg_sparse_notes();   // the mappings made before this submission
+     big_retired_chunks_flush();   // buffer-backed textures over chunks retired by lengthening or fallback promotion
+     { void nvn_shadow_sync(void); nvn_shadow_sync(); }   // CPU writes behind per-run shadowed sparse mappings, before any texture or shader read of this submission
+@@ -10620,6 +10626,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+             return NULL;
+         }
+     }
++    if (g_msf_mode) msf_attach(pd);   // 0542 DM_NVN_MS_FUSE: the resolve this pass ends with rides on its store (before the audit and the store bookkeeping below, which see it)
+     // Bandwidth ledger: attachments with Load count as load, all attachments count as store (currently always Store)
+     mla_pass(pd);   // DM_MEMORYLESS_AUDIT: does this pass resolve its own multisample attachments?
+     int nload = 0, natt = 0;
+@@ -22503,6 +22510,9 @@ static void sd_finish(void) {
+         int dead = (udc_dead || img_dead) && !(ds_store && t->depth && t->fam_tex == ds_tex);
+         MTLStoreAction sa = dead ? MTLStoreActionDontCare : MTLStoreActionStore;
+         mla_att(t->ser, t->samples, t->load, t->wrote, sa != MTLStoreActionDontCare, t->depth);   // DM_MEMORYLESS_AUDIT: what a memoryless target would need here
++        // 0542 DM_NVN_MS_FUSE: a slot whose descriptor carries a resolve target (msf_attach) must resolve: Metal refuses any other final store for it (tools/metal-oracle F_cancel).
++        // The samples are stored or not exactly as decided above: Store becomes StoreAndMultisampleResolve, DontCare becomes MultisampleResolve
++        if (g_msf_n && !t->depth && msf_store(t->idx)) sa = dead ? MTLStoreActionMultisampleResolve : MTLStoreActionStoreAndMultisampleResolve;
+         if (t->depth == 1) [g_enc setDepthStoreAction:sa]; else if (t->depth == 2) [g_enc setStencilStoreAction:sa]; else [g_enc setColorStoreAction:sa atIndex:(NSUInteger)t->idx];
+         if (!dead && t->fam_tex) {
+             fam_mark_valid((__bridge id<MTLTexture>)t->fam_tex);
+@@ -26252,6 +26262,155 @@ static int csh_cs(NvShader *cs, const p_dispatch *dp, csh_rng *w, int *nw, int *
+             default: break; } }
+     return 1;
+ }
++// ---------- 0542, DM_NVN_MS_FUSE: a multisample resolve fused into the store of the pass that drew the samples ----------
++// nvnCommandBufferDownsample (and its Tiled / TextureView forms) is recorded as OP_COPY_T2T with DM_COPY_RESOLVE (hle_nvn.c rec_downsample) and copy_t2t_enc resolves it in a pass of
++// its own: the drawing pass stores the samples in full, that pass loads them back in full and stores them again beside the resolved texels. Here, when a draw opens a pass, the ops
++// after it are read (msf_scan, at the end of this file: op_next, every read a copy, the replay state put back as it was) across the pass's draws and their state up to the first
++// op that is neither. When that op is the resolve of one of this pass's colour attachments (or a run of resolves of several of them, state only between), every one of them
++// validates (msf_plan), and every draw crossed provably keeps the pass open and reads nothing a resolve writes, the targets go on the descriptor (resolveTexture / Level /
++// Slice), the slots' stores resolve (msf_store), and the first resolve op only ends the pass (msf_take). The pass ends where it ended without the fusion, so each destination
++// is written at the same point of the stream: nothing between that end and a later resolve op of the run can read it. tools/metal-oracle F / F4 (6 to 48 draws in
++// the pass) and F_mrt / F4_mrt (two attachments, two resolves), legacy and Metal 4 encoders with the deferred store this engine uses: byte-identical against Store + resolve passes.
++//   unset or 0  off: the default; rp_begin_ex_ tests one int (g_msf_mode), sd_finish and copy_t2t_enc test g_msf_n, which stays 0
++//   1           on; ab alternates it with the DM_AB phases
++// What it does not fuse (the copy path resolves these as before): msf_plan's refusals below, and msf_scan's (an op it cannot prove, a draw that may read a destination or split
++// the pass). A planned slot resolves at whatever end its pass gets (Metal refuses any other final store once the target is attached: tools/metal-oracle F_cancel); a pass that
++// ends before its resolve op anyway (a split the scan did not foresee) resolves there, counted (g_msf_early), and its resolve ops take the copy path again (g_msf_late)
++// How the pieces meet, in replay order:
++//   rp_begin_ex_   msf_attach, before 0541's mla_pass (which counts every target on the descriptor as a resolve made in the pass that drew it) and the store bookkeeping (Unknown)
++//   sd_finish      msf_store: a planned slot's deferred store becomes StoreAndMultisampleResolve (from Store) or MultisampleResolve (from DontCare): samples kept as decided before
++//   copy_t2t_enc   msf_take: the plan's first resolve op ends the pass (every planned slot resolves there) and each op of the run takes its destination; after an early end it
++//                  gives nil and the copy path resolves in a pass of its own as without the fusion (the samples were stored, or dead: memory holds them then)
++//   mtl_sub_begin  g_msf_n = 0: a plan names ops of one submission's command memory
++// 0543 (DM_NVN_MEMLESS) builds on it: a multisample colour slot msf_fused reports is the only one a memoryless twin may take (stored MultisampleResolve, never with Store), and a
++// memoryless attachment keeps pass_split_try from splitting its pass (g_mlz_att), so msf_scan's split rule does not count draws for such a pass
++// Stop reasons (one per pass not fused, the first found): pass kind (msf_attach's opening checks), stream end, work first (an op the scan does not cross), plain copy, source not
++// attached, geometry / format, destination and pass area (msf_plan), read by a draw, scan cap, barrier, feedback, handle not resolved, draw path, draw preparation, deferred
++// uniform update and pass split (msf_scan's rules, written out above it at the end of this file)
++// Cost: pass 1 reads op headers only, and most passes stop at their first op that is no draw or state (a target change); pass 2, the proof, runs only for a pass that ends with a
++// resolve run: S (36 KB) compared and only its changed 64-byte blocks copied, each way, and each crossed draw's bindings. g_msf_scan_ns / g_msf_scan_ops ([msf] line) measure it.
++// The Metal side of every rule (resolve at any end, sRGB pairs, many draws, two attachments): tools/metal-oracle FINDINGS.md §7b of iBuilderNX
++enum { MSF_MAX = 8, MSF_SCAN_MAX = 4096 };   // the resolves one pass can carry (its colour slots); the ops and multi-draw draws msf_scan reads at most (as 0543's mlz_ahead)
++enum { MSF_W_PASS, MSF_W_END, MSF_W_WORK, MSF_W_COPY, MSF_W_SRC, MSF_W_FMT, MSF_W_DST, MSF_W_READ, MSF_W_AREA, MSF_W_CAP, MSF_W_BARRIER, MSF_W_FEEDBACK, MSF_W_HANDLE, MSF_W_PATH,
++       MSF_W_PREP, MSF_W_UBD, MSF_W_SPLIT, MSF_W_N };   // why a pass was not fused (g_msf_stop, the [msf] line); msf_scan's comment says what each covers
++static const char *const k_msf_stop[MSF_W_N] = {"pass kind", "stream end", "work first", "plain copy", "source not attached", "geometry / format", "destination", "read by a draw",
++    "pass area", "scan cap", "barrier", "feedback", "handle not resolved", "draw path", "draw preparation", "deferred uniform update", "pass split"};
++typedef struct { const uint8_t *op; uint64_t sser, dser; __strong id<MTLTexture> dtex; int slot; uint8_t ended, taken; } msf_ent;   // one resolve of the plan
++// The plan of the pass being encoded (one: the scan stops at the first op that is no draw, state or resolve of the run). done: 1 once that pass ended at the plan's first resolve op
++// (msf_take: every planned slot resolved there), 2 once it ended before it; taking: msf_take is ending it
++static struct { uint64_t pass; int n, taking; uint8_t done; msf_ent e[MSF_MAX]; } g_msf;
++static uint64_t g_msf_planned, g_msf_passes, g_msf_taken, g_msf_late, g_msf_early, g_msf_stop[MSF_W_N];   // resolves planned, passes planned, taken at their op, resolved again, passes ended early
++static uint64_t g_msf_scans, g_msf_scan_ns, g_msf_scan_ops, g_msf_scan_top, g_msf_proofs, g_msf_draws;   // the scan's cost: scans, their time, ops read, the most read once; proofs (state replayed), draws proven
++static int fmt_int_or_ds(MTLPixelFormat f);
++static void msf_scan(MTL4RenderPassDescriptor *pd); static int msf_cut(void);   // msf_attach's scan, 0543's cut test: at the end of this file, past the later patches' lines
++static int msf_on(void) {
++    if (g_msf_mode < 0) { g_msf_mode = sw_mode("DM_NVN_MS_FUSE", 0); if (g_msf_mode == 1) MLOG("DM_NVN_MS_FUSE=1: a multisample resolve that ends the pass which drew its source rides on that pass's store (engine-patches/0542)"); }
++    return g_msf_mode && sw_on(g_msf_mode);
++}
++static void msf_log(int force) {   // at 1, 10, 100, 1000 and every 10 000 fused passes; force: msf_scan, while none fused (the reasons)
++    uint64_t n = g_msf_passes; if (!force && n != 1 && n != 10 && n != 100 && n != 1000 && n % 10000) return;
++    char b[640]; size_t o = 0; b[0] = 0;
++    for (int i = 0; i < MSF_W_N && o < sizeof b - 1; i++) if (g_msf_stop[i]) { int r = snprintf(b + o, sizeof b - o, "%s%s %llu", o ? ", " : "", k_msf_stop[i], (unsigned long long)g_msf_stop[i]); if (r > 0) o += (size_t)r; }
++    if (o > sizeof b - 1) o = sizeof b - 1;
++    MLOG("[msf] %llu resolves fused into the pass that drew them (%llu passes), %llu taken at their op, %llu resolved again in a pass of their own (%llu passes ended before their op); "
++         "not fused: %s; scan: %llu passes, %.2f us and %.1f ops each (%llu at most), %llu proofs over %llu draws", (unsigned long long)g_msf_planned, (unsigned long long)n,
++         (unsigned long long)g_msf_taken, (unsigned long long)g_msf_late, (unsigned long long)g_msf_early, o ? b : "none", (unsigned long long)g_msf_scans,
++         g_msf_scans ? g_msf_scan_ns / 1000.0 / (double)g_msf_scans : 0.0, g_msf_scans ? (double)g_msf_scan_ops / (double)g_msf_scans : 0.0, (unsigned long long)g_msf_scan_top,
++         (unsigned long long)g_msf_proofs, (unsigned long long)g_msf_draws);
++}
++// The host texture tex_mtl_all would return for t, made, uploaded and refreshed by nothing: nil when t has none yet, when its content comes from its storage (a package, CPU-written, a
++// sparse virtual pool), or when it is a view (the resolver may drop a stale one). Reads the serial table only, as tex_made does
++static id<MTLTexture> msf_have(const tex_t *t) {
++    if (!t || !t->serial || t->magic != MAGIC('T', 'E', 'X', 0) || (t->pool && t->pool->magic != MAGIC('P', 'O', 'O', 'L'))) return nil;
++    if (t->d.target == NVN_TEXTURE_TARGET_BUFFER || tex_from_storage(t) || (t->pool && nvn_sparse_pool(t->pool))) return nil;
++    id have = tex_get(t->serial);
++    if (!obj_is_tex(have)) return nil;   // none, or a package
++    id<MTLTexture> m = have;
++    return m.parentTexture ? nil : m;
++}
++static int msf_slot(MTL4RenderPassDescriptor *pd, const tex_t *st) {   // the colour slot of this pass st is attached at, -1 none, -2 more than one
++    int slot = -1;
++    for (int i = 0; st && i < R.rt.n && i < 8; i++) if (R.rt.color[i] && R.rt.color[i]->serial == st->serial && pd.colorAttachments[i].texture) { if (slot >= 0) return -2; slot = i; }
++    return slot;
++}
++// The resolve op c (a copy of its record) against this pass: 1 with the slot it rides on, its destination texture, level and layer; 0 when it cannot (g_msf_stop says why).
++// What a draw of the pass reads is msf_scan's (msf_draw_ok, every draw crossed and the opening one)
++static int msf_plan(MTL4RenderPassDescriptor *pd, const p_copy_t2t *c, int *slot_out, __strong id<MTLTexture> *d_out, unsigned *dl_out, unsigned *dz_out) {
++#define MSF_NO(k) do { g_msf_stop[k]++; return 0; } while (0)
++    if (!(c->flags & DM_COPY_RESOLVE)) MSF_NO(MSF_W_COPY);   // a plain copy ends the pass first: the resolve, if any, is not this pass's
++    const tex_t *st = c->src, *dt = c->dst;
++    if (c->flags != DM_COPY_RESOLVE || !st || !dt || st->d.samples <= 1 || dt->d.samples > 1 || st->d.target == NVN_TEXTURE_TARGET_3D || dt->d.target == NVN_TEXTURE_TARGET_3D
++        || c->sr.xoffset || c->sr.yoffset || c->sr.zoffset || c->dr.xoffset || c->dr.yoffset || c->dr.zoffset) MSF_NO(MSF_W_FMT);   // rec_downsample records whole levels and nothing else
++    unsigned sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0, dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
++    unsigned sz0 = c->has_sv && c->sv.set_layers ? c->sv.min_layer : 0, dz0 = c->has_dv && c->dv.set_layers ? c->dv.min_layer : 0;
++    int slot = msf_slot(pd, st);
++    if (slot < 0) MSF_NO(MSF_W_SRC);   // another pass drew the samples, or two slots hold them
++    MTLRenderPassColorAttachmentDescriptor *a = pd.colorAttachments[slot];
++    id<MTLTexture> s = msf_have(st), d = msf_have(dt);
++    if (!s || a.texture != s || bcrt_is(a.texture)) MSF_NO(MSF_W_FMT);   // attached through a view, a shadow, or not the texture the copy path would resolve
++    if (!d) MSF_NO(MSF_W_DST);
++    if (s.sampleCount <= 1 || (s.textureType != MTLTextureType2DMultisample && s.textureType != MTLTextureType2DMultisampleArray) || s.pixelFormat != d.pixelFormat
++        || mtl_fmt_depth(s.pixelFormat) || fmt_int_or_ds(s.pixelFormat) || mtl_fmt_block(s.pixelFormat)) MSF_NO(MSF_W_FMT);
++    if (tex_mip_skip_for(st) || a.level != sl || a.slice != sz0 || sl >= s.mipmapLevelCount) MSF_NO(MSF_W_FMT);
++    if (d.sampleCount != 1 || (d.textureType != MTLTextureType2D && d.textureType != MTLTextureType2DArray) || !(d.usage & MTLTextureUsageRenderTarget) || tex_mip_skip_for(dt)
++        || dl >= d.mipmapLevelCount || dz0 >= d.arrayLength) MSF_NO(MSF_W_DST);
++    NSUInteger w = mip_extent(s.width, sl), h = mip_extent(s.height, sl), pw, ph;
++    if (w != mip_extent(d.width, dl) || h != mip_extent(d.height, dl)) MSF_NO(MSF_W_FMT);   // copy_t2t_enc's staging path: a resolve between two sizes
++    pass_dims(pd, (NSUInteger)R.rt.n, &pw, &ph);
++    if (pw != w || ph != h || (pd.renderTargetWidth && pd.renderTargetWidth < w) || (pd.renderTargetHeight && pd.renderTargetHeight < h) || pd.renderTargetArrayLength > 1) MSF_NO(MSF_W_AREA);
++    { tex_t o; if (bcp_find(dt, &o)) MSF_NO(MSF_W_DST); }   // a side of a compressed-alias pair: copy_t2t's bcp_before / bcp_after copy into its other side around the copy
++    for (int j = 0; j < R.rt.n && j < 8; j++) if (R.rt.color[j] && tex_storage_overlap(dt, R.rt.color[j])) MSF_NO(MSF_W_DST);   // attached to the pass it would resolve from
++    if (R.rt.depth && tex_storage_overlap(dt, R.rt.depth)) MSF_NO(MSF_W_DST);
++#undef MSF_NO
++    *slot_out = slot; *d_out = d; *dl_out = dl; *dz_out = dz0;   // the store action stays as it is: the bookkeeping after msf_attach sets Unknown, and sd_finish resolves (msf_store)
++    return 1;
++}
++// The plan goes (the references to its destinations with it); g_msf_n = 0 turns the sd_finish and copy_t2t_enc hooks off again
++static void msf_drop(void) { for (int k = 0; k < MSF_MAX; k++) g_msf.e[k].dtex = nil; g_msf.n = 0; g_msf.done = 0; g_msf_n = 0; }
++// rp_begin_ex_, before the store bookkeeping and the audit (mla_pass): reads, never writes, the stream after the draw that opens this pass (msf_scan)
++static void msf_attach(MTL4RenderPassDescriptor *pd) {
++    msf_drop();   // a plan is this pass's: one an earlier pass made has resolved at that pass's end (msf_store) or been taken
++    if (!msf_on()) return;
++    op_hdr h0 = {0}; if (g_exec_cur) memcpy(&h0, g_exec_cur, sizeof h0);
++    if (!pd || !g_exec_next || !g_exec_cur || (h0.op != OP_DRAW && h0.op != OP_DRAW_IDX) || g_ret_n > 8 || g_enc_mode || g_geo_omit_colors || g_nlc || g_rp_layered || g_rp_aw
++        || g_sm_pass || g_fsp_pass || g_nrtm || g_geo_program || g_geo_mesh.on || g_wl.on || g_mtk.on || g_mrun.n || g_tf_enc || S.tf_on || S.rast_discard) { g_msf_stop[MSF_W_PASS]++; return; }
++    uint64_t t0 = bp_now(); msf_scan(pd); g_msf_scans++; g_msf_scan_ns += bp_now() - t0;
++}
++// sd_finish, for colour slot `slot` of the pass ending: 1 when its descriptor carries a planned resolve target (marked: it resolves now, at msf_take's end of the pass or before)
++static int msf_store(int slot) {
++    if (g_msf.pass != g_stat_pass) return 0;
++    for (int k = 0; k < g_msf.n; k++) if (g_msf.e[k].slot == slot && !g_msf.e[k].ended) {
++        g_msf.e[k].ended = 1;
++        if (!g_msf.done) { g_msf.done = g_msf.taking ? 1 : 2; if (!g_msf.taking) g_msf_early++; }
++        return 1; }
++    return 0;
++}
++static int msf_fused(int slot) {   // the pass opening (0543's mlz_pass, before its encoder): 1 when colour slot `slot` carries a planned resolve
++    if (!g_msf_n || g_msf.pass != g_stat_pass + 1 || g_msf.done) return 0;
++    for (int k = 0; k < g_msf.n; k++) if (g_msf.e[k].slot == slot) return 1;
++    return 0;
++}
++// copy_t2t_enc at a DM_COPY_RESOLVE op: the destination when this op's resolve rode on the store of its pass (the plan's first resolve op ends that pass, every planned slot resolving
++// as it closes; the later ones of the run find theirs made), nil for the copy path
++static id<MTLTexture> msf_take(const p_copy_t2t *c) {
++    msf_ent *e = NULL; int left = 0;
++    for (int k = 0; k < g_msf.n; k++) { if (g_msf.e[k].op == g_exec_cur && !g_msf.e[k].taken) e = &g_msf.e[k]; left += !g_msf.e[k].taken; }
++    if (!e || !c->src || !c->dst || c->src->serial != e->sser || c->dst->serial != e->dser) return nil;
++    if (!g_msf.done) {   // the first of the run: its pass is open
++        if (!g_enc || g_stat_pass != g_msf.pass) { msf_drop(); g_msf_late++; return nil; }
++        // Its host texture changed since: the pass still resolves into the old one when it ends (Metal requires it once the target is attached); the copy path fills the new one
++        if (msf_have(c->dst) != e->dtex) { g_msf_late++; e->taken = 1; return nil; }
++        g_msf.taking = 1; rp_end(); g_msf.taking = 0;   // sd_finish: msf_store resolves every planned slot (g_msf_n is still 1 here: it gates that hook)
++        g_last_end_relaxed = 0;   // the next draw pass waits for this store whole, as for copy_t2t_enc's own resolve pass (enc_r_begin, m4_end: full barriers)
++    }
++    id<MTLTexture> d = e->dtex; e->taken = 1;
++    if (g_msf.done != 1 || !e->ended || msf_have(c->dst) != d) { g_msf_late++; if (left <= 1) msf_drop(); return nil; }   // its pass ended before: resolved again in a pass of its own
++    sparse_gpu_wrote(c->dst); tu_wrote(d);   // what copy_t2t_enc records after making the destination
++    if (mla_mode()) g_mla.resolve++;   // DM_MEMORYLESS_AUDIT (0541): one more resolve, counted as made in the pass that drew it (mla_pass), not as one of its own (mla_resolve)
++    g_msf_taken++; if (left <= 1) msf_drop();
++    PD("F %llu resolve %llu -> %llu: resolved at the store of this pass, no resolve pass", (unsigned long long)g_stat_pass, (unsigned long long)c->src->serial, (unsigned long long)c->dst->serial);
++    return d;
++}
+ // Whether a dispatch comes before the first op that would stop cs_hoist_try's scan, looking at op codes only. Most passes have none: the scan then saved and restored the
+ // whole replay state (S, R) and marked every argument table dirty at each pass's first draw for nothing (BotW: 2.5% of the submit thread in those copies alone).
+ // Ops it cannot rule out (draws whose reads may stop the full scan) count as passable, so a 1 here only means the full scan may move something
+@@ -28813,6 +28972,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+ static id<MTLBuffer> g_t2t_depth_plane; static id<MTLBuffer> g_t2t_trace_tb; static int g_t2t_trace_tn; static id<MTLTexture> g_msaa_stage[4]; static int g_msaa_stage_n;
+ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
+     if (!c->src || !c->dst) return nil;
++    if (g_msf_n && (c->flags & DM_COPY_RESOLVE)) { id<MTLTexture> fd = msf_take(c); if (fd) return fd; }   // 0542 DM_NVN_MS_FUSE: resolved by the store of the pass that drew it (the run's first op ends it)
+     if (lc_sel_on()) {
+         if (g_enc) rp_end();
+         else {
+@@ -33683,4 +33843,301 @@ void mem_census(const char *why) { @autoreleasepool {
+ #include "nvn_msl_trailer.inc"
+ #include "nvn_rt_recycle.inc"
+ #include "nvn_teardown.inc"
++// ---------- 0542, DM_NVN_MS_FUSE: the scan that decides a fusion (msf_attach), and 0543's cut test (msf_cut), at the end of this file so the patches after 0542 apply where cut ----------
++// A fusion cannot be called off once its pass is open (Metal requires the resolve at whatever end the pass gets: tools/metal-oracle F_cancel), so it is decided here, at rp_begin_ex_,
++// with nothing guessed. Two passes over the ops after the draw that opens the pass, both read-only (op_next; every record read through a copy):
++//   1. by op code, up to MSF_SCAN_MAX ops: draws (OP_DRAW, OP_DRAW_IDX, OP_MULTI_DRAW: direct, indexed, indirect, indirect-count), the state ops state_op takes (msf_crosses: mtl_exec
++//      does nothing else for them, so none ends a pass) and barriers, up to the first op that is none of these. When that op is the resolve of a colour attachment of this pass,
++//      the resolves of other colour attachments right after it (state only between, the pass has ended there) join it: every one of them must pass msf_plan, or none is fused.
++//   2. the proof, only for a pass that ends with such a run: the replay state (S, R.sc, the pipeline and argument-table generations) is saved, the crossed state ops are replayed
++//      into it (state_op; a program bind into S.bst alone, so bind_stages makes no combined program the restore could not take back), every draw is checked as it will run
++//      (msf_draw_ok: the opening draw too), and the state is put back exactly (no argument table marked dirty, no pipeline looked up again).
++// A draw passes when it provably keeps the pass open and reads nothing a planned resolve writes:
++//   read     no texture, image or texel-buffer binding of its vertex or fragment shader resolves to a texture ID whose storage overlaps a destination (READ) or an attachment of the
++//            pass (FEEDBACK: fb_prepare would end the pass for a snapshot); bindless handles in a uniform buffer (TEXU) resolved as encode_args and 0543's read-back observer
++//            resolve them (ubo_bind_handle -> ubo_tex_id -> the registration tex_fast_rid binds), from memory, refused when an inline update deferred in this pass or any GPU write
++//            queued in this submission covers the word (HANDLE); dynamic, pool and handle tables, TEXD / TEXA / IMGU / TBUFU, an unregistered ID, a program not made yet: HANDLE
++//   path     no geometry, tessellation or mesh stage, primitive 14 or mesh tasks, layer output (a layered pass), wide line, rasterizer discard, transform feedback, and no shader
++//            write or image atomic (an ordering barrier would end the pass before it, image_prepare may upgrade it): PATH
++//   prep     what draw_ would run inside the open pass and that ends it: an indirect conversion not made yet (ixc_run), 8-bit indices to widen on the GPU (wide_run), an
++//            indirect-count draw whose record copy is not made (mdx_run) or whose count is read on the CPU (mdi_count may wait), an unaligned or padded vertex stream (vbuf_prepare),
++//            a texture-ID view whose encode may upgrade its texture (tex_by_id's format-view upgrade copies through blit()): PREP
++//   updates  with inline updates deferred (g_nubd): none overlaps a buffer it reads but a uniform binding they cover whole (ubd_conflict ends the pass to land them): UBD; a
++//            multi-draw lands them first (draw_multi): UBD
++// and the pass as a whole: no barrier with ORDER_INDIRECT_DATA (it ends the multi-draw copies) and no ordering barrier after an opening draw that writes from shaders (mtl_exec ends
++// the pass there): BARRIER; the engine's own split (pass_split_try, DM_NVN_PASS_SPLIT draws since the last cut, unless a memoryless attachment holds it) or a visibility slot
++// exhausted cannot be reached before the resolve: SPLIT. Everything else stops the scan with no fusion: a target change, a clear, a copy, a dispatch, a counter, an event, a fence,
++// an inline update, a render-enable change, DrawTexture, transform-feedback state (WORK); the submission's end or a call stack deeper than 8 (END); MSF_SCAN_MAX ops (CAP)
++static int msf_crosses(uint32_t op) {
++    switch (op) {
++        case OP_ALPHA_REF: case OP_BIND_IMG: case OP_BIND_PROGRAM: case OP_BIND_SAMP: case OP_BIND_SSBO: case OP_BIND_STATE: case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_UBO:
++        case OP_BIND_UBO_SMALL: case OP_BIND_VATTR: case OP_BIND_VBUF: case OP_BIND_VBUF1: case OP_BIND_VSTREAM: case OP_BLEND_COLOR: case OP_COPY_STRIDE: case OP_DEPTH_CLAMP:
++        case OP_DEPTH_RANGE: case OP_LINE_WIDTH: case OP_PATCH_SIZE: case OP_POLY_OFFSET: case OP_PRIM_RESTART: case OP_PUSH_CONST: case OP_RAST_DISCARD: case OP_SCISSOR:
++        case OP_SET_SAMP_POOL: case OP_SET_TEX_POOL: case OP_STENCIL: case OP_TF_BIND: case OP_VIEWPORTS: case OP_VP_SWIZZLE:
++            return 1;
++        default: return 0;
++    }
++}
++// A program's object as prog_get finds it once made; nil when it is not (prog_get would load its shaders: nothing is loaded here)
++static const void *msf_prog(const prog_t *p) { return p && p->serial ? own_live_ref(p->serial) : NULL; }   // (__bridge NvProg *): serial_get with no retain
++// OP_BIND_PROGRAM during the proof: S.bst as bind_stages sets it, and the ray-tracing and compute bindings as state_op does, with no combined program made (S.prog is put back after)
++static void msf_bind_program(const p_bind_program *b) {
++    const prog_t *p = b->prog;
++    if (b->stages && p && !p->nstage && p->serial) { __unsafe_unretained NvProg *pr = (__bridge NvProg *)msf_prog(p); if (pr && pr->raytracing) { S.rprog = p; return; } }
++    if (b->stages & 0x20) S.cprog = p;
++    int g = gfx_stage_bits(b->stages); for (int st = 0; st < 5; st++) if (g >> st & 1) S.bst[st] = p;
++}
++// The shaders the draw runs, stage by stage, as bind_stages combines S.bst. 0: a program not made yet. *none: no program (draw_ drops the draw before any pass work).
++// The last answer is kept (c): binds are far fewer than draws, and each lookup takes the serial table's lock
++typedef struct { const prog_t *bst[5]; uint64_t ser[5]; __unsafe_unretained NvShader *sh[5]; int none, ok, valid; } msf_shc;
++static int msf_shaders(msf_shc *c, __unsafe_unretained NvShader *sh[5], int *none) {
++    int hit = c->valid; for (int st = 0; st < 5 && hit; st++) hit = c->bst[st] == S.bst[st] && (!S.bst[st] || c->ser[st] == S.bst[st]->serial);
++    if (!hit) {
++        int ok = 1; __unsafe_unretained NvShader *t[5] = {nil, nil, nil, nil, nil};
++        const prog_t *v = S.bst[0] ? S.bst[0] : S.bst[4];
++        int same = 1; for (int st = 1; st < 5; st++) if (S.bst[st] && S.bst[st] != v) same = 0;
++        if (v && same && S.bst[1] == v) { __unsafe_unretained NvProg *p = (__bridge NvProg *)msf_prog(v); if (p) for (int st = 0; st < 5; st++) t[st] = p->sh[st]; else ok = 0; }
++        else if (v) for (int st = 0; st < 5; st++) if (S.bst[st]) { __unsafe_unretained NvProg *p = (__bridge NvProg *)msf_prog(S.bst[st]); if (p) t[st] = p->sh[st]; else ok = 0; }
++        for (int st = 0; st < 5; st++) { c->bst[st] = S.bst[st]; c->ser[st] = S.bst[st] ? S.bst[st]->serial : 0; c->sh[st] = t[st]; }
++        c->none = !v; c->ok = ok; c->valid = 1;
++    }
++    for (int st = 0; st < 5; st++) sh[st] = c->sh[st];
++    *none = c->none; return c->ok;
++}
++// The 32-bit word at byte off of uniform slot reg as ubo_read gives it from memory: 1 with it (0 when the slot is unbound, too short or in no pool: the dummy, as there); 0 when it
++// cannot be told here: an inline update deferred in this pass or any GPU write queued in this submission covers it (ubo_read then reads a shadow or the current value)
++static int msf_ubo_word(int st, int reg, int off, uint32_t *h) {
++    *h = 0;
++    if ((unsigned)st >= NVN_RESOURCE_STAGES || (unsigned)reg >= 16 || off < 0) return 1;
++    const p_bind_buf *u = &S.ubo[st][reg]; uint64_t a = u->addr + (uint64_t)off;
++    if (!u->addr || (uint64_t)off + 4 > u->size) return 1;
++    if ((g_nubd && ubd_hits(a, a + 4)) || pend_hits(a, 4)) return 0;
++    void *mb; uint64_t mo; if (!mtl_addr(a, 4, &mb, &mo)) return 1;
++    memcpy(h, (const void *)(uintptr_t)a, 4); return 1;
++}
++typedef struct { int n; const tex_t *dst[MSF_MAX]; int open_w; uint64_t draws; msf_shc shc; } msf_ctx;   // the planned destinations; the opening draw writes from shaders; draws crossed
++// A texture ID the draw reaches: 0 when it reads nothing the plan writes and no attachment of the pass, and its encode makes no view that upgrades its texture; else the stop
++static int msf_tid(const msf_ctx *x, int tid) {
++    if (!tid) return 0;   // unbound: the dummy (encode_args)
++    os_unfair_lock_lock(&g_rmu);
++    int ok = tid > 0 && tid < g_ntreg && g_treg[tid].ok; tex_t t = ok ? g_treg[tid].t : (tex_t){0};
++    const treg_t *r = ok ? &g_treg[tid] : NULL;   // the view tex_fast_rid gives without tex_by_id (no view made, nothing upgraded): its epoch current, nothing noted since
++    int cached = r && r->view && g_ser_gen == g_ser_synced && r->view_ser == g_treg_ep && (!r->view_pkg || r->view_dirty == nvn_dirty_now()), fview = r && r->has_v && r->v.set_format;
++    os_unfair_lock_unlock(&g_rmu);
++    if (!t.serial) return MSF_W_HANDLE;
++    for (int k = 0; k < x->n; k++) if (tex_storage_overlap(&t, x->dst[k])) return MSF_W_READ;
++    for (int j = 0; j < R.rt.n && j < 8; j++) if (R.rt.color[j] && tex_storage_overlap(&t, R.rt.color[j])) return MSF_W_FEEDBACK;
++    if (R.rt.depth && tex_storage_overlap(&t, R.rt.depth)) return MSF_W_FEEDBACK;
++    if (!cached && fview) { id<MTLTexture> b = msf_have(&t); if (!b || !(b.usage & MTLTextureUsagePixelFormatView)) return MSF_W_PREP; }
++    return 0;
++}
++// ubd_conflict as a proof: 1 when no deferred inline update overlaps a buffer the draw reads, but uniform bindings they cover whole (those take shadows). Partly covered = conflict
++static int msf_ubd_clear(__unsafe_unretained NvShader *const sh[5], const p_draw *dw, const p_draw_idx *di) {
++    for (int s_ = 0; s_ < 16; s_++) if (S.vbuf[s_].address && ubd_hits(S.vbuf[s_].address, S.vbuf[s_].address + S.vbuf[s_].size)) return 0;
++    if (di && di->ibuf && ubd_hits(di->ibuf, di->ibuf + (uint64_t)di->count * 4)) return 0;
++    uint64_t ind = dw ? dw->ind : di ? di->ind : 0; if (ind && ubd_hits(ind, ind + 32)) return 0;
++    for (int st = 0; st < 2; st++) { __unsafe_unretained NvShader *s = sh[st]; if (!s) continue;
++        for (int i = 0; i < s->rf.nb; i++) { const nvn_rbind *b = &s->rf.b[i]; int tid = -1;
++            switch (b->kind) {
++                case NVN_RB_GMEM: return 0;   // any pool
++                case NVN_RB_TEX: case NVN_RB_TBUF: tid = (int)(bound_tex(st, b->reg) & 0xfffff); break;
++                case NVN_RB_IMG: tid = b->reg < 32 ? (int)(bound_img(st, b->reg) & 0xfffff) : 0; break;
++                case NVN_RB_CBUF: if (b->reg < 16 && S.ubo[st][b->reg].addr) { const p_bind_buf *u = &S.ubo[st][b->reg]; uint64_t ul = cb_len(s, b->reg, u->size);
++                    if (ubd_hits(u->addr, u->addr + ul) && !ubd_covers(u->addr, u->addr + ul)) return 0; } break;
++                case NVN_RB_SBUFP: case NVN_RB_UBOP: if (b->reg < 16) { const p_bind_buf *u = b->kind == NVN_RB_SBUFP ? &S.ssbo[st][b->reg] : &S.ubo[st][b->reg];
++                    if (u->addr && ubd_hits(u->addr, u->addr + (u->size ? u->size : 1))) return 0; } break;
++                case NVN_RB_TEXU: case NVN_RB_SAMPU: case NVN_RB_SBUFU: if (b->reg < 16 && S.ubo[st][b->reg].addr) { uint64_t h = S.ubo[st][b->reg].addr + (b->n ? 0 : b->off), n = b->n ? 8ull * b->n : b->kind == NVN_RB_SBUFU ? 8 : 4;
++                    if (ubd_hits(h, h + n) && !ubd_covers(h, h + n)) return 0;
++                    if (b->soff && b->sreg < 16) { uint64_t h2 = S.ubo[st][b->sreg].addr + (b->soff - 1u); if (ubd_hits(h2, h2 + 4) && !ubd_covers(h2, h2 + 4)) return 0; }
++                    if (b->kind == NVN_RB_TEXU) for (int k = 0, n2 = b->n ? b->n : 1; k < n2; k++) { uint32_t w; if (!msf_ubo_word(st, b->reg, b->n ? b->off + 8 * k : b->off, &w)) return 0;
++                        int is_tbuf = 0; os_unfair_lock_lock(&g_rmu); int hit = ubd_buffer_texture_hit(ubo_tex_id(w), &is_tbuf); os_unfair_lock_unlock(&g_rmu); if (hit) return 0; } }
++                    break;
++                default: break;
++            }
++            if (tid > 0) { int is_tbuf = 0; os_unfair_lock_lock(&g_rmu); int hit = ubd_buffer_texture_hit(tid, &is_tbuf); os_unfair_lock_unlock(&g_rmu); if (hit) return 0; }
++        }
++    }
++    return 1;
++}
++// The draw at hand, with S as the replay will have it there: 0 when it keeps the pass open and reads nothing a planned resolve writes; else the stop (see the rules above).
++// opening: the draw that opens the pass, whose preparation (conversions, copies, deferred updates) ran before the pass opened
++static int msf_draw_ok(msf_ctx *x, const p_draw *dw, const p_draw_idx *di, int opening) {
++    __unsafe_unretained NvShader *sh[5]; int none = 0;
++    if (!msf_shaders(&x->shc, sh, &none)) return MSF_W_HANDLE;
++    // an indirect-count draw: draw_ copies its record (mdx_run) or reads its count (mdi_count, which may wait) before it looks at the program: either would end the pass
++    if (!opening && ((dw && dw->mdi_cnt) || (di && di->mdi_cnt))) { uint64_t o = 0;
++        if (!mdx_wanted(dw, di) || !mdx_find(dw ? dw->ind : di->ind, dw ? dw->mdi_cnt : di->mdi_cnt, &o) || !o) return MSF_W_PREP; }
++    if (none) return 0;
++    int prim = dw ? dw->prim : di->prim;
++    if ((dw && dw->prim == DM_PRIM_MESH_TASKS) || prim == 14 || sh[2] || sh[3] || sh[4] || !sh[0] || sh[0]->layer_out || S.rast_discard || S.tf_on) return MSF_W_PATH;
++    if ((prim == 1 || prim == 2 || prim == 3) && roundf(S.line_width) >= 2.0f && wl_on()) return MSF_W_PATH;   // a wide line (wl_wanted): quads of its own path
++    for (int st = 0; st < 2; st++) { __unsafe_unretained NvShader *s = sh[st]; if (!s) continue;
++        if (s->rf.dyn || s->rf.pool || s->rf.htab) return MSF_W_HANDLE;
++        for (int i = 0; i < s->rf.nb; i++) { const nvn_rbind *b = &s->rf.b[i]; int why = 0;
++            int img = b->kind == NVN_RB_IMG || b->kind == NVN_RB_IMGU;
++            if ((b->rw && (img || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_GMEM)) || (b->atom && img)) { if (!opening) return MSF_W_PATH; x->open_w = 1; }   // prog_swrites, image_prepare
++            switch (b->kind) {
++                case NVN_RB_TEXD: case NVN_RB_TEXA: case NVN_RB_TEXH: case NVN_RB_TEXP: case NVN_RB_IMGU: case NVN_RB_TBUFU: return MSF_W_HANDLE;
++                case NVN_RB_TEX: case NVN_RB_TBUF: if (b->reg >= NTEX) return MSF_W_HANDLE; why = msf_tid(x, (int)(bound_tex(st, b->reg) & 0xfffff)); break;
++                case NVN_RB_IMG: if (b->reg >= 32) return MSF_W_HANDLE; why = msf_tid(x, (int)(bound_img(st, b->reg) & 0xfffff)); break;
++                case NVN_RB_TEXU: for (int k = 0, n = b->n ? b->n : 1; k < n && !why; k++) { uint32_t h, h2;   // an array: element k at byte 8k (draw_samples_rt); one: ubo_bind_handle
++                        if (!msf_ubo_word(st, b->reg, b->n ? b->off + 8 * k : b->off, &h)) return MSF_W_HANDLE;
++                        if (!b->n && b->soff) { if (!msf_ubo_word(st, b->sreg, b->soff - 1, &h2)) return MSF_W_HANDLE; h |= h2; }
++                        why = msf_tid(x, ubo_tex_id(h)); }
++                    break;
++                default: break;   // uniforms, samplers, storage buffers: guest memory, which the resolve does not write in either path (gsb_store runs after the resolve op)
++            }
++            if (why) return why;
++        }
++    }
++    if (opening) return 0;
++    if (ixc_wanted(dw, di) && !ixc_find(dw, di)) return MSF_W_PREP;
++    if (di && wide_wanted(di) && !wide_find(di)) return MSF_W_PREP;
++    for (int s_ = 0; s_ < 16; s_++) if ((S.vbuf[s_].address & 3) && S.vbuf[s_].size) return MSF_W_PREP;
++    { uint64_t keep[16]; memcpy(keep, g_vbuf_need, sizeof keep); vbuf_need(&sh[0]->rf, dw, di); int pad = 0; for (int s_ = 0; s_ < 16; s_++) pad |= g_vbuf_need[s_] != 0;
++      memcpy(g_vbuf_need, keep, sizeof keep); if (pad) return MSF_W_PREP; }   // (the opening draw's own g_vbuf_need, which its bind_vbufs reads after this, put back)
++    if (g_nubd && !msf_ubd_clear(sh, dw, di)) return MSF_W_UBD;
++    return 0;
++}
++// An indirect-count multi-draw (draw_multi): crossed only on the masked path with every draw's record copy made (mdx_prescan), and no deferred update for it to land first
++static int msf_multi_ok(msf_ctx *x, const p_multi_draw *m, int *guard) {
++    if (!m->cnt) return 0;   // draws nothing
++    if (g_nubd) return MSF_W_UBD;
++    p_draw arr = {.prim = m->prim, .instances = 1, .ind = m->ind, .mdi_cnt = m->cnt};
++    p_draw_idx idx = {.prim = m->prim, .itype = m->itype, .instances = 1, .ibuf = m->ibuf, .ind = m->ind, .mdi_cnt = m->cnt};
++    const p_draw *dw = m->itype < 0 ? &arr : NULL; const p_draw_idx *di = dw ? NULL : &idx;
++    if (m->max < 0 || m->max > MDX_SLOTS || !m->stride || !mdx_wanted(dw, di)) return MSF_W_PREP;   // the count read on the CPU (mdi_count): a wait for the GPU ends the pass
++    int why = msf_draw_ok(x, dw, di, 0); if (why) return why;   // the first draw's record (the same state for all)
++    for (int32_t i = 1; i < m->max; i++) { uint64_t o = 0; if (++*guard >= MSF_SCAN_MAX) return MSF_W_CAP;
++        if (!mdx_find(m->ind + (uint64_t)i * (uint64_t)m->stride, m->cnt, &o) || !o) return MSF_W_PREP; }
++    return 0;
++}
++// S put back from its copy, only the 64-byte blocks the replay changed: writing all of it after the replay cost 5-15 us on the M1 Pro where its lines were still another core's
++static void msf_put_back(void *dst, const void *src, size_t n) {
++    uint8_t *d = dst; const uint8_t *s_ = src; size_t i = 0;
++    for (; i + 64 <= n; i += 64) if (memcmp(d + i, s_ + i, 64)) memcpy(d + i, s_ + i, 64);
++    if (i < n && memcmp(d + i, s_ + i, n - i)) memcpy(d + i, s_ + i, n - i);
++}
++static int msf_memless(MTL4RenderPassDescriptor *pd) {   // a memoryless attachment (0543): pass_split_try does not split such a pass (g_mlz_att)
++    for (int i = 0; i < 8; i++) if (pd.colorAttachments[i].texture.storageMode == MTLStorageModeMemoryless) return 1;
++    return pd.depthAttachment.texture.storageMode == MTLStorageModeMemoryless || pd.stencilAttachment.texture.storageMode == MTLStorageModeMemoryless;
++}
++// The proof: S replayed through the ops from the opening draw up to stop (excluded; NULL: up to the submission's end), each draw checked as it will run, and everything put back
++// exactly. 0, or the stop reason. Draws are replayed only when the pass crosses some (ndraw): without them only the barriers matter
++static int msf_prove(msf_ctx *x, const uint8_t *stop, uint64_t ndraw) {
++    static typeof(S) Ssave; p_scissor sc0 = R.sc; int has_sc0 = R.has_sc, pso_dirty = g_pso_dirty, dss_dirty = g_dss_dirty, replay = ndraw != 0, reached = 0, why = 0;
++    uint64_t seq = g_args_seq, gen[NVN_RESOURCE_STAGES], ugen[NVN_RESOURCE_STAGES]; memcpy(gen, g_args_gen, sizeof gen); memcpy(ugen, g_args_ugen, sizeof ugen);
++    if (replay) { msf_put_back(&Ssave, &S, sizeof S); g_msf_proofs++; }   // (the copy the last proof left differs from S in a few blocks)
++    op_cursor cur = {.p = g_exec_next, .pass_multi = 1}; for (int k = 0; k < g_ret_n; k++) cur.ret[cur.ret_n++] = g_ret[k];
++    for (int guard = 0; guard < MSF_SCAN_MAX && !why; guard++) {
++        const uint8_t *q; op_hdr h; const void *a;
++        if (!op_next(&cur, &q, &h, &a)) { if (stop || cur.bad) why = MSF_W_END; else reached = 1; break; }
++        if (q == stop) { reached = 1; break; }
++        if (h.op == OP_BIND_PROGRAM) { if (replay) msf_bind_program(a); continue; }
++        if (msf_crosses(h.op)) { if (replay) state_op(h.op, a); continue; }
++        if (h.op == OP_BARRIER) { uint32_t bits; memcpy(&bits, a, sizeof bits);   // after the opening draw's shader writes (g_pass_swrite) an ordering barrier ends the pass (mtl_exec)
++            if (x->open_w && (bits & (NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT))) why = MSF_W_BARRIER;
++            continue; }
++        if (h.op == OP_DRAW || h.op == OP_DRAW_IDX) { p_draw td; p_draw_idx ti; x->draws++;
++            why = msf_draw_ok(x, h.op == OP_DRAW ? draw_rec(a, h.size, &td) : NULL, h.op == OP_DRAW_IDX ? draw_idx_rec(a, h.size, &ti) : NULL, 0); continue; }
++        if (h.op == OP_MULTI_DRAW) { p_multi_draw m; memcpy(&m, a, sizeof m); x->draws++; why = msf_multi_ok(x, &m, &guard); continue; }
++        why = MSF_W_WORK;   // (not reached: the caller read the same ops)
++    }
++    if (!why && !reached) why = MSF_W_CAP;   // the multi-draws' draws took the rest of the budget
++    if (replay) msf_put_back(&S, &Ssave, sizeof S);
++    R.sc = sc0; R.has_sc = has_sc0; g_pso_dirty = pso_dirty; g_dss_dirty = dss_dirty;
++    g_args_seq = seq; memcpy(g_args_gen, gen, sizeof gen); memcpy(g_args_ugen, ugen, sizeof ugen);
++    g_msf_draws += x->draws;
++    return why;
++}
++static int msf_open_ok(msf_ctx *x) {   // the opening draw (g_exec_cur), at rp_begin_ex_: what it does after its pass opened (its bindings, a view upgrade)
++    op_hdr h0; memcpy(&h0, g_exec_cur, sizeof h0); p_draw t0; p_draw_idx i0;
++    return msf_draw_ok(x, h0.op == OP_DRAW ? draw_rec(g_exec_cur + 8, h0.size, &t0) : NULL, h0.op == OP_DRAW_IDX ? draw_idx_rec(g_exec_cur + 8, h0.size, &i0) : NULL, 1);
++}
++static void msf_scan(MTL4RenderPassDescriptor *pd) {
++    if (!g_msf_passes && g_msf_scans && (g_msf_scans == 1000 || g_msf_scans % 100000 == 0)) msf_log(1);   // nothing fused yet: the [msf] line says why
++    p_copy_t2t rc[MSF_MAX]; const uint8_t *rop[MSF_MAX]; int rslot[MSF_MAX]; __strong id<MTLTexture> rd[MSF_MAX]; unsigned rdl[MSF_MAX], rdz[MSF_MAX];
++    int nr = 0, ops = 0, why = 0; uint64_t ndraw = 0;
++    op_cursor cur = {.p = g_exec_next, .pass_multi = 1}; for (int k = 0; k < g_ret_n; k++) cur.ret[cur.ret_n++] = g_ret[k];
++    for (;; ops++) {   // 1. by op code
++        const uint8_t *q; op_hdr h; const void *a;
++        if (ops >= MSF_SCAN_MAX) { why = MSF_W_CAP; break; }
++        if (!op_next(&cur, &q, &h, &a)) { why = MSF_W_END; break; }
++        if (msf_crosses(h.op)) continue;
++        if (h.op == OP_BARRIER) { uint32_t bits; memcpy(&bits, a, sizeof bits); if (bits & NVN_BARRIER_ORDER_INDIRECT_DATA_BIT) { why = MSF_W_BARRIER; break; } continue; }
++        if (!nr && (h.op == OP_DRAW || h.op == OP_DRAW_IDX)) { ndraw++; continue; }
++        if (!nr && h.op == OP_MULTI_DRAW) { p_multi_draw m; memcpy(&m, a, sizeof m); ndraw += m.max > 0 ? (uint64_t)m.max : 0; continue; }
++        if (h.op != OP_COPY_T2T) { why = MSF_W_WORK; break; }
++        p_copy_t2t c; if (h.size < 8 + sizeof c) { why = MSF_W_FMT; break; } memcpy(&c, a, sizeof c);
++        if (!(c.flags & DM_COPY_RESOLVE)) { why = MSF_W_COPY; break; }
++        int slot = msf_slot(pd, c.src), dup = 0; for (int k = 0; k < nr; k++) dup |= rslot[k] == slot;
++        if (slot < 0 || dup || nr == MSF_MAX) { why = MSF_W_SRC; break; }   // another pass's samples, or a slot the run resolves already: the run ends before it
++        if (!msf_plan(pd, &c, &rslot[nr], &rd[nr], &rdl[nr], &rdz[nr])) { nr = -1; break; }   // one of the run cannot ride on its slot's store: none does (counted by msf_plan)
++        for (int k = 0; k < nr; k++) if (tex_storage_overlap(c.dst, rc[k].dst)) { g_msf_stop[MSF_W_DST]++; nr = -1; break; }   // two resolves into one texture
++        if (nr < 0) break;
++        rc[nr] = c; rop[nr] = q; nr++;
++    }
++    g_msf_scan_ops += (uint64_t)ops; if ((uint64_t)ops > g_msf_scan_top) g_msf_scan_top = (uint64_t)ops;
++    if (nr < 0) return;
++    if (!nr) { g_msf_stop[why]++; return; }
++    // 2. the proof (msf_prove: S replayed, put back exactly)
++    msf_ctx x = {.n = nr}; for (int k = 0; k < nr; k++) x.dst[k] = rc[k].dst;
++    why = msf_open_ok(&x);
++    if (!why) why = msf_prove(&x, rop[0], ndraw);
++    // the pass as a whole: the engine's split (pass_split_try) and the visibility buffer cannot end it before the resolve
++    int n = pass_split_draws();
++    if (!why && ndraw && n > 0 && !msf_memless(pd) && g_stat_draw - g_cut_draw0 + ndraw >= (uint64_t)n) why = MSF_W_SPLIT;   // (it runs at a crossed draw only)
++    if (!why && ndraw && g_vis_counting && g_vis_need && g_vis_n + 1 >= VIS_SLOTS) why = MSF_W_SPLIT;
++    if (why) { g_msf_stop[why]++; return; }
++    for (int k = 0; k < nr; k++) {
++        MTLRenderPassColorAttachmentDescriptor *ca = pd.colorAttachments[rslot[k]]; ca.resolveTexture = rd[k]; ca.resolveLevel = rdl[k]; ca.resolveSlice = rdz[k];
++        msf_ent *e = &g_msf.e[k]; e->op = rop[k]; e->sser = rc[k].src->serial; e->dser = rc[k].dst->serial; e->dtex = rd[k]; e->slot = rslot[k]; e->ended = e->taken = 0;
++        PD("F %llu c%d resolve %llu -> %llu rides on this pass's store, %llu draws crossed (DM_NVN_MS_FUSE)", (unsigned long long)(g_stat_pass + 1), rslot[k],
++           (unsigned long long)rc[k].src->serial, (unsigned long long)rc[k].dst->serial, (unsigned long long)ndraw);
++    }
++    // The resolve pass of its own began with the full consumer barrier (enc_r_begin), which ordered every earlier read and write of the destinations before their resolve. The fused
++    // pass takes it too (enc_r_begin_pass: g_last_end_relaxed 0), so with DM_NVN_BARRIER=game, where a draw pass after a draw pass may start without it, nothing before this pass
++    // reaches a destination after its store (by default every draw pass has the full barrier already)
++    g_last_end_relaxed = 0;
++    g_msf.n = nr; g_msf.pass = g_stat_pass + 1; g_msf.done = 0; g_msf.taking = 0; g_msf_n = 1;
++    g_msf_planned += (uint64_t)nr; g_msf_passes++;
++    msf_log(0);
++}
++// Ops that end an open draw pass wherever they come (every one goes through blit() / blit_buf(), rp_flush or a pass of its own before any work), and the targets a SET_RT sets
++// when the pass cannot continue into them (not empty, a deferred unbind keeping it open; not the same targets, a same-target continuation)
++static int msf_ends(uint32_t op, const void *a, uint32_t size) {
++    switch (op) {
++        case OP_COPY_T2T: case OP_COPY_T2B: case OP_COPY_B2T: case OP_COPY_B2B: case OP_CLEAR_TEX: case OP_CLEAR_BUF: case OP_DLSS: return 1;
++        case OP_SET_RT: { p_set_rt r; memset(&r, 0, sizeof r); memcpy(&r, a, MIN(sizeof r, (size_t)size - 8));
++            int empty = !r.depth; for (int k = 0; k < r.n && k < 8; k++) if (r.color[k]) empty = 0;
++            return !empty && !rt_same(&R.rt, &r); }
++        default: return 0;
++    }
++}
++// 0543's memoryless twins (mlz_take, at rp_begin_ex_, before the pass's encoder opens): 1 when the pass may end before its own end, which would store nothing of a memoryless
++// attachment and load it back for the rest of the pass — a cut by one of its draws (msf_draw_ok's rules with no destination: feedback, the conversions, copies and waits draw_
++// runs in an open pass, a view upgrade, a deferred update it reads, a geometry, layer or wide-line path, a shader write before an ordering barrier) or an op the scan cannot
++// place (an inline update, a dispatch, a counter, an event, a clear in the pass, a SET_RT that continues it); 0 when it provably runs to an op that ends it, or to the submission's
++// end. pass_split_try never splits such a pass (g_mlz_att). The same reading as msf_scan's (op_next from the opening draw, at most MSF_SCAN_MAX ops, S put back exactly)
++static int msf_cut(void) {
++    if (!g_exec_next || !g_exec_cur || g_ret_n > 8) return 1;
++    op_hdr h0; memcpy(&h0, g_exec_cur, sizeof h0); if (h0.op != OP_DRAW && h0.op != OP_DRAW_IDX) return 1;
++    msf_ctx x = {.n = 0};
++    if (msf_open_ok(&x)) return 1;
++    const uint8_t *end = NULL; uint64_t ndraw = 0;
++    op_cursor cur = {.p = g_exec_next, .pass_multi = 1}; for (int k = 0; k < g_ret_n; k++) cur.ret[cur.ret_n++] = g_ret[k];
++    for (int ops = 0;; ops++) {
++        const uint8_t *q; op_hdr h; const void *a;
++        if (ops >= MSF_SCAN_MAX) return 1;
++        if (!op_next(&cur, &q, &h, &a)) { if (cur.bad) return 1; break; }   // the submission's end (rp_flush at its commit)
++        if (msf_crosses(h.op)) continue;
++        if (h.op == OP_BARRIER) { uint32_t bits; memcpy(&bits, a, sizeof bits); if (bits & NVN_BARRIER_ORDER_INDIRECT_DATA_BIT) return 1; continue; }
++        if (h.op == OP_DRAW || h.op == OP_DRAW_IDX) { ndraw++; continue; }
++        if (h.op == OP_MULTI_DRAW) { p_multi_draw m; memcpy(&m, a, sizeof m); ndraw += m.max > 0 ? (uint64_t)m.max : 0; continue; }
++        if (msf_ends(h.op, a, h.size)) { end = q; break; }
++        return 1;
++    }
++    if (ndraw && g_vis_counting && g_vis_need && g_vis_n + 1 >= VIS_SLOTS) return 1;
++    return msf_prove(&x, end, ndraw) != 0;
++}
+ #pragma clang attribute pop
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index f6ca714..5c22e08 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -843,6 +843,14 @@ check_t_compressed_copy: t_compressed_copy
+ 	DM_NVN_ENC_THREAD=0 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_FAIL_MODE=abort ./t_compressed_copy
+ 	DM_NVN_ENC_THREAD=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_FAIL_MODE=abort ./t_compressed_copy
+ 
++# engine-patches/0542: DM_NVN_MS_FUSE, both pipeline compilers, both encoding modes and both draw-pass barrier modes, under the validation layer with shader validation (it refuses a resolve target whose store does not resolve); case 5 (memoryless) only where 0543 is applied
++t_ms_fuse: t_ms_fuse.m $(MTL_T_DEP)
++	clang $(CFLAGS) $(shell grep -q 'static void mlz_pass' ../nvn/nvn_mtl.m && echo -DMSF_MEMLESS) -fobjc-arc -o $@ t_ms_fuse.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_ms_fuse
++check_t_ms_fuse: t_ms_fuse
++	@for compiler in 0 1; do for enc in 0 1; do for barrier in full game; do \
++	    DM_PSO_MTL4=$$compiler DM_NVN_ENC_THREAD=$$enc DM_NVN_BARRIER=$$barrier MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1 ./t_ms_fuse || exit $$?; \
++	done; done; done
+ t_copy_alias: t_copy_alias.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_copy_alias.m ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX)) $(FW)
+ .PHONY: check_t_copy_alias
+diff --git a/dm/gfx/tests/t_ms_fuse.m b/dm/gfx/tests/t_ms_fuse.m
+new file mode 100644
+index 0000000..3eb3f3f
+--- /dev/null
++++ b/dm/gfx/tests/t_ms_fuse.m
+@@ -0,0 +1,421 @@
++// DM_NVN_MS_FUSE (engine-patches/0542): multisample resolves that end the pass which drew their samples ride on that pass's store, and every resolved texture is the one the
++// resolve in a pass of its own gives. Through the replay (mtl_exec) of hand-made records, each case twice, the switch off then on, the same records: SetRenderTargets, clears, N
++// draws (small triangles at angles through pixel interiors, each sample its own colour: sample shading) and their state, then Downsample (OP_COPY_T2T + DM_COPY_RESOLVE).
++// Under MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1, which refuses a pass whose resolve target is set but whose store does not resolve.
++//   1  N = 1 (state between), 2, 16, 200 draws then the Downsample: fused, one render encoder instead of two, the bytes the separate resolve gives; 16 mixed draws (indexed,
++//      indirect, an ordering barrier, scissors, program binds); an indirect-count draw: refused while its record copy would split the pass, fused once mdx_prescan copies it
++//   2  a draw among them samples the destination: through its texture binding, and through a bindless handle in a uniform buffer (TEXU): not fused, the same bytes; the same
++//      draws sampling another texture: fused
++//   3  an op the scan cannot prove between the draws (an inline uniform update, a clear in the pass, an ORDER_INDIRECT_DATA barrier, 300 draws: DM_NVN_PASS_SPLIT's 256): not fused
++//   4  two colour attachments resolved by two Downsamples: both fused in one pass; one of them refused (into the same texture, into a texture not made yet): neither; a
++//      destination over the storage of an attachment of the pass: refused
++//   5  (with 0543 in the tree, -DMSF_MEMLESS: the Makefile's grep) fused 4x colour + memoryless 4x depth, 16 draws a frame: both memoryless, every frame == off; then a frame
++//      whose pass a draw would cut (indirect quads: ixc_run): 0543 asks msf_cut and takes both ranges private before the encoder opens, nothing lost, == off
++//   6  MSF_SCAN_MAX ops before the resolve: not fused (scan cap)
++//   7  an external review's rules: the destination sampled by the pass before and the pass after a fused one, a barrier crossed, under DM_NVN_BARRIER=full and =game (the
++//      fused pass takes the resolve pass's full consumer barrier); a TEXU handle's word updated inline mid-pass (refused) or before the pass (refused: not landed); a draw whose
++//      preparation ends the pass (ixc_run, wide_run: that pass refused, the one it opens again fused); a pass opened by the quad draw whose conversion covers the later one
++//      (fused); a CPU-written texture first sampled inside the pass (its upload goes to the upload command buffer: fused)
++// and msf_draw_ok's rules on a crafted draw; 0541's counters for the off / on runs; the scan's cost per pass (g_msf_scan_ns)
++// make GAME=<id> check_t_ms_fuse
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
++enum { TW = 32, TH = 32, CMD_BYTES = 1 << 20, MEM_BYTES = 1 << 16 };
++static uint8_t *commands, *mem; static size_t used;   // command memory; a pool page block for index buffers, indirect records, counts, handle words, update data
++static void emit(unsigned op, const void *p, size_t n) {
++    size_t size = (8 + n + 7) & ~7ull; op_hdr h = {op, (uint32_t)size};
++    if (used + size + 64 > CMD_BYTES) abort();
++    memcpy(commands + used, &h, 8); if (n) memcpy(commands + used + 8, p, n); used += size;
++}
++static prog_t program = {.serial = 984001}, reader = {.serial = 984002}, reader_u = {.serial = 984003}, mrt = {.serial = 984004};
++// The fixture's textures: render targets in a GPU-only pool, each at its own offset (two textures over the same bytes would be one host texture: the sharing table)
++static pool_t g_pool; static int64_t g_next_off;
++static tex_t tgt(uint64_t serial, NVNformat format, int samples) {
++    tex_t t = {.magic = MAGIC('T','E','X',0), .serial = serial, .pool = &g_pool, .off = g_next_off};
++    t.d = (nvn_texdesc){.target = samples > 1 ? NVN_TEXTURE_TARGET_2D_MULTISAMPLE : NVN_TEXTURE_TARGET_2D, .format = format, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE, .width = TW, .height = TH, .depth = 1, .levels = 1, .samples = samples > 1 ? samples : 1};
++    nvn_tex_layout(&t.d, &t.L); t.mem = g_pool.mem + t.off; g_next_off += (int64_t)((t.L.size + 0xffff) & ~0xffffull);
++    if (g_next_off > (int64_t)g_pool.size) abort();
++    mtl_tex_init(&t); return t;
++}
++static tex_t msaa(uint64_t serial) { return tgt(serial, NVN_FORMAT_RGBA8, 4); }
++static tex_t single(uint64_t serial) { return tgt(serial, NVN_FORMAT_RGBA8, 1); }
++// ---- records
++static void set_rt(tex_t *c0, tex_t *c1, tex_t *d) { p_set_rt rt = {.n = c1 ? 2 : 1}; rt.color[0] = c0; rt.color[1] = c1; rt.depth = d; emit(OP_SET_RT, &rt, sizeof rt); }
++static void clear(int slot) { p_clear_color cl = {.index = slot, .mask = 15, .rgba = {0, 0, 0, 1}}; emit(OP_CLEAR_COLOR, &cl, sizeof cl); }
++static void viewport(void) { p_viewports vp = {.n = 1}; vp.v[0][2] = TW; vp.v[0][3] = TH; emit(OP_VIEWPORTS, &vp, sizeof vp); }
++static void bind(prog_t *p) { p_bind_program bp = {p, 3}; emit(OP_BIND_PROGRAM, &bp, sizeof bp); }
++static void tdraw(int k) { p_draw dr = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .first = 3 * k, .count = 3, .instances = 1}; emit(OP_DRAW, &dr, sizeof dr); }
++static void tdraws(int from, int n) { for (int k = from; k < from + n; k++) tdraw(k); }
++static void draw_indexed(int k) {   // 32-bit indices 3k, 3k + 1, 3k + 2 in the pool block
++    uint32_t *ix = (uint32_t *)(mem + 4096 + 16 * (k % 64)); ix[0] = 3 * k; ix[1] = 3 * k + 1; ix[2] = 3 * k + 2;
++    p_draw_idx di = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .itype = 2, .count = 3, .instances = 1, .ibuf = (uint64_t)(uintptr_t)ix}; emit(OP_DRAW_IDX, &di, sizeof di);
++}
++static void draw_indirect(int k) {   // DrawArraysIndirect: {count, instances, first, base instance} in the pool block
++    uint32_t *r = (uint32_t *)(mem + 8192 + 16 * (k % 64)); r[0] = 3; r[1] = 1; r[2] = 3 * k; r[3] = 0;
++    p_draw dr = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .instances = 1, .ind = (uint64_t)(uintptr_t)r}; emit(OP_DRAW, &dr, sizeof dr);
++}
++static void draw_count(int k) {   // draw 0 of an indirect-count multi-draw, its count (1) and record in the pool block
++    uint32_t *c = (uint32_t *)(mem + 12288), *r = (uint32_t *)(mem + 12288 + 256); c[0] = 1; r[0] = 3; r[1] = 1; r[2] = 3 * k; r[3] = 0;
++    p_draw dr = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .instances = 1, .ind = (uint64_t)(uintptr_t)r, .mdi_cnt = (uint64_t)(uintptr_t)c, .mdi_i = 0}; emit(OP_DRAW, &dr, sizeof dr);
++}
++static void barrier(int32_t bits) { emit(OP_BARRIER, &bits, sizeof bits); }
++static void scissor(int full) { p_scissor sc = {0, 0, full ? TW : TW - 1, TH}; emit(OP_SCISSOR, &sc, sizeof sc); }
++static void bind_tex(int tid) { p_bind_tex1 b = {.stage = 1, .slot = 0, .h = (uint64_t)tid}; emit(OP_BIND_TEX1, &b, sizeof b); }
++static void bind_handle_ubo(int tid) {   // uniform slot 2 of the fragment stage, whose word 0 holds the handle (TEXU)
++    uint32_t *w = (uint32_t *)(mem + 16384); w[0] = (uint32_t)tid;
++    p_bind_buf b = {.stage = 1, .index = 2, .addr = (uint64_t)(uintptr_t)w, .size = 256}; emit(OP_BIND_UBO, &b, sizeof b);
++}
++static void update_ub(void) {   // an inline uniform update of 16 bytes in the pool block
++    struct { uint64_t d, n; float v[4]; } u = {(uint64_t)(uintptr_t)(mem + 20480), 16, {1, 2, 3, 4}}; emit(OP_UPDATE_UB, &u, sizeof u);
++}
++static void tclear_tex(tex_t *t, float v) { p_clear_tex c = {.tex = t, .mask = 15, .c.f = {v, 0.25f, 0.5f, 1}}; c.r = (NVNcopyRegion){0, 0, 0, TW, TH, 1}; emit(OP_CLEAR_TEX, &c, sizeof c); }
++static void resolve(tex_t *s, tex_t *d) { p_copy_t2t c = {.src = s, .dst = d, .flags = DM_COPY_RESOLVE}; c.sr = (NVNcopyRegion){0, 0, 0, TW, TH, 1}; c.dr = c.sr; emit(OP_COPY_T2T, &c, sizeof c); }
++static void update_handle(int tid) {   // an inline update of the TEXU handle word (bind_handle_ubo's slot): the draws after it read that texture
++    struct { uint64_t d, n; uint32_t v[4]; } u = {(uint64_t)(uintptr_t)(mem + 16384), 16, {(uint32_t)tid, 0, 0, 0}}; emit(OP_UPDATE_UB, &u, sizeof u);
++}
++static void draw_quads(int k) {   // DrawArraysIndirect of quads: ixc_run converts its record to indexed arguments on the GPU, before the pass that draws it or splitting it
++    uint32_t *r = (uint32_t *)(mem + 28672 + 16 * (k % 64)); r[0] = 4; r[1] = 1; r[2] = 3 * k; r[3] = 0;
++    p_draw dr = {.prim = 7, .instances = 1, .ind = (uint64_t)(uintptr_t)r}; emit(OP_DRAW, &dr, sizeof dr);
++}
++static void copy_b2b(uint64_t src, uint64_t dst, uint64_t n) { uint64_t c[3] = {src, dst, n}; emit(OP_COPY_B2B, c, sizeof c); }
++static void draw_u8(int k) {   // 8-bit indices 3k.. that a buffer copy earlier in the submission wrote (copy_b2b): wide_run widens them on the GPU
++    uint8_t *ix = mem + 36864 + 16 * (k % 64);
++    p_draw_idx di = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .itype = 0, .count = 3, .instances = 1, .ibuf = (uint64_t)(uintptr_t)ix}; emit(OP_DRAW_IDX, &di, sizeof di);
++}
++// One submission of the records: the destinations read back after them. g_encoders: the encoders the records opened (the readback's copy encoder excluded)
++static uint64_t g_encoders; static NSData *g_second, *g_third;
++static NSData *replay3(tex_t *d0, tex_t *d1, tex_t *d2) {
++    emit(OP_END, NULL, 0);
++    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); uint64_t e0 = g_cm_enc; mtl_exec(commands); rp_end(); g_encoders = g_cm_enc - e0;
++    id<MTLBuffer> out = [g_dev newBufferWithLength:3 * TW * TH * 4 options:MTLResourceStorageModeShared]; res_add(out);
++    tex_t *d[3] = {d0, d1, d2};
++    for (int k = 0; k < 3; k++) if (d[k]) enc_b_copy_texture_buffer(blit(), tex_mtl(d[k]), 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(TW, TH, 1), out, (NSUInteger)k * TW * TH * 4, TW * 4, TW * TH * 4);
++    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completes");
++    CHECK(!mtl_last_commit_error(), "submission has no Metal error");
++    NSData *px = [NSData dataWithBytes:out.contents length:TW * TH * 4];
++    g_second = d1 ? [NSData dataWithBytes:(const uint8_t *)out.contents + TW * TH * 4 length:TW * TH * 4] : nil;
++    g_third = d2 ? [NSData dataWithBytes:(const uint8_t *)out.contents + 2 * TW * TH * 4 length:TW * TH * 4] : nil;
++    mtl_drain(); res_remove(out); used = 0;
++    return px;
++}
++static NSData *replay(tex_t *d0, tex_t *d1) { return replay3(d0, d1, NULL); }
++// What the samples average to: inside a triangle every sample has its own colour, outside the clear, partly covered pixels in between
++static int sane(NSData *px) {
++    const uint8_t *p = px.bytes; int clear_px = 0, edge = 0, inside = 0;
++    for (int i = 0; i < TW * TH; i++) { const uint8_t *q = p + 4 * i;
++        if (!q[0] && !q[1] && !q[2] && q[3] == 255) clear_px++; else if (q[1] >= 62 && q[1] <= 66 && q[2] >= 190 && q[2] <= 193) inside++; else edge++; }
++    return clear_px > 0 && inside > 0 && edge > 0;
++}
++typedef struct { uint64_t planned, passes, taken, late, early, stop[MSF_W_N], scans, ns, ops, mla_r, mla_rs, mla_rl; } msf_snap;
++static msf_snap snap(void) { msf_snap s = {g_msf_planned, g_msf_passes, g_msf_taken, g_msf_late, g_msf_early, {0}, g_msf_scans, g_msf_scan_ns, g_msf_scan_ops, g_mla.resolve, g_mla.resolve_same, g_mla.resolve_later};
++    memcpy(s.stop, g_msf_stop, sizeof s.stop); return s; }
++// One case: the records off, then on; the bytes the same; on, fused with nres resolves taken in one pass (one render encoder per resolve fewer), or refused for why
++static double g_case_us;   // the scan's time per pass in the last on run
++static void fuse_case(const char *label, void (^rec)(void), tex_t *d0, tex_t *d1, int nres, int why) {
++    g_msf_mode = 0; rec(); NSData *off = replay(d0, d1), *off2 = g_second; uint64_t enc_off = g_encoders;
++    msf_snap a = snap();
++    g_msf_mode = 1; rec(); NSData *on = replay(d0, d1), *on2 = g_second; uint64_t enc_on = g_encoders;
++    msf_snap b = snap(); char l[300];
++    snprintf(l, sizeof l, "%s: resolved bytes equal the separate resolve's", label); CHECK([on isEqualToData:off] && (!d1 || [on2 isEqualToData:off2]), l);
++    if (nres) {
++        snprintf(l, sizeof l, "%s: fused (%d resolves planned in one pass and taken at their ops, none late or early)", label, nres);
++        CHECK(b.passes == a.passes + 1 && b.planned == a.planned + (uint64_t)nres && b.taken == a.taken + (uint64_t)nres && b.late == a.late && b.early == a.early, l);
++        snprintf(l, sizeof l, "%s: %d render encoder(s) fewer (off %llu, on %llu)", label, nres, (unsigned long long)enc_off, (unsigned long long)enc_on); CHECK(enc_on + (uint64_t)nres == enc_off, l);
++    } else {
++        snprintf(l, sizeof l, "%s: not fused (%s)", label, k_msf_stop[why]);
++        CHECK(b.passes == a.passes && b.taken == a.taken && b.stop[why] == a.stop[why] + 1, l);
++        snprintf(l, sizeof l, "%s: the same encoders (off %llu, on %llu)", label, (unsigned long long)enc_off, (unsigned long long)enc_on); CHECK(enc_on == enc_off, l);
++    }
++    g_case_us = b.scans > a.scans ? (double)(b.ns - a.ns) / 1000.0 / (double)(b.scans - a.scans) : 0;
++    printf("%-58s %s, encoders off %llu on %llu, scan %.2f us / %.0f ops per pass\n", label, nres ? "fused" : k_msf_stop[why], (unsigned long long)enc_off, (unsigned long long)enc_on, g_case_us,
++           b.scans > a.scans ? (double)(b.ops - a.ops) / (double)(b.scans - a.scans) : 0.0);
++}
++#ifdef MSF_MEMLESS
++static void memless_case(void) {   // 5: 16 draws a frame into a 4x colour + 4x depth target, resolved; frames 0-7, off then on
++    enum { NF = 8 };
++    setenv("DM_NVN_MEMLESS", "1", 1);
++    NSData *ref[NF], *out[NF], *ref_cut = nil;
++    for (int pass = 0; pass < 2; pass++) {
++        g_mlz_mode = pass; g_msf_mode = pass;
++        __block tex_t s = tgt(984500 + 10 * pass, NVN_FORMAT_RGBA8, 4), ds = tgt(984501 + 10 * pass, NVN_FORMAT_DEPTH32F, 4), d = tgt(984502 + 10 * pass, NVN_FORMAT_RGBA8, 1);
++        uint64_t taken0 = g_msf_taken, early0 = g_msf_early, late0 = g_msf_late, dem0 = g_mlz_demos, lossy0 = g_mlz_lossy, mp0 = g_mlz_passes;
++        // a frame of the scene; cut: an indirect quad draw among the draws, converted by ixc_run on the GPU, which ends the pass there (the first in its submission)
++        void (^scene)(int, int) = ^(int f, int cut) {
++            mtl_set_frame((uint64_t)f);
++            set_rt(&s, NULL, &ds); clear(0); { p_clear_ds c = {.depth = 1.0f, .depth_mask = 1}; emit(OP_CLEAR_DS, &c, sizeof c); } viewport(); bind(&program);
++            { ds_st st; memset(&st, 0, sizeof st); st.dt = 1; st.dw = 1; st.df = NVN_DEPTH_FUNC_LESS; st.sf_f = st.sf_b = NVN_STENCIL_FUNC_ALWAYS;
++              st.fail_f = st.fail_b = st.zfail_f = st.zfail_b = st.zpass_f = st.zpass_b = NVN_STENCIL_OP_KEEP; p_bind_state b = {.kind = 5}; memcpy(b.bytes, &st, sizeof st); emit(OP_BIND_STATE, &b, 8 + sizeof st); }
++            if (cut) { tdraws(0, 8); draw_quads(8); tdraws(9, 7); } else tdraws(0, 16);
++            resolve(&s, &d);
++        };
++        for (int f = 0; f < NF; f++) { scene(f, 0); NSData *px = replay(&d, NULL); if (!pass) ref[f] = px; else out[f] = px; }
++        if (!pass) { scene(NF, 1); ref_cut = replay(&d, NULL); continue; }
++        int same = 1; for (int f = 0; f < NF; f++) same &= [out[f] isEqualToData:ref[f]];
++        CHECK(same, "5. fused 4x colour + memoryless 4x depth, 16 draws a frame: every frame's resolved texture == off");
++        int ic = mlz_find(&s, 1), id_ = mlz_find(&ds, 0);
++        CHECK(ic >= 0 && g_mlz[ic].state == MLZ_MEMLESS && g_mlz[ic].m.sampleCount == 4, "5. the 4x colour is memoryless (its resolve rides on the pass: MultisampleResolve, never with Store)");
++        CHECK(id_ >= 0 && g_mlz[id_].state == MLZ_MEMLESS, "5. the 4x depth is memoryless");
++        CHECK(g_msf_taken - taken0 >= NF - 1 && g_msf_early == early0 && g_msf_late == late0, "5. every resolve but the first fused, none ended early or late");
++        CHECK(g_mlz_demos == dem0 && g_mlz_lossy == lossy0, "5. no demotion, nothing lost");
++        printf("5. memoryless with the wide fusion: %llu resolves taken, %llu memoryless passes, demotions %llu\n", (unsigned long long)(g_msf_taken - taken0),
++               (unsigned long long)(g_mlz_passes - mp0), (unsigned long long)(g_mlz_demos - dem0));
++        // frame 8: a draw of the pass would end it early (ixc_run): 0543 (msf_cut) takes both ranges private before the encoder opens — lossless, the pass clears them — instead of
++        // a half pass that stores nothing and a second one that loads them back (lossy, and with DM_MEMORYLESS_AUDIT a stop)
++        uint64_t pw = g_mlz_dwhy[MLZ_W_PASS], lossy1 = g_mlz_lossy;
++        scene(NF, 1); NSData *cut = replay(&d, NULL);
++        CHECK([cut isEqualToData:ref_cut], "5. a frame whose pass a draw would cut: resolved texture == off");
++        CHECK(g_mlz_dwhy[MLZ_W_PASS] >= pw + 1 && g_mlz_lossy == lossy1, "5. that pass's memoryless ranges go private before its encoder opens (msf_cut), nothing lost");
++        CHECK(mlz_find(&ds, 0) >= 0 && g_mlz[mlz_find(&ds, 0)].state == MLZ_PRIVATE, "5. the depth range is private for the session");
++        printf("5. a draw that would cut the pass at frame %d: demotions before the encoder %llu (\"%s\"), lossy %llu\n", NF, (unsigned long long)(g_mlz_dwhy[MLZ_W_PASS] - pw),
++               k_mlz_why[MLZ_W_PASS], (unsigned long long)(g_mlz_lossy - lossy1));
++    }
++    g_mlz_mode = 0; unsetenv("DM_NVN_MEMLESS");
++}
++#endif
++// msf_draw_ok's rules on one crafted draw (S and R set by hand, no replay): what it reads, how it reads it, what it would make the pass do
++static void rules(id<MTLLibrary> lib, NvShader *vs, tex_t *src, tex_t *dst, tex_t *other) {
++    NvProg *pr = [NvProg new]; NvShader *fs = [NvShader new]; fs->stage = 1; strcpy(fs->key, "a5f0000000000099"); fs->fn = [lib newFunctionWithName:@"f"];
++    fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 0, .dtt = MTLTextureType2D}; pr->sh[0] = vs; pr->sh[1] = fs;
++    static prog_t pg = {.serial = 984090}; serial_put(pg.serial, pr);
++    state_reset(); memset(&R, 0, sizeof R); R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = src; S.bst[0] = S.bst[1] = &pg;
++    mtl_reg_tex(910, dst, NULL); mtl_reg_tex(911, other, NULL); mtl_reg_tex(912, src, NULL);
++    view_t v = {.set_format = 1, .format = NVN_FORMAT_RGBA8_SRGB}; tex_t fresh = single(984091); mtl_reg_tex(913, &fresh, &v);
++    msf_ctx x = {.n = 1}; x.dst[0] = dst; p_draw dr = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3, .instances = 1};
++    S.tex[1][0] = 910; CHECK(msf_draw_ok(&x, &dr, NULL, 0) == MSF_W_READ, "rules: a texture binding of the destination is a read");
++    S.tex[1][0] = 911; CHECK(msf_draw_ok(&x, &dr, NULL, 0) == 0, "rules: another texture is not");
++    S.tex[1][0] = 0; CHECK(msf_draw_ok(&x, &dr, NULL, 0) == 0, "rules: an unbound slot reads the dummy");
++    S.tex[1][0] = 912; CHECK(msf_draw_ok(&x, &dr, NULL, 0) == MSF_W_FEEDBACK, "rules: an attachment of the pass is feedback (fb_prepare would split it)");
++    S.tex[1][0] = 913; CHECK(msf_draw_ok(&x, &dr, NULL, 0) == MSF_W_PREP, "rules: a format view with no view made, of a texture without the format-view usage, may upgrade it");
++    S.tex[1][0] = 977; CHECK(msf_draw_ok(&x, &dr, NULL, 0) == MSF_W_HANDLE, "rules: an unregistered texture ID is a handle not resolved");
++    S.tex[1][0] = 911;
++    fs->rf.dyn = 1; CHECK(msf_draw_ok(&x, &dr, NULL, 0) == MSF_W_HANDLE, "rules: dynamic slot tables count as handles not resolved"); fs->rf.dyn = 0;
++    fs->rf.b[0].kind = NVN_RB_TEXD; CHECK(msf_draw_ok(&x, &dr, NULL, 0) == MSF_W_HANDLE, "rules: TEXD"); fs->rf.b[0].kind = NVN_RB_TEX;
++    fs->rf.b[0].kind = NVN_RB_IMG; fs->rf.b[0].rw = 1; CHECK(msf_draw_ok(&x, &dr, NULL, 0) == MSF_W_PATH, "rules: a crossed draw writing an image");
++    x.open_w = 0; CHECK(msf_draw_ok(&x, &dr, NULL, 1) == 0 && x.open_w, "rules: the opening draw may write (an ordering barrier after it is refused)");
++    fs->rf.b[0].kind = NVN_RB_TEX; fs->rf.b[0].rw = 0;
++    uint32_t *w = (uint32_t *)(mem + 24576); w[0] = 910; S.ubo[1][3] = (p_bind_buf){.stage = 1, .index = 3, .addr = (uint64_t)(uintptr_t)w, .size = 16};
++    fs->rf.bindless = 1; fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 3, .off = 0, .dtt = MTLTextureType2D};
++    CHECK(msf_draw_ok(&x, &dr, NULL, 0) == MSF_W_READ, "rules: a handle in a uniform buffer naming the destination is a read (resolved as encode_args resolves it)");
++    w[0] = 911; CHECK(msf_draw_ok(&x, &dr, NULL, 0) == 0, "rules: a handle naming another texture is not");
++    S.line_width = 3; dr.prim = NVN_DRAW_PRIMITIVE_LINES; CHECK(msf_draw_ok(&x, &dr, NULL, 0) == MSF_W_PATH, "rules: a wide line"); S.line_width = 1; dr.prim = NVN_DRAW_PRIMITIVE_TRIANGLES;
++    { p_draw ind = dr; ind.ind = 0x1000; ind.prim = 7; CHECK(msf_draw_ok(&x, &ind, NULL, 0) == MSF_W_PREP, "rules: indirect quads not converted yet (ixc_run would split)"); }
++    S.vbuf[0].address = (uint64_t)(uintptr_t)(mem + 30001); S.vbuf[0].size = 12; CHECK(msf_draw_ok(&x, &dr, NULL, 0) == MSF_W_PREP, "rules: an unaligned vertex stream"); S.vbuf[0] = (NVNbufferRange){0};
++    { NvProg *gp = [NvProg new]; NvShader *gs = [NvShader new]; gs->stage = 2; gp->sh[2] = gs; static prog_t gpg = {.serial = 984092}; serial_put(gpg.serial, gp);
++      S.bst[0] = S.bst[1] = &reader; S.bst[2] = &gpg; CHECK(msf_draw_ok(&x, &dr, NULL, 0) == MSF_W_PATH, "rules: a geometry stage bound from another program"); S.bst[2] = NULL; }
++    static prog_t none = {.serial = 984099}; S.bst[0] = S.bst[1] = &none; CHECK(msf_draw_ok(&x, &dr, NULL, 0) == MSF_W_HANDLE, "rules: a program not made yet (prog_get would load it)");
++    state_reset(); memset(&R, 0, sizeof R);
++}
++int main(void) { @autoreleasepool {
++    setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1);
++    setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_PSO_HYBRID", "0", 1); setenv("DM_NVN_PREDICT", "0", 1);
++    unsetenv("DM_NVN_MS_FUSE"); unsetenv("DM_NVN_MEMLESS"); unsetenv("DM_MEMORYLESS_AUDIT"); unsetenv("DM_NVN_PASS_SPLIT");
++    mtl_init();
++    if (posix_memalign((void **)&commands, getpagesize(), CMD_BYTES)) abort(); memset(commands, 0, CMD_BYTES); mtl_pool_add(commands, CMD_BYTES);
++    if (posix_memalign((void **)&mem, getpagesize(), MEM_BYTES)) abort(); memset(mem, 0, MEM_BYTES); mtl_pool_add(mem, MEM_BYTES);
++    void *pm = NULL; if (posix_memalign(&pm, 16384, 32 << 20)) abort(); memset(pm, 0, 32 << 20);   // the textures' GPU-only pool (its memory is never read: CPU_NO_ACCESS)
++    g_pool = (pool_t){.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem = pm, .size = 32 << 20};
++    NSError *error = nil;
++    id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
++        // triangle t in cell (t mod 8, t / 8 mod 8) of an 8x8 grid, with edges at angles through pixel interiors; each sample its own colour, each triangle its own red
++        "struct VO { float4 p [[position]]; float t [[flat]]; };\n"
++        "vertex VO v(uint n [[vertex_id]]) { uint t = n / 3, c = n % 3; float2 o = float2(float(t % 8), float((t / 8) % 8)) * 0.25 - 1.0;\n"
++        "  float2 q = c == 0 ? float2(0.02, 0.03) : c == 1 ? float2(0.235, 0.06) : float2(0.07, 0.24); VO r; r.p = float4(o + q, 0.5, 1); r.t = float(t); return r; }\n"
++        "fragment float4 f(VO i [[stage_in]], uint s [[sample_id]]) { return float4(fract(i.t * 0.137), s == 0 ? 1.0 : 0.0, s % 2 == 0 ? 1.0 : 0.5, 1); }\n"
++        "struct A { texture2d<float, access::read> d [[id(0)]]; };\n"
++        "fragment float4 fr(VO i [[stage_in]], uint s [[sample_id]], constant A &a [[buffer(0)]]) { float4 o = a.d.read(uint2(i.p.xy)); return float4(o.r, 0.5 * o.g + 0.25, 0.25 * float(s), 1); }\n"
++        "struct F2 { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; };\n"
++        "fragment F2 f2(VO i [[stage_in]], uint s [[sample_id]]) { F2 o; float k = fract(i.t * 0.137); o.c0 = float4(k, s == 0 ? 1.0 : 0.0, 1, 1); o.c1 = float4(1 - k, s % 2 == 0 ? 1.0 : 0.0, 0.5, 1); return o; }\n"
++        options:nil error:&error];
++    CHECK(lib != nil, "fixture shaders compile"); if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 1; }
++    NvShader *vs = [NvShader new]; vs->stage = 0; strcpy(vs->key, "a5f0000000000001"); vs->fn = fn4_note([lib newFunctionWithName:@"v"], lib, @"v", nil);
++    NvShader *fs = [NvShader new]; fs->stage = 1; strcpy(fs->key, "a5f0000000000002"); fs->fn = fn4_note([lib newFunctionWithName:@"f"], lib, @"f", nil); fs->rf.color_known = 1; fs->rf.color_mask = 1;
++    NvShader *rs = [NvShader new]; rs->stage = 1; strcpy(rs->key, "a5f0000000000003"); rs->fn = fn4_note([lib newFunctionWithName:@"fr"], lib, @"fr", nil); rs->rf.color_known = 1; rs->rf.color_mask = 1;
++    rs->ae = [rs->fn newArgumentEncoderWithBufferIndex:0]; rs->arg_len = rs->ae.encodedLength; rs->rf.nb = 1; rs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 0, .aid = 0, .dtt = MTLTextureType2D};
++    NvShader *us = [NvShader new]; us->stage = 1; strcpy(us->key, "a5f0000000000004"); us->fn = fn4_note([lib newFunctionWithName:@"fr"], lib, @"fr", nil); us->rf.color_known = 1; us->rf.color_mask = 1;
++    us->ae = [us->fn newArgumentEncoderWithBufferIndex:0]; us->arg_len = us->ae.encodedLength; us->rf.nb = 1; us->rf.bindless = 1; us->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 2, .off = 0, .aid = 0, .dtt = MTLTextureType2D};
++    NvShader *ms = [NvShader new]; ms->stage = 1; strcpy(ms->key, "a5f0000000000005"); ms->fn = fn4_note([lib newFunctionWithName:@"f2"], lib, @"f2", nil); ms->rf.color_known = 1; ms->rf.color_mask = 3;
++    { NvProg *p = [NvProg new]; p->sh[0] = vs; p->sh[1] = fs; serial_put(program.serial, p); }   // NOLINT(clang-analyzer-osx.cocoa.RetainCount): serial_put retains it
++    { NvProg *p = [NvProg new]; p->sh[0] = vs; p->sh[1] = rs; serial_put(reader.serial, p); }
++    { NvProg *p = [NvProg new]; p->sh[0] = vs; p->sh[1] = us; serial_put(reader_u.serial, p); }
++    { NvProg *p = [NvProg new]; p->sh[0] = vs; p->sh[1] = ms; serial_put(mrt.serial, p); }
++
++    g_msf_mode = -1; CHECK(msf_on() == 0 && g_msf_mode == 0, "DM_NVN_MS_FUSE unset is off");
++    tex_t s0 = msaa(984010), d0 = single(984011), s1 = msaa(984012), d1 = single(984013), other = single(984014);
++    __block tex_t *S0 = &s0, *D0 = &d0, *S1 = &s1, *D1 = &d1;
++    {   // off, the default: the resolve in a pass of its own, no plan, the counters do not move
++        msf_snap a = snap();
++        set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 16); resolve(S0, D0); NSData *px = replay(D0, NULL);
++        msf_snap b = snap();
++        CHECK(sane(px), "off: samples averaged inside the triangles, the clear outside, partly covered pixels between");
++        CHECK(b.planned == a.planned && b.scans == a.scans && !g_msf_n, "off: no scan, no plan");
++        set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 1); resolve(S0, D0); px = replay(D0, NULL);
++        CHECK(g_encoders == 2, "off: the drawing pass and the resolve pass");
++        set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 1); tclear_tex(&other, 0.75f); replay(D0, NULL);   // other: made, holds a colour
++    }
++    setenv("DM_NVN_MS_FUSE", "1", 1); g_msf_mode = -1; CHECK(msf_on() == 1, "DM_NVN_MS_FUSE=1 is on");
++    // ---- 1. many draws, then the resolve
++    fuse_case("1. one draw, an empty barrier and a scissor before the resolve", ^{ set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 1); barrier(0); scissor(1); resolve(S0, D0); }, D0, NULL, 1, 0);
++    double cost[3] = {0}; const int ns[3] = {2, 16, 200};
++    g_mla_mode = 1;
++    for (int i = 0; i < 3; i++) {
++        int n = ns[i]; char l[96]; snprintf(l, sizeof l, "1. %d draws then the resolve", n);
++        msf_snap a = snap();
++        fuse_case(l, ^{ set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, n); resolve(S0, D0); }, D0, NULL, 1, 0);
++        msf_snap b = snap();
++        if (n == 16) { CHECK(b.mla_r == a.mla_r + 2 && b.mla_rl == a.mla_rl + 1 && b.mla_rs == a.mla_rs + 1, "1. audit (0541): off one resolve in a pass of its own, on one in the pass that drew it");
++            printf("1. audit, 16 draws off then on: resolves +%llu, in a pass of their own (resolve_later) +%llu, in the pass that wrote them (resolve_same) +%llu\n",
++                   (unsigned long long)(b.mla_r - a.mla_r), (unsigned long long)(b.mla_rl - a.mla_rl), (unsigned long long)(b.mla_rs - a.mla_rs)); }
++        double best = g_case_us;   // the scan's cost: the best of five more on runs (the first run of a case includes first-use costs)
++        for (int r = 0; r < 5; r++) { g_msf_mode = 1; uint64_t s0n = g_msf_scans, t0 = g_msf_scan_ns, tk = g_msf_taken;
++            set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, n); resolve(S0, D0); replay(D0, NULL);
++            CHECK(g_msf_taken == tk + 1, "1. fused again"); double us = (double)(g_msf_scan_ns - t0) / 1000.0 / (double)(g_msf_scans - s0n); if (us < best) best = us; }
++        cost[i] = best;
++    }
++    g_mla_mode = 0;
++    printf("scan cost per pass (best of 6): %d draws %.2f us, %d draws %.2f us, %d draws %.2f us\n", ns[0], cost[0], ns[1], cost[1], ns[2], cost[2]);
++    fuse_case("1. 16 mixed draws: indexed, indirect, barrier, scissors, binds", ^{ set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program);
++        for (int k = 0; k < 16; k++) { if (k % 4 == 1) draw_indexed(k); else if (k % 4 == 2) draw_indirect(k); else tdraw(k);
++            if (k == 5) barrier(NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT); if (k % 3 == 0) scissor(k % 2); if (k == 9) bind(&program); }
++        scissor(1); resolve(S0, D0); }, D0, NULL, 1, 0);
++    {   // an indirect-count draw among them: its record copy (mdx_run) would split the pass until mdx_prescan makes it before the pass opens (after a first multi-draw)
++        void (^rec)(void) = ^{ set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 6); draw_count(6); tdraws(7, 6); resolve(S0, D0); };
++        uint64_t prep = g_msf_stop[MSF_W_PREP], tk = g_msf_taken, early = g_msf_early, late = g_msf_late;
++        g_msf_mode = 1; rec(); NSData *first = replay(D0, NULL); uint64_t enc_first = g_encoders;
++        CHECK(g_msf_stop[MSF_W_PREP] == prep + 1, "1. an indirect-count draw whose record is not copied yet (mdx_run would split the pass): that pass not fused");
++        CHECK(g_msf_taken == tk + 1 && g_msf_early == early && g_msf_late == late, "1. the pass the draw opens again after its copy (draws 7-13, then the resolve): fused, nothing early or late");
++        g_msf_mode = 0; rec(); NSData *off = replay(D0, NULL); uint64_t enc_off = g_encoders;
++        g_msf_mode = 1; tk = g_msf_taken; rec(); NSData *on = replay(D0, NULL);
++        CHECK(g_msf_taken == tk + 1 && g_encoders + 1 == enc_off, "1. the same draw once mdx_prescan copies it before the pass opens: fused, one encoder fewer");
++        CHECK([first isEqualToData:off] && [on isEqualToData:off], "1. indirect-count draw: resolved bytes equal the separate resolve's");
++        printf("1. indirect-count draw: first submission %llu encoders (split by its copy, the second part fused), off %llu, on %llu (prescans %llu)\n", (unsigned long long)enc_first,
++               (unsigned long long)enc_off, (unsigned long long)g_encoders, (unsigned long long)g_mdx_pre);
++    }
++    // ---- 2. a draw among them samples the destination
++    int tid_d = 920, tid_o = 921; mtl_reg_tex(tid_d, D0, NULL); mtl_reg_tex(tid_o, &other, NULL);
++    __block int bt = tid_d;
++    void (^sampled)(void) = ^{ tclear_tex(D0, 0.5f); set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 8); bind(&reader); bind_tex(bt); tdraws(8, 1); bind(&program); tdraws(9, 7); resolve(S0, D0); };
++    fuse_case("2. draw 9 of 16 samples the destination (texture binding)", sampled, D0, NULL, 0, MSF_W_READ);
++    bt = tid_o; fuse_case("2. draw 9 of 16 samples another texture (texture binding)", sampled, D0, NULL, 1, 0);
++    void (^sampled_u)(void) = ^{ tclear_tex(D0, 0.5f); set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 8); bind(&reader_u); bind_handle_ubo(bt); tdraws(8, 1); bind(&program); tdraws(9, 7); resolve(S0, D0); };
++    bt = tid_d; fuse_case("2. draw 9 of 16 samples the destination (handle in a uniform buffer)", sampled_u, D0, NULL, 0, MSF_W_READ);
++    bt = tid_o; fuse_case("2. draw 9 of 16 samples another texture (handle in a uniform buffer)", sampled_u, D0, NULL, 1, 0);
++    // ---- 3. an op the scan cannot prove
++    fuse_case("3. an inline uniform update between the draws", ^{ set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 8); update_ub(); tdraws(8, 8); resolve(S0, D0); }, D0, NULL, 0, MSF_W_WORK);
++    fuse_case("3. a clear in the pass between the draws", ^{ set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 8); clear(0); tdraws(8, 8); resolve(S0, D0); }, D0, NULL, 0, MSF_W_WORK);
++    fuse_case("3. an ORDER_INDIRECT_DATA barrier between the draws", ^{ set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 8); barrier(NVN_BARRIER_ORDER_INDIRECT_DATA_BIT); tdraws(8, 8); resolve(S0, D0); }, D0, NULL, 0, MSF_W_BARRIER);
++    {   // 300 draws: DM_NVN_PASS_SPLIT's 256 may split the pass (pass_split_try, when no segment is on the GPU): not fused; the pass the split opens again may be (its draws
++        // count from the cut the split made), and is resolved at its own end: the same bytes either way
++        void (^rec)(void) = ^{ set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 300); resolve(S0, D0); };
++        uint64_t sp0 = g_pass_splits; g_msf_mode = 0; rec(); NSData *off = replay(D0, NULL); uint64_t enc_off = g_encoders, sp1 = g_pass_splits;
++        uint64_t split = g_msf_stop[MSF_W_SPLIT], tk = g_msf_taken, early = g_msf_early, late = g_msf_late;
++        g_msf_mode = 1; rec(); NSData *on = replay(D0, NULL);
++        CHECK(g_msf_stop[MSF_W_SPLIT] == split + 1 && g_msf_early == early && g_msf_late == late, "3. 300 draws: the pass DM_NVN_PASS_SPLIT may split is not fused, nothing early or late");
++        CHECK([on isEqualToData:off], "3. 300 draws: resolved bytes equal the separate resolve's");
++        CHECK(g_pass_splits == sp1 || g_msf_taken == tk + 1, "3. 300 draws: when the engine splits the pass, the pass it opens again fuses");
++        printf("3. 300 draws: not fused (pass split); engine splits off %llu on %llu; the continuation fused %llu; encoders off %llu on %llu\n", (unsigned long long)(sp1 - sp0),
++               (unsigned long long)(g_pass_splits - sp1), (unsigned long long)(g_msf_taken - tk), (unsigned long long)enc_off, (unsigned long long)g_encoders);
++    }
++    // ---- 7. an external review's rules (barriers around the moved write, a TEXU handle's word written in the stream, the cuts a draw's preparation makes)
++    {   // the destination read before and after the fused pass (pass A, pass C: WAR / RAW), an ordering barrier crossed; the Makefile runs this test with DM_NVN_BARRIER=full and
++        // =game: under game a draw pass after a draw pass may start without the consumer barrier, and the fused pass takes it (g_last_end_relaxed 0) as the resolve pass did
++        tex_t ta = single(984050), tc = single(984051); __block tex_t *TA = &ta, *TC = &tc;
++        void (^rec)(void) = ^{ tclear_tex(D0, 0.5f); set_rt(TA, NULL, NULL); clear(0); viewport(); bind(&reader); bind_tex(tid_d); tdraws(0, 4);
++            set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 8); barrier(NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT); tdraws(8, 8); resolve(S0, D0);
++            set_rt(TC, NULL, NULL); clear(0); viewport(); bind(&reader); bind_tex(tid_d); tdraws(0, 4); };
++        uint64_t bs0 = g_bar_skip; g_msf_mode = 0; rec(); NSData *d_off = replay3(D0, TA, TC), *a_off = g_second, *c_off = g_third; uint64_t enc_off = g_encoders;
++        uint64_t tk = g_msf_taken, early = g_msf_early, bf = g_bar_full, bs = g_bar_skip;
++        g_msf_mode = 1; rec(); NSData *d_on = replay3(D0, TA, TC), *a_on = g_second, *c_on = g_third;
++        CHECK(g_msf_taken == tk + 1 && g_msf_early == early && g_encoders + 1 == enc_off, "7. a pass between two that sample the destination, a barrier crossed: fused, one encoder fewer");
++        CHECK([d_on isEqualToData:d_off] && [a_on isEqualToData:a_off] && [c_on isEqualToData:c_off], "7. the pass before reads the old destination, the pass after the resolved one, as off");
++        CHECK(!barrier_game() || (bs - bs0 >= 1 && g_bar_skip == bs), "7. DM_NVN_BARRIER=game: off, the drawing pass after pass A starts without the consumer barrier; on, the fused pass takes it");
++        printf("7. destination read before and after a fused pass (DM_NVN_BARRIER %s): bytes == off; draw passes with the full consumer barrier %llu, without %llu\n",
++               barrier_game() ? "game" : "full", (unsigned long long)(g_bar_full - bf), (unsigned long long)(g_bar_skip - bs));
++    }
++    fuse_case("7. a TEXU handle's word updated inline mid-pass (to the destination)", ^{ tclear_tex(D0, 0.5f); set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 8);
++        bind(&reader_u); bind_handle_ubo(tid_o); tdraw(8); update_handle(tid_d); tdraw(9); bind(&program); tdraws(10, 6); resolve(S0, D0); }, D0, NULL, 0, MSF_W_WORK);
++    fuse_case("7. the same word updated before the pass (deferred, not landed)", ^{ update_handle(tid_o); set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 8);
++        bind(&reader_u); bind_handle_ubo(tid_o); tdraw(8); bind(&program); tdraws(9, 7); resolve(S0, D0); }, D0, NULL, 0, MSF_W_HANDLE);
++    // a draw whose preparation would end the pass (ixc_run for indirect quads, wide_run for 8-bit indices a copy of this submission wrote): that pass not fused; the engine ends it
++    // there and the pass the draw opens again fuses
++    for (int kind = 0; kind < 2; kind++) {
++        void (^rec)(void) = ^{ if (kind) { uint8_t *src = mem + 40960; for (int k = 0; k < 64; k++) for (int i = 0; i < 3; i++) src[16 * k + i] = (uint8_t)(3 * k + i); copy_b2b((uint64_t)(uintptr_t)src, (uint64_t)(uintptr_t)(mem + 36864), 1024); }
++            set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 6); if (kind) draw_u8(6); else draw_quads(6); tdraws(7, 6); resolve(S0, D0); };
++        g_msf_mode = 0; rec(); NSData *off = replay(D0, NULL); uint64_t enc_off = g_encoders;
++        uint64_t prep = g_msf_stop[MSF_W_PREP], tk = g_msf_taken, early = g_msf_early, late = g_msf_late;
++        g_msf_mode = 1; rec(); NSData *on = replay(D0, NULL);
++        char l[160]; snprintf(l, sizeof l, "7. %s among the draws: that pass not fused (draw preparation), the pass it opens again fused, nothing early or late", kind ? "8-bit indices to widen" : "an indirect quad draw");
++        CHECK(g_msf_stop[MSF_W_PREP] == prep + 1 && g_msf_taken == tk + 1 && g_msf_early == early && g_msf_late == late, l);
++        snprintf(l, sizeof l, "7. %s: bytes == off", kind ? "8-bit indices" : "indirect quads"); CHECK([on isEqualToData:off], l);
++        printf("7. %s among the draws: refused (draw preparation), continuation fused; encoders off %llu on %llu\n", kind ? "8-bit indices a copy wrote" : "an indirect quad draw",
++               (unsigned long long)enc_off, (unsigned long long)g_encoders);
++    }
++    fuse_case("7. a pass opened by an indirect quad draw (its conversion covers the later one)", ^{ set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); draw_quads(0);
++        tdraws(1, 6); draw_quads(7); tdraws(8, 6); resolve(S0, D0); }, D0, NULL, 1, 0);
++    {   // a texture the CPU wrote, first sampled by a draw inside the pass: its upload goes to the upload command buffer (up_flush), which no pass waits on, and the pass is not cut
++        uint8_t *cpu = NULL; if (posix_memalign((void **)&cpu, 16384, 65536)) abort(); memset(cpu, 0x5a, 65536); mtl_pool_add(cpu, 65536);
++        static pool_t cpool; cpool = (pool_t){.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = cpu, .size = 65536};
++        __block tex_t up = {.magic = MAGIC('T','E','X',0), .serial = 984060, .pool = &cpool, .off = 0};
++        up.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = TW, .height = TH, .depth = 1, .levels = 1, .samples = 1};
++        nvn_tex_layout(&up.d, &up.L); up.mem = cpu; mtl_tex_init(&up); mtl_reg_tex(924, &up, NULL);
++        uint64_t u0, r0; mtl_pkg_stats(&u0, &r0);
++        fuse_case("7. a CPU-written texture first sampled inside the pass (its upload)", ^{ for (int i = 0; i < TW * TH * 4; i += 64) cpu[i] = (uint8_t)(i >> 6); mtl_tex_cpu_written(&up);
++            set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 8); bind(&reader); bind_tex(924); tdraw(8); bind(&program); tdraws(9, 7); resolve(S0, D0); }, D0, NULL, 1, 0);
++        uint64_t u1, r1; mtl_pkg_stats(&u1, &r1);
++        CHECK(u1 + r1 >= u0 + r0 + 1, "7. the CPU-written texture was uploaded by the runs");
++        printf("7. uploads in the off / on runs: %llu first, %llu again\n", (unsigned long long)(u1 - u0), (unsigned long long)(r1 - r0));
++        (void)cpu;   // (the pool stays registered: the texture keeps its storage)
++    }
++    // ---- 4. two attachments, two resolves
++    void (^two)(void) = ^{ set_rt(S0, S1, NULL); clear(0); clear(1); viewport(); bind(&mrt); tdraws(0, 16); resolve(S0, D0); scissor(1); resolve(S1, D1); };
++    g_mla_mode = 1; msf_snap a2 = snap();
++    fuse_case("4. two attachments, two resolves", two, D0, D1, 2, 0);
++    msf_snap b2 = snap(); g_mla_mode = 0;
++    CHECK(b2.mla_r == a2.mla_r + 4 && b2.mla_rl == a2.mla_rl + 2 && b2.mla_rs == a2.mla_rs + 1, "4. audit (0541): off two resolves in passes of their own, on two in the one pass that drew them (resolve_same counts passes)");
++    printf("4. audit, two attachments off then on: resolves +%llu, resolve_later +%llu, resolve_same +%llu\n", (unsigned long long)(b2.mla_r - a2.mla_r),
++           (unsigned long long)(b2.mla_rl - a2.mla_rl), (unsigned long long)(b2.mla_rs - a2.mla_rs));
++    fuse_case("4. two attachments resolved into one texture: neither", ^{ set_rt(S0, S1, NULL); clear(0); clear(1); viewport(); bind(&mrt); tdraws(0, 16); resolve(S0, D0); resolve(S1, D0); }, D0, NULL, 0, MSF_W_DST);
++    {   // the second destination has no texture yet: neither is fused (both or neither), the same bytes; then both are
++        tex_t e0 = single(984030), e1 = single(984031); __block tex_t *E1 = &e1;
++        g_msf_mode = 0; set_rt(S0, S1, NULL); clear(0); clear(1); viewport(); bind(&mrt); tdraws(0, 16); resolve(S0, D0); resolve(S1, &e0); NSData *off = replay(D0, &e0), *off2 = g_second;
++        uint64_t dst = g_msf_stop[MSF_W_DST], tk = g_msf_taken; g_msf_mode = 1;
++        set_rt(S0, S1, NULL); clear(0); clear(1); viewport(); bind(&mrt); tdraws(0, 16); resolve(S0, D0); resolve(S1, E1); NSData *on = replay(D0, E1), *on2 = g_second;
++        CHECK(g_msf_stop[MSF_W_DST] == dst + 1 && g_msf_taken == tk, "4. the second destination has no texture yet: neither resolve is fused");
++        CHECK([on isEqualToData:off] && [on2 isEqualToData:off2], "4. neither fused: the same bytes");
++        tk = g_msf_taken; set_rt(S0, S1, NULL); clear(0); clear(1); viewport(); bind(&mrt); tdraws(0, 16); resolve(S0, D0); resolve(S1, E1); on = replay(D0, E1); on2 = g_second;
++        CHECK(g_msf_taken == tk + 2 && [on isEqualToData:off] && [on2 isEqualToData:off2], "4. once made, both fused, the same bytes");
++    }
++    {   // a destination over the storage of an attachment of the pass (a 1x texture at the 4x second attachment's offset): refused, the same bytes
++        tex_t al = s1; al.serial = 984035; al.d.target = NVN_TEXTURE_TARGET_2D; al.d.samples = 1; nvn_tex_layout(&al.d, &al.L); mtl_tex_init(&al); __block tex_t *AL = &al;
++        g_msf_mode = 0; set_rt(S0, S1, NULL); clear(0); clear(1); viewport(); bind(&mrt); tdraws(0, 4); resolve(S0, AL); replay(AL, NULL);   // the texture made
++        fuse_case("4. a destination over an attachment's storage", ^{ set_rt(S0, S1, NULL); clear(0); clear(1); viewport(); bind(&mrt); tdraws(0, 16); resolve(S0, AL); }, AL, NULL, 0, MSF_W_DST);
++    }
++    // ---- 6. the scan cap
++    fuse_case("6. MSF_SCAN_MAX ops before the resolve", ^{ set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 2); for (int k = 0; k < MSF_SCAN_MAX + 4; k++) scissor(k & 1); resolve(S0, D0); }, D0, NULL, 0, MSF_W_CAP);
++    printf("6. scan cap: %.2f us for a pass of %d ops\n", g_case_us, MSF_SCAN_MAX);
++    {   // a destination with no texture yet: refused (the copy path makes it), the same bytes; the next submission finds its texture and fuses
++        tex_t s2 = msaa(984040), d2 = single(984041); uint64_t dst = g_msf_stop[MSF_W_DST], pl = g_msf_planned;
++        g_msf_mode = 1; set_rt(&s2, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 16); resolve(&s2, &d2); NSData *fresh = replay(&d2, NULL);
++        CHECK(g_msf_planned == pl && g_msf_stop[MSF_W_DST] == dst + 1, "a destination with no texture yet refuses the fusion");
++        set_rt(&s2, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 16); resolve(&s2, &d2); NSData *again = replay(&d2, NULL);
++        CHECK(g_msf_planned == pl + 1 && [again isEqualToData:fresh], "once made, the same destination fuses, same bytes");
++    }
++#ifdef MSF_MEMLESS
++    memless_case();
++#else
++    printf("5. skipped: engine-patches/0543 is not in this tree (no mlz_pass in nvn_mtl.m)\n");
++#endif
++    rules(lib, vs, &s0, &d0, &other);
++    g_msf_mode = -1; unsetenv("DM_NVN_MS_FUSE");
++    printf("ms fuse: %d checks, %d failed (planned %llu, passes %llu, taken %llu, late %llu, early %llu; scans %llu, %.2f us and %.1f ops each, %llu at most; proofs %llu over %llu draws)\n",
++           checks, failed, (unsigned long long)g_msf_planned, (unsigned long long)g_msf_passes, (unsigned long long)g_msf_taken, (unsigned long long)g_msf_late, (unsigned long long)g_msf_early,
++           (unsigned long long)g_msf_scans, g_msf_scans ? g_msf_scan_ns / 1000.0 / (double)g_msf_scans : 0.0, g_msf_scans ? (double)g_msf_scan_ops / (double)g_msf_scans : 0.0,
++           (unsigned long long)g_msf_scan_top, (unsigned long long)g_msf_proofs, (unsigned long long)g_msf_draws);
++    mtl_pool_del(commands); mtl_pool_del(mem); free(commands); free(mem);
++    return failed != 0;
++} }
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+index fdafe5c..420ed27 100644
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -270,6 +270,7 @@ DM_NVN_MEM_PRESSURE	switch	Level at which OS memory pressure events (`DISPATCH_S
+ DM_NVN_METALWA	switch	`0` / `1`: turns KosmicKrisp's KK3 ballot rewrite (`dm_mwa3_fc`, `DMSH_MWA_FC`) off / on at runtime; off by default (`issue #3405`: enabling KK3 on macOS 26.7.3 / M2 Max corrupted Ocarina of Time), `1` opts in for testing or affected titles
+ DM_NVN_MFX_DIRECT	switch	`0` copies the game's colour into MetalFX's RGBA16F input (DM_UPSCALER=metalfx) unless it is RGBA16F; by default an input that is the whole rectangle MetalFX reads is taken in its own format (ab with DM_AB)
+ DM_NVN_MISSING_KEYS	path	`=<file>`: appends the key of each shader the library lacks to that file, once per key, for the next `--seen-shaders` build. The Mac launcher sets it to `shader_missing.txt` in the Application Support folder, the partial run command to `run/shader_missing.txt`; unset, nothing is written
++DM_NVN_MS_FUSE	switch	`=1` resolves a multisample colour attachment (`nvnCommandBufferDownsample`) at the store of the pass that drew it when that resolve is the first work after the pass's opening draw (only state in between), instead of storing the samples and resolving them in a pass of their own; off by default, `ab` alternates it with the DM_AB phases; `[msf]` lines count what was fused and why the rest was not (engine-patches/0542)
+ DM_NVN_PARTIAL_UPLOAD	switch	`0` reads a texture whole from its storage at every re-upload; by default a re-upload reads only the images (a layer's level) with a page written since the last upload and copies the others from the texture it replaces
+ DM_NVN_PASSDUMP	diagnostic	`=<f>`, `<f1>-<f2>` or `every:<n>`: logs every render pass of those frames (attachments, clears, shader keys, bindings, draw state, presents, and the host function and line that ended each pass) for the `tbdr_*.py` tools
+ DM_NVN_PASSDUMP_ALL	diagnostic	`=1` makes `DM_NVN_PASSDUMP` record every draw and binding change, not only the first per pass and stage, including copies and inline uniform updates

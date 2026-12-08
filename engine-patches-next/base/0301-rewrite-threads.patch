@@ -1,0 +1,223 @@
+# RE-CUT 2026-12-06 for engine-patches-next/: paches/engine (the shipped base tree); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
+# Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
+#
+# --- header of the shipped patch (0301-rewrite-threads.patch), unchanged ---
+Reason: the rewrite of one big module (Grizzy's main: 122.7 s on the phone, ~125 s serial on a Mac) runs on one thread on the phone, which cannot fork, and the
+engine's own in_parallel (forked processes) is switched off there by paches/0002. On a cProfile of the serial rewrite of Grizzy's main, 63 % of the time is the spin
+wait search (spin_region over 456,541 candidate heads), 9 % the x18 scan (x18_words), 10 % the word scan that makes `kinds` and `spin_cand`; the rest (the per-function
+analysis of the x18 sites, the data blocks, the emission) depends on the order of what came before and stays serial.
+
+What this does: DM_REWRITE_JOBS=N (N > 1) runs those three scans on N threads (concurrent.futures.ThreadPoolExecutor, results taken in the order of the jobs), for a
+free-threaded CPython (3.14t) where the threads run side by side. Unset or 1: exactly the old behaviour (forked processes where fork works, one thread otherwise). The
+scans only read the original image (IMG is not written until the sites are emitted, after all three), so the result does not depend on the interleaving:
+  - x18_words: a set per 1 MB piece, merged by union.
+  - the word scan (scan_words, 4 MB pieces in address order): each piece returns its `kinds` entries and its `spin_cand` lists; they are merged in piece order, so the
+    dict and the lists come out as the single pass made them.
+  - spin_region (spin_heads_with_region): a pure function of IMG, DATA_BLOCKS and spin_touched (and its memo of decoded words); the heads come back per strided job and are
+    sorted by address afterwards, as before.
+In a free-threaded interpreter a thread that shares objects with the others pays for it on every touch: measured with 4 threads, struct.unpack_from on a shared bytearray,
+a shared Struct, a shared compiled pattern and a shared tuple of ints in the inner loop each ran 5 to 8 times slower than on 1 thread (all four threads together no faster than
+one). So every thread of the scans has its own (ScanCtx): a Capstone handle (a handle is not safe to share either), a memoryview of the image, a Struct, its regular
+expressions (a comment in the pattern text gives each its own object: re.compile hands out one per text), its table of decoded words (spin_dec) and a copy of SPIN_STOP.
+The main thread keeps md, md_lite, IMG and spin_dec, so one thread, or the forked workers, run the very same code on the very same objects as before. Worker threads get a
+64 MB stack (spin_region1's walk recurses). The memoryviews end with the threads, before the image grows again.
+
+Applies to the engine tree before paches/0002, 0004 and 0005 (none of its hunks touches a line or a context of theirs); the pipeline passes the thread count in
+DM_REWRITE_JOBS (tools/pyrewrite_driver.run_once puts its env into os.environ for the run).
+
+diff --git a/dm/tools/patch_nso.py b/dm/tools/patch_nso.py
+index 4b96bc8..5e628a0 100644
+--- a/dm/tools/patch_nso.py
++++ b/dm/tools/patch_nso.py
+@@ -1049,16 +1049,46 @@ elif trinity:
+     trinity_completer_barrier(IMG, trinity[0])
+     stat('trinity_completer')
+ md_lite = Cs(CS_ARCH_ARM64, CS_MODE_ARM)   # no details: the x18 scan reads only the operand text
++# DM_REWRITE_JOBS=N (N > 1): the three scans that only read the original image (the x18 scan, the word scan below, the spin wait search) run on N threads instead of forked processes. It is
++# for a free-threaded interpreter (3.14t), where the threads run side by side, and for iOS, which cannot fork; 1 or unset: as before (processes where fork works, else one thread).
++# Every result is merged in the order of the jobs, so the output is byte for byte what one thread makes.
++# What a thread of the scans touches is its own: a Capstone handle, a view of the image (not the bytearray itself), struct and regular-expression objects, the table of decoded words and
++# a copy of SPIN_STOP. In a free-threaded interpreter, objects that threads share cost far more than the work on them: a shared bytearray, Struct or compiled pattern in the inner loops
++# ran 4 threads 5 to 8 times slower than 1 (measured), and these scans are nothing but such loops. The main thread keeps md, md_lite, IMG and spin_dec.
++import threading
++try: THREADS = int(os.environ.get('DM_REWRITE_JOBS') or 1)
++except ValueError: sys.exit('[RED] DM_REWRITE_JOBS must be a positive integer')
++if THREADS < 1: sys.exit('[RED] DM_REWRITE_JOBS must be a positive integer')
++_tls = threading.local()
++class ScanCtx:
++    def __init__(self, main):
++        tag = '(?#%d)' % threading.get_ident()   # a pattern text of its own: re.compile hands out one shared object per text
++        self.main = main
++        self.img = IMG if main else memoryview(IMG)   # the bytearray cannot grow while a view of it lives: no thread of a scan outlives the scans
++        self.U = struct.Struct('<I').unpack_from
++        self.r18 = re.compile(R18.pattern + tag); self.rw = re.compile(r'[wx](\d+)' + tag); self.rv = re.compile(r'[bhsdqv](\d+)' + tag)
++        self.cs, self.lite = (md, md_lite) if main else (Cs(CS_ARCH_ARM64, CS_MODE_ARM), Cs(CS_ARCH_ARM64, CS_MODE_ARM))
++        if not main: self.cs.detail = True
++    def __getattr__(self, name):   # dec and stop, which are made further down the file: taken when first asked for
++        if name == 'dec': v = self.dec = spin_dec if self.main else {}   # spin_ins's memo
++        elif name == 'stop': v = self.stop = SPIN_STOP if self.main else tuple((int(hex(m), 16), int(hex(v), 16)) for m, v in SPIN_STOP)   # new int objects: those of the global tuple are shared
++        else: raise AttributeError(name)
++        return v
++def scan_ctx():
++    c = getattr(_tls, 'c', None)
++    if c is None: c = _tls.c = ScanCtx(threading.current_thread() is threading.main_thread())
++    return c
+ R18 = re.compile(r'\b[xw]18\b')
+ def x18_words(lo, hi):
+     """offsets in [lo, hi) of the instructions whose operands name x18 / w18 (as has18). Decoded 16 KB at a time without details, going on after a word capstone cannot decode:
+     a third of the time of decoding one word at a time with details (Paper Mario: The Thousand-Year Door main, 437 sites in 300,000 words either way)"""
+-    out, a = set(), lo
++    out, a, c = set(), lo, scan_ctx()
++    lite, found = c.lite, c.r18.search
+     while a < hi:
+         end = min(hi, a + 0x4000); last = a - 4
+-        for addr, size, mn, op in md_lite.disasm_lite(bytes(IMG[a:end]), a):
++        for addr, size, mn, op in lite.disasm_lite(bytes(c.img[a:end]), a):
+             last = addr
+-            if R18.search(op): out.add(addr)
++            if found(op): out.add(addr)
+         a = last + 4 if last + 4 >= end else last + 8   # the chunk is done, or the word after the last decoded one is no instruction
+     return out
+ # The x18 scan and the spin wait search only read the original image, so they can run in worker processes.
+@@ -1087,6 +1117,16 @@ def in_parallel(fn, jobs):
+         pool = None   # its destructors run here, still blocked
+         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+ 
++def in_jobs(fn, jobs):
++    """[fn(*job) for job in jobs], in the order of the jobs: on THREADS threads when DM_REWRITE_JOBS asks for them (the jobs only read the image and use the objects of their own thread),
++    else as in_parallel does"""
++    if THREADS < 2 or len(jobs) < 2: return in_parallel(fn, jobs)
++    from concurrent.futures import ThreadPoolExecutor
++    try: threading.stack_size(64 << 20)   # a worker's deep recursion (spin_region1's walk) must not meet the small default stack of a secondary thread
++    except (ValueError, RuntimeError): pass
++    with ThreadPoolExecutor(min(THREADS, len(jobs))) as pool:
++        return list(pool.map(lambda job: fn(*job), jobs))
++
+ def find_x18_words():
+     """x18_words over all the code, in 1 MB pieces"""
+     pieces = []
+@@ -1094,7 +1134,7 @@ def find_x18_words():
+         for lo in range(start, end, 0x100000):
+             pieces.append((lo, min(lo + 0x100000, end)))
+     words = set()
+-    for found in in_parallel(x18_words, pieces):
++    for found in in_jobs(x18_words, pieces):
+         words |= found
+     return words
+ 
+@@ -1103,26 +1143,35 @@ kinds = {}
+ # Spin wait candidates (see "Spin waits" below): backward direct branches (b, b.cond, cbz / cbnz, tbz / tbnz) at most SPIN_WIN bytes back, by target
+ SPIN_WIN, SPIN_TOPS = 512, {0x16, 0x17, 0x54, 0x34, 0x35, 0xB4, 0xB5, 0x36, 0x37, 0xB6, 0xB7}
+ spin_cand = {}
+-for o in (o for s, e in CODE_RANGES for o in range(s, e, 4)):
+-    w = struct.unpack_from('<I', IMG, o)[0]
+-    if w >> 24 in SPIN_TOPS:
+-        t = w >> 24
+-        if t in (0x16, 0x17): d = ((w & 0x3FFFFFF) - (1 << 26)) * 4
+-        elif t & 0x7E == 0x36: d = (((w >> 5) & 0x3FFF) - (1 << 14)) * 4 if w & 0x40000 else 4
+-        elif t == 0x54: d = (((w >> 5) & 0x7FFFF) - (1 << 19)) * 4 if w & 0x800000 and not w & 0x10 else 4
+-        else: d = (((w >> 5) & 0x7FFFF) - (1 << 19)) * 4 if w & 0x800000 else 4
+-        if -SPIN_WIN <= d <= 0: spin_cand.setdefault(o + d, []).append(o)
+-    if w & 0xFFE0001F == 0xD4000001: kinds[o] = ('svc', (w >> 5) & 0xFFFF); continue
+-    if w & 0xFFFFFFE0 == 0xD53BD040: kinds[o] = ('tpidr_r', None); continue
+-    if w & 0xFFFFFFE0 == 0xD51BD040: kinds[o] = ('tpidr_w', None); continue
+-    if w & 0xFFFFFFE0 == 0xD53BD060: kinds[o] = ('tpidrro_r', None); continue
+-    if w & 0xFFFFFFE0 == 0xD53BE020: kinds[o] = ('cntpct', w & 31); continue
+-    if w & 0xFFFFFFE0 == 0xD53BE040: kinds[o] = ('cntvct', w & 31); continue
+-    # mrs xN, ctr_el0 (cache type): the Apple kernel does not expose it to user mode (SIGILL); SDK 16's nn::os::FlushDataCache reads it for the cache line size
+-    if w & 0xFFFFFFE0 == 0xD53B0020: kinds[o] = ('ctr', w & 31); continue
+-    # sub sp, sp, xN (extended register, LSL #0): sp may end up misaligned, which Horizon allows and Apple's kernel does not (site_sp_align); with x18 it is an x18 site (site_sp)
+-    if w & 0xFFE0FFFF == 0xCB2063FF and (w >> 16) & 31 != 18: kinds[o] = ('sp_align', (w >> 16) & 31); continue
+-    if o in x18: kinds[o] = ('x18', None)
++def scan_words(lo, hi):
++    """(the word kinds, the spin wait candidates) of the code words in [lo, hi), in address order"""
++    kinds, spin_cand = {}, {}
++    c = scan_ctx(); img, U = c.img, c.U
++    for o in range(lo, hi, 4):
++        w = U(img, o)[0]
++        if w >> 24 in SPIN_TOPS:
++            t = w >> 24
++            if t in (0x16, 0x17): d = ((w & 0x3FFFFFF) - (1 << 26)) * 4
++            elif t & 0x7E == 0x36: d = (((w >> 5) & 0x3FFF) - (1 << 14)) * 4 if w & 0x40000 else 4
++            elif t == 0x54: d = (((w >> 5) & 0x7FFFF) - (1 << 19)) * 4 if w & 0x800000 and not w & 0x10 else 4
++            else: d = (((w >> 5) & 0x7FFFF) - (1 << 19)) * 4 if w & 0x800000 else 4
++            if -SPIN_WIN <= d <= 0: spin_cand.setdefault(o + d, []).append(o)
++        if w & 0xFFE0001F == 0xD4000001: kinds[o] = ('svc', (w >> 5) & 0xFFFF); continue
++        if w & 0xFFFFFFE0 == 0xD53BD040: kinds[o] = ('tpidr_r', None); continue
++        if w & 0xFFFFFFE0 == 0xD51BD040: kinds[o] = ('tpidr_w', None); continue
++        if w & 0xFFFFFFE0 == 0xD53BD060: kinds[o] = ('tpidrro_r', None); continue
++        if w & 0xFFFFFFE0 == 0xD53BE020: kinds[o] = ('cntpct', w & 31); continue
++        if w & 0xFFFFFFE0 == 0xD53BE040: kinds[o] = ('cntvct', w & 31); continue
++        # mrs xN, ctr_el0 (cache type): the Apple kernel does not expose it to user mode (SIGILL); SDK 16's nn::os::FlushDataCache reads it for the cache line size
++        if w & 0xFFFFFFE0 == 0xD53B0020: kinds[o] = ('ctr', w & 31); continue
++        # sub sp, sp, xN (extended register, LSL #0): sp may end up misaligned, which Horizon allows and Apple's kernel does not (site_sp_align); with x18 it is an x18 site (site_sp)
++        if w & 0xFFE0FFFF == 0xCB2063FF and (w >> 16) & 31 != 18: kinds[o] = ('sp_align', (w >> 16) & 31); continue
++        if o in x18: kinds[o] = ('x18', None)
++    return kinds, spin_cand
++word_pieces = [(lo, min(lo + 0x400000, e)) for s_, e in CODE_RANGES for lo in range(s_, e, 0x400000)]
++for k_, sc_ in (in_jobs(scan_words, word_pieces) if THREADS > 1 else [scan_words(*piece) for piece in word_pieces]):   # in address order, so both tables come out as one pass over the code makes them
++    kinds.update(k_)
++    for t_, os_ in sc_.items(): spin_cand.setdefault(t_, []).extend(os_)
+ 
+ # Take the instruction table per function, find the windows and jump tables
+ import bisect
+@@ -1759,14 +1808,16 @@ SPIN_BAD = {'bl', 'blr', 'br', 'ret', 'eret', 'svc', 'hvc', 'smc', 'brk', 'hlt',
+ # so cross-head reuse is effectively zero). Returned regions keep the instruction objects they need, and spin_emit decodes nothing.
+ spin_dec = {}
+ def spin_ins(a):
+-    if a not in spin_dec: spin_dec[a] = next(md.disasm(bytes(IMG[a:a + 4]), a), None)
+-    return spin_dec[a]
++    c = scan_ctx(); dec = c.dec
++    if a not in dec: dec[a] = next(c.cs.disasm(bytes(c.img[a:a + 4]), a), None)
++    return dec[a]
+ def spin_norm(n):
+     n = {'fp': 'x29', 'lr': 'x30', 'wsp': 'sp'}.get(n, n)
+     if n in ('wzr', 'xzr'): return None
+-    m = re.fullmatch(r'[wx](\d+)', n)
++    c = scan_ctx()
++    m = c.rw.fullmatch(n)
+     if m: return 'x' + m.group(1)
+-    m = re.fullmatch(r'[bhsdqv](\d+)', n)
++    m = c.rv.fullmatch(n)
+     return 'v' + m.group(1) if m else n
+ def spin_rw(ins):
+     """(registers read, registers written), w / x and the vector views merged. Capstone's own lists are not enough: it lists a compare's first operand as written and the flags
+@@ -1874,14 +1925,15 @@ SPIN_STOP = ((0xFC000000, 0x94000000), (0xFE000000, 0xD6000000), (0xFF000000, 0x
+ def spin_quick(T, hi):
+     """a back-edge to T can be reached from T without passing a word of SPIN_STOP (only such heads get the full check, which decodes)"""
+     seen, todo = set(), [T]
++    c = scan_ctx(); img, U, stop = c.img, c.U, c.stop
+     while todo:
+         a = todo.pop()
+         if a in seen or not T <= a <= hi: continue
+-        seen.add(a); w = struct.unpack_from('<I', IMG, a)[0]; t = w >> 24
++        seen.add(a); w = U(img, a)[0]; t = w >> 24
+         if 0x14 <= t <= 0x17: succ = (a + (((w & 0x3FFFFFF) ^ 0x2000000) - 0x2000000) * 4,)
+         elif t == 0x54 or t & 0x7E == 0x34: succ = (a + ((((w >> 5) & 0x7FFFF) ^ 0x40000) - 0x40000) * 4, a + 4)
+         elif t & 0x7E == 0x36: succ = (a + ((((w >> 5) & 0x3FFF) ^ 0x2000) - 0x2000) * 4, a + 4)
+-        elif any(w & m == v for m, v in SPIN_STOP) and not (w & 0xBFC00000 in (0xB9000000, 0x39000000, 0x79000000) or w & 0xBFE00C00 in (0xB8000000, 0x38000000, 0x78000000)): continue   # str / strb / strh (immediate, unscaled) may store the same on every pass
++        elif any(w & m == v for m, v in stop) and not (w & 0xBFC00000 in (0xB9000000, 0x39000000, 0x79000000) or w & 0xBFE00C00 in (0xB8000000, 0x38000000, 0x78000000)): continue   # str / strb / strh (immediate, unscaled) may store the same on every pass
+         else: succ = (a + 4,)
+         if T in succ: return True
+         todo.extend(succ)
+@@ -1917,7 +1969,7 @@ def spin_region1(T, bes, ban, stores, head):
+         a = todo.pop()
+         if a in nodes or a in bad: continue
+         if a in ban: bad.add(a); continue
+-        rmw = spin_rmw(a) if a + 12 <= hi and struct.unpack_from('<I', IMG, a)[0] & 0x3FE00000 == 0x08400000 else None   # ldxr / ldaxr
++        rmw = spin_rmw(a) if a + 12 <= hi and (cx := scan_ctx()).U(cx.img, a)[0] & 0x3FE00000 == 0x08400000 else None   # ldxr / ldaxr
+         lk = None if rmw else spin_lock(a)
+         if lk and a == T and (lk[0] == 'tst' or not head): lk = None   # the region's own test loop, or a lock sequence taken as plain instructions (spin_region)
+         if rmw:
+@@ -2047,9 +2099,9 @@ def find_spin_regions():
+     """spin_region for every candidate head that has one, in address order. Each job takes every nth head, so the slow stretches
+     of code are spread across the workers. A region holds capstone objects, which can't be sent back from a worker, so the workers
+     only say which heads have one and the regions are built again here."""
+-    step = min(8 * WORKERS, len(spin_heads))
++    step = min(8 * (THREADS if THREADS > 1 else WORKERS), len(spin_heads))
+     heads = []
+-    for found in in_parallel(spin_heads_with_region, [(first, step) for first in range(step)]):
++    for found in in_jobs(spin_heads_with_region, [(first, step) for first in range(step)]):
+         heads += found
+     return [g for T in sorted(heads) if (g := spin_region(T, spin_cand[T]))]
+ 

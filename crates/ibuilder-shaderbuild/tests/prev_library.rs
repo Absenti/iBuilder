@@ -68,6 +68,7 @@ impl Finisher for Coded {
             ],
             ps_locs: BTreeSet::new(),
             log: Vec::new(),
+            final_spv: None,
         }
     }
 }
@@ -320,12 +321,17 @@ fn another_finisher_or_chain_or_a_table_of_another_image_takes_nothing() {
     assert_eq!(reuse_row(&prev, "hits"), "0");
     assert!(image(&root, "out2", CHAIN) == image(&root, "ref2", CHAIN));
 
-    // another chain: the previous library of this chain is not even looked at (its name is `b-<chain>.img`)
+    // another chain: the build is refused by name (the stage builds the chain it implements only), and the previous library is not even looked at
     let other = "0123456789ab";
     let prev3 = place_previous(&root, "out1", "out3", CHAIN);
     let fin3 = Coded::new("coded-1");
-    let r3 = run(&options(&root, "out3", "cas3", other), &fin3, None).unwrap();
-    assert_eq!((r3.cache_hit, fin3.calls.load(Ordering::SeqCst)), (0, N));
+    let r3 = run(&options(&root, "out3", "cas3", other), &fin3, None);
+    let why = r3.expect_err("a build for another chain is refused");
+    assert!(
+        why.contains(other) && why.contains(ibuilder_shader::CHAIN),
+        "{why}"
+    );
+    assert_eq!(fin3.calls.load(Ordering::SeqCst), 0);
     assert!(!prev3.join(REUSE_FILE).exists());
 
     // a table whose image was replaced by another one of the same names and sizes (the same game, another finisher's bytes): not believed, every shader is translated

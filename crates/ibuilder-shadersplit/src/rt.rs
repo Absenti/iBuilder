@@ -320,12 +320,19 @@ pub fn parse_module(metadata: &[u8], code: &[u8]) -> Result<(), String> {
             regions.iter().filter(|r| r.0 == region_base).collect();
         require(!sources.is_empty(), "relocation base has no region")?;
         require(
-            patch_offset % 16 == 0 && sources.iter().any(|r| patch_offset + 16 <= r.1 as u64),
+            patch_offset % 16 == 0
+                && sources.iter().any(|r| {
+                    patch_offset
+                        .checked_add(16)
+                        .is_some_and(|e| e <= r.1 as u64)
+                }),
             "relocation instruction outside region",
         )?;
         span(
             code,
-            region_base as u64 + patch_offset,
+            (region_base as u64)
+                .checked_add(patch_offset)
+                .ok_or_else(|| "relocation instruction outside region".to_string())?,
             16,
             "relocation instruction",
         )?;

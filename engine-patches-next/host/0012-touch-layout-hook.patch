@@ -1,0 +1,69 @@
+# RE-CUT 2026-12-06 for engine-patches-next/host/: iOSBuilder paches/0012 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
+# Re-cut note: RECUT: dm_pad_geo_user after the new portrait-aware dm_pad_geo; user_layout_changed next to upstream's pads_reread
+#
+# --- header of the shipped patch (iOSBuilder paches/0012-touch-layout-hook.patch), unchanged ---
+
+diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
+index d44dd67..5257be6 100644
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -42,6 +42,11 @@
+ #import "DmLayout.h"
+ #import "DmPadGeometry.h"
+ #import "DmGameMenu.h"
++// paches/0012: the player's own arrangement of the touch controls (load/front_edit.m, load/touch_layout.h). The host changes the
++// geometry after dm_pad_geo made it, so the drawn shapes, the touch targets and the labels all follow; the opacity is the whole
++// control layer's.
++void dm_pad_geo_user(DmPadGeo *g, BOOL full, BOOL separated, CGRect bounds);
++double dm_pad_user_opacity(void);
+ 
+ enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, B_N };
+ enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8)
+@@ -671,6 +676,7 @@ - (const DmPadGeo *)geo {   // DmPadGeometry.h, computed again whenever the boun
+     BOOL portraitOpts = _layout.separated && b.size.height > b.size.width;
+     if (!_geoValid || !CGRectEqualToRect(b, _geoBounds) || !UIEdgeInsetsEqualToEdgeInsets(i, _geoInsets) || _geoFull != _full || _geoPortraitOpts != portraitOpts) {
+         _geo = dm_pad_geo(b, i, _layout, _full, portraitOpts ? _optsPortrait : _opts);
++        dm_pad_geo_user(&_geo, _full, _layout.separated, b);   // paches/0012
+         _geoBounds = b; _geoInsets = i; _geoFull = _full; _geoPortraitOpts = portraitOpts; _geoValid = YES;
+         if (_geo.dropped != _loggedDropped) {   // a moved control with no room on this screen: said once per change, for the log a player sends
+             _loggedDropped = _geo.dropped;
+@@ -681,6 +687,7 @@ - (const DmPadGeo *)geo {   // DmPadGeometry.h, computed again whenever the boun
+     }
+     return &_geo;
+ }
++- (void)userLayoutChanged { _geoValid = NO; [self setNeedsLayout]; }   // paches/0012: the host's arrangement or opacity changed
+ - (CGFloat)u { return self.geo->u; }   // 1 = 430 points tall (iPhone Pro Max landscape), times the player's size
+ - (CGPoint)faceCenter { return self.geo->face; }
+ - (CGFloat)faceGap { return self.geo->faceGap; }
+@@ -991,16 +998,17 @@ - (void)layoutSubviews {
+         _label[b].contentsScale = scale; [_label[b] setNeedsDisplay];
+     }
+     _controls.frame = self.layer.bounds;
+-    for (int b = B_A; b <= B_Y; b++) { CGPoint c = [self facePos:b]; setPath(_key[b], circlePath(c, self.faceR)); placeLabel(_label[b], c, 20 * u); }
++    _controls.opacity = (float)dm_pad_user_opacity();
++    for (int b = B_A; b <= B_Y; b++) { CGPoint c = [self facePos:b]; setPath(_key[b], circlePath(c, self.faceR)); placeLabel(_label[b], c, 20 * u * (self.faceR / (DM_PAD_FACE_R * u))); }   // a label follows its key's size (paches/0012)
+     for (int i = 0; i < (int)(sizeof k_btns / sizeof *k_btns); i++) { int b = k_btns[i];
+         if (isDrop(b)) {
+             BOOL right = b == B_ZR || b == B_R; CGPoint c = [self dropCenter:b];
+-            setPath(_key[b], dropPath(c, [self dropR:b], right ? -M_PI_4 : -3 * M_PI_4, 4 * u)); placeLabel(_label[b], c, 16 * u);   // tip toward the near top corner
++            setPath(_key[b], dropPath(c, [self dropR:b], right ? -M_PI_4 : -3 * M_PI_4, 4 * u)); placeLabel(_label[b], c, 16 * u * ([self dropR:b] / ((b == B_ZL || b == B_ZR ? DM_PAD_ZL_R : DM_PAD_L_R) * u)));   // tip toward the near top corner
+         } else if (isClick(b)) {
+-            CGPoint c = [self clickCenter:b]; setPath(_key[b], circlePath(c, self.geo->clickR)); placeLabel(_label[b], c, 13 * u);
++            CGPoint c = [self clickCenter:b]; setPath(_key[b], circlePath(c, self.geo->clickR)); placeLabel(_label[b], c, 13 * u * (self.geo->clickR / (DM_PAD_CLICK_R * u)));
+         } else {
+             CGRect rc = [self pillRect:b];
+-            setPath(_key[b], CGPathCreateWithRoundedRect(rc, rc.size.height / 2, rc.size.height / 2, NULL)); placeLabel(_label[b], CGPointMake(CGRectGetMidX(rc), CGRectGetMidY(rc)), 18 * u);
++            setPath(_key[b], CGPathCreateWithRoundedRect(rc, rc.size.height / 2, rc.size.height / 2, NULL)); placeLabel(_label[b], CGPointMake(CGRectGetMidX(rc), CGRectGetMidY(rc)), 18 * u * (rc.size.height / (DM_PAD_PILL_H * u)));
+         }
+     }
+     static const struct { int b; CGFloat angle; } arms[] = {{B_UP, 0}, {B_RIGHT, M_PI_2}, {B_DOWN, M_PI}, {B_LEFT, -M_PI_2}};   // the same arm in 90° steps
+@@ -1577,6 +1585,9 @@ static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
+ int dm_pad_layout(void) { return g_view ? [g_view padLayout] : 0; }
+ bool dm_pad_layout_offered(int layout) { return layout == 0 || layout == 1 || (layout == 2 && dm_opmode() == 0); }
+ void dm_pad_layout_set(int layout) { [g_view setPadLayout:layout]; }
++void dm_gamepad_user_layout_changed(void) {   // paches/0012: load/front_edit.m changed the arrangement or the opacity
++    if ([NSThread isMainThread]) [g_view userLayoutChanged]; else dispatch_async(dispatch_get_main_queue(), ^{ [g_view userLayoutChanged]; });
++}
+ void dm_gamepad_pads_read(void) { pads_reread(); }   // front_ios.m: the quit prompt closed, the game reads every controller as it is now (a button held through it counts again)
+ void dm_gamepad_active(void) {   // On become active: motion_apple.h, Switch 2 transport
+     uint64_t gen = atomic_load(&g_gamepad_gen);

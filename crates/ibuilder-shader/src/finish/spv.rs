@@ -131,6 +131,10 @@ pub fn spv_single_lane(d: &[u8]) -> Result<Option<Vec<u8>>, String> {
             .map(|x| x[1])
     });
     // a Python `next(...)` with `uint is None` compares x[2] == None: no vec4 of a missing type
+    // up to eight fresh ids are minted below: a bound too close to u32::MAX has no room for them
+    if hdr[3] > u32::MAX - 8 {
+        return Ok(None);
+    }
     let mut bound = hdr[3];
     let mut types: Vec<Vec<u32>> = Vec::new();
     if uint.is_none() {
@@ -205,14 +209,14 @@ pub fn spv_single_lane(d: &[u8]) -> Result<Option<Vec<u8>>, String> {
             out.extend(consts.iter().cloned());
             placed = true;
         }
-        if o == 61 && bvar.contains_key(&g(x, 3)) {
+        if o == 61 && x.len() > 3 && bvar.contains_key(&x[3]) {
             out.push(vec![83 | 4 << 16, g(x, 1), g(x, 2), c[bvar[&x[3]]]]);
             continue;
         }
         if (o == 65 || o == 66) && bptr.contains_key(&g(x, 2)) {
             continue;
         }
-        if o == 61 && bptr.contains_key(&g(x, 3)) {
+        if o == 61 && x.len() > 3 && bptr.contains_key(&x[3]) {
             let (nm, index) = bptr[&x[3]];
             out.push(vec![77 | 5 << 16, g(x, 1), g(x, 2), c[nm], index]);
             continue;
@@ -290,4 +294,28 @@ pub fn flatten_sets(d: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     Ok(bytes(&w))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn module(bound: u32, body: &[u32]) -> Vec<u8> {
+        let mut w = vec![0x0723_0203, 0x0001_0000, 0, bound, 0];
+        w.extend_from_slice(body);
+        bytes(&w)
+    }
+
+    #[test]
+    fn a_truncated_op_load_of_the_max_id_does_not_index_past_it() {
+        // OpDecorate %MAX BuiltIn SubgroupSize, then an OpLoad of only 3 words: `g(x, 3)` is u32::MAX, a key of `bvar`
+        let d = module(100, &[4 << 16 | 71, u32::MAX, 11, 36, 3 << 16 | 61, 1, 2]);
+        let _ = spv_single_lane(&d);
+    }
+
+    #[test]
+    fn a_bound_with_no_room_for_the_new_ids_is_left_alone() {
+        let d = module(u32::MAX - 3, &[4 << 16 | 71, 5, 11, 36]);
+        assert_eq!(spv_single_lane(&d), Ok(None));
+    }
 }

@@ -1,0 +1,13 @@
+[package]
+name = "hc-flags"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HyperExperimentalFlags: parse, merge and persist the per-game acceleration flags (contracts/hyper_abi.h)"
+
+[lib]
+name = "hc_flags"
+
+[dev-dependencies]
+# the settings module lists every switch the app can send (`settable_switches`): the engine-read manifest check needs it
+ibuilder-pipeline = { path = "../ibuilder-pipeline" }

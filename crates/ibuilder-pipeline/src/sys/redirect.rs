@@ -29,12 +29,17 @@ pub fn redirect_guest_output(path: &Path) -> bool {
             std::process::id()
         );
         let _ = libc::write(fd, banner.as_ptr() as *const libc::c_void, banner.len());
-        let out = libc::dup(1);
-        let err = libc::dup(2);
+        let mut saved = SAVED.lock().unwrap();
+        // already redirected (a boot that did not restore): the originals saved then are kept. Duplicating fd 1/2 again saved the log itself as
+        // « the console » and leaked the real one: a restore left the output in the log for good
+        if saved.is_none() {
+            let out = libc::dup(1);
+            let err = libc::dup(2);
+            *saved = Some((out, err));
+        }
         libc::dup2(fd, 1);
         libc::dup2(fd, 2);
         libc::close(fd);
-        *SAVED.lock().unwrap() = Some((out, err));
     }
     true
 }
@@ -72,8 +77,37 @@ mod tests {
     use super::*;
     use crate::testutil::TempDir;
 
+    /// fd 1/2 are the process's: one test at a time moves them
+    static STDIO: Mutex<()> = Mutex::new(());
+
+    /// `(st_dev, st_ino)` of what fd `n` is open on
+    fn file_of(n: i32) -> (u64, u64) {
+        // SAFETY: `fstat` on a descriptor of this process into a zeroed, live `stat`
+        unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            assert_eq!(libc::fstat(n, &mut st), 0);
+            (st.st_dev as u64, st.st_ino as u64)
+        }
+    }
+
+    #[test]
+    fn a_second_redirect_keeps_the_console_it_restores() {
+        let _g = STDIO.lock().unwrap_or_else(|e| e.into_inner());
+        let d = TempDir::new("redirect-twice");
+        let before = (file_of(1), file_of(2));
+        assert!(redirect_guest_output(&d.join("a.log")));
+        assert!(redirect_guest_output(&d.join("b.log")));
+        restore_output();
+        assert_eq!(
+            (file_of(1), file_of(2)),
+            before,
+            "fd 1/2 are back on the console, not on a.log"
+        );
+    }
+
     #[test]
     fn stdout_goes_to_the_log_and_comes_back() {
+        let _g = STDIO.lock().unwrap_or_else(|e| e.into_inner());
         let d = TempDir::new("redirect");
         let p = d.join("gameapp.guest.log");
         assert!(redirect_guest_output(&p));

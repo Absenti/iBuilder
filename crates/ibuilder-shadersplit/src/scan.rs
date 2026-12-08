@@ -7,11 +7,11 @@ use crate::error::{Failure, Res};
 use crate::glslc::*;
 use crate::image::Loc;
 use crate::nvn::*;
+use crate::red;
 use crate::scan_types::*;
 use crate::source::{MemSource, Source, contains_each};
 use crate::unity::{self, Trees, Val};
 use crate::zstd::{LZ4_FRAME_MAGIC, ZSTD_MAGIC};
-use crate::{red, unsupported};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A file to scan: the root it belongs to (the files of one version / DLC root), its path below it and where its bytes are
@@ -166,29 +166,35 @@ fn unity_code_blobs(o: &Val<'_>) -> Option<HashSet<i64>> {
     Some(set)
 }
 
-/// `ps_inputs(code)`: generic attributes a pixel shader reads: SPH words 6-13 are the input map, 8 bits for each of the 32 attributes
-fn ps_inputs(code: &[u8]) -> Res<BTreeSet<u32>> {
+/// The generic attributes a pixel shader reads (2b67b381: `set(dmsh_meshstage.pixel_reads(code if nvn2_ctl(ctl) else code[0x30:]))`): attribute n is read when its byte of the SPH's
+/// input map, SPH + 0x18 + n, is not zero (Ryujinx ShaderHeader ImapTypes); the SPH is at the code area's start in an NVN2 shader, after the 0x30-byte header otherwise
+fn ps_inputs(nvn2: bool, code: &[u8]) -> Res<BTreeSet<u32>> {
+    let base = if nvn2 { 0x18 } else { 0x30 + 0x18 };
     let mut s = BTreeSet::new();
-    for i in 0..32u32 {
-        if (u32le(code, 0x30 + 4 * (6 + (i as usize >> 2)))? >> ((i & 3) * 8)) & 0xff != 0 {
-            s.insert(i);
+    for n in 0..32u32 {
+        let Some(&b) = code.get(base + n as usize) else {
+            return Err(Failure::Red("IndexError: index out of range".into()));
+        };
+        if b != 0 {
+            s.insert(n);
         }
     }
     Ok(s)
 }
 
-/// `pixel_input_cover(shaders)`: {pixel key: code} → a deterministic greedy cover of their generic inputs; ties take the smaller key
-pub fn pixel_input_cover_pub(shaders: &BTreeMap<String, Vec<u8>>) -> Res<Vec<String>> {
+/// `pixel_input_cover(shaders)`: {pixel key: (control section, code area)} → a deterministic greedy cover of their generic inputs; ties take the smaller key
+pub fn pixel_input_cover_pub(shaders: &BTreeMap<String, (Vec<u8>, Vec<u8>)>) -> Res<Vec<String>> {
     pixel_input_cover(shaders)
 }
 
-/// The bytes of a pixel shader's code area that [`ps_inputs`] reads: the input map is SPH words 6-13, at `0x30 + 4 * (6 + i / 4)`, so the first `PS_INPUTS_PREFIX` bytes are all that matter
-/// (a code area shorter than that is read whole and fails in `ps_inputs` exactly as before). The split keeps its shaders in a spill file and reads only this much of each pixel shader.
-pub const PS_INPUTS_PREFIX: usize = 0x30 + 4 * (6 + 7) + 4;
+/// The bytes of a pixel shader's code area that [`ps_inputs`] reads: the input map is SPH + 0x18 + n (n < 32), the SPH at +0x30 unless the shader is NVN2 (+0), so the first
+/// `PS_INPUTS_PREFIX` bytes are all that matter (a code area shorter than that is read whole and fails in `ps_inputs` as the Python does). The split keeps its shaders in a spill
+/// file and reads only this much of each pixel shader (and the control section's first 8 bytes, for `nvn2_ctl`).
+pub const PS_INPUTS_PREFIX: usize = 0x30 + 0x18 + 32;
 
-/// `ps_inputs(code)` for the split's pixel cover (`code` may be the first [`PS_INPUTS_PREFIX`] bytes of the code area)
-pub fn ps_inputs_pub(code: &[u8]) -> Res<BTreeSet<u32>> {
-    ps_inputs(code)
+/// `ps_inputs` for the split's pixel cover (`code` may be the first [`PS_INPUTS_PREFIX`] bytes of the code area; `nvn2` = `nvn2_ctl(ctl)`)
+pub fn ps_inputs_pub(nvn2: bool, code: &[u8]) -> Res<BTreeSet<u32>> {
+    ps_inputs(nvn2, code)
 }
 
 /// The cover of pixel shaders given by their generic inputs ({pixel key: inputs}): what `pixel_input_cover` does after reading the inputs
@@ -201,11 +207,11 @@ pub fn pixel_cover_of_inputs(ins: &BTreeMap<String, BTreeSet<u32>>) -> Vec<Strin
     cover_greedy(&ins, left)
 }
 
-fn pixel_input_cover(shaders: &BTreeMap<String, Vec<u8>>) -> Res<Vec<String>> {
+fn pixel_input_cover(shaders: &BTreeMap<String, (Vec<u8>, Vec<u8>)>) -> Res<Vec<String>> {
     let mut owned: BTreeMap<&String, BTreeSet<u32>> = BTreeMap::new();
     let mut left: BTreeSet<u32> = BTreeSet::new();
-    for (k, code) in shaders {
-        let i = ps_inputs(code)?;
+    for (k, (ctl, code)) in shaders {
+        let i = ps_inputs(nvn2_ctl(ctl), code)?;
         left.extend(i.iter().copied());
         owned.insert(k, i);
     }
@@ -243,8 +249,8 @@ fn unity_pass_pairs(
     let plats: BTreeSet<i64> = programs.keys().map(|k| k.0).collect();
     for p in passes(o) {
         for &plat in &plats {
-            let mut vs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-            let mut ps: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            let mut vs: BTreeMap<String, (Vec<u8>, Vec<u8>)> = BTreeMap::new();
+            let mut ps: BTreeMap<String, (Vec<u8>, Vec<u8>)> = BTreeMap::new();
             for (field, stage) in [("progVertex", St::Vs), ("progFragment", St::Ps)] {
                 if let Some(f) = p.get(field) {
                     for sp in f.get("m_SubPrograms").map(Val::list).unwrap_or(&[]) {
@@ -254,7 +260,7 @@ fn unity_pass_pairs(
                         {
                             let k = cx.skey(&program.1, &program.2)?;
                             if stage == St::Vs { &mut vs } else { &mut ps }
-                                .insert(k, program.2.clone());
+                                .insert(k, (program.1.clone(), program.2.clone()));
                         }
                     }
                 }
@@ -285,11 +291,28 @@ fn unity_compute(cx: &Ctx<'_>, x: &dyn Source, base: &str, trees: &mut Trees) ->
                 .map(Val::list)
                 .ok_or_else(|| Failure::Red("KeyError: 'variants'".into()))?
             {
+                // 2b67b381: Unity's GraphicsDeviceType (Switch = 22, Switch2 = 29); an asset can also carry another renderer's code
+                let renderer = v
+                    .get("targetRenderer")
+                    .ok_or_else(|| Failure::Red("KeyError: 'targetRenderer'".into()))?;
+                if !matches!(renderer.int(), Some(22 | 29)) {
+                    continue;
+                }
                 for k in v
                     .get("kernels")
                     .map(Val::list)
                     .ok_or_else(|| Failure::Red("KeyError: 'kernels'".into()))?
                 {
+                    let mut kname = k
+                        .get("name")
+                        .ok_or_else(|| Failure::Red("KeyError: 'name'".into()))?;
+                    if let Val::Obj(_) = kname {
+                        // Unity 5.5 FastPropertyName
+                        kname = kname
+                            .get("name")
+                            .ok_or_else(|| Failure::Red("KeyError: 'name'".into()))?;
+                    }
+                    let kname = kname.str();
                     let variants: Vec<&Val<'_>> = if let Some(u) = k.get("uniqueVariants") {
                         u.list().iter().collect()
                     } else if let Some(m) = k.get("variantMap") {
@@ -311,10 +334,6 @@ fn unity_compute(cx: &Ctx<'_>, x: &dyn Source, base: &str, trees: &mut Trees) ->
                         if !code.truthy() {
                             continue;
                         }
-                        let kname = k
-                            .get("name")
-                            .map(Val::str)
-                            .ok_or_else(|| Failure::Red("KeyError: 'name'".into()))?;
                         let wh = format!("{base}#{name}#{kname}.{i}");
                         for (st, ctl, cd) in unity_program(code.bytes(), &wh, Some(St::Cs))? {
                             out.push(Shader {
@@ -475,11 +494,34 @@ pub fn unity_shaders(
 
 // ---- scan_blob ------------------------------------------------------------------------------------------------------------------
 
-/// the archives-in-archives budget: [members, Yaz0 expansion]
-type Left = [i64; 2];
+/// the archives-in-archives budget (`left`, 6b352934): `members`, what the members of the archives open take up in them (one budget per decoded compressed member's subtree), and
+/// `expand`, what compressed members expand to, shared across the whole file
+#[derive(Clone)]
+pub struct Left {
+    members: std::rc::Rc<std::cell::Cell<i64>>,
+    expand: std::rc::Rc<std::cell::Cell<i64>>,
+}
+
+impl Left {
+    fn new(n: i64) -> Left {
+        Left {
+            members: std::rc::Rc::new(std::cell::Cell::new(n)),
+            expand: std::rc::Rc::new(std::cell::Cell::new(n)),
+        }
+    }
+    /// what compressed members may still expand to (`left[1][0]`)
+    pub fn expand_left(&self) -> i64 {
+        self.expand.get()
+    }
+    pub fn spend_expand(&self, n: i64) {
+        self.expand.set(self.expand.get() - n)
+    }
+    pub fn set_expand(&self, n: i64) {
+        self.expand.set(n)
+    }
+}
 
 /// `scan_blob(d, label, out, depth, left)`
-#[allow(unused_assignments)]
 pub fn scan_blob(
     cx: &Ctx<'_>,
     d: &[u8],
@@ -492,8 +534,27 @@ pub fn scan_blob(
     if depth > NEST {
         red!("{label}: archives nested more than {NEST} deep");
     }
+    if starts(d, crate::nvn::HBH1) {
+        out.push(crate::nvn::hbh1_shader(d, label)?);
+        return Ok(());
+    }
+    // Cornfox & Bros.' VFS2 archive (ba82ccb9)
+    if starts(d, crate::vfs2::MAGIC) {
+        out.extend(crate::vfs2::vfs2_shaders(d, label)?);
+        return Ok(());
+    }
+    // MGS4 stores NVN code immediately before its control section, the same layout Phyre uses.
+    if starts(d, b"VPAK\x03\x00\x01\x00") {
+        out.extend(phyre_shaders(d, label)?);
+        return Ok(());
+    }
     if starts(d, b"SHN!") {
         out.extend(shn_shaders(d, label)?);
+        return Ok(());
+    }
+    // Anvil's ShaderDataNVN.bin: shader records from its first byte (48781edc)
+    if starts(d, crate::forge::ANVIL_CODE) {
+        out.extend(crate::forge::anvil_shaders(d, label)?);
         return Ok(());
     }
     // Media.Vision's NXVS / NXFS / NXCS container, a file of its own (nxsh_shader, strict)
@@ -506,14 +567,12 @@ pub fn scan_blob(
         return Ok(());
     }
     if starts(d, SUMO_MUX) {
-        let mut own: Left = [0, 0];
         let members = sumo_members(d, label)?;
-        let lref: &mut Left = match left {
-            Some(l) => l,
+        let l: Left = match left {
+            Some(l) => l.clone(),
             None => {
                 let t: i64 = members.iter().map(|m| m.1.len() as i64).sum();
-                own = [nest * t, nest * t]; // as with Yaz0, count decoded bytes, not compressed bytes
-                &mut own
+                Left::new(nest * t) // as with Yaz0, count decoded bytes, not compressed bytes
             }
         };
         for (nm, member) in &members {
@@ -523,24 +582,28 @@ pub fn scan_blob(
                 &format!("{label}{nm}"),
                 out,
                 depth + 1,
-                Some(&mut *lref),
+                Some(&mut l.clone()),
             )?;
         }
         return Ok(());
     }
-    if starts(d, b"HCPS") || starts(d, b"xbc1") || starts(d, b"DRSM") || starts(d, b"cmp\0zlib") {
+    if starts(d, b"HCPS")
+        || starts(d, b"xbc1")
+        || starts(d, b"DRSM")
+        || starts(d, b"DMPA")
+        || starts(d, b"DMXM")
+        || starts(d, b"cmp\0zlib")
+    {
         return monolith_shaders(cx, d, label, out, 0);
     }
-    if starts(d, PACX4) {
-        let mut own: Left = [0, 0];
-        // LZ4 chunks: as with Yaz0, the budget counts decoded bytes
+    if is_pacx4(d) {
+        // PACx 403 / 405 (2b67b381): LZ4 chunks: as with Yaz0, the budget counts decoded bytes
         let parts = pacx4_parts(d, label)?;
-        let lref: &mut Left = match left {
-            Some(l) => l,
+        let l: Left = match left {
+            Some(l) => l.clone(),
             None => {
                 let t = (d.len() as i64).max(parts.iter().map(|p| p.1.len() as i64).sum());
-                own = [nest * t, nest * t];
-                &mut own
+                Left::new(nest * t)
             }
         };
         for (nm, p) in &parts {
@@ -550,7 +613,7 @@ pub fn scan_blob(
                 &format!("{label}/{nm}"),
                 out,
                 depth + 1,
-                Some(&mut *lref),
+                Some(&mut l.clone()),
             )?;
         }
         return Ok(());
@@ -559,36 +622,62 @@ pub fn scan_blob(
         out.extend(slct_shaders(d, m, label)?);
     }
     let stored = d.len() as i64;
-    let yaz_buf: Vec<u8>;
+    let dec_buf: Vec<u8>;
     let mut d = d;
-    let mut left = left;
+    let compressed = starts(d, b"Yaz0") || starts(d, &ZSTD_MAGIC) || starts(d, crate::archive::EMZ);
+    // what a compressed member may decode to when it is the file itself (no budget yet)
+    let own_limit = (16i64 << 20).max(256 * stored);
     if starts(d, b"Yaz0") {
-        if let Some(l) = left.as_deref_mut() {
+        if let Some(l) = left.as_deref() {
             // charged by its header before it is decoded
-            l[1] -= yaz0_size(d) as i64;
-            if l[1] < 0 {
+            l.spend_expand(yaz0_size(d) as i64);
+            if l.expand_left() < 0 {
                 red!("{label}: the Yaz0 archive members expand to more than {NEST} times the file");
             }
         }
-        yaz_buf = yaz0(d, label)?;
-        d = &yaz_buf;
+        dec_buf = yaz0(d, label)?;
+        d = &dec_buf;
+    } else if starts(d, &ZSTD_MAGIC) {
+        // a zstd member, one frame or several (6b352934)
+        let limit = left.as_deref().map(Left::expand_left).unwrap_or(own_limit);
+        dec_buf = crate::archive::nested_zstd(cx, d, label, limit)?;
+        if let Some(l) = left.as_deref() {
+            l.spend_expand(dec_buf.len() as i64);
+        }
+        d = &dec_buf;
+    } else if starts(d, crate::archive::EMZ) {
+        // an EMZ wrapper's raw Deflate stream (d67a69af)
+        let limit = left.as_deref().map(Left::expand_left).unwrap_or(own_limit);
+        dec_buf = crate::archive::emz_decode(d, label, limit)?;
+        if let Some(l) = left.as_deref() {
+            l.spend_expand(dec_buf.len() as i64);
+        }
+        d = &dec_buf;
     }
-    let mut own: Left = [0, 0];
-    let lref: &mut Left = match left {
+    let l: Left = match left {
         Some(l) => {
-            l[0] -= stored;
-            if l[0] < 0 {
+            l.members.set(l.members.get() - stored);
+            if l.members.get() < 0 {
                 red!(
                     "{label}: the archive members add up to more than {NEST} times the file (members that overlap)"
                 );
             }
-            l
+            // the children of a decoded archive traverse its decoded storage on their own remaining-level budget; its siblings do not get this credit, and every decompression
+            // across the file still spends the shared expansion budget
+            if compressed {
+                Left {
+                    members: std::rc::Rc::new(std::cell::Cell::new(
+                        (nest - depth as i64) * d.len() as i64,
+                    )),
+                    expand: l.expand.clone(),
+                }
+            } else {
+                l.clone()
+            }
         }
-        None => {
-            own = [nest * d.len() as i64, nest * d.len() as i64]; // the file itself: what its archives' members may add up to, and what their Yaz0 may expand to
-            &mut own
-        }
+        None => Left::new(nest * d.len() as i64), // the file itself: traversal bytes and compressed-member expansion
     };
+    let lref = &mut l.clone();
     if starts(d, b"SARC") {
         for (nm, m) in sarc_members(d, label)? {
             scan_blob(
@@ -641,6 +730,11 @@ pub fn scan_blob(
     }
     if starts(d, b"MSHD") {
         out.extend(mshd_shaders(d, label)?);
+        return Ok(());
+    }
+    // DrinkBox's SHADERS container (df20cc25)
+    if starts(d, crate::dbx::MAGIC) {
+        out.extend(crate::dbx::dbx_shaders(d, label)?);
         return Ok(());
     }
     if starts(d, b"DAT\0")
@@ -700,6 +794,14 @@ pub fn scan_blob(
         }
         return Ok(());
     }
+    // Fenrir's NSGZ records (f90ba1de): within an archive, the file's shared expansion budget
+    if contains(d, crate::nsgz::NSGZ) {
+        out.extend(crate::nsgz::nsgz_shaders(
+            d,
+            label,
+            if depth > 0 { Some(lref) } else { None },
+        )?);
+    }
     bnsh_in(d, label, out)?;
     if contains(d, MGFX) {
         out.extend(mgfx_shaders(d, label)?);
@@ -718,30 +820,55 @@ pub fn scan_blob(
 
 // ---- pairs ---------------------------------------------------------------------------------------------------------------------
 
-/// `var_pairs(found)`: (vertex or mesh key, pixel key) within the same BNSH variation; (vertex key, pixel key, 'prog') within the same BAHS program variation
+/// `var_pairs(found)`: (vertex or mesh key, pixel key) within the same BNSH variation; (vertex key, pixel key, 'prog') within the same BAHS program variation; (vertex key, geometry key,
+/// 'geo') within the same variation (geo_pairs.tsv, 610baa4d); (task key or '-', mesh key, pixel key or '-', 'mesh') within the same variation (mesh_pairs.tsv, 685d2aec)
 fn var_pairs(cx: &Ctx<'_>, found: &[Shader], keys: &[String]) -> Vec<Pair> {
-    let mut var: HashMap<String, HashMap<St, String>> = HashMap::new();
     let bv = cx.bahs_var.borrow();
-    for (s, key) in found.iter().zip(keys) {
+    var_pairs_by(
+        found.iter().zip(keys).map(|(s, k)| (s, k.as_str())),
+        |label| bv.get(label).cloned(),
+    )
+}
+
+/// `var_pairs` over (shader, key) and the BAHS variation of a label (`BAHS_VAR.get`)
+pub fn var_pairs_by<'s>(
+    found: impl Iterator<Item = (&'s Shader, &'s str)>,
+    bahs_var: impl Fn(&str) -> Option<String>,
+) -> Vec<Pair> {
+    let mut var: HashMap<String, HashMap<St, String>> = HashMap::new();
+    for (s, key) in found {
         let g = if s.label.contains("#var") {
             Some(s.label.clone())
         } else {
-            bv.get(&s.label).cloned()
+            bahs_var(&s.label)
         };
         if let Some(g) = g {
-            var.entry(g).or_default().insert(s.st, key.clone());
+            var.entry(g).or_default().insert(s.st, key.to_string());
         }
     }
     let mut out = BTreeSet::new();
     for (g, v) in &var {
         for st in [St::Vs, St::Ms] {
             if let (Some(a), Some(b)) = (v.get(&st), v.get(&St::Ps)) {
-                out.insert(Pair {
-                    a: a.clone(),
-                    b: b.clone(),
-                    prog: g.contains("#BAHS#prog"),
-                });
+                let kind = if g.contains("#BAHS#prog") {
+                    PairKind::Prog
+                } else {
+                    PairKind::Var
+                };
+                out.insert(Pair::new(a.clone(), b.clone(), kind));
             }
+        }
+        if let (Some(a), Some(b)) = (v.get(&St::Vs), v.get(&St::Gs)) {
+            out.insert(Pair::new(a.clone(), b.clone(), PairKind::Geo));
+        }
+        if let Some(m) = v.get(&St::Ms) {
+            let dash = || "-".to_string();
+            out.insert(Pair {
+                a: v.get(&St::Ts).cloned().unwrap_or_else(dash),
+                b: m.clone(),
+                kind: PairKind::Mesh,
+                c: v.get(&St::Ps).cloned().unwrap_or_else(dash),
+            });
         }
     }
     out.into_iter().collect()
@@ -770,7 +897,8 @@ pub fn finish(
     }
     let mut pairs = var_pairs(cx, &found, &keys);
     for (a, b) in extra_pairs {
-        pairs.push(Pair { a, b, prog: true });
+        // the legacy Unity pass-input covers: `(a, b, 'cover')` since faf91a9d (`'prog'` before)
+        pairs.push(Pair::new(a, b, PairKind::Cover));
     }
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut uniq: Vec<(String, Shader)> = Vec::new();
@@ -819,13 +947,114 @@ const STREAM_MIN: u64 = 16 << 20;
 fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
     let rel = &f.rel;
     let (stem, ext) = splitext(rel);
-    {
-        // an NXSD container, by its magic before anything else (TETRIS THE GRAND MASTER 4 keeps them beside a .dict)
+    if ext.eq_ignore_ascii_case(".drp") {
         let src = f.loc.open().map_err(ioerr)?;
-        if src.read(0, 4).map_err(ioerr)? == crate::nxsd::MAGIC {
-            let d = src.read_all().map_err(ioerr)?;
-            let found = crate::nxsd::nxsd_shaders(&d, &format!("/{rel}"))?;
+        let mut found = Vec::new();
+        for (name, data) in crate::drp::shader_members(&src)? {
+            found.extend(glslc_shaders(&data, &format!("/{rel}#{name}"), true, &[])?);
+        }
+        if !found.is_empty() {
             return finish(cx, rel, found, [], Trees::new());
+        }
+    }
+    if ext.eq_ignore_ascii_case(".glslcobj") {
+        let raw = f.loc.open().and_then(|s| s.read_all()).map_err(ioerr)?;
+        let found = crate::nvn::glslcobj_shaders(&raw, &format!("/{rel}"))?;
+        return finish(cx, rel, found, [], Trees::new());
+    }
+    if ext.eq_ignore_ascii_case(".tiger")
+        && let Some(sections) = crate::tiger::shader_sections(cx, f, &format!("/{rel}"))?
+    {
+        let mut shaders = Vec::with_capacity(sections.len());
+        for (wh, ctl, code) in sections {
+            let stage = glslc_stage(&ctl, &code)?;
+            let why = match stage {
+                Some(st) => check(st, &ctl, &code)?,
+                None => Some("unknown NVN stage"),
+            };
+            if let Some(w) = why {
+                red!("{wh}: {w}");
+            }
+            shaders.push(Shader::new(wh, stage.unwrap(), &ctl, &code));
+        }
+        let mut r = finish(cx, rel, shaders, [], Trees::new())?;
+        r.pairs.clear();
+        return Ok(r);
+    }
+    if ext.eq_ignore_ascii_case(".zxnb") {
+        // a raw-DEFLATE XNB (Tribute Games' ParisEngine): only an effect is inflated whole and read for its MGFX shaders (3bcf8213, 551228c9)
+        let raw = f.loc.open().and_then(|s| s.read_all()).map_err(ioerr)?;
+        if let Some(d) = crate::nvn::zxnb_effect(&raw, &format!("/{rel}"))? {
+            if d.is_empty() {
+                return Ok(FileResult::empty(rel));
+            }
+            let d = if starts(&d, b"XNB") && d.len() > 14 && d[4] == 5 && d[5] & 0xc0 != 0 {
+                xnb_decompress(&d, &format!("/{rel}"), false)?
+            } else {
+                d
+            };
+            let found = mgfx_shaders(&d, &format!("/{rel}"))?;
+            return finish(cx, rel, found, [], Trees::new());
+        }
+    }
+    {
+        let src = f.loc.open().map_err(ioerr)?;
+        let head = src.read(0, 16).map_err(ioerr)?;
+        let label = format!("/{rel}");
+        if sl(&head, 0, 8) == crate::iga::MAGIC {
+            let mut found = Vec::new();
+            for (name, data) in crate::iga::shader_members(&src, &label)? {
+                found.extend(glslc_shaders(&data, &format!("/{rel}/{name}"), true, &[])?);
+            }
+            return finish(cx, rel, found, [], Trees::new());
+        }
+        // an NXSD container, by its magic before anything else (TETRIS THE GRAND MASTER 4 keeps them beside a .dict)
+        if sl(&head, 0, 4) == crate::nxsd::MAGIC {
+            let d = src.read_all().map_err(ioerr)?;
+            let found = crate::nxsd::nxsd_shaders(&d, &label)?;
+            return finish(cx, rel, found, [], Trees::new());
+        }
+        if sl(&head, 0, 4) == b"PARC" && crate::parc::archive_endian(&head).is_some() {
+            let mut h32 = head.clone();
+            h32.extend_from_slice(&src.read(16, 16).map_err(ioerr)?);
+            let mut found = Vec::new();
+            for (name, offset, data) in crate::parc::shader_members(&src, &h32)? {
+                found.extend(crate::parc::parc_shaders(
+                    &data,
+                    &format!("/{rel}/{name}@{offset:#x}"),
+                )?);
+            }
+            return finish(cx, rel, found, [], Trees::new());
+        }
+        // 2b67b381: Bethesda's BSA v105 (its .fxp packs) and Kylotonn's PPKG v2 (its .PFX effects), read through their indices; no variation pairs (`set()`)
+        if sl(&head, 0, 8) == crate::bethesda::BSA105 {
+            let found = crate::bethesda::bsa_shaders(&src, &label)?;
+            let mut r = finish(cx, rel, found, [], Trees::new())?;
+            r.pairs.clear();
+            return Ok(r);
+        }
+        if sl(&head, 0, 8) == crate::ppkg::PPKG2 {
+            let found = crate::ppkg::ppkg_shaders(&src, &label)?;
+            let mut r = finish(cx, rel, found, [], Trees::new())?;
+            r.pairs.clear();
+            return Ok(r);
+        }
+        if head.as_slice() == crate::bpak::BPAK_SHADER {
+            let found = crate::bpak::bpak_shaders(&src, &label)?;
+            let mut r = finish(cx, rel, found, [], Trees::new())?;
+            r.pairs.clear();
+            return Ok(r);
+        }
+        // REDengine 4's cooked assets: its Switch 2 GPU programs are in the separate RDHS caches
+        if ext == ".archive" && sl(&head, 0, 8) == b"RDAR\x0c\0\0\0" {
+            return Ok(FileResult::empty(rel));
+        }
+        // REDengine 3 cooked assets, collision, sound and speech.
+        if (ext == ".bundle" && sl(&head, 0, 8) == b"POTATO70")
+            || (ext == ".cache" && matches!(sl(&head, 0, 4), b"CC3W" | b"CS3W"))
+            || (ext == ".w3speech" && sl(&head, 0, 4) == b"CSPW")
+        {
+            return Ok(FileResult::empty(rel));
         }
     }
     if matches!(ext, ".data" | ".patch" | ".debug" | ".nxpc")
@@ -840,8 +1069,9 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
     let label = format!("/{rel}");
     let h4 = sl(&head, 0, 4);
     // ---- formats read through their own file layout (the branches of scan_file_in before the generic read)
-    if h4 == [0x58, 0x24, 0xf3, 0xa9] {
-        unsupported!("Next Level Games archive index (.dict beside .data: {rel})");
+    if h4 == crate::nlg::NLG_MAGIC {
+        crate::nlg::nlg_shaders(cx, f, &src, &label, &mut found)?;
+        return finish(cx, rel, found, [], trees);
     }
     if h4 == crate::telltale::TTCZ || h4 == crate::telltale::TTCN {
         // a Telltale .ttarch2 (ttarch2_shaders): only its effect pack holds shaders; an archive whose entry table names none is not read whole
@@ -851,8 +1081,8 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
         }
         return finish(cx, rel, found, [], trees);
     }
-    if rel.ends_with(".pkdswitch") {
-        let idx_rel = format!("{}.pkiswitch", &rel[..rel.len() - ".pkdswitch".len()]);
+    if rel.ends_with(".pkdswitch") || rel.ends_with(".pkdounce") {
+        let idx_rel = format!("{stem}{}", ext.replacen(".pkd", ".pki", 1));
         if let Some(il) = cx.files.get(f.root, &idx_rel) {
             // Double Eleven's resource pack, read through its index (d11_pack_shaders)
             let idx = il.open().and_then(|s| s.read_all()).map_err(ioerr)?;
@@ -869,6 +1099,12 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
     if h4 == crate::apf::MAGIC {
         // a Vector Unit APF package: every entry decoded and scanned, without reading the package whole
         crate::apf::apf_shaders(cx, &src, rel, &mut found)?;
+        return finish(cx, rel, found, [], trees);
+    }
+    if head.as_slice() == crate::ktgl::KTGL_DATABIN
+        && matches!(rel.rsplit('/').next(), Some("databin" | "patchbin"))
+    {
+        found = crate::ktgl::ktgl_databin_shaders(&src, &label)?;
         return finish(cx, rel, found, [], trees);
     }
     if sl(&head, 0, 8) == IDRK || sl(&head, 0, 8) == PDRK {
@@ -891,6 +1127,12 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
         found = crate::sharc::sharc_shaders(&d, &label)?;
         return finish(cx, rel, found, [], trees);
     }
+    if ext.eq_ignore_ascii_case(".hvp") && sl(&head, 0, 8) == crate::hvp::HVP6 {
+        found = crate::hvp::hvp_shaders(&src, &label)?;
+        let mut r = finish(cx, rel, found, [], trees)?;
+        r.pairs.clear();
+        return Ok(r);
+    }
     if starts(&head, b"PAK")
         && let Some(members) = heaps_pak_files(&src)?
     {
@@ -907,16 +1149,18 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
         kt_shaders(cx, &d, &label, &mut found)?;
         return finish(cx, rel, found, [], trees);
     }
-    if h4 == b"BMSG"
-        || (h4 == UE3_TAG && head.len() >= 6 && {
-            let v = u16::from_le_bytes([head[4], head[5]]);
-            0 < v && v < 0x8000
-        })
-    {
+    if h4 == b"BMSG" || crate::archive::ue3_package_ext(&head, ext) {
         // an Unreal Engine 3 global shader cache or package (ue3_body, ue3_shaders)
         let d = src.read_all().map_err(ioerr)?;
         let body: std::borrow::Cow<'_, [u8]> = if starts(&d, &UE3_TAG) {
-            std::borrow::Cow::Owned(ue3_body(&d, &label)?)
+            let b = ue3_body(&d, &label, cx.oodle)?;
+            let base = rel.rsplit('/').next().unwrap_or(rel);
+            if base.starts_with("UniShaderBuffer-") && ext == ".upk" {
+                // XCOM 2's shared NVN buffers, which the sibling shader caches name by offset (ba15f55d)
+                found.extend(ue3_shared_cache(cx, f, &b)?);
+                return finish(cx, rel, found, [], trees);
+            }
+            std::borrow::Cow::Owned(b)
         } else {
             std::borrow::Cow::Borrowed(&d)
         };
@@ -926,6 +1170,19 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
     if h4 == RFRM {
         let d = src.read_all().map_err(ioerr)?;
         found.extend(rfrm_shaders(cx, &d, &label)?);
+        return finish(cx, rel, found, [], trees);
+    }
+    if h4 == crate::vfs2::MAGIC {
+        // Cornfox & Bros.' VFS2 archive: indexed GLSLC outputs (ba82ccb9)
+        let d = src.read_all().map_err(ioerr)?;
+        found.extend(crate::vfs2::vfs2_shaders(&d, &label)?);
+        return finish(cx, rel, found, [], trees);
+    }
+    if starts(&head, crate::vfs3::HEADER) {
+        let d = src.read_all().map_err(ioerr)?;
+        for (member, body) in crate::vfs3::shader_members(&d, &label, cx.zstd)? {
+            found.extend(glslc_shaders(&body, &format!("/{rel}{member}"), true, &[])?);
+        }
         return finish(cx, rel, found, [], trees);
     }
     if h4 == b"BERG" {
@@ -948,7 +1205,7 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
     }
     if sl(&head, 0, 8) == GFPAK {
         let d = src.read_all().map_err(ioerr)?;
-        for (nm, m) in gfpak_members(&d, &label)? {
+        for (nm, m) in gfpak_members(&d, &label, cx.oodle)? {
             scan_blob(cx, &m, &format!("/{rel}{nm}"), &mut found, 0, None)?;
         }
         return finish(cx, rel, found, [], trees);
@@ -964,15 +1221,53 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
         }
         return finish(cx, rel, found, [], trees);
     }
+    if sl(&head, 0, 8) == crate::dbx::MAGIC {
+        // DrinkBox's shader container (shaders.dat.nx), one whole-file format (df20cc25)
+        let d = src.read_all().map_err(ioerr)?;
+        found.extend(crate::dbx::dbx_shaders(&d, &label)?);
+        return finish(cx, rel, found, [], trees);
+    }
+    if sl(&head, 0, 8) == crate::renderdragon::RENDERDRAGON_MATERIAL {
+        // 2b67b381: RenderDragon's bgfx v5 material file with NVN payloads (renderdragon_nvn_material)
+        let d = src.read_all().map_err(ioerr)?;
+        let found = crate::renderdragon::renderdragon_nvn_material(&d, &label)?;
+        return finish(cx, rel, found, [], trees);
+    }
     if h4 == crate::redengine::FZLC {
         // REDengine 3's static shader cache (fzlc_shaders)
         found.extend(crate::redengine::fzlc_shaders(cx, &src, &label)?);
         return finish(cx, rel, found, [], trees);
     }
-    // REDengine 3's material cache: the footer is required even under the engine's file name, which also lets a damaged first flag be named
-    if crate::redengine::is_rdhs(&src, &head, rel)? {
-        found.extend(crate::redengine::rdhs_shaders(cx, &src, &label)?);
+    if h4 == crate::pak2::PAK2 {
+        // 2b67b381: Super Evil Megacorp's PAK2 v1.1 (pak2_shaders)
+        let d = src.read_all().map_err(ioerr)?;
+        let found = crate::pak2::pak2_shaders(&d, &label)?;
         return finish(cx, rel, found, [], trees);
+    }
+    // byte 8 = 1 or a `.cache` name: the footer distinguishes the RDHS revisions from each other and from unrelated caches (2b67b381: REDengine 4's NVN2 caches, no pairs)
+    match crate::redengine::cache_kind(&src, &head, rel)? {
+        crate::redengine::CacheKind::Skip => {
+            return Ok(FileResult::empty(rel));
+        }
+        crate::redengine::CacheKind::Switch2 => {
+            let d = src.read_all().map_err(ioerr)?;
+            let found = crate::redengine::rdhs_switch2_shaders(&d, &label)?;
+            let mut r = finish(cx, rel, found, [], trees)?;
+            r.pairs.clear();
+            return Ok(r);
+        }
+        crate::redengine::CacheKind::Nvn2 { static_ } => {
+            let d = src.read_all().map_err(ioerr)?;
+            let found = crate::redengine::rdhs_nvn2_shaders(&d, &label, static_)?;
+            let mut r = finish(cx, rel, found, [], trees)?;
+            r.pairs.clear();
+            return Ok(r);
+        }
+        crate::redengine::CacheKind::Rdhs3 => {
+            found.extend(crate::redengine::rdhs_shaders(cx, &src, &label)?);
+            return finish(cx, rel, found, [], trees);
+        }
+        crate::redengine::CacheKind::No => {}
     }
     if crate::nxcx::is_nxcx(&head)
         && let Some(archive) = crate::nxcx::nxcx_shaders(&src, &label)?
@@ -1001,7 +1296,11 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
     let zstd_head = h4 == ZSTD_MAGIC;
     // a big file nothing at its start opens is searched in chunks: it is read whole only when a container magic is in it. A Unity serialized file of any size is read the same way
     // (through its tables and the objects of the classes asked for): the same readers run on the same bytes, without holding the whole file for each of the threads
-    if !zstd_head && plain_start(&head, rel) && (big || is_plain_serialized(&src, &head)) {
+    if !zstd_head
+        && plain_start(&head, rel)
+        && (big || is_plain_serialized(&src, &head))
+        && !is_shadercache_nx_src(&src)
+    {
         return scan_plain_big(cx, f, &src, &head, trees);
     }
     let owned: Vec<u8>;
@@ -1020,20 +1319,76 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
 fn plain_start(head: &[u8], rel: &str) -> bool {
     let h = |a: usize, b: usize| sl(head, a, b);
     !(h(0, 4) == b"SHN!"
+        || h(0, 4) == crate::archive::EMZ
+        || h(0, 4) == crate::nvn::HBH1
+        || h(0, 8) == crate::dbx::MAGIC
         || h(0, 8) == CIVBSF
         || h(0, 3) == [0x1f, 0x8b, 0x08]
         || (h(4, 5) == [0x78] && rel.ends_with(".gz"))
+        || (h(8, 9) == [0x78] && rel.to_uppercase().ends_with(".ZL_"))
         || h(0, 4) == b"HCPS"
         || h(0, 4) == b"xbc1"
         || h(0, 4) == b"DRSM"
+        || h(0, 4) == b"DMPA"
+        || h(0, 4) == b"DMXM"
         || h(0, 8) == b"cmp\0zlib"
         || h(0, 4) == b"RYHP"
+        || h(0, 8) == b"VPAK\x03\x00\x01\x00"
         || h(8, 12) == GFX_MAGIC
         || h(4, 8) == ZSTD_MAGIC
         || h(4, 8) == LZ4_FRAME_MAGIC
         || h(0, 4) == b"Yaz0"
         || h(0, 3) == b"XNB"
         || h(0, 8) == b"UnityFS\0")
+}
+
+/// `ue3_shared_cache(d, path, rel)` (ba15f55d): the UNIS records of `GlobalShaderCache-<platform>.bin` and `RefShaderCache-<platform>.upk` beside `UniShaderBuffer-<platform>.upk`, each
+/// naming its control section and code area in the buffer's two arrays
+fn ue3_shared_cache(cx: &Ctx<'_>, f: &FileRef, d: &[u8]) -> Res<Vec<Shader>> {
+    let rel = &f.rel;
+    let (controls, codes) = crate::archive::ue3_shared_buffers(d, &format!("/{rel}"))?;
+    let (dir, base) = match rel.rfind('/') {
+        Some(i) => (&rel[..i], &rel[i + 1..]),
+        None => ("", rel.as_str()),
+    };
+    let platform = base.strip_prefix("UniShaderBuffer-").unwrap_or(base);
+    let platform = platform.strip_suffix(".upk").unwrap_or(platform);
+    let mut out = Vec::new();
+    for name in [
+        format!("GlobalShaderCache-{platform}.bin"),
+        format!("RefShaderCache-{platform}.upk"),
+    ] {
+        let sib = if dir.is_empty() {
+            name.clone()
+        } else {
+            format!("{dir}/{name}")
+        };
+        let Some(loc) = cx.files.get(f.root, &sib) else {
+            continue;
+        };
+        let label = format!("/{sib}");
+        let data = loc.open().and_then(|s| s.read_all()).map_err(ioerr)?;
+        let body = if crate::archive::ue3_package_ext(&data, splitext(&name).1) {
+            ue3_body(&data, &label, cx.oodle)?
+        } else {
+            data
+        };
+        out.extend(crate::archive::ue3_shared_shaders(
+            &body, &label, controls, codes,
+        )?);
+    }
+    if out.is_empty() {
+        red!("/{rel}: no UNIS references in the sibling shader caches");
+    }
+    Ok(out)
+}
+
+/// Is the file a shadercache.nx (`is_shadercache_nx`, its block table walked through positioned reads): it has no magic, so a big one is not taken for a plain file
+fn is_shadercache_nx_src(src: &dyn Source) -> bool {
+    crate::archive::shadercache_nx_framing_by(src.len(), &mut |o, n| {
+        src.read(o, n).unwrap_or_default()
+    })
+    .is_some()
 }
 
 /// Is this a Unity serialized file (the test `scan_plain_big` and `scan_after_read` both make: three zero bytes at +8 and a plausible header)?
@@ -1076,14 +1431,14 @@ fn scan_plain_big(
                 rel: rel.clone(),
                 uniq: vec![],
                 pairs: vec![],
-                extra: Extra::Defer,
+                extra: Extra::Defer(trees, None),
             }),
             Err(e) => Err(e),
         };
     }
     // BNSH, BAHS, a GLSLC output, MGFX, Needle, Ninty_NX, NVNsh, and 'Yaz0' for a SARC
     let sumo = sumo_nx();
-    let ns: [&[u8]; 8] = [
+    let ns: [&[u8]; 10] = [
         b"BNSH\0\0\0\0",
         b"BAHS",
         &GLSLC_MAGIC,
@@ -1091,7 +1446,9 @@ fn scan_plain_big(
         NEEDLE,
         NVNSH,
         &sumo,
+        crate::nsgz::NSGZ,
         b"Yaz0",
+        &ZSTD_MAGIC,
     ];
     let seen = contains_each(src, &ns).map_err(ioerr)?;
     let pre = |a: usize| sl(head, 0, a);
@@ -1099,10 +1456,12 @@ fn scan_plain_big(
         || pre(4) == b"NDSR"
         || pre(4) == b"NARC"
         || pre(4) == b"NDVE"
-        || pre(8) == PACX4
-        || pre(8) == SUMO_MUX;
-    let sarc_yaz = pre(4) == b"SARC" && seen[7];
-    if !(seen[..7].iter().any(|&b| b) || by_head || sarc_yaz) {
+        || is_pacx4(head)
+        || pre(8) == SUMO_MUX
+        || pre(12) == crate::forge::ANVIL_CODE;
+    // a SARC may hold Yaz0 or zstd members (6b352934)
+    let sarc_yaz = pre(4) == b"SARC" && (seen[8] || seen[9]);
+    if !(seen[..8].iter().any(|&b| b) || by_head || sarc_yaz) {
         return Ok(FileResult::empty(rel));
     }
     let d = src.read_all().map_err(ioerr)?;
@@ -1133,7 +1492,11 @@ fn scan_after_read(
     let label = format!("/{rel}");
     let mut found: Vec<Shader> = Vec::new();
     let mut head: Vec<u8> = head.to_vec();
-    if starts(&d, b"SHN!") || starts(&d, CIVBSF) {
+    if starts(&d, b"SHN!")
+        || starts(&d, crate::archive::EMZ)
+        || starts(&d, crate::nvn::HBH1)
+        || starts(&d, CIVBSF)
+    {
         scan_blob(cx, &d, &label, &mut found, 0, None)?;
         return finish(cx, rel, found, [], trees);
     }
@@ -1147,13 +1510,34 @@ fn scan_after_read(
         && let Some(z) = gust_gz(&d)
     {
         d = z;
+        head = sl(&d, 0, 16).to_vec(); // 2b67b381: the probes below read the inflated bytes
     }
-    // containers the generic prefilter below would drop, read whole by scan_blob: Monolith's, and Phyre's effects and loose programs (their two lengths before the code)
+    // Team Ninja's sized chunked zlib (ktgl_zl, 2b67b381: Marvel Ultimate Alliance 3's .ZL_ files)
+    if eq_at(&head, 8, b"\x78")
+        && rel.to_uppercase().ends_with(".ZL_")
+        && let Some(z) = crate::archive::ktgl_zl(&d)
+    {
+        d = z;
+        head = sl(&d, 0, 16).to_vec();
+    }
+    // BioShock Remastered / BioShock 2 Remastered's RomFS shader cache: zlib blocks joined, then NVN records (shadercache_nx, bd3fc779)
+    if crate::archive::is_shadercache_nx(&d) {
+        let sc = crate::archive::shadercache_nx(&d, &label, false)?;
+        if !sc.is_empty() {
+            return finish(cx, rel, sc, [], trees);
+        }
+    }
+    // containers the generic prefilter below would drop, read whole by scan_blob: Monolith's (DMPA model packages too, d9a70339), DrinkBox's SHADERS (df20cc25), and Phyre's
+    // effects and loose programs (their two lengths before the code)
     if starts(&d, b"HCPS")
         || starts(&d, b"xbc1")
         || starts(&d, b"DRSM")
+        || starts(&d, b"DMPA")
+        || starts(&d, b"DMXM")
         || starts(&d, b"RYHP")
         || starts(&d, b"cmp\0zlib")
+        || starts(&d, crate::dbx::MAGIC)
+        || starts(&d, b"VPAK\x03\x00\x01\x00")
         || eq_at(&d, 8, &GFX_MAGIC)
     {
         scan_blob(cx, &d, &label, &mut found, 0, None)?;
@@ -1172,11 +1556,25 @@ fn scan_after_read(
         d = yaz0(&d, &label)?;
     }
     if starts(&d, b"XNB") && d.len() > 14 && u8at(&d, 4)? == 5 && u8at(&d, 5)? & 0xC0 != 0 {
-        d = xnb_decompress(&d, &label)?;
+        if (u8at(&d, 5)? & 0x80) != 0 {
+            let head_d = xnb_decompress(&d, &label, true)?;
+            if !contains(&head_d, b".EffectReader") {
+                return finish(cx, rel, found, [], trees);
+            }
+            let dec_size = u32le(&d, 10)? as usize;
+            d = if head_d.len() >= dec_size {
+                head_d
+            } else {
+                xnb_decompress(&d, &label, false)?
+            };
+        } else {
+            d = xnb_decompress(&d, &label, false)?;
+        }
     }
-    let is_ufs = starts(&d, b"UnityFS\0");
+    let ufs_payload = unity::bundle_payload(&d);
+    let is_ufs = ufs_payload.is_some();
     if is_ufs || (eq_at(&d, 8, b"\0\0\0") && unity::is_serialized(sl(&d, 0, 48), d.len() as u64)) {
-        let m = MemSource(&d);
+        let m = MemSource(ufs_payload.unwrap_or(&d));
         let mut t = if cx.borrowed.is_empty() {
             std::mem::take(&mut trees)
         } else {
@@ -1192,7 +1590,7 @@ fn scan_after_read(
                 rel: rel.clone(),
                 uniq: vec![],
                 pairs: vec![],
-                extra: Extra::Defer,
+                extra: Extra::Defer(trees, None),
             }),
             Err(e) => Err(e),
         };
@@ -1205,14 +1603,16 @@ fn scan_after_read(
         && pre(4) != b"NDSR"
         && pre(4) != b"NARC"
         && pre(4) != b"NDVE"
-        && !(pre(4) == b"SARC" && contains(&d, b"Yaz0")) // a SARC may hold Yaz0 members, a NARC packed ones (cra.undo)
+        && !(pre(4) == b"SARC" && (contains(&d, b"Yaz0") || contains(&d, &ZSTD_MAGIC))) // a SARC may hold Yaz0 or zstd members (6b352934), a NARC packed ones (cra.undo)
         && !contains(&d, &GLSLC_MAGIC)
         && !contains(&d, MGFX)
         && !contains(&d, NEEDLE)
-        && pre(8) != PACX4
+        && !is_pacx4(&d)
         && pre(8) != SUMO_MUX
         && !contains(&d, &sumo)
-        && !contains(&d, NVNSH);
+        && !contains(&d, NVNSH)
+        && pre(12) != crate::forge::ANVIL_CODE
+        && !contains(&d, crate::nsgz::NSGZ);
     if nothing {
         return Ok(FileResult::empty(rel));
     }
@@ -1247,13 +1647,38 @@ pub fn scan_file(cx: &Ctx<'_>, f: &FileRef) -> Result<FileResult, String> {
     }
 }
 
-/// the scan of a block of bytes in memory the way a `main` is scanned (`scan_blob`, then `glslc_shaders`, ...): used by the main part of the split
-pub fn scan_main_image(cx: &Ctx<'_>, img: &[u8], label: &str) -> Res<Vec<Shader>> {
+/// the scan of a block of bytes in memory the way a `main` is scanned (`scan_blob`, then `glslc_shaders`, ...): used by the main part of the split. `bl`: the version's RomFS
+/// `Data/Shaders/Shader.dat` (its bytes and its label, `/[tag/]Data/Shaders/Shader.dat`) when it is a file, read with main's XOR tables (2b67b381, `bl_shader_archive`)
+pub fn scan_main_image(
+    cx: &Ctx<'_>,
+    img: &[u8],
+    label: &str,
+    bl: Option<(&[u8], &str)>,
+) -> Res<Vec<Shader>> {
     let mut found = Vec::new();
     scan_blob(cx, img, label, &mut found, 0, None)?;
+    // 2b67b381: Visual Concepts' local ZIP shader entries in the decompressed executable
+    if crate::vc::has_header(img) {
+        found.extend(crate::vc::embedded(img, label, cx.oodle)?);
+    }
     found.extend(glslc_shaders(img, label, false, &[])?);
+    if contains(img, b"SLLZ") {
+        for (offset, data) in crate::parc::embedded_shaders(img) {
+            found.extend(crate::parc::parc_shaders(
+                &data,
+                &format!("{label}#SLLZ@{offset:#x}"),
+            )?);
+        }
+    }
+    if let Some((data, bl_label)) = bl {
+        found.extend(crate::bl::bl_shader_archive(data, img, bl_label)?);
+    }
     found.extend(tfxo_streams(img, label)?);
     found.extend(retro_main_forms(cx, img, label)?);
+    // 2b67b381: Spelunky 2's shader members in the archive embedded in main
+    if contains(img, crate::spelunky::PREFIX) {
+        found.extend(crate::spelunky::spelunky_shaders(img, label, cx.zstd)?);
+    }
     if contains(img, b"rgxd") {
         found.extend(rgxd_shaders(cx, img, label)?);
     }

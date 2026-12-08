@@ -339,9 +339,14 @@ pub fn shaders(cx: &Ctx<'_>, job: &TrinityJob) -> Res<Vec<Shader>> {
             };
             let (st, sz) = r(v.vec(t, 4))?;
             let data = if comp == 3 {
-                unsupported!(
-                    "Oodle Mermaid (Trinity pack /{rel}#{name}: file {k}, {sz} → {n} bytes; the game's own decoder in the Mac host)"
-                )
+                match cx.oodle {
+                    Some(dec) => dec
+                        .decode(&r(v.slice(st, sz))?, n as usize, false)
+                        .map_err(|e| Failure::Red(format!("/{rel}#{name} file {k} Oodle: {e}")))?,
+                    None => unsupported!(
+                        "Oodle Mermaid (Trinity pack /{rel}#{name}: file {k}, {sz} → {n} bytes; the game's own decoder in the Mac host)"
+                    ),
+                }
             } else if sz == n {
                 r(v.slice(st, sz))?
             } else {

@@ -513,9 +513,18 @@ impl Nup {
 
     /// `{TLV type: payload}` of the package's meta block (first record of a type wins)
     pub fn meta(&self, k: &Package) -> Result<Vec<(u16, Vec<u8>)>> {
+        const MAX_META_BYTES: u32 = 32 << 20;
         let mut out: Vec<(u16, Vec<u8>)> = vec![];
         if k.meta_size == 0 {
             return Ok(out);
+        }
+        if k.meta_size > MAX_META_BYTES {
+            bail!(
+                "{}: package {}: meta block too large ({} bytes)",
+                self.p(),
+                k.index,
+                k.meta_size
+            );
         }
         let mut b = vec![0u8; k.meta_size as usize];
         self.src.read_exact_at(&mut b, k.meta_off)?;

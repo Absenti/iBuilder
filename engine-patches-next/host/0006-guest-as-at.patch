@@ -1,0 +1,68 @@
+# RE-CUT 2026-12-06 for engine-patches-next/host/: iOSBuilder paches/0006 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
+# Re-cut note: RECUT: the else branch takes upstream's iOS entitlement message
+#
+# --- header of the shipped patch (iOSBuilder paches/0006-guest-as-at.patch), unchanged ---
+
+diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
+index 41afab3..34a9ae2 100644
+--- a/dm/host/hle_svc.c
++++ b/dm/host/hle_svc.c
+@@ -393,24 +393,42 @@ static void mem_init_once(void) {
+ #else
+     int expand_stack = 0, expand_alias = 0;
+ #endif
+-    g_as = reserve_guest_as(stack_offset, base_stack, base_alias, padding, expand_stack, expand_alias, &stack, &alias);
+-    size_t alias_offset = stack_offset + stack;
+-    g_reserve = alias_offset + alias;
+-    if (g_as == MAP_FAILED) {
++    // The app may already hold this block: on iOS the process has a few GB of address space in all (the system
++    // reserves 385 GB of it in one VM_MEMORY_GUARD region and ~55 GB in an untagged one), so a block asked for at
++    // nnosInitialize -- after the app has loaded its own frameworks -- finds no hole, and every iPhone boot died
++    // here with errno thrown away. DM_AS_AT=<addr> is the block the app reserved at launch; MAP_FIXED replaces that
++    // reservation (the app owns the range) and the partition below is unchanged. The Mac is unaffected: only the iOS
++    // app sets it (gameapp/gameapp_shim.c, from a dyld initializer, which also shrinks DM_ALIAS_SIZE when the
++    // profile's block does not fit).
++    size_t alias_offset;
++    const char *as_at = getenv("DM_AS_AT");
++    if (as_at && *as_at) {
++        alias_offset = stack_offset + stack;
++        g_reserve = alias_offset + alias;
++        void *want = (void *)(uintptr_t)strtoull(as_at, NULL, 0);
++        g_as = mmap(want, g_reserve, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
++        if (g_as == MAP_FAILED) die("reserve guest AS at %s (DM_AS_AT, %#llx bytes, errno %d)", as_at, (unsigned long long)g_reserve, errno);
++        if (g_as != want) die("DM_AS_AT %s: mmap gave %p, not the address reserved at launch", as_at, g_as);
++    } else {
++        g_as = reserve_guest_as(stack_offset, base_stack, base_alias, padding, expand_stack, expand_alias, &stack, &alias);
++        alias_offset = stack_offset + stack;
++        g_reserve = alias_offset + alias;
++        if (g_as == MAP_FAILED) {
+ #if TARGET_OS_IPHONE
+-        if (g_reserve > ((size_t)6 << 30))
+-            die("reserve guest AS (%.2f GiB, errno %d): on iOS reservations over 6 GiB require com.apple.developer.kernel.increased-memory-limit (up to 64 GiB on tested iOS 27.2 devices) or com.apple.developer.kernel.extended-virtual-addressing", g_reserve / 1073741824.0, errno);
++            if (g_reserve > ((size_t)6 << 30))
++                die("reserve guest AS (%.2f GiB, errno %d): on iOS reservations over 6 GiB require com.apple.developer.kernel.increased-memory-limit (up to 64 GiB on tested iOS 27.2 devices) or com.apple.developer.kernel.extended-virtual-addressing", g_reserve / 1073741824.0, errno);
+ #endif
+-        die("reserve guest AS (%.2f GiB, errno %d)", g_reserve / 1073741824.0, errno);
+-    }
+-    if (padding) {
+-        // Keep the heap and stack sizes while choosing the guest alias region's base alignment.
+-        size_t before = -(uintptr_t)(g_as + alias_offset) & (alignment - 1);
+-        size_t after = padding - before;
+-        if ((before && munmap(g_as, before)) ||
+-            (after && munmap(g_as + before + g_reserve, after)))
+-            die("trim aligned guest address-space reservation (errno %d)", errno);
+-        g_as += before;
++            die("reserve guest AS (%.2f GiB, errno %d)", g_reserve / 1073741824.0, errno);
++        }
++        if (padding) {
++            // Keep the heap and stack sizes while choosing the guest alias region's base alignment.
++            size_t before = -(uintptr_t)(g_as + alias_offset) & (alignment - 1);
++            size_t after = padding - before;
++            if ((before && munmap(g_as, before)) ||
++                (after && munmap(g_as + before + g_reserve, after)))
++                die("trim aligned guest address-space reservation (errno %d)", errno);
++            g_as += before;
++        }
+     }
+     guest_file_init();
+     // Fixed partition (all inside the reserved block): 256 MB in front, the heap, the stacks, then the alias region. Mario: a heap region of 1.625 GB, stack 256 MB, alias 2.875 GB.

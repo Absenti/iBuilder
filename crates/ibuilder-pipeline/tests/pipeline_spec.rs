@@ -596,7 +596,27 @@ fn a_pack_whose_folder_is_not_a_title_id_is_refused_and_no_other_pack_is_touched
     write(fx.p(&format!("shaders/{TID}/shader_map.tsv")), "x");
     install_shader_packs(&fx.ctx);
     assert!(is_file(&fx.p(&format!("shaders/{TID}/shader_map.tsv"))));
+    // "." is a path component the pack check refuses (it is not one folder `<id>/`): the pack is refused as a whole
+    assert!(
+        fx.log
+            .contains("refused: its members must all sit in one <id>/ folder"),
+        "{:?}",
+        fx.log.lines()
+    );
+    assert!(
+        is_file(&fx.p("dot.shaders.tar")),
+        "a refused pack is not deleted"
+    );
+
+    // a well-formed folder that is not a title id keeps its own refusal, and the other game's pack is still untouched
+    make_pack(
+        &fx.p("bad.shaders.tar"),
+        "NOTATITLEID",
+        &default_pack_files(),
+    );
+    install_shader_packs(&fx.ctx);
     assert!(fx.log.contains("not a title id"), "{:?}", fx.log.lines());
+    assert!(is_file(&fx.p(&format!("shaders/{TID}/shader_map.tsv"))));
 }
 
 // ---- the heap check from the phone's own last boot, and the player's game settings --------------------------------------------------------------------------
@@ -671,6 +691,130 @@ fn a_failing_render_is_logged_red_and_the_table_keeps_the_keys() {
         fx.log
             .contains("[RED] the corrected profile could not be rendered")
     );
+}
+
+#[test]
+fn heap_check_without_signal_does_not_copy_bundled_game_tsv_to_derived() {
+    let mut fx = Fx::new();
+    let bundled_tsv = fx.ctx.bundle.join(format!("dm/games/{SP}/game.tsv"));
+    write(
+        &bundled_tsv,
+        format!(
+            "title_id\t{SP}\nmem_reserve\t0x140000000\nmem_alias\t0x118000000\nmem_stack\t0x10000000\napp_pool\t0xCC800000\nsys_resource\t0x1000000\n"
+        ),
+    );
+    fx.profile(&format!("title_id\t{SP}\n"));
+    write(
+        fx.p("gameapp.guest.log"),
+        format!("[dm] build: commit not recorded, shader chain x, profile {SP}\n[dm] >>> nnMain\n"),
+    );
+
+    let got = apply_heap_check(&fx.ctx);
+    assert!(got.is_empty(), "{got:?}");
+    assert!(
+        !fx.p(&format!("profile-derived/{SP}")).exists(),
+        "no signal must not create profile-derived/<tid>/ or freeze a copy of the bundled game.tsv"
+    );
+
+    // Once a real heap signal appears, profile-derived/<tid>/game.tsv IS created and updated.
+    write(
+        fx.p("gameapp.guest.log"),
+        format!(
+            "[dm] build: commit not recorded, shader chain x, profile {SP}\n[dm] >>> nninitStartup\n[dm] SetHeapSize OOM: req 0xc9400000 > cap 0x8000000\n"
+        ),
+    );
+    let got = apply_heap_check(&fx.ctx);
+    assert_eq!(got.get("mem_alias").map(String::as_str), Some("0x50000000"));
+    assert!(fx.p(&format!("profile-derived/{SP}/game.tsv")).is_file());
+}
+
+#[test]
+fn orphan_derived_game_tsv_identical_to_bundle_is_pruned_at_boot() {
+    use ibuilder_pipeline::boot::prepare_boot;
+    use ibuilder_pipeline::tsv::game_table_dir;
+    let base_table = format!(
+        "title_id\t{SP}\nmem_reserve\t0x140000000\nmem_alias\t0x118000000\nmem_stack\t0x10000000\napp_pool\t0xCC800000\nsys_resource\t0x1000000\n"
+    );
+
+    // 1. Orphan copy identical to bundle (with a sibling shader_map.tsv): prepare_boot removes game.tsv,
+    // keeps shader_map.tsv, and game_table_dir switches back to the bundle.
+    let mut fx = Fx::new();
+    let bundled_dir = fx.ctx.bundle.join(format!("dm/games/{SP}"));
+    let derived_dir = fx.p(&format!("profile-derived/{SP}"));
+    write(bundled_dir.join("game.tsv"), &base_table);
+    write(derived_dir.join("game.tsv"), &base_table);
+    write(derived_dir.join("shader_map.tsv"), "k\tv\n");
+    fx.profile(&format!("title_id\t{SP}\n"));
+    assert_eq!(
+        game_table_dir(&fx.ctx.docs.profile_derived(), &fx.ctx.bundle, SP),
+        Some(derived_dir.clone())
+    );
+    prepare_boot(&fx.ctx);
+    assert!(
+        !derived_dir.join("game.tsv").exists(),
+        "orphan copy identical to bundle must be removed at boot"
+    );
+    assert!(
+        derived_dir.join("shader_map.tsv").is_file(),
+        "sibling files in profile-derived/<tid>/ must be preserved"
+    );
+    assert_eq!(
+        game_table_dir(&fx.ctx.docs.profile_derived(), &fx.ctx.bundle, SP),
+        Some(bundled_dir.clone())
+    );
+
+    // 2. Orphan copy alone (no siblings): both game.tsv and the empty folder are removed.
+    let mut fx2 = Fx::new();
+    write(
+        fx2.ctx.bundle.join(format!("dm/games/{SP}/game.tsv")),
+        &base_table,
+    );
+    write(
+        fx2.p(&format!("profile-derived/{SP}/game.tsv")),
+        &base_table,
+    );
+    fx2.profile(&format!("title_id\t{SP}\n"));
+    prepare_boot(&fx2.ctx);
+    assert!(!fx2.p(&format!("profile-derived/{SP}")).exists());
+
+    // 3. Derived table carrying a `# heap check` signal is NEVER deleted (neither when it differs nor if identical).
+    let with_signal =
+        format!("{base_table}# heap check (this device): mem_alias 0x50000000: OOM\n");
+    let mut fx3 = Fx::new();
+    write(
+        fx3.ctx.bundle.join(format!("dm/games/{SP}/game.tsv")),
+        &base_table,
+    );
+    write(
+        fx3.p(&format!("profile-derived/{SP}/game.tsv")),
+        &with_signal,
+    );
+    fx3.profile(&format!("title_id\t{SP}\n"));
+    prepare_boot(&fx3.ctx);
+    assert!(fx3.p(&format!("profile-derived/{SP}/game.tsv")).is_file());
+
+    let mut fx3b = Fx::new();
+    write(
+        fx3b.ctx.bundle.join(format!("dm/games/{SP}/game.tsv")),
+        &with_signal,
+    );
+    write(
+        fx3b.p(&format!("profile-derived/{SP}/game.tsv")),
+        &with_signal,
+    );
+    fx3b.profile(&format!("title_id\t{SP}\n"));
+    prepare_boot(&fx3b.ctx);
+    assert!(fx3b.p(&format!("profile-derived/{SP}/game.tsv")).is_file());
+
+    // 4. Game unknown to the bundle: derived game.tsv is NEVER deleted.
+    let mut fx4 = Fx::new();
+    write(
+        fx4.p(&format!("profile-derived/{SP}/game.tsv")),
+        &base_table,
+    );
+    fx4.profile(&format!("title_id\t{SP}\n"));
+    prepare_boot(&fx4.ctx);
+    assert!(fx4.p(&format!("profile-derived/{SP}/game.tsv")).is_file());
 }
 
 #[test]
@@ -1221,6 +1365,106 @@ fn each_game_keeps_its_icon() {
     assert!(!fx.p(&format!("games/{TID}/icon.none")).exists());
 }
 
+// ---- the shader build's experiments are not the player's settings -----------------------------------------------------------------------------------------------------------
+
+/// Lazy side-variants drop the side libraries and their reflection (a pack that draws wrong) and the `fast::` rewrite measured nothing next to the engine's relaxed math: a row of the app's
+/// settings file cannot turn either on, and the tool memo still follows the player's `shader_cache_keep` (it was switched off on iOS whatever the player chose).
+#[test]
+fn the_app_settings_cannot_turn_on_the_unsafe_shader_experiments_and_the_memo_follows_the_cache_setting()
+ {
+    let mut fx = Fx::new();
+    let path = fx.ctx.docs.app_settings();
+    write(
+        &path,
+        "shader_lazy_variants\t1\nshader_fp16_fast\t1\npipelined_metal_prep\t1\n",
+    );
+    assert!(!lazy_variants_wanted(&fx.ctx), "never from the app");
+    assert!(!fp16_fast_wanted(&fx.ctx), "never from the app");
+    assert!(
+        pipelined_prep_wanted(&fx.ctx),
+        "the pipelined preparation is a real, guarded option"
+    );
+    // the tool memo: off by default even when shader_cache_keep=1 (preserves zero-disk in-memory translation); explicit 1/0 wins
+    assert!(!tool_memo_wanted(&fx.ctx));
+    fx.set_cfg("shader_cache_keep", "1");
+    assert!(!tool_memo_wanted(&fx.ctx));
+    fx.set_cfg("shader_tool_memo", "1");
+    assert!(tool_memo_wanted(&fx.ctx), "an explicit 1 wins");
+    fx.set_cfg("shader_tool_memo", "0");
+    assert!(!tool_memo_wanted(&fx.ctx), "an explicit 0 wins");
+}
+
+// ---- each game keeps its name and its source file name ------------------------------------------------------------------------------------------------------------------------
+
+fn nacp_with(titles: &[(usize, &str)]) -> Vec<u8> {
+    let mut b = vec![0u8; 0x4000];
+    for (i, t) in titles {
+        b[i * 0x300..i * 0x300 + t.len()].copy_from_slice(t.as_bytes());
+    }
+    b
+}
+
+#[test]
+fn the_nacp_title_is_american_english_else_the_first_language_that_has_one() {
+    let d = ibuilder_pipeline::testutil::TempDir::new("nacp-title");
+    let p = d.join("control.nacp");
+    fs::write(
+        &p,
+        nacp_with(&[(0, "The Legend of Zelda"), (2, "Zelda JP")]),
+    )
+    .unwrap();
+    assert_eq!(nacp_title(&p).as_deref(), Some("The Legend of Zelda"));
+    fs::write(&p, nacp_with(&[(2, "  Zelda JP\u{7}  ")])).unwrap();
+    assert_eq!(nacp_title(&p).as_deref(), Some("Zelda JP"));
+    fs::write(&p, nacp_with(&[])).unwrap();
+    assert_eq!(nacp_title(&p), None);
+    fs::write(&p, b"short").unwrap();
+    assert_eq!(nacp_title(&p), None);
+    assert_eq!(nacp_title(&d.join("missing")), None);
+}
+
+#[test]
+fn a_built_game_gets_its_name_and_its_source_file_name_and_never_loses_a_name_it_had() {
+    let mut fx = Fx::new();
+    fx.profile(&format!("title_id\t{TID}\nname\tProfile Name\t# note\n"));
+    fx.set_cfg("extract_out", &fx.p("extract").to_string_lossy());
+    fx.set_cfg(
+        "game",
+        "/var/mobile/Documents/games/Zelda [0400486024dec000].nup",
+    );
+    let name = fx.p(&format!("games/{TID}/name.txt"));
+    let source = fx.p(&format!("games/{TID}/source.txt"));
+    // no control data: the profile's name row (without its comment column)
+    let (n, s) = save_game_identity(&fx.ctx);
+    assert!(n.is_some() && s.is_some());
+    assert_eq!(fs::read_to_string(&name).unwrap(), "Profile Name");
+    assert_eq!(
+        fs::read_to_string(&source).unwrap(),
+        "Zelda [0400486024dec000].nup",
+        "the base name only"
+    );
+    // a name that is there stays, whoever wrote it; the source follows the build
+    write(&name, "My own name\n");
+    write(fx.p("extract/control.nacp"), nacp_with(&[(0, "From NACP")]));
+    fx.set_cfg("game", "Other.nsp");
+    let (n, s) = save_game_identity(&fx.ctx);
+    assert!(n.is_none() && s.is_some());
+    assert_eq!(fs::read_to_string(&name).unwrap(), "My own name\n");
+    assert_eq!(fs::read_to_string(&source).unwrap(), "Other.nsp");
+    // an empty name.txt is not a name: the control data fills it
+    write(&name, "  \n");
+    save_game_identity(&fx.ctx);
+    assert_eq!(fs::read_to_string(&name).unwrap(), "From NACP");
+    // no temporary file is left beside them
+    let left: Vec<String> = fs::read_dir(fx.p(&format!("games/{TID}")))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
 // ---- the heap region sized before a game's first boot (trap 46) ---------------------------------------------------------------------------------------------------------------------
 
 fn presize_case(
@@ -1458,9 +1702,9 @@ fn threads_for_the_memory_left() {
         "1 when the iPhone is hot"
     );
     assert_eq!(
-        rewrite_jobs(&cfg(""), None, &FakeMem::new(2800 * MIB), 6, (0, false)),
+        rewrite_jobs(&cfg(""), None, &FakeMem::new(1500 * MIB), 6, (0, false)),
         1,
-        "1 under a SideStore ceiling (the serial rewrite alone peaks near 3 GiB)"
+        "1 under a low-memory ceiling"
     );
     assert_eq!(
         rewrite_jobs(&cfg("rewrite_jobs=3"), None, &FakeMem::new(0), 6, (2, true)),
@@ -1889,6 +2133,7 @@ fn an_existing_pack_gets_the_registered_games_missing_tables_and_nothing_else() 
     fx.ctx.bundle = fx.p("");
     fx.profile(&format!("title_id\t{TID}\n"));
     fx.set_cfg("shader_chain", "19d183a2b462");
+    write(fx.ctx.docs.app_settings(), "shader_air_emit\t0\n");
     let pack = installed_pack(&fx);
     bundle_game(
         &fx,
@@ -1960,6 +2205,49 @@ fn an_existing_pack_gets_the_registered_games_missing_tables_and_nothing_else() 
 }
 
 #[test]
+fn a_pack_in_the_apps_cache_profile_folder_is_the_apps_own_and_gets_its_seed_list() {
+    // the bug: ChainRunner passes shader_packs=<Documents>/shaders/classic_v1 (the flags' cache profile); comparing it with Documents/shaders alone took it for an exported
+    // game's bundle, so no top-up ever ran: "[RED] pipeline prewarm: seed list does not exist: .../shaders/classic_v1/<id>/pso_manifest.tsv" (Ocarina of Time, device log 2026-11-30)
+    let mut fx = Fx::new();
+    fx.ctx.bundle = fx.p("");
+    fx.profile(&format!("title_id\t{TID}\n"));
+    fx.set_cfg("shader_chain", "19d183a2b462");
+    let packs = fx.p("shaders/classic_v1");
+    fx.set_cfg("shader_packs", &packs.to_string_lossy());
+    use_config_paths(&mut fx.ctx);
+    assert!(
+        fx.log
+            .any(|l| l.contains("the app's own, a cache profile under Documents/shaders")),
+        "{:?}",
+        fx.log.lines()
+    );
+    assert!(!fx.log.any(|l| l.contains("an exported game")));
+    let pack = packs.join(TID);
+    write(pack.join("shader_map.tsv"), rows(3));
+    write(pack.join("b-19d183a2b462.img"), "IMG-LIBRARY-BYTES");
+    bundle_game(
+        &fx,
+        &[
+            ("pso_manifest.tsv", "C\tba079f68ae288dba_b\n"),
+            ("shader_seen.tsv", "ba079f68ae288dba\n"),
+        ],
+    );
+    assert_eq!(set_shader_pack(&fx.ctx).as_deref(), Some(pack.as_path()));
+    assert_eq!(
+        fs::read_to_string(pack.join("pso_manifest.tsv")).unwrap(),
+        "C\tba079f68ae288dba_b\n",
+        "the seed list beside the shader map the host reads"
+    );
+    assert!(pack.join("shader_seen.tsv").is_file());
+    assert!(
+        fx.log
+            .any(|l| l.contains(&format!("Documents/shaders/classic_v1/{TID}"))),
+        "{:?}",
+        fx.log.lines()
+    );
+}
+
+#[test]
 fn a_top_up_never_overwrites_a_file_the_pack_has_and_the_second_boot_adds_nothing_and_says_nothing()
 {
     let mut fx = Fx::new();
@@ -1998,6 +2286,76 @@ fn a_top_up_never_overwrites_a_file_the_pack_has_and_the_second_boot_adds_nothin
 }
 
 #[test]
+fn the_gzipped_seed_list_of_the_bundle_reaches_the_pack_and_is_the_one_counted() {
+    // NX2Apple v1.5.3 ships the seed list as pso_manifest.tsv.gz for 326 of its 327 games; the host reads it BEFORE pso_manifest.tsv, beside the shader map
+    // (nvn_mtl.m pso_manifest_seed_path). A pack topped up with the plain file only, or a head share counted from it, used the older list or none at all.
+    use std::io::Write;
+    let mut fx = Fx::new();
+    fx.ctx.bundle = fx.p("");
+    fx.profile(&format!("title_id\t{TID}\n"));
+    let pack = installed_pack(&fx);
+    let rows: String = (0..2000).map(|i| format!("C\t{i:016x}_b\n")).collect();
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(b"# seed\nG\tv_b\tg_b\n").unwrap();
+    let mut gz = e.finish().unwrap();
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(rows.as_bytes()).unwrap();
+    gz.extend(e.finish().unwrap()); // two members, as the engine's lists are
+    bundle_game(&fx, &[("pso_manifest.tsv", "C\t0000000000000001_b\n")]);
+    fs::write(fx.p(&format!("dm/games/{TID}/pso_manifest.tsv.gz")), &gz).unwrap();
+    let added = top_up_pack(&fx.ctx, TID, &pack);
+    assert!(
+        added.contains(&"pso_manifest.tsv.gz".to_string())
+            && !added.contains(&"pso_manifest.tsv".to_string()),
+        "{added:?}"
+    );
+    assert_eq!(
+        fs::read(pack.join("pso_manifest.tsv.gz")).unwrap(),
+        gz,
+        "copied as it is: the host inflates it"
+    );
+    assert!(
+        fx.log
+            .any(|l| l.contains("[ORANGE]") && l.contains("pso_manifest.tsv.gz")),
+        "its G row is a build input the library was made without: {:?}",
+        fx.log.lines()
+    );
+    // the head share counts the list the host reads: 2,001 data lines of the .gz, not the plain file's one
+    fx.env.set(
+        "DM_NVN_SHMAP",
+        &pack.join("shader_map.tsv").to_string_lossy(),
+    );
+    assert_eq!(
+        ibuilder_pipeline::profile::set_pso_prepare_percent(&fx.ctx),
+        ibuilder_pipeline::profile::pso_head_percent(2001)
+    );
+    assert_eq!(
+        ibuilder_pipeline::profile::seed_list_lines(&pack.join("pso_manifest.tsv.gz")).unwrap(),
+        2001
+    );
+
+    // An existing pack that already has pso_manifest.tsv must not have a raw bundle .gz copied beside it
+    let fx2 = Fx::new();
+    let mut fx2 = fx2;
+    fx2.ctx.bundle = fx2.p("");
+    fx2.profile(&format!("title_id\t{TID}\n"));
+    let pack2 = installed_pack(&fx2);
+    write(
+        pack2.join("pso_manifest.tsv"),
+        "S\t1111111111111111_b\t0\nG\told_mesh\n",
+    );
+    let gz2_path = fx2.p(&format!("dm/games/{TID}/pso_manifest.tsv.gz"));
+    fs::create_dir_all(gz2_path.parent().unwrap()).unwrap();
+    fs::write(&gz2_path, &gz).unwrap();
+    let added2 = top_up_pack(&fx2.ctx, TID, &pack2);
+    assert!(
+        !added2.contains(&"pso_manifest.tsv.gz".to_string()),
+        "{added2:?}"
+    );
+    assert!(!pack2.join("pso_manifest.tsv.gz").exists());
+}
+
+#[test]
 fn the_derived_folders_table_wins_and_a_table_it_lacks_comes_from_the_bundle() {
     // after the heap check the derived folder holds game.tsv only (it copies just that file); a table the player edited there wins, as in the build
     let mut fx = Fx::new();
@@ -2031,6 +2389,52 @@ fn the_derived_folders_table_wins_and_a_table_it_lacks_comes_from_the_bundle() {
     assert_eq!(
         fs::read_to_string(pack.join("bf_want.tsv")).unwrap(),
         "BUNDLE-BF\n"
+    );
+}
+
+#[test]
+fn the_games_shader_seen_table_is_topped_up_beside_the_shader_map_for_the_prewarm_order() {
+    // engine-patches/0545 (DM_PSO_SEEN_FIRST): the host reads shader_seen.tsv BESIDE the shader map; a pack built before the app carried it gets it, one that has it keeps its own
+    let mut fx = Fx::new();
+    fx.ctx.bundle = fx.p("");
+    fx.profile(&format!("title_id\t{TID}\n"));
+    let pack = installed_pack(&fx);
+    bundle_game(
+        &fx,
+        &[
+            ("pso_manifest.tsv", "S\tk_b\tvertex\n"),
+            ("shader_seen.tsv", "# seen\n0123456789abcdef\n"),
+        ],
+    );
+    assert_eq!(
+        top_up_pack(&fx.ctx, TID, &pack),
+        vec![
+            "pso_manifest.tsv".to_string(),
+            "shader_seen.tsv".to_string()
+        ]
+    );
+    assert_eq!(
+        fs::read_to_string(pack.join("shader_seen.tsv")).unwrap(),
+        "# seen\n0123456789abcdef\n"
+    );
+    assert!(
+        fx.log
+            .any(|l| l.contains("topped up") && l.contains("shader_seen.tsv")),
+        "{:?}",
+        fx.log.lines()
+    );
+    // never a build input: no "[ORANGE]" about a library that would lack something
+    assert!(
+        !fx.log.any(|l| l.contains("[ORANGE]")),
+        "{:?}",
+        fx.log.lines()
+    );
+    write(pack.join("shader_seen.tsv"), "the pack's own\n");
+    bundle_game(&fx, &[("shader_seen.tsv", "CHANGED\n")]);
+    assert!(top_up_pack(&fx.ctx, TID, &pack).is_empty());
+    assert_eq!(
+        fs::read_to_string(pack.join("shader_seen.tsv")).unwrap(),
+        "the pack's own\n"
     );
 }
 
@@ -2094,7 +2498,7 @@ fn a_build_input_added_to_an_existing_library_says_it_needs_a_new_build_and_a_co
         "{:?}",
         fx.log.lines()
     );
-    // dual_want with a key, and a G row (a mesh pair) in a seed list: the library was built without them
+    // bf_want with a key, and a G row (a mesh pair) in a seed list: the library was built without them (dual_want.tsv no longer changes the build: nxnative 34a7b06)
     let mut fx = Fx::new();
     fx.ctx.bundle = fx.p("");
     fx.profile(&format!("title_id\t{TID}\n"));
@@ -2103,6 +2507,7 @@ fn a_build_input_added_to_an_existing_library_says_it_needs_a_new_build_and_a_co
         &fx,
         &[
             ("pso_manifest.tsv", "S\tk_b\tvertex\nG\tv1\tg1\n"),
+            ("bf_want.tsv", "0123456789abcdef\n"),
             ("dual_want.tsv", "0123456789abcdef_b\tcomment\n"),
             ("geo_mesh.tsv", "# none\n"),
         ],
@@ -2110,7 +2515,8 @@ fn a_build_input_added_to_an_existing_library_says_it_needs_a_new_build_and_a_co
     top_up_pack(&fx.ctx, TID, &pack);
     assert!(
         fx.log.any(|l| l.contains("[ORANGE]")
-            && l.contains("dual_want.tsv")
+            && l.contains("bf_want.tsv")
+            && !l.contains("dual_want.tsv")
             && l.contains("pso_manifest.tsv")
             && !l.contains("geo_mesh.tsv")
             && l.contains("delete Documents/shaders/")),
@@ -2130,6 +2536,7 @@ fn stage_3_finding_the_library_already_there_tops_the_pack_up_too() {
     fx.ctx.bundle = fx.p("");
     fx.profile(&format!("title_id\t{TID}\n"));
     fx.set_cfg("shader_chain", "19d183a2b462");
+    write(fx.ctx.docs.app_settings(), "shader_air_emit\t0\n");
     let pack = installed_pack(&fx);
     bundle_game(&fx, &[("pso_manifest.tsv", "S\tk\tv\n")]);
     assert_eq!(
@@ -2171,6 +2578,17 @@ fn the_skip_draws_row_defaults_to_what_the_boot_will_do() {
     fx.ctx.adapters.launcher = Some(Arc::new(NowaitRows));
     let tid = "0100B8E016F76000";
     fx.profile(&format!("title_id\t{tid}\n"));
+    let chain = "c0ffee123456";
+    fx.set_cfg("shader_chain", chain);
+    // an installed pack: a map with rows and a library of the chain (a folder without them is no pack: the boot points the host at a header-only map elsewhere,
+    // and the lists beside it are never read)
+    let installed = |pack: &Path| {
+        write(
+            pack.join("shader_map.tsv"),
+            "package\tindex\tstage\tdm_ctl_sha16\tsource\np\t0\tvertex\t1111111111111111\ts\n",
+        );
+        write(pack.join(format!("b-{chain}.img")), "IMG");
+    };
     fx.set_cfg("extract_out", &fx.p("extract").to_string_lossy());
     let main = fx.p("extract/rewrite/main");
     write(main.join("main.patched.bin"), b"x\0nvnBootstrapLoader\0y");
@@ -2197,6 +2615,11 @@ fn the_skip_draws_row_defaults_to_what_the_boot_will_do() {
             .mem(probe.mem.clone())
             .build();
         ctx.cfg = fx.ctx.cfg.clone();
+        ctx.bundle = fx.ctx.bundle.clone();
+        ctx.shader_packs = fx.ctx.shader_packs.clone();
+        // the boot's own steps, in `prepare_boot`'s order
+        set_shader_pack(&ctx);
+        set_shader_map(&ctx);
         set_game_env(&ctx);
         probe
             .env
@@ -2209,6 +2632,7 @@ fn the_skip_draws_row_defaults_to_what_the_boot_will_do() {
     let seed =
         |n: usize| -> String { (0..n).map(|i| format!("R\t{i:016x}\n")).collect::<String>() };
     let pack = fx.p(&format!("shaders/{tid}"));
+    installed(&pack);
     write(pack.join("pso_manifest.tsv"), seed(1_516));
     assert!(!launcher_stale(&fx.ctx, tid));
     assert_eq!(row_default(&fx), "0");
@@ -2224,8 +2648,12 @@ fn the_skip_draws_row_defaults_to_what_the_boot_will_do() {
     assert_eq!(row_default(&fx), "1");
     assert!(!launcher_stale(&fx.ctx, tid));
     assert_eq!(booted(&fx), "1 (the host's)");
-    // the list the pack will get (a registered game's, in the bundle) counts before the pack exists
+    // the list the pack stage 3 will build gets (a registered game's, in the bundle: the build copies its table folder) counts before the pack exists
     fs::remove_dir_all(&pack).unwrap();
+    write(
+        fx.ctx.bundle.join(format!("dm/games/{tid}/game.tsv")),
+        format!("title_id\t{tid}\n"),
+    );
     write(
         fx.ctx
             .bundle
@@ -2233,9 +2661,441 @@ fn the_skip_draws_row_defaults_to_what_the_boot_will_do() {
         seed(25_163),
     );
     assert_eq!(row_default(&fx), "1");
+    // a stale refreshed plain pso_manifest.tsv must not shadow a bundled pso_manifest.tsv.gz
+    write(
+        fx.ctx
+            .docs
+            .profiles_refresh()
+            .join(format!("{tid}/pso_manifest.tsv")),
+        seed(10),
+    );
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, seed(25_163).as_bytes()).unwrap();
+    let gz_path = fx
+        .ctx
+        .bundle
+        .join(format!("dm/games/{tid}/pso_manifest.tsv.gz"));
+    fs::create_dir_all(gz_path.parent().unwrap()).unwrap();
+    fs::write(&gz_path, gz.finish().unwrap()).unwrap();
+    assert_eq!(row_default(&fx), "1");
+    // an installed pack's plain pso_manifest.tsv must not be shadowed by a bundle/derived .tsv.gz,
+    // only by a newer profiles_refresh/pso_manifest.tsv.gz
+    write(pack.join("pso_manifest.tsv"), seed(10));
+    installed(&pack);
+    assert_eq!(row_default(&fx), "0");
+    assert_eq!(booted(&fx), "0");
     // the config's choice wins
     fx.set_cfg("pso_nowait", "0");
     assert_eq!(row_default(&fx), "0");
     fx.set_cfg("pso_nowait", "1");
     assert_eq!(row_default(&fx), "1");
+}
+
+/// Mario Kart 8 Deluxe's race was black once its seed list grew past 10,000 lines (device logs 2026-12-06: the boot left DM_PSO_NOWAIT to the host, skipped draws of passes drawn once):
+/// a game of `PSO_NOWAIT_WAIT_TITLES` waits whatever its list, the sheet says so, and the config's `pso_nowait=1` still chooses. Another game with as long a list keeps the host's policy:
+/// the list is in the game's installed pack, where both the sheet and the boot (its own steps, in `prepare_boot`'s order) count it, so the long list alone would skip draws.
+#[test]
+fn a_game_that_goes_black_when_draws_are_skipped_waits_whatever_its_seed_list() {
+    let chain = "c0ffee123456";
+    let seed = (0..20_233)
+        .map(|i| format!("R\t{i:016x}\n"))
+        .collect::<String>();
+    let game = |tid: &str| -> Fx {
+        let mut fx = Fx::new();
+        fx.profile(&format!("title_id\t{tid}\n"));
+        fx.set_cfg("shader_chain", chain);
+        write(
+            fx.ctx.bundle.join(format!("dm/games/{tid}/game.tsv")),
+            format!("title_id\t{tid}\n"),
+        );
+        // an installed pack (a map with rows and a library of the chain) with the long list beside its map: the one the host reads
+        let pack = fx.ctx.shader_packs.join(tid);
+        write(
+            pack.join("shader_map.tsv"),
+            "package\tindex\tstage\tdm_ctl_sha16\tsource\np\t0\tvertex\t1111111111111111\ts\n",
+        );
+        write(pack.join(format!("b-{chain}.img")), "IMG");
+        write(pack.join("pso_manifest.tsv"), &seed);
+        fx
+    };
+    let boot = |fx: &Fx| {
+        set_shader_pack(&fx.ctx);
+        set_shader_map(&fx.ctx);
+        set_game_env(&fx.ctx);
+    };
+    // the control: a game not in the list, with the same long list, leaves DM_PSO_NOWAIT to the host
+    let other = "0100123400000000";
+    assert!(!ibuilder_pipeline::profile::PSO_NOWAIT_WAIT_TITLES.contains(&other));
+    let fx = game(other);
+    assert_eq!(
+        ibuilder_pipeline::profile::pso_nowait_default(&fx.ctx, other),
+        "1"
+    );
+    boot(&fx);
+    assert_eq!(fx.env.get("DM_PSO_NOWAIT"), None, "{}", fx.log.text());
+    assert!(
+        fx.log
+            .contains("DM_PSO_NOWAIT left to the host (the seed list holds 20233 lines"),
+        "{}",
+        fx.log.text()
+    );
+
+    let tid = "0100152000022000";
+    assert!(ibuilder_pipeline::profile::PSO_NOWAIT_WAIT_TITLES.contains(&tid));
+    let mut fx = game(tid);
+    assert_eq!(
+        ibuilder_pipeline::profile::pso_nowait_default(&fx.ctx, tid),
+        "0"
+    );
+    boot(&fx);
+    assert_eq!(
+        fx.env.get("DM_PSO_NOWAIT").as_deref(),
+        Some("0"),
+        "{}",
+        fx.log.text()
+    );
+    fx.set_cfg("pso_nowait", "1");
+    assert_eq!(
+        ibuilder_pipeline::profile::pso_nowait_default(&fx.ctx, tid),
+        "1"
+    );
+}
+
+#[test]
+fn pso_nowait_default_follows_pending_refresh_and_skips_kept_or_unvalidated() {
+    use ibuilder_pipeline::refresh::{FileRec, Record};
+    let mut fx = Fx::new();
+    let tid = "0100123400000000";
+    let chain = "c0ffee123456";
+    fx.set_cfg("shader_chain", chain);
+    let seed =
+        |n: usize| -> String { (0..n).map(|i| format!("R\t{i:016x}\n")).collect::<String>() };
+    let gz_bytes = |s: &str| -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, s.as_bytes()).unwrap();
+        gz.finish().unwrap()
+    };
+    let pack = fx.p(&format!("shaders/{tid}"));
+    let small_gz = gz_bytes(&seed(10));
+    let big_gz = gz_bytes(&seed(12_000));
+    let blob = "ce013625030ba8dba906f756967f9e9ca394464a";
+    let commit = "2caac44f409feff3d70c1db50dec7bb6921a5903";
+
+    // 1. Installed small pack/pso_manifest.tsv.gz + unvalidated refresh .gz (no refresh.txt) -> stays "0". Installed: a map with rows and a library of the chain
+    // (the top-up and the refresh only touch such a pack; the boot reads no list beside a folder without them)
+    fs::create_dir_all(&pack).unwrap();
+    write(
+        pack.join("shader_map.tsv"),
+        "package\tindex\tstage\tdm_ctl_sha16\tsource\np\t0\tvertex\t1111111111111111\ts\n",
+    );
+    write(pack.join(format!("b-{chain}.img")), "IMG");
+    fs::write(pack.join("pso_manifest.tsv.gz"), &small_gz).unwrap();
+    let rdir = fx.ctx.docs.profiles_refresh().join(tid);
+    fs::create_dir_all(&rdir).unwrap();
+    fs::write(rdir.join("pso_manifest.tsv.gz"), &big_gz).unwrap();
+    assert_eq!(
+        ibuilder_pipeline::profile::pso_nowait_default(&fx.ctx, tid),
+        "0"
+    );
+
+    // 2. Validated refresh.txt for pso_manifest.tsv.gz -> pso_nowait_default predicts "1"
+    let rec = Record {
+        id: tid.into(),
+        commit: commit.into(),
+        tree: blob.into(),
+        checked_unix: 1,
+        changed_unix: 1,
+        files: vec![FileRec {
+            name: "pso_manifest.tsv.gz".into(),
+            size: big_gz.len() as u64,
+            blob: blob.into(),
+        }],
+        notes: vec![],
+    };
+    write(rdir.join("refresh.txt"), rec.to_text());
+    assert_eq!(
+        ibuilder_pipeline::profile::pso_nowait_default(&fx.ctx, tid),
+        "1"
+    );
+
+    // 3. Once refresh-applied.txt marks that blob as kept, pso_nowait_default returns "0"
+    write(
+        pack.join("refresh-applied.txt"),
+        format!("pso_manifest.tsv.gz\t{blob}\t{commit}\tkept\n"),
+    );
+    assert_eq!(
+        ibuilder_pipeline::profile::pso_nowait_default(&fx.ctx, tid),
+        "0"
+    );
+
+    // 4. Installed plain pack/pso_manifest.tsv (no .gz) + pending valid refresh pso_manifest.tsv -> "1"
+    fs::remove_file(pack.join("pso_manifest.tsv.gz")).unwrap();
+    fs::remove_file(pack.join("refresh-applied.txt")).unwrap();
+    fs::remove_file(rdir.join("pso_manifest.tsv.gz")).unwrap();
+    write(pack.join("pso_manifest.tsv"), seed(10));
+    let big_tsv = seed(12_000);
+    write(rdir.join("pso_manifest.tsv"), &big_tsv);
+    let rec_tsv = Record {
+        id: tid.into(),
+        commit: commit.into(),
+        tree: blob.into(),
+        checked_unix: 1,
+        changed_unix: 1,
+        files: vec![FileRec {
+            name: "pso_manifest.tsv".into(),
+            size: big_tsv.len() as u64,
+            blob: blob.into(),
+        }],
+        notes: vec![],
+    };
+    write(rdir.join("refresh.txt"), rec_tsv.to_text());
+    assert_eq!(
+        ibuilder_pipeline::profile::pso_nowait_default(&fx.ctx, tid),
+        "1"
+    );
+}
+
+// ---- newer start-time tables from upstream: the pack takes them safely (docs/UPSTREAM-PROFILES.md) ------------------------------------------
+
+mod refreshed_tables {
+    use super::*;
+    use ibuilder_pipeline::refresh::{FileRec, Record};
+
+    const COMMIT: &str = "2caac44f409feff3d70c1db50dec7bb6921a5903";
+    const BLOB: &str = "ce013625030ba8dba906f756967f9e9ca394464a";
+
+    /// A pack whose shader map names the shaders `1111111111111111` and `2222222222222222`, with its own seed list.
+    fn pack_with_map(fx: &Fx, manifest: &str) -> PathBuf {
+        let pack = installed_pack(fx);
+        write(
+            pack.join("shader_map.tsv"),
+            "package\tindex\tstage\tdm_ctl_sha16\tsource\n\
+             p\t0\tvertex\t1111111111111111\ts\n\
+             p\t1\tpixel\t2222222222222222\ts\n",
+        );
+        write(pack.join("pso_manifest.tsv"), manifest);
+        pack
+    }
+
+    /// What the refresh would have left in `Documents/profiles-refresh/<id>/`.
+    fn refreshed(fx: &Fx, name: &str, text: &str, blob: &str) {
+        write(fx.p(&format!("profiles-refresh/{TID}/{name}")), text);
+        let rec = Record {
+            id: TID.into(),
+            commit: COMMIT.into(),
+            tree: BLOB.into(),
+            checked_unix: 1,
+            changed_unix: 1,
+            files: vec![FileRec {
+                name: name.into(),
+                size: text.len() as u64,
+                blob: blob.into(),
+            }],
+            notes: vec![],
+        };
+        write(
+            fx.p(&format!("profiles-refresh/{TID}/refresh.txt")),
+            rec.to_text(),
+        );
+    }
+
+    fn fixture() -> Fx {
+        let mut fx = Fx::new();
+        fx.ctx.bundle = fx.p("");
+        fx.profile(&format!("title_id\t{TID}\n"));
+        fx
+    }
+
+    #[test]
+    fn a_newer_seed_list_replaces_the_packs_keeps_the_old_one_and_is_applied_once() {
+        let fx = fixture();
+        let pack = pack_with_map(&fx, "S\t1111111111111111_b\t0\n");
+        refreshed(
+            &fx,
+            "pso_manifest.tsv",
+            "S\t1111111111111111_b\t0\nS\t2222222222222222_b\t1\nS\tdeadbeefdeadbeef_b\t1\n",
+            BLOB,
+        );
+        top_up_pack(&fx.ctx, TID, &pack);
+        assert_eq!(
+            fs::read_to_string(pack.join("pso_manifest.tsv")).unwrap(),
+            "S\t1111111111111111_b\t0\nS\t2222222222222222_b\t1\nS\tdeadbeefdeadbeef_b\t1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(pack.join("pso_manifest.tsv.prev")).unwrap(),
+            "S\t1111111111111111_b\t0\n",
+            "the previous file stays"
+        );
+        assert!(
+            fx.log.any(|l| l.contains("pso_manifest.tsv of")
+                && l.contains("replaced by the newer one from seedds/nxnative@2caac44f409f")
+                && l.contains("names 3 shaders, 1 of them not in this library's shader map")),
+            "the commit, and the key the library lacks, are said: {:?}",
+            fx.log.lines()
+        );
+        assert!(
+            !fx.log.any(|l| l.contains("[ORANGE]")),
+            "no G row, nothing about the build"
+        );
+        assert!(
+            names_in(&pack).iter().all(|n| !n.starts_with('.')),
+            "no temporary file is left: {:?}",
+            names_in(&pack)
+        );
+        // the second start: the stamp says it is done, nothing is read or logged
+        let n = fx.log.lines().len();
+        top_up_pack(&fx.ctx, TID, &pack);
+        assert_eq!(fx.log.lines().len(), n, "{:?}", fx.log.lines());
+        let stamp = fs::read_to_string(pack.join("refresh-applied.txt")).unwrap();
+        assert!(stamp.starts_with(&format!("pso_manifest.tsv\t{BLOB}\t{COMMIT}\tapplied")));
+    }
+
+    #[test]
+    fn the_g_rows_stay_the_libraries_own_and_a_difference_is_said_orange() {
+        let fx = fixture();
+        let pack = pack_with_map(&fx, "S\t1111111111111111_b\t0\nG\tv_old\tg_old\n");
+        refreshed(
+            &fx,
+            "pso_manifest.tsv",
+            "S\t1111111111111111_b\t0\nG\tv_new\tg_new\nS\t2222222222222222_b\t1\n",
+            BLOB,
+        );
+        top_up_pack(&fx.ctx, TID, &pack);
+        let now = fs::read_to_string(pack.join("pso_manifest.tsv")).unwrap();
+        assert!(
+            now.contains("S\t2222222222222222_b\t1") && now.contains("G\tv_old\tg_old"),
+            "{now}"
+        );
+        assert!(
+            !now.contains("g_new"),
+            "the library was not built from upstream's G rows: {now}"
+        );
+        assert!(
+            fx.log
+                .any(|l| l.contains("[ORANGE]") && l.contains("`G` rows")),
+            "{:?}",
+            fx.log.lines()
+        );
+    }
+
+    #[test]
+    fn a_newer_list_that_names_fewer_of_the_libraries_shaders_is_not_applied() {
+        let fx = fixture();
+        let own = "S\t1111111111111111_b\t0\nS\t2222222222222222_b\t1\n";
+        let pack = pack_with_map(&fx, own);
+        // another game version: its keys are not this library's
+        refreshed(
+            &fx,
+            "pso_manifest.tsv",
+            "S\t1111111111111111_b\t0\nS\taaaaaaaaaaaaaaaa_b\t1\nS\tbbbbbbbbbbbbbbbb_b\t1\n",
+            BLOB,
+        );
+        top_up_pack(&fx.ctx, TID, &pack);
+        assert_eq!(
+            fs::read_to_string(pack.join("pso_manifest.tsv")).unwrap(),
+            own
+        );
+        assert!(!pack.join("pso_manifest.tsv.prev").exists());
+        assert!(
+            fx.log
+                .any(|l| l.contains("not applied: it names 1 of this library's shaders")),
+            "{:?}",
+            fx.log.lines()
+        );
+        // said once: the stamp holds the refusal for this blob
+        let n = fx.log.lines().len();
+        top_up_pack(&fx.ctx, TID, &pack);
+        assert_eq!(fx.log.lines().len(), n);
+    }
+
+    #[test]
+    fn the_seen_list_is_replaced_and_a_table_that_changes_the_build_never_is() {
+        let fx = fixture();
+        let pack = pack_with_map(&fx, "S\t1111111111111111_b\t0\n");
+        write(pack.join("shader_seen.tsv"), "1111111111111111\n");
+        write(pack.join("bf_want.tsv"), "0123456789abcdef\n");
+        refreshed(
+            &fx,
+            "shader_seen.tsv",
+            "1111111111111111\n2222222222222222\n",
+            BLOB,
+        );
+        // a bf_want.tsv in the refresh folder is nobody's: the record cannot name it and nothing looks for it
+        write(
+            fx.p(&format!("profiles-refresh/{TID}/bf_want.tsv")),
+            "ffffffffffffffff\n",
+        );
+        top_up_pack(&fx.ctx, TID, &pack);
+        assert_eq!(
+            fs::read_to_string(pack.join("shader_seen.tsv")).unwrap(),
+            "1111111111111111\n2222222222222222\n"
+        );
+        assert_eq!(
+            fs::read_to_string(pack.join("bf_want.tsv")).unwrap(),
+            "0123456789abcdef\n"
+        );
+    }
+
+    #[test]
+    fn a_damaged_refresh_folder_changes_nothing() {
+        let fx = fixture();
+        let pack = pack_with_map(&fx, "S\t1111111111111111_b\t0\n");
+        refreshed(&fx, "pso_manifest.tsv", "S\t2222222222222222_b\t1\n", BLOB);
+        // truncated since it was recorded
+        write(
+            fx.p(&format!("profiles-refresh/{TID}/pso_manifest.tsv")),
+            "S\n",
+        );
+        top_up_pack(&fx.ctx, TID, &pack);
+        assert_eq!(
+            fs::read_to_string(pack.join("pso_manifest.tsv")).unwrap(),
+            "S\t1111111111111111_b\t0\n"
+        );
+        assert!(!pack.join("pso_manifest.tsv.prev").exists());
+    }
+
+    #[test]
+    fn a_newer_gzipped_seed_list_replaces_and_preserves_g_rows() {
+        let fx = fixture();
+        let pack = pack_with_map(&fx, "S\t1111111111111111_b\t0\n");
+        let mut old_gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut old_gz, b"S\t1111111111111111_b\t0\nG\told_mesh_row\n")
+            .unwrap();
+        fs::write(pack.join("pso_manifest.tsv.gz"), old_gz.finish().unwrap()).unwrap();
+
+        let mut new_gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(
+            &mut new_gz,
+            b"S\t1111111111111111_b\t0\nS\t2222222222222222_b\t1\nG\tupstream_mesh_row\n",
+        )
+        .unwrap();
+        let new_bytes = new_gz.finish().unwrap();
+        let gz_dest = fx.p(&format!("profiles-refresh/{TID}/pso_manifest.tsv.gz"));
+        fs::create_dir_all(gz_dest.parent().unwrap()).unwrap();
+        fs::write(&gz_dest, &new_bytes).unwrap();
+        let rec = Record {
+            id: TID.into(),
+            commit: COMMIT.into(),
+            tree: BLOB.into(),
+            checked_unix: 1,
+            changed_unix: 1,
+            files: vec![FileRec {
+                name: "pso_manifest.tsv.gz".into(),
+                size: new_bytes.len() as u64,
+                blob: BLOB.into(),
+            }],
+            notes: vec![],
+        };
+        write(
+            fx.p(&format!("profiles-refresh/{TID}/refresh.txt")),
+            rec.to_text(),
+        );
+
+        top_up_pack(&fx.ctx, TID, &pack);
+        let merged = ibuilder_pipeline::seedlist::read_list_text(&pack.join("pso_manifest.tsv.gz"));
+        assert!(merged.contains("S\t2222222222222222_b\t1"));
+        assert!(merged.contains("G\told_mesh_row"));
+        assert!(!merged.contains("G\tupstream_mesh_row"));
+        assert!(pack.join("pso_manifest.tsv.gz.prev").is_file());
+    }
 }

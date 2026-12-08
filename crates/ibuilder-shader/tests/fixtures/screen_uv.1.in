@@ -1,0 +1,4 @@
+{
+    float4 _60 = spvDescriptorSet0.t.sample(s, _39);
+    float2 _10 = float2(_51,_59);
+    // gl_F

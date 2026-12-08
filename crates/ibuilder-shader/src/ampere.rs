@@ -202,9 +202,65 @@ fn float_add_at(src: &str, p: usize) -> Option<FloatAdd<'_>> {
     })
 }
 
-pub fn float_add_msl(src: &str) -> Cow<'_, str> {
+/// FLOAT_ADD_BOUND (nxnative 34a7b06, 48781edc / 73150dd9): the same loop on a storage buffer guarded by TranslationFlags.MetalStorageBounds. The Python's pattern, back-references
+/// and all (crate::pyre)
+const FLOAT_ADD_BOUND: &str = concat!(
+    r"^(?P<ind> *)bool (?P<again>_\d+);\n(?P=ind)do\n(?P=ind)\{\n",
+    r"(?P=ind)    bool (?P<c1>_\d+) = (?P<cond1>[^;\n]+);\n",
+    r"(?P=ind)    float (?P<old>_\d+) = as_type<float>\((?P=c1) \? (?P<buf1>\(\*\w+\.\w+\)\._m0)\[(?:(?P=c1) \? (?P<idx1>[^:\n]+) : 0|(?P<bi1>int\((?P=c1)\)))\] : 0u\);\n",
+    r"(?P=ind)    float (?P<sum>_\d+) = (?:(?P=old) \+ (?P<val>[^;\n]+)|spvFAdd\((?P=old), (?P<valp>[^;\n]+)\));\n",
+    r"(?P=ind)    bool (?P<c2>_\d+) = (?P<cond2>[^;\n]+);\n",
+    r"(?P=ind)    uint (?P<want>_\d+) = as_type<uint>\((?P=old)\);\n",
+    r"(?P=ind)    uint (?P<res>_\d+);\n",
+    r"(?P=ind)    if \((?P=c2)\)\n(?P=ind)    \{\n",
+    r"(?P=ind)        uint (?P<seen>_\d+);\n(?P=ind)        do\n(?P=ind)        \{\n(?P=ind)            (?P=seen) = (?P=want);\n",
+    r"(?P=ind)        \} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)&(?P<buf2>\(\*\w+\.\w+\)\._m0)\[(?:(?P=c2) \? (?P<idx2>[^:\n]+) : 0|(?P<bi2>int\((?P=c2)\)))\], &(?P=seen), as_type<uint>\((?P=sum)\), ",
+    r"memory_order_relaxed, memory_order_relaxed\) && (?P=seen) == (?P=want)\);\n",
+    r"(?P=ind)        (?P=res) = (?P=seen);\n",
+    r"(?P=ind)    \}\n(?P=ind)    else\n(?P=ind)    \{\n(?P=ind)        (?P=res) = 0u;\n(?P=ind)    \}\n",
+    r"(?P=ind)    uint (?P<found>_\d+) = (?P=res);\n(?P=ind)    (?P=again) = int\((?P=found)\) != as_type<int>\((?P=old)\);\n(?P=ind)\} while \((?P=again)\);\n"
+);
+
+/// FLOAT_ADD_SPARSE (nxnative 58394982 / fed17fe7, in the chain since 100a5f2): the bounded loop of a sized storage binding, whose miss loads and compare-and-swaps through the
+/// sparse storage page table (`dmsh_sparse_storage_load` / `dmsh_sparse_storage_address`). The Python's pattern, back-references and all (crate::pyre)
+const FLOAT_ADD_SPARSE: &str = concat!(
+    r"^(?P<ind> *)bool (?P<again>_\d+);\n(?P=ind)do\n(?P=ind)\{\n",
+    r"(?P=ind)    bool (?P<c1>_\d+) = (?P<cond>[^;\n]+);\n",
+    r"(?P=ind)    float (?P<old>_\d+) = as_type<float>\(dmsh_sparse_storage_load\((?P=c1), (?P<page>[^,\n]+, [^,\n]+), ",
+    r"(?:(?P=c1) \? (?P<buf>\(\*\w+\.\w+\)\._m0)\[(?:(?P=c1) \? (?P<idx>[^:\n]+) : 0|(?P<bi>int\((?P=c1)\)))\] : 0u",
+    r"|select\(0u, (?P<bufs>\(\*\w+\.\w+\)\._m0)\[(?P=c1) \? (?P<idxs>[^:\n]+) : 0\], (?P=c1)\))\)\);\n",
+    r"(?P=ind)    float (?P<sum>_\d+) = (?:(?P=old) \+ (?P<val>[^;\n]+)|spvFAdd\((?P=old), (?P<valp>[^;\n]+)\));\n",
+    r"(?P=ind)    bool (?P<c2>_\d+) = (?P=cond);\n",
+    r"(?P=ind)    uint (?P<want>_\d+) = as_type<uint>\((?P=old)\);\n",
+    r"(?P=ind)    uint (?P<new>_\d+) = as_type<uint>\((?P=sum)\);\n",
+    r"(?P=ind)    uint (?P<res>_\d+);\n(?P=ind)    if \((?P=c2)\)\s*\{\s*",
+    r"uint (?P<seen>_\d+);\s*do\s*\{\s*(?P=seen) = (?P=want);\s*\} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)&(?P<buf2>\(\*\w+\.\w+\)\._m0)",
+    r"\[(?:(?P=c2) \? (?P<idx2>[^:\n]+) : 0|(?P<bi2>int\((?P=c2)\)))\], &(?P=seen), (?P=new), memory_order_relaxed, memory_order_relaxed\) && (?P=seen) == (?P=want)\);\s*",
+    r"(?P=res) = (?P=seen);\s*\}\s*else\s*\{\s*",
+    r"ulong (?P<a2>_\d+) = dmsh_sparse_storage_address\((?P=page)\);\s*",
+    r"uint (?P<result>_\d+);\s*if \((?P=a2) != 0ul\)\s*\{\s*",
+    r"uint (?P<seen2>_\d+);\s*do\s*\{\s*(?P=seen2) = (?P=want);\s*\} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)\(reinterpret_cast<device uint\*>\((?P=a2)\)\), ",
+    r"&(?P=seen2), (?P=new), memory_order_relaxed, memory_order_relaxed\) && (?P=seen2) == (?P=want)\);\s*(?P=result) = (?P=seen2);\s*\}\s*else\s*\{\s*(?P=result) = 0u;\s*\}\s*",
+    r"(?P=res) = (?P=result);\s*\}\n",
+    r"(?P=ind)    uint (?P<found>_\d+) = (?P=res);\n(?P=ind)    (?P=again) = int\((?P=found)\) != as_type<int>\((?P=old)\);\n(?P=ind)\} while \((?P=again)\);\n"
+);
+
+fn float_add_sparse() -> &'static fancy_regex::Regex {
+    static RE: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| crate::pyre::compile(FLOAT_ADD_SPARSE))
+}
+
+fn float_add_bound() -> &'static fancy_regex::Regex {
+    static RE: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| crate::pyre::compile(FLOAT_ADD_BOUND))
+}
+
+/// `dmsh_rewrite.float_add_msl` (nxnative 34a7b06): a float add's compare-and-swap loop as one native atomic add through the noinline helper `dm_atomic_add_f32` (Apple's AGX3
+/// constant-program defect, GitHub issue #2825), and the loop of a bounds-checked storage buffer (FLOAT_ADD_BOUND) as an `if` around the add; the helper goes after the first
+/// `using namespace metal;` line. A source the steps changed that has no such line fails as the Python's ValueError
+pub fn float_add_msl(src: &str) -> Result<Cow<'_, str>, PostError> {
     if !contains(src, "atomic_compare_exchange_weak_explicit") {
-        return Cow::Borrowed(src);
+        return Ok(Cow::Borrowed(src));
     }
     let b = src.as_bytes();
     let mut out: Option<String> = None;
@@ -217,7 +273,10 @@ pub fn float_add_msl(src: &str) -> Cow<'_, str> {
             if m.addr == m.addr2 {
                 let o = out.get_or_insert_with(|| String::with_capacity(src.len()));
                 o.push_str(&src[at..m.start]);
-                o.push_str(&format!("{}atomic_fetch_add_explicit((device atomic_float*)&{}, {}, memory_order_relaxed);\n", m.ind, m.addr, m.val));
+                o.push_str(&format!(
+                    "{}dm_atomic_add_f32((device atomic_float*)&{}, {});\n",
+                    m.ind, m.addr, m.val
+                ));
                 o.push_str(&format!("{}bool {} = false;\n", m.ind, m.again));
                 at = m.end;
             }
@@ -229,13 +288,114 @@ pub fn float_add_msl(src: &str) -> Cow<'_, str> {
             None => break,
         }
     }
-    match out {
+    let first: Cow<str> = match out {
         Some(mut o) => {
             o.push_str(&src[at..]);
             Cow::Owned(o)
         }
         None => Cow::Borrowed(src),
+    };
+    use crate::pyre::{g, has};
+    // the Python's `(?m)^` search, at each line start whose line is ` *bool _<n>;`, on that line and the next ones (the idiom is 25 lines: 40 leave room; crate::pyre)
+    let bound_start = |l: &str| {
+        l.trim_start_matches(' ')
+            .strip_prefix("bool _")
+            .and_then(|r| r.strip_suffix(';'))
+            .map(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false)
+    };
+    let bound = crate::pyre::sub_lines(float_add_bound(), &first, 40, bound_start, |m| {
+        let idx1 = if has(m, "bi1") { "1" } else { g(m, "idx1") };
+        let idx2 = if has(m, "bi2") { "1" } else { g(m, "idx2") };
+        if g(m, "cond1") != g(m, "cond2") || g(m, "buf1") != g(m, "buf2") || idx1 != idx2 {
+            return m.get(0).unwrap().as_str().to_string();
+        }
+        let ind = g(m, "ind");
+        let val = if has(m, "val") {
+            g(m, "val")
+        } else {
+            g(m, "valp")
+        };
+        format!(
+            "{ind}if ({})\n{ind}{{\n{ind}    dm_atomic_add_f32((device atomic_float*)&{}[{idx1}], {val});\n{ind}}}\n{ind}bool {} = false;\n",
+            g(m, "cond1"),
+            g(m, "buf1"),
+            g(m, "again")
+        )
+    });
+    let out: Cow<str> = match bound {
+        Some(o) => Cow::Owned(o),
+        None => first,
+    };
+    // `if 'dmsh_sparse_storage_address' in out: out = FLOAT_ADD_SPARSE.sub(sparse_sub, out)` (100a5f2): the idiom is about 45 lines; 90 leave room
+    let out: Cow<str> = if contains(&out, "dmsh_sparse_storage_address") {
+        let sparse = crate::pyre::sub_lines(float_add_sparse(), &out, 90, bound_start, |m| {
+            let buf = if has(m, "buf") {
+                g(m, "buf")
+            } else {
+                g(m, "bufs")
+            };
+            let idx = if has(m, "bi") {
+                "1"
+            } else if has(m, "idx") {
+                g(m, "idx")
+            } else {
+                g(m, "idxs")
+            };
+            let idx2 = if has(m, "bi2") { "1" } else { g(m, "idx2") };
+            if buf != g(m, "buf2") || idx != idx2 {
+                return m.get(0).unwrap().as_str().to_string();
+            }
+            let i = g(m, "ind");
+            let v = if has(m, "val") {
+                g(m, "val")
+            } else {
+                g(m, "valp")
+            };
+            let a2 = g(m, "a2");
+            format!(
+                "{i}if ({})\n{i}{{\n{i}    dm_atomic_add_f32((device atomic_float*)&{buf}[{idx}], {v});\n{i}}}\n\
+                 {i}else\n{i}{{\n{i}    ulong {a2} = dmsh_sparse_storage_address({});\n\
+                 {i}    if ({a2} != 0ul) dm_atomic_add_f32(reinterpret_cast<device atomic_float*>({a2}), {v});\n{i}}}\n\
+                 {i}bool {} = false;\n",
+                g(m, "cond"),
+                g(m, "page"),
+                g(m, "again")
+            )
+        });
+        match sparse {
+            Some(o) => Cow::Owned(o),
+            None => out,
+        }
+    } else {
+        out
+    };
+    if matches!(out, Cow::Borrowed(_)) || contains(&out, "#define DM_ATOMIC_ADD_F32") {
+        return Ok(out);
     }
+    // re.search(r'^using namespace metal;\n', out, re.M)
+    let o = out.as_bytes();
+    let line = "using namespace metal;\n";
+    let mut from = 0;
+    let head = loop {
+        match find_b(o, line.as_bytes(), from) {
+            Some(i) if i == 0 || o[i - 1] == b'\n' => break Some(i + line.len()),
+            Some(i) => from = i + 1,
+            None => break None,
+        }
+    };
+    let Some(h) = head else {
+        return Err(failed(
+            "float_add_msl",
+            "float_add_msl: no \"using namespace metal;\" to put dm_atomic_add_f32 after",
+        ));
+    };
+    Ok(Cow::Owned(format!(
+        "{}{}{}",
+        &out[..h],
+        t::FLOAT_ADD_HELPER,
+        &out[h..]
+    )))
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------ gather_offsets

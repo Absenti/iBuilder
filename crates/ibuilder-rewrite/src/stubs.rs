@@ -23,12 +23,16 @@ pub struct StubCtx<'a, 'o> {
     pub base: i64,
     pub render_scale: i64,
     pub step_max: i64,
+    /// `ctx.no_step`: the frame step stubs only read the state page's settings (render scale, dynamic resolution) and step nothing (fixups NO_FRAME_STEP)
+    pub no_step: bool,
     pub capabilities: Vec<String>,
     pub fps_ready: bool,
+    /// `ctx.unity_qs` of plain stubs: Unity's QualitySettings as `unity_fps.py` found them (PTR, IDX, ARR, SIZE, VSYNC), or None
+    pub unity_qs: Option<crate::detect::unity_fps::Vsync>,
     /// `ctx.others` of a MATCH_FRAME_STEP rule: label -> start of that function, None (a red line) when it did not match
     pub others: Vec<(&'static str, Option<i64>)>,
-    /// `ctx.found` of an anchored rule: what its `find` returned (a site offset and a register)
-    pub found: Option<(i64, i64)>,
+    /// `ctx.found` of an anchored rule: what its `find` returned
+    pub found: Option<Found>,
     /// plain stubs or frame step stubs: the reason suffix of `put` and the stat name
     suffix: &'static str,
     stat: &'static str,
@@ -41,6 +45,22 @@ impl StubCtx<'_, '_> {
             .iter()
             .find(|(l, _)| *l == label)
             .and_then(|(_, o)| *o)
+    }
+    /// `ctx.found` of a find that returns one tuple (`found = find(fn)`, unpacked by the stub)
+    pub fn found_tuple(&self) -> Res<&[i64]> {
+        self.found
+            .as_ref()
+            .and_then(|f| f.get(""))
+            .ok_or_else(|| Fail::new("TypeError: cannot unpack non-iterable NoneType object"))
+    }
+    /// `ctx.found[key]` of a find that returns a dict of tuples
+    pub fn found_get(&self, key: &str) -> Res<&[i64]> {
+        let f = self
+            .found
+            .as_ref()
+            .ok_or_else(|| Fail::new("TypeError: 'NoneType' object is not subscriptable"))?;
+        f.get(key)
+            .ok_or_else(|| Fail::new(format!("KeyError: {}", crate::matching::py_repr(key))))
     }
     pub fn here(&self) -> i64 {
         self.rw.here()
@@ -149,8 +169,33 @@ impl StubCtx<'_, '_> {
 }
 
 pub type StubFn = fn(&mut StubCtx) -> Res<()>;
-/// `find(fn)` of an anchored rule: reads the function that calls the anchor and returns what the stub needs (a site offset and a register), or a `MatchError`
-pub type FindFn = fn(&Function) -> Result<(i64, i64), MatchError>;
+
+/// What an anchored rule's `find` returned (`ctx.found`): its values by key, each a tuple of integers (a find that returns one tuple gives the key ""), and,
+/// for a rule that names `others`, the start of each of them (`(found, {label: start})`, all or nothing)
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    pub values: Vec<(&'static str, Vec<i64>)>,
+    pub others: Vec<(&'static str, i64)>,
+}
+
+impl Found {
+    /// a find that returns one tuple
+    pub fn tuple(v: &[i64]) -> Found {
+        Found {
+            values: vec![("", v.to_vec())],
+            others: Vec::new(),
+        }
+    }
+    pub fn get(&self, key: &str) -> Option<&[i64]> {
+        self.values
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.as_slice())
+    }
+}
+
+/// `find(fn)` of an anchored rule: reads the function that calls the anchor (and the module) and returns what the stub needs, or a `MatchError`
+pub type FindFn = fn(&Image, &Function) -> Result<Found, MatchError>;
 
 /// The code of one `MATCH_FRAME_STEP` / `MATCH_STUBS` rule (its data is the `MatchRule` of the tables at the same position)
 pub struct RulePort {
@@ -164,7 +209,7 @@ pub struct FsMatch {
     pub stub: StubFn,
     pub start: i64,
     pub others: Vec<(&'static str, Option<i64>)>,
-    pub found: Option<(i64, i64)>,
+    pub found: Option<Found>,
 }
 
 /// the name of the selected game profile (`os.path.basename(DM_GAME)`)
@@ -201,8 +246,22 @@ fn unported(rw: &Rw, profile: &str, table: &str) -> Fail {
 pub static TEST_FINGERPRINTS: std::sync::Mutex<Vec<(String, String)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// the fingerprints a rule is looked up with
-fn effective(fps: &[&str]) -> Vec<String> {
+/// the test hook of the differential tests' `qs-*` cases: `ctx.unity_qs` of the stubs, which a synthetic module has no Unity QualitySettings for (compiled in the unit tests only)
+#[cfg(test)]
+pub static TEST_UNITY_QS: std::sync::Mutex<Option<crate::detect::unity_fps::Vsync>> =
+    std::sync::Mutex::new(None);
+
+/// `UNITY_FPS.get('qs')`: what the stubs get as `ctx.unity_qs`
+fn stub_unity_qs(rw: &Rw) -> Option<crate::detect::unity_fps::Vsync> {
+    #[cfg(test)]
+    if let Some(qs) = *TEST_UNITY_QS.lock().unwrap() {
+        return Some(qs);
+    }
+    rw.unity.qs
+}
+
+/// the fingerprints a rule is looked up with (the registered ones; in unit tests `TEST_FINGERPRINTS` replaces them as the Python's text substitution does)
+pub(crate) fn effective(fps: &[&str]) -> Vec<String> {
     #[allow(unused_mut)]
     let mut v: Vec<String> = fps.iter().map(|s| s.to_string()).collect();
     #[cfg(test)]
@@ -222,9 +281,161 @@ fn locate_fn(module: &mut Image, size: usize, fps: &[&str]) -> Result<i64, Match
     module.locate(size, &refs)
 }
 
-/// `nso_match.locate_stub`: the one rule whose function matches (fingerprinted, or anchored on an imported symbol and checked by its `find`), with the start of each of its
-/// other functions; None, with a red line, when the image does not parse or not exactly one rule matches. A rule's other function that does not match is left out (a red
-/// line) and the rest still goes in.
+/// The others an anchored rule's find located: (label, offset or None)
+type Others = Vec<(&'static str, Option<i64>)>;
+/// (file, rule, its port) of one rule of a group
+type GroupRule = (&'static str, &'static MatchRule, Option<&'static RulePort>);
+
+/// One rule's function (`module.locate_rule(rule)`, or `_anchor_locate` of an anchored rule): its start, the others an anchored rule's find located (None for a
+/// fingerprinted rule, whose others are looked up after), and what the find returned
+fn locate_one(
+    module: &mut Image,
+    rule: &MatchRule,
+    port: Option<&RulePort>,
+) -> Result<(i64, Option<Others>, Option<Found>), MatchError> {
+    let Some(calls) = rule.calls else {
+        let v = effective(rule.fingerprints);
+        let refs: Vec<&str> = v.iter().map(|s| s.as_str()).collect();
+        let cv = rule
+            .called_by
+            .map(|c| (c.size, effective(c.fingerprints), c.call));
+        let crefs: Option<Vec<&str>> = cv
+            .as_ref()
+            .map(|(_, f, _)| f.iter().map(|s| s.as_str()).collect());
+        let called_by = cv
+            .as_ref()
+            .zip(crefs.as_ref())
+            .map(|((size, _, call), f)| (*size, f.as_slice(), *call));
+        return Ok((module.locate_rule(rule.size, &refs, called_by)?, None, None));
+    };
+    let Some(find) = port.and_then(|p| p.find) else {
+        return Err(MatchError(format!(
+            "the rule anchored on {calls} has no find in this port"
+        )));
+    };
+    let callers = module.callers(calls);
+    if callers.len() != 1 {
+        return Err(MatchError(format!(
+            "{} functions call {calls} (need exactly one)",
+            callers.len()
+        )));
+    }
+    let (start, sites) = callers.into_iter().next().unwrap();
+    let f = module.function(start, sites);
+    let res = find(module, &f)?;
+    if rule.others.is_empty() {
+        return Ok((start, Some(Vec::new()), Some(res)));
+    }
+    let want: Vec<&'static str> = rule.others.iter().map(|(l, _, _)| *l).collect();
+    let mut got: Vec<&str> = res.others.iter().map(|(l, _)| *l).collect();
+    let mut need = want.clone();
+    got.sort();
+    got.dedup();
+    need.sort();
+    if got != need {
+        let list = |v: &[&str]| {
+            format!(
+                "[{}]",
+                v.iter()
+                    .map(|l| crate::matching::py_repr(l))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        return Err(MatchError(format!(
+            "anchored others mismatch: got {}, need {}",
+            list(&got),
+            list(&need)
+        )));
+    }
+    let mut others = Vec::new();
+    for label in want {
+        // the last one a find gave for a label (a dict keeps one value per key)
+        let at = res
+            .others
+            .iter()
+            .rev()
+            .find(|(l, _)| *l == label)
+            .map(|(_, a)| *a)
+            .unwrap();
+        if !module.functions.contains_key(&at) {
+            return Err(MatchError(format!(
+                "{label}: {at} is not a verified unwind function"
+            )));
+        }
+        others.push((label, Some(at)));
+    }
+    Ok((start, Some(others), Some(res)))
+}
+
+/// The located function of one group of a rule list (rules of one name: exactly one must match), with the lines `nso_match.locate_stub` (`what` "frame step") or
+/// `locate_stubs` (`what` "stub") prints; None when not exactly one matches. `red` marks a group that does not match (the shared rules' are plain lines).
+fn locate_group(
+    module: &mut Image,
+    rules: &[(&'static MatchRule, Option<&'static RulePort>)],
+    what: &str,
+    red: bool,
+    lines: &mut Vec<String>,
+) -> Option<(usize, i64, Others, Option<Found>)> {
+    let name = rules[0].0.name;
+    let repr = crate::matching::py_repr(name);
+    let (mut found, mut misses) = (Vec::new(), Vec::new());
+    for (i, (rule, port)) in rules.iter().enumerate() {
+        match locate_one(module, rule, *port) {
+            Ok((start, others, got)) => found.push((i, start, others, got)),
+            Err(e) => misses.push(e.0),
+        }
+    }
+    if found.len() != 1 {
+        lines.push(format!(
+            "{}{what} {repr} skipped: {}",
+            if red { "[RED] " } else { "" },
+            if found.is_empty() {
+                misses.join("; ")
+            } else {
+                format!("{} implementations match (need exactly one)", found.len())
+            }
+        ));
+        return None;
+    }
+    let (i, start, anchored, got) = found.remove(0);
+    let rule = rules[i].0;
+    lines.push(format!(
+        "{what} {repr}: matched the function at {start:#x}{}{}",
+        rule.calls
+            .map(|c| format!(" (the one that calls {c})"))
+            .unwrap_or_default(),
+        if rules.len() > 1 {
+            format!(" (implementation {} of {})", i + 1, rules.len())
+        } else {
+            String::new()
+        }
+    ));
+    if let Some(others) = anchored {
+        for (label, at) in &others {
+            lines.push(format!("{what} {repr}: {label} at {:#x}", at.unwrap()));
+        }
+        return Some((i, start, others, got));
+    }
+    let mut others = Vec::new();
+    for (label, size, fps) in rule.others {
+        match locate_fn(module, *size, fps) {
+            Ok(o) => {
+                lines.push(format!("{what} {repr}: {label} at {o:#x}"));
+                others.push((*label, Some(o)));
+            }
+            Err(e) => {
+                others.push((*label, None));
+                lines.push(format!("[RED] {what} {repr}: {label} left out: {}", e.0));
+            }
+        }
+    }
+    Some((i, start, others, got))
+}
+
+/// `nso_match.locate_stub`: the one rule whose function matches (fingerprinted, directly or through `called_by`, or anchored on an imported symbol and checked by
+/// its `find`), with the start of each of its other functions; None, with a red line, when the image does not parse or not exactly one rule matches. A rule's other
+/// function that does not match is left out (a red line) and the rest still goes in; an anchored rule's others are located by its find, all or nothing.
 fn locate_stub(
     rw: &mut Rw,
     rules: &'static [MatchRule],
@@ -233,99 +444,102 @@ fn locate_stub(
     if rules.is_empty() {
         return Ok(None);
     }
-    let name = rules[0].name;
-    let repr = crate::matching::py_repr(name);
     let mut lines: Vec<String> = Vec::new();
-    let result = {
-        let mut module = match Image::new(&rw.img.b, rw.text_end) {
-            Ok(m) => m,
-            Err(e) => {
-                lines.push(format!("[RED] frame step {repr} skipped: {}", e.0));
-                for l in lines {
-                    rw.say(l);
-                }
-                return Ok(None);
-            }
-        };
-        let (mut found, mut misses) = (Vec::new(), Vec::new());
-        for (i, (rule, port)) in rules.iter().zip(ports).enumerate() {
-            let got: Result<(i64, Option<(i64, i64)>), MatchError> = match (rule.calls, port.find) {
-                (Some(calls), Some(find)) => (|| {
-                    let callers = module.callers(calls);
-                    if callers.len() != 1 {
-                        return Err(MatchError(format!(
-                            "{} functions call {calls} (need exactly one)",
-                            callers.len()
-                        )));
-                    }
-                    let (start, sites) = callers.into_iter().next().unwrap();
-                    let f = module.function(start, sites);
-                    Ok((start, Some(find(&f)?)))
-                })(),
-                (Some(calls), None) => Err(MatchError(format!(
-                    "the rule anchored on {calls} has no find in this port"
-                ))),
-                (None, _) => {
-                    locate_fn(&mut module, rule.size, rule.fingerprints).map(|s| (s, None))
-                }
-            };
-            match got {
-                Ok((start, f)) => found.push((i + 1, rule, port, start, f)),
-                Err(e) => misses.push(e.0),
-            }
-        }
-        if found.len() != 1 {
+    let result = match Image::new(&rw.img.b, rw.text_end) {
+        Err(e) => {
             lines.push(format!(
-                "[RED] frame step {repr} skipped: {}",
-                if found.is_empty() {
-                    misses.join("; ")
-                } else {
-                    format!("{} implementations match (need exactly one)", found.len())
-                }
+                "[RED] frame step {} skipped: {}",
+                crate::matching::py_repr(rules[0].name),
+                e.0
             ));
             None
-        } else {
-            let (i, rule, port, start, got) = found.remove(0);
-            lines.push(format!(
-                "frame step {repr}: matched the function at {start:#x}{}{}",
-                rule.calls
-                    .map(|c| format!(" (the one that calls {c})"))
-                    .unwrap_or_default(),
-                if rules.len() > 1 {
-                    format!(" (implementation {i} of {})", rules.len())
-                } else {
-                    String::new()
-                }
-            ));
-            let mut others = Vec::new();
-            for (label, size, fps) in rule.others {
-                match locate_fn(&mut module, *size, fps) {
-                    Ok(o) => {
-                        lines.push(format!("frame step {repr}: {label} at {o:#x}"));
-                        others.push((*label, Some(o)));
-                    }
-                    Err(e) => {
-                        others.push((*label, None));
-                        lines.push(format!(
-                            "[RED] frame step {repr}: {label} left out: {}",
-                            e.0
-                        ));
-                    }
-                }
-            }
-            Some(FsMatch {
-                rule,
-                stub: port.stub,
-                start,
-                others,
-                found: got,
-            })
+        }
+        Ok(mut module) => {
+            let list: Vec<(&'static MatchRule, Option<&'static RulePort>)> =
+                rules.iter().zip(ports).map(|(r, p)| (r, Some(p))).collect();
+            locate_group(&mut module, &list, "frame step", true, &mut lines).map(
+                |(i, start, others, found)| FsMatch {
+                    rule: &rules[i],
+                    stub: ports[i].stub,
+                    start,
+                    others,
+                    found,
+                },
+            )
         }
     };
     for l in lines {
         rw.say(l);
     }
     Ok(result)
+}
+
+/// `nso_match.locate_stubs(..., red=False)` of the shared MATCH_STUBS (sdk_patches.py / engine_patches.py) of this module: every group of rules of one name
+/// whose one implementation matches (most games ship other engines: a group that does not match is a plain line). A matched rule whose stub is not ported (or
+/// older than the tables) stops the rewrite, as a game's own would.
+fn locate_shared(rw: &mut Rw) -> Res<Vec<FsMatch>> {
+    let shared = patches::shared_match_stub_rules(&rw.name);
+    if shared.is_empty() {
+        return Ok(Vec::new());
+    }
+    // the rules of all shared files in their order, each with its file and its port (None: the file's stubs are not ported)
+    let mut all: Vec<(&'static str, &'static MatchRule, Option<&'static RulePort>)> = Vec::new();
+    for (file, rules) in &shared {
+        let ports = stubs_games::match_rules(file, &rw.name, true);
+        for (i, r) in rules.iter().enumerate() {
+            all.push((file, r, ports.map(|p| &p[i])));
+        }
+    }
+    let mut groups: Vec<(&str, Vec<GroupRule>)> = Vec::new();
+    for item in all {
+        match groups.iter_mut().find(|(n, _)| *n == item.1.name) {
+            Some((_, v)) => v.push(item),
+            None => groups.push((item.1.name, vec![item])),
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    let mut unported_file: Option<&'static str> = None;
+    match Image::new(&rw.img.b, rw.text_end) {
+        Err(e) => {
+            for (name, _) in &groups {
+                lines.push(format!(
+                    "stub {} skipped: {}",
+                    crate::matching::py_repr(name),
+                    e.0
+                ));
+            }
+        }
+        Ok(mut module) => {
+            for (_, alternatives) in &groups {
+                let list: Vec<(&'static MatchRule, Option<&'static RulePort>)> =
+                    alternatives.iter().map(|(_, r, p)| (*r, *p)).collect();
+                if let Some((i, start, others, found)) =
+                    locate_group(&mut module, &list, "stub", false, &mut lines)
+                {
+                    let (file, rule, port) = alternatives[i];
+                    let Some(port) = port else {
+                        unported_file.get_or_insert(file);
+                        continue;
+                    };
+                    out.push(FsMatch {
+                        rule,
+                        stub: port.stub,
+                        start,
+                        others,
+                        found,
+                    });
+                }
+            }
+        }
+    }
+    for l in lines {
+        rw.say(l);
+    }
+    if let Some(file) = unported_file {
+        return Err(unported(rw, file, "MATCH_STUBS"));
+    }
+    Ok(out)
 }
 
 /// The frame step of a main with no FRAME_STEP of its build, placed by the function it patches (MATCH_FRAME_STEP),
@@ -350,6 +564,8 @@ pub fn locate(rw: &mut Rw) -> Res<()> {
         };
         rw.stub_match = locate_stub(rw, rules, ports)?;
     }
+    // the shared (engine-wide) matched stubs of this module, located from the same image
+    rw.shared_stub_matches = locate_shared(rw)?;
     Ok(())
 }
 
@@ -358,16 +574,16 @@ pub fn has_frame_step(rw: &Rw) -> bool {
     patches::frame_step_profile(&rw.build_id).is_some() || rw.fs_match.is_some()
 }
 
-/// A chosen stub set: (function, base, other labels, found range, suffix).
+/// A chosen stub set: (function, base, other labels, found, suffix).
 type StubChoice = (
     StubFn,
     i64,
     Vec<(&'static str, Option<i64>)>,
-    Option<(i64, i64)>,
+    Option<Found>,
     &'static str,
 );
 
-/// The frame step stubs and the build's stubs, in that order
+/// The frame step stubs, the build's stubs and the shared matched stubs, in that order
 pub fn emit(rw: &mut Rw) -> Res<()> {
     if rw.name == "main" && has_frame_step(rw) {
         // the build's stubs (FRAME_STEP of its patches.py), or those placed by their function (MATCH_FRAME_STEP: ctx.base is its start)
@@ -376,7 +592,7 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
                 m.stub,
                 m.start,
                 m.others.clone(),
-                m.found,
+                m.found.clone(),
                 " [function match]",
             ),
             None => {
@@ -390,7 +606,7 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
         rw.fs_state_off = rw.key_page_off + 0x4000;
         if rw.far {
             // the loader supplies zero-filled BSS/key pages for a front patch area: reserve the frame state after the key page there too
-            rw.image_size = rw.fs_state_off + 0x4000;
+            rw.image_size = rw.image_size.max(rw.fs_state_off + 0x4000);
         }
         let st = rw.fs_state_off;
         let tail_zero = rw
@@ -409,18 +625,31 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
             base,
             render_scale: 0,
             step_max: 0,
+            no_step: false,
             capabilities: Vec::new(),
             fps_ready: false,
+            unity_qs: None,
             others,
             found,
             suffix,
             stat: "frame_step",
         };
         f(&mut ctx)?;
-        let (rs, sm, caps) = (ctx.render_scale, ctx.step_max, ctx.capabilities);
-        rw.render_scale = rs;
-        rw.step_max = sm;
-        rw.fs_capabilities = caps;
+        let (rs, sm, ns, caps) = (
+            ctx.render_scale,
+            ctx.step_max,
+            ctx.no_step,
+            ctx.capabilities,
+        );
+        if rw.stats.iter().any(|(k, n)| *k == "frame_step" && *n > 0) {
+            rw.render_scale = rs;
+            rw.step_max = sm;
+            rw.no_step = ns;
+            rw.fs_capabilities = caps;
+        } else {
+            // an all-or-nothing matched stub left everything out (a missing other): publish no state page, or the host would present at fps_target without stubs
+            rw.fs_state_off = 0;
+        }
     }
     let registered = patches::stubs_profile(&rw.build_id);
     if registered.is_some() || rw.stub_match.is_some() {
@@ -429,7 +658,7 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
                 m.stub,
                 m.start,
                 m.others.clone(),
-                m.found,
+                m.found.clone(),
                 " [function match]",
             ),
             None => {
@@ -440,14 +669,17 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
             }
         };
         rw.use_area(0);
+        let unity_qs = stub_unity_qs(rw);
         let mut ctx = StubCtx {
             rw,
             state: 0,
             base,
             render_scale: 0,
             step_max: 0,
+            no_step: false,
             capabilities: Vec::new(),
             fps_ready: false,
+            unity_qs,
             others,
             found,
             suffix,
@@ -457,6 +689,28 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
         if ctx.fps_ready {
             rw.native_fps_blocked = false;
         }
+    }
+    // the shared (engine-wide) matched stubs: placed by their function, ctx.base its start
+    let shared = std::mem::take(&mut rw.shared_stub_matches);
+    for m in shared {
+        rw.use_area(m.start);
+        let unity_qs = stub_unity_qs(rw);
+        let mut ctx = StubCtx {
+            rw,
+            state: 0,
+            base: m.start,
+            render_scale: 0,
+            step_max: 0,
+            no_step: false,
+            capabilities: Vec::new(),
+            fps_ready: false,
+            unity_qs,
+            others: m.others,
+            found: m.found,
+            suffix: " [function match]",
+            stat: "stub",
+        };
+        (m.stub)(&mut ctx)?;
     }
     Ok(())
 }

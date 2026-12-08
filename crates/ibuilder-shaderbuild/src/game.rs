@@ -1,5 +1,5 @@
 //! The game profile folder the build reads (`dm/games/<id>/`: `game.tsv` and the shader tables) and what `dmsh_build.py` / `dmsh_chain.py` derive from it:
-//! the shader map (`loc`, `MAP_ROWS`, `MAP_CONFLICT_ROWS`), the answer table (`dmsh_facts.load`), the pair tables (`load_pairs`), `bf_want` / `dual_want`,
+//! the shader map (`loc`, `MAP_ROWS`, `MAP_CONFLICT_ROWS`), the answer table (`dmsh_facts.load`), the pair tables (`load_pairs`), `bf_want`,
 //! `profile_rows` and the digest of the profile's inputs (`dmsh_chain.inputs`) that stamps a finished library (`inputs.tsv`).
 //!
 //! Text decoding: the Python reads these files as UTF-8 text with universal newlines (`splitlines`); the tables are ASCII (keys, hex, JSON written with
@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 pub const STAMP: &str = "inputs.tsv";
-/// `dmsh_chain.INPUT_TABLES`: the profile's tables the library's digest covers, in this order
+/// `dmsh_chain.INPUT_TABLES`: the profile's tables the library's digest covers, in this order (nxnative 34a7b06: `geo_pairs.tsv` where `dual_want.tsv` was, c25a8670 / 610baa4d)
 pub const INPUT_TABLES: [&str; 8] = [
     "shader_facts.tsv",
     "shader_map.tsv",
@@ -18,7 +18,7 @@ pub const INPUT_TABLES: [&str; 8] = [
     "pso_pairs.tsv",
     "bf_want.tsv",
     "geo_mesh.tsv",
-    "dual_want.tsv",
+    "geo_pairs.tsv",
 ];
 
 pub fn io_err(what: &str, p: &Path, e: std::io::Error) -> String {
@@ -116,7 +116,7 @@ impl Game {
             }
             h.update([0u8]);
         }
-        let rec = table_pairs(&self.table("pso_manifest.tsv"), Some('G'));
+        let rec = table_pairs(&self.manifest_path(), Some('G'));
         if !rec.is_empty() {
             h.update(b"game/pso_manifest.tsv G\0");
             // `''.join(f'{v}\t{k}\n' for v, k in sorted(rec))`: the set's (vertex, geometry) tuples in sorted order (a BTreeSet iterates sorted)
@@ -129,9 +129,36 @@ impl Game {
         d.iter().take(6).map(|b| format!("{b:02x}")).collect()
     }
 
-    /// `dmsh_chain.mesh_pairs`: the vertex / geometry pairs that get a mesh library (`dmsh_mesh.py`): the pipeline record's `G` rows and `geo_mesh.tsv`
-    pub fn mesh_pairs(&self) -> BTreeSet<(String, String)> {
-        let mut s = table_pairs(&self.table("pso_manifest.tsv"), Some('G'));
+    /// `dmsh_chain.mesh_pairs(g, package)` (nxnative 34a7b06, 610baa4d): the vertex / geometry pairs that may get a mesh library: every pair of a shader variation, which the split
+    /// writes (`geo_pairs.tsv`: the profile's, else the split's copy beside the package folder), and the asked pairs (`asked_mesh_pairs`)
+    pub fn mesh_pairs(&self, package: Option<&Path>) -> BTreeSet<(String, String)> {
+        let mut geo = self.table("geo_pairs.tsv");
+        if !geo.exists()
+            && let Some(p) = package
+        {
+            // `Path(package).resolve().with_name('geo_pairs.tsv')`
+            let r = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            geo = r.with_file_name("geo_pairs.tsv");
+        }
+        let mut s = self.asked_mesh_pairs();
+        s.extend(table_pairs(&geo, None));
+        s
+    }
+
+    /// `dmsh_chain.manifest_path` (nxnative 2b67b381): the pipeline record, `pso_manifest.tsv.gz` when the profile has it, else `pso_manifest.tsv` (the digest still names it
+    /// `game/pso_manifest.tsv G`)
+    pub fn manifest_path(&self) -> PathBuf {
+        let gz = self.table("pso_manifest.tsv.gz");
+        if gz.exists() {
+            gz
+        } else {
+            self.table("pso_manifest.tsv")
+        }
+    }
+
+    /// `dmsh_chain.asked_mesh_pairs`: the pairs drawn (the pipeline record's `G` rows) or named by hand (`geo_mesh.tsv`): those whose mesh library failing is a red line
+    pub fn asked_mesh_pairs(&self) -> BTreeSet<(String, String)> {
+        let mut s = table_pairs(&self.manifest_path(), Some('G'));
         s.extend(table_pairs(&self.table("geo_mesh.tsv"), None));
         s
     }
@@ -157,11 +184,33 @@ pub fn parse_int0(t: &str) -> Option<i64> {
     Some(if neg { -v } else { v })
 }
 
+/// A game table's bytes, decompressed when they start with the gzip magic (every member, as Python's `gzip.decompress`): `pso_manifest.tsv.gz`, the only form v1.5.3 ships of
+/// most games' pipeline record. `None`: missing, unreadable, or a gzip stream that does not decode.
+pub fn read_table(p: &Path) -> Option<Vec<u8>> {
+    let raw = std::fs::read(p).ok()?;
+    if !raw.starts_with(&[0x1f, 0x8b]) {
+        return Some(raw);
+    }
+    use std::io::Read;
+    let mut d = Vec::new();
+    flate2::read::MultiGzDecoder::new(&raw[..])
+        .read_to_end(&mut d)
+        .ok()?;
+    Some(d)
+}
+
 /// `dmsh_chain.table_pairs`: `{(vertex key, geometry key)}` of `geo_mesh.tsv` (kind `None`: whitespace separated, `#` comments) or the `G` rows of a pipeline record
-/// (kind `Some('G')`: tab separated, first column the row kind); a missing table has none. Keys are cut to 16 characters.
+/// (kind `Some('G')`: tab separated, first column the row kind); a missing table has none. Keys are cut to 16 characters. nxnative 2b67b381: a table whose bytes start with the
+/// gzip magic is decompressed first (`gzip.decompress(raw) if raw.startswith(b'\x1f\x8b') else raw`; every member, as `gzip.decompress`). A table that does not decode (the
+/// Python raises) has none here, as an unreadable one already had.
 pub fn table_pairs(p: &Path, kind: Option<char>) -> BTreeSet<(String, String)> {
     let mut out = BTreeSet::new();
-    let Ok(text) = read_text(p) else { return out };
+    let Some(raw) = read_table(p) else {
+        return out;
+    };
+    let Ok(text) = String::from_utf8(raw) else {
+        return out;
+    };
     for ln in text.lines() {
         let c: Vec<&str> = if let Some(k) = kind {
             let c: Vec<&str> = ln.split('\t').collect();
@@ -189,6 +238,10 @@ pub fn table_pairs(p: &Path, kind: Option<char>) -> BTreeSet<(String, String)> {
 pub struct ShaderMap {
     /// key -> (package file name, index): first row of a key wins
     pub loc: HashMap<String, (String, i64)>,
+    /// key -> stage column (column 2, e.g. ps, vs, cs, ms, ts)
+    pub stage_of: HashMap<String, String>,
+    /// key -> source column (column 4, e.g. /Effect/...)
+    pub source_of: HashMap<String, String>,
     /// key -> the map's `pc` column (column 4), conflicts applied
     pub pc_of: HashMap<String, String>,
     /// key -> the raw map row, newline included (`MAP_ROWS`): what the shader's cache key covers
@@ -206,7 +259,7 @@ impl ShaderMap {
         let mut conf_path = map.as_os_str().to_owned();
         conf_path.push(".conflicts.tsv");
         let conf_path = PathBuf::from(conf_path);
-        // the Python opens the conflicts table unconditionally (a profile without one is a crash there); a missing one is read as an empty one here, which is what an empty table gives it
+        // nxnative 2b67b381: `if os.path.isfile(MAP + '.conflicts.tsv')`: a profile without the conflicts table has no conflict rows (dmsh_live.py no longer writes an empty one)
         let conf = match std::fs::read(&conf_path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -236,6 +289,12 @@ impl ShaderMap {
             let c: Vec<&str> = ln.split('\t').collect();
             if c.len() > 4 && c[0].ends_with(".bin") {
                 m.pc_of
+                    .entry(c[3].to_string())
+                    .or_insert_with(|| c[4].to_string());
+                m.stage_of
+                    .entry(c[3].to_string())
+                    .or_insert_with(|| c[2].to_ascii_lowercase());
+                m.source_of
                     .entry(c[3].to_string())
                     .or_insert_with(|| c[4].to_string());
                 if matches!(c[2], "rt" | "raytracing") {
@@ -299,14 +358,15 @@ pub fn load_pairs(
     let mut pairs: HashMap<String, BTreeSet<String>> = HashMap::new();
     for table in ["shader_pairs.tsv", "pso_pairs.tsv"] {
         let mut path = game.table(table);
-        if table == "pso_pairs.tsv" && !path.is_file() {
-            // the split's copy for profiles predating this table: beside the package folder
+        // nxnative 2b67b381: either table missing from the profile is taken from the split's copy beside the package folder (it was pso_pairs.tsv only), and skipped when
+        // that is missing too (shader_pairs.tsv was opened unconditionally)
+        if !path.is_file() {
             path = package_dir
                 .parent()
                 .map(|d| d.join(table))
                 .unwrap_or_default();
         }
-        if table == "pso_pairs.tsv" && !path.is_file() {
+        if !path.is_file() {
             continue;
         }
         let text = read_text(&path)?;
@@ -334,7 +394,7 @@ pub fn load_pairs(
     Ok(pairs)
 }
 
-/// `BF_WANT` (bf_want.tsv: one key a line) and `DUAL_WANT` (dual_want.tsv: the first word of a line)
+/// `BF_WANT` (bf_want.tsv: one key a line; `first_word`: the first word of a line, as the gone `DUAL_WANT` read dual_want.tsv)
 pub fn load_key_set(p: &Path, first_word: bool) -> BTreeSet<String> {
     let mut s = BTreeSet::new();
     if let Ok(t) = read_text(p) {

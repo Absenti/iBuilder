@@ -1,0 +1,127 @@
+//! What the exporter needs to know about a Mach-O file: is it one it must sign, and which entitlements does its
+//! current signature carry.
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Not a Mach-O (or too short to be one).
+    No,
+    /// A thin 64-bit little-endian Mach-O (`MH_EXECUTE`, `MH_DYLIB`, `MH_BUNDLE`): what ibuilder-sign signs.
+    Thin64 { filetype: u32 },
+    /// A universal binary or a 32-bit image: the exporter refuses to ship one it cannot sign.
+    Other,
+}
+
+pub fn kind(path: &Path) -> io::Result<Kind> {
+    let mut f = File::open(path)?;
+    let mut h = [0u8; 16];
+    let n = f.read(&mut h)?;
+    if n < 16 {
+        return Ok(Kind::No);
+    }
+    let magic = u32::from_le_bytes(h[0..4].try_into().unwrap());
+    Ok(match magic {
+        0xFEED_FACF => {
+            let ft = u32::from_le_bytes(h[12..16].try_into().unwrap());
+            if matches!(ft, 2 | 6 | 8) {
+                Kind::Thin64 { filetype: ft }
+            } else {
+                Kind::No
+            }
+        }
+        0xBEBA_FECA | 0xCAFE_BABE | 0xFEED_FACE | 0xCEFA_EDFE | 0xBFBA_FECA | 0xCAFE_BABF => {
+            Kind::Other
+        }
+        _ => Kind::No,
+    })
+}
+
+/// `(offset, length)` of the arm64 slice of a universal (fat) Mach-O, or `None` when the file is not one, has no arm64 slice, or the slice
+/// is not a thin 64-bit Mach-O. Big-endian header: `0xCAFEBABE`, the count, then 20 bytes per slice (cpu type, subtype, offset, size, align).
+pub fn arm64_slice(path: &Path) -> Option<(u64, u64)> {
+    const CPU_ARM64: u32 = 0x0100_000C;
+    let f = File::open(path).ok()?;
+    let md = f.metadata().ok()?;
+    let mut h = [0u8; 8];
+    f.read_exact_at(&mut h, 0).ok()?;
+    if u32::from_be_bytes(h[0..4].try_into().ok()?) != 0xCAFE_BABE {
+        return None;
+    }
+    let n = u32::from_be_bytes(h[4..8].try_into().ok()?) as usize;
+    if n == 0 || n > 16 {
+        return None;
+    }
+    for i in 0..n {
+        let mut a = [0u8; 20];
+        f.read_exact_at(&mut a, 8 + 20 * i as u64).ok()?;
+        let be = |o: usize| u32::from_be_bytes(a[o..o + 4].try_into().unwrap());
+        if be(0) == CPU_ARM64 {
+            let (off, len) = (be(8) as u64, be(12) as u64);
+            if off.checked_add(len)? > md.len() {
+                return None;
+            }
+            let mut m = [0u8; 4];
+            f.read_exact_at(&mut m, off).ok()?;
+            return (u32::from_le_bytes(m) == 0xFEED_FACF).then_some((off, len));
+        }
+    }
+    None
+}
+
+/// The XML entitlements of the signature a thin Mach-O carries now (`None`: unsigned, or no entitlements blob).
+pub fn entitlements_of(path: &Path) -> Option<Vec<u8>> {
+    let f = File::open(path).ok()?;
+    let mut h = [0u8; 32];
+    f.read_exact_at(&mut h, 0).ok()?;
+    if u32::from_le_bytes(h[0..4].try_into().ok()?) != 0xFEED_FACF {
+        return None;
+    }
+    let ncmds = u32::from_le_bytes(h[16..20].try_into().ok()?) as usize;
+    let sizeofcmds = u32::from_le_bytes(h[20..24].try_into().ok()?) as usize;
+    if sizeofcmds > 8 << 20 {
+        return None;
+    }
+    let mut cmds = vec![0u8; sizeofcmds];
+    f.read_exact_at(&mut cmds, 32).ok()?;
+    let mut off = 0usize;
+    let (mut dataoff, mut datasize) = (0u64, 0u64);
+    for _ in 0..ncmds {
+        let cmd = u32::from_le_bytes(cmds.get(off..off + 4)?.try_into().ok()?);
+        let size = u32::from_le_bytes(cmds.get(off + 4..off + 8)?.try_into().ok()?) as usize;
+        if size < 8 {
+            return None;
+        }
+        if cmd == 0x1D {
+            dataoff = u32::from_le_bytes(cmds.get(off + 8..off + 12)?.try_into().ok()?) as u64;
+            datasize = u32::from_le_bytes(cmds.get(off + 12..off + 16)?.try_into().ok()?) as u64;
+        }
+        off += size;
+    }
+    if !(20..=64 << 20).contains(&datasize) {
+        return None;
+    }
+    let mut blob = vec![0u8; datasize as usize];
+    f.read_exact_at(&mut blob, dataoff).ok()?;
+    let be = |o: usize| {
+        blob.get(o..o + 4)
+            .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+    };
+    if be(0)? != 0xFADE_0CC0 {
+        return None;
+    }
+    let count = be(8)? as usize;
+    for i in 0..count.min(16) {
+        if be(12 + 8 * i)? == 5 {
+            let at = be(16 + 8 * i)? as usize;
+            if be(at)? != 0xFADE_7171 {
+                return None;
+            }
+            let len = be(at + 4)? as usize;
+            return blob.get(at + 8..at + len).map(<[u8]>::to_vec);
+        }
+    }
+    None
+}

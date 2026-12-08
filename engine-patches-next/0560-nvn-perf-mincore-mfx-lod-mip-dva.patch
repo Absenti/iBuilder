@@ -1,0 +1,266 @@
+# nvn/host: skip mincore() scan when ample disk is free, encode MetalFX upscaler before compiling replaced compute PSO, reserve DVA slots for compute/mesh, add DM_NVN_LOD_BIAS and DM_NVN_TEX_MIP_SKIP=3
+
+diff --git a/dm/gfx/nvn/nvn_aniso.h b/dm/gfx/nvn/nvn_aniso.h
+index 9ab8a1a..191eb23 100644
+--- a/dm/gfx/nvn/nvn_aniso.h
++++ b/dm/gfx/nvn/nvn_aniso.h
+@@ -10,6 +10,7 @@
+ // blue channel, so the coordinate jumps by a tile (16 texels) between neighbouring pixels, and at 8x or 16x the Apple GPU took taps across
+ // neighbouring tiles. Stray's shaded areas turned red (Apple M4, DM_NVN_ANISO=16: the final picture's red rose 13 / 255 on average; 4x stayed clean).
+ #pragma once
++#include <math.h>
+ #include <stdlib.h>
+ 
+ // minf: NVN minification filter (0 nearest, 1 linear, 2 / 3 nearest / linear with nearest mip, 4 / 5 with linear mips); magf: 0 nearest, 1 linear
+@@ -30,3 +31,20 @@ static inline int nvn_aniso_env(const char *e) {
+     if (!end || *end != '\0' || v < 2 || v > 16) return 0;
+     return (int)v;
+ }
++
++
++// DM_NVN_LOD_BIAS=<0..4>: additive mip LOD bias for surface texture samplers (lighter textures and less GPU bandwidth).
++static inline float nvn_lod_bias_env(const char *e) {
++    if (!e || !*e) return 0.0f;
++    char *end = NULL;
++    float v = strtof(e, &end);
++    if (!end || *end != '\0' || !isfinite(v) || v < 0.0f || v > 4.0f) return 0.0f;
++    return v;
++}
++
++static inline float nvn_lod_bias_apply(int minf, int magf, int cmp_mode, int reduction, float lod_min, float lod_max, float base_bias, float extra_bias) {
++    float lo = lod_min < 0.0f ? 0.0f : lod_min;
++    if (extra_bias <= 0.0f || magf == 0 || !(minf == 3 || minf == 5) || cmp_mode || reduction || lod_max <= lo) return base_bias;
++    float b = base_bias + extra_bias;
++    return b < -16.0f ? -16.0f : b > 15.99f ? 15.99f : b;
++}
+diff --git a/dm/gfx/nvn/nvn_mip_skip.h b/dm/gfx/nvn/nvn_mip_skip.h
+index c636fba..dd3dd44 100644
+--- a/dm/gfx/nvn/nvn_mip_skip.h
++++ b/dm/gfx/nvn/nvn_mip_skip.h
+@@ -34,7 +34,7 @@ static inline unsigned nvn_mip_skip_parse(const char *s) {
+     char *end = NULL;
+     long v = strtol(s, &end, 10);
+     if (end == s || v <= 0) return 0;
+-    return v >= 2 ? 2u : 1u;
++    return v >= 3 ? 3u : (unsigned)v;
+ }
+ 
+ static inline unsigned nvn_mip_skip_mode(void) {
+@@ -68,15 +68,18 @@ static inline unsigned nvn_mip_skip_calc(const nvn_mip_skip_desc *d, unsigned re
+     if (d->samples > 1 || d->block_w < 2 || d->block_h < 2) return 0;
+     uint32_t lo = d->width < d->height ? d->width : d->height;
+     uint32_t hi = d->width < d->height ? d->height : d->width;
+-    if (hi < 512u || lo < 256u) return 0;
++    uint32_t min_hi = req_skip >= 3u ? 256u : 512u;
++    uint32_t min_lo = req_skip >= 3u ? 128u : 256u;
++    uint32_t min_dim = req_skip >= 3u ? 64u : 128u;
++    if (hi < min_hi || lo < min_lo) return 0;
+     uint32_t levels = nvn_mip_skip_fit_levels(d->width, d->height, d->levels);
+     if (levels < 3u) return 0;
+-    unsigned max_try = req_skip > 2u ? 2u : req_skip;
++    unsigned max_try = req_skip >= 3u ? 3u : req_skip;
+     for (unsigned s = max_try; s >= 1u; s--) {
+         if (levels < s + 2u) continue;
+         uint32_t nw = d->width >> s;
+         uint32_t nh = d->height >> s;
+-        if (nw < 128u || nh < 128u) continue;
++        if (nw < min_dim || nh < min_dim) continue;
+         if ((nw % d->block_w) != 0u || (nh % d->block_h) != 0u) continue;
+         return s;
+     }
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index f154de8..7212ad9 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -215,7 +215,7 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+ //    DVA_FAIL_SESSIONS such runs in a row the next start begins with an empty archive;
+ //  * L1: DM_PSO_ARCHIVE_MB and DM_PSO_ARCHIVE_SECS (1..86400) are bounded, so no shift or multiplication overflows.
+ enum { DVA_LOOKUP_WAIT_US = 30000, DVA_ADD_GAP_US = 1000, DVA_BG_FIRST_ADD_MS = 500, DVA_FAIL_SESSIONS = 2, DVA_MB_DEFAULT = 24, DVA_COUNT_DEFAULT = 400, DVA_GUARD_MB_DEFAULT = 150 };
+-static uint64_t g_dva_count_cap, g_dva_guard;   // DM_PSO_ARCHIVE_COUNT (pipelines), DM_PSO_ARCHIVE_GUARD_MB (bytes; 0: no guard)
++static uint64_t g_dva_count_cap, g_dva_guard, g_dva_reserve;   // DM_PSO_ARCHIVE_COUNT, DM_PSO_ARCHIVE_GUARD_MB, DM_PSO_ARCHIVE_RESERVE (compute/mesh slots)
+ static _Atomic uint64_t g_dva_count, g_dva_since_write;   // pipelines in the archive (the file's, from its .hdr, + those added in this run); added since the last good write
+ static _Atomic int g_dva_writing;   // dva_write holds or wants g_dva_rw: a lookup misses at once
+ static _Atomic int g_dva_ending, g_dva_saving;
+@@ -312,6 +312,7 @@ static int dva_on(void) {
+                 g_dva_secs = dva_env_u("DM_PSO_ARCHIVE_SECS", 60, 1, 86400);
+                 g_dva_count_cap = dva_env_u("DM_PSO_ARCHIVE_COUNT", DVA_COUNT_DEFAULT, 1, 100000);
+                 g_dva_guard = dva_env_u("DM_PSO_ARCHIVE_GUARD_MB", DVA_GUARD_MB_DEFAULT, 0, 65536) << 20;
++                g_dva_reserve = dva_env_u("DM_PSO_ARCHIVE_RESERVE", g_dva_count_cap >= 200 ? 96 : 0, 0, g_dva_count_cap / 2);
+                 NSMutableString *gpu = [NSMutableString string];
+                 NSString *an = nil; if (@available(iOS 14.0, macOS 11.0, *)) an = g_dev.architecture.name;
+                 NSString *w = an ?: g_dev.name; for (NSUInteger i = 0; i < w.length && gpu.length < 24; i++) { unichar c = [w characterAtIndex:i]; if (isalnum(c)) [gpu appendFormat:@"%C", c]; }
+@@ -456,12 +457,17 @@ static void dva_cap_reached(void) {   // g_dva_lk held: nothing more is added, t
+          (unsigned long long)atomic_load(&g_dva_count), (unsigned long long)g_dva_count_cap, atomic_load(&g_dva_size) / 1048576.0, g_dva_cap / 1048576.0);
+ }
+ static int dva_add(NSArray *it) {   // one descriptor into the archive, under the write lock; 1 when added
+-    if (!dva_storable([it[0] intValue], it[1])) return 0;   // draft 0509: queued before the offer checked it
+-    os_unfair_lock_lock(&g_dva_lk); int fits = !g_dva_capped && dva_fits(); if (!fits) dva_cap_reached(); os_unfair_lock_unlock(&g_dva_lk);
+-    if (!fits) return 0;
++    int kind = [it[0] intValue];
++    if (!dva_storable(kind, it[1])) return 0;   // draft 0509: queued before the offer checked it
++    os_unfair_lock_lock(&g_dva_lk);
++    int total_fits = !g_dva_capped && dva_fits();
++    if (!total_fits) dva_cap_reached();
++    int kind_fits = total_fits && (kind != 0 || atomic_load(&g_dva_count) < g_dva_count_cap - g_dva_reserve);
++    os_unfair_lock_unlock(&g_dva_lk);
++    if (!kind_fits) return 0;
+     pthread_rwlock_wrlock(&g_dva_rw);
+     if (DVA_ST() != 1) { pthread_rwlock_unlock(&g_dva_rw); return 0; }
+-    ser_compile_begin(); NSError *err = nil; BOOL ok = NO; int kind = [it[0] intValue];
++    ser_compile_begin(); NSError *err = nil; BOOL ok = NO;
+     @autoreleasepool {
+         if (kind == 0) ok = [g_dva_ar addRenderPipelineFunctionsWithDescriptor:it[1] error:&err];
+         else if (kind == 1) ok = [g_dva_ar addComputePipelineFunctionsWithDescriptor:it[1] error:&err];
+@@ -548,9 +554,30 @@ static void dva_offer(int kind, id d) {
+     if (!dva_storable(kind, d)) return;
+     os_unfair_lock_lock(&g_dva_lk);
+     if (g_dva_capped) { os_unfair_lock_unlock(&g_dva_lk); return; }
+-    if (atomic_load(&g_dva_count) + g_dva_pend.count >= g_dva_count_cap) atomic_fetch_add(&g_dva_dropped, 1);   // no room for it under the count cap
+-    else if (g_dva_pend.count >= DVA_PENDING_MAX) atomic_fetch_add(&g_dva_dropped, 1);
+-    else { [g_dva_pend addObject:@[@(kind), [d copy]]]; dva_schedule(DVA_TICK_MS); }
++    uint64_t cap = kind == 0 ? g_dva_count_cap - g_dva_reserve : g_dva_count_cap;
++    if (atomic_load(&g_dva_count) + g_dva_pend.count >= cap) {
++        if (kind != 0 && g_dva_pend.count && [g_dva_pend.lastObject[0] intValue] == 0) {
++            [g_dva_pend removeLastObject];
++            atomic_fetch_add(&g_dva_dropped, 1);
++            [g_dva_pend insertObject:@[@(kind), [d copy]] atIndex:0];
++            dva_schedule(DVA_TICK_MS);
++        } else {
++            atomic_fetch_add(&g_dva_dropped, 1);   // no room for it under the count cap
++        }
++    } else if (g_dva_pend.count >= DVA_PENDING_MAX) {
++        if (kind != 0 && g_dva_pend.count && [g_dva_pend.lastObject[0] intValue] == 0) {
++            [g_dva_pend removeLastObject];
++            atomic_fetch_add(&g_dva_dropped, 1);
++            [g_dva_pend insertObject:@[@(kind), [d copy]] atIndex:0];
++            dva_schedule(DVA_TICK_MS);
++        } else {
++            atomic_fetch_add(&g_dva_dropped, 1);
++        }
++    } else {
++        if (kind != 0) [g_dva_pend insertObject:@[@(kind), [d copy]] atIndex:0];
++        else [g_dva_pend addObject:@[@(kind), [d copy]]];
++        dva_schedule(DVA_TICK_MS);
++    }
+     os_unfair_lock_unlock(&g_dva_lk);
+ }
+ // mtl_arch_save's part (going to the background, the graceful exit, atexit). Going to the background (wait_ms <= 0, nothing waits for it): inside a background task, what is already
+@@ -13764,7 +13791,14 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
+     d.sAddressMode = wrapm(p.ws); d.tAddressMode = wrapm(p.wt); d.rAddressMode = wrapm(p.wr);
+     float lod_min, lod_max; samp_lod_clamp(p.lod_min, p.lod_max, &lod_min, &lod_max);
+     d.lodMinClamp = lod_min; d.lodMaxClamp = lod_max;
+-    d.lodBias = p.lod_bias < -16 ? -16 : p.lod_bias > 15.99f ? 15.99f : p.lod_bias;   // SetLodBias: Maxwell's sampler bias, Metal 26's range [-16, 15.99]
++    static float g_lod_bias_extra = -1.0f;
++    if (g_lod_bias_extra < 0.0f) {
++        g_lod_bias_extra = nvn_lod_bias_env(getenv("DM_NVN_LOD_BIAS"));
++        if (g_lod_bias_extra > 0.0f) MLOG("DM_NVN_LOD_BIAS: surface samplers add +%.2f mip LOD bias", g_lod_bias_extra);
++    }
++    d.lodBias = nvn_lod_bias_apply(p.minf, p.magf, p.cmp_mode, p.reduction, p.lod_min, p.lod_max,
++                                   p.lod_bias < -16 ? -16 : p.lod_bias > 15.99f ? 15.99f : p.lod_bias,
++                                   g_lod_bias_extra);   // SetLodBias: Maxwell's sampler bias, Metal 26's range [-16, 15.99]
+     if (g_aniso_floor < 0) {
+         g_aniso_floor = nvn_aniso_env(getenv("DM_NVN_ANISO"));
+         if (g_aniso_floor) MLOG("DM_NVN_ANISO: surface samplers filter with anisotropy %d or more", g_aniso_floor);
+@@ -28680,8 +28714,8 @@ static void dispatch_(const p_dispatch *dp) {
+     image_prepare(pr, 0x20);
+     // NDVE needs the prepared bindings and sees the whole sequence even when a translated pipeline is unavailable.
+     if (ndve >= 0 && ndve_engine_dispatch(cs, ndve)) return;
+-    if (!ps && !(ps = dispatch_pso(cs))) return;
+     if (up_mfx_wanted(cs) && !dp->ind && sw_on(g_up_mfx_mode) && up_mfx_encode(cs)) return;   // the game's upscaler, drawn by MetalFX instead (DM_UPSCALER=metalfx, or ab in its DM_AB phases)
++    if (!ps && !(ps = dispatch_pso(cs))) return;
+     // Threadgroup memory past Metal's 32 KB, in a device buffer (dmsh_rewrite.py tg_spill): a slice for every workgroup of the grid. An indirect dispatch's grid is in GPU memory, written earlier
+     // in the frame: the replay waits for the GPU (as an indirect-count multi-draw does, mdi_wait) and reads it. Mario Kart World's spilled dispatches are all direct, of 1 to 3 workgroups
+     uint64_t tg_groups = 0;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 1323a37..86c889d 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1490,3 +1490,10 @@ t_pso_seed_gz: t_pso_seed_gz.m $(MTL_T_DEP)
+ .PHONY: check_t_pso_seed_gz
+ check_t_pso_seed_gz: t_pso_seed_gz
+ 	MTL_DEBUG_LAYER=1 ./t_pso_seed_gz
++
++# engine-patches-next/0560: DM_NVN_LOD_BIAS and DM_NVN_TEX_MIP_SKIP=3
++t_perf_tuning: t_perf_tuning.m ../nvn/nvn_aniso.h ../nvn/nvn_mip_skip.h
++	clang $(CFLAGS) -fobjc-arc -o $@ t_perf_tuning.m
++.PHONY: check_t_perf_tuning
++check_t_perf_tuning: t_perf_tuning
++	./t_perf_tuning
+diff --git a/dm/gfx/tests/t_perf_tuning.m b/dm/gfx/tests/t_perf_tuning.m
+new file mode 100644
+index 0000000..5936e53
+--- /dev/null
++++ b/dm/gfx/tests/t_perf_tuning.m
+@@ -0,0 +1,44 @@
++#include "../nvn/nvn_aniso.h"
++#include "../nvn/nvn_mip_skip.h"
++#include <assert.h>
++#include <math.h>
++#include <stdio.h>
++
++int main(void) {
++    // 1. DM_NVN_LOD_BIAS parsing
++    assert(nvn_lod_bias_env(NULL) == 0.0f);
++    assert(nvn_lod_bias_env("") == 0.0f);
++    assert(nvn_lod_bias_env("abc") == 0.0f);
++    assert(nvn_lod_bias_env("-0.5") == 0.0f);
++    assert(nvn_lod_bias_env("4.5") == 0.0f);
++    assert(nvn_lod_bias_env("nan") == 0.0f);
++    assert(fabsf(nvn_lod_bias_env("1.5") - 1.5f) < 1e-5f);
++
++    // 2. Surface sampler guard (only minf 3/5, magf 1, non-cmp, non-reduction, non-flat LOD)
++    assert(fabsf(nvn_lod_bias_apply(5, 1, 0, 0, 0.0f, 10.0f, 0.0f, 1.5f) - 1.5f) < 1e-5f);
++    assert(fabsf(nvn_lod_bias_apply(3, 1, 0, 0, 0.0f, 10.0f, -0.5f, 1.0f) - 0.5f) < 1e-5f);
++    assert(fabsf(nvn_lod_bias_apply(5, 1, 0, 0, 0.0f, 10.0f, 14.5f, 3.0f) - 15.99f) < 1e-5f);
++    assert(nvn_lod_bias_apply(0, 0, 0, 0, 0.0f, 10.0f, 0.0f, 1.5f) == 0.0f);   // nearest
++    assert(nvn_lod_bias_apply(5, 1, 1, 0, 0.0f, 10.0f, 0.0f, 1.5f) == 0.0f);   // shadow cmp
++    assert(nvn_lod_bias_apply(5, 1, 0, 1, 0.0f, 10.0f, 0.0f, 1.5f) == 0.0f);   // min/max reduction
++    assert(nvn_lod_bias_apply(5, 1, 0, 0, 2.0f, 2.0f, 0.0f, 1.5f) == 0.0f);    // flat LOD
++
++    // 3. DM_NVN_TEX_MIP_SKIP modes 0..3
++    assert(nvn_mip_skip_parse(NULL) == 0u);
++    assert(nvn_mip_skip_parse("1") == 1u);
++    assert(nvn_mip_skip_parse("2") == 2u);
++    assert(nvn_mip_skip_parse("3") == 3u);
++    assert(nvn_mip_skip_parse("9") == 3u);
++
++    nvn_mip_skip_desc d512 = { .width = 512, .height = 512, .levels = 9, .samples = 1, .block_w = 4, .block_h = 4, .has_layout = 1, .has_mem = 1, .is_2d = 1 };
++    assert(nvn_mip_skip_calc(&d512, 1) == 1u);
++    assert(nvn_mip_skip_calc(&d512, 2) == 2u);
++    assert(nvn_mip_skip_calc(&d512, 3) == 3u);   // 512 >> 3 == 64 >= 64, 4x4 aligned
++
++    nvn_mip_skip_desc d256 = { .width = 256, .height = 256, .levels = 8, .samples = 1, .block_w = 4, .block_h = 4, .has_layout = 1, .has_mem = 1, .is_2d = 1 };
++    assert(nvn_mip_skip_calc(&d256, 2) == 0u);   // mode 2 unchanged: hi < 512 -> 0
++    assert(nvn_mip_skip_calc(&d256, 3) == 2u);   // mode 3: 256 >> 2 == 64 >= 64
++
++    puts("t_perf_tuning: PASS");
++    return 0;
++}
+diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
+index 309a8f1..41afab3 100644
+--- a/dm/host/hle_svc.c
++++ b/dm/host/hle_svc.c
+@@ -170,13 +170,18 @@ static void *guest_file_thread(void *arg) {
+     for (unsigned sec = 1; !bg_sleep(1); sec++) {
+         struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st; struct timespec t0, t1;
+         if (sec % 10 == 0) guest_file_sweep();
+-        if (sec % 10 == 1) {   // every 10 s, from the first second (a burst of new dirty pages between two counts is what the margin's other half is for)
+-            clock_gettime(CLOCK_MONOTONIC, &t0);
+-            dirty = vec ? guest_file_dirty(vec, pg) : -1;
+-            clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
++        int fs_ok = !fstatfs(g_gf_tab[0], &fs); double avail = fs_ok ? (double)fs.f_bavail * fs.f_bsize : -1;
++        if (sec % 10 == 1) {   // every 10 s, from the first second; skip the multi-GB mincore() scan when free disk exceeds min_free + g_reserve
++            if (scan || !fs_ok || (g_gf_min_free && avail < (double)g_gf_min_free + (double)g_reserve)) {
++                clock_gettime(CLOCK_MONOTONIC, &t0);
++                dirty = vec ? guest_file_dirty(vec, pg) : -1;
++                clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
++            } else {
++                dirty = 0; count_ms = 0;
++            }
+         }
+         double need = dirty > 0 ? dirty : 0, held = 0;
+-        int fs_ok = !fstatfs(g_gf_tab[0], &fs); double avail = fs_ok ? (double)fs.f_bavail * fs.f_bsize : -1, room = avail - need;
++        double room = avail - need;
+         if (fs_ok && g_gf_min_free && room < (double)g_gf_min_free) {
+             if (imp < 0 || sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
+             if (room < g_gf_min_free / 2.0 || imp - need < (double)g_gf_min_free) {

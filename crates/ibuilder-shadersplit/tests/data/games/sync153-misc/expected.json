@@ -1,0 +1,25 @@
+{
+ "dlc": [],
+ "files": {
+  "pkg/cs_data.bin": "d85ae4837461c4a89aba1f4d3e69ed313ee28f3e027f09a2a484210f95344663",
+  "pkg/cs_main.bin": "5fb91e0227d55eb316c09f462ba98427c4e04f9ece024d1cd9c9ee0cceb3201d",
+  "pkg/ps_data.bin": "8df56dee832044abd05bb8bddbc59fb3ac07287f71ec2335314d924424dab14c",
+  "pkg/ps_main.bin": "7605c6b0a51bb2a17d67b26935b27bbc862089ef432908a39cd71d6981ad093e",
+  "pkg/vs_data.bin": "d3de8dfad3b226719c41c6dbb3540b46f4985ea6ffab06748b761e02b161c780",
+  "pkg/vs_main.bin": "5c20645e5926f7041e8eeb5c6ba20a34c4eeb7648cac3c269473486210e351c2",
+  "tables/geo_pairs.tsv": "b4989992f12bee31a87641cb7a67c9b8797eac2416099e04537fed339ccdb5ff",
+  "tables/mesh_pairs.tsv": "83289a9d391fc2b28868ab508dd2a0349a3a4a3243df99d9f4c522d4b4159598",
+  "tables/pso_pairs.tsv": "f7ff7877621c87f2aad2cfbdd8d307f55c6b02161dd3e80adb19a3eb2f668d57",
+  "tables/shader_facts.tsv": "f31b169baac4dc9bd3ab420fc23754f4b90de37403b466b21e6559a18736ab8b",
+  "tables/shader_map.tsv": "c4577ff78d4862577fdb0d3b00d166fb2f454f4aa1862e0d3d55588d1964a06e",
+  "tables/shader_pairs.tsv": "f972a91a2249693c4b1f85938d58b9445412047b5c7edc634617fb12babdcab5"
+ },
+ "log": [
+  "[RED] /Data/agl/default.sharcfb2 BAHS code region out of bounds (its shaders are left out)",
+  "[RED] 1 file(s) could not be read, their shaders are left out (first: /Data/agl/default.sharcfb2 BAHS code region out of bounds)",
+  "single-stage programs: 1 vertex shaders are paired with a cover of 1 pixel shader(s) (01740823f6c53cb6)",
+  "shaders: 18 (compute 4, pixel 7, vertex 7); sources data 15, main 3; compute shader answers 4 rows; variation pairs 5 (+ 1 cover)"
+ ],
+ "shaders": 18,
+ "updates": []
+}

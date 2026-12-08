@@ -262,3 +262,250 @@ pub fn find(
         ),
     )
 }
+
+/// `_sites(img, pattern, end)`: the word-aligned starts of `pattern` (overlapping ones included) inside `img[:end]`
+fn sites(img: &[u8], pattern: &[u8], end: i64) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut at = super::find(img, pattern, 0, end);
+    while let Some(a) = at {
+        if a % 4 == 0 {
+            out.push(a as i64);
+        }
+        at = super::find(img, pattern, a as i64 + 1, end);
+    }
+    out
+}
+
+fn pack(ws: &[u32]) -> Vec<u8> {
+    ws.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// (pointer slot, field, reason): (None, None, "") when this is not RE Engine's via.Application, a "[RED] " reason
+/// when more than one MaxFps qualifies
+pub fn find_re_engine(
+    img: &[u8],
+    text_end: i64,
+    data_off: i64,
+) -> (Option<i64>, Option<i64>, String) {
+    let has = |n: &[u8]| memchr::memmem::find(img, n).is_some();
+    if !(has(b"via.Application\0") && has(b"get_MaxFps\0") && has(b"set_MaxFps\0")) {
+        return (None, None, String::new());
+    }
+    // The reviewed GameThread loop compares elapsed frame units with base / MaxFps.
+    // Its fixed-step branch divides the same fields. The two paths supply the
+    // step without changing the base rate, which the game uses as a time unit.
+    let wait = pack(&[0x1e2119af, 0xbd041e60, 0x1e2021e0]); // fdiv s15,s13,s1; str s0,[x19,#0x41c]; fcmp s15,s0
+    let fixed = pack(&[0xf9000bf9, 0x1e2019a1]); // str x25,[sp,#0x10]; fdiv s1,s13,s0
+    // a module whose FDEs cannot be read raises in the Python (and is refused by the rewrite's own reading of them)
+    let ranges = crate::fde::fde_ranges(img).unwrap_or_default();
+    let mut fields: Vec<i64> = Vec::new();
+    for at in sites(img, &wait, text_end) {
+        // bisect.bisect_right(starts, at) - 1
+        let i = ranges.partition_point(|r| r.0 <= at);
+        if i == 0 {
+            continue;
+        }
+        let (start, end) = ranges[i - 1];
+        if at - 4 < start || at + wait.len() as i64 > end {
+            continue;
+        }
+        let cap = word(img, at - 4);
+        if cap & 0xffc003ff != 0xbd400261 {
+            continue; // ldr s1,[x19,#MaxFps]
+        }
+        let limit = ((cap >> 10) & 0xfff) as i64 * 4;
+        if limit < 4 {
+            continue;
+        }
+        let base = pack(&[((cap & 0x003ffc00) - 0x400) | 0xbd40026d]); // ldr s13,[x19,#BaseFps]
+        let mut same_limit = pack(&[cap - 1]); // ldr s0,[x19,#MaxFps]
+        same_limit.extend_from_slice(&fixed);
+        if super::find(img, &base, start, at - 4).is_some()
+            && super::find(img, &same_limit, at + wait.len() as i64, end).is_some()
+            && !fields.contains(&limit)
+        {
+            fields.push(limit);
+        }
+    }
+    if fields.is_empty() {
+        return (None, None, String::new());
+    }
+
+    // Four neighboring accessors get/set the base and get/set MaxFps through
+    // the same singleton. Their GOT relocations yield the pointer slot.
+    let rel = got_values(img);
+    let mut candidates: Vec<(i64, i64)> = Vec::new();
+    for &limit in &fields {
+        let base = limit - 4;
+        let getter = pack(&[0xf9400108, 0xbd400100 | (base as u32) << 8, 0xd65f03c0]);
+        for at in sites(img, &getter, text_end) {
+            let first = at - 8;
+            if first < 0 || first + 80 > text_end {
+                continue;
+            }
+            let mut slots: Vec<Option<i64>> = Vec::new();
+            let mut whole = true;
+            for (j, field) in [base, base, limit, limit].into_iter().enumerate() {
+                let pc = first + j as i64 * 20;
+                let (page, got, obj, access, ret) = (
+                    word(img, pc),
+                    word(img, pc + 4),
+                    word(img, pc + 8),
+                    word(img, pc + 12),
+                    word(img, pc + 16),
+                );
+                let op: u32 = if j % 2 == 0 { 0xbd400100 } else { 0xbd000100 };
+                if page & 0x9f00001f != 0x90000008
+                    || got & 0xffc003ff != 0xf9400108
+                    || obj != 0xf9400108
+                    || access != op | (field as u32) << 8
+                    || ret != 0xd65f03c0
+                {
+                    whole = false;
+                    break;
+                }
+                let s = rel.get(adrp_page(page, pc) + ((got >> 10) & 0xfff) as i64 * 8);
+                if !slots.contains(&s) {
+                    slots.push(s);
+                }
+            }
+            if !whole || slots.len() != 1 {
+                continue;
+            }
+            if let Some(ptr) = slots[0]
+                && data_off <= ptr
+                && ptr % 8 == 0
+                && !candidates.contains(&(ptr, limit))
+            {
+                candidates.push((ptr, limit));
+            }
+        }
+    }
+    if candidates.len() > 1 {
+        return (
+            None,
+            None,
+            "[RED] multiple via.Application MaxFps candidates".into(),
+        );
+    }
+    let Some(&(ptr, field)) = candidates.first() else {
+        return (None, None, String::new());
+    };
+    (
+        Some(ptr),
+        Some(field),
+        format!("RE Engine MaxFps at [{ptr:#x}]+{field:#x}"),
+    )
+}
+
+/// (settings pointer, field, reason) of Hedgehog Engine 2's frame clock: (None, None, "") when there is none, a
+/// "[RED] " reason when more than one qualifies
+pub fn find_hedgehog_engine(
+    img: &[u8],
+    text_end: i64,
+    data_off: i64,
+    data_end: i64,
+) -> (Option<i64>, Option<i64>, String) {
+    let mut gl = Globals::new(img);
+    // The frame-clock reset copies its mode and FPS from the settings object, then starts a new timing sample.
+    let resets: [(Vec<u8>, u32, u32, u32); 2] = [
+        (
+            pack(&[0x39407008, 0x39004268, 0xb9401808]),
+            19,
+            0xb9000268,
+            0xb9014668,
+        ), // copy FPS bits through w8
+        (
+            pack(&[0x39407268, 0x39004288, 0xbd401a60]),
+            20,
+            0xbd000280,
+            0xbd014680,
+        ), // copy FPS through s0
+    ];
+    let mut settings: Vec<(i64, i64)> = Vec::new();
+    for (reset, base, store_fps, store_sample) in &resets {
+        for at in sites(img, reset, text_end) {
+            let store = at + reset.len() as i64;
+            if store + 8 > text_end {
+                continue;
+            }
+            let (rate, measured) = (word(img, store), word(img, store + 4));
+            if rate & 0xffc003ff != *store_fps || measured != *store_sample {
+                continue;
+            }
+            if let Some(ptr) = gl.global_of(store, *base)
+                && data_off <= ptr
+                && ptr <= data_end - 8
+                && ptr % 8 == 0
+            {
+                let k = (ptr, ((rate >> 10) & 0xfff) as i64 * 4);
+                if !settings.contains(&k) {
+                    settings.push(k);
+                }
+            }
+        }
+    }
+    // Dynamic resolution uses 1000 * (1 / FPS) from the same clock. The scheduler uses 1 / FPS for its wait and simulation step.
+    // The compiler schedules the reciprocal, multiply and zero comparison differently in the two observed forms.
+    let budgets = [
+        pack(&[
+            0x1e2e1002, 0x1e231844, 0x52a88f48, 0x1e270105, 0x528aaac8, 0x72a830a8, 0x1e250884,
+            0x1e202068,
+        ]),
+        pack(&[
+            0x52a88f48, 0x1e270105, 0x528aaac8, 0x72a830a8, 0x1e231844, 0x1e202068, 0x1e270103,
+            0x1e250884, 0x1e23cc83,
+        ]),
+    ];
+    let mut candidates: Vec<(i64, i64)> = Vec::new();
+    if !settings.is_empty() {
+        for budget in &budgets {
+            for at in sites(img, budget, text_end) {
+                let load_at = at - 4;
+                if load_at < 0 {
+                    continue;
+                }
+                let load = word(img, load_at);
+                if load & 0xffc003ff != 0xbd400103 {
+                    continue; // ldr s3,[x8,#FPS]
+                }
+                if let Some(g) = gl.global_of(load_at, 8) {
+                    let clock = (g, ((load >> 10) & 0xfff) as i64 * 4);
+                    if settings.contains(&clock) && !candidates.contains(&clock) {
+                        candidates.push(clock);
+                    }
+                }
+            }
+        }
+    }
+    if candidates.len() > 1 {
+        return (
+            None,
+            None,
+            "[RED] multiple Hedgehog Engine 2 frame clocks".into(),
+        );
+    }
+    let Some(&(ptr, field)) = candidates.first() else {
+        return (None, None, String::new());
+    };
+    (
+        Some(ptr),
+        Some(field),
+        format!("Hedgehog Engine 2 frame clock at [{ptr:#x}]+{field:#x}"),
+    )
+}
+
+/// `find_float`: a float frame rate (RE Engine, else Hedgehog Engine 2): (pointer, field, reason), the reason empty
+/// when neither engine is there
+pub fn find_float(
+    img: &[u8],
+    text_end: i64,
+    data_off: i64,
+    data_end: i64,
+) -> (Option<i64>, Option<i64>, String) {
+    let (ptr, field, why) = find_re_engine(img, text_end, data_off);
+    if !why.is_empty() {
+        return (ptr, field, why);
+    }
+    find_hedgehog_engine(img, text_end, data_off, data_end)
+}

@@ -4,8 +4,8 @@
 //!
 //! The function is found as the one that calls CreateLayer, not by its fingerprint; `find_size` checks what the stub relies on in that build's code.
 
-use crate::matching::{Function, MatchError};
-use crate::stubs::{RulePort, StubCtx};
+use crate::matching::{Function, Image, MatchError};
+use crate::stubs::{Found, RulePort, StubCtx};
 use crate::stubs_games::{GamePort, word_hex};
 use crate::{Fail, Res, hx};
 use ibuilder_a64::asm::{self, b};
@@ -31,7 +31,7 @@ fn is_size(w: u32, next: Option<u32>) -> Option<u32> {
 }
 
 /// (offset of the size in the function, its register) after the checks of the rule; a `MatchError` otherwise
-fn find_size(f: &Function) -> Result<(i64, i64), MatchError> {
+fn find_size(_module: &Image, f: &Function) -> Result<Found, MatchError> {
     let sites: Vec<(i64, u32)> = (0..f.words.len())
         .filter_map(|i| {
             is_size(f.words[i], f.words.get(i + 1).copied()).map(|rd| (4 * i as i64, rd))
@@ -78,14 +78,12 @@ fn find_size(f: &Function) -> Result<(i64, i64), MatchError> {
             used.into_iter().collect::<Vec<_>>().join(", ")
         )));
     }
-    Ok((off, rd as i64))
+    Ok(Found::tuple(&[off, rd as i64]))
 }
 
 fn render_size(ctx: &mut StubCtx) -> Res<()> {
-    let Some((off, rd)) = ctx.found else {
-        return Err(Fail::new(
-            "TypeError: cannot unpack non-iterable NoneType object",
-        ));
+    let &[off, rd] = ctx.found_tuple()? else {
+        return Err(Fail::new("ValueError: not enough values to unpack"));
     };
     let rd = rd as u32;
     let site = ctx.base + off;

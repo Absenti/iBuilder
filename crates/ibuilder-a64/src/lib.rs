@@ -3,3 +3,4 @@
 pub mod asm;
 pub mod bits;
 pub mod cs;
+pub mod fast;

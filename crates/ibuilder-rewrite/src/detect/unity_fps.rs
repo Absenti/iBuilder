@@ -283,8 +283,8 @@ fn vsync_count(img: &[u8], f: i64, text_end: i64) -> Option<Vsync> {
             } else {
                 regs.remove(&d);
             }
-        } else if u & 0xFFE08000 == 0x9B000000 {
-            // madd xD, xN, xM, xA
+        } else if u & 0xFFE08000 == 0x9B000000 || u & 0xFFE08000 == 0x9B200000 {
+            // madd xD, xN, xM, xA or smaddl xD, wN, wM, xA
             let (ri, rt, ra) = (
                 regs.get(&n).copied(),
                 regs.get(&m).copied(),
@@ -316,10 +316,237 @@ fn vsync_count(img: &[u8], f: i64, text_end: i64) -> Option<Vsync> {
     None
 }
 
+fn words<const N: usize>(ws: [u32; N]) -> Vec<u8> {
+    ws.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// `re.finditer(re.escape(pat), img, start, end)`: the starts of the non-overlapping matches inside `img[start:end]`
+fn finditer(img: &[u8], pat: &[u8], start: i64, end: i64) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut at = start;
+    while let Some(p) = find(img, pat, at, end) {
+        out.push(p as i64);
+        at = p as i64 + pat.len() as i64;
+    }
+    out
+}
+
+fn nvn_set_store() -> Vec<u8> {
+    words([0x1e220020, 0x52a84e09, 0x1e270121, 0xb9000101])
+}
+fn nvn_wait_read() -> Vec<u8> {
+    words([0xbd4002c0, 0x1e22c000, 0xc8dffea8, 0x9e670101])
+}
+/// subtract timestamps, multiply period by 0.9, compare
+fn nvn_wait_compare() -> Vec<u8> {
+    words([0x1e623821, 0x1e690800, 0x1e602020])
+}
+fn nvn_adjacent_set_scale() -> Vec<u8> {
+    words([0x1e220020, 0x52a84e08, 0x1e270101])
+}
+fn nvn_adjacent_wait_compare() -> Vec<u8> {
+    words([
+        0x1e22c000, 0xc8dffe88, 0x9e670101, 0xfd400a82, 0x1e623821, 0x1e6a0800, 0x1e602020,
+        0x54000185,
+    ])
+}
+const NVN_FRESH_STAMP: [u32; 9] = [
+    0xc8dffe88, 0xfd400a81, 0x9e670100, 0x1e602020, 0x54fffe24, 0xc8dffe88, 0xf240f91f, 0x54fffee1,
+    0x17ffffed,
+];
+
+fn unpack<const N: usize>(img: &[u8], at: i64) -> [u32; N] {
+    std::array::from_fn(|i| word(img, at + 4 * i as i64))
+}
+
+fn adrp_add(page: u32, add: u32, at: i64, reg: u32) -> Option<i64> {
+    if page & 0x9f00001f != 0x90000000 | reg || add & 0xffc003ff != 0x91000000 | reg << 5 | reg {
+        return None;
+    }
+    Some(adrp_page(page, at) + ((add >> 10) & 0xfff) as i64)
+}
+
+fn nvn_wait_reads(img: &[u8], wait: i64, text_end: i64, period: i64) -> bool {
+    // The wait loads the period through x22 and the vblank stamp through x21.
+    // The intervening instructions build the 0.9 literal and the SDK wait's arguments.
+    if !(0 < wait && wait < text_end) || wait % 4 != 0 {
+        return false;
+    }
+    let Some(at) = find(img, &nvn_wait_read(), wait, (wait + 0x140).min(text_end)) else {
+        return false;
+    };
+    let at = at as i64;
+    if at < wait + 48 || at % 4 != 0 || at + 32 > text_end {
+        return false;
+    }
+    let p: [u32; 12] = unpack(img, at - 48);
+    adrp_add(p[1], p[2], at - 44, 22) == Some(period)
+        && adrp_add(p[4], p[5], at - 32, 21).is_some()
+        && adrp_add(p[9], p[10], at - 12, 19).is_some()
+        && p[8] & 0x9f00001f == 0x90000014
+        && (p[0], p[3], p[6], p[7], p[11])
+            == (0xb202e7e8, 0xf29999a8, 0xf2e7fd88, 0x9e670109, 0x1400000c)
+        && word(img, at + 16) & 0xffc003ff == 0xfd400282
+        && img.get((at + 20) as usize..(at + 32) as usize) == Some(&nvn_wait_compare()[..])
+}
+
+fn nvn_adjacent_wait_reads(img: &[u8], wait: i64, text_end: i64, period: i64) -> bool {
+    // This layout loads the period directly from an ADRP page and keeps the
+    // 0.9 threshold in d10. The compare uses stamps at x20 and x20 + 0x10.
+    for m in finditer(
+        img,
+        &nvn_adjacent_wait_compare(),
+        wait + 44,
+        (wait + 0x140).min(text_end),
+    ) {
+        let at = m - 4;
+        if at % 4 != 0 || at + 92 > text_end {
+            continue;
+        }
+        let w: [u32; 11] = unpack(img, at - 40);
+        if (w[0], w[3], w[7], w[8], w[9])
+            != (0xb202e7e8, 0xf29999a8, 0xf2e7fd88, 0x9e67010a, 0x1400000c)
+        {
+            continue;
+        }
+        // Check the separate wait for a fresh stamp and its consumption on exit.
+        let lp: [u32; 14] = unpack(img, at + 36);
+        if lp[0] != 0xaa1303e0
+            || lp[1] & 0xfc000000 != 0x94000000
+            || lp[2..11] != NVN_FRESH_STAMP
+            || lp[11] != 0xc8dffe88
+            || lp[13] != 0xf9000a88
+        {
+            continue;
+        }
+        if adrp_add(w[1], w[2], at - 36, 20).is_some()
+            && adrp_add(w[5], w[6], at - 20, 19).is_some()
+            && w[4] & 0x9f00001f == 0x90000015
+            && w[10] & 0xffc003ff == 0xbd4002a0
+            && adrp_page(w[4], at - 24) + ((w[10] >> 10) & 0xfff) as i64 * 4 == period
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// (setter, count, period) for each NVN SetVSyncCount shape
+fn nvn_setters(img: &[u8], rel: &Rel, text_end: i64) -> Vec<(i64, Option<i64>, Option<i64>)> {
+    let mut out = Vec::new();
+    for m in finditer(img, &nvn_set_store(), 28, text_end) {
+        let at = m - 28;
+        if at % 4 != 0 || at + 60 > text_end {
+            continue;
+        }
+        let w: [u32; 15] = unpack(img, at);
+        // cmp/csinc clamps w1 to at least 1. Skip the two stores if the count is unchanged.
+        if w[0] & 0x9f00001f != 0x90000008
+            || w[2] & 0xffc003ff != 0xf9400108
+            || (w[1], w[3], w[4], w[5], w[6])
+                != (0x7100043f, 0x1a9f8421, 0xb9400109, 0x6b01013f, 0x540001a0)
+            || w[13..] != [0x1e211800, 0xbd000100]
+        {
+            continue;
+        }
+        let count = rel.get(adrp_page(w[0], at) + ((w[2] >> 10) & 0xfff) as i64 * 8);
+        let period = adrp_add(w[11], w[12], at + 44, 8);
+        out.push((at, count, period));
+    }
+    for m in finditer(img, &nvn_adjacent_set_scale(), 28, text_end) {
+        let at = m - 28;
+        if at % 4 != 0 || at + 84 > text_end {
+            continue;
+        }
+        let w: [u32; 21] = unpack(img, at);
+        // A direct count load, clamp and same-count return, followed by
+        // count / 60.0 and two adjacent stores before the NVN tail call.
+        if w[0] & 0x9f00001f != 0x90000008
+            || w[2] & 0xffc003ff != 0xb9400108
+            || (w[1], w[3], w[4], w[5], w[6])
+                != (0x7100043f, 0x1a9f8421, 0x6b01011f, 0x54000041, RET)
+            || w[10] & 0x9f00001f != 0x90000008
+            || w[11] & 0x9f00001f != 0x90000009
+            || w[12] & 0xffc003ff != 0xf9400108
+            || w[15] & 0xffc003ff != 0xf9400120
+            || w[16..] != [0xb9000141, 0x1e211800, 0xf9400102, 0xbd000540, 0xd61f0040]
+        {
+            continue;
+        }
+        let count = adrp_page(w[0], at) + ((w[2] >> 10) & 0xfff) as i64 * 4;
+        if adrp_add(w[13], w[14], at + 52, 10) == Some(count) {
+            out.push((at, Some(count), Some(count + 4)));
+        }
+    }
+    out
+}
+
+/// Find one pair of NVN device timing globals through their setter and waiter: (count, period, single vblank)
+fn nvn_vblank(
+    img: &[u8],
+    rel: &Rel,
+    text_end: i64,
+    ro_off: i64,
+    data_off: i64,
+) -> Option<(i64, i64, bool)> {
+    find(img, b"GfxDeviceNvn.GPUEndFrameThread\0", ro_off, data_off)?;
+    let mut matches: Vec<(i64, i64, bool)> = Vec::new();
+    let top = img.len() as i64 - 4;
+    for (at, count, period) in nvn_setters(img, rel, text_end) {
+        let (Some(count), Some(period)) = (count, period) else {
+            continue;
+        };
+        if count == period
+            || [count, period]
+                .iter()
+                .any(|&v| v % 4 != 0 || !(data_off <= v && v <= top))
+        {
+            continue;
+        }
+        // In the reviewed NVN vtables the vblank method precedes SetVSyncCount by 11 slots.
+        for (slot, f) in rel.iter() {
+            if f != at || slot < data_off + 0x58 || slot % 8 != 0 {
+                continue;
+            }
+            let wait = rel.get(slot - 0x58).unwrap_or(0);
+            if 0 < wait && wait < text_end && wait % 4 == 0 {
+                let m = if nvn_adjacent_wait_reads(img, wait, text_end, period) {
+                    Some((count, period, true))
+                } else if nvn_wait_reads(img, wait, text_end, period) {
+                    Some((count, period, false))
+                } else {
+                    None
+                };
+                if let Some(m) = m
+                    && !matches.contains(&m)
+                {
+                    matches.push(m);
+                }
+            }
+        }
+    }
+    if matches.len() == 1 {
+        matches.pop()
+    } else {
+        None
+    }
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct UnityFps {
     pub target: Option<i64>,
     pub qs: Option<Vsync>,
+    /// the NVN device's vblank interval count and its period in seconds (UNITY_NVN_COUNT, UNITY_NVN_PERIOD)
+    pub nvn: Option<(i64, i64)>,
+    /// the NVN device's wait also waits for a fresh vblank stamp (UNITY_NVN_SINGLE_VBLANK)
+    pub nvn_single_vblank: bool,
+}
+
+impl UnityFps {
+    /// `bool(UNITY_FPS)`: anything was found
+    pub fn any(&self) -> bool {
+        self.target.is_some() || self.qs.is_some() || self.nvn.is_some()
+    }
 }
 
 /// ({target, qs} with what was found, reason); (empty, why) when main has no table. The reason has "[RED] " when the
@@ -337,9 +564,6 @@ pub fn find_fps(img: &[u8], text_end: i64, ro_off: i64, data_off: i64) -> (Unity
     let mut calls = icall_table(img, &rel, ro_off, data_off);
     if calls.is_empty() {
         calls = icall_code(img, &rel, text_end, ro_off, data_off, &[TFR, VSYNC]);
-    }
-    if calls.is_empty() {
-        return (UnityFps::default(), "no Unity internal-call table".into());
     }
     let (mut out, mut why) = (UnityFps::default(), Vec::new());
     let get = |n: &str| calls.iter().find(|(k, _)| k == n).map(|x| x.1);
@@ -364,8 +588,28 @@ pub fn find_fps(img: &[u8], text_end: i64, ro_off: i64, data_off: i64) -> (Unity
             _ => why.push(format!("[RED] vSyncCount getter at {f:#x} not read")),
         }
     }
-    (
-        out,
-        format!("Unity internal calls ({}): {}", calls.len(), why.join(", ")),
-    )
+    if let Some((count, period, single_vblank)) = nvn_vblank(img, &rel, text_end, ro_off, data_off)
+    {
+        out.nvn = Some((count, period));
+        out.nvn_single_vblank = single_vblank;
+        why.push(format!(
+            "NVN vblank interval at {count:#x}, period at {period:#x}{}",
+            if single_vblank {
+                " with a fresh-stamp wait"
+            } else {
+                ""
+            }
+        ));
+    }
+    if !calls.is_empty() {
+        return (
+            out,
+            format!("Unity internal calls ({}): {}", calls.len(), why.join(", ")),
+        );
+    }
+    let why = match why.first() {
+        Some(w) => format!("Unity {w}"),
+        None => "no Unity internal-call table".into(),
+    };
+    (out, why)
 }

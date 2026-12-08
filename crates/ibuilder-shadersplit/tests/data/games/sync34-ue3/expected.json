@@ -1,0 +1,23 @@
+{
+ "dlc": [],
+ "files": {
+  "pkg/cs_data.bin": "8c68747a626db49e6c6ebeb2575b2d41b3817c05efb854a2b886d8c79a4fa1ad",
+  "pkg/ps_data.bin": "571351be8d89e71a8fc3bb3c22e8b0ac40312e4c5af8976ed603a39cf41cf248",
+  "pkg/vs_data.bin": "e9cf04230dfc4844d8413e5cf5539c3faa7c399f289c26097a304ef2dc5b60c3",
+  "tables/geo_pairs.tsv": "b4989992f12bee31a87641cb7a67c9b8797eac2416099e04537fed339ccdb5ff",
+  "tables/mesh_pairs.tsv": "83289a9d391fc2b28868ab508dd2a0349a3a4a3243df99d9f4c522d4b4159598",
+  "tables/pso_pairs.tsv": "f7ff7877621c87f2aad2cfbdd8d307f55c6b02161dd3e80adb19a3eb2f668d57",
+  "tables/shader_facts.tsv": "0908fb792c2b99d28303afe2ef44f19e20350a14bcf3f81d3f88dab1e4f1c136",
+  "tables/shader_map.tsv": "93e8637688cf86b85602bff2fc229f638ad1428379d72ede55349fd39f8ac193",
+  "tables/shader_pairs.tsv": "68e65bee0ea76bd6e81474c2c3b3466fe57cf03779fe5f563e204804c391b255"
+ },
+ "log": [
+  "[RED] /Data/Y/UniShaderBuffer-NX.upk: no UNIS references in the sibling shader caches (its shaders are left out)",
+  "[RED] /Data/bad.upk: chunk at 0x42 block 0 has inconsistent sizes (its shaders are left out)",
+  "[RED] 2 file(s) could not be read, their shaders are left out (first: /Data/Y/UniShaderBuffer-NX.upk: no UNIS references in the sibling shader caches)",
+  "single-stage programs: 5 vertex shaders are paired with a cover of 1 pixel shader(s) (0596403cbf7cea0b)",
+  "shaders: 10 (compute 1, pixel 4, vertex 5); sources data 10; compute shader answers 1 rows; variation pairs 0 (+ 5 cover)"
+ ],
+ "shaders": 10,
+ "updates": []
+}

@@ -33,6 +33,7 @@ ibuilder-profile compare <game.tsv A> <game.tsv B> [<profile.tsv A> <profile.tsv
 ibuilder-profile facts <ExeFS> <romfs> --bundle <engine>        # the facts and the guessed keys, as text
 ibuilder-profile render <game dir | title id> <out profile.tsv> --bundle <engine>
 ibuilder-profile hooks --bundle <engine> > hooks.txt            # the host's HLE hook names, one per line
+ibuilder-profile upstream-check <game dir>... --bundle <engine>  # an upstream folder against this engine's schema (offline)
 ```
 
 `<engine>` is the engine layout: `<engine>/dm/games/<id>/game.tsv` and, for a provisional profile, the host sources
@@ -44,6 +45,11 @@ ibuilder-profile hooks --bundle <engine> > hooks.txt            # the host's HLE
 - A registered game is rendered from its `game.tsv` (`registered, not derived`); an unregistered one gets a provisional
   profile derived from the facts (SDK version, system resource, heap and address-space rules, engine kind, shader groups, ...).
   A provisional profile lacks what a registered table knows (tuned memory reservations, frame rate, upload switches).
+- Between the two, `DeriveConfig::upstream` (`upstream.rs`, [docs/UPSTREAM-PROFILES.md](../UPSTREAM-PROFILES.md)): the
+  engine repository's folder for the title ID, cached in `Documents/profiles-cache/<id>/` (fetched only when the app's switch
+  is on, through a caller-supplied `Fetcher`: the crate has no network code), checked (size and git blob SHA-1 per file,
+  `game.tsv` rendered, keys within this engine's schema) and rendered like a registered table. The log's last line names the
+  path: `profile source: registered | upstream cache | upstream fetched | provisional`.
 - Output is byte-identical to the original's, which meant reproducing Python semantics (`int(s, 0)`, `{:#x}`, stable
   `Counter.most_common`, regex behaviour on bytes).
 - Modules are loaded from positional reads and scanned in parallel; byte scans of the 75 MB `main` use a vectorizable search.
@@ -55,7 +61,9 @@ ibuilder-profile hooks --bundle <engine> > hooks.txt            # the host's HLE
 cargo test --release -p ibuilder-profile
 ```
 
-- `tests/unit.rs`: hand-built NSOs including every refusal, rules on a small game, the provisional writer, NACP, RomFS image.
+- `tests/unit.rs`: hand-built NSOs including every refusal, rules on a small game, the provisional writer, NACP, RomFS image;
+  `upstream_profiles::*`: the upstream path against a fake GitHub (fetch, cache, 404, rate limit, timeout, damaged answer,
+  refusals by key name, set-aside provisional table, registered wins).
 - `tests/oracle.rs` runs the original Python as an oracle (needs a reference Python and the engine folder; skips without
   them): the reference game derived two ways is byte-identical in `game.tsv`, the six empty tables and `profile.tsv`, and the
   `compare`, `facts` and hook-list outputs equal the original's.

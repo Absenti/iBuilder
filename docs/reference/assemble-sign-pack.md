@@ -45,8 +45,8 @@ Design points:
   (padding stays a hole) and each piece is copied with `pread`/`pwrite` through one reusable 1 MiB buffer, so memory
   does not grow with the game. `mmap` is not used (it needs `unsafe` and counts toward the process footprint).
 * All checks run before the output exists; a failed write removes the partial file; output equal to an input is refused.
-* Asserts and write order mirror `assemble.py`. A back patch area (`BACK_LEN`) is computed but never emitted, like the
-  Python. Errors are `Error` values instead of tracebacks; the fixups blob must lie inside `__LINKEDIT`.
+* Asserts and write order mirror `assemble.py`; when a back patch area (`BACK_LEN != 0`) is present, it is emitted as
+  `__TEXT,__dm<tag><name>x2` after `x1` (matching `embed.rs`) instead of being dropped. Errors are `Error` values instead of tracebacks; the fixups blob must lie inside `__LINKEDIT`.
 
 Measured on 2026-11-20 on an M1 Pro (194.6 MB framework, three modules): about 0.05 s and 3 MiB max RSS, against
 about 0.2 s and 767 MiB for the Python.

@@ -36,14 +36,22 @@ pub fn write_framework_stamp(ctx: &Ctx) {
     };
     // content=: the update and DLC this build took (the app's GameAppUi.ContentSignature, handed over in the config): one added later shows as "rebuild to include it"
     let framework_id = ctx.cfg.get_or("framework_id", "");
-    let text = framework_stamp_text(
+    // shader_chain= / hyper_abi=: what a later app needs to boot this framework with its own engine instead of rebuilding it (`crate::previous_engine`)
+    // (`signature=` stays the last line, as it always was)
+    let mut text = framework_stamp_text(
         build,
         framework_id,
         &game,
         &utc_now_iso(),
         ctx.cfg.get_or("content", ""),
-        ctx.export_only,
+        false,
+    ) + &engine_stamp_lines(
+        ctx.cfg.get_or("shader_chain", ""),
+        crate::previous_engine::HYPER_ABI_VERSION,
     );
+    if ctx.export_only {
+        text.push_str(&format!("signature={EXPORT_ONLY_SIGNATURE}\n"));
+    }
     let path = ctx.docs.framework_stamp();
     match crate::util::write_atomic(&path, text.as_bytes()) {
         Ok(()) => ctx.log(&format!(
@@ -86,6 +94,17 @@ pub fn framework_stamp_text(
     if export_only {
         text.push_str(&format!("signature={EXPORT_ONLY_SIGNATURE}\n"));
     }
+    text
+}
+
+/// The stamp lines that name the engine the framework was grafted onto: `shader_chain=` (when the config names one) and `hyper_abi=`. Appended after
+/// [`framework_stamp_text`]'s lines, which stay as they were.
+pub fn engine_stamp_lines(shader_chain: &str, hyper_abi: u32) -> String {
+    let mut text = String::new();
+    if !shader_chain.is_empty() {
+        text.push_str(&format!("shader_chain={shader_chain}\n"));
+    }
+    text.push_str(&format!("hyper_abi={hyper_abi}\n"));
     text
 }
 

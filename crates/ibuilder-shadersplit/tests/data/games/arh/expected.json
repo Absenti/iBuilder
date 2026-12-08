@@ -6,6 +6,8 @@
   "pkg/ps_other.bin": "336709c05b0808cae647e7cdcb96279a51a1013ad5dc0fd4dc7a50a2a5092864",
   "pkg/vs_data.bin": "cf05fca2c54b4be6bdaba6289846bdc1f5d39a966213db61df75b10bd9f7b0ec",
   "pkg/vs_other.bin": "e1d3a60df47e4704d80d9da20f2ed95e85c69014fd1e0e64966dbd78f9f307d2",
+  "tables/geo_pairs.tsv": "b4989992f12bee31a87641cb7a67c9b8797eac2416099e04537fed339ccdb5ff",
+  "tables/mesh_pairs.tsv": "83289a9d391fc2b28868ab508dd2a0349a3a4a3243df99d9f4c522d4b4159598",
   "tables/pso_pairs.tsv": "f7ff7877621c87f2aad2cfbdd8d307f55c6b02161dd3e80adb19a3eb2f668d57",
   "tables/shader_facts.tsv": "91aac8fdd886757367a4d01165acda22cc776f115fbe54f096a0999108dbe0fd",
   "tables/shader_map.tsv": "5842a789cb29df7897893ad9f384f22854faf1f2d25d2089669c2b65e122dfa7",

@@ -15,8 +15,8 @@ body:
     id: build
     attributes:
       label: App build id
-      description: The build id of the iBuilder app you run (usually part of the IPA file name, `GameApp-rust-<date>-<id>.ipa`, and recorded in the diagnostics) or the commit you built.
-      placeholder: "e.g. 20261119-150707-rustd75e1943"
+      description: The version and build of the iBuilderNX app you run (Settings, or the IPA file name `iBuilderNX-<date>-<time>.ipa`; the build id `app_build` is in the bundle's HyperBuild.plist) or the commit you built.
+      placeholder: "e.g. 0.1.0 (202611290610), build id 20261129-061000-1a2b3c4d"
     validations:
       required: true
   - type: input
@@ -29,7 +29,7 @@ body:
   - type: dropdown
     id: certificate
     attributes:
-      label: Certificate type iBuilder was installed with
+      label: Certificate type iBuilderNX was installed with
       description: This decides whether the app can play games itself (see the README).
       options:
         - Development certificate (e.g. a free account through SideStore)

@@ -1,0 +1,84 @@
+; A pointer copied with OpCopyObject before an access chain, into a struct with explicit member offsets (padding between
+; members in AIR): the chain through the copy must place each member where its offset says, as through the variable.
+; in[] at binding 0, out[] at binding 1; thread t writes out[4t .. 4t+3]:
+;   x + 1      member 1 read through the copy of the Function variable
+;   x + 3      member 2 lane 1 read through the copy
+;   x + 1      member 1 read through the variable itself
+;   x          member 0 read through the copy
+; with x = in[t].
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 64 1 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %rta ArrayStride 4
+               OpMemberDecorate %Buf 0 Offset 0
+               OpDecorate %Buf Block
+               OpDecorate %in DescriptorSet 0
+               OpDecorate %in Binding 0
+               OpDecorate %in NonWritable
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 1
+               OpMemberDecorate %S 0 Offset 0
+               OpMemberDecorate %S 1 Offset 8
+               OpMemberDecorate %S 2 Offset 16
+       %void = OpTypeVoid
+     %fnvoid = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+     %v2uint = OpTypeVector %uint 2
+     %v3uint = OpTypeVector %uint 3
+          %S = OpTypeStruct %uint %uint %v2uint
+      %ptr_S = OpTypePointer Function %S
+   %ptr_uint = OpTypePointer Function %uint
+ %ptr_v2uint = OpTypePointer Function %v2uint
+        %rta = OpTypeRuntimeArray %uint
+        %Buf = OpTypeStruct %rta
+    %ptr_Buf = OpTypePointer StorageBuffer %Buf
+ %ptr_sbuint = OpTypePointer StorageBuffer %uint
+  %ptr_in_v3 = OpTypePointer Input %v3uint
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+     %uint_2 = OpConstant %uint 2
+     %uint_3 = OpConstant %uint 3
+     %uint_4 = OpConstant %uint 4
+         %in = OpVariable %ptr_Buf StorageBuffer
+        %out = OpVariable %ptr_Buf StorageBuffer
+        %gid = OpVariable %ptr_in_v3 Input
+
+       %main = OpFunction %void None %fnvoid
+         %m0 = OpLabel
+          %v = OpVariable %ptr_S Function
+         %g3 = OpLoad %v3uint %gid
+          %t = OpCompositeExtract %uint %g3 0
+        %pin = OpAccessChain %ptr_sbuint %in %uint_0 %t
+          %x = OpLoad %uint %pin
+         %x1 = OpIAdd %uint %x %uint_1
+         %x2 = OpIAdd %uint %x %uint_2
+         %x3 = OpIAdd %uint %x %uint_3
+        %x23 = OpCompositeConstruct %v2uint %x2 %x3
+         %s1 = OpCompositeConstruct %S %x %x1 %x23
+               OpStore %v %s1
+         %vc = OpCopyObject %ptr_S %v
+         %pb = OpAccessChain %ptr_uint %vc %uint_1
+          %b = OpLoad %uint %pb
+         %pc = OpAccessChain %ptr_v2uint %vc %uint_2
+          %c = OpLoad %v2uint %pc
+         %cy = OpCompositeExtract %uint %c 1
+        %pb2 = OpAccessChain %ptr_uint %v %uint_1
+         %b2 = OpLoad %uint %pb2
+         %pa = OpAccessChain %ptr_uint %vc %uint_0
+          %a = OpLoad %uint %pa
+         %o0 = OpIMul %uint %t %uint_4
+         %o1 = OpIAdd %uint %o0 %uint_1
+         %o2 = OpIAdd %uint %o0 %uint_2
+         %o3 = OpIAdd %uint %o0 %uint_3
+         %q0 = OpAccessChain %ptr_sbuint %out %uint_0 %o0
+               OpStore %q0 %b
+         %q1 = OpAccessChain %ptr_sbuint %out %uint_0 %o1
+               OpStore %q1 %cy
+         %q2 = OpAccessChain %ptr_sbuint %out %uint_0 %o2
+               OpStore %q2 %b2
+         %q3 = OpAccessChain %ptr_sbuint %out %uint_0 %o3
+               OpStore %q3 %a
+               OpReturn
+               OpFunctionEnd

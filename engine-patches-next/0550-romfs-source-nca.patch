@@ -1,0 +1,206 @@
+# RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
+# Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
+#
+# --- header of the shipped patch (engine-patches/0550-romfs-source-nca.patch), unchanged ---
+engine-patches/0550-romfs-source-nca.patch -- DirectArchive for .nsp / .xci: a DMROMFS2 image whose
+sidecar is DMSRC002 is read through the app's file-system seam (iBuilderNX contracts/hyper_abi.h,
+seam 1, hyper_fs_ops_t), on top of 0539 (DMSRC001: raw extents of a .nup, read with pread).
+
+An NCA's RomFS is AES-CTR, often LZ4-stored, may be sparse or superposed on its base by an update:
+only the app can decode it (it holds the keys; the host never sees one).  So for DMSRC002 the host
+reads nothing of the sidecar but its magic: it asks the registered seam to open it
+(romfs_open(NULL, "<image>.src", &mapped_end)), checks every file of the index lies inside the
+mapped range, and serves each guest read of the image with romfs_read_safe_bounce(handle, image
+offset, guest buffer, len) -- the app fills the guest buffer by memcpy from its own bounce buffer,
+never by a system call.  hle_fs.c exports int dm_romfs_set_fs_ops(const hyper_fs_ops_t *), which the
+app calls on the loaded framework before the boot.
+
+Refusals, each named in the log: no seam registered (ENOSYS), the sidecar missing (ENOENT), the
+seam refused it (EIO: the app logs why -- no keys, another container than the one described,
+tables that changed...), a file past the mapped range (EINVAL).  A DMSRC001 image reads as before.
+
+  dm/host/hyper_fs_seam.h  new: a verbatim copy of the contract's hyper_fs_ops_t and HYPER_* codes
+  dm/host/romfs_image.h    the process-wide seam slot (weak, so stand-alone validators link alone),
+                           romfs_image_src_load_ops, the seam branch of romfs_image_src_pread,
+                           romfs_image_has_src, the seam's close in romfs_image_close
+  dm/host/hle_fs.c         dm_romfs_set_fs_ops, ReadFile through romfs_image_has_src, img_open's log lines
+
+diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
+index 220e9cf..6c840f5 100644
+--- a/dm/host/hle_fs.c
++++ b/dm/host/hle_fs.c
+@@ -170,11 +170,23 @@ static int rm_tree(const char *p);
+ // Reads and checks a RomFS image's header and index; NULL (and a red line) when it is not a complete image
+ static romfs_img *img_open(const char *path) {
+     romfs_img *m = romfs_image_open(path);
+-    if (m) LOG("fs RomFS image %s: %llu entries", path, (unsigned long long)m->n);
+-    else LOG("[RED] fs RomFS image %s is not a complete image (copied in part? errno=%d)", path, errno);
++    if (m) LOG("fs RomFS image %s: %llu entries%s", path, (unsigned long long)m->n,
++               m->src_ops ? " (DirectArchive DMSRC002: an NCA RomFS read through the app's fs seam, engine-patches/0550)" : m->src_fd >= 0 ? " (DirectArchive DMSRC001: read from the container)" : "");
++    else if (errno == ENOSYS) LOG("[RED] fs RomFS image %s: a DMROMFS2 image whose sidecar is DMSRC002 (an NCA RomFS mounted in place) needs the app's file-system seam, and none is registered (the app calls dm_romfs_set_fs_ops before the boot): refused", path);
++    else if (errno == ENOENT) LOG("[RED] fs RomFS image %s: a DMROMFS2 image holds no file data, and its sidecar %s.src (or the container it names) is missing: refused", path, path);
++    else LOG("[RED] fs RomFS image %s is not a complete image (copied in part? a DirectArchive sidecar the app's seam refused? errno=%d)", path, errno);
+     if (m && m->damaged) LOG("[RED] fs RomFS image %s: damaged files %llu: they failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); a crash or a wrong picture may come from their bytes", path, (unsigned long long)m->damaged);
+     return m;
+ }
++// engine-patches/0550: the app hands over its file-system seam (contracts/hyper_abi.h seam 1) before
++// the boot; the app's loader finds this with dlsym on the framework.  A table without its open or
++// read entry is refused (-1); NULL clears the slot.  Images already mounted keep the table they opened with.
++__attribute__((visibility("default"))) int dm_romfs_set_fs_ops(const hyper_fs_ops_t *ops) {
++    if (ops && (!ops->romfs_open || !ops->romfs_read_safe_bounce)) { LOG("[RED] fs: dm_romfs_set_fs_ops: a table without romfs_open/romfs_read_safe_bounce, refused"); return -1; }
++    dm_romfs_fs_ops = ops;
++    LOG("fs: DirectArchive fs seam %s", ops ? "registered: DMSRC002 images (NCA RomFS) are read through the app" : "cleared");
++    return 0;
++}
+ // The entry a path names in an image: each component is a binary search of its directory's children, which the packer sorted by name (bytes, a shorter prefix first)
+ static int64_t img_find(const romfs_img *m, const char *rest) {
+     uint64_t k = 0;
+@@ -2097,7 +2109,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
+         const img_ent *x = &g_mnt[IMG_M(h)].img->e[IMG_K(h)];
+         fd = g_mnt[IMG_M(h)].img->fd; base = (int64_t)x->a;
+         // DirectArchive: the data region is a hole, the bytes are in the container.
+-        if (g_mnt[IMG_M(h)].img->src_fd >= 0) src_img = g_mnt[IMG_M(h)].img;
++        if (romfs_image_has_src(g_mnt[IMG_M(h)].img)) src_img = g_mnt[IMG_M(h)].img;   // 0550: or through the app's fs seam (DMSRC002)
+         sz = off < 0 || (uint64_t)off >= x->b ? 0 : (size_t)(x->b - off) < sz ? (size_t)(x->b - off) : sz;
+     } else if (VF_H(h)) {
+         if (!vf_handle_pin(h, &vfp, &vf_is_arh)) { *out = 0; return RES_FAIL; }
+diff --git a/dm/host/hyper_fs_seam.h b/dm/host/hyper_fs_seam.h
+new file mode 100644
+index 0000000..827983d
+--- /dev/null
++++ b/dm/host/hyper_fs_seam.h
+@@ -0,0 +1,28 @@
++// engine-patches/0550: seam 1 of iBuilderNX's C contract (contracts/hyper_abi.h), the part the host
++// needs to read a game's RomFS through the app.  A VERBATIM copy of the contract's result codes and
++// hyper_fs_ops_t: iBuilderNX's crates/ibuilder-ffi/tests/hyper_fs_seam.rs compares the two and fails
++// when they drift.  The host never includes hyper_abi.h itself (its flags enum is C23 and Swift's).
++#pragma once
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <sys/types.h>
++
++#ifndef HYPER_OK
++#define HYPER_OK              0
++#define HYPER_E_BAD_ARG     (-1)
++#define HYPER_E_BUSY        (-2)
++#define HYPER_E_IO          (-3)
++#define HYPER_E_UNSUPPORTED (-4)
++#define HYPER_E_PANIC       (-99)
++#endif
++
++#ifndef HYPER_FS_OPS_DEFINED
++#define HYPER_FS_OPS_DEFINED 1
++typedef struct {
++    int     (*romfs_open)(const char *title_id, const char *rel_path, uint64_t *out_size);
++    ssize_t (*romfs_read_safe_bounce)(int handle, uint64_t offset, void *guest_buf, size_t len);
++    bool    (*ro_load_aot_nro_dylib)(const uint8_t sha256[32], void **out_dl_handle);
++    void    (*romfs_close)(int handle);
++} hyper_fs_ops_t;
++#endif
+diff --git a/dm/host/romfs_image.h b/dm/host/romfs_image.h
+index 9ea2486..c6d32f5 100644
+--- a/dm/host/romfs_image.h
++++ b/dm/host/romfs_image.h
+@@ -9,6 +9,15 @@
+ #include <string.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#include "hyper_fs_seam.h"
++
++/* engine-patches/0550: the app's file-system seam (hyper_fs_ops_t, contracts/hyper_abi.h seam 1).
++ * One table per process, handed over by the app before the boot (dm_romfs_set_fs_ops, hle_fs.c).
++ * A weak definition, so every translation unit that includes this header -- the host's, and the
++ * stand-alone validators and tests -- shares the one slot and none needs hle_fs.c to link.  A DMROMFS2
++ * image whose sidecar is DMSRC002 (an NCA RomFS: encrypted, maybe LZ4-stored or merged with an
++ * update) is read through it; with no table registered such an image is refused (ENOSYS). */
++__attribute__((weak)) const hyper_fs_ops_t *volatile dm_romfs_fs_ops = 0;
+ 
+ typedef struct { uint64_t a, b; uint32_t name; uint16_t nlen; uint8_t type, flags; } __attribute__((packed)) img_ent;   // directory: a = first child, b = children; file: a = offset, b = size
+ _Static_assert(sizeof(img_ent) == 24, "RomFS image entry layout");
+@@ -18,8 +27,12 @@ _Static_assert(sizeof(img_ent) == 24, "RomFS image entry layout");
+  * One segment per file: the image window and the container offset it is read from. */
+ typedef struct __attribute__((packed)) { uint64_t img_off, len, src_off; } img_seg;
+ typedef struct { int fd; uint64_t n, damaged; img_ent *e; const char *names;
+-                 int src_fd; uint32_t src_n; img_seg *src; } romfs_img;
++                 int src_fd; uint32_t src_n; img_seg *src;
++                 /* 0550: DMSRC002 -- the image is read through the app's seam: handle and mapped end */
++                 const hyper_fs_ops_t *src_ops; int src_h; uint64_t src_size; } romfs_img;
+ typedef romfs_img romfs_image;
++/* Whether reads of this image's files go somewhere else than its own (hole) data region. */
++static inline int romfs_image_has_src(const romfs_img *m) { return m && (m->src_fd >= 0 || m->src_ops); }
+ 
+ #define DM_MSL_MAGIC "DMMSLTR1"
+ #define DM_MSL_VERSION 1u
+@@ -42,7 +55,9 @@ typedef struct __attribute__((packed)) {
+ _Static_assert(sizeof(dm_msl_footer) == 64, "DMMSLTR1 footer must be 64 bytes");
+ 
+ static inline void romfs_image_close(romfs_img *m) {
+-    if (m) { close(m->fd); if (m->src_fd >= 0) close(m->src_fd); free(m->src); free(m->e); free(m); }
++    if (m) { close(m->fd); if (m->src_fd >= 0) close(m->src_fd);
++             if (m->src_ops && m->src_ops->romfs_close) m->src_ops->romfs_close(m->src_h);
++             free(m->src); free(m->e); free(m); }
+ }
+ static inline int romfs_image_read(int fd, void *buf, size_t size, off_t off) {
+     size_t got = 0;
+@@ -54,15 +69,40 @@ static inline int romfs_image_read(int fd, void *buf, size_t size, off_t off) {
+     }
+     return 1;
+ }
++// engine-patches/0550: a DMSRC002 sidecar (`sidecar`) names an NCA RomFS -- encrypted, maybe
++// LZ4-stored or superposed on its base by an update -- that only the app can decode: the app's seam
++// opens it (the sidecar's own format is the app's business, this side reads only its magic) and
++// answers with a handle and the end of the image range it maps.  Every file of the index must lie
++// inside that range.  Returns 1 when mounted; 0 with errno ENOSYS (no seam registered), EIO (the
++// seam refused it: the app logs why) or EINVAL (a file past the mapped range).
++static inline int romfs_image_src_load_ops(romfs_img *m, const char *sidecar) {
++    const hyper_fs_ops_t *ops = dm_romfs_fs_ops;
++    if (!ops || !ops->romfs_open || !ops->romfs_read_safe_bounce) { errno = ENOSYS; return 0; }
++    uint64_t size = 0;
++    int h = ops->romfs_open(NULL, sidecar, &size);
++    if (h <= 0) { errno = h == HYPER_E_BAD_ARG ? EINVAL : EIO; return 0; }
++    for (uint64_t k = 0; k < m->n; k++) {
++        const img_ent *x = &m->e[k];
++        if (x->type && (x->a > size || x->b > size - x->a)) {
++            if (ops->romfs_close) ops->romfs_close(h);
++            errno = EINVAL; return 0;
++        }
++    }
++    m->src_ops = ops; m->src_h = h; m->src_size = size;
++    return 1;
++}
++
+ // Reads a sidecar (`<image>.src`, DMSRC001) into m: the container's descriptor and one segment per
+ // file.  Returns 1 when loaded; 0 (errno set) when it is absent, malformed or its container is not
+ // readable.  Every number is checked against the file's own length and the container's size.
++// A DMSRC002 sidecar goes to the app's seam instead (romfs_image_src_load_ops, 0550).
+ static inline int romfs_image_src_load(romfs_img *m, const char *image_path) {
+     char p[PATH_MAX]; int n = snprintf(p, sizeof p, "%s.src", image_path);
+     if (n <= 0 || n >= (int)sizeof p) { errno = ENAMETOOLONG; return 0; }
+     int fd = open(p, O_RDONLY), ok = 0; uint8_t h[16]; struct stat st; char *path = NULL;
+     if (fd < 0) return 0;
+     if (fstat(fd, &st) || st.st_size < 16 || !romfs_image_read(fd, h, 16, 0)) goto out;
++    if (!memcmp(h, "DMSRC002", 8)) { close(fd); return romfs_image_src_load_ops(m, p); }
+     if (memcmp(h, "DMSRC001", 8)) { errno = EINVAL; goto out; }
+     uint32_t cnt, plen; memcpy(&cnt, h + 8, 4); memcpy(&plen, h + 12, 4);
+     if (!plen || plen > 4096u || (uint64_t)st.st_size < 16ull + plen + (uint64_t)cnt * 24ull) { errno = EINVAL; goto out; }
+@@ -106,8 +146,19 @@ out:
+ 
+ // Reads [pos, pos+len) of a DMROMFS2 image out of its container, one segment at a time (a window
+ // that straddles two files is served by two preads).  Returns the bytes read or -1 with errno set.
++// A DMSRC002 image (0550) is read through the app's seam instead: `buf` is filled by a memcpy from
++// the app's bounce buffer, never by a system call (hyper_abi.h seam 1).
+ static inline ssize_t romfs_image_src_pread(const romfs_img *m, uint64_t pos, void *buf, size_t len) {
+     size_t done = 0;
++    if (m->src_ops) {
++        while (done < len) {
++            ssize_t r = m->src_ops->romfs_read_safe_bounce(m->src_h, pos + done, (char *)buf + done, len - done);
++            if (r < 0) { errno = EIO; return -1; }
++            if (r == 0) break;
++            done += (size_t)r;
++        }
++        return (ssize_t)done;
++    }
+     while (done < len) {
+         uint64_t at = pos + done;
+         uint32_t lo = 0, hi = m->src_n;

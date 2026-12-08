@@ -1,9 +1,9 @@
 #!/bin/bash
 # scripts/check-no-spawn.sh -- the project promises that no process is ever spawned. This checks the promise on a built executable:
-# it fails if the Mach-O imports any call that starts a process (fork, vfork, forkpty, daemon, exec*, posix_spawn*, system, popen; the list is scripts/lib-spawn.sh, shared with app/verify_ipa.sh).
+# it fails if the Mach-O imports any call that starts a process (fork, vfork, forkpty, daemon, exec*, posix_spawn*, system, popen; the list is scripts/lib-spawn.sh).
 # Whole symbol names only: `_forkpty_x` or `_systemd` do not count.
 #
-# usage: scripts/check-no-spawn.sh <Mach-O executable | GameApp.app folder>
+# usage: scripts/check-no-spawn.sh <Mach-O executable | .app folder (HyperCore.app)>
 #   exit 0  no spawn symbol among the undefined symbols
 #   exit 1  one or more spawn symbols (one line per hit, then a summary)
 #   exit 2  bad argument, the executable's imports could not be read (or too few: nothing was measured), or a lone file that the bundle mode would allow an import in: pass the .app
@@ -36,13 +36,13 @@ else
 fi
 [ -f "$EXE" ] || { echo "check-no-spawn: no executable at $EXE" >&2; exit 2; }
 
-# The list of spawn symbols and the allowed imports (each with its reason) live in scripts/lib-spawn.sh: one definition for this script and app/verify_ipa.sh.
-# libSystem.Native's _fork / _execve: the .NET runtime's SystemNative_ForkAndExecProcess, used only by System.Diagnostics.Process.Start; the app's C# (app/gameapp + every patch, and the
-# translator's xlate/) never names Process / ProcessStartInfo (grep, 2026-11-20), and iOS refuses to start a process anyway. host-prebuilt.dylib's _popen: the engine's frame capture.
+# The list of spawn symbols and the allowed imports (each with its reason) live in scripts/lib-spawn.sh: one definition, edited there only.
+# libSystem.Native's _fork / _execve (allowed there): the .NET runtime's SystemNative_ForkAndExecProcess, used only by System.Diagnostics.Process.Start, which the shader bridge never
+# names; iOS refuses to start a process anyway. host-prebuilt.dylib's _popen: the engine's frame capture.
 
 # The executable (or the lone file): at least one undefined symbol, or nothing was measured.
 spawn_scan "$EXE" || { echo "check-no-spawn: $SCAN_ERR" >&2; exit 2; }
-# A .app's executable is the app (hundreds of imports; verify_ipa.sh requires 50): fewer means nm read next to nothing. A lone file may be a tiny test binary: one is enough.
+# A .app's executable is the app (hundreds of imports; 50 are required): fewer means nm read next to nothing. A lone file may be a tiny test binary: one is enough.
 MIN_EXE=1; [ -n "${ALL:-}" ] && MIN_EXE=50
 if ! spawn_scan_guard "$EXE" "$MIN_EXE"; then
   echo "check-no-spawn: $SCAN_ERR" >&2
@@ -104,7 +104,7 @@ while IFS= read -r f; do
 $SCAN_HITS
 EOF2
 done < <(list_macho "$APPDIR")
-# fewer than 2 other Mach-O files read (a failed `file`, an empty folder): nothing was measured, which is not a pass (as app/verify_ipa.sh)
+# fewer than 2 other Mach-O files read (a failed `file`, an empty folder): nothing was measured, which is not a pass
 if [ "$NFILES" -lt 2 ]; then echo "check-no-spawn: only $NFILES other Mach-O file(s) found in $APPDIR: the check of the host and the frameworks measured nothing" >&2; exit 2; fi
 if [ "$OTHER" -gt 0 ]; then echo "FAIL: $OTHER process-spawn symbol(s) in the bundle's other Mach-O files ($NFILES read)"; exit 1; fi
 echo "no spawn symbol in the bundle's other $NFILES Mach-O files, but for the allowed imports listed above"

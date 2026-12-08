@@ -1,0 +1,28 @@
+[package]
+name = "hc-forge-lan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HyperForge LAN: versioned IBFL0001 framing (length + CRC32), Range game server, resumable client, DNS-SD discovery"
+
+[dependencies]
+aes-gcm = "0.11"
+curve25519-dalek = { version = "5", features = ["digest"] }
+getrandom = "0.4"
+hkdf = "0.13"
+hmac = "0.13"
+sha2 = { workspace = true }
+socket2 = { version = "0.6", features = ["all"] }
+subtle = "2.6"
+zeroize = "1.9"
+
+[dev-dependencies]
+ibuilder-testkit = { path = "../ibuilder-testkit" }
+
+[[bin]]
+name = "hyperforge-server"
+path = "src/bin/hyperforge-server.rs"
+
+[[bin]]
+name = "hyperforge-client"
+path = "src/bin/hyperforge-client.rs"

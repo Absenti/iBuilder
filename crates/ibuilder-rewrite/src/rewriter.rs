@@ -47,6 +47,12 @@ pub struct Options {
     /// leave out the 16 KB relayout (`layout`, nxnative mod_layout.py): only for comparisons with a Python oracle made before it (the pinned engine's `patch_nso.py`)
     /// on synthetic modules whose data shares the code's 16 KB page; the real modules of the games seen so far are not moved anyway. Default: the relayout runs
     pub no_relayout: bool,
+    /// opt-in Apple Silicon optimizations (e.g. ARMv8.0 LL/SC -> ARMv8.1 LSE atomic promotion).
+    /// Default false so standard outputs remain byte-identical to the Python oracle.
+    pub apple_silicon_turbo: bool,
+    /// opt-in widescreen aspect ratio target (e.g. `16.0 / 10.0`, `21.0 / 9.0`) to patch
+    /// code-referenced `16:9` / `9:16` constants in `main`.
+    pub target_aspect: Option<f64>,
 }
 
 /// `(offset, original bytes hex, new bytes hex, reason)` of a cut applied to the image
@@ -266,6 +272,8 @@ pub struct Rw<'o> {
     pub ro_off: i64,
     pub data_off: i64,
     pub bss: i64,
+    /// `DATA_END`: the image as the module has it (after the relayout) plus its bss
+    pub data_end: i64,
     pub img: Img,
     // layout
     pub far: bool,
@@ -311,22 +319,32 @@ pub struct Rw<'o> {
     // detector results (the fixups table)
     pub ue_cvars: Vec<(String, i64)>,
     pub fps_target: Option<(i64, i64)>,
+    /// the target frame rate is a float (`FPS_TARGET_F32`: `fps_target.find_float` found it)
+    pub fps_target_f32: bool,
     pub monolith_interval: Option<i64>,
     pub ue_fixed: Option<(i64, i64, u32)>,
     pub unity: unity_fps::UnityFps,
     pub ue_malloc: Option<ue_malloc::Found>,
     pub ue_region: Option<(i64, u32, Option<i64>)>,
+    /// the engine region's reservation bl (`UE_REGION_CALL`): fixups UE_REGION_RET is its return address
+    pub ue_region_call: Option<i64>,
     // frame step / stubs
     pub fs_state_off: i64,
     pub step_max: i64,
+    /// the frame step stubs only read the state page's settings (`ctx.no_step`): fixups NO_FRAME_STEP
+    pub no_step: bool,
     pub render_scale: i64,
     pub fs_capabilities: Vec<String>,
     /// the function a MATCH_FRAME_STEP rule matched (`FS_MATCH`)
     pub fs_match: Option<crate::stubs::FsMatch>,
     /// the function a MATCH_STUBS rule matched (`STUB_MATCH`)
     pub stub_match: Option<crate::stubs::FsMatch>,
+    /// the shared (sdk_patches.py / engine_patches.py) MATCH_STUBS groups that matched (`SHARED_STUB_MATCHES`)
+    pub shared_stub_matches: Vec<crate::stubs::FsMatch>,
     pub native_fps_blocked: bool,
     pub match_tsv: Option<String>,
+    /// the applied cuts that exist only to fit an iPhone's alias region (`ALIAS_APPLIED`): (offset, old, new), fixups ALIAS_CUT rows
+    pub alias_applied: Vec<(i64, String, String)>,
     // spin waits: (head, back-edges that enter the copy, instructions) and the text words they cover
     pub spin_sites: Vec<(i64, Vec<i64>, usize)>,
     pub spin_words: Vec<i64>,
@@ -604,6 +622,7 @@ pub fn rewrite_once(file: &[u8], file_name: &str, name: &str, opts: &Options) ->
         ro_off,
         data_off,
         bss,
+        data_end: image_len + bss,
         img: Img::with_orig_text(image, text_end as usize, pre_text.as_deref()),
         far,
         front,
@@ -642,19 +661,24 @@ pub fn rewrite_once(file: &[u8], file_name: &str, name: &str, opts: &Options) ->
         ordered: HashSet::new(),
         ue_cvars: Vec::new(),
         fps_target: None,
+        fps_target_f32: false,
         monolith_interval: None,
         ue_fixed: None,
         unity: unity_fps::UnityFps::default(),
         ue_malloc: None,
         ue_region: None,
+        ue_region_call: None,
         fs_state_off: 0,
         step_max: 0,
+        no_step: false,
         render_scale: 0,
         fs_capabilities: Vec::new(),
         fs_match: None,
         stub_match: None,
+        shared_stub_matches: Vec::new(),
         native_fps_blocked: false,
         match_tsv: None,
+        alias_applied: Vec::new(),
         spin_sites: Vec::new(),
         spin_words: Vec::new(),
     };
@@ -703,10 +727,36 @@ impl Rw<'_> {
         crate::mark("cuts/match");
         // Key page indices are fixed; the key page content is written by the loader as "actual key number × 8".
 
-        // ---- Unreal console variables in main ----
+        // ---- Unreal console variables, target frame rate, Monolith, Unity FPS (read-only detectors run in parallel) ----
+        let n = self.name.clone();
+        let (ue_cvar_res, fps_res, mono_res, unity_res, malloc_res) = {
+            let img_b = &self.img.b;
+            let (te, ro, da, de) = (self.text_end, self.ro_off, self.data_off, self.data_end);
+            let mut r_cvar = None;
+            let mut r_fps = None;
+            let mut r_mono = None;
+            let mut r_unity = None;
+            let mut r_malloc = None;
+            rayon::scope(|s| {
+                if name_is_main {
+                    s.spawn(|_| r_cvar = Some(ue_cvar::find_all(img_b, te, ro, da)));
+                    s.spawn(|_| {
+                        let (mut g, mut f, mut why) = fps_target::find_float(img_b, te, da, de);
+                        let f32_flag = g.is_some();
+                        if why.is_empty() {
+                            (g, f, why) = fps_target::find(img_b, te, ro, da);
+                        }
+                        r_fps = Some((g, f, f32_flag, why));
+                    });
+                    s.spawn(|_| r_mono = Some(monolith::find(img_b, te, ro, da)));
+                    s.spawn(|_| r_unity = Some(unity_fps::find_fps(img_b, te, ro, da)));
+                }
+                s.spawn(|_| r_malloc = Some(ue_malloc::find_malloc(img_b, te, ro, da, de)));
+            });
+            (r_cvar, r_fps, r_mono, r_unity, r_malloc.unwrap())
+        };
         if name_is_main {
-            let (found, why) =
-                ue_cvar::find_all(&self.img.b, self.text_end, self.ro_off, self.data_off);
+            let (found, why) = ue_cvar_res.unwrap();
             self.ue_cvars = found;
             if !self.ue_cvars.is_empty() {
                 let l: Vec<String> = self
@@ -714,7 +764,6 @@ impl Rw<'_> {
                     .iter()
                     .map(|(n, o)| format!("{n} at {o:#x}"))
                     .collect();
-                let n = self.name.clone();
                 self.say(format!(
                     "{n}: Unreal console variables (ue_cvar.py): {}",
                     l.join(", ")
@@ -722,7 +771,6 @@ impl Rw<'_> {
             }
             for w in why {
                 if let Some(r) = w.strip_prefix("[RED] ") {
-                    let n = self.name.clone();
                     self.say(format!(
                         "[RED] {n}: Unreal console variable {r}: the host cannot write it"
                     ));
@@ -730,9 +778,8 @@ impl Rw<'_> {
             }
             crate::mark("ue_cvar");
             // ---- a target frame rate the game steps by ----
-            let (g, f, why) =
-                fps_target::find(&self.img.b, self.text_end, self.ro_off, self.data_off);
-            let n = self.name.clone();
+            let (g, f, f32_flag, why) = fps_res.unwrap();
+            self.fps_target_f32 = f32_flag;
             if let (Some(g), Some(f)) = (g, f) {
                 self.fps_target = Some((g, f));
                 self.say(format!("{n}: {why} (fps_target.py)"));
@@ -741,7 +788,7 @@ impl Rw<'_> {
             }
             crate::mark("fps_target");
             // ---- Monolith's native interval ----
-            let (mi, why) = monolith::find(&self.img.b, self.text_end, self.ro_off, self.data_off);
+            let (mi, why) = mono_res.unwrap();
             if let Some(o) = mi {
                 self.monolith_interval = Some(o);
                 self.say(format!("{n}: {why} (monolith_fps.py)"));
@@ -766,9 +813,8 @@ impl Rw<'_> {
             }
             crate::mark("ue_fixed");
             // ---- Unity's frame rate ----
-            let (u, why) =
-                unity_fps::find_fps(&self.img.b, self.text_end, self.ro_off, self.data_off);
-            if u.target.is_some() || u.qs.is_some() {
+            let (u, why) = unity_res.unwrap();
+            if u.any() {
                 self.say(format!("{n}: {why} (unity_fps.py)"));
             }
             if why.contains("[RED] ") {
@@ -781,9 +827,7 @@ impl Rw<'_> {
 
         crate::mark("unity_fps");
         // ---- Unreal's FMallocBinned3 (any module) ----
-        let (found, why) =
-            ue_malloc::find_malloc(&self.img.b, self.text_end, self.ro_off, self.data_off);
-        let n = self.name.clone();
+        let (found, why) = malloc_res;
         if let Some(f) = found {
             for &c in &f.calls {
                 let old = hex(&self.img.b[c as usize..c as usize + 4]);
@@ -843,8 +887,9 @@ impl Rw<'_> {
                 ));
             }
             // ---- Unreal's engine address region ----
-            let (site, reg, x1, why) =
+            let (site, reg, x1, call, why) =
                 ue_region::find_region(&self.img.b, self.text_end, self.ro_off, self.data_off);
+            self.ue_region_call = call;
             if let Some(s) = site {
                 self.ue_region = Some((s, reg.unwrap(), x1));
                 self.say(format!("{n}: {why}"));
@@ -915,6 +960,25 @@ impl Rw<'_> {
     fn original_cuts(&mut self) -> Res<()> {
         let mut cuts: Vec<CutRow> = Vec::new();
         let registered = patches::cuts_for(&self.build_id);
+        // ALIAS_CUTS: those of the build's CUTS that exist only to fit an iPhone's small alias region (and the cuts of matched alias_only rules, below)
+        let mut alias_offs: Vec<i64> = patches::alias_cuts_for(&self.build_id).to_vec();
+        let mut stray: Vec<i64> = alias_offs
+            .iter()
+            .copied()
+            .filter(|o| !registered.unwrap_or(&[]).iter().any(|c| c.off == *o))
+            .collect();
+        if !stray.is_empty() {
+            stray.sort();
+            return Err(Fail::new(format!(
+                "ALIAS_CUTS of build {} name offsets that are not among its CUTS: [{}]",
+                self.build_id,
+                stray
+                    .iter()
+                    .map(|o| o.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
         if let Some(c) = registered {
             for x in c {
                 cuts.push(CutRow {
@@ -974,6 +1038,7 @@ impl Rw<'_> {
                 &mut |l| lines.push(l),
                 Some(&mut outcomes),
                 true,
+                Some(&mut alias_offs),
             )
             .map_err(|e| Fail::new(e.0))?;
             let r2 = matching::resolve_in(
@@ -982,6 +1047,7 @@ impl Rw<'_> {
                 &mut |l| lines.push(l),
                 Some(&mut sdk_outcomes),
                 false,
+                Some(&mut alias_offs),
             )
             .map_err(|e| Fail::new(e.0))?;
             for l in lines {
@@ -1024,6 +1090,17 @@ impl Rw<'_> {
         {
             self.patch_off += 0x10000;
         }
+        self.alias_applied = cuts
+            .iter()
+            .filter(|c| alias_offs.contains(&c.off))
+            .map(|c| (c.off, c.old.clone(), c.new.clone()))
+            .collect();
+        if self.alias_applied.len() > 32 {
+            return Err(Fail::new(format!(
+                "too many ALIAS_CUTS ({} > 32)",
+                self.alias_applied.len()
+            )));
+        }
         for c in &cuts {
             let (ob, nb) = (unhex(&c.old), unhex(&c.new));
             let cur = self.img.b.get(c.off as usize..c.off as usize + ob.len());
@@ -1031,6 +1108,14 @@ impl Rw<'_> {
                 let got = cur.map(hex).unwrap_or_default();
                 return Err(Fail::new(format!(
                     "cut original bytes mismatch {:#x}: {got}",
+                    c.off
+                )));
+            }
+            if alias_offs.contains(&c.off)
+                && !(ob.len() <= 16 && c.off + ob.len() as i64 <= self.text_end)
+            {
+                return Err(Fail::new(format!(
+                    "ALIAS_CUT at {:#x} exceeds loader bounds",
                     c.off
                 )));
             }
@@ -1042,7 +1127,62 @@ impl Rw<'_> {
 
     /// everything after the detectors: scans, sites, windows, spin waits (continued in `scan`, `sites`, `spin`)
     fn analyze_and_emit(&mut self) -> Res<()> {
-        crate::scan::run(self)
+        self.apply_widescreen_aspect();
+        crate::scan::run(self)?;
+        Ok(())
+    }
+
+    /// `Options::target_aspect` (off by default): patch code-referenced `16:9` / `9:16` constants in `main`.
+    pub(crate) fn apply_widescreen_aspect(&mut self) {
+        let Some(aspect) = self.opts.target_aspect else {
+            return;
+        };
+        if self.name != "main" || !(aspect.is_finite() && aspect > 0.0) {
+            return;
+        }
+        let sites = crate::detect::aspect_ratio::detect_aspect_sites(
+            &self.img.b,
+            self.text_end.max(0) as usize,
+        );
+        if sites.is_empty() {
+            return;
+        }
+        let edits = crate::detect::aspect_ratio::patch_aspect_sites(&sites, aspect);
+        for (off, bytes) in edits {
+            self.img.set_bytes(off as i64, &bytes);
+        }
+        self.say(format!(
+            "[aspect] patched {} constant site(s) for {:.3}",
+            sites.len(),
+            aspect
+        ));
+    }
+
+    /// `Options::apple_silicon_turbo` (off by default): LL/SC loops to LSE atomics (`turbo.rs`).
+    /// Called by `scan::run` once the code ranges are known (data blocks in the text are never
+    /// touched) and the exclusive accesses are ordered (so `ldxr` / `stxr` loops are promoted
+    /// too), before any window, site or spin analysis reads the image. Loops naming x18 are left
+    /// to the x18 windows. Every word goes through `Img::set`, so `orig_word` / `changed()` (and
+    /// `changed.tsv`) know about it.
+    pub(crate) fn apple_silicon_turbo(&mut self) {
+        if !self.opts.apple_silicon_turbo {
+            return;
+        }
+        let ranges: Vec<(usize, usize)> = self
+            .code_ranges
+            .iter()
+            .map(|&(s, e)| (s.max(0) as usize, e.max(0) as usize))
+            .collect();
+        let (edits, rep) = crate::turbo::plan_llsc_to_lse(&self.img.b, &ranges);
+        for (off, w) in edits {
+            self.img.set(off as i64, w);
+        }
+        if rep.ldadd_promoted + rep.swp_promoted + rep.bitop_promoted + rep.cas_promoted > 0 {
+            self.say(format!(
+                "[turbo] promoted {} ldadd + {} swp + {} bit-op + {} cas LL/SC loops to LSE",
+                rep.ldadd_promoted, rep.swp_promoted, rep.bitop_promoted, rep.cas_promoted
+            ));
+        }
     }
 
     fn finish(self) -> Res<Rewritten> {

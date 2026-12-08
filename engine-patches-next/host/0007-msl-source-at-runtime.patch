@@ -1,0 +1,301 @@
+# RE-CUT 2026-12-06 for engine-patches-next/host/: iOSBuilder paches/0007 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
+# Re-cut note: RECUT: prog_get / prog_fill / pending helpers re-built on upstream's prog_get_ref, stage mask and shader_missing_note; lib_borrow / lib_from_map kept before the source block
+#
+# --- header of the shipped patch (iOSBuilder paches/0007-msl-source-at-runtime.patch), unchanged ---
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 6dd4225..19e80c3 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -11478,10 +11478,11 @@ @implementation NvBfFn @end
+ #include "nvn_feedback.h"
+ @class NvRayProgram;
+ enum { PROG_ST_MESH = 1u << 6, PROG_ST_UNKNOWN = 1u << 7 };   // NvProg.stages: bits 0..5 = sh[0..5] (loaded or not), PROG_ST_MESH = NVN2 mesh in slot 4, PROG_ST_UNKNOWN = any stage unresolved
+-@interface NvProg : NSObject { @public NvShader *sh[6]; char gs_miss[17]; NvProg *tess_raster; NvProg *geo_raster, *geo_lean_raster; NvRayProgram *raytracing; int8_t c_sw, c_iw, c_img; uint8_t stages; void *pso_c_ps; uint64_t pso_c_stgen, pso_c_pass; uint8_t pso_c_flags; } @end   // c_sw / c_iw / c_img: prog_swrites, udc_note_draw's image write, image_prepare's written image slots; + 1 once known (the shaders are fixed once made); pso_c_*: per-program last pipeline cache (valid while g_pso_st_sgen, g_pass.serial and packed pso_flags match)   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
++@interface NvProg : NSObject { @public NvShader *sh[6]; char gs_miss[17]; NvProg *tess_raster; NvProg *geo_raster, *geo_lean_raster; NvRayProgram *raytracing; int8_t c_sw, c_iw, c_img; uint8_t stages; void *pso_c_ps; uint64_t pso_c_stgen, pso_c_pass; uint8_t pso_c_flags;
++    uint8_t pend, comb; NvShader *psh[6]; const prog_t *csrc[5]; uint64_t cser[5], pend_gen; } @end   // paches/0007, a library compiled in the background (prog_get): pend, the stages still to come (bits: the program's stage index; a combined program's (comb) stage), psh what came so far, sh empty until all have; csrc / cser, a combined program's source programs   // c_sw / c_iw / c_img: prog_swrites, udc_note_draw's image write, image_prepare's written image slots; + 1 once known (the shaders are fixed once made); pso_c_*: per-program last pipeline cache (valid while g_pso_st_sgen, g_pass.serial and packed pso_flags match)   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
+ @implementation NvProg @end
+ // Warm-up entry: built in the background, waiting to be taken by the submit thread. vs / fs are strong references (in pso they are only raw pointers, and the background dictionary is released when the task ends)
+-@interface WarmItem : NSObject { @public int kind, pull; NSString *key, *vs_key, *fs_key, *ts_key; NvShader *shader, *vs, *fs, *ts; pso_key pso; id<MTLFunction> fsfn; id object; } @end
++@interface WarmItem : NSObject { @public int kind, pull, record; NSString *key, *vs_key, *fs_key, *ts_key; NvShader *shader, *vs, *fs, *ts; pso_key pso; id<MTLFunction> fsfn; id object; } @end
+ @implementation WarmItem @end
+ static NSMutableDictionary<NSString *, NvShader *> *g_shcache;
+ 
+@@ -11778,7 +11779,106 @@ static int lib_copy_mode(void) {
+     }
+     return lib;
+ }
++// iOSBuilder paches/0007: a library shipped as Metal SOURCE. An iPhone that translated a game's shaders itself has no `xcrun
++// metal`, so its library carries <name>.metal where a Mac-built one carries <name>.metallib; the source is compiled here, at
++// its first use, with the options ios_metal.py gives the offline compiler that have a run-time equivalent (relaxed math,
++// preserved invariance, MSL 4.0 only for a source using vertex_value). Two names with the same source share one library
++// (a cut unit's _b/_bx/_bf), and the system's Metal compile cache keeps the work across launches.
++// A source that does not compile is remembered (its digest, with the error): the host asks for a library at every use
++// and must not pay a failing compile each time. Two threads wanting the same source at once (the prepare threads, the
++// prefetch and the submit thread) compile it once: the second waits for the first. Each compile runs on a serial queue of
++// its own at the QoS of the thread that asked first, and a thread that waits for it with no bound waits with dispatch_sync on
++// that queue, which lends the compile its QoS: the submit thread no longer waits on a condition variable for a compile the
++// prefetch runs at utility QoS (a priority inversion, before).
++// With DM_PSO_NOWAIT (paches/engine/0203, on by default on iOS) the submit thread does not compile a library a draw needs:
++// prog_get asks for a graphics stage's library with t_src_budget set, its compile runs at user-initiated QoS, and the thread
++// waits for it within what is left of the frame's budget, the one the pipelines' waits share (DM_PSO_NOWAIT_MS, 50 ms a
++// frame in all). A library not there by then is "pending" (t_src_pending; not a failure, nothing is remembered): its program
++// draws nothing until it is (prog_get, draw). One compile took 28-525 ms on an A17 Pro, 676 ms of a first session's 300
++// frames on the submit thread (Grizzy)
++static pthread_mutex_t g_src_lib_mu = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t g_src_lib_cv = PTHREAD_COND_INITIALIZER;
++static NSMutableDictionary<NSString *, id<MTLLibrary>> *g_src_libs;
++static NSMutableDictionary<NSString *, NSError *> *g_src_bad;
++static NSMutableDictionary<NSString *, dispatch_queue_t> *g_src_busy;   // the compiles under way, by digest: the serial queue each runs on
++static _Atomic long g_src_compiled, g_src_failed, g_src_pend_n; static _Atomic uint64_t g_src_ns;
++static _Atomic uint64_t g_src_gen;   // compiles finished: a pending program asks again when it moved (prog_get)
++static __thread int t_src_budget, t_src_pending;   // set by prog_get around a graphics stage's shader_get (DM_PSO_NOWAIT); set when its library was left pending
++static int pso_nowait_on(void); static uint64_t nw_left_ns(void); static void nw_spend_ns(uint64_t ns);   // paches/engine/0203: the switch and the frame's budget (submit thread)
++static NSString *src_sibling(NSString *path) {
++    return [path hasSuffix:@".metallib"] ? [[path stringByDeletingPathExtension] stringByAppendingPathExtension:@"metal"] : nil;
++}
++static NSData *msl_data(NSString *path);
++// Compiles src and publishes the result (the library, or the error remembered), waking the threads that wait for it. Any thread, g_src_lib_mu not held
++static id<MTLLibrary> src_compile(NSString *path, NSData *src, NSString *digest, NSError **err) {
++    NSError *e = nil;
++    id<MTLLibrary> lib = nil;
++    NSString *text = [[NSString alloc] initWithData:src encoding:NSUTF8StringEncoding];
++    if (!text) e = [NSError errorWithDomain:@"dm" code:1 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"%@ is not UTF-8", path]}];
++    else {
++        MTLCompileOptions *o = [MTLCompileOptions new];
++        o.mathMode = MTLMathModeRelaxed;   // -fmetal-math-mode=relaxed (the host targets iOS 26)
++        o.preserveInvariance = YES;
++        if ([text rangeOfString:@"vertex_value<"].location != NSNotFound) { if (@available(iOS 26.0, macOS 26.0, *)) o.languageVersion = MTLLanguageVersion4_0; }
++        uint64_t t0 = now_ns();
++        lib = [g_dev newLibraryWithSource:text options:o error:&e];
++        uint64_t dt = now_ns() - t0; g_src_ns += dt;
++        long n = lib ? ++g_src_compiled : (++g_src_failed, 0);
++        if (!lib) MLOG("[RED] shader source %s did not compile on this device (not tried again this run): %s", path.lastPathComponent.UTF8String, (e ? e.localizedDescription : @"?").UTF8String);
++        else if (n <= 3 || n % 500 == 0) MLOG("shader libraries from source: %ld compiled on this device (%.1f ms for %s; %.0f ms in all; %ld times a draw found one still compiling)",
++                                              n, dt / 1e6, path.lastPathComponent.UTF8String, g_src_ns / 1e6, (long)g_src_pend_n);
++        if (lib) lib_tag(lib, digest);
++    }
++    pthread_mutex_lock(&g_src_lib_mu);
++    if (lib) g_src_libs[digest] = lib;
++    else g_src_bad[digest] = e ? e : [NSError errorWithDomain:@"dm" code:2 userInfo:@{NSLocalizedDescriptionKey: @"no library"}];
++    [g_src_busy removeObjectForKey:digest]; g_src_gen++;
++    pthread_cond_broadcast(&g_src_lib_cv);
++    pthread_mutex_unlock(&g_src_lib_mu);
++    if (!lib && err) *err = e;
++    return lib;
++}
++static id<MTLLibrary> lib_from_source(NSString *path, NSData *src, NSError **err) {
++    NSString *digest = lib_digest(src.bytes, src.length);
++    int budget = t_src_budget && pso_nowait_on();   // DM_PSO_NOWAIT=0 or another caller: waited for until it is there, as before
++    uint64_t t0 = budget ? bp_now() : 0, until = budget ? t0 + nw_left_ns() : 0;
++    pthread_mutex_lock(&g_src_lib_mu);
++    if (!g_src_libs) { g_src_libs = [NSMutableDictionary dictionary]; g_src_bad = [NSMutableDictionary dictionary]; g_src_busy = [NSMutableDictionary dictionary]; }
++    for (;;) {
++        id<MTLLibrary> have = g_src_libs[digest]; NSError *bad = g_src_bad[digest]; dispatch_queue_t busy = g_src_busy[digest];
++        if (have || bad) { pthread_mutex_unlock(&g_src_lib_mu); if (budget) nw_spend_ns(bp_now() - t0); if (!have && err) *err = bad; return have; }
++        if (!busy) {   // its compile starts: at this thread's QoS, or user-initiated for the submit thread's draws (a draw is missing meanwhile)
++            qos_class_t q = budget ? QOS_CLASS_USER_INITIATED : qos_class_self(); if (q == QOS_CLASS_UNSPECIFIED) q = QOS_CLASS_DEFAULT;
++            busy = dispatch_queue_create("dm.nvn.msl-src", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, q, 0)); g_src_busy[digest] = busy;
++            // not bg_async: a compile always runs and publishes (threads may wait for it); the teardown waits for it in bg_group
++            dispatch_group_async(bg_group(), busy, ^{ @autoreleasepool { src_compile(path, src, digest, NULL); } });
++        }
++        if (!budget) {   // waits until it is there, lending the compile this thread's QoS (dispatch_sync on its queue: the compile is its only block)
++            pthread_mutex_unlock(&g_src_lib_mu); dispatch_sync(busy, ^{}); pthread_mutex_lock(&g_src_lib_mu);
++            continue;
++        }
++        uint64_t now = bp_now();   // the submit thread's draw: waits within what is left of the frame's budget
++        if (now >= until) {
++            pthread_mutex_unlock(&g_src_lib_mu); nw_spend_ns(bp_now() - t0); t_src_pending = 1;
++            long n = ++g_src_pend_n; if (n <= 16 || !(n & (n - 1))) MLOG("shader library %s is compiled in the background: its draws are skipped meanwhile (%ld so far; DM_PSO_NOWAIT=0: the draw waits)", path.lastPathComponent.UTF8String, n);
++            if (err) *err = nil;
++            return nil;
++        }
++        struct timespec rel = {(time_t)((until - now) / 1000000000ull), (long)((until - now) % 1000000000ull)};
++        pthread_cond_timedwait_relative_np(&g_src_lib_cv, &g_src_lib_mu, &rel);
++    }
++}
++static id<MTLLibrary> lib_from_file_bin(NSString *path, NSError **err);
++static int msl_has_file(NSString *path);
+ static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) {
++    NSString *src = src_sibling(path);
++    if (src && !msl_has_file(path)) {   // the .metallib ITSELF is absent (msl_has counts its source as present)
++        NSData *d = msl_data(src);
++        if (d) return lib_from_source(src, d, err);
++    }
++    return lib_from_file_bin(path, err);
++}
++static id<MTLLibrary> lib_from_file_bin(NSString *path, NSError **err) {
+     int fd = open(path.fileSystemRepresentation, O_RDONLY); struct stat st;
+     if (fd < 0) {   // not in the folder: the library's image, whose one descriptor is shared
+         int open_errno = errno, slot = -1; romfs_img *img; const img_ent *x = msl_image_file_slot(path, &img, &slot); msl_map f;
+@@ -12029,6 +12129,7 @@ @implementation FnOffSet @end
+     if (stage == 2 && !j) return nil;   // missing geometry translation: the caller's red line says so
+     NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", dir, pc];
+     id<MTLLibrary> lib = lib_from_file(lp, &e);
++    if (!lib && t_src_pending) return nil;   // paches/0007: compiled from source in the background (DM_PSO_NOWAIT), asked for again at the next draw
+     if (!lib || !j) { MLOG("[RED] failed to load shader %s: %s", pc.UTF8String, e ? e.localizedDescription.UTF8String : "no reflection json"); shader_missing_note(pc.UTF8String); return nil; }
+     if (![j[@"chain"] isEqual:@DMSH_CHAIN]) { MLOG("[RED] shader %s has translation chain version %s, but this host expects %s", pc.UTF8String, [[j[@"chain"] description] UTF8String], DMSH_CHAIN); return nil; }
+     if (layer && !j[@"entry_layer"]) { MLOG("[RED] vertex shader %s has no layer entry points", pc.UTF8String); return nil; }
+@@ -12158,9 +12259,11 @@ static int progpf_first(NSString *pc) {
+         return o;
+     }
+     uint64_t bt = bp_now(); o = shader_load_z(pc, stage, 0, zero, gen);
+-    if (!o) return nil;
++    if (!o) { if (t_src_pending) g_bp_lib_ns += bp_now() - bt; return nil; }   // paches/0007: the wait for a library left pending
+     progpf_first(ck);
+     g_shcache[ck] = o;
++    pso_record("S\t%s\t%d\n", pc.UTF8String, stage);
++    pso_user_record("S\t%s\t%d\n", pc.UTF8String, stage);
+     g_bp_lib_n++; g_bp_lib_ns += bp_now() - bt;
+     return o;
+ }
+@@ -12235,18 +12338,10 @@ static uint8_t prog_stage_bit(NSString *stage) {
+ static inline void *prog_fast(const prog_t *p) { return p && p == g_pg_lp && p->serial == g_pg_lser && g_ser_gen == g_pg_lgen ? (__bridge void *)g_pg_lpr : NULL; }
+ static inline void *prog_get_v(const prog_t *p) { void *f = prog_fast(p); return f ? f : prog_get_ref(p); }
+ #define PROG_GET(p) ((__bridge NvProg *)prog_get_v(p))   // into an __unsafe_unretained variable: no retain, release or autorelease
+-static void *prog_get_ref(const prog_t *cp) {   // Called only on the submit thread
+-    prog_t *p = (prog_t *)cp;
+-    if (!p) return NULL;   // no program bound: nil, as the callers that test S.prog first get (draw_'s passdump line tests it, the lines after it did not)
+-    uint64_t gen = g_ser_gen;
+-    if (p == g_pg_lp && p->serial == g_pg_lser && gen == g_pg_lgen && g_pg_lpr) return (__bridge void *)g_pg_lpr;
+-    __unsafe_unretained NvProg *have = p->serial ? serial_get(p->serial) : nil;
+-    if (!have && !p->nstage && p->serial) have = rtp_restore(p->serial);
+-    if (have) { g_pg_lp = p; g_pg_lser = p->serial; g_pg_lgen = gen; g_pg_lpr = have; return (__bridge void *)have; }
+-    shmap_load();
+-    NvProg *o = [NvProg new];
+-    int zero = program_depth_zero(p);
++// The stages of p in mask (bits: the stage index) into o (paches/0007: prog_get's loop, also asked again for the stages left pending)
++static void prog_fill(prog_t *p, NvProg *o, unsigned mask, int zero) {
+     for (unsigned i = 0; i < p->nstage; i++) {
++        if (!(mask >> i & 1)) continue;
+         // Key = sha256(first 0x880 bytes of the control section + code area): many of Mario's shaders share a control section but differ in code (dm/gfx/tools/shader_split.py). It was computed at SetShaders (hle_nvn.c): by now the game may have freed the control section
+         uint8_t md[8]; if (!prog_key(p, i, md)) MDIE("program stage %u has no shader key", i);
+         NSString *k = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]];
+@@ -12267,12 +12362,59 @@ static uint8_t prog_stage_bit(NSString *stage) {
+         int st = stage_of(stage);
+         if (st >= 6) MDIE("[RED] ray-tracing modules require a ray-tracing program builder");
+         o->stages |= prog_stage_bit(stage);
++        t_src_budget = st >= 0 && st < 5 && pso_nowait_on(); t_src_pending = 0;   // paches/0007: a graphics stage's library compiled from source may be left pending (compute waits)
+         NvShader *sh = st >= 0 ? shader_get_z([k stringByAppendingString:@"_b"], st, zero) : nil;
++        int pend = t_src_pending; t_src_budget = t_src_pending = 0;
++        if (pend) { o->pend |= (uint8_t)(1u << i); continue; }
++        o->pend &= (uint8_t)~(1u << i);
+         if (sh) o->sh[st] = sh; else { MLOG("[RED] shader %s (%s) failed to load: build the shaders with dm/gfx/tools/dmsh_build.py first", k.UTF8String, stage.UTF8String); shader_missing_note(k.UTF8String); }
+         if (sh && st == 5) up_mfx_read_color(sh, p, i);
+         if (!sh && st == 2) strlcpy(o->gs_miss, k.UTF8String, sizeof o->gs_miss);
+     }
+-    prog_fold_gs(o);   // a slice-writing geometry shader: the vertex shader's layer entry points instead
++}
++// paches/0007: a program with a stage left pending keeps the stages it has aside (psh) and none in sh until every stage is there: the draws skip it meanwhile (prog_pend_skip),
++// and the passes that look ahead see no shader (they skip a program without a vertex shader). Complete, it takes them, folds its geometry stage, and what was worked out from
++// it while it had none (prog_swrites, the image write and slot scans) is worked out again
++static void prog_hold(NvProg *o) { for (int st = 0; st < 6; st++) if (o->sh[st]) { o->psh[st] = o->sh[st]; o->sh[st] = nil; } }
++static void prog_publish(NvProg *o) {
++    for (int st = 0; st < 6; st++) if (o->psh[st]) { o->sh[st] = o->psh[st]; o->psh[st] = nil; }
++    prog_fold_gs(o);
++    o->c_sw = o->c_iw = o->c_img = 0; g_pso_dirty = 1; args_dirty_all();
++}
++// The program's object, as a plain pointer (prog_get): a function that returns an object hands it over retained-and-autoreleased whatever qualifier its return type has, two
++// runtime calls at each of the calls every draw makes; the serial table and lpr hold the object
++#define prog_get(cp) ((__bridge NvProg *)prog_get_ref(cp))
++static void *prog_get_ref(const prog_t *cp);
++// Asks again for the stages of pending program o (p's; a combined program's from its source programs) when a compile finished since, or the frame's budget has room to wait
++static void prog_again(prog_t *p, NvProg *o) {
++    uint64_t gen = atomic_load(&g_src_gen);
++    if (gen == o->pend_gen && !nw_left_ns()) return;
++    o->pend_gen = gen;
++    if (!o->comb) prog_fill(p, o, o->pend, program_depth_zero(p));
++    else for (int st = 0; st < 5; st++) {
++        if (!(o->pend >> st & 1)) continue;
++        if (!o->csrc[st] || o->csrc[st]->serial != o->cser[st]) { o->pend &= (uint8_t)~(1u << st); continue; }   // the source program changed: the stage stays empty
++        __unsafe_unretained NvProg *src = prog_get(o->csrc[st]);
++        if (src && src->pend) continue;
++        o->sh[st] = src ? src->sh[st] : nil; o->pend &= (uint8_t)~(1u << st);
++    }
++    if (o->pend) prog_hold(o); else prog_publish(o);
++}
++static void *prog_get_ref(const prog_t *cp) {   // Called only on the submit thread
++    prog_t *p = (prog_t *)cp;
++    if (!p) return NULL;   // no program bound: nil, as the callers that test S.prog first get (draw_'s passdump line tests it, the lines after it did not)
++    uint64_t gen = g_ser_gen;
++    if (p == g_pg_lp && p->serial == g_pg_lser && gen == g_pg_lgen && g_pg_lpr) return (__bridge void *)g_pg_lpr;   // never a pending program (below)
++    __unsafe_unretained NvProg *have = p->serial ? serial_get(p->serial) : nil;
++    if (!have && !p->nstage && p->serial) have = rtp_restore(p->serial);
++    if (have && have->pend) prog_again(p, have);   // paches/0007
++    if (have) { if (!have->pend) { g_pg_lp = p; g_pg_lser = p->serial; g_pg_lgen = gen; g_pg_lpr = have; } return (__bridge void *)have; }
++    shmap_load();
++    NvProg *o = [NvProg new];
++    o->pend_gen = atomic_load(&g_src_gen);
++    prog_fill(p, o, ~0u, program_depth_zero(p));
++    if (o->pend) prog_hold(o);   // paches/0007: asked again at its next use
++    else prog_fold_gs(o);   // a slice-writing geometry shader: the vertex shader's layer entry points instead
+     if (p->serial) { serial_put(p->serial, o); return (__bridge void *)o; }   // the serial table holds it
+     return (void *)CFAutorelease(CFBridgingRetain(o));   // a program with no serial: alive until the caller's pool drains, as a returned object was
+ }
+@@ -14729,9 +14871,12 @@ static inline __attribute__((always_inline)) void udc_note_draw(__unsafe_unretai
+     // if nothing changed (stale argument blocks, PR #2249). It can when the bound combination is the next to be replaced: more than NCMP combinations, a hit on the oldest, then a miss
+     if (&cp[i] == S.prog) i = next++ % NCMP;
+     if (cp[i].serial) serial_del(cp[i].serial);
+-    NvProg *o = [NvProg new];
+-    for (int st = 0; st < 5; st++) { ck[i][st] = S.bst[st]; cs[i][st] = S.bst[st] ? S.bst[st]->serial : 0; if (S.bst[st]) { __unsafe_unretained NvProg *src = prog_get(S.bst[st]); o->sh[st] = src ? src->sh[st] : nil; } }
+-    prog_fold_gs(o);   // the geometry stage came from another program (see prog_fold_gs)
++    NvProg *o = [NvProg new]; o->pend_gen = atomic_load(&g_src_gen);
++    for (int st = 0; st < 5; st++) { ck[i][st] = S.bst[st]; cs[i][st] = S.bst[st] ? S.bst[st]->serial : 0; if (S.bst[st]) { __unsafe_unretained NvProg *src = prog_get(S.bst[st]);
++        if (src && src->pend) { o->pend |= (uint8_t)(1u << st); o->csrc[st] = S.bst[st]; o->cser[st] = S.bst[st]->serial; continue; }   // paches/0007: taken when it is there (prog_again)
++        o->sh[st] = src ? src->sh[st] : nil; } }
++    if (o->pend) { o->comb = 1; prog_hold(o); }
++    else prog_fold_gs(o);   // the geometry stage came from another program (see prog_fold_gs)
+     memset(&cp[i], 0, sizeof cp[i]); cp[i].magic = MAGIC('P', 'R', 'O', 'G'); cp[i].serial = nvn_new_serial(); serial_put(cp[i].serial, o);
+     { static int once; if (!once++) MLOG("per-stage program binding: first combined program (vertex %s fragment %s)", o->sh[0] ? o->sh[0]->key : "-", o->sh[1] ? o->sh[1]->key : "-"); }
+     return &cp[i];
+@@ -18075,7 +18220,13 @@ static int pre_later_take(PreLater *l, int wait) {
+ // run, a name in the library, under g_pre_fail_lock
+ static _Atomic int g_pre_nolib; static NSString *g_pre_nolib_file;
+ // Whether the library has the file: in its folder, in its image (msl_image_file), or in the DM_ROMFS shader trailer
+-static int msl_has(NSString *path) { romfs_img *m; return !access(path.fileSystemRepresentation, F_OK) || msl_image_file(path, &m) != NULL || msl_trailer_has_path(path); }
++static int msl_has_file(NSString *path) { romfs_img *m; return !access(path.fileSystemRepresentation, F_OK) || msl_image_file(path, &m) != NULL || msl_trailer_has_path(path); }
++// paches/0007: a .metallib the library lacks counts as present when its .metal source is there (lib_from_file compiles it)
++static int msl_has(NSString *path) {
++    if (msl_has_file(path)) return 1;
++    NSString *src = src_sibling(path);
++    return src && msl_has_file(src);
++}
+ // 1 (and the file noted) when the library lacks <key><suffix>
+ static int pre_lib_absent(NSString *key, NSString *suffix) {
+     NSString *name = [key stringByAppendingString:suffix];
+@@ -23471,6 +23622,18 @@ static void shader_prefetch_rest(void) {
+     }
+     NSUInteger n = keys.count; if (n < 2) return;   // one alone loads as fast where its draw needs it
+     uint64_t t0 = bp_now(); int hy = hybrid_on();
++    if (pso_nowait_on()) {   // paches/0007: the submit thread waits for none of them (a library compiled from source takes 28-525 ms on an A17 Pro): they load in the background, as the
++        // prefetch's at program creation do (warm_claim takes them at the next submission), and a draw that comes first asks for its own within the frame's budget
++        for (NSUInteger i = 0; i < n; i++) { NSString *pc = keys[i]; int st = stages[i].intValue; if (!progpf_first(pc)) continue;
++            bg_async(pp_lib_queue(), ^{ @autoreleasepool {
++                NvShader *sh = shader_load(pc, st, 0);
++                if (sh && hy && sh->stage == 0 && sh->has_pull && !sh->layer_out) pull_load(sh);
++                if (!sh) return;
++                WarmItem *item = [WarmItem new]; item->kind = 0; item->record = 1; item->key = pc; item->shader = sh; warm_enqueue(item);
++            } }); }
++        g_pf_ns += bp_now() - t0;
++        return;
++    }
+     NSMutableArray *res = [NSMutableArray arrayWithCapacity:n]; for (NSUInteger i = 0; i < n; i++) [res addObject:NSNull.null];
+     dispatch_apply(n, DISPATCH_APPLY_AUTO, ^(size_t i) { @autoreleasepool {
+         NvShader *o = shader_load_z(keys[i], stages[i].intValue, 0, depths[i].intValue, gen);
+@@ -27989,7 +28152,15 @@ static __attribute__((noinline, cold)) void draw_passdump_cold(__unsafe_unretain
+ static uint64_t g_draw_cur_ps_pass, g_draw_mp_pass, g_draw_mp_gen;
+ static __unsafe_unretained id<MTLDepthStencilState> g_draw_cur_ds;
+ static uint64_t g_draw_cur_ds_pass;
+-static void draw(const p_draw *dw, const p_draw_idx *di) { cp_stamp start = cp_begin(); if (dw && dw->prim == DM_PRIM_MESH_TASKS) mesh_tasks_draw(dw); else draw_(dw, di); cp_end(5, start); }
++// paches/0007: a draw whose program still waits for a library compiled in the background (prog_get, DM_PSO_NOWAIT) is skipped, as one whose pipeline is (pso_get_)
++static int prog_pend_skip(void) {
++    if (g_geo_program || !S.prog) return 0;
++    __unsafe_unretained NvProg *pr = prog_get(S.prog);
++    if (!pr || !pr->pend) return 0;
++    PD("Z %llu draw skipped: a shader library of its program is compiled in the background (vertex %s)", g_stat_pass + !g_enc, pr->psh[0] ? pr->psh[0]->key : "-");
++    return 1;
++}
++static void draw(const p_draw *dw, const p_draw_idx *di) { cp_stamp start = cp_begin(); if (prog_pend_skip()) {} else if (dw && dw->prim == DM_PRIM_MESH_TASKS) mesh_tasks_draw(dw); else draw_(dw, di); cp_end(5, start); }   // prog_pend_skip: paches/0007
+ static void draw_(const p_draw *dw, const p_draw_idx *di) {
+     draw_body(dw, di);
+     if (__builtin_expect(g_ks_armed, 0)) ks_finish();

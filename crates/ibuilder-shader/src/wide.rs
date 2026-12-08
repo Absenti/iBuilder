@@ -540,7 +540,7 @@ fn storage_mentions(src: &str) -> HashMap<&str, usize> {
     out
 }
 
-/// `_DEVICE_REFERENCE`: `\bdevice\s+[^;{}()]*&` anywhere
+/// `_has_elem_device_ref`: `\bdevice\s+([^;{}()&]*)&`, ignoring `dm_loop_state&`, BufferBlock struct refs (`_NN&`), and `spvUnsafeArray::operator[]` (`device T& operator []`).
 fn device_reference(src: &str) -> bool {
     let b = src.as_bytes();
     let mut from = 0;
@@ -556,7 +556,24 @@ fn device_reference(src: &str) -> bool {
         let stop = b[q..]
             .iter()
             .position(|c| matches!(c, b';' | b'{' | b'}' | b'(' | b')' | b'&'));
-        if stop.is_some_and(|k| b[q + k] == b'&') {
+        if let Some(k) = stop.filter(|&k| b[q + k] == b'&') {
+            let body = src[q..q + k].trim();
+            if body == "dm_loop_state"
+                || (body.len() > 1
+                    && body.starts_with('_')
+                    && body[1..].bytes().all(|c| c.is_ascii_digit()))
+            {
+                continue;
+            }
+            if body == "T" {
+                let tail = &src[q + k + 1..];
+                let slice = &tail[..tail.floor_char_boundary(16.min(tail.len()))];
+                if let Some(rest) = slice.trim_start().strip_prefix("operator")
+                    && rest.trim_start().starts_with('[')
+                {
+                    continue;
+                }
+            }
             return true;
         }
     }
@@ -662,4 +679,40 @@ pub fn constant_reads<'a>(src: &'a str, read_only: &HashSet<u32>, mode: &str) ->
     }
     o.push_str(&src[at..]);
     Cow::Owned(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_reads_ignores_benign_device_refs() {
+        let ro = HashSet::from([0u32]);
+        // dm_loop_state&, _12&, and spvUnsafeArray::operator[] (device T& operator []) should NOT block constant_reads
+        let benign = "\
+struct dm_loop_state {};
+struct _12 {};
+template<typename T, uint N> struct spvUnsafeArray { device T& operator [](uint i) device { return elements[i]; } T elements[N]; };
+void helper(device dm_loop_state& ls, device _12& blk) {}
+struct spvDescriptorSetBuffer0 {
+    const device _12* fp_s0 [[id(0)]];
+};
+fragment void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]]) {
+    uint v = (*spvDescriptorSet0.fp_s0)._m0[0];
+}
+";
+        let out = constant_reads(benign, &ro, "fp");
+        assert!(
+            out.contains("constant _12* fp_s0 [[id(0)]];"),
+            "benign device refs should allow constant_reads promotion, got:\n{out}"
+        );
+
+        // An arbitrary element reference `device float&` MUST still block constant_reads
+        let unsafe_ref = format!("{benign}\nvoid bad(device float& elem) {{}}\n");
+        let blocked = constant_reads(&unsafe_ref, &ro, "fp");
+        assert!(
+            blocked.contains("const device _12* fp_s0 [[id(0)]];"),
+            "element device ref must still block constant_reads"
+        );
+    }
 }

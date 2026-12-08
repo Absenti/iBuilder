@@ -36,9 +36,81 @@ fn rewriter_version(ctx: &Ctx) -> Option<(&'static str, &str)> {
     }
 }
 
+/// The environment variable that turns the rewriter's Apple Silicon Turbo pass on (`ibuilder-cli`'s rewrite adapter reads it; the app sets it from its setting).
+pub const APPLE_SILICON_TURBO_ENV: &str = "IBUILDER_APPLE_SILICON_TURBO";
+
+/// Whether `IBUILDER_APPLE_SILICON_TURBO` turns the Turbo pass on: `1`, `on`, `yes` or `true` (any case), as the rewrite adapter parses it.
+pub fn apple_silicon_turbo(ctx: &Ctx) -> bool {
+    ctx.env.get(APPLE_SILICON_TURBO_ENV).is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "yes" | "true"
+        )
+    })
+}
+
 /// `rewrite_key(cfg, src, mods_digest)`: what a module's rewrite depends on. `Ok(None)` (no caching) without a `framework_id` or an `app_build` (`rewriter_version`).
-/// `mods_digest` is the digest `mods.plan` made for this module ("" for none: the key is then what it was before mods existed).
+/// `mods_digest` is the digest `mods.plan` made for this module ("" for none: the key is then what it was before mods existed). The Turbo pass changes the output, so it is
+/// in the key when on (`turbo=1`); off, the key is what it was before Turbo existed.
 pub fn rewrite_key(ctx: &Ctx, src: &Path, mods_digest: &str) -> std::io::Result<Option<String>> {
+    rewrite_key_with(ctx, src, mods_digest, apple_silicon_turbo(ctx))
+}
+
+fn parse_widescreen_aspect(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    let val = if let Some((num, den)) = s.split_once(':') {
+        let n: f64 = num.trim().parse().ok()?;
+        let d: f64 = den.trim().parse().ok()?;
+        if !(n.is_finite() && d.is_finite() && n > 0.0 && d > 0.0) {
+            return None;
+        }
+        n / d
+    } else {
+        s.parse().ok()?
+    };
+    (val.is_finite() && val > 0.0).then_some(val)
+}
+
+/// Resolve the active widescreen aspect target (`IBUILDER_WIDESCREEN_ASPECT` env overrides the game's
+/// `settings.tsv` `widescreen_aspect` row). Returns canonical `format!("{aspect:.6}")`, or `None` when unset, `"off"`, or invalid.
+pub fn widescreen_aspect(ctx: &Ctx) -> Option<String> {
+    let raw = if let Some(raw) = ctx.env.get("IBUILDER_WIDESCREEN_ASPECT") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    if !raw.is_empty() {
+        return parse_widescreen_aspect(&raw).map(|a| format!("{a:.6}"));
+    }
+    let tid = ctx.title_id()?;
+    let text = read_text(&ctx.docs.game_dir(&tid).join("settings.tsv")).ok()?;
+    let mut found: Option<String> = None;
+    for line in text.lines() {
+        let mut parts = line.split('\t');
+        if parts.next().map(str::trim) == Some("widescreen_aspect")
+            && let Some(val) = parts.next()
+        {
+            found = Some(val.trim().to_string());
+        }
+    }
+    found.and_then(|v| parse_widescreen_aspect(&v).map(|a| format!("{a:.6}")))
+}
+
+/// [`rewrite_key`] with the Turbo switch given instead of read from the environment.
+pub fn rewrite_key_with(
+    ctx: &Ctx,
+    src: &Path,
+    mods_digest: &str,
+    turbo: bool,
+) -> std::io::Result<Option<String>> {
     let Some((label, version)) = rewriter_version(ctx) else {
         return Ok(None);
     };
@@ -50,6 +122,16 @@ pub fn rewrite_key(ctx: &Ctx, src: &Path, mods_digest: &str) -> std::io::Result<
     if !mods_digest.is_empty() {
         h.update(b"mods=");
         h.update(mods_digest.as_bytes());
+        h.update(b"\0");
+    }
+    if turbo {
+        h.update(b"turbo=1\0");
+    }
+    if src.file_name().and_then(|s| s.to_str()) == Some("main")
+        && let Some(aspect) = widescreen_aspect(ctx)
+    {
+        h.update(b"aspect=");
+        h.update(aspect.as_bytes());
         h.update(b"\0");
     }
     let mut f = fs::File::open(src)?;
@@ -126,6 +208,7 @@ pub fn do_rewrite(ctx: &mut Ctx) -> Result<PathBuf> {
     // exefs patches (IPS, pchtxt) of the enabled mods, by build id
     let modplan = mods_plan(ctx, &exe_dir, &modules, false)?;
     let entry_of = |m: &str| modplan.iter().find(|(n, _)| n == m).map(|(_, e)| e);
+    let target_aspect = widescreen_aspect(ctx);
     for (i, m) in modules.iter().enumerate() {
         if ctx.cancelled() {
             return Err(PipelineError::Cancelled);
@@ -187,8 +270,11 @@ pub fn do_rewrite(ctx: &mut Ctx) -> Result<PathBuf> {
         {
             src = p;
         }
-        // only the big module is worth threads
-        let jobs = if m == "main" || modules.len() == 1 {
+        // only big modules (>= 4 MiB) or single-module titles are worth threads
+        let jobs = if m == "main"
+            || modules.len() == 1
+            || fs::metadata(&src).is_ok_and(|md| md.len() >= 4 * 1024 * 1024)
+        {
             rewrite_jobs_now(&ctx.cfg, &*ctx.log, &*ctx.mem, &ctx.thermal)
         } else {
             1
@@ -207,6 +293,7 @@ pub fn do_rewrite(ctx: &mut Ctx) -> Result<PathBuf> {
                 out_dir: &sub,
                 module: m,
                 jobs,
+                target_aspect: target_aspect.as_deref(),
             },
             &ctx.view(),
         ) {
@@ -290,4 +377,141 @@ pub fn rewrite_is_cached(ctx: &Ctx) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::env::MapEnv;
+    use crate::testutil::{TempDir, write};
+    use std::sync::Arc;
+
+    fn ctx_with(dir: &TempDir, env: &[(&str, &str)]) -> Ctx {
+        let mut cfg = Config::new();
+        cfg.set("app_build", "B1");
+        Ctx::builder(dir.path())
+            .config(cfg)
+            .env(Arc::new(MapEnv::with(env)))
+            .build()
+    }
+
+    /// The Turbo pass changes the rewritten module, so toggling it changes the key (a cached non-Turbo rewrite is not served to a Turbo build, nor
+    /// the reverse); off, the key is byte for byte what it was before Turbo existed.
+    #[test]
+    fn the_turbo_switch_is_in_the_rewrite_key() {
+        let d = TempDir::new("rewrite-key-turbo");
+        let src = d.join("main");
+        write(&src, "MAIN-1");
+        let key =
+            |env: &[(&str, &str)]| rewrite_key(&ctx_with(&d, env), &src, "").unwrap().unwrap();
+        let off = key(&[]);
+        assert_eq!(key(&[(APPLE_SILICON_TURBO_ENV, "0")]), off);
+        assert_eq!(key(&[(APPLE_SILICON_TURBO_ENV, "")]), off);
+        let on = key(&[(APPLE_SILICON_TURBO_ENV, "1")]);
+        assert_ne!(on, off);
+        for v in ["on", "YES", " true "] {
+            assert_eq!(key(&[(APPLE_SILICON_TURBO_ENV, v)]), on, "{v:?}");
+        }
+        let ctx = ctx_with(&d, &[]);
+        assert_eq!(rewrite_key_with(&ctx, &src, "", true).unwrap().unwrap(), on);
+        assert_ne!(
+            rewrite_key_with(&ctx, &src, "d1", true).unwrap(),
+            rewrite_key_with(&ctx, &src, "d1", false).unwrap()
+        );
+        // off: sha256("app_build=B1\0" + module), as before
+        let mut h = Sha256::new();
+        h.update(b"app_build=B1\0MAIN-1");
+        assert_eq!(off, hex(&h.finalize()));
+    }
+
+    #[test]
+    fn widescreen_aspect_reads_settings_tsv_and_env_overrides() {
+        let d = TempDir::new("rewrite-key-aspect");
+        let src = d.join("main");
+        let sub = d.join("subsdk0");
+        write(&src, "MAIN-1");
+        write(&sub, "SUB-1");
+
+        let profile_path = d.join("game.tsv");
+        write(&profile_path, "title_id\t0100123456789000\n");
+        let mut cfg = Config::new();
+        cfg.set("app_build", "B1");
+        cfg.set("profile", profile_path.to_str().unwrap());
+        let ctx_plain = Ctx::builder(d.path())
+            .config(cfg.clone())
+            .env(Arc::new(MapEnv::with(&[])))
+            .build();
+        assert_eq!(widescreen_aspect(&ctx_plain), None);
+        let key_off = rewrite_key(&ctx_plain, &src, "").unwrap().unwrap();
+        let sub_key_off = rewrite_key(&ctx_plain, &sub, "").unwrap().unwrap();
+
+        let settings_path = ctx_plain
+            .docs
+            .game_dir("0100123456789000")
+            .join("settings.tsv");
+        write(&settings_path, "fps\t60\nwidescreen_aspect\t16:10\n");
+        assert_eq!(widescreen_aspect(&ctx_plain).as_deref(), Some("1.600000"));
+        let key_16_10 = rewrite_key(&ctx_plain, &src, "").unwrap().unwrap();
+        assert_ne!(key_16_10, key_off);
+        assert_eq!(
+            rewrite_key(&ctx_plain, &sub, "").unwrap().unwrap(),
+            sub_key_off,
+            "non-main modules must keep identical rewrite keys"
+        );
+
+        let ctx_spaced = Ctx::builder(d.path())
+            .config(cfg.clone())
+            .env(Arc::new(MapEnv::with(&[(
+                "IBUILDER_WIDESCREEN_ASPECT",
+                "16 : 10",
+            )])))
+            .build();
+        assert_eq!(widescreen_aspect(&ctx_spaced).as_deref(), Some("1.600000"));
+        assert_eq!(
+            rewrite_key(&ctx_spaced, &src, "").unwrap().unwrap(),
+            key_16_10
+        );
+
+        let ctx_env = Ctx::builder(d.path())
+            .config(cfg.clone())
+            .env(Arc::new(MapEnv::with(&[(
+                "IBUILDER_WIDESCREEN_ASPECT",
+                "21:9",
+            )])))
+            .build();
+        assert_eq!(widescreen_aspect(&ctx_env).as_deref(), Some("2.333333"));
+        let key_21_9 = rewrite_key(&ctx_env, &src, "").unwrap().unwrap();
+        assert_ne!(key_21_9, key_16_10);
+        assert_eq!(
+            rewrite_key(&ctx_env, &sub, "").unwrap().unwrap(),
+            sub_key_off
+        );
+
+        let ctx_env_off = Ctx::builder(d.path())
+            .config(cfg.clone())
+            .env(Arc::new(MapEnv::with(&[(
+                "IBUILDER_WIDESCREEN_ASPECT",
+                "off",
+            )])))
+            .build();
+        assert_eq!(widescreen_aspect(&ctx_env_off), None);
+        assert_eq!(
+            rewrite_key(&ctx_env_off, &src, "").unwrap().unwrap(),
+            key_off
+        );
+
+        let ctx_env_bad = Ctx::builder(d.path())
+            .config(cfg)
+            .env(Arc::new(MapEnv::with(&[(
+                "IBUILDER_WIDESCREEN_ASPECT",
+                "bogus",
+            )])))
+            .build();
+        assert_eq!(widescreen_aspect(&ctx_env_bad), None);
+        assert_eq!(
+            rewrite_key(&ctx_env_bad, &src, "").unwrap().unwrap(),
+            key_off
+        );
+    }
 }

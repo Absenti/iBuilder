@@ -1,0 +1,365 @@
+# engine-patches-next only (no counterpart in engine-patches/): what the engine's own self-tests found on the re-cut series (HOST_TESTS=1, 2026-11-29). Applies after 0545.
+#
+# SOURCE (nvn_mtl.m, hle_thread.c):
+#   * 0414's dva_rps / dva_mps / dva_cps replace dev_rps / dev_mps / dev_cps (macros) and did not carry upstream d0824312's guards ("nvn/pipeline: reject missing required render functions": a
+#     descriptor without a vertex function, a mesh descriptor without mesh / fragment function, or a compute pipeline without a compute function, returns a build error instead of reaching Metal,
+#     where the debug layer asserts and a release build is undefined). t_pso_warm caught it (validateWithDevice: vertexFunction must not be nil). The guards are now in dva_rps / dva_mps / dva_cps.
+#   * hle_thread.c lock_acquire_for (used by SignalProcessWideKey 0x1D and WaitProcessWideKeyAtomic 0x1C timeout): adds the SDK 22+ kernel-ID owner lookup fallback that case 0x1A (ArbitrateLock) already has.
+#   * upstream 59fc8445's rop_f16_probe builds a pipeline inside mtl_init through dev_rps, which is 0414's archive path: it opened the device archive there, before the run's
+#     environment was read (DM_PSO_BINARY_ARCHIVE, the memory guard), and counted as a sixth pipeline. It now compiles plainly, as the archive-less engine did.
+# TESTS, ours, fitted to what upstream changed under them:
+#   t_pso_binary_archive (0414): upstream's dm_gfx_suspend writes the archives on a background group (gfx_archive_worker): the test waits for it (nvn_hle_wait_suspend) first;
+#   t_memless (0543): rh_trim_all(&n) is rh_trim_n(1, &n); t_memless_ab (0544): present_now takes ev_val and latch_ts; t_vk_msl_src (0538): spec_fn(fn, si);
+#   t_pso_pending: its fake device lacks supportsBCTextureCompression, which tex_desc -> bc_astc -> no_bc() (NX2Apple 0081) now sends.
+#   t_rt_recycle (line 85, "its heap is what the residency set holds") and t_pool_chunks (line 130, "and into the table a draw already encoded reads") failed the same way on the PURE NX2Apple v1.5.2
+#   tree (nxnative 34a7b06 + its 41 patches, nothing of ours; measured 2026-11-29): both tests assert what upstream changed on purpose, so they are fitted here (the code is not touched):
+#     - t_rt_recycle: res_add_at now adds a placed texture's own descriptor to the residency set beside its heap ("fragment sampling through its views also needs the parent texture descriptor"),
+#       so the check is heap AND texture resident, not heap and not texture;
+#     - t_pool_chunks: a newly read ID goes into a table by copy-on-write (pool_snap_set: "never mutating a buffer an in-flight submission may read"), so the table a draw already encoded reads is
+#       NOT written and the entry is in a fork of it (tb2 != tb, e[301] still the stand-in, e2[301] the new view): the check asserted the in-place write the old code made.
+#   With these, t_pso_pending is fixed above and every test of the host-unit / graphics list passes on the re-cut series (HOST_TESTS=1).
+#   v1.5.3 (2026-12-02) test updates: t_pso_warm (3-arg warm_prepare), t_shmap_warm (g_pso_user_fd & 3-arg warm_prepare), t_memless_ab (14-arg present_now), t_cpu_tex (owner-held retired
+#   descriptor views persist across submissions until treg_drop_transient_all(1)), t_pkg_evict (defer_drain_wait after mtl_drain to avoid completion-handler race).
+# A NEW TEST, t_chain_refuse: a shader library of another translation chain is refused by name and nothing aborts, as the next host (ce42b3f44d72) must do with a library the Rust stage 3 of the shipped
+#   chain (6c53446391cc) built: shader_load logs "[RED] shader <name> has translation chain version <old>, but this host expects <new>" and returns nil; shmap_read, with no folder b-<chain> for
+#   the host's chain, logs "[RED] shader library <dir>/b-<new> (a folder or a .img file) does not exist: translation chain version <new> ..." and does not use the old chain's folder. 7 checks, 0 failed.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 4d673d5..0abf739 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -560,6 +560,7 @@ static void dva_save(int wait_ms, int ending) {
+ }
+ // The MTLDevice's pipeline builds, through the archive (paches/0009's dev_* above are not reached from here on)
+ static id<MTLComputePipelineState> dva_cps(id<MTLFunction> f, NSError **out) {
++    if (!f) return missing_pipeline_function(@"compute", out);   // upstream v1.5.3 (dev_cps's guard): this archive path replaces dev_cps and must keep it
+     plain_compile_begin(); NSError *e = nil;
+     MTLComputePipelineDescriptor *cd = nil; id ps = nil;
+     if (f && dva_on()) { cd = [MTLComputePipelineDescriptor new]; cd.computeFunction = f; ps = dva_lookup(1, cd); }
+@@ -567,11 +568,14 @@ static void dva_save(int wait_ms, int ending) {
+     return compile_done(ps, e, out);
+ }
+ static id<MTLRenderPipelineState> dva_rps(MTLRenderPipelineDescriptor *d, NSError **out) {
++    if (!d.vertexFunction) return missing_pipeline_function(@"vertex", out);   // upstream d0824312 (dev_rps's guard): this archive path replaces dev_rps and must keep it
+     plain_compile_begin(); NSError *e = nil; id ps = dva_on() ? dva_lookup(0, d) : nil;
+     if (!ps) { ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&e]; if (ps && DVA_ST() == 1) dva_offer(0, d); }
+     return compile_done(ps, e, out);
+ }
+ static id<MTLRenderPipelineState> dva_mps(MTLMeshRenderPipelineDescriptor *d, NSError **out) {
++    if (!d.meshFunction) return missing_pipeline_function(@"mesh", out);   // upstream d0824312 (dev_mps's guards), as in dva_rps
++    if (!d.fragmentFunction) return missing_pipeline_function(@"mesh fragment", out);
+     plain_compile_begin(); NSError *e = nil; id ps = nil; int arch = 0;
+     if (@available(iOS 18.0, macOS 15.0, *)) arch = dva_on();
+     if (arch) ps = dva_lookup(2, d);
+@@ -1764,7 +1768,7 @@ static void rop_f16_probe(void) {
+         d.vertexFunction = [lib newFunctionWithName:@"clr_vs"];
+         d.fragmentFunction = [lib newFunctionWithName:@"clr_fs_0_float"];
+         d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+-        id<MTLRenderPipelineState> ps = dev_rps(d, &e);
++        plain_compile_begin(); id<MTLRenderPipelineState> ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&e]; compile_done(ps, e, &e);   // not dev_rps: that is 0414's archive path, and this runs inside mtl_init (it would open the archive there, before the environment of the run is read)
+         if (!ps) return;
+         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1 height:1 mipmapped:NO];
+         td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 6c794e2..8774c94 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1421,6 +1421,12 @@ check_t_mtl_opt_size: t_mtl_opt_size
+ 	MTL_DEBUG_LAYER=1 ./t_mtl_opt_size && MTL_DEBUG_LAYER=1 ./t_mtl_opt_size off
+ 
+ 
++# engine-patches-next/0546: a shader library of another translation chain is refused by name, nothing aborts (the Rust stage 3 of the shipped chain against the next host)
++t_chain_refuse: t_chain_refuse.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_chain_refuse.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_chain_refuse
++check_t_chain_refuse: t_chain_refuse
++	./t_chain_refuse
+ # engine-patches/0415 revision 3 (review L8): the learned list's state is set back at graphics teardown
+ t_session_reset: t_session_reset.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_session_reset.m $(MTL_T_SRC) $(FW)
+diff --git a/dm/gfx/tests/t_chain_refuse.m b/dm/gfx/tests/t_chain_refuse.m
+new file mode 100644
+index 0000000000000000000000000000000000000000..503ab24837dfaceed5c7817001a385ff0e4a51cb
+--- /dev/null
++++ b/dm/gfx/tests/t_chain_refuse.m
+@@ -0,0 +1,62 @@
++// A shader library of another translation chain is REFUSED, by name, and nothing aborts (engine-patches-next/0546; docs/ENGINE-UPSTREAM-SYNC.md, "a library built with the old chain"):
++// the host takes only libraries of its own chain (dmsh_chain.h DMSH_CHAIN, the folder b-<chain> and the "chain" of every shader's json). The Rust stage 3 that implements the shipped chain
++// (6c53446391cc, nxnative 033793f0) builds libraries the next host (ce42b3f44d72) must not read. Two refusals, each checked for its text and for the absence of an abort:
++//   1  one shader's json says another chain: shader_load logs "[RED] shader <name> has translation chain version <old>, but this host expects <new>" and returns nil (the draw is dropped, the game goes
++//      on); the same shader with the host's chain loads (the fixture is a good library: the refusal is the chain's, not a broken file)
++//   2  no folder b-<chain> for the host's chain: shmap_read says "[RED] shader library <dir> (a folder or a .img file) does not exist: translation chain version <new> ... has not been built yet"
++//      and a library under the OLD chain's name (b-6c53446391cc, as a build for the old host leaves it) is not looked at
++// Usage: t_chain_refuse   (compiles a one-function Metal fixture with xcrun metal, as t_pso_warm does)
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, ...) do { checks++; if (!(c)) { failed++; printf("  FAIL (line %d): ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
++// what MLOG wrote to stderr while `block` ran
++static NSString *captured(void (^block)(void)) {
++    fflush(stderr); int saved = dup(2); FILE *tmp = tmpfile(); dup2(fileno(tmp), 2);
++    block();
++    fflush(stderr); dup2(saved, 2); close(saved); fseek(tmp, 0, SEEK_END); long n = ftell(tmp); fseek(tmp, 0, SEEK_SET);
++    NSMutableData *d = [NSMutableData dataWithLength:n]; if (fread(d.mutableBytes, 1, n, tmp) != (size_t)n) n = 0; fclose(tmp);
++    return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
++}
++static int fixture(NSString *dir, NSString *name, const char *chain) {
++    NSString *metal = [dir stringByAppendingPathComponent:@"fixture.metal"], *lib = [dir stringByAppendingFormat:@"/%@.metallib", name];
++    if (![@"#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs(uint i [[vertex_id]]) { return float4(float(i), 0, 0.5, 1); }\n" writeToFile:metal atomically:YES encoding:NSUTF8StringEncoding error:nil]) return 0;
++    NSTask *t = [NSTask new]; t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/xcrun"]; t.arguments = @[@"-sdk", @"macosx", @"metal", metal, @"-o", lib];
++    if (![t launchAndReturnError:nil]) return 0; [t waitUntilExit]; if (t.terminationStatus) return 0;
++    NSDictionary *refl = @{@"chain": @(chain), @"route": @"B", @"entry": @"vs", @"entry_z": @"vs", @"bindings": @[], @"vertex_inputs": @[]};
++    return [[NSJSONSerialization dataWithJSONObject:refl options:0 error:nil] writeToFile:[dir stringByAppendingFormat:@"/%@.json", name] atomically:YES];
++}
++int main(void) { @autoreleasepool {
++    mtl_init();
++    NSString *root = [NSTemporaryDirectory() stringByAppendingFormat:@"t_chain_refuse-%d", getpid()];
++    NSString *dir = [root stringByAppendingFormat:@"/b-%s", DMSH_CHAIN];
++    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
++    const char *old_chain = "6c53446391cc";
++    CHECK(strcmp(old_chain, DMSH_CHAIN), "the fixture's old chain %s is not this host's", old_chain);
++    CHECK(fixture(dir, @"old-vs", old_chain) && fixture(dir, @"new-vs", DMSH_CHAIN), "the fixture libraries compile");
++    g_msl_dir = dir;
++    // 1: one shader's json carries another chain
++    __block NvShader *got_old = nil, *got_new = nil; __block int ran = 0;
++    NSString *log1 = captured(^{ got_old = shader_load(@"old-vs", 0, 0); got_new = shader_load(@"new-vs", 0, 0); ran = 1; });
++    NSString *want = [NSString stringWithFormat:@"[RED] shader old-vs has translation chain version %s, but this host expects %s", old_chain, DMSH_CHAIN];
++    CHECK(ran && got_old == nil, "a shader of the old chain is refused (nil)");
++    CHECK([log1 containsString:want], "the refusal names the shader and both chains; log: %s", log1.UTF8String);
++    CHECK(got_new != nil, "the same fixture under this host's chain loads: the refusal is the chain's");
++    // 2: the library folder of the host's chain is missing; one of the old chain is there
++    NSString *only_old = [root stringByAppendingFormat:@"/old"], *olddir = [only_old stringByAppendingFormat:@"/b-%s", old_chain];
++    [NSFileManager.defaultManager createDirectoryAtPath:olddir withIntermediateDirectories:YES attributes:nil error:nil];
++    fixture(olddir, @"old-vs", old_chain);
++    NSString *tsv = [root stringByAppendingPathComponent:@"shader_map.tsv"]; [@"0\t0\tvertex\told-vs\n" writeToFile:tsv atomically:YES encoding:NSUTF8StringEncoding error:nil];
++    setenv("DM_MSL_DIR", only_old.UTF8String, 1); setenv("DM_NVN_SHMAP", tsv.UTF8String, 1); g_shmap = nil;
++    NSString *log2 = captured(^{ shmap_read(); });
++    NSString *want2 = [NSString stringWithFormat:@"[RED] shader library %s/b-%s (a folder or a .img file) does not exist: translation chain version %s", only_old.UTF8String, DMSH_CHAIN, DMSH_CHAIN];
++    CHECK([log2 containsString:want2], "no library of this host's chain: named, with the folder it looked for; log: %s", log2.UTF8String);
++    CHECK(![g_msl_dir containsString:@(old_chain)], "the old chain's folder is not the one used (%s)", g_msl_dir.UTF8String);
++    [NSFileManager.defaultManager removeItemAtPath:root error:nil];
++    printf("t_chain_refuse: %d checks, %d failed\n", checks, failed);
++    return failed ? 1 : 0;
++} }
+diff --git a/dm/gfx/tests/t_cpu_tex.m b/dm/gfx/tests/t_cpu_tex.m
+index 006550c..d76d56c 100644
+--- a/dm/gfx/tests/t_cpu_tex.m
++++ b/dm/gfx/tests/t_cpu_tex.m
+@@ -107,7 +107,9 @@ static void finalized_upload(int write_after_record) {
+     CHECK(registered && registered.width == 4, "finalized registered descriptor resolves a Metal texture");
+     CHECK(tex_fit(2, tex_by_id(2), MTLTextureType2DArray, NVN_DPF_FLOAT, &compatible_id), "late compatible view resolves");
+     CHECK(mtl_wait(mtl_sub_commit(),5000000000ull), "registered descriptor upload completed");
+-    CHECK(!g_treg[1].view && !g_treg[2].view && !g_treg[2].alt, "late descriptor views retire at submission end");
++    CHECK(g_treg[1].view && !g_treg[1].transient_sub && g_treg[2].view && !g_treg[2].transient_sub && g_treg[2].alt, "owner-held retired descriptor views persist across submissions");
++    os_unfair_lock_lock(&g_rmu); treg_drop_transient_all(1); os_unfair_lock_unlock(&g_rmu);
++    CHECK(!g_treg[1].view && !g_treg[2].view && !g_treg[2].alt, "retired descriptor views drop on takeover or eviction");
+     // Resolve again: a retired serial may already hold an NvPkg in the ghost cache.
+     mtl_sub_begin(); mtl_exec(nvn_rec_linear(handle, NULL));
+     CHECK(mtl_wait(mtl_sub_commit(),5000000000ull), "recorded snapshot can be replayed again");
+diff --git a/dm/gfx/tests/t_memless.m b/dm/gfx/tests/t_memless.m
+index 87f4fd7..e550af9 100644
+--- a/dm/gfx/tests/t_memless.m
++++ b/dm/gfx/tests/t_memless.m
+@@ -185,7 +185,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+         // heap leaves the recycle pool (rh_trim_all, as the iPhone's policy does within 2 s) and the device's allocated size falls by it
+         NSData *ref[NF]; g_mlz_mode = 0;
+         { tex_t c = target(985200, NVN_FORMAT_RGBA8, 1); g_tw = g_th = 2048; tex_t d = target(985201, NVN_FORMAT_DEPTH32F, 1); g_tw = TW; g_th = TH; scene(&c, NULL, &d, NULL, 0, -1); for (int f = 0; f < NF; f++) ref[f] = g_out[f]; }
+-        unsigned nt = 0; rh_trim_all(&nt); mtl_drain();
++        unsigned nt = 0; rh_trim_n(1, &nt); mtl_drain();
+         g_mlz_mode = 1;
+         tex_t c = target(985202, NVN_FORMAT_RGBA8, 1); g_tw = g_th = 2048; tex_t d = target(985203, NVN_FORMAT_DEPTH32F, 1); g_tw = TW; g_th = TH;
+         uint64_t a0 = 0, a1 = 0; __weak id wp = nil; __weak id wheap = nil;
+@@ -193,10 +193,10 @@ int main(int argc, char **argv) { @autoreleasepool {
+             frame((uint64_t)f);
+             set_rt(&c, &d); clear_c(); clear_ds(1, 0); vp(); prog(); ds_state(1, 1, NVN_DEPTH_FUNC_LESS, 0, NVN_STENCIL_FUNC_ALWAYS, NVN_STENCIL_OP_KEEP); tdraw(0, 12);
+             g_out[f] = submit(&c, NULL);
+-            if (f == MLZ_CLEAN - 1) { rh_trim_all(&nt); mtl_drain(); a0 = g_dev.currentAllocatedSize; @autoreleasepool { id<MTLTexture> p = tex_get(d.serial); wp = p; wheap = p.heap; } }   // frame 2: the private depth texture exists
++            if (f == MLZ_CLEAN - 1) { rh_trim_n(1, &nt); mtl_drain(); a0 = g_dev.currentAllocatedSize; @autoreleasepool { id<MTLTexture> p = tex_get(d.serial); wp = p; wheap = p.heap; } }   // frame 2: the private depth texture exists
+         }
+         // a submission after the trim: the residency set's removals (res_remove) are committed with it, and the heap's last reference goes
+-        for (int k = 0; k < 3; k++) { rh_trim_all(&nt); mtl_drain(); frame(NF + (uint64_t)k); submit(NULL, NULL); }
++        for (int k = 0; k < 3; k++) { rh_trim_n(1, &nt); mtl_drain(); frame(NF + (uint64_t)k); submit(NULL, NULL); }
+         uint64_t f1 = g_dev.currentAllocatedSize; usleep(500000); a1 = g_dev.currentAllocatedSize;
+         printf("1b. device allocated right after the release %.1f MB, 0.5 s later %.1f MB\n", f1 / 1048576.0, a1 / 1048576.0);
+         CHECK(wp == nil, "1b. the private depth texture is deallocated (no engine table holds it)");
+diff --git a/dm/gfx/tests/t_memless_ab.m b/dm/gfx/tests/t_memless_ab.m
+index 6dc13c7..2038224 100644
+--- a/dm/gfx/tests/t_memless_ab.m
++++ b/dm/gfx/tests/t_memless_ab.m
+@@ -95,7 +95,7 @@ int main(void) { @autoreleasepool {
+         CHECK(!mtl_last_commit_error(), "submission has no Metal error (commit feedback)");
+         if (f >= N + 1 && f <= N + 3) { mlz_rec *r = &g_mlz[mlz_find(&d, 0) >= 0 ? mlz_find(&d, 0) : 0]; twin_seen += r->state == MLZ_MEMLESS && r->twin && tex_get(d.serial) != nil; }
+         if (f == N + 4) { pthread_mutex_lock(&g_smu); alias_key k = tex_alias_key(&d); id o = own_alias_get_locked(&k); pthread_mutex_unlock(&g_smu); twin_gone = !o; }
+-        present_now(&w, 0, (uint64_t)f, (uint64_t)f + 1, NULL, nil, 0);
++        present_now(tex_mtl(&w), w.serial, 0, (uint64_t)f, (uint64_t)f + 1, NULL, 0, 0, nil, 0, 0, 0, 0, NULL);   // + ev_val and latch_ts (upstream)
+         mtl_drain();
+     }
+     for (int k = 0; k < 200 && !atomic_load(&g_mab_written); k++) usleep(50000);
+diff --git a/dm/gfx/tests/t_pkg_evict.m b/dm/gfx/tests/t_pkg_evict.m
+index 7b83ad7..11e4bed 100644
+--- a/dm/gfx/tests/t_pkg_evict.m
++++ b/dm/gfx/tests/t_pkg_evict.m
+@@ -57,7 +57,7 @@ int main(void) { @autoreleasepool {
+     CHECK("the idle texture's serial no longer resolves to its copy", tex_get(t[0].serial) == nil);
+     CHECK("the used, GPU-written and pinned ones stay", tex_get(t[1].serial) && tex_get(t[2].serial) && tex_get(t[3].serial));
+     CHECK("its texture ID is marked", g_treg[ID0].evicted && !g_treg[ID0].view && !pool_seen(ID0));
+-    mtl_sub_begin(); finish(); mtl_drain();
++    mtl_sub_begin(); finish(); mtl_drain(); defer_drain_wait();
+     @autoreleasepool { id<MTLTexture> c = copy[0]; CHECK("the freed copy left the residency set", !c || !resident(c)); }
+     @autoreleasepool { id<MTLTexture> c = copy[1]; CHECK("the used one is still resident", c && resident(c)); }
+     // The walk leaves it the dummy (it would make a texture this small up front), the others keep theirs
+diff --git a/dm/gfx/tests/t_pool_chunks.m b/dm/gfx/tests/t_pool_chunks.m
+index 7b80095..e560f7f 100644
+--- a/dm/gfx/tests/t_pool_chunks.m
++++ b/dm/gfx/tests/t_pool_chunks.m
+@@ -173,7 +173,7 @@ int main(void) { @autoreleasepool {
+         pool_gpu(0, MTLTextureType2D, 0, 0, &tb2);
+         const uint64_t *e2 = (const uint64_t *)((const uint8_t *)tb2.contents + DMSH_POOL_HEAD);
+         CHECK("a read texture goes in, past the budget", g_treg[301].view && e2[301] == g_treg[301].view_rid && e2[301] != dummy);
+-        CHECK("and into the table a draw already encoded reads", e[301] != dummy && e[301] != was && !g_treg[301].stand);
++        CHECK("and the table a draw already encoded reads is not written: the entry goes into a fork of it (copy-on-write, pool_snap_set)", tb2 != tb && e[301] == was && e2[301] != was && !g_treg[301].stand);
+         CHECK("an unread one is still not made", UNREAD(e2, 302));
+         CHECK("a read render target no pass wrote stays the dummy", e2[303] == dummy);
+         os_unfair_lock_unlock(&g_rmu); finish();
+diff --git a/dm/gfx/tests/t_pso_binary_archive.m b/dm/gfx/tests/t_pso_binary_archive.m
+index 2bd56e2..4b7469a 100644
+--- a/dm/gfx/tests/t_pso_binary_archive.m
++++ b/dm/gfx/tests/t_pso_binary_archive.m
+@@ -121,6 +121,7 @@ static int s_write(const char *dir, const char *end) {   // a first session: bui
+     }
+     if (!strcmp(end, "suspend-kill")) {   // the app goes to the background (dm_gfx_suspend(1), app patch 0030), then the process is killed without a word
+         dm_gfx_suspend(1);
++        nvn_hle_wait_suspend();   // upstream's dm_gfx_suspend writes the archives on a background group (gfx_archive_worker): wait for it, then for the saves it queued
+         EXPECT("suspend: the write it started is done within 10 s", 0, dispatch_group_wait(g_dva_saves, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)));
+         show(log_since());
+         EXPECT("suspend: written", 1, atomic_load(&g_dva_wr));
+diff --git a/dm/gfx/tests/t_pso_pending.m b/dm/gfx/tests/t_pso_pending.m
+index dd0f36a..fa83b47 100644
+--- a/dm/gfx/tests/t_pso_pending.m
++++ b/dm/gfx/tests/t_pso_pending.m
+@@ -78,6 +78,7 @@ - (TestPipelineState *)resultForCall:(int)call;
+ @end
+ 
+ @implementation GateDevice
++- (BOOL)supportsBCTextureCompression { return YES; }   // tex_desc -> bc_astc -> no_bc() (NX2Apple 0081) asks the device; this fake has BC (the test fails the same on the pure NX2Apple tree)
+ - (instancetype)initBlockingThrough:(int)call nilCall:(int)nilCall {
+     if ((self = [super init])) {
+         pthread_mutex_init(&_mu, NULL); pthread_cond_init(&_cv, NULL);
+diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
+index b620dee..8db0fd8 100644
+--- a/dm/gfx/tests/t_pso_warm.m
++++ b/dm/gfx/tests/t_pso_warm.m
+@@ -404,7 +404,7 @@ static void budget_stop_case(NSString *dir) {
+     NSArray<WarmTask *> *tasks = warm_parse_cap(@[manifest], 1, &lines, &skipped);
+     EXPECT("budget parse keeps 1 row and skips 1", 1, lines == 1 && skipped == 1 && atomic_load(&g_warm_capped) == 1);
+     g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
+-    warm_prepare(tasks, lines);
++    warm_prepare(tasks, (long)tasks.count, lines);
+     warm_finish();
+     EXPECT("capped prepare builds only 1 pipeline", 1, g_warm_rps);
+     EXPECT("capped prepare does not trigger archive sweep", 0, atomic_load(&g_sweep_warm));
+@@ -418,7 +418,7 @@ static void budget_stop_case(NSString *dir) {
+     warm_budget_begin(1);
+     atomic_fetch_add(&g_mp_n[2], 1);
+     g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
+-    warm_prepare(tasks, lines);
++    warm_prepare(tasks, (long)tasks.count, lines);
+     warm_finish();
+     EXPECT("memory pressure stops prepare before compiling", 0, g_warm_rps);
+     EXPECT("pressure-stopped prepare sets budget stop reason 1", 1, atomic_load(&g_warm_budget_stop));
+diff --git a/dm/gfx/tests/t_shmap_warm.m b/dm/gfx/tests/t_shmap_warm.m
+index 5f8002c..975942d 100644
+--- a/dm/gfx/tests/t_shmap_warm.m
++++ b/dm/gfx/tests/t_shmap_warm.m
+@@ -148,14 +148,16 @@ int main(void) { @autoreleasepool {
+     long gz_lines = 0;
+     NSArray<WarmTask *> *gz_tasks = warm_parse(wp, &gz_lines);
+     EXPECT_EQ("warm_parse reads gzipped manifest rows", 1, gz_lines == 2 && gz_tasks.count == 2);
++    setenv("DM_PSO_USER_FIRST", "0", 1); g_pso_user_first = -1;
+     NSString *user_tsv = [dir stringByAppendingPathComponent:@"pso_user.tsv"];
+     setenv("DM_PSO_USER", user_tsv.UTF8String, 1);
+-    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
++    if (g_pso_user_fd >= 0) { close(g_pso_user_fd); g_pso_user_fd = -1; } g_pso_user_checked = 0; g_pso_user_seen = nil;
+     pso_user_record("C\t3333333333333333_b\n");   // already in pso_manifest.tsv.gz
+     pso_user_record("C\t4444444444444444_b\n");   // new row
+-    if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
++    if (g_pso_user_fd >= 0) { close(g_pso_user_fd); g_pso_user_fd = -1; }
+     NSString *user_out = [NSString stringWithContentsOfFile:user_tsv encoding:NSUTF8StringEncoding error:nil];
+     EXPECT_EQ("pso_user_record deduplicates against pso_manifest.tsv.gz", 1, [user_out isEqualToString:@"C\t4444444444444444_b\n"]);
++    unsetenv("DM_PSO_USER_FIRST"); g_pso_user_first = -1;
+     [NSFileManager.defaultManager removeItemAtPath:gz_path error:nil];
+     wp = warm_paths(NULL);
+     EXPECT_EQ("warm_paths falls back to pso_manifest.tsv when .gz is absent", 1, wp.count == 2 && [wp[0] isEqualToString:user_tsv] && [wp[1] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]]);
+@@ -267,13 +269,15 @@ int main(void) { @autoreleasepool {
+     wp = warm_paths(NULL);
+     EXPECT_EQ("warm_paths uses the downloaded manifest without a shader map path", 1, wp.count == 1 && [wp[0] isEqualToString:dl_gz]);
+     NSString *dl_user = [dl_root stringByAppendingPathComponent:@"pso_user.tsv"];
+-    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
++    setenv("DM_PSO_USER_FIRST", "0", 1); g_pso_user_first = -1;
++    if (g_pso_user_fd >= 0) { close(g_pso_user_fd); g_pso_user_fd = -1; } g_pso_user_checked = 0; g_pso_user_seen = nil;
+     pso_user_record("C\t5555555555555555_b\n");   // already in downloaded manifest
+     pso_user_record("C\t6666666666666666_b\n");   // new row
+-    if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
++    if (g_pso_user_fd >= 0) { close(g_pso_user_fd); g_pso_user_fd = -1; }
+     NSString *dl_user_out = [NSString stringWithContentsOfFile:dl_user encoding:NSUTF8StringEncoding error:nil];
+     EXPECT_EQ("pso_user_record deduplicates against the downloaded manifest without a shader map path", 1, [dl_user_out isEqualToString:@"C\t6666666666666666_b\n"]);
+     unsetenv("DM_SAVE");
++    unsetenv("DM_PSO_USER_FIRST"); g_pso_user_first = -1;
+ 
+     // Bounded prewarm (DM_PSO_WARM_MAX): user-first ordering, row capping, pso_user_record promotion of skipped seed rows, headroom/pressure budget, and prefetch default
+     g_shmap_path = [dir stringByAppendingPathComponent:@"shader_map.tsv"];
+@@ -321,10 +325,10 @@ int main(void) { @autoreleasepool {
+               [cap_tasks[2]->key isEqualToString:@"3333333333333333_b"]);
+ 
+     // When capped, a skipped seed row built on demand is recorded into pso_user.tsv so the next launch warms it first, while existing user rows stay deduplicated.
+-    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
++    if (g_pso_user_fd >= 0) { close(g_pso_user_fd); g_pso_user_fd = -1; } g_pso_user_checked = 0; g_pso_user_seen = nil;
+     pso_user_record("C\t4444444444444444_b\n");   // already in pso_user.tsv
+     pso_user_record("C\t8888888888888888_b\n");   // in seed past cap -> must be promoted into pso_user.tsv
+-    if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
++    if (g_pso_user_fd >= 0) { close(g_pso_user_fd); g_pso_user_fd = -1; }
+     user_out = [NSString stringWithContentsOfFile:user_tsv encoding:NSUTF8StringEncoding error:nil];
+     EXPECT_EQ("pso_user_record promotes skipped seed row when capped", 1,
+               [user_out isEqualToString:@"C\t4444444444444444_b\nC\t6666666666666666_b\nC\t8888888888888888_b\n"]);
+@@ -471,7 +475,7 @@ int main(void) { @autoreleasepool {
+     warm_budget_begin(1);
+     atomic_fetch_add(&g_mp_n[1], 1);
+     g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
+-    warm_prepare(cap_tasks, cap_lines);
++    warm_prepare(cap_tasks, (long)cap_tasks.count, cap_lines);
+     warm_finish();
+     EXPECT_EQ("warm_prepare stops before running tasks under OS memory pressure", 0, atomic_load(&g_warm_done));
+     EXPECT_EQ("warm_finish clears g_warm_running after budget stop", 0, atomic_load(&g_warm_running));
+diff --git a/dm/gfx/tests/t_vk_msl_src.m b/dm/gfx/tests/t_vk_msl_src.m
+index 5662353..589de7c 100644
+--- a/dm/gfx/tests/t_vk_msl_src.m
++++ b/dm/gfx/tests/t_vk_msl_src.m
+@@ -87,7 +87,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+     VkShaderModule ms = module(wspec, sizeof wspec);
+     CHECK(ms && ms->fn && ms->fn.functionConstantsDictionary.count == 1, "a function with a specialization constant");
+     int c7 = 7; VkSpecializationMapEntry me = {0, 0, 4}; VkSpecializationInfo si = {1, &me, 4, &c7};
+-    id<MTLFunction> sp = spec_fn(ms->fn, ms->key, 0, &si);
++    id<MTLFunction> sp = spec_fn(ms->fn, &si);
+     CHECK(sp && sp != ms->fn, "spec_fn specializes it through layer_fn_cv");
+     NSError *ce = nil;
+     CHECK(!layer_fn_cv([NSString stringWithFormat:@"vk_%s", knone], [MTLFunctionConstantValues new], &ce) && ce, "layer_fn_cv of a name without a library: nil and an error");
+diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
+index 792362e..08e849b 100644
+--- a/dm/host/hle_thread.c
++++ b/dm/host/hle_thread.c
+@@ -394,7 +394,10 @@ static uint32_t lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag) {
+         if (v == 0) { if (cas32(addr, &v, tag)) { wake(t, 0); return 0; } continue; }
+         if (cas32(addr, &v, v | WAITERS_BIT)) break;
+     }
+-    if (!h_peek(v & ~WAITERS_BIT, O_THREAD)) { wake(t, R_BAD_STATE); return v; }   // v & ~WAITERS_BIT is never the pseudo handle, which has that bit
++    uint32_t own = v & ~WAITERS_BIT;
++    thr_t *o = h_peek(own, O_THREAD);
++    if (!o && own) for (thr_t *c = g_all; c; c = c->all) if (!c->exited && (uint32_t)c->id == own) { o = c; break; }
++    if (!o) { wake(t, R_BAD_STATE); return v; }   // v & ~WAITERS_BIT is never the pseudo handle, which has that bit
+     t->wkind = 1; t->waddr = addr; t->wtag = tag;      // Still in g_wait, changed to a lock wait
+     t->wseq = ++g_wseq;                                  // The kernel inserts it anew into the lock owner's wait queue: at equal priority it goes after the existing lock waiters
+     return 0;

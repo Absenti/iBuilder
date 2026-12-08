@@ -39,6 +39,9 @@ impl Node {
 pub type Trees = HashMap<(i32, [u8; 16]), Option<Arc<Node>>>;
 
 fn lz4(raw: &[u8], size: usize) -> Res<Vec<u8>> {
+    if size > crate::inflate::MAX_DECODED {
+        red!("{}", crate::inflate::cap_error(crate::inflate::MAX_DECODED));
+    }
     let mut out = vec![0u8; size];
     match lz4_flex::block::decompress_into(raw, &mut out) {
         Ok(n) => {
@@ -52,6 +55,9 @@ fn lz4(raw: &[u8], size: usize) -> Res<Vec<u8>> {
 }
 
 fn decomp(raw: &[u8], size: usize, kind: u32) -> Res<Vec<u8>> {
+    if size > crate::inflate::MAX_DECODED {
+        red!("{}", crate::inflate::cap_error(crate::inflate::MAX_DECODED));
+    }
     match kind {
         0 => Ok(raw.to_vec()),
         1 => {
@@ -83,24 +89,51 @@ fn cstr(d: &[u8], p: usize) -> Res<(String, usize)> {
     }
 }
 
-/// `bundle_files(d)`: a UnityFS bundle to `[(node path, bytes)]`
-pub fn bundle_files(d: &[u8]) -> Res<Vec<(String, Vec<u8>)>> {
+fn bundle_header(d: &[u8]) -> Option<(u32, i64, usize, usize, u32, usize)> {
     if !starts(d, b"UnityFS\0") {
-        red!("ValueError: not UnityFS");
+        return None;
     }
-    let fmt = u32be(d, 8)?;
-    let (_, p) = cstr(d, 12)?;
-    let (_, mut p) = cstr(d, p)?;
-    let (_size, csz, usz, flags) = (
-        i64be(d, p)?,
-        u32be(d, p + 8)? as usize,
-        u32be(d, p + 12)? as usize,
-        u32be(d, p + 16)?,
-    );
+    let fmt = u32be(d, 8).ok()?;
+    let (_, p) = cstr(d, 12).ok()?;
+    let (_, mut p) = cstr(d, p).ok()?;
+    let size = i64be(d, p).ok()?;
+    let csz = u32be(d, p + 8).ok()? as usize;
+    let usz = u32be(d, p + 12).ok()? as usize;
+    let flags = u32be(d, p + 16).ok()?;
     p += 20;
     if fmt >= 7 {
         p = (p + 15) & !15;
     }
+    Some((fmt, size, csz, usz, flags, p))
+}
+
+/// Recognize a loose UnityFS bundle, including one with a short prefix and up to three zero padding bytes (`seedds/nxnative@25322e11`).
+pub fn bundle_payload(d: &[u8]) -> Option<&[u8]> {
+    if starts(d, b"UnityFS\0") {
+        return Some(d);
+    }
+    let head = sl(d, 0, d.len().min(256));
+    let start = find(head, b"UnityFS\0", 1)?;
+    let (fmt, size, csz, usz, flags, p) = bundle_header(sl(d, start, start.saturating_add(128)))?;
+    if !(6..=8).contains(&fmt) || size <= p as i64 {
+        return None;
+    }
+    let size_u = usize::try_from(size).ok()?;
+    let end = start.checked_add(size_u)?;
+    if end > d.len() || d.len() - end > 3 || d[end..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    if csz == 0 || csz > size_u - p || usz < 24 || (flags & 0x3f) > 3 {
+        return None;
+    }
+    Some(&d[start..end])
+}
+
+/// `bundle_files(d)`: a UnityFS bundle to `[(node path, bytes)]`
+pub fn bundle_files(d: &[u8]) -> Res<Vec<(String, Vec<u8>)>> {
+    let Some((_, _, csz, usz, flags, mut p)) = bundle_header(d) else {
+        red!("ValueError: not UnityFS");
+    };
     let info_raw = if flags & 0x80 != 0 {
         sl(d, d.len().saturating_sub(csz), d.len()).to_vec()
     } else {
@@ -141,6 +174,9 @@ pub fn bundle_files(d: &[u8]) -> Res<Vec<(String, Vec<u8>)>> {
     }
     let mut out: Vec<u8> = Vec::new();
     for (u, c, f) in blocks {
+        if out.len().saturating_add(u) > crate::inflate::MAX_DECODED {
+            red!("{}", crate::inflate::cap_error(crate::inflate::MAX_DECODED));
+        }
         out.extend_from_slice(&decomp(at(d, p, c), u, f & 0x3f)?);
         p += c;
     }
@@ -148,7 +184,9 @@ pub fn bundle_files(d: &[u8]) -> Res<Vec<(String, Vec<u8>)>> {
         .into_iter()
         .map(|(off, sz, name)| {
             let a = (off.max(0) as usize).min(out.len());
-            let b = ((off + sz).max(0) as usize).min(out.len()).max(a);
+            let b = (off.saturating_add(sz).max(0) as usize)
+                .min(out.len())
+                .max(a);
             (name, out[a..b].to_vec())
         })
         .collect())
@@ -1125,7 +1163,7 @@ mod tests {
     fn every_known_layout_parses_into_a_tree() {
         let t = known_trees();
         assert_eq!(t.len(), KNOWN_TREES.len());
-        assert_eq!(t.len(), 16);
+        assert_eq!(t.len(), 21); // 17: the Unity 2017.2 Shader (de4ca24d); 21: 2b67b381 (Shader 5.6 hash, 2020.1 Shader and ComputeShader, 5.5 ComputeShader)
         for ((cid, _), n) in &t {
             assert!(
                 matches!(n.ty.as_str(), "Shader" | "ComputeShader"),
@@ -1361,5 +1399,78 @@ mod tests {
         assert_eq!(t[&5], "AnimationClip");
         assert_eq!(t.len(), 4);
         assert!(common_strings(b"nothing here").is_none());
+    }
+
+    #[test]
+    fn bundle_payload_accepts_prefixed_with_padding_and_rejects_bad() {
+        assert_eq!(
+            bundle_payload(b"UnityFS\0rest"),
+            Some(&b"UnityFS\0rest"[..])
+        );
+
+        let make_prefixed =
+            |prefix_len: usize, fmt: u32, size_override: Option<i64>, pad: &[u8]| {
+                let mut inner = Vec::new();
+                inner.extend_from_slice(b"UnityFS\0");
+                inner.extend_from_slice(&fmt.to_be_bytes());
+                inner.extend_from_slice(b"5.x.x\0");
+                inner.extend_from_slice(b"2022.3.0f1\0");
+                let hdr_end = ((inner.len() + 20) + 15) & !15;
+                let body_len = 32usize;
+                let total_size = size_override.unwrap_or((hdr_end + body_len) as i64);
+                inner.extend_from_slice(&total_size.to_be_bytes());
+                inner.extend_from_slice(&16u32.to_be_bytes()); // csz
+                inner.extend_from_slice(&24u32.to_be_bytes()); // usz
+                inner.extend_from_slice(&2u32.to_be_bytes()); // flags (lz4)
+                inner.resize(hdr_end + body_len, 0xAA);
+                let mut full = vec![0x11u8; prefix_len];
+                let start = full.len();
+                full.extend_from_slice(&inner);
+                let end = full.len();
+                full.extend_from_slice(pad);
+                (full, start, end)
+            };
+
+        let (ok, s, e) = make_prefixed(64, 7, None, &[0, 0]);
+        assert_eq!(bundle_payload(&ok), Some(&ok[s..e]));
+
+        let (bad_pad, _, _) = make_prefixed(64, 7, None, &[0, 1]);
+        assert!(bundle_payload(&bad_pad).is_none());
+
+        let (bad_fmt, _, _) = make_prefixed(64, 5, None, &[]);
+        assert!(bundle_payload(&bad_fmt).is_none());
+
+        let (bad_trunc, _, _) = make_prefixed(64, 7, Some(4096), &[]);
+        assert!(bundle_payload(&bad_trunc).is_none());
+    }
+
+    #[test]
+    fn unity_decomp_rejects_sizes_past_max_decoded() {
+        let too_big = crate::inflate::MAX_DECODED + 1;
+        let want = crate::inflate::cap_error(crate::inflate::MAX_DECODED);
+        // Valid LZ4 block (16 zero bytes compressed) would succeed with `Ok(vec![0; 16])` if the
+        // cap check were absent, because `lz4_flex::block::decompress_into` succeeds into an oversized buffer.
+        let valid_lz4 = lz4_flex::block::compress(&[0x42u8; 16]);
+        let err_lz4 = lz4(&valid_lz4, too_big).unwrap_err().to_string();
+        assert!(
+            err_lz4.contains(&want),
+            "expected cap error, got: {err_lz4}"
+        );
+        let err_raw = decomp(&[0u8; 16], too_big, 0).unwrap_err().to_string();
+        assert!(
+            err_raw.contains(&want),
+            "expected cap error, got: {err_raw}"
+        );
+        let err_lzma = decomp(&[0x5d, 0, 0, 0x10, 0, 0], too_big, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_lzma.contains(&want),
+            "expected cap error, got: {err_lzma}"
+        );
+        let err_k2 = decomp(&valid_lz4, too_big, 2).unwrap_err().to_string();
+        assert!(err_k2.contains(&want), "expected cap error, got: {err_k2}");
+        let err_k3 = decomp(&valid_lz4, too_big, 3).unwrap_err().to_string();
+        assert!(err_k3.contains(&want), "expected cap error, got: {err_k3}");
     }
 }

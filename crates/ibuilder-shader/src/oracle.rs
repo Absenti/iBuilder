@@ -118,7 +118,6 @@ pub fn run_cases(
             local: c.local.clone(),
             has_tf: c.has_tf,
             tf: c.tf.as_ref(),
-            dual_want: false,
             partner_locs: partner,
             res: Some(&c.res),
             mesh: false,

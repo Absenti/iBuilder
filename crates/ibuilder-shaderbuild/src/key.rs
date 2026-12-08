@@ -5,7 +5,7 @@
 //! NUL: the cache format and this crate's version (`CODE_FP`), the chain id the host takes (it hashes the engine's tool sources and the translation options), the finish code's
 //! fingerprint (`Finisher::fingerprint`), what the tools say they are (`spirv-cross --version`), whether the pulling libraries are built, the translator's options, the package name, the shader's
 //! record bytes, its row of the shader map and of the conflict table, its row of the answer table (compact, key-sorted JSON), the profile's `nvn_*` / `shader_*` rows, its pairs
-//! (a vertex shader), whether it is in `dual_want` / `bf_want`. A vertex shader with pairs then takes its pixel shaders' digests too (`pair_keyed`), since `vs_pad` reads their MSL.
+//! (a vertex shader), whether it is in `bf_want`. A vertex shader with pairs then takes its pixel shaders' digests too (`pair_keyed`), since `vs_pad` reads their MSL.
 //!
 //! **Nothing to bump by hand.** `CODE_FP` carries a hash of the sources that decide an output (`build.rs`: this crate's `src/*.rs`, `ibuilder-shader`'s `src/**`), as the Python's `CODE_FP` hashed its
 //! own; a vendored crate without `ibuilder-shader` beside it falls back to the crate version (`IBSB_SRC_FP=none`), and then a release that changes outputs must change a version. `Finisher::fingerprint`
@@ -77,8 +77,8 @@ impl DigestBase {
         conflict_row: Option<&[u8]>,
         facts: Option<(&str, &Value)>,
         pairs: Option<&BTreeSet<String>>,
-        dual: bool,
         bf_want: bool,
+        mesh_vs: bool,
     ) -> String {
         let mut h = self.prefix.clone();
         let part = |h: &mut Sha256, tag: &str, v: &[u8]| {
@@ -105,8 +105,13 @@ impl DigestBase {
             .map(|p| p.iter().cloned().collect::<Vec<_>>().join(","))
             .unwrap_or_default();
         part(&mut h, "pairs", pairs_text.as_bytes());
-        part(&mut h, "dual", if dual { b"1" } else { b"0" });
         part(&mut h, "bf", if bf_want { b"1" } else { b"0" });
+        if mesh_vs {
+            // Only hashed when true so non-mesh cache entries keep their existing digests;
+            // b"2" keeps mesh_vs entries (which carry `_b.meshsrc` alongside `_b.metallib` for mesh
+            // composition) distinct from both non-mesh `.metallib`-only entries and older b"1" entries.
+            part(&mut h, "mesh_vs", b"2");
+        }
         hex_of(&h.finalize())
     }
 }

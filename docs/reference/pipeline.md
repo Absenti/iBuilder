@@ -4,7 +4,7 @@
 
 These crates run the whole build chain for one game inside one process:
 
-0. read the container (`.nup`) if the input is one,
+0. read the container (`.nup`, `.nsp` or `.xci`) if the input is one,
 1. derive the game profile,
 2. rewrite the NSO modules (`main`, `sdk`, `subsdk0`, ...),
 3. build the shader library (split the RomFS and `main`, translate, pack),
@@ -26,8 +26,9 @@ app-side run-marker logic). The stage workers are other crates (`ibuilder-profil
 
 `Stage { fn id(); fn run(&self, &mut Ctx) -> Result<StageOutcome> }`. `Ctx` holds everything the original kept in
 module globals (docs and bundle dirs, config, environment, logs, memory source, clock, thermal gate, timings, stats,
-shader-pack root, cancel flag, adapters, live queue), so two chains can live in one process. The stages are `NupStage`,
-`ProfileStage`, `RewriteStage`, `ShadersStage` and `AssembleStage` (`src/chain.rs`, `run_chain`, `ChainReport`).
+shader-pack root, cancel flag, adapters, live queue), so two chains can live in one process. The stages are `NupStage`
+(a `.nup`), `NspStage` (a `.nsp` / `.xci`, the same `nup` status and timing row: both are stage 1), `ProfileStage`,
+`RewriteStage`, `ShadersStage` and `AssembleStage` (`src/chain.rs`, `run_chain`, `ChainReport`).
 The process environment is written once, by `Env::commit()`, right before the guest runs.
 
 Workers plug in through the traits in `src/adapters.rs`:
@@ -40,6 +41,7 @@ Workers plug in through the traits in `src/adapters.rs`:
 | `Signer` | `ibuilder-sign::sign_file` (ad hoc). In the app, a C callback (`ibuilder_sign_fn`) |
 | `ShaderBackend`, `ShaderTools` | `ibuilder-shadersplit` + `ibuilder-shaderbuild`; tools are the app's C callbacks, or on the Mac the engine's binaries (feature `shader-host-tools`) |
 | `NupReader` | `ibuilder-nup` (`RustNup`, feature `nup`) |
+| `NspReader` | `hc-vfs` (`RustNsp`, feature `nsp`): `container::detect` then `extract::extract_to_with` |
 | `ModsHost` | `ibuilder-mods` (`RustMods`, feature `mods`) |
 | `BootHost` | `sys::boot::DlopenBoot` (`dlopen` of the host, call through `dm_host_probe_boot`) |
 | `LauncherBase` | not wired: the engine's launcher base document is not generated here |
@@ -135,7 +137,7 @@ guest early. The config text is not exported; keys and order are in `crates/ibui
 
 ```
 cargo build --release -p ibuilder-cli
-target/release/ibuilder (--exefs <ExeFS> | --nup <game.nup>) --out <dir> \
+target/release/ibuilder (--exefs <ExeFS> | --nup <game.nup> | --nsp <game.nsp|game.xci> --keys <prod.keys>) --out <dir> \
     [--bundle <engine dir: dm/games, dm/host>] [--host <host-prebuilt.dylib>] [--romfs <RomFS.img|manifest|dir>] \
     [--control <nacp>] [--modules "main subsdk0 sdk"] [--threads N] [--app-build ID] [--identifier ID] \
     [--shaders --shader-chain ID --engine <engine dir> [--shader-jobs N]] [--set KEY=VALUE]... \
@@ -147,6 +149,10 @@ written. The command prints, per step, wall time, peak resident size and footpri
 `--report` writes the same as TSV.
 
 - `--nup` reads a Switch 2 container into `<out>/extract` first (see profile-and-nup.md).
+- `--nsp` reads a `.nsp` or `.xci` into `<out>/extract` first, through `hc-vfs` (`--keys`, else `IBUILDER_PROD_KEYS`,
+  else `~/.switch/prod.keys`): the container is detected, so both extensions take the same path, a `.nsz`/`.xcz` is
+  refused with its reason, and ExeFS / `RomFS.img` / `control.nacp` / `icon.jpg` are written by extents, never whole in
+  memory. The stage fills `exe_dir`, `romfs`, `modules` (the ExeFS NSOs, `rtld` left out) and `icon`.
 - `--shaders` runs stage 3 between rewrite and assembly. It needs `--shader-chain` (the library is
   `b-<ID>.img`) and `--engine` (`dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate` and `spirv_cross_bin/spirv-cross` are run, never
   written), and a binary built with `--features shader-host-tools`, which runs those tools as child processes. That

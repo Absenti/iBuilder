@@ -69,7 +69,24 @@ fn the_rust_base_document_is_the_pythons_on_every_registered_game() {
                 Ok(got) => {
                     if serde_json::to_string(&got).unwrap() != serde_json::to_string(&want).unwrap()
                     {
-                        differ.push(format!("{id} {variant}: the documents differ"));
+                        // the first setting that differs, both sides, so a difference says where it is
+                        let rows = |d: &serde_json::Value| {
+                            d["settings"].as_array().cloned().unwrap_or_default()
+                        };
+                        let (g, w) = (rows(&got), rows(&want));
+                        let first = (0..g.len().max(w.len()))
+                            .find(|&i| {
+                                g.get(i).map(|v| v.to_string()) != w.get(i).map(|v| v.to_string())
+                            })
+                            .map(|i| {
+                                format!(
+                                    "setting {i}: Rust {} against the Python's {}",
+                                    g.get(i).map_or("none".into(), |v| v.to_string()),
+                                    w.get(i).map_or("none".into(), |v| v.to_string())
+                                )
+                            })
+                            .unwrap_or_else(|| "outside the settings".into());
+                        differ.push(format!("{id} {variant}: the documents differ ({first})"));
                     }
                     compared += 1;
                 }

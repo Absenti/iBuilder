@@ -231,7 +231,8 @@ fn run_jobs(thermal: Arc<ThermalGate>, n: usize, hold: Duration) -> usize {
 
 #[test]
 fn the_memory_gate_asks_the_thermal_gate() {
-    // py: "nothing hot: all six run together", "Low performance mode: no more than 2 at once, all still run", "serious heat: no new job starts", "it starts once the phone is back to fair"
+    // "nothing hot: all six run together", "Low performance mode: no more than 2 at once, all still run", "serious heat: the job still starts
+    // (the governor off is full speed)", "critical heat: no new job starts", "it starts once the phone is back to fair"
     let d = ibuilder_pipeline::testutil::TempDir::new("memgate");
     let path = d.join("gameapp.thermal");
     let mk = |poll: f64| {
@@ -244,6 +245,12 @@ fn the_memory_gate_asks_the_thermal_gate() {
     write(&path, "0 1\n");
     assert_eq!(run_jobs(mk(3.0), 6, Duration::from_millis(150)), 2);
     write(&path, "2 0\n");
+    assert_eq!(
+        run_jobs(mk(0.05), 1, Duration::from_millis(50)),
+        1,
+        "serious heat: the job starts (only critical heat stops new work)"
+    );
+    write(&path, "3 0\n");
     let th = mk(0.05);
     let gate = Arc::new(ShaderMemoryGate::new(
         Arc::new(FakeMem::new(0)),
@@ -258,7 +265,7 @@ fn the_memory_gate_asks_the_thermal_gate() {
     assert_eq!(
         started.load(Ordering::SeqCst),
         0,
-        "serious heat: no new job starts"
+        "critical heat: no new job starts"
     );
     write(&path, "1 0\n");
     t.join().unwrap();
@@ -1118,4 +1125,94 @@ fn the_device_model_of_a_row() {
     let env = ibuilder_pipeline::env::MapEnv::with(&[("SIMULATOR_MODEL_IDENTIFIER", "iPhone18,1")]);
     assert_eq!(device_model(&env), "iPhone18,1 (simulator)");
     assert!(!device_model(&ibuilder_pipeline::env::MapEnv::new()).is_empty());
+}
+
+#[test]
+fn a_finished_build_with_a_kept_cache_keeps_its_split_and_the_next_build_reads_nothing() {
+    // shader_cache_keep=1: the work folder of a FINISHED build holds the split only (and says so), the cache is kept, and the next build of the same inputs reads no shader, at full speed
+    let mut fx = stage3_fixture();
+    fx.set_cfg("shader_cache_keep", "1");
+    let work = fx.p(&format!("shaders/{STID}.work"));
+    let first = with_stub(&mut fx, false);
+    let pack = build_shaders_on_device(&mut fx.ctx).expect("a library");
+    assert_eq!(first.splits.load(Ordering::SeqCst), 1);
+    assert!(
+        work.join("pkg/ps_a.bin").is_file()
+            && work.join("tables/shader_map.tsv").is_file()
+            && work.join("split.ok").is_file()
+            && work.join("resume.json").is_file()
+            && work.join("kept.split").is_file(),
+        "{:?}",
+        fx.log.lines()
+    );
+    for gone in ["out", "profile", "splitjobs", "cas", "killed.runs"] {
+        assert!(!work.join(gone).exists(), "{gone} goes with the build");
+    }
+    assert!(fx.log.contains("shader split: ") && fx.log.contains("kept after the build"));
+    assert!(pack.join(format!("b-{CHAIN}.img")).is_file());
+    // the next build: no split, no "the system ended the last one" (no half-speed line), the marker is spent, and the split is kept again
+    fx.log.clear();
+    let second = with_stub(&mut fx, false);
+    build_shaders_on_device(&mut fx.ctx).expect("a library");
+    assert_eq!(
+        second.splits.load(Ordering::SeqCst),
+        0,
+        "{:?}",
+        fx.log.lines()
+    );
+    assert!(
+        fx.log.contains("the earlier build kept its split")
+            && fx.log.contains("not read again")
+            && !fx.log.contains("half the usual")
+            && !fx.log.contains("never finished"),
+        "{:?}",
+        fx.log.lines()
+    );
+    assert!(
+        work.join("kept.split").is_file(),
+        "kept again after this build"
+    );
+    // another split version: the kept folder is dropped, the shaders are read
+    fx.log.clear();
+    struct Other(Arc<Stub>);
+    impl ShaderBackend for Other {
+        fn split_version(&self) -> String {
+            "another-split".into()
+        }
+        fn split(
+            &self,
+            r: &SplitRequest<'_>,
+            l: &dyn ibuilder_pipeline::log::Log,
+        ) -> ibuilder_pipeline::Result<SplitResult> {
+            self.0.split(r, l)
+        }
+        fn build(
+            &self,
+            r: &BuildRequest<'_>,
+            p: &mut dyn FnMut(&str),
+        ) -> ibuilder_pipeline::Result<PathBuf> {
+            self.0.build(r, p)
+        }
+        fn live_translate(
+            &self,
+            r: &LiveRequest<'_>,
+            l: &dyn ibuilder_pipeline::log::Log,
+        ) -> ibuilder_pipeline::Result<LiveResult> {
+            self.0.live_translate(r, l)
+        }
+    }
+    let third = Arc::new(Stub::default());
+    fx.ctx.adapters.shaders = Some(Arc::new(Other(third.clone())));
+    build_shaders_on_device(&mut fx.ctx).expect("a library");
+    assert_eq!(
+        third.splits.load(Ordering::SeqCst),
+        1,
+        "{:?}",
+        fx.log.lines()
+    );
+    // without the setting the finished work folder is removed, as it always was
+    let mut fx2 = stage3_fixture();
+    with_stub(&mut fx2, false);
+    build_shaders_on_device(&mut fx2.ctx).expect("a library");
+    assert!(!fx2.p(&format!("shaders/{STID}.work")).exists());
 }

@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// the order of the helper's plain parameters (HMMA_ARGS)
-const ARGS: [&str; 18] = t::HMMA_ARGS;
+const ARGS: [&str; 20] = t::HMMA_ARGS;
 
 /// `\n(\w+) dmsh_hmma16816_f16\(([^)]*)\)\n\{` (the first one) -> (start of the match, return type, parameters, end of the match)
 fn find_definition(src: &str) -> Option<(usize, &str, &str, usize)> {
@@ -599,7 +599,7 @@ pub fn hmma_msl(src: &str) -> Result<Cow<'_, str>, PostError> {
         .unwrap_or(2)
         .max(2);
     let mut extra = format!(
-        ", thread simdgroup_half8x8 (&acc)[16], thread simdgroup_half8x8 (&am)[4], thread simdgroup_half8x8 (&bm)[{nb}], const int bmode"
+        ", thread simdgroup_half8x8 (&acc)[16], thread simdgroup_half8x8 (&am)[4], thread simdgroup_half8x8 (&bm)[{nb}], thread simdgroup_half8x8 (&dk)[48], const int bmode"
     );
     if direct {
         extra.push_str(&format!(
@@ -613,6 +613,22 @@ pub fn hmma_msl(src: &str) -> Result<Cow<'_, str>, PostError> {
             "(f & 16) != 0".to_string()
         } else {
             "false".to_string()
+        },
+    );
+    v.insert(
+        "agather",
+        if direct {
+            "(f & 64) != 0".to_string()
+        } else {
+            "false".to_string()
+        },
+    );
+    v.insert(
+        "shm_words",
+        if direct {
+            "(threadgroup uint*)&dm_shm[0]".to_string()
+        } else {
+            "(threadgroup uint*)nullptr".to_string()
         },
     );
     v.insert(
@@ -640,14 +656,14 @@ pub fn hmma_msl(src: &str) -> Result<Cow<'_, str>, PostError> {
         edits.push((
             c.end - 1,
             c.end - 1,
-            format!(", dm_acc, dm_am, dm_bm, {mode}{tail}"),
+            format!(", dm_acc, dm_am, dm_bm, dm_dk, {mode}{tail}"),
         ));
     }
     for (open_at, _) in &callers {
         edits.push((
             open_at + 2,
             open_at + 2,
-            format!("    simdgroup_half8x8 dm_acc[16], dm_am[4], dm_bm[{nb}];\n"),
+            format!("    simdgroup_half8x8 dm_acc[16], dm_am[4], dm_bm[{nb}], dm_dk[48];\n"),
         ));
     }
     edits.sort_by_key(|a| std::cmp::Reverse(a.0)); // stable: equal starts keep their order, as Python's sorted(reverse=True)

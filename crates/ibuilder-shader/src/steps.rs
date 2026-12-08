@@ -213,6 +213,33 @@ pub fn raw_noinline<'a>(src: &'a str, stage: &str) -> Cow<'a, str> {
     })
 }
 
+/// dmsh_rewrite.sparse_storage_inline (nxnative fed17fe7, in the chain since 100a5f2): the translator's sized sparse storage helpers (`dmsh_sparse_storage_load` / `_store` /
+/// `_address`) written plain `static`, so LLVM inlines them in ordinary shaders and keeps them out of line in huge loop-heavy ones (Apple's Metal front end hangs in LICM on
+/// thousands of inlined diamonds, upstream issue #3661); a mesh stage (`ms`) keeps (or gets again) always_inline, as for raw_noinline. `stage` as raw_noinline's.
+pub fn sparse_storage_inline<'a>(src: &'a str, stage: &str) -> Cow<'a, str> {
+    static HELPER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"\nstatic(?: inline __attribute__\(\(always_inline\)\))?\n(\w+ dmsh_sparse_storage_(?:load|store|address)\()",
+        )
+        .expect("static regex")
+    });
+    if !contains(src, "dmsh_sparse_storage_") {
+        return Cow::Borrowed(src);
+    }
+    let attr = if stage == "ms" {
+        " inline __attribute__((always_inline))"
+    } else {
+        ""
+    };
+    match HELPER.replace_all(src, |c: &regex::Captures| {
+        format!("\nstatic{attr}\n{}", &c[1])
+    }) {
+        // the Python returns its own string whatever it changed; keep Borrowed when the text is the same, as the callers only write a changed text
+        Cow::Owned(o) if o == src => Cow::Borrowed(src),
+        r => r,
+    }
+}
+
 /// dmsh_rewrite.mesh_subgroup_noinline: SPIRV-Cross's helpers that take a subgroup input (`gl_Subgroup*`) out of line in a mesh shader (Apple's mesh backend crashes inlining them),
 /// and every `thread T& gl_Subgroup*` parameter passed by value (out of line, the backend reads the lane ID through the reference as one value for the whole SIMD group).
 pub fn mesh_subgroup_noinline(src: &str) -> Cow<'_, str> {

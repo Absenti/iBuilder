@@ -13,6 +13,11 @@ pub struct PlayerPaths {
     /// the dump the export was made from
     pub dump: String,
     pub romfs: Option<PathBuf>,
+    /// The library is read-only in the bundle (`<bundle_game>/shaders`): `shader_packs=` points there and `shader_build=0` (nothing to build, nothing to add).
+    /// `false`: an export « sans les shaders », or one whose library was cloned out of the bundle: the library is the player's own writable
+    /// `<documents>/shaders` (a `<id>.shaders.tar` unpacks there), and `shader_build` stays at its default so that a boot with no library is REFUSED
+    /// (`RC_NO_SHADER_LIBRARY`) instead of running a game that draws nothing (`shader_build=0` returns "nothing to build", and the boot goes on).
+    pub shaders_in_bundle: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -52,11 +57,18 @@ pub fn config_text(p: &ConfigParams) -> String {
     if let Some(pl) = &p.player {
         extract = pl.bundle_game.join("extract");
         game = Some(pl.dump.clone());
-        extra.push(format!(
-            "shader_packs={}",
-            pl.bundle_game.join("shaders").display()
-        ));
-        extra.push("shader_build=0".to_string());
+        if pl.shaders_in_bundle {
+            extra.push(format!(
+                "shader_packs={}",
+                pl.bundle_game.join("shaders").display()
+            ));
+            extra.push("shader_build=0".to_string());
+        } else {
+            extra.push(format!(
+                "shader_packs={}",
+                documents.join("shaders").display()
+            ));
+        }
     } else if let Some(nup) = &p.nup_path {
         // A Switch 2 package: the chain reads it itself (extract_nup) before the profile.
         extra = vec![format!("nup={}", nup.display())];
@@ -192,6 +204,7 @@ mod tests {
                 bundle_framework: "/B/ExportedGame/fw".into(),
                 dump: "Grizzy.nsp".into(),
                 romfs: None,
+                shaders_in_bundle: true,
             }),
             ..Default::default()
         });
@@ -203,5 +216,27 @@ mod tests {
         assert_eq!(c.get("game"), Some("Grizzy.nsp"));
         assert_eq!(c.get("content"), Some(""));
         assert_eq!(c.get("romfs"), Some("/B/ExportedGame/extract/RomFS.img"));
+    }
+
+    /// An export « sans les shaders »: the library is the player's own writable Documents/shaders, and the config never says `shader_build=0`
+    /// (a boot with no library must be refused, not run blind).
+    #[test]
+    fn a_player_without_bundled_shaders_uses_its_writable_documents_shaders() {
+        let t = config_text(&ConfigParams {
+            documents: "/D".into(),
+            bundle: "/B".into(),
+            player: Some(PlayerPaths {
+                bundle_game: "/B/ExportedGame".into(),
+                bundle_framework: "/B/ExportedGame/fw".into(),
+                dump: "Zelda.nsp".into(),
+                romfs: None,
+                shaders_in_bundle: false,
+            }),
+            ..Default::default()
+        });
+        let c = Config::parse(&t);
+        assert_eq!(c.get("shader_packs"), Some("/D/shaders"));
+        assert_eq!(c.get("shader_build"), None);
+        assert_eq!(c.get("extract_out"), Some("/B/ExportedGame/extract"));
     }
 }

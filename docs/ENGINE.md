@@ -25,10 +25,15 @@ The script needs `IOSBUILDER_WORKTREE` (or `IOSBUILDER`), see [BUILDING.md](BUIL
    id and the patch markers as strings) and only then writes `dist/host/`: the two dylibs, `HOST-MANIFEST.txt` (what the
    tree is made of, sha256 of every patch and dylib, toolchain) and, with `HOST_TESTS=1`, `HOST-TESTS.txt`.
 
-Use the new host in an app build with `GAMEAPP_HOST=dist/host/host-prebuilt-loadable-{ios,sim}.dylib
-scripts/build-app.sh ...`; `app/inputs.tsv` then reports that the pin differs. To go back, leave `GAMEAPP_HOST` unset, or
-remove a patch from `engine-patches/` (or point `ENGINE_PATCH_DIR` at another folder) and rebuild. Patches that edit the
-same file may need a re-diff after one is removed.
+`scripts/package-ipa.sh` copies the host from `dist/host/` into the app. To go back, copy the dylibs of
+`dist/host/previous/` back, or remove a patch from `engine-patches/` (or point `ENGINE_PATCH_DIR` at another folder)
+and rebuild. Patches that edit the same file may need a re-diff after one is removed.
+
+`engine-patches/` is the frozen series of the host the app ships. The next engine base (a newer nxnative and NX2Apple)
+uses its re-cut in `engine-patches-next/` (with `base/`, `host/`, `load/`, and `PORTING.tsv`, which says what became of
+each patch), built with `IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh` into `dist/host-next/`; new fixes go there. See
+[BUILDING.md](BUILDING.md#the-engine-host-shipped-or-next-ibuilder_engine_next) and
+[ENGINE-UPSTREAM-SYNC.md](ENGINE-UPSTREAM-SYNC.md).
 
 ## The patches
 
@@ -132,6 +137,9 @@ The host reads `DM_*` environment variables. On the phone they go in a game's `D
 | `DM_PSO_PREPARE_PERCENT=<1..100>` | 100 | share of the prewarm lists built before the first frame (0412) |
 | `DM_PSO_PREPARE_TAIL=0\|user` | on | with a percentage below 100: `0` leaves the rest to on-demand builds, `user` builds this device's rows only |
 | `DM_PSO_USER_FIRST=0` | on | old list order instead of the learned list first (0413) |
+| `DM_PSO_TAIL_THREADS=<1..8>` | 2 | workers of the prewarm tail (0545); `1` with `DM_PSO_TAIL_QOS=utility` is the serial tail of 0412 / 0415 |
+| `DM_PSO_TAIL_QOS=utility\|background` | background | QoS of the tail's workers (0545) |
+| `DM_PSO_SEEN_FIRST=0` | on | the seed list in its own order instead of the tasks `shader_seen.tsv` names first (0545) |
 | `DM_PSO_BINARY_ARCHIVE=0` | on | turn the pipeline archive off (0414); `DM_PSO_ARCHIVE_MB` bounds its size |
 | `DM_PSO_TAIL_RESUME=0`, `DM_PSO_TAIL_HOT=1` | resume on, wait when hot | tail resume and heat behaviour (0415) |
 | `DM_PSO_NOWAIT=0` | set by the app | whether a draw that needs a pipeline waits for its compile |
@@ -182,10 +190,10 @@ The fork's per-game BC3 keep table, its Vulkan-layer BC storage and its benchmar
 ## Suspend and resume
 
 The host exports `dm_gfx_suspend(int on)` (both directions), `dm_audio_suspend(int on)`, `guest_clock_freeze_for(reason, on)`
-and `dm_focus_set(int)`. GameApp links no engine front end, so the app does what the front end would:
-`app/patches/0030-suspend-graphics-in-background.patch` calls them on `DidEnterBackground` / `WillEnterForeground`
-(focus 3, audio suspend, clock freeze, graphics suspend; the reverse with graphics first) and on
-`WillResignActive` / `DidBecomeActive` (focus 2 / 1).
+and `dm_focus_set(int)`. The app links no engine front end, so it is the app's job to do what the front end would:
+on entering the background, focus 3, audio suspend, clock freeze, graphics suspend; the reverse, graphics first, on
+returning; focus 2 / 1 on resigning / becoming active. The former .NET app did this; the Swift app does not call these
+symbols yet (they are checked as exports of a host update by `crates/hc-ota/src/host/gate.rs`).
 
 ## Testing
 

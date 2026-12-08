@@ -29,21 +29,7 @@ const SPIN_BAD: [&str; 40] = [
     "retaa", "retab", "eretaa", "eretab",
 ];
 
-// Instruction words that end every path through them, told apart by their encoding alone
-const SPIN_STOP: [(u32, u32); 12] = [
-    (0xFC000000, 0x94000000),
-    (0xFE000000, 0xD6000000),
-    (0xFF000000, 0xD4000000),
-    (0x3FC00000, 0x39000000),
-    (0x3FC00000, 0x3D000000),
-    (0x3FC00000, 0x3D800000),
-    (0x3FE00000, 0x38000000),
-    (0x3FE00C00, 0x38200800),
-    (0x3FE00000, 0x3C000000),
-    (0x3FE00000, 0x3C800000),
-    (0x3A400000, 0x28000000),
-    (0x3F200C00, 0x38200000),
-];
+// Spin-stop masks live in `ibuilder_a64::fast::is_spin_stop_fast`.
 
 /// register key: x0..x30 = 0..30, sp = 31, v0..v31 = 32..63, nzcv = 64, other names interned from 65
 type Reg = u8;
@@ -550,7 +536,7 @@ fn spin_quick(img: &[u8], t0: i64, hi: i64) -> bool {
                 a + ((((w >> 5) & 0x3FFF) ^ 0x2000) as i64 - 0x2000) * 4,
                 a + 4,
             ]
-        } else if SPIN_STOP.iter().any(|&(m, v)| w & m == v)
+        } else if ibuilder_a64::fast::is_spin_stop_fast(w)
             && !(matches!(w & 0xBFC00000, 0xB9000000 | 0x39000000 | 0x79000000)
                 || matches!(w & 0xBFE00C00, 0xB8000000 | 0x38000000 | 0x78000000))
         {

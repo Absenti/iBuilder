@@ -1,81 +1,94 @@
-//! The Legend of Zelda: Ocarina of Time (Switch 2, 0400486024DEC000): `FRAME_STEP` (the v131072 main's build ID) and `MATCH_FRAME_STEP` (the same stubs found by their
-//! functions' fingerprints) of `dm/games/0400486024DEC000/patches.py`: the frame ratio from the host's step, the dynamic resolution, and the screen shape stubs
-//! (`_camera_aspect`: widescreen / Hor+ for `screen_aspect wide`, the `ANAMORPHIC_ASPECT` capability) that only the build-ID form has.
-//! Ported against the patch file of `tools/overlay/` (the pinned engine's plus nxnative c12000da, the dynamic-resolution threshold scaled by 60 / the target fps, and
-//! b3d287fe, the render scale stubs of the 3D view-size update).
+//! The Legend of Zelda: Ocarina of Time (Switch 2, 0400486024DEC000): `MATCH_FRAME_STEP` of `dm/games/0400486024DEC000/patches.py` (engine v1.5.3): the frame ratio from the
+//! host's step in ticks of 1/120 s (`FRAME_STEP_120`), the dynamic resolution, the render scale of the 3D view-size update and the screen shape stubs (`SCREEN_ASPECT`:
+//! taller render targets, Vert+ projections, Layout2 panes and the HUD / menu bars of `shape_anchor.c`, a 16:9 movie viewport), found by their functions' fingerprints;
+//! two implementations: v131072 (the division at +0xe4, with render scale and screen shape) and v0 (1.0.0, at +0x108, the frame ratio and the dynamic resolution only).
+//! The build-ID `FRAME_STEP` of v131072 (and its `_camera_aspect` stubs) is gone upstream: v131072 takes the first rule.
 
 use crate::Res;
 use crate::stubs::{RulePort, StubCtx};
-use crate::stubs_games::{GamePort, f32_bits, word_hex};
-use ibuilder_a64::asm::{self, b};
+use crate::stubs_games::GamePort;
+use ibuilder_a64::asm::{self, b, bl};
 
 pub static PORT: GamePort = GamePort {
     profile: "0400486024DEC000",
-    digest: "0a49680646e29fc6",
-    frame_step: &[("e0f3ccfaf50065ae4ea01eb5aeb13b1a", frame_step_v131072)],
+    digest: "9ffd5357bd6a2fe2",
+    frame_step: &[],
     stubs: &[],
     match_frame_step: &[(
         "main",
-        &[RulePort {
-            stub: ocarina_frame_step,
-            find: None,
-        }],
+        &[
+            RulePort {
+                stub: frame_step,
+                find: None,
+            },
+            RulePort {
+                stub: frame_step_v0,
+                find: None,
+            },
+        ],
     )],
     match_stubs: &[],
 };
 
-/// `frame_step_v131072`: the registered build's stubs: its three functions at their v131072 offsets, then the screen shape stubs
-pub fn frame_step_v131072(ctx: &mut StubCtx) -> Res<()> {
-    ctx.base = 0x6e6be0;
-    ctx.others = vec![
-        ("dynamic resolution", Some(0x8065e0)),
-        ("dynamic resolution update", Some(0x805aa0)),
-        ("render scale", Some(0x31d3200)),
-    ];
-    ocarina_frame_step(ctx)?;
-    camera_aspect(ctx)
-}
+/// `frame_ratio`: after the ADRP of the state page into x16; the ADRP into x17 after the first 7 words (the add has read x17 then), a B back to the site + 4 after words
+/// 14 and 15. The ratio is step x base / unit, the unit the ticks a second the host counts the step in (state +0x38: 120, written by the loader for this stub; 0 divides by 60),
+/// and the units stepped are counted at +0x30. Until the host has decided a step, and at fps_target 0, the division runs
+const FRAME_RATIO: [u32; 15] = [
+    0xb9400211, // ldr w17,[x16]          target fps (0 = off)
+    0x340001f1, // cbz w17,orig (+15)
+    0xb9402211, // ldr w17,[x16,#0x20]    step
+    0x340001b1, // cbz w17,orig (+13)     not decided yet
+    0x1e230220, // ucvtf s0,w17
+    0xf9401a10, // ldr x16,[x16,#0x30]
+    0x8b110210, // add x16,x16,x17
+    0xf9001a30, // str x16,[x17,#0x30]    units stepped
+    0x1e210808, // fmul s8,s0,s1          step x base rate
+    0xb9403a30, // ldr w16,[x17,#0x38]    the step's ticks a second (0 = 60)
+    0x35000050, // cbnz w16,+2
+    0x52800790, // mov w16,#60
+    0x1e230200, // ucvtf s0,w16
+    0x1e201908, // fdiv s8,s8,s0          / the unit
+    0x1e201828, // orig: fdiv s8,s1,s0
+];
 
-/// the frame ratio: the function divides its base rate (60.0, or 30.0 while bit 0 of [x21+0x24f] is set) by the int frame rate at [x21+0x2c8] (fdiv s8,s1,s0 at +0xe4);
-/// the stub gives the ratio the host's step instead: step x base / 60, and counts the vsyncs stepped. Until the host has decided a step, and at fps_target 0, the division runs
-pub fn ocarina_frame_step(ctx: &mut StubCtx) -> Res<()> {
+/// `frame_step_at`: the frame ratio at `base + at` (fdiv s8,s1,s0), then the dynamic resolution, the render scale and the screen shape
+fn frame_step_at(ctx: &mut StubCtx, at: i64) -> Res<()> {
     let (st, base) = (ctx.state, ctx.base);
-    let site = base + 0xe4;
+    let site = base + at;
     ctx.site(site, "2818201e")?; // fdiv s8,s1,s0
     let start = ctx.here();
     let w = asm::adrp(16, ctx.here(), st)?;
     ctx.emit(w);
-    for w in [
-        0xb9400211u32, // ldr w17,[x16]          target fps (0 = off)
-        0x340001b1,    // cbz w17,orig (+13)
-        0xb9402211,    // ldr w17,[x16,#0x20]    step in vsyncs
-        0x34000171,    // cbz w17,orig (+11)     not decided yet
-        0x1e230220,    // ucvtf s0,w17
-        0xf9401a10,    // ldr x16,[x16,#0x30]
-        0x8b110210,    // add x16,x16,x17
-    ] {
+    for &w in &FRAME_RATIO[..7] {
         ctx.emit(w);
     }
     let w = asm::adrp(17, ctx.here(), st)?;
     ctx.emit(w);
-    for w in [
-        0xf9001a30u32, // str x16,[x17,#0x30]    vsyncs stepped
-        0x1e210808,    // fmul s8,s0,s1          step x base rate
-        0x52a84e10,    // mov w16,#0x42700000    60.0
-        0x1e270200,    // fmov s0,w16
-        0x1e201908,    // fdiv s8,s8,s0          / 60
-    ] {
+    for &w in &FRAME_RATIO[7..14] {
         ctx.emit(w);
     }
     let w = b(ctx.here(), site + 4)?;
     ctx.emit(w);
-    ctx.emit(0x1e201828); // orig: fdiv s8,s1,s0; back
+    ctx.emit(FRAME_RATIO[14]); // orig: fdiv s8,s1,s0; back
     let w = b(ctx.here(), site + 4)?;
     ctx.emit(w);
     let w = b(site, start)?;
-    ctx.put(site, &[w], "frame ratio: the host's step \u{d7} base rate / 60 instead of base rate / the game's frame rate (state page target fps; 0 = the game's ratio)");
-    ocarina_dynamic_resolution(ctx)?;
-    render_scale(ctx)
+    ctx.put(site, &[w], "frame ratio: the host's step \u{d7} base rate / its unit (state +0x38: 120 = ticks of 1/120 s, else 60) instead of base rate / the game's frame rate (state page target fps; 0 = the game's ratio)");
+    // takes its step in ticks of 1/120 s: the loader writes 120 at +0x38, and 40 fps (3 ticks) is offered
+    ctx.add_capability("FRAME_STEP_120");
+    dynamic_resolution(ctx)?;
+    render_scale(ctx)?;
+    screen_shape(ctx)
+}
+
+/// v131072: the division at +0xe4
+pub fn frame_step(ctx: &mut StubCtx) -> Res<()> {
+    frame_step_at(ctx, 0xe4)
+}
+
+/// v0 (1.0.0, main+0x6b5900, 0x9a8 bytes): the division at +0x108 (three more globals loaded into x21, x23 and x24 before it; the same free registers)
+pub fn frame_step_v0(ctx: &mut StubCtx) -> Res<()> {
+    frame_step_at(ctx, 0x108)
 }
 
 /// the level function of the game's dynamic resolution, held at full resolution (state +0x40 = 0) or climbing on the load measured at each level (DM_DYNAMIC_RESOLUTION).
@@ -105,7 +118,7 @@ const DRS_RENDER_SCALE_GUARD: [u32; 7] = [
     0xd65f03c0, // ret
 ];
 
-fn ocarina_dynamic_resolution(ctx: &mut StubCtx) -> Res<()> {
+fn dynamic_resolution(ctx: &mut StubCtx) -> Res<()> {
     let st = ctx.state;
     // not both found in this build (a red line from the locator): the game's own dynamic resolution
     let (Some(site), Some(_)) = (
@@ -234,341 +247,540 @@ fn render_scale(ctx: &mut StubCtx) -> Res<()> {
     Ok(())
 }
 
-// ---- the screen shape stubs (`_camera_aspect` and its helpers) ----
+// ---- the screen shape stubs (`screen_shape`) ----
 
-const ASPECT_STATE: i64 = 0xa4; // loader.c writes float ow / 1080.0f here when DM_SCREEN_ASPECT >= 1.8 (0 = 16:9)
-const ASPECT_ACK: i64 = 0x284;
-const PROJECTION_ACK: i64 = 0x288; // one last-applied aspect per camera site
+/// `screen_shape_functions`: the other functions of the v131072 rule the screen shape needs, every one of them, or none of the stubs goes in
+const SCREEN_SHAPE_FUNCTIONS: [&str; 18] = [
+    "graphics init",
+    "scene app init",
+    "base scene defaults",
+    "display mgr defaults",
+    "base res read",
+    "display target a",
+    "display target b",
+    "display target c",
+    "layout ortho",
+    "layout view ortho",
+    "perspective proj",
+    "camera update",
+    "device proj",
+    "layout calc matrix",
+    "pane global matrix",
+    "layout pane array",
+    "pane constructor",
+    "movie draw",
+];
 
-fn addi(rd: u32, rn: u32, imm: u32) -> u32 {
-    0x91000000 | ((imm & 0xfff) << 10) | (rn << 5) | rd
-}
-fn movz(wd: u32, imm: u32) -> u32 {
-    0x52800000 | ((imm & 0xffff) << 5) | wd
-}
-fn movk16(wd: u32, imm: u32) -> u32 {
-    0x72a00000 | ((imm & 0xffff) << 5) | wd
-}
-fn fmov_sw(sd: u32, wn: u32) -> u32 {
-    0x1e270000 | (wn << 5) | sd
-}
-fn fsub(sd: u32, sn: u32, sm: u32) -> u32 {
-    0x1e203800 | (sm << 16) | (sn << 5) | sd
-}
-fn fabs(sd: u32, sn: u32) -> u32 {
-    0x1e20c000 | (sn << 5) | sd
-}
-fn fcmp(sn: u32, sm: u32) -> u32 {
-    0x1e202000 | (sm << 16) | (sn << 5)
-}
-fn ldr_s(st: u32, xn: u32, off: u32) -> u32 {
-    0xbd400000 | ((off / 4) << 10) | (xn << 5) | st
-}
-fn ldar_w(wt: u32, xn: u32) -> u32 {
-    0x88dffc00 | (xn << 5) | wt
-}
-fn stlr_w(wt: u32, xn: u32) -> u32 {
-    0x889ffc00 | (xn << 5) | wt
-}
-fn str_s(st: u32, xn: u32, off: u32) -> u32 {
-    0xbd000000 | ((off / 4) << 10) | (xn << 5) | st
-}
-fn cbz_w(wt: u32, frm: i64, to: i64) -> u32 {
-    0x34000000 | ((((to - frm) >> 2) & 0x7ffff) as u32) << 5 | wt
-}
-fn b_cond(frm: i64, to: i64, cond: u32) -> u32 {
-    0x54000000 | ((((to - frm) >> 2) & 0x7ffff) as u32) << 5 | cond
+/// `patch_height` kinds
+#[derive(Clone, Copy)]
+enum Height {
+    Hi32By4Over3,
+    Hi32,
+    W10,
+    F32W8,
 }
 
-fn load_f32(words: &mut Vec<u32>, reg: u32, value: f64) {
-    let bits = f32_bits(value);
-    words.extend([movz(16, bits), movk16(16, bits >> 16), fmov_sw(reg, 16)]);
+/// the little-endian word of a site's original bytes (`int.from_bytes(bytes.fromhex(orig_hex), 'little')`)
+fn le_word(hex: &str) -> u32 {
+    let v = u32::from_str_radix(hex, 16).expect("a site's original word");
+    v.swap_bytes()
 }
 
-fn state_addr(ctx: &StubCtx, words: &mut Vec<u32>, reg: u32, off: i64) -> Res<()> {
-    let pc = ctx.here() + words.len() as i64 * 4;
-    words.extend([
-        asm::adrp(reg, pc, ctx.state + off)?,
-        addi(reg, reg, ((ctx.state + off) & 0xfff) as u32),
-    ]);
+fn patch_height(
+    ctx: &mut StubCtx,
+    site: i64,
+    orig_hex: &str,
+    state_off: u32,
+    kind: Height,
+    why: &str,
+) -> Res<()> {
+    ctx.site(site, orig_hex)?;
+    let start = ctx.here();
+    ctx.emit(le_word(orig_hex));
+    let w = asm::adrp(16, ctx.here(), ctx.state)?;
+    ctx.emit(w);
+    ctx.emit(0xb9400210 | ((state_off / 4) << 10)); // ldr w16, [x16, #state_off]
+    let body: &[u32] = match kind {
+        Height::Hi32By4Over3 => &[
+            0x340000b0, // cbz w16, +20
+            0x531e7610, // lsl w16, w16, #2
+            0x52800071, // mov w17, #3
+            0x1ad10a10, // udiv w16, w16, w17
+            0xb3607e08, // bfi x8, x16, #32, #32
+        ],
+        Height::Hi32 => &[
+            0x34000050, // cbz w16, +8
+            0xb3607e08, // bfi x8, x16, #32, #32
+        ],
+        Height::W10 => &[
+            0x34000050, // cbz w16, +8
+            0x2a1003ea, // mov w10, w16
+        ],
+        Height::F32W8 => &[
+            0x34000070, // cbz w16, +12
+            0x1e230200, // ucvtf s0, w16 (s0 overwritten at site+4)
+            0x1e260008, // fmov w8, s0
+        ],
+    };
+    for &w in body {
+        ctx.emit(w);
+    }
+    let w = b(ctx.here(), site + 4)?;
+    ctx.emit(w);
+    let w = b(site, start)?;
+    ctx.put(site, &[w], why);
     Ok(())
 }
 
-fn append_stub(
+/// the other function's start (screen_shape has checked they are all there)
+fn other_of(ctx: &StubCtx, name: &str) -> i64 {
+    ctx.other(name)
+        .expect("screen_shape checked every function")
+}
+
+/// a stub of words after the site's original instruction: the original, ADRP x16 to the state page, the words, a B back to the site + 4
+fn emit_after(
     ctx: &mut StubCtx,
     site: i64,
-    original: usize,
+    orig_hex: &str,
+    first: u32,
     words: &[u32],
-    reason: &str,
+    why: &str,
 ) -> Res<()> {
+    ctx.site(site, orig_hex)?;
     let start = ctx.here();
+    ctx.emit(first);
+    let w = asm::adrp(16, ctx.here(), ctx.state)?;
+    ctx.emit(w);
     for &w in words {
         ctx.emit(w);
     }
-    let w = b(ctx.here(), site + 4 * original as i64)?;
+    let w = b(ctx.here(), site + 4)?;
     ctx.emit(w);
-    let mut put = vec![b(site, start)?];
-    put.extend(std::iter::repeat_n(0xd503201fu32, original - 1));
-    ctx.put(site, &put, reason);
+    let w = b(site, start)?;
+    ctx.put(site, &[w], why);
     Ok(())
 }
 
-fn projection(
-    ctx: &mut StubCtx,
-    site: i64,
-    original: u32,
-    base: u32,
-    aspect_reg: u32,
-    projection_ack: i64,
-) -> Res<()> {
-    ctx.site(site, &word_hex(original))?;
-    let mut w = vec![original];
-    load_f32(&mut w, 16, 16.0 / 9.0);
-    w.extend([fsub(17, aspect_reg, 16), fabs(17, 17)]);
-    load_f32(&mut w, 16, 0.01);
-    w.push(fcmp(17, 16));
-    let stock = w.len();
-    w.push(0);
-    state_addr(ctx, &mut w, 17, projection_ack)?;
-    w.push(ldar_w(16, 17));
-    let no_ack = w.len();
-    w.push(0);
-    w.push(fmov_sw(16, 16));
-    w.extend([fsub(17, aspect_reg, 16), fabs(17, 17)]);
-    load_f32(&mut w, 16, 0.01);
-    w.push(fcmp(17, 16));
-    let stale = w.len();
-    w.push(0);
-    let apply = w.len();
-    state_addr(ctx, &mut w, 17, ASPECT_STATE)?;
-    w.push(ldar_w(16, 17));
-    let disabled = w.len();
-    w.push(0);
-    w.push(fmov_sw(aspect_reg, 16));
-    w.push(str_s(aspect_reg, base, 176));
-    state_addr(ctx, &mut w, 17, ASPECT_ACK)?;
-    w.push(stlr_w(16, 17));
-    state_addr(ctx, &mut w, 17, projection_ack)?;
-    w.push(stlr_w(16, 17));
-    let skip_restore = w.len();
-    w.push(0);
-    let disabled_at = w.len();
-    load_f32(&mut w, aspect_reg, 16.0 / 9.0);
-    w.push(str_s(aspect_reg, base, 176));
-    w.push(0x2a1f03f0);
-    state_addr(ctx, &mut w, 17, ASPECT_ACK)?;
-    w.push(stlr_w(16, 17));
-    state_addr(ctx, &mut w, 17, projection_ack)?;
-    w.push(stlr_w(16, 17));
-    let end = w.len();
-    let h = ctx.here();
-    let at = |i: usize| h + i as i64 * 4;
-    w[stock] = b_cond(at(stock), at(apply), 3);
-    w[no_ack] = cbz_w(16, at(no_ack), at(end));
-    w[stale] = b_cond(at(stale), at(end), 2);
-    w[disabled] = cbz_w(16, at(disabled), at(disabled_at));
-    w[skip_restore] = b(at(skip_restore), at(end))?;
-    append_stub(
-        ctx,
-        site,
-        1,
-        &w,
-        "camera projection: use drawable aspect for 16:9 views, restore stock ratio when disabled",
-    )
-}
-
-/// `_camera_aspect`: adapted by the engine from craftycorvid/oot-mod (MIT) for 0400486024DEC000 v131072 main
-fn camera_aspect(ctx: &mut StubCtx) -> Res<()> {
-    for (i, (site, original, base, areg)) in [
-        (0x3485cc0i64, 0x2d558400u32, 0u32, 1u32),
-        (0x004f1e8, 0x2d558ea0, 21, 3),
-        (0x023b9a8, 0x2d558c00, 0, 3),
-        (0x033b82c, 0x2d558440, 2, 1),
-    ]
-    .into_iter()
-    .enumerate()
+/// `screen_shape`: render sizes, projections, panes and movies agree on the output shape (state +0x48 the output height, +0x58 the aspect, +0x5c k = (16/9) / aspect,
+/// +0x60 the Vert+ tolerance)
+fn screen_shape(ctx: &mut StubCtx) -> Res<()> {
+    if SCREEN_SHAPE_FUNCTIONS
+        .iter()
+        .any(|n| ctx.other(n).is_none())
     {
-        projection(
-            ctx,
-            site,
-            original,
-            base,
-            areg,
-            PROJECTION_ACK + i as i64 * 4,
-        )?;
+        return Ok(());
     }
-
-    // render-view aspect
-    let site = 0x025d76ci64;
-    let orig = [0x1e2202a1u32, 0x1e221821];
-    ctx.site(site, &(word_hex(orig[0]) + &word_hex(orig[1])))?;
-    let mut w = orig.to_vec();
-    load_f32(&mut w, 16, 16.0 / 9.0);
-    w.extend([fsub(17, 1, 16), fabs(17, 17)]);
-    load_f32(&mut w, 16, 0.01);
-    w.push(fcmp(17, 16));
-    let skip_view = w.len();
-    w.push(0);
-    state_addr(ctx, &mut w, 17, ASPECT_STATE)?;
-    w.push(ldar_w(16, 17));
-    let skip_off = w.len();
-    w.push(0);
-    w.push(fmov_sw(1, 16));
-    let end = w.len();
-    let h = ctx.here();
-    w[skip_view] = b_cond(h + skip_view as i64 * 4, h + end as i64 * 4, 2);
-    w[skip_off] = cbz_w(16, h + skip_off as i64 * 4, h + end as i64 * 4);
-    append_stub(
-        ctx,
-        site,
-        orig.len(),
-        &w,
-        "render-view aspect: match the widened camera on the output view",
-    )?;
-
-    // full-screen 2D layout
-    let site = 0x0774368i64;
-    let orig_w = 0xad401041u32;
-    ctx.site(site, &word_hex(orig_w))?;
-    let mut w = vec![
-        orig_w,
-        0x1e260030,
-        movz(17, f32_bits(2.0 / 3840.0)),
-        movk16(17, f32_bits(2.0 / 3840.0) >> 16),
-        0x6b11021f,
+    // All 1920x1080, 2560x1440, 1280x720, and 1080.0f height sites across InitializeGraphicsSystem, scene defaults, and display manager.
+    use Height::*;
+    let sites: [(&str, i64, &str, u32, Height, &str); 11] = [
+        (
+            "graphics init",
+            0x204,
+            "08b4c0f2",
+            0x48,
+            Hi32By4Over3,
+            "swapchain height = host oh * 4 / 3",
+        ),
+        (
+            "graphics init",
+            0x3c0,
+            "8886e8f2",
+            0x50,
+            Hi32,
+            "virtual screen height = host layout height",
+        ),
+        (
+            "scene app init",
+            0x168,
+            "08b4c0f2",
+            0x48,
+            Hi32By4Over3,
+            "scene app RT height (2560x1440 -> 2560 x oh*4/3)",
+        ),
+        (
+            "scene app init",
+            0x174,
+            "0887c0f2",
+            0x48,
+            Hi32,
+            "scene app RT height (1920x1080 -> 1920 x oh)",
+        ),
+        (
+            "base scene defaults",
+            0x38c,
+            "0887c0f2",
+            0x48,
+            Hi32,
+            "base scene full height (1920x1080 -> 1920 x oh)",
+        ),
+        (
+            "base scene defaults",
+            0x39c,
+            "085ac0f2",
+            0x4c,
+            Hi32,
+            "base scene layout height (1280x720 -> 1280 x lh)",
+        ),
+        (
+            "display mgr defaults",
+            0x00c,
+            "0a878052",
+            0x48,
+            W10,
+            "display mgr table height (1080 -> oh)",
+        ),
+        (
+            "base res read",
+            0x114,
+            "e890a852",
+            0x48,
+            F32W8,
+            "base res reference height (1080.0f -> (float)oh)",
+        ),
+        (
+            "display target a",
+            0x044,
+            "0887c0f2",
+            0x48,
+            Hi32,
+            "display target height a (1920x1080 -> 1920 x oh)",
+        ),
+        (
+            "display target b",
+            0x110,
+            "0887c0f2",
+            0x48,
+            Hi32,
+            "display target height b (1920x1080 -> 1920 x oh)",
+        ),
+        (
+            "display target c",
+            0x130,
+            "0887c0f2",
+            0x48,
+            Hi32,
+            "display target height c (1920x1080 -> 1920 x oh)",
+        ),
     ];
-    let ne_x = w.len();
-    w.push(0);
-    w.extend([
-        0x0e0c3c00 | (4 << 5) | 16,
-        0x12007800 | (16 << 5) | 16,
-        movz(17, f32_bits(2.0 / 2160.0)),
-        movk16(17, f32_bits(2.0 / 2160.0) >> 16),
-        0x6b11021f,
-    ]);
-    let ne_y = w.len();
-    w.push(0);
-    w.extend([0xd1000000 | (0x1b8 << 10) | 17, 0xf9400000 | (17 << 5) | 16]);
-    let mut bg_branches = Vec::new();
-    for vt in [0x4bed098i64, 0x4be4fb0, 0x4be7b30, 0x4be61c8] {
-        let pc = ctx.here() + w.len() as i64 * 4;
-        w.extend([
-            asm::adrp(17, pc, vt)?,
-            addi(17, 17, (vt & 0xfff) as u32),
-            0xeb00001f | (17 << 16) | (16 << 5),
-            0x54000000,
-        ]);
-        bg_branches.push(w.len() - 1);
+    for (key, off, orig_hex, state_off, kind, why) in sites {
+        let site = other_of(ctx, key) + off;
+        patch_height(ctx, site, orig_hex, state_off, kind, why)?;
     }
-    state_addr(ctx, &mut w, 17, ASPECT_STATE)?;
-    w.push(ldar_w(16, 17));
-    let zero = w.len();
-    w.push(0);
-    let bits = f32_bits(16.0 / 9.0);
-    w.extend([
-        movz(17, bits),
-        movk16(17, bits >> 16),
-        fmov_sw(17, 17),
-        fmov_sw(18, 16),
-        0x1e201800 | (18 << 16) | (17 << 5) | 18,
-        0x1e260000 | (18 << 5) | 16,
-        0x4e040c00 | (16 << 5) | 17,
-        0x6e20dc00 | (17 << 16) | (1 << 5) | 1,
-    ]);
-    let end = w.len();
-    let h = ctx.here();
-    let at = |i: usize| h + i as i64 * 4;
-    w[ne_x] = b_cond(at(ne_x), at(end), 1);
-    w[ne_y] = b_cond(at(ne_y), at(end), 1);
-    w[zero] = cbz_w(16, at(zero), at(end));
-    for i in bg_branches {
-        w[i] = b_cond(at(i), at(end), 0);
-    }
-    append_stub(
-        ctx,
-        site,
-        1,
-        &w,
-        "full-screen 2D layout: keep the HUD at 16:9 when the picture fills a wider drawable",
-    )?;
 
-    // movie viewport
-    let site = 0x3b5c758i64;
-    let orig_w = 0xa941a269u32;
-    ctx.site(site, &word_hex(orig_w))?;
-    let mut w = vec![
-        0xd1000000 | (40 << 10) | (29 << 5) | 14,
-        ldr_s(22, 14, 8),
-        ldr_s(23, 14, 16),
-        0x1e203800 | (22 << 16) | (23 << 5) | 18,
+    // Layout2 ortho projection builder: scales the 16:9 canvas height (>= 1000 wide) by state +0x5c so UI widgets keep 1:1 pixel aspect. At +0x208 (orig ldr q6, [sp, #0xa0]),
+    // x16/x17, v0..v3 and nzcv are free; stores the updated {W, H'} back to [sp, #0xa0] for both ortho blocks
+    let ortho_site = other_of(ctx, "layout ortho") + 0x208;
+    #[rustfmt::skip]
+    let ortho: [u32; 21] = [0xb9404a11, 0x34000291, 0x52a88f51, 0x1e270222, 0x5e0404c0, 0x1e222000, 0x540001eb,
+        0x5e0c04c1, 0x1e245002, 0x1e261003, 0x1e220800, 0x1e230822, 0x1e223800, 0x1e20c000,
+        0x1e221002, 0x1e222000, 0x540000aa, 0xbd405e02, 0x1e220821, 0x6e0c0426, 0x3d802be6];
+    emit_after(
+        ctx,
+        ortho_site,
+        "e62bc03d",
+        0x3dc02be6,
+        &ortho,
+        "Layout2 ortho canvas height scaled by (16/9) / aspect when screen aspect is active",
+    )?; // ldr q6, [sp, #0xa0]
+
+    // Layout view draw: the screen-space OrthoProjection at +0x398 (orig ldp s0, s1, [x0]); the 16:9 viewport height s1 (W >= 1000) scaled by state +0x5c
+    let vo_site = other_of(ctx, "layout view ortho") + 0x398;
+    #[rustfmt::skip]
+    let vo: [u32; 17] = [0xb9404a11, 0x34000211, 0x52a88f51, 0x1e270222, 0x1e222000, 0x5400018b,
+        0x1e245002, 0x1e261003, 0x1e220804, 0x1e230822, 0x1e223884, 0x1e20c084,
+        0x1e221002, 0x1e222080, 0x5400006a, 0xbd405e02, 0x1e220821];
+    emit_after(
+        ctx,
+        vo_site,
+        "0004402d",
+        0x2d400400,
+        &vo,
+        "Layout view ortho height scaled by (16/9) / aspect when screen aspect is active",
+    )?; // ldp s0, s1, [x0]
+
+    // The 3D projections (sead::PerspectiveProjection: fovy +0xa0, sin/cos/tan of fovy/2 at +0xa4..+0xac, aspect +0xb0): on a taller screen a ~16:9 projection updates the
+    // object itself before the matrix is built (aspect = state +0x58; Vert+ when state +0x60 > 0: tan * k, cos, sin, 2 * atan), with a 64-entry ring of widened fovy bit
+    // patterns (+0x2fc cursor, +0x300..+0x3fc) against double widening. The shared leaf helper, called by the three sites
+    let proj_apply = ctx.here();
+    for w in PROJ_APPLY {
+        ctx.emit(w);
+    }
+    for (key, off, orig_hex, base, what) in [
+        (
+            "perspective proj",
+            0x000i64,
+            "0084552d",
+            0u32,
+            "sead::PerspectiveProjection::doUpdateMatrixImpl_ (ldp s0, s1, [x0, #0xac])",
+        ),
+        (
+            "camera update",
+            0xf6c,
+            "4084552d",
+            2,
+            "camera update inlined projection update (main+0x33b82c, ldp s0, s1, [x2, #0xac])",
+        ),
+        (
+            "device proj",
+            0x098,
+            "008c552d",
+            0,
+            "device projection inlined update (main+0x23b9a8, ldp s0, s3, [x0, #0xac])",
+        ),
+    ] {
+        let site = other_of(ctx, key) + off;
+        ctx.site(site, orig_hex)?;
+        let start = ctx.here();
+        let w = asm::adrp(16, ctx.here(), ctx.state)?;
+        ctx.emit(w);
+        for w in [
+            0xb9404a11,
+            0x34000271,               // ldr w17, [x16, #0x48]; cbz w17, orig
+            0xbd40b000 | (base << 5), // ldr s0, [P, #0xb0]
+            0x5291c731,
+            0x72a7fc71,
+            0x1e270221, // s1 = 16/9
+            0x7ea1d401, // fabd s1, s0, s1
+            0x529ae151,
+            0x72a78471,
+            0x1e270222, // s2 = 0.01
+            0x1e222020,
+            0x54000128, // fcmp s1, s2; b.hi orig (also skips NaN)
+            0xa9bd27e8,
+            0xa9012fea,
+            0xa9027bec, // stp x8,x9,[sp,#-0x30]!; stp x10,x11,[sp,#0x10]; stp x12,x30,[sp,#0x20]
+            0xaa0003e8 | (base << 16), // mov x8, P
+        ] {
+            ctx.emit(w);
+        }
+        let w = bl(ctx.here(), proj_apply)?;
+        ctx.emit(w);
+        for w in [0xa9427bec, 0xa9412fea, 0xa8c327e8] {
+            // ldp x12,x30,[sp,#0x20]; ldp x10,x11,[sp,#0x10]; ldp x8,x9,[sp],#0x30
+            ctx.emit(w);
+        }
+        ctx.emit(le_word(orig_hex)); // orig: reload the updated tan and aspect from the object
+        let w = b(ctx.here(), site + 4)?;
+        ctx.emit(w);
+        let w = b(site, start)?;
+        ctx.put(site, &[w], &format!("{what}: a ~16:9 projection updates aspect and Vert+ fovy/sin/cos/tan in the object (Hor- if DM_SCREEN_FOV=off)"));
+    }
+
+    // The movie's draw: its sead::Viewport at x29 - 0x28; at +0x64 a rect taller than 16:9 becomes 16:9 about its centre (x16 / x17 and s0-s7 free)
+    let movie_site = other_of(ctx, "movie draw") + 0x64;
+    let movie = [
+        0xb9404a11, // ldr w17, [x16, #0x48]   oh (0 = 16:9)
+        0x34000271, // cbz w17, out
+        0xd100a3b1, // sub x17, x29, #0x28     the viewport
+        0x2d410620, // ldp s0, s1, [x17, #0x8]
+        0x2d420e22, // ldp s2, s3, [x17, #0x10]
+        0x1e203844, // fsub s4, s2, s0         width
+        0x1e213865, // fsub s5, s3, s1         height
+        0x52a7e210, // mov w16, #0x3f100000    9 / 16
+        0x1e270206, // fmov s6, w16
+        0x1e260886, // fmul s6, s4, s6         the 16:9 height
+        0x1e2620a0, // fcmp s5, s6
+        0x5400012d, // b.le out                not taller
+        0x1e2638a7, // fsub s7, s5, s6
+        0x52a7e010, // mov w16, #0x3f000000    0.5
+        0x1e270204, // fmov s4, w16
+        0x1e2408e7, // fmul s7, s7, s4         half the extra height
+        0x1e272821, // fadd s1, s1, s7
+        0x1e273863, // fsub s3, s3, s7
+        0xbd000e21, // str s1, [x17, #0xc]
+        0xbd001623, // str s3, [x17, #0x14]
     ];
-    state_addr(ctx, &mut w, 17, ASPECT_STATE)?;
-    w.push(ldar_w(16, 17));
-    let no_wide = w.len();
-    w.push(0);
-    w.push(fmov_sw(19, 16));
-    load_f32(&mut w, 20, 16.0 / 9.0);
-    w.push(0x1e201800 | (19 << 16) | (20 << 5) | 20);
-    load_f32(&mut w, 21, 1.0);
-    w.push(fsub(20, 21, 20));
-    load_f32(&mut w, 21, 0.5);
-    w.extend([
-        0x1e200800 | (21 << 16) | (20 << 5) | 20,
-        0x1e200800 | (20 << 16) | (18 << 5) | 18,
-        0x1e202800 | (18 << 16) | (22 << 5) | 22,
-        0x1e203800 | (18 << 16) | (23 << 5) | 23,
-        str_s(22, 14, 8),
-        str_s(23, 14, 16),
-    ]);
-    let end = w.len();
-    let h = ctx.here();
-    w[no_wide] = cbz_w(16, h + no_wide as i64 * 4, h + end as i64 * 4);
-    w.push(orig_w);
-    append_stub(
+    emit_after(
         ctx,
-        site,
-        1,
-        &w,
-        "movie viewport: letterbox pre-rendered movies within the centred 16:9 HUD",
-    )?;
+        movie_site,
+        "69a241a9",
+        0xa941a269,
+        &movie,
+        "Movie draw viewport kept 16:9 about its centre on a taller screen when screen aspect is active",
+    )?; // ldp x9, x8, [x19, #0x18]
 
-    // speech bubble anchor
-    let site = 0x020c2b0i64;
-    let orig_w = 0x52a89e08u32;
-    ctx.site(site, &word_hex(orig_w))?;
-    let mut w = Vec::new();
-    state_addr(ctx, &mut w, 17, ASPECT_STATE)?;
-    w.push(ldar_w(16, 17));
-    let no_wide = w.len();
-    w.push(0);
-    w.push(fmov_sw(16, 16));
-    load_f32(&mut w, 17, 1080.0);
-    w.extend([
-        0x1e200800 | (17 << 16) | (16 << 5) | 16,
-        0x1e260000 | (16 << 5) | 8,
-    ]);
-    let end = w.len();
-    let h = ctx.here();
-    w[no_wide] = cbz_w(16, h + no_wide as i64 * 4, h + end as i64 * 4);
-    w.push(orig_w);
-    append_stub(
-        ctx,
-        site,
-        1,
-        &w,
-        "speech bubble anchor: keep the bubble over the speaker when the HUD is centred",
-    )?;
+    // Layout2 pane matrix: fullscreen PicturePanes (width >= 1000, height >= 700, ~16:9) get their Y row scaled by state +0x5c
+    let calc_site = other_of(ctx, "layout calc matrix") + 0x19c;
+    ctx.site(calc_site, "6042883c")?; // stur q0, [x19, #0x84]
+    let start = ctx.here();
+    let w = asm::adrp(16, ctx.here(), ctx.state)?;
+    ctx.emit(w);
+    #[rustfmt::skip]
+    let calc: [u32; 28] = [0xb9404a11, 0x34000351, 0xb940aab1, 0x53166631, 0x7100063f, 0x540002c1, 0x2d4b0ea2,
+        0x52a88f51, 0x1e270224, 0x1e242040, 0x54000224, 0x52a885f1, 0x1e270224, 0x1e242060,
+        0x540001a4, 0x1e245004, 0x1e261005, 0x1e240844, 0x1e250865, 0x1e253884, 0x1e20c084,
+        0x52a86911, 0x1e270225, 0x1e252080, 0x5400006a, 0xbd405e02, 0x4f829000, 0x3c884260];
+    for w in calc {
+        ctx.emit(w);
+    }
+    let w = b(ctx.here(), calc_site + 4)?;
+    ctx.emit(w);
+    let w = b(calc_site, start)?;
+    ctx.put(
+        calc_site,
+        &[w],
+        "Layout2 fullscreen picture panes scaled by (16/9) / aspect when screen aspect is active",
+    );
 
-    ctx.add_capability("ANAMORPHIC_ASPECT");
+    // The HUD and the menu bars at the taller screen's edges (shape_anchor.c): the pane global matrix function has the new matrix in v0-v3 at +0x3b0 on both paths. At 16:9
+    // skip the stack and call; otherwise save v0-v3, call shape_calc, reload v0-v3 and run the original instruction
+    let site = other_of(ctx, "pane global matrix") + 0x3b0;
+    ctx.site(site, "68c20091")?; // add x8,x19,#0x30
+    let start = ctx.here();
+    let original = start + 13 * 4;
+    let w = asm::adrp(16, ctx.here(), ctx.state)?;
+    ctx.emit(w);
+    ctx.emit(0xb9404a11); // ldr w17, [x16, #0x48]
+    let w = 0x34000011 | ((((original - ctx.here()) / 4) as u32) << 5); // cbz w17, original
+    ctx.emit(w);
+    for w in [
+        0xd10103ff, // sub sp,sp,#0x40
+        0xad0007e0, // stp q0,q1,[sp]
+        0xad010fe2, // stp q2,q3,[sp,#0x20]
+        0xaa1303e0, // mov x0,x19            the pane
+        0x910003e1, // mov x1,sp             its matrix (q0-q3)
+        0xaa1003e2, // mov x2,x16            the state page
+    ] {
+        ctx.emit(w);
+    }
+    let w = bl(ctx.here(), original + 8)?; // shape_calc follows the original instruction and its return branch
+    ctx.emit(w);
+    for w in [
+        0xad4007e0, // ldp q0,q1,[sp]
+        0xad410fe2, // ldp q2,q3,[sp,#0x20]
+        0x910103ff, // add sp,sp,#0x40
+    ] {
+        ctx.emit(w);
+    }
+    if ctx.here() != original {
+        return Err(crate::Fail::new("AssertionError"));
+    }
+    ctx.emit(0x9100c268); // add x8,x19,#0x30      (the original)
+    let w = b(ctx.here(), site + 4)?;
+    ctx.emit(w);
+    for w in SHAPE_ANCHOR {
+        ctx.emit(w);
+    }
+    let w = b(site, start)?;
+    ctx.put(site, &[w], "Layout2 pane global matrix: HUD panes past the 16:9 edge region and the menu bars moved to the taller screen's edges with their subtrees (shape_anchor.c)");
+    ctx.add_capability("SCREEN_ASPECT");
     Ok(())
 }
+
+/// `proj_apply`: the projection helper of the three projection sites (x8 the projection object, x16 the state page)
+#[rustfmt::skip]
+const PROJ_APPLY: [u32; 86] = [
+    0xbd405a00, 0xbd00b100, 0xbd406200, 0x1e202008, 0x54000a2d, 0xbd40ad00, 0x1e202008, 0x540009cd,
+    0xb940a109, 0x910c020a, 0x5280080b, 0xb840454c, 0x6b09019f, 0x54000900, 0x7100056b, 0x54ffff81,
+    0xbd405e01, 0x1e210800, 0xbd00ad00, 0x1e2e1001, 0x1f000402, 0x1e21c042, 0x1e221821, 0x1e210802,
+    0x2d148502, 0x52904f51, 0x72a80351, 0x1e270221, 0x1e212000, 0x5400010c, 0x528279b1, 0x72a7da91,
+    0x1e270221, 0x1e212000, 0x5400012c, 0x1e2703e2, 0x1400000e, 0x5281fb71, 0x72a7f931, 0x1e270222,
+    0x1e3e1001, 0x1e201820, 0x14000008, 0x5281fb71, 0x72a7e931, 0x1e270222, 0x1e2e1003, 0x1e233801,
+    0x1e232803, 0x1e231820, 0x1e200801, 0x529e1a31, 0x72a7b491, 0x1e270223, 0x528370b1, 0x72b7c1d1,
+    0x1e270224, 0x1f011063, 0x52924bf1, 0x72a7c991, 0x1e270224, 0x1f011063, 0x52954551, 0x72b7d551,
+    0x1e270224, 0x1f011063, 0x1e210863, 0x1f000063, 0x1e232842, 0x1e222842, 0xbd00a102, 0x1e260049,
+    0x910c020a, 0x5280080b, 0xb840454c, 0x6b09019f, 0x54000120, 0x7100056b, 0x54ffff81, 0xb942fe0b,
+    0x1200156c, 0x1100056b, 0xb902fe0b, 0x910c020a, 0xb82c5949, 0xd65f03c0,
+];
+
+/// `_shape_anchor`: shape_anchor.c built with the command in its header comment (__text words)
+#[rustfmt::skip]
+const SHAPE_ANCHOR: [u32; 687] = [
+    0xb9404848, 0x34005308, 0xbd405c40, 0x1e3e1001, 0x1e212800, 0x52a890e8, 0x1e270101, 0x1e210801,
+    0x1e202028, 0x5400520d, 0xbd403820, 0x52b89008, 0x1e270102, 0x1e220802, 0x1e209003, 0x1e232040,
+    0x1e23d003, 0x1e23a442, 0x540009e9, 0x52800009, 0xf9400c0a, 0xb400508a, 0xf940094b, 0xb400504b,
+    0xb9400168, 0x51531108, 0x7125551f, 0x54004fc1, 0xf9400d6c, 0xb40001ac, 0xd280000d, 0x5293b8a8,
+    0x72b02388, 0x5280326e, 0x72a0200e, 0x386d698f, 0x340000ef, 0x4a0f0108, 0x1b0e7d08, 0x910005ad,
+    0xf100c1bf, 0x54ffff41, 0x52800008, 0xf940814d, 0x7942794a, 0x12003d4c, 0xd10005ae, 0x92403d4a,
+    0x5280160f, 0x9baf7d4a, 0xd2917470, 0xf2b745d0, 0xf2d45d10, 0xf2e5d170, 0xcb0d000d, 0xeb0a01bf,
+    0x9bd07daa, 0xd345fd4a, 0x9b0fb54d, 0xfa4031c2, 0xfa4039a0, 0x1a8c014a, 0x5286db8d, 0x72bb9b8d,
+    0x6b0d011f, 0x5400068d, 0x5286dbad, 0x72bb9b8d, 0x6b0d011f, 0x54000900, 0x528c392d, 0x72bc2a2d,
+    0x6b0d011f, 0x540009e0, 0x528efced, 0x72afe6ed, 0x6b0d011f, 0x54001601, 0x6f00e402, 0x7100295f,
+    0x54000f2d, 0x7100315f, 0x5400112d, 0x7100355f, 0x54001fe0, 0x7100395f, 0x540022a0, 0x7100515f,
+    0x540014a1, 0x5280000e, 0x529e2d6d, 0x72b246ad, 0x52800030, 0x52a8890f, 0x1e2701e3, 0x5280002f,
+    0x140000a3, 0x1e2c1003, 0x1e232843, 0x1e380068, 0x5ea1b863, 0x5e21d863, 0x1e232040, 0x1a8813e9,
+    0x6f00e402, 0x1e221c00, 0x121e7928, 0x7100151f, 0x540045a0, 0x7100193f, 0x54fff4c1, 0xbd403422,
+    0x1e3c1003, 0x1f030821, 0xbd003421, 0x52b77c08, 0x14000222, 0x528bfeed, 0x72b2f00d, 0x6b0d011f,
+    0x540005a0, 0x529d2e6d, 0x72b66c6d, 0x6b0d011f, 0x54001021, 0x6f00e402, 0x7101455f, 0x5400078c,
+    0x7100415f, 0x54000d2d, 0x7100455f, 0x54001fa0, 0x7101015f, 0x540020a0, 0x7101455f, 0x54000ec1,
+    0x5280000e, 0x5280000f, 0x5281488d, 0x72a14f6d, 0x1400006f, 0x7100155f, 0x54000de1, 0x5280000e,
+    0x5281af0d, 0x72a28a4d, 0x528000ef, 0x528000b0, 0x6f00e402, 0x52a89f11, 0x1e270223, 0x1400006c,
+    0x6f00e402, 0x71000d5f, 0x5400022c, 0x7100095f, 0x54001460, 0x71000d5f, 0x54000be1, 0x5280000e,
+    0x528ed9ad, 0x72af32ad, 0x5280002f, 0x52800050, 0x1400005e, 0x6f00e402, 0x7100155f, 0x540001c0,
+    0x71007d5f, 0x540000c0, 0x14000053, 0x7100115f, 0x54000120, 0x71001d5f, 0x540009e1, 0x5280000e,
+    0x5280000f, 0x52800050, 0x5288fecd, 0x72bca48d, 0x1400004e, 0x5280000e, 0x5280000f, 0x52800030,
+    0x52939c8d, 0x72aa560d, 0x14000048, 0x7101715f, 0x540006ed, 0x7101755f, 0x54001900, 0x7101795f,
+    0x54001a00, 0x71017d5f, 0x54000761, 0x5280000e, 0x5294f2ad, 0x72b8b6ad, 0x5280002f, 0x52800110,
+    0x140000cd, 0x7100115f, 0x5400012c, 0x7100095f, 0x54000f40, 0x71000d5f, 0x540005e1, 0x5280000e,
+    0x52838d0d, 0x72bb636d, 0x14000077, 0x7100155f, 0x54000ee0, 0x7100195f, 0x540004e1, 0x5280000e,
+    0x529dfcad, 0x72bd73cd, 0x14000074, 0x71002d5f, 0x54001060, 0x7100315f, 0x540003e1, 0x5280000e,
+    0x5281c96d, 0x72ae532d, 0x5280002f, 0x528000d0, 0x52900011, 0x72a89251, 0x1e270223, 0x52a89911,
+    0x1e270222, 0x1400001a, 0x71002d5f, 0x54001160, 0x7100415f, 0x54000201, 0x5280000e, 0x5280000f,
+    0x52862acd, 0x72aea62d, 0x14000009, 0x7101495f, 0x540010c0, 0x7101695f, 0x540000e1, 0x5280000e,
+    0x5280000f, 0x528e48ad, 0x72a993ed, 0x528000f0, 0x14000006, 0x52800010, 0x5280000f, 0x5280000d,
+    0x5280002e, 0x6f00e402, 0x6f00e403, 0x6b0c015f, 0x1a9f3210, 0x34001ed0, 0xb9403971, 0x6b0c023f,
+    0x1a9f05cc, 0x3700320c, 0xb940a80c, 0x5316658c, 0x6b0f019f, 0x54003181, 0xf940116c, 0xb400314c,
+    0xf940156b, 0xb400310b, 0xf86a598e, 0xb40001ae, 0xd2800011, 0x5293b8ac, 0x72b0238c, 0x52803262,
+    0x72a02002, 0x387169c3, 0x340000e3, 0x4a03018c, 0x1b027d8c, 0x91000631, 0xf100c23f, 0x54ffff41,
+    0x5280000c, 0x6b0d019f, 0x54002ee1, 0xf86a596b, 0xb4002eab, 0xb940396c, 0x5307298c, 0x6b0f019f,
+    0x54002e21, 0x1e202068, 0x54000080, 0xbd403164, 0x1e232080, 0x54002d81, 0x1e202048, 0x54000080,
+    0xbd402d64, 0x1e222080, 0x54002ce1, 0x7100121f, 0x54000c8c, 0x51000e0a, 0x7100095f, 0x54001223,
+    0x7100061f, 0x540017e0, 0x71000a1f, 0x54001801, 0xbd403422, 0x1e213842, 0x140000bc, 0x5280000e,
+    0x5283aa6d, 0x72b2910d, 0x52800030, 0x6f00e403, 0x5280002f, 0x17ffffbe, 0x5280000e, 0x5283bf6d,
+    0x72bb836d, 0x528000af, 0x14000005, 0x5280000e, 0x529d658d, 0x72bd13cd, 0x5280002f, 0x52800070,
+    0x52a89f51, 0x1e270223, 0x17ffffb1, 0x5280000e, 0x5281fbcd, 0x72ae732d, 0x5280002f, 0x528000d0,
+    0x52900011, 0x72a89251, 0x1e270223, 0x52980011, 0x72a89b31, 0x1e270222, 0x17ffffa5, 0x5280000e,
+    0x5281970d, 0x72ae332d, 0x5280002f, 0x528000d0, 0x52900011, 0x72a89251, 0x1e270223, 0x52880011,
+    0x72a89a51, 0x1e270222, 0x17ffff99, 0x5280000e, 0x52822e2d, 0x72ae932d, 0x5280002f, 0x52800050,
+    0x52900011, 0x72a89251, 0x1e270223, 0x52a872d1, 0x1e270222, 0x17ffff8e, 0x5280000e, 0x5282e66d,
+    0x72be228d, 0x1400000a, 0x5280000e, 0x5280000f, 0x529581cd, 0x72b5c00d, 0x52800130, 0x17ffff83,
+    0x5280000e, 0x529640cd, 0x72a9034d, 0x5280002f, 0x52800070, 0x14000010, 0x5280000e, 0x5290af4d,
+    0x72a5b8cd, 0x1400000a, 0x5280000e, 0x5280000f, 0x529b3f0d, 0x72b17dcd, 0x52800130, 0x17ffff73,
+    0x5280000e, 0x528e1e0d, 0x72b3022d, 0x5280002f, 0x52800090, 0x52a8a0f1, 0x1e270223, 0x17ffff6c,
+    0x71001e1f, 0x5400042c, 0x7100161f, 0x540009e0, 0x71001a1f, 0x54000bc1, 0x7100315f, 0x5290000b,
+    0x72b8912b, 0x1e270163, 0x52a8578b, 0x1e270164, 0x1e230c83, 0x71002d5f, 0x529c000a, 0x72a890ca,
+    0x1e270144, 0x1e230c83, 0x52a8ae0a, 0x1e270144, 0x1e221882, 0x1e214024, 0x2d461825, 0xfd400027,
+    0x1f071465, 0x5fa71064, 0x1e2428c3, 0x2d060c25, 0x0f8290e3, 0xfd000023, 0xbd400823, 0x1e230842,
+    0xbd000822, 0x14000042, 0x7100221f, 0x540001a0, 0x7100261f, 0x540007c1, 0xbd403022, 0x52a88f4a,
+    0x1e270143, 0x1e232040, 0x5400072d, 0xbd403422, 0x1e213841, 0xbd003421, 0x52b77408, 0x140000cf,
+    0xbd400022, 0x1e214044, 0x1e202048, 0x1e224c84, 0xbd401422, 0x1e214045, 0x1e202048, 0x1e224ca5,
+    0x1e2418a5, 0x52824dea, 0x72a7506a, 0x1e270146, 0x1e262080, 0x6f00e404, 0x1e24cca4, 0x1e262080,
+    0x5400046d, 0x1e201005, 0x1f050c26, 0x52a8a0ea, 0x1e270147, 0x1f051c25, 0x7100121f, 0x1e250cc5,
+    0x1e2318a3, 0x1e241863, 0xbd401024, 0x1e240864, 0x1e230842, 0x2d020824, 0xbd401822, 0x1e220862,
+    0xbd001822, 0x14000012, 0xbd405c04, 0x1e232822, 0x1e232080, 0x54000061, 0xbd005c02, 0x4ea21c44,
+    0x1e222080, 0x54001501, 0xbd403422, 0x1e3c1003, 0x1f030821, 0xbd003421, 0x52b77808, 0x1400009f,
+    0xbd403422, 0x1e222822, 0xbd003422, 0x71000d3f, 0x54001320, 0x7100113f, 0x54001280, 0x52947ea9,
+    0x72be2d29, 0x6b09011f, 0x5400028c, 0x529d2e49, 0x72b66c69, 0x6b09011f, 0x5400046c, 0x528bfec9,
+    0x72b2f009, 0x6b09011f, 0x540007ad, 0x529cdc69, 0x72b37e29, 0x6b09011f, 0x54000cac, 0x528bfee9,
+    0x72b2f009, 0x6b09011f, 0x54001060, 0x5289d609, 0x72b31489, 0x1400007b, 0x52896429, 0x72a6e4e9,
+    0x6b09011f, 0x540003ec, 0x5288b6e9, 0x72a56109, 0x6b09011f, 0x540006ad, 0x529cd7a9, 0x72a655c9,
+    0x6b09011f, 0x54000b2c, 0x5288b709, 0x72a56109, 0x6b09011f, 0x54000da0, 0x529e60c9, 0x72a5fb49,
+    0x14000068, 0x5287a3a9, 0x72baa0c9, 0x6b09011f, 0x5400062d, 0x528c3909, 0x72bc2a29, 0x6b09011f,
+    0x54000a2c, 0x5287a3c9, 0x72baa0c9, 0x6b09011f, 0x54000c20, 0x5296f5a9, 0x72baefe9, 0x14000050,
+    0x529e5a69, 0x72abf909, 0x6b09011f, 0x540005ad, 0x5284c149, 0x72adfc49, 0x6b09011f, 0x5400096c,
+    0x529e5a89, 0x72abf909, 0x6b09011f, 0x540009e0, 0x52977b89, 0x72adc6e9, 0x1400004a, 0x5285d2c9,
+    0x72b019a9, 0x6b09011f, 0x54000960, 0x529c3629, 0x72b05b69, 0x6b09011f, 0x54000880, 0x529b17c9,
+    0x72b2e0a9, 0x1400003f, 0x52947ec9, 0x72be2d29, 0x6b09011f, 0x540007a0, 0x529a3a69, 0x72bf4109,
+    0x6b09011f, 0x54000720, 0x529d2929, 0x72a264c9, 0x14000034, 0x529d2e69, 0x72b66c69, 0x6b09011f,
+    0x54000640, 0x5298f469, 0x72b9d1e9, 0x6b09011f, 0x54000620, 0x52808ec9, 0x72b9ec29, 0x14000029,
+    0x52896449, 0x72a6e4e9, 0x6b09011f, 0x540004e0, 0x52831689, 0x72a85c89, 0x6b09011f, 0x54000460,
+    0x5286e129, 0x72aa6969, 0x1400001e, 0x529cdc89, 0x72b37e29, 0x6b09011f, 0x540003e0, 0x5294afe9,
+    0x72b65fa9, 0x14000017, 0x529cd7c9, 0x72a655c9, 0x6b09011f, 0x540002a0, 0x528ff2a9, 0x72a699a9,
+    0x14000007, 0x528c3929, 0x72bc2a29, 0x6b09011f, 0x54000220, 0x528a11c9, 0x72bc75e9, 0x6b09011f,
+    0x540001a0, 0x14000010, 0x528efce9, 0x72afe6e9, 0x6b09011f, 0x54000100, 0x5284c169, 0x72adfc49,
+    0x6b09011f, 0x54000101, 0x51001e08, 0x7100051f, 0x540000c8, 0x52b76808, 0x1e270101, 0x1e212800,
+    0xbd003820, 0xd65f03c0, 0xbd403422, 0x52900008, 0x72a88448, 0x1e270103, 0x1e232040, 0x5400012a,
+    0x1e221003, 0x52900008, 0x72b88448, 0x1e270104, 0x1e242040, 0x540000c8, 0x1e213841, 0x14000002,
+    0x1e222821, 0xbd003421, 0x1e229003, 0x52b75008, 0x1e270101, 0x1f010060, 0x17ffffea,
+];
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // the words of tools/overlay/dm/games/0400486024DEC000/patches.py (nxnative c12000da + b3d287fe), printed by the Python with an ADRP word of 0x90000010; upstream's
-    // test_ocarina_drs.py runs them natively (it passes on that file: target/agent-work/prof-sync/REPORT.txt)
+    // the words of dm/games/0400486024DEC000/patches.py (engine v1.5.3; unchanged since nxnative c12000da + b3d287fe), printed by the Python with an ADRP word of
+    // 0x90000010; upstream's test_ocarina_drs.py runs them natively
     #[rustfmt::skip]
     const PY_STATUS: [u32; 19] = [0xd3609c08, 0xa9be47f0, 0xd53b4210, 0xf9000bf0, 0x90000010, 0xb9401211, 0x34000151, 0x53177e31, 0x7101fe3f, 0x540000e2,
         0xb9429210, 0xb94e5e91, 0x6b11021f, 0x54000060, 0x7100051f, 0x1a9f0108, 0xf9400bf0, 0xd51b4210, 0xa8c247f0];
@@ -597,5 +809,22 @@ mod tests {
             [0xbd401001, 0xbd400202, 0x1e202048, 0x540000ed, 0x52a84e0a]
         );
         assert_eq!(DRS_CONTROLLER.len(), 68);
+    }
+
+    #[test]
+    fn frame_ratio_takes_its_unit_from_the_state_page() {
+        // the v1.5.3 ratio: step x base / (state +0x38, else 60), the original division last
+        assert_eq!(FRAME_RATIO.len(), 15);
+        assert_eq!(FRAME_RATIO[9], 0xb9403a30); // ldr w16,[x17,#0x38]
+        assert_eq!(FRAME_RATIO[11], 0x52800790); // mov w16,#60
+        assert_eq!(FRAME_RATIO[14], 0x1e201828); // orig: fdiv s8,s1,s0
+    }
+
+    #[test]
+    fn screen_shape_helpers() {
+        assert_eq!(le_word("68c20091"), 0x9100c268);
+        assert_eq!(SHAPE_ANCHOR.len(), 687);
+        assert_eq!(SHAPE_ANCHOR[0], 0xb9404848);
+        assert_eq!(PROJ_APPLY.last(), Some(&0xd65f03c0));
     }
 }

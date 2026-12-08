@@ -6,11 +6,20 @@
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
 description = "synthetic shader/module records in test fixtures"
 paths = [
   '''^crates/ibuilder-cli/tests/shaders_glue\.rs$''',
   '''^crates/ibuilder-shaderbuild/tests/fixtures/rt_cases\.json$''',
   '''^crates/ibuilder-shadersplit/tests/data/games/sync-casc/RomFS/(data|Pack/old)/build_manifest\.psv$''',
   '''^crates/ibuilder-shadersplit/tools/gen_sync5\.py$''',
+]
+
+[[allowlists]]
+description = "placeholder values the generic-api-key rule takes for secrets: test keys made of counting digits, a doc phrase, a code offset"
+regexes = [
+  '''^0123456789abcdef''',
+  '''^fedcba9876543210''',
+  '''^AES-128-ECB-decrypted$''',
+  '''^main\+0x[0-9a-f]+$''',
 ]

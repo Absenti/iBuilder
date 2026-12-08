@@ -1,0 +1,26 @@
+# engine-patches-next/load/: adapt load/front_pad.m to NX2Apple v1.5.4 DmLayout.h (dm_picture_fill/dm_layout_picture removed upstream; keeps DM_PICTURE_FIT=fill in both landscape and portrait separated layouts).
+
+diff --git a/load/front_pad.m b/load/front_pad.m
+index fd156db..a3c9e12 100644
+--- a/load/front_pad.m
++++ b/load/front_pad.m
+@@ -178,8 +178,17 @@ DM_EXPORT void dm_front_pad_layout(void *pad, double width, double height,
+     CGFloat aspect = (CGFloat) atomic_load(&g_aspect);
+     BOOL duoPortrait = NO;
+     UIEdgeInsets gameInsets = dm_game_safe_insets(b, UIEdgeInsetsMake(top, left, bottom, right), duoPortrait);
+-    BOOL fill = dm_picture_fill(getenv("DM_PICTURE_FIT"));   // "Fill screen" in the game's settings: the picture covers the screen, edges cropped
+-    DmLayout layout = dm_layout_picture(dm_layout(b, gameInsets, NO, CGRectNull, aspect), b, fill, aspect);
++    DmLayout layout = dm_layout(b, gameInsets, NO, CGRectNull, aspect);
++    const char *pfit = getenv("DM_PICTURE_FIT");   // kept for app compatibility after upstream v1.5.4 removed dm_layout_picture
++    if (pfit && !strcmp(pfit, "fill") && aspect > 0) {
++        CGRect box = layout.separated ? layout.gameClip : b;
++        if (box.size.width > 0 && box.size.height > 0) {
++            CGFloat w = box.size.width, h = box.size.height;
++            if (w / h > aspect) h = w / aspect; else w = h * aspect;
++            layout.game = CGRectMake(floor(CGRectGetMidX(box) - w / 2), floor(CGRectGetMidY(box) - h / 2), w, h);
++            layout.gameClip = box;
++        }
++    }
+     layout.customControlsFullBounds = dm_layout_custom_controls_full_bounds(b, NO);
+     if (pad != NULL) {
+         UIView *view = (__bridge UIView *) pad;

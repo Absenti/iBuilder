@@ -1,109 +1,113 @@
-<h1 align="center">
-  <img src="docs/assets/icon.png" width="96" alt=""><br>
-  iBuilder
-</h1>
+# iBuilderNX
 
-<p align="center"><b>Build the Switch games you own into a native iOS app, on the iPhone itself.</b></p>
+iBuilderNX turns a Nintendo Switch game you own into a game that runs natively on an iPhone or iPad. The whole
+conversion runs **on the device itself**: a SwiftUI app drives a Rust core that reads your own dump, rewrites the game's
+ARM64 code for iOS, translates its shaders to Metal ahead of time and grafts it onto a prebuilt emulation engine host
+(nxnative with the NX2Apple patches). The game then runs inside the app's process, with no CPU translation.
+
+Version **0.2.0**, still experimental: results vary from game to game. It replaces iBuilder 0.1.x under the same bundle
+identifier (`dev.ibuilder.app`): an installed iBuilder is updated in place and keeps its saves and `prod.keys`; its
+built games come from another engine and are offered for a rebuild.
 
 <p align="center">
-  <a href="https://github.com/Absenti/iBuilder/actions/workflows/ci.yml"><img src="https://github.com/Absenti/iBuilder/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/Absenti/iBuilder/releases/latest"><img src="https://img.shields.io/github/v/release/Absenti/iBuilder?sort=semver" alt="Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Absenti/iBuilder" alt="License: MIT"></a>
+  <img src="docs/screenshots/ipad-library.png" width="520" alt="Library on iPad">
+  <img src="docs/screenshots/iphone-build.png" width="200" alt="Build tab on iPhone">
 </p>
 
 > [!WARNING]
 > **No games, no keys, no firmware are provided**, and the app never downloads any.
-> Use iBuilder **only with games you own**, dumped from your own console, with the **keys dumped from your own console** (`prod.keys`).
-> iBuilder is **not affiliated with, authorised or endorsed by Nintendo** (or Apple). It is for **personal and educational use**; piracy is not supported.
-> What you build and run is your responsibility, under the law of your country.
+> Use iBuilderNX **only with games you own**, dumped from your own console, with the **keys dumped from your own
+> console** (`prod.keys`). Not affiliated with, authorised or endorsed by Nintendo or Apple. Personal and educational
+> use only; piracy is not supported.
+
+## Requirements
+
+* **iOS 26 or later and an A14 chip or newer** (the GPU must support the Metal 4 family). The engine host is linked
+  for iOS 26. The app itself installs from iOS 17 so it can tell you why a device is not supported, but below iOS 26
+  or without Metal 4 it refuses to build or play.
+* iPhone and iPad.
+* A14 to A16 GPUs have no BC textures: the engine decodes them on the CPU (slower texture loading, more memory).
+  Devices with less than about 6 GB of RAM are at the limit with heavy games. The app shows both notes.
+* A sideloading service (SideStore, AltStore or similar) that keeps the app's
+  `com.apple.developer.kernel.increased-memory-limit` entitlement.
+* Interface languages: English, French, Spanish and Simplified Chinese (follows iOS, or chosen in the app's settings).
 
 ## What it does
 
-iBuilder takes a game dump (`.nsp`, `.xci`, `.nsz`, or `.nup` for Switch 2) and turns it into a native iOS build **on the phone**:
-it extracts the game, derives its profile, rewrites its ARM64 modules, translates its shaders to Metal, assembles and signs a framework, and boots it with the
-[nxnative](https://github.com/seedds/nxnative) engine. No Mac, no PC, no cable once the app is installed. The build chain is written in Rust (no Python on the phone).
+* **Library**: the games you have built, the dumps on the device and the ones a source holds, in one list (cover flow
+  or grid).
+* **Sources**: a folder from the Files app (iCloud Drive and other providers), a NAS over SFTP (pinned host key,
+  credentials in the Keychain), or another machine on the local network. Nothing is contacted until you add a source.
+* **Build**: `.nsp`, `.xci` and `.nsz` dumps (and `.nup` for Switch 2 games), with updates and DLC. The build runs in
+  stages (extract, profile, rewrite, shaders, assemble, sign), can be paused, resumed after the app is closed, and
+  queued.
+* **Play**: the built game is loaded and booted in process. Controllers and a touch overlay are supported.
+* **Per-game settings**: performance presets, screen fit, and the game's language when the game offers several.
+* **Mods and cheats**: Atmosphere-style mods, `.pchtxt` patches and cheats, per game.
+* **Export**: a built game can be exported as its own `.ipa` for SideStore / AltStore or LiveContainer
+  (see [docs/EXPORT-LIVECONTAINER.md](docs/EXPORT-LIVECONTAINER.md)).
+* **Signed profile packs**: optional per-game profiles, accepted only from publishers you trust
+  (see [docs/HOST-OTA.md](docs/HOST-OTA.md)).
 
-Experimental: results differ per game, and some features are verified on a few games only.
+## Repository layout
 
-## Screenshots
-
-<p align="center">
-  <img src="docs/screenshots/library.png" width="200" alt="Library">
-  <img src="docs/screenshots/build.png" width="200" alt="Build">
-  <img src="docs/screenshots/settings.png" width="200" alt="Settings">
-  <img src="docs/screenshots/ipad.png" width="360" alt="iPad">
-</p>
-
-## Install with SideStore
-
-Add the source, then install iBuilder from it:
-
-* on the phone, tap **[Add to SideStore](sidestore://source?url=https://raw.githubusercontent.com/Absenti/iBuilder/main/apps.json)**
-  (`sidestore://source?url=https://raw.githubusercontent.com/Absenti/iBuilder/main/apps.json`), or
-* in SideStore (or AltStore), **Sources > +**, and paste `https://raw.githubusercontent.com/Absenti/iBuilder/main/apps.json`.
-
-The IPA is also on the [Releases](https://github.com/Absenti/iBuilder/releases) page with its sha256. Every release IPA is checked by CI before it is listed
-([docs/BUILDING.md](docs/BUILDING.md#releasing-and-the-sidestore--altstore-source)).
-
-**Bundle id:** `dev.ibuilder.app`. It installs as a **new** app: an older install (`dev.nxpocket.gameapp`) is left as it is; copy your games and saves across with the Files app
-(On My iPhone > iBuilder) before deleting it. The app asks for the increased-memory-limit entitlement; it applies only if your installer's provisioning profile carries it too.
-
-## What you need
-
-* An iPhone 12 or later (A14 chip or later: a Metal 4 GPU), or an iPad with an A14 / M1 chip or later; iOS / iPadOS 26 or later (tested on iOS 27). iPhones 12 to 15 (the 15, not the 15 Pro) and
-  A14-A16 iPads have no BC textures: they take the no-BC path ported from mianmuhammadse/nxnative (textures transcoded or decoded at upload), which uses more memory (Settings › This iPhone says so).
-* Your game: `.nsp`, `.xci`, `.nsz` (Switch) or `.nup` (Switch 2).
-* `prod.keys` from your own console (not needed for a `.nup`).
-* Optional: your signing certificate (`.p12` and its password), needed only to **play inside iBuilder**. Without it a build is signed ad hoc
-  for export: export the IPA and install it as its own app. Imported later, the game's settings offer **Sign again to play** (no rebuild).
-
-An exported IPA is not installable as is: iOS installs only signed apps, so install it with a signing tool (SideStore / AltStore, Sideloadly or Xcode with an Apple ID,
-a paid developer account, or a distribution-certificate provider), which re-signs it. Exporting without a `.p12` only removes the need to import a certificate into iBuilder.
-
-## Which certificate did you install iBuilder with?
-
-| | **Development** certificate (e.g. a free Apple ID through SideStore) | **Distribution** certificate (e.g. FlareStore) |
+| Part | What | Where |
 |---|---|---|
-| Play inside iBuilder | **Yes**, with your `.p12` imported: iOS lets the app load the code it generates. | **No**: iOS refuses to load that code from the app's storage. |
-| The `.p12` | Needed to play inside iBuilder (a build without it is for export only). | Not needed: the installer re-signs the exported IPA. |
-| Export an IPA | Optional. | **Required**: build the game, export the full IPA, install it as its own app. |
-| First start | Runs in iBuilder with its shader cache. | The exported app starts with an empty shader cache (below). |
+| App | SwiftUI + a small C/Obj-C layer, bundle `dev.ibuilder.app` | `ios-app/` (XcodeGen: `ios-app/project.yml`) |
+| Core | 29 Rust crates behind one C ABI | `crates/`, `crates/ibuilder-ffi/include/ibuilder.h` |
+| Contract | Flags and result codes shared by Swift, Rust and C | `contracts/hyper_abi.h` |
+| Shader bridge | The engine's shader translator (Ryujinx.Graphics.Shader) as a NativeAOT iOS framework, loaded only during a build | `shader-bridge/` |
+| C shim | zsign, SPIRV-Cross, glslang and zstd glue linked into the app | `app/` |
+| Engine patches | Patches applied to the pinned engine tree to build the host | `engine-patches/`, `engine-patches-next/` |
+| SideStore source | The AltStore / SideStore source of the app | `apps.json` (engine pin: `sidestore/engine-pin.env`) |
 
-## First start: shader preparation
+Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); [docs/README.md](docs/README.md) lists every document.
 
-The shaders are translated during the build, but Metal still has to compile them, and Apple's offline Metal compiler exists only on macOS.
-So the first start of a game (and of every exported app, which has its own Metal cache) **prepares the shaders once, on the phone**, with a progress bar.
-It can take a few minutes for a large game; it does not repeat on later launches. Keep the phone awake and cool meanwhile.
+## Building
 
-## Using it
+Be aware before you start: **the app cannot be built from this repository alone.** The build needs inputs that are
+not published here: a checkout of the original iOSBuilder project (`IOSBUILDER` in `scripts/local.env`), which
+provides the prebuilt engine host or the patched engine tree to rebuild it from, the zsign and OpenSSL sources, the
+zstd sources and the SPIRV-Cross archives. The Rust crates and their tests do build and run on their own; tests whose
+inputs are missing are skipped.
 
-1. Open iBuilder, import `prod.keys` (the Library shows what is still missing) and, to play inside iBuilder, your certificate.
-2. Add a game (Build tab **+**, or share it to iBuilder from the Files app) and start the build. It can be paused, resumed or cancelled.
-3. Play, or export the IPA, depending on your certificate (table above).
-
-A bug? Open an issue with the app's diagnostics ([docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md)), after removing personal information.
-
-## Build it yourself
+Tools: macOS with Xcode (iPhoneOS SDK), a .NET SDK (the `net9.0` NativeAOT runtime pack is downloaded on first
+publish), Rust with the `aarch64-apple-ios` and `aarch64-apple-ios-sim` targets, XcodeGen, Python 3 and `ldid`
+(`brew install ldid xcodegen`).
 
 ```bash
-cargo build --release --workspace     # the Rust chain (macOS)
-scripts/test-report.sh                # the test suite, with the count of skipped fixture tests
-scripts/build-app.sh device           # the app IPA (needs Xcode, the .NET iOS workload and the inputs below)
+cp scripts/local.env.example scripts/local.env   # point IOSBUILDER at your iOSBuilder checkout
+scripts/gate-all.sh --no-tests                    # format, lint and repository checks
+scripts/gate-all.sh                               # the same, then the Rust tests (missing inputs skip)
+scripts/package-ipa.sh simulator                  # .app for the simulator, signed ad hoc, verified
+scripts/package-ipa.sh device                     # .ipa for a device, signed ad hoc, verified
 ```
 
-Building the IPA needs inputs that are not in this repository (the prebuilt engine host and the signing/zstd/SPIRV-Cross sources).
-See [CONTRIBUTING.md](CONTRIBUTING.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and the index [docs/README.md](docs/README.md).
-A build made with the default settings embeds stand-in fonts derived from macOS's: keep it for yourself and never share it ([NOTICE.md](NOTICE.md)).
+`package-ipa.sh` builds the Rust core, the C shim and the shader bridge when they are missing, generates the Xcode
+project (no `.pbxproj` is committed), copies the bundle data and checks the result with `scripts/verify-ipa.sh`.
+Details, the engine host and releases: [docs/BUILDING.md](docs/BUILDING.md) and [docs/ENGINE.md](docs/ENGINE.md).
 
-## Credits
+## Installing and releases
 
-* [nxnative](https://github.com/seedds/nxnative) by seedds (MIT): the emulation engine iBuilder drives. This repository holds only patches against a pinned version.
-* [NX2Apple](https://github.com/LNPANDY/NX2Apple) by LNPANDY and contributors (MIT): the patch queue the pinned engine tree carries.
-* LibHac, Ryujinx's shader translator, zsign, SPIRV-Cross, zstd, the .NET runtime and others: see [NOTICE.md](NOTICE.md) for every component and its license.
+Add this source to SideStore or AltStore (it is the same source iBuilder used):
+
+```
+https://raw.githubusercontent.com/Absenti/iBuilder/main/apps.json
+```
+
+Each release has the IPA and its `.sha256`; a release is listed in `apps.json` by `.github/workflows/release.yml` once
+the IPA passes its checks. A fork sets its own `owner/repo` with `scripts/make-source.sh --repo`
+(see [docs/RELEASE-PIPELINE.md](docs/RELEASE-PIPELINE.md)).
+
+## Credits and licensing
+
+* [nxnative](https://github.com/seedds/nxnative) by seedds (MIT): the emulation engine. This repository holds
+  patches for it, not the engine tree.
+* [NX2Apple](https://github.com/LNPANDY/NX2Apple) by LNPANDY and contributors (MIT): the engine's patch queue.
+* Ryujinx's shader translator, SPIRV-Cross, glslang, zsign, OpenSSL, zstd, the Rust dependencies and the fonts: see
+  [NOTICE.md](NOTICE.md).
+* iBuilderNX's own code is MIT ([LICENSE](LICENSE)).
+
+Contributing: [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md).
 
 "Nintendo" and "Switch" are trademarks of Nintendo.
-
-## License
-
-iBuilder's own code is under the [MIT license](LICENSE). Third-party components keep their own licenses ([NOTICE.md](NOTICE.md)).
-Contributing: [CONTRIBUTING.md](CONTRIBUTING.md). Security: [SECURITY.md](SECURITY.md).

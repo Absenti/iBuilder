@@ -1,0 +1,98 @@
+# engine-patches-next only: gfx/nvn: make shadow/cubemap init rings frame-aware (G-1.29b).
+#
+# WHY: 0565's nvn_serial_ring_has recorded a target's serial on its first draw, so subsequent draws in the same first frame were immediately skipped, leaving partially-populated shadow maps and cubemaps.
+# WHAT IT CHANGES: dm/gfx/nvn/nvn_gfx_exp.h, dm/gfx/nvn/nvn_mtl.m, dm/gfx/tests/t_perf_tuning.m: record the first-seen frame per serial and only treat the target as initialized in frames strictly after its first frame. Chain identity unchanged.
+#
+diff --git a/dm/gfx/nvn/nvn_gfx_exp.h b/dm/gfx/nvn/nvn_gfx_exp.h
+index a2fb6360..c6b75cd6 100644
+--- a/dm/gfx/nvn/nvn_gfx_exp.h
++++ b/dm/gfx/nvn/nvn_gfx_exp.h
+@@ -134,6 +134,7 @@ static inline int nvn_should_skip_cubemap_draw(int is_cube_target, int has_color
+ 
+ typedef struct {
+     uint64_t serials[16];
++    uint64_t frames[16];
+     uint8_t pos;
+ } nvn_serial_ring;
+ 
+@@ -148,5 +149,24 @@ static inline int nvn_serial_ring_has(const nvn_serial_ring *r, uint64_t serial)
+ static inline void nvn_serial_ring_add(nvn_serial_ring *r, uint64_t serial) {
+     if (!r || !serial || nvn_serial_ring_has(r, serial)) return;
+     r->serials[r->pos] = serial;
++    r->frames[r->pos] = 0;
++    r->pos = (uint8_t)((r->pos + 1u) % (sizeof r->serials / sizeof r->serials[0]));
++}
++
++// Returns 1 only when `serial` was already recorded on an EARLIER frame (`first_frame != frame`),
++// so every draw of the target's first initialization frame runs before later frames are skipped.
++static inline int nvn_serial_ring_has_before_frame(const nvn_serial_ring *r, uint64_t serial, uint64_t frame) {
++    if (!r || !serial) return 0;
++    uint64_t tag = frame + 1u;
++    for (size_t i = 0; i < sizeof r->serials / sizeof r->serials[0]; i++) {
++        if (r->serials[i] == serial) return r->frames[i] != tag;
++    }
++    return 0;
++}
++
++static inline void nvn_serial_ring_add_frame(nvn_serial_ring *r, uint64_t serial, uint64_t frame) {
++    if (!r || !serial || nvn_serial_ring_has(r, serial)) return;
++    r->serials[r->pos] = serial;
++    r->frames[r->pos] = frame + 1u;
+     r->pos = (uint8_t)((r->pos + 1u) % (sizeof r->serials / sizeof r->serials[0]));
+ }
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 6dd42259..d31bf625 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -28191,19 +28191,20 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+                 gfx_feat_note(NVN_FEAT_SHADOWS);
+                 if (skip_shadow_draw_enabled()) { drop_note(DR_DIAG, "DM_NVN_SKIP_SHADOWS"); return; }
+                 if (shadow_rate() >= 2) {
+-                    if (nvn_serial_ring_has(&g_shadow_init_ring, R.rt.depth->serial) && nvn_shadow_frame_skip(atomic_load(&g_cur_frame), shadow_rate())) {
++                    uint64_t cur_frame = atomic_load(&g_cur_frame);
++                    if (nvn_serial_ring_has_before_frame(&g_shadow_init_ring, R.rt.depth->serial, cur_frame) && nvn_shadow_frame_skip(cur_frame, shadow_rate())) {
+                         drop_note(DR_DIAG, "DM_NVN_SHADOW_RATE"); return;
+                     }
+-                    nvn_serial_ring_add(&g_shadow_init_ring, R.rt.depth->serial);
++                    nvn_serial_ring_add_frame(&g_shadow_init_ring, R.rt.depth->serial, cur_frame);
+                 }
+             }
+             if (R.rt_exp_mask & RT_EXP_CUBE) {
+                 gfx_feat_note(NVN_FEAT_CUBEMAP);
+                 if (skip_cubemap_enabled()) {
+-                    uint64_t cser = 0;
++                    uint64_t cser = 0, cur_frame = atomic_load(&g_cur_frame);
+                     for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i]) { cser = R.rt.color[i]->serial; break; }
+-                    if (nvn_serial_ring_has(&g_cube_init_ring, cser)) { drop_note(DR_DIAG, "DM_NVN_SKIP_CUBEMAP"); return; }
+-                    nvn_serial_ring_add(&g_cube_init_ring, cser);
++                    if (nvn_serial_ring_has_before_frame(&g_cube_init_ring, cser, cur_frame)) { drop_note(DR_DIAG, "DM_NVN_SKIP_CUBEMAP"); return; }
++                    nvn_serial_ring_add_frame(&g_cube_init_ring, cser, cur_frame);
+                 }
+             }
+             if (R.rt_exp_mask & RT_EXP_BLOOM) {
+@@ -31855,7 +31856,7 @@ void mtl_exec(const uint8_t *p) {
+                 if (g_rc_skip) { PD("c %llu depth-stencil clear skipped by conditional rendering", g_stat_pass); break; }
+                 if (__builtin_expect((R.rt_exp_mask & RT_EXP_SHADOW) && !skip_shadow_draw_enabled() && shadow_rate() >= 2, 0) &&
+                     R.rt.depth && c->depth_mask && !c->stencil_mask && !g_vis_counting && !S.rast_discard &&
+-                    nvn_serial_ring_has(&g_shadow_init_ring, R.rt.depth->serial) &&
++                    nvn_serial_ring_has_before_frame(&g_shadow_init_ring, R.rt.depth->serial, atomic_load(&g_cur_frame)) &&
+                     nvn_shadow_frame_skip(atomic_load(&g_cur_frame), shadow_rate())) {
+                     R.clear_d = 0;
+                     PD("c %llu shadow clear skipped (DM_NVN_SHADOW_RATE)", g_stat_pass); break;
+diff --git a/dm/gfx/tests/t_perf_tuning.m b/dm/gfx/tests/t_perf_tuning.m
+index 9b86450e..d3599fd3 100644
+--- a/dm/gfx/tests/t_perf_tuning.m
++++ b/dm/gfx/tests/t_perf_tuning.m
+@@ -137,6 +137,12 @@ int main(void) {
+     nvn_serial_ring_add(&sring, 42ull);
+     assert(nvn_serial_ring_has(&sring, 42ull) == 1);
+ 
++    nvn_serial_ring fring = {0};
++    assert(nvn_serial_ring_has_before_frame(&fring, 99ull, 0ull) == 0);
++    nvn_serial_ring_add_frame(&fring, 99ull, 0ull);
++    assert(nvn_serial_ring_has_before_frame(&fring, 99ull, 0ull) == 0);   // draws 2..N of first frame still run
++    assert(nvn_serial_ring_has_before_frame(&fring, 99ull, 1ull) == 1);   // skipped from next frame onward
++
+     // 8. gfx_features.txt format/parse round-trip
+     uint32_t all_feats = NVN_FEAT_SHADOWS | NVN_FEAT_TESS | NVN_FEAT_GEO | NVN_FEAT_BLOOM | NVN_FEAT_CUBEMAP | NVN_FEAT_TRILINEAR | NVN_FEAT_ANISO | NVN_FEAT_3D;
+     char fbuf[128];

@@ -1,0 +1,348 @@
+# engine-patches-next only: DM_PSO_SKIP_SAFE guard preventing skips on SSBO/image/bare/depth-only/TF passes and lock-free anti-starvation GPU watchdog (DM_GPU_WD_MS); test t_pso_skip_safe.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index cb58433..c5254cf 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -5198,7 +5198,98 @@ static void fence_ev_raise(uint64_t f) {
+ }
+ // Both GPU feedback and an early waiter complete records in submission order.
+ // Delayed callbacks carry their fence, never the identity of a recyclable slot.
++// ---------- 0554: lock-free anti-starvation GPU watchdog (DM_GPU_WD_MS, default 0 = off) ----------
++void mtl_wait_state_dump(void);
++int mtl_submit_compiling(void);
++static _Atomic uint64_t g_gpuwd_sub, g_gpuwd_done, g_gpuwd_last_ns, g_gpuwd_trips, g_gpuwd_tripped_done = UINT64_MAX;
++static _Atomic int g_gpuwd_stop, g_gpuwd_started;
++static pthread_t g_gpuwd_thr;
++static pthread_mutex_t g_gpuwd_mu = PTHREAD_MUTEX_INITIALIZER;
++static _Atomic uint64_t g_gpuwd_thresh_ns = UINT64_MAX;
++static uint64_t gpuwd_thresh_ns(void) {
++    uint64_t cur = atomic_load_explicit(&g_gpuwd_thresh_ns, memory_order_acquire);
++    if (cur == UINT64_MAX) {
++        const char *e = getenv("DM_GPU_WD_MS");
++        double ms = e && *e ? atof(e) : 0.0;
++        uint64_t val = 0;
++        if (isfinite(ms) && ms > 0.0) {
++            if (ms > 600000.0) ms = 600000.0;
++            const char *te = getenv("DM_GPU_WD_TEST");
++            if (!(te && !strcmp(te, "1")) && ms < 500.0) ms = 500.0;
++            val = (uint64_t)(ms * 1e6);
++        }
++        atomic_store_explicit(&g_gpuwd_thresh_ns, val, memory_order_release);
++        cur = val;
++    }
++    return cur;
++}
++static int gpuwd_check_once(uint64_t now) {
++    uint64_t thresh = gpuwd_thresh_ns();
++    if (!thresh) return 0;
++    uint64_t sub = atomic_load_explicit(&g_gpuwd_sub, memory_order_acquire);
++    uint64_t done = atomic_load_explicit(&g_gpuwd_done, memory_order_acquire);
++    if (sub <= done) return 0;
++    if (atomic_load_explicit(&g_present_suspended, memory_order_relaxed) || mtl_submit_compiling()) {
++        atomic_store_explicit(&g_gpuwd_last_ns, now, memory_order_relaxed);
++        return 0;
++    }
++    uint64_t last = atomic_load_explicit(&g_gpuwd_last_ns, memory_order_relaxed);
++    if (now <= last || now - last < thresh) return 0;
++    if (atomic_exchange_explicit(&g_gpuwd_tripped_done, done, memory_order_acq_rel) == done) return 0;
++    atomic_fetch_add(&g_gpuwd_trips, 1);
++    MLOG("[RED] [gpuwd] GPU progress stalled for %.1f ms (submitted=%llu completed=%llu)",
++         (now - last) / 1e6, (unsigned long long)sub, (unsigned long long)done);
++    mtl_wait_state_dump();
++    return 1;
++}
++static void *gpuwd_thread_main(void *arg) {
++    (void)arg;
++    pthread_setname_np("dm.nvn.gpuwd");
++    while (!atomic_load_explicit(&g_gpuwd_stop, memory_order_acquire)) {
++        usleep(100000);
++        if (atomic_load_explicit(&g_gpuwd_stop, memory_order_acquire)) break;
++        gpuwd_check_once(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
++    }
++    return NULL;
++}
++static void gpuwd_on_submit(uint64_t fence) {
++    pthread_mutex_lock(&g_gpuwd_mu);
++    uint64_t thresh = gpuwd_thresh_ns();
++    if (!thresh) { pthread_mutex_unlock(&g_gpuwd_mu); return; }
++    if (!atomic_load_explicit(&g_gpuwd_started, memory_order_relaxed)) {
++        atomic_store_explicit(&g_gpuwd_stop, 0, memory_order_release);
++        if (pthread_create(&g_gpuwd_thr, NULL, gpuwd_thread_main, NULL) == 0) {
++            atomic_store_explicit(&g_gpuwd_started, 1, memory_order_release);
++        }
++    }
++    uint64_t sub = atomic_load_explicit(&g_gpuwd_sub, memory_order_relaxed);
++    uint64_t done = atomic_load_explicit(&g_gpuwd_done, memory_order_acquire);
++    if (sub <= done) atomic_store_explicit(&g_gpuwd_last_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), memory_order_relaxed);
++    atomic_store_explicit(&g_gpuwd_sub, fence, memory_order_release);
++    pthread_mutex_unlock(&g_gpuwd_mu);
++}
++static void gpuwd_on_complete(uint64_t fence) {
++    uint64_t cur = atomic_load_explicit(&g_gpuwd_done, memory_order_relaxed);
++    while (fence > cur && !atomic_compare_exchange_weak_explicit(&g_gpuwd_done, &cur, fence, memory_order_release, memory_order_relaxed)) {}
++    atomic_store_explicit(&g_gpuwd_last_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), memory_order_relaxed);
++}
++static void gpuwd_teardown(void) {
++    pthread_mutex_lock(&g_gpuwd_mu);
++    if (atomic_exchange_explicit(&g_gpuwd_started, 0, memory_order_acq_rel)) {
++        atomic_store_explicit(&g_gpuwd_stop, 1, memory_order_release);
++        pthread_join(g_gpuwd_thr, NULL);
++    }
++    atomic_store_explicit(&g_gpuwd_sub, 0, memory_order_relaxed);
++    atomic_store_explicit(&g_gpuwd_done, 0, memory_order_relaxed);
++    atomic_store_explicit(&g_gpuwd_last_ns, 0, memory_order_relaxed);
++    atomic_store_explicit(&g_gpuwd_trips, 0, memory_order_relaxed);
++    atomic_store_explicit(&g_gpuwd_tripped_done, UINT64_MAX, memory_order_relaxed);
++    atomic_store_explicit(&g_gpuwd_thresh_ns, UINT64_MAX, memory_order_release);
++    pthread_mutex_unlock(&g_gpuwd_mu);
++}
++
+ static void post_complete(uint64_t fence, uint64_t c0, uint64_t c1) {
++    gpuwd_on_complete(fence);
+     uint64_t now = guest_ns();
+     for (uint64_t f = g_done + 1; f <= fence; f++) {
+         post_rec *r = &g_postr[f % POST_RING];
+@@ -5257,6 +5348,7 @@ uint64_t mtl_sub_commit(void) {
+     rt_preserve_bound();   // The game may reuse completed command memory; queue bindings must not point into its texture snapshots.
+     queue_program_preserve(); // Submitted metadata may retire while these programs remain bound.
+     uint64_t fence = ++g_fence;
++    gpuwd_on_submit(fence);
+     if (g_nvs) vis_post(VIS_FOLD, 0);   // this submission's slots after its last report: read at its completion (Occlusion queries)
+     gw_commit(fence); rc_commit(fence);
+     if (g_vis_ring_i >= 0) g_vis_ring[g_vis_ring_i].fence = fence;
+@@ -9840,7 +9932,7 @@ static void ts_boundary(void) {   // the end of a segment and the start of the n
+ }
+ static int enc_open(void) { return g_enc != nil; }
+ // Target info of the current render pass: determined once from the attachments at rp_begin and shared by all draws in the pass (pipeline key, depth-stencil, viewport / scissor all depend only on it)
+-static struct { uint32_t cfmt[8], dfmt, sfmt, samples; int hd, hs; NSUInteger tw, th; uint64_t serial; int layered;
++static struct { uint32_t cfmt[8], dfmt, sfmt, samples; int hd, hs; NSUInteger tw, th; uint64_t serial; int layered; uint8_t bare, has_color;
+     const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
+ static int g_rp_layered;   // the pass about to open is for a vertex shader that writes the layer (draw → rp_begin_ex)
+ // Slice-merged passes (DM_NVN_SLICE_MERGE, on by default; 0 off): consecutive passes that each draw into another layer of one level of the same array or cube texture,
+@@ -10870,8 +10962,9 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+     memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
+     {   // Pass info (same convention as the former per-draw fetch: colors take each attachment's base texture format; sample count takes the last color attachment, or depth if there is depth)
+         uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser; g_pass.dup_omit = dup_omit;
++        g_pass.bare = (uint8_t)bare;
+         for (int i = 0; i < R.rt.n && i < 8; i++) { id<MTLTexture> t = R.rt.color[i] ? pd.colorAttachments[i].texture : nil;
+-            if (t) { g_pass.cfmt[i] = (uint32_t)t.pixelFormat; g_pass.samples = (uint32_t)t.sampleCount; } }
++            if (t) { g_pass.cfmt[i] = (uint32_t)t.pixelFormat; g_pass.samples = (uint32_t)t.sampleCount; g_pass.has_color = 1; } }
+         id<MTLTexture> dt = R.rt.depth ? pd.depthAttachment.texture : nil, stt = R.rt.depth ? pd.stencilAttachment.texture : nil;   // Depth / stencil attachments are fetched separately (possibly only one of them is attached)
+         g_pass.hd = dt != nil; g_pass.hs = stt != nil;
+         g_pass.dfmt = dt ? (uint32_t)dt.pixelFormat : 0; g_pass.sfmt = stt ? (uint32_t)stt.pixelFormat : 0;
+@@ -18207,7 +18300,22 @@ static int pso_nowait_on(void) {
+ // The wait: a draw waits for its build up to what is left of the frame's budget (DM_PSO_NOWAIT_MS, default 50 ms a frame, all draws together), then is skipped until it is built.
+ // A skipped draw can leave an object half drawn for the frames its compile takes (a pass of its, as the colour or the lighting of a character, missing), so a compile that ends
+ // within the budget is waited for; one that does not (a base compile on a hot iPhone, 0.3-1.0 s) no longer stops the game for it
+-static double nw_budget_ms(void) { static double v = -1; if (v < 0) { const char *e = getenv("DM_PSO_NOWAIT_MS"); v = e && *e ? atof(e) : 50; if (!(v >= 0)) v = 50; } return v; }
++static _Atomic int g_nw_budget_milli = -1;
++static double nw_budget_ms(void) {
++    int m = atomic_load_explicit(&g_nw_budget_milli, memory_order_acquire);
++    if (m < 0) {
++        const char *f = getenv("DM_FPS_TARGET");
++        int fps = (f && *f) ? atoi(f) : 0;
++        double def = fps >= 120 ? 3.0 : fps >= 60 ? 6.0 : fps >= 40 ? 10.0 : 12.0;
++        const char *e = getenv("DM_PSO_NOWAIT_MS");
++        double v = (e && *e) ? atof(e) : def;
++        if (!isfinite(v) || v < 0.0) v = def;
++        if (v > 60000.0) v = 60000.0;
++        m = (int)(v * 1000.0 + 0.5);
++        atomic_store_explicit(&g_nw_budget_milli, m, memory_order_release);
++    }
++    return m / 1000.0;
++}
+ // The frame's budget on the submit thread, shared by every wait it bounds: the pipelines here and, in GameApp, the shader libraries compiled from Metal source (paches/0007)
+ static uint64_t g_nw_frame = UINT64_MAX, g_nw_spent;
+ static uint64_t nw_left_ns(void) {
+@@ -18249,6 +18357,21 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
+     if (v == g_nw_failed) { *fresh = -1; return nil; }
+     return v == NSNull.null ? nil : v;
+ }
++static int g_pso_skip_safe_m = -1;
++static _Atomic uint64_t g_nw_unsafe_waits;
++static int pso_skip_safe_on(void) {
++    if (g_pso_skip_safe_m < 0) { const char *e = getenv("DM_PSO_SKIP_SAFE"); g_pso_skip_safe_m = !(e && !strcmp(e, "0")); }
++    return g_pso_skip_safe_m;
++}
++// 0554: never skip a draw that writes storage buffers/images, runs in a bare (attachment-less) pass, or runs in a depth/stencil-only pass
++static int pso_skip_safe(NvProg *pr) {
++    if (!pso_skip_safe_on()) return 1;
++    if (prog_swrites(pr)) return 0;
++    if (S.tf_on) return 0;
++    if (g_pass.bare) return 0;
++    if ((g_pass.hd || g_pass.hs) && !g_pass.has_color) return 0;
++    return 1;
++}
+ // A draw's DM_PSO_NOWAIT: the pipeline when its build ended within the budget; nil with *skip = 1 while it is built (the draw is skipped), nil with *skip = 0 when the build failed
+ // (the draw builds it itself, for its message)
+ static id<MTLRenderPipelineState> pso_nw_draw(const pso_key *k, NvShader *vs, NvShader *fs, int why, int *skip) {
+@@ -18315,9 +18438,14 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
+                 // the background and the draw is skipped until it is there, as a task / mesh draw is (DM_MESH_ASYNC). Before, the draw waited for the compile on the submit thread:
+                 // an iPhone 18 Pro in its serious thermal state compiled a base in 0.3-1.0 s, and frames of 361, 570, 982 and 472 ms were such waits
+                 if (pso_nowait_on()) {
+-                    int skip; id<MTLRenderPipelineState> got = pso_nw_draw(&k, vs, fs, why, &skip);
+-                    if (got) { ps = got; took = 1; }
+-                    else if (skip) { g_hy_ns += bp_now() - bt; return nil; }
++                    if (pso_skip_safe(pr)) {
++                        int skip; id<MTLRenderPipelineState> got = pso_nw_draw(&k, vs, fs, why, &skip);
++                        if (got) { ps = got; took = 1; }
++                        else if (skip) { g_hy_ns += bp_now() - bt; return nil; }
++                    } else {
++                        uint64_t uw = atomic_fetch_add(&g_nw_unsafe_waits, 1) + 1;
++                        if (uw <= 8) MLOG("[pso] skip refused (unsafe side-effect/depth pass): vs=%s fs=%s", vs->key, fs ? fs->key : "-");
++                    }
+                 }
+             }
+         }
+@@ -18326,10 +18454,13 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
+     // would compile its pipeline here, or wait for the prediction's build of it (pso_pend_take, which waits however long it takes), takes it once built, else is skipped
+     if (!ps && !took && why == 0 && pso_nowait_on()) {
+         if (pso_pend_try(&k, &ps) == 2) took = 1;   // the prediction built it (nil: it failed, and is built again below for its message)
+-        else {
++        else if (pso_skip_safe(pr)) {
+             int skip; id<MTLRenderPipelineState> got = pso_nw_draw(&k, vs, fs, why, &skip);
+             if (got) { ps = got; took = 1; }
+             else if (skip) { g_bp_pso_ns += bp_now() - bt; return nil; }
++        } else {
++            uint64_t uw = atomic_fetch_add(&g_nw_unsafe_waits, 1) + 1;
++            if (uw <= 8) MLOG("[pso] skip refused (unsafe side-effect/depth pass): vs=%s fs=%s", vs->key, fs ? fs->key : "-");
+         }
+     }
+     if (!ps && !took) ps = g_pso_lmap || ms_fn ? nil : pso_pend_take(&k);
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index d8d765e..23499b5 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -145,6 +145,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     pthread_mutex_unlock(&g_shotq_mu);
+ 
+     rec_teardown();
++    gpuwd_teardown();
+     live_teardown();
+     geo_teardown();
+     tess_teardown();
+@@ -567,6 +568,8 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     atomic_store(&g_slow_res_commits, 0); atomic_store(&g_slow_queue_commits, 0);
+     atomic_store(&g_link_presenting, 0); atomic_store(&g_present_suspended, 0); atomic_store(&g_present_discard, 0);
+     dm_frame_wg_teardown();
++    g_pso_skip_safe_m = -1; atomic_store(&g_nw_unsafe_waits, 0);
++    atomic_store_explicit(&g_nw_budget_milli, -1, memory_order_release);
+     g_present_link_env = 0;
+     atomic_store(&g_fstep_fine, 0);
+     g_link_applied = 0; g_link_vrr_was = 0; g_link_gvrr_was = 0; g_link_hz_was = 0; g_link_waited = 0;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 8b4049c..1bdc3fb 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -109,6 +109,12 @@ t_oom_relief: t_oom_relief.m $(MTL_T_DEP)
+ .PHONY: check_t_oom_relief
+ check_t_oom_relief: t_oom_relief
+ 	MTL_DEBUG_LAYER=1 ./t_oom_relief && MTL_DEBUG_LAYER=1 ./t_oom_relief off && MTL_DEBUG_LAYER=1 ./t_oom_relief trickle
++# engine-patches-next/0554: DM_PSO_SKIP_SAFE guard and lock-free GPU watchdog (DM_GPU_WD_MS)
++t_pso_skip_safe: t_pso_skip_safe.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_skip_safe.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_pso_skip_safe
++check_t_pso_skip_safe: t_pso_skip_safe
++	MTL_DEBUG_LAYER=1 ./t_pso_skip_safe && DM_PSO_SKIP_SAFE=0 MTL_DEBUG_LAYER=1 ./t_pso_skip_safe off
+ t_gfx_suspend: t_gfx_suspend.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_gfx_suspend.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
+ t_mtl_init: t_mtl_init.m $(MTL_T_DEP)
+diff --git a/dm/gfx/tests/t_pso_skip_safe.m b/dm/gfx/tests/t_pso_skip_safe.m
+new file mode 100644
+index 0000000..715f9cf
+--- /dev/null
++++ b/dm/gfx/tests/t_pso_skip_safe.m
+@@ -0,0 +1,92 @@
++// engine-patches-next/0554: matrix test for DM_PSO_SKIP_SAFE and lock-free GPU watchdog (DM_GPU_WD_MS).
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, ...) do { checks++; if (!(c)) { failed++; printf("  FAIL (line %d): ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
++
++static NvProg *make_prog(int rw_kind) {
++    NvProg *pr = [NvProg new];
++    NvShader *vs = [NvShader new];
++    NvShader *fs = [NvShader new];
++    if (rw_kind >= 0) {
++        fs->rf.nb = 1;
++        fs->rf.b[0].kind = (uint8_t)rw_kind;
++        fs->rf.b[0].rw = 1;
++    }
++    pr->sh[0] = vs;
++    pr->sh[1] = fs;
++    return pr;
++}
++
++int main(int argc, char **argv) { @autoreleasepool {
++    int off = argc > 1 && !strcmp(argv[1], "off");
++    setenv("DM_GPU_WD_MS", "20", 1);
++    setenv("DM_GPU_WD_TEST", "1", 1);
++    mtl_init();
++
++    NvProg *color_prog = make_prog(-1);
++    NvProg *ssbo_prog = make_prog(NVN_RB_SBUFP);
++    NvProg *img_prog = make_prog(NVN_RB_IMG);
++
++    memset(&g_pass, 0, sizeof g_pass);
++    g_pass.has_color = 1;
++    CHECK(pso_skip_safe(color_prog) == 1, "normal color pass is safe to skip");
++    CHECK(pso_skip_safe(ssbo_prog) == (off ? 1 : 0), "SSBO write pass respects DM_PSO_SKIP_SAFE");
++    CHECK(pso_skip_safe(img_prog) == (off ? 1 : 0), "storage image write pass respects DM_PSO_SKIP_SAFE");
++
++    g_pass.bare = 1;
++    CHECK(pso_skip_safe(color_prog) == (off ? 1 : 0), "bare pass respects DM_PSO_SKIP_SAFE");
++    g_pass.bare = 0;
++
++    g_pass.has_color = 0; g_pass.hd = 1;
++    CHECK(pso_skip_safe(color_prog) == (off ? 1 : 0), "depth-only pass respects DM_PSO_SKIP_SAFE");
++    g_pass.hd = 0; g_pass.has_color = 1;
++    S.tf_on = 1;
++    CHECK(pso_skip_safe(color_prog) == (off ? 1 : 0), "transform feedback draw respects DM_PSO_SKIP_SAFE");
++    S.tf_on = 0;
++
++    // Lock-free GPU watchdog matrix
++    if (!off) {
++        gpuwd_on_submit(10);
++        uint64_t t0 = atomic_load(&g_gpuwd_last_ns);
++        CHECK(gpuwd_check_once(t0 + 5000000ull) == 0, "does not trip before threshold");
++        atomic_store(&g_fg_compiles, 1);
++        CHECK(gpuwd_check_once(t0 + 50000000ull) == 0, "does not trip while compiling");
++        atomic_store(&g_fg_compiles, 0);
++        atomic_store(&g_gpuwd_last_ns, t0);
++        CHECK(gpuwd_check_once(t0 + 50000000ull) == 1 && atomic_load(&g_gpuwd_trips) == 1, "trips once past threshold");
++        gpuwd_on_submit(11);
++        CHECK(gpuwd_check_once(t0 + 60000000ull) == 0 && atomic_load(&g_gpuwd_trips) == 1, "does not re-trip while done stays unchanged");
++        gpuwd_on_complete(11);
++        CHECK(gpuwd_check_once(t0 + 100000000ull) == 0, "does not trip when idle");
++        // Scaled DM_PSO_NOWAIT_MS default
++        unsetenv("DM_PSO_NOWAIT_MS"); unsetenv("DM_FPS_TARGET"); atomic_store(&g_nw_budget_milli, -1);
++        CHECK(nw_budget_ms() == 12.0, "default nw_budget_ms is 12 ms");
++        setenv("DM_FPS_TARGET", "40", 1); atomic_store(&g_nw_budget_milli, -1);
++        CHECK(nw_budget_ms() == 10.0, "40 fps nw_budget_ms is 10 ms");
++        setenv("DM_FPS_TARGET", "60", 1); atomic_store(&g_nw_budget_milli, -1);
++        CHECK(nw_budget_ms() == 6.0, "60 fps nw_budget_ms is 6 ms");
++        setenv("DM_FPS_TARGET", "120", 1); atomic_store(&g_nw_budget_milli, -1);
++        CHECK(nw_budget_ms() == 3.0, "120 fps nw_budget_ms is 3 ms");
++        setenv("DM_PSO_NOWAIT_MS", "-5", 1); atomic_store(&g_nw_budget_milli, -1);
++        CHECK(nw_budget_ms() == 3.0, "negative DM_PSO_NOWAIT_MS falls back to FPS-scaled default");
++        setenv("DM_PSO_NOWAIT_MS", "inf", 1); atomic_store(&g_nw_budget_milli, -1);
++        CHECK(nw_budget_ms() == 3.0, "inf DM_PSO_NOWAIT_MS falls back to FPS-scaled default");
++        setenv("DM_PSO_NOWAIT_MS", "999999", 1); atomic_store(&g_nw_budget_milli, -1);
++        CHECK(nw_budget_ms() == 60000.0, "huge DM_PSO_NOWAIT_MS clamps to 60000 ms");
++        setenv("DM_PSO_NOWAIT_MS", "25", 1); atomic_store(&g_nw_budget_milli, -1);
++        CHECK(nw_budget_ms() == 25.0, "explicit DM_PSO_NOWAIT_MS overrides");
++        setenv("DM_GPU_WD_MS", "9999999", 1); atomic_store(&g_gpuwd_thresh_ns, UINT64_MAX);
++        CHECK(gpuwd_thresh_ns() == 600000000000ull, "huge DM_GPU_WD_MS clamps to 600000 ms");
++        setenv("DM_GPU_WD_MS", "inf", 1); atomic_store(&g_gpuwd_thresh_ns, UINT64_MAX);
++        CHECK(gpuwd_thresh_ns() == 0, "inf DM_GPU_WD_MS rejected");
++        setenv("DM_GPU_WD_MS", "20", 1); atomic_store(&g_gpuwd_thresh_ns, UINT64_MAX);
++    }
++    gpuwd_teardown();
++    printf("t_pso_skip_safe %s: %d checks, %d failed\n", off ? "off" : "on", checks, failed);
++    return failed ? 1 : 0;
++} }

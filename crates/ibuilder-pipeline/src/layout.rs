@@ -5,6 +5,8 @@
 use std::path::{Path, PathBuf};
 
 pub const STAGE_FILE: &str = "gameapp.stage";
+/// `Documents/profiles-cache` (ibuilder_profile::upstream::CACHE_DIR)
+pub const PROFILES_CACHE: &str = "profiles-cache";
 pub const RUNNING: &str = "gameapp.running";
 pub const ARGS: &str = "gameapp.args";
 pub const BOOT_ONLY: &str = "gameapp.boot-only";
@@ -117,6 +119,14 @@ impl Docs {
     pub fn derived_dir(&self, tid: &str) -> PathBuf {
         self.profile_derived().join(tid)
     }
+    /// `Documents/profiles-cache`: game folders fetched from the engine's repository (docs/UPSTREAM-PROFILES.md), one per title id
+    pub fn profiles_cache(&self) -> PathBuf {
+        self.join(PROFILES_CACHE)
+    }
+    /// `Documents/profiles-refresh`: the newer start-time tables upstream holds for a game (docs/UPSTREAM-PROFILES.md), one folder per title id
+    pub fn profiles_refresh(&self) -> PathBuf {
+        self.join(crate::refresh::PROFILES_REFRESH)
+    }
     /// `Documents/games/<id>`
     pub fn game_dir(&self, tid: &str) -> PathBuf {
         self.join("games").join(tid)
@@ -139,6 +149,14 @@ impl Docs {
     }
 }
 
+/// The upstream profile cache beside a `profile-derived` folder (both are in Documents).
+pub fn profiles_cache_beside(derived_root: &Path) -> PathBuf {
+    derived_root
+        .parent()
+        .unwrap_or(Path::new(""))
+        .join(PROFILES_CACHE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +168,11 @@ mod tests {
         assert_eq!(d.continue_run(), Path::new("/D/gameapp.continue.run"));
         assert_eq!(d.stages_log(), Path::new("/D/pipeline.stages.log"));
         assert_eq!(d.derived_dir("0100"), Path::new("/D/profile-derived/0100"));
+        assert_eq!(d.profiles_cache(), Path::new("/D/profiles-cache"));
+        assert_eq!(
+            profiles_cache_beside(&d.profile_derived()),
+            d.profiles_cache()
+        );
         assert_eq!(d.game_dir("0100"), Path::new("/D/games/0100"));
     }
 }

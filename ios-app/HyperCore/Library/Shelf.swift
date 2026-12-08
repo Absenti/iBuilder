@@ -1,0 +1,720 @@
+import SwiftUI
+import UIKit
+
+/// What a game is, on screen.  Same six states as the reference app's library
+/// (`LibraryActions.For`): only in a source, downloading, building, paused, on the phone but not built,
+/// built.
+enum ShelfState: Hashable {
+    case cloudOnly, downloading, building, paused, notBuilt, built
+
+    var word: String {
+        switch self {
+        case .cloudOnly: String(localized: "dans le cloud")
+        case .downloading: String(localized: "téléchargement")
+        case .building: String(localized: "build en cours")
+        case .paused: String(localized: "build en pause")
+        case .notBuilt: String(localized: "sur l'\(DeviceCompat.deviceWord), pas construit")
+        case .built: String(localized: "prêt à jouer")
+        }
+    }
+}
+
+struct ShelfItem: Identifiable, Hashable {
+    /// stable across refreshes: the title id when known, else the file, else the remote
+    let id: String
+    var name: String
+    var titleId: String?
+    var kind: String
+    var size: Int64
+    var icon: Data?
+    var state: ShelfState
+    var whereText: String?
+    var progress: Double = 0
+    var progressText: String?
+    var version: String?
+    var downloadState: DownloadState?
+    var importEntry: ImportEntry?
+    var external: ExternalGame?
+    var game: GameEntry?
+    var remote: RemoteFile?
+    var extras: String?
+    var updateAvailable = false
+    /// Built by another engine than this app's (`FrameworkCheck`): shown as « à reconstruire », with this reason.
+    var staleReason: String?
+    /// Why a built game is not rebuilt after an app update (same engine id), for the game sheet.
+    var engineNote: String?
+    /// Built by an earlier engine, and played with it (« Lancer avec le moteur d'origine »): the note, for the pill and the game sheet.
+    var previousEngineNote: String?
+    /// …and its library is of another shader chain than this app's: « Réassembler le moteur » would give it a host that refuses its library, so only a rebuild is offered.
+    var previousEngineOtherChain = false
+    var isCompanion = false
+
+    var fileName: String? {
+        if let e = importEntry { return URL(fileURLWithPath: e.id).lastPathComponent }
+        if let r = remote { return r.name }
+        return nil
+    }
+
+    var favoriteKey: String {
+        (game?.id ?? titleId ?? id).uppercased()
+    }
+
+    static func == (a: ShelfItem, b: ShelfItem) -> Bool {
+        a.id == b.id
+            && a.state == b.state
+            && a.progress == b.progress
+            && a.name == b.name
+            && a.downloadState == b.downloadState
+            && a.icon == b.icon
+            && a.extras == b.extras
+            && a.updateAvailable == b.updateAvailable
+            && a.staleReason == b.staleReason
+            && a.previousEngineNote == b.previousEngineNote
+            && a.previousEngineOtherChain == b.previousEngineOtherChain
+            && a.size == b.size
+            && a.version == b.version
+            && a.isCompanion == b.isCompanion
+            && a.game == b.game
+    }
+    func hash(into h: inout Hasher) { h.combine(id) }
+}
+
+// `ContentKind` (base game, update or DLC of a title id or of a file's metas) is in Engine/PackageMetaLogic.swift, in the Swift gate.
+
+@MainActor
+final class Shelf: ObservableObject {
+    /// the game on screen in the player
+    @Published var playing: GameEntry?
+    /// the game sheet
+    @Published var sheet: ShelfItem?
+    /// asks the tab bar to switch (`tab-build`)
+    @Published var requestedTab: String?
+    @Published var notice: String?
+    @Published var confirmDelete: ShelfItem?
+    @Published var pickingCover: ShelfItem?
+    @Published var pickingUpdate: ShelfItem?
+    @Published var pickingDLC: ShelfItem?
+    @Published var heatAsk: ShelfItem?
+    /// « Jouer » on a game whose shaders were never prepared: the question (`PrepareAsk` in RootView), answered by `answerPrepareAsk`
+    @Published var prepareAsk: GameEntry?
+    /// the games the player chose to play anyway during this session: not asked again until the app restarts
+    private var playAnyway = Set<String>()
+    /// Export en IPA (docs/EXPORT-LIVECONTAINER.md): the built game whose export sheet is open
+    @Published var exporting: GameEntry?
+    /// a Réglages sub-page to open ("sources", "cles"), asked from another tab
+    @Published var settingsPage: String?
+    /// the name of the game whose slot is being swapped in before it plays (« Préparation du jeu… »), nil otherwise
+    @Published var preparing: String?
+    /// bumped whenever UI preferences affecting sorting/badges (e.g. favorites) change
+    @Published var prefsVersion: Int = 0
+    /// Dynamic ambient glow hue matching the currently focused game in Library Cover Flow. Kept in `FocusGlow`, NOT published here: it changes
+    /// for every cover slid past the centre, and a change of the shelf re-renders every view observing it (the whole Library recomputed its items).
+    var focusedGlow: Color {
+        get { FocusGlow.shared.color }
+        set { if FocusGlow.shared.color != newValue { FocusGlow.shared.color = newValue } }
+    }
+    /// Requests a specific sub-tab inside `BuildView` ("builds" or "transfers")
+    @Published var requestedBuildTab: String?
+
+    func toggleFavorite(_ item: ShelfItem) {
+        let fav = UIPrefs.toggleFavorite(item.favoriteKey)
+        prefsVersion &+= 1
+        notice = fav ? String(localized: "Épinglé aux favoris.") : String(localized: "Retiré des favoris.")
+    }
+
+    // MARK: The list
+
+    /// « Name [0100ABCDEF012000][v0] » -> « Name »
+    static func clean(_ n: String) -> String {
+        GameTitleFormatter.cleanTitle(n)
+    }
+
+    /// The library's three groups, in every sort: the games ready to play, then the ones to build (in the folder, being built or paused), then the ones still to download.
+    static func availabilityTier(_ s: ShelfState) -> Int {
+        switch s {
+        case .built: return 0
+        case .building, .paused, .notBuilt: return 1
+        case .downloading, .cloudOnly: return 2
+        }
+    }
+
+    static func sort(_ items: [ShelfItem], by mode: LibrarySort) -> [ShelfItem] {
+        return items.sorted { a, b in
+            // playable first, then to build, then to download (asked for on 2026-12-07); favourites, then the chosen sort, order each group
+            let ga = availabilityTier(a.state), gb = availabilityTier(b.state)
+            if ga != gb { return ga < gb }
+            let fa = UIPrefs.isFavorite(a.favoriteKey)
+            let fb = UIPrefs.isFavorite(b.favoriteKey)
+            if fa != fb { return fa }
+            switch mode {
+            case .recent:
+                let ta = UIPrefs.lastPlayedTimestamp(for: a.game?.id ?? a.titleId)
+                let tb = UIPrefs.lastPlayedTimestamp(for: b.game?.id ?? b.titleId)
+                if ta != tb { return ta > tb }
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            case .name:
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            case .size:
+                if a.size != b.size { return a.size > b.size }
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            case .ready:
+                func rank(_ s: ShelfState) -> Int {
+                    switch s {
+                    case .built: return 0
+                    case .building: return 1
+                    case .paused: return 2
+                    case .notBuilt: return 3
+                    case .downloading: return 4
+                    case .cloudOnly: return 5
+                    }
+                }
+                let ra = rank(a.state), rb = rank(b.state)
+                if ra != rb { return ra < rb }
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            }
+        }
+    }
+
+    static func tid(of entry: ImportEntry) -> String? {
+        entry.titleId ?? FolderScan.titleId(in: URL(fileURLWithPath: entry.id).lastPathComponent)
+    }
+
+    /// Every title id an import answers to: the one in the file's head (`.nup` NPDM) and the `[ID]` in its file name, upper-cased.
+    /// The head's id can differ from the folder's (the build names the folder), so both are tried.
+    static func tids(of entry: ImportEntry) -> Set<String> {
+        var out = Set<String>()
+        if let t = entry.titleId { out.insert(t.uppercased()) }
+        if let t = FolderScan.titleId(in: URL(fileURLWithPath: entry.id).lastPathComponent) { out.insert(t.uppercased()) }
+        return out
+    }
+
+    /// `games/<ID>/source.txt`: the file name the build was made from (written by the build), cached by modification date.
+    private static var sourceCache: [String: (Date, String?)] = [:]
+    static func sourceName(of gameID: String) -> String? {
+        let url = Engine.gameDir(gameID).appendingPathComponent("source.txt")
+        let mod = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        guard let mod else { sourceCache[gameID] = nil; return nil }
+        if let c = sourceCache[gameID], c.0 == mod { return c.1 }
+        let text = (try? String(contentsOf: url, encoding: .utf8))?
+            .split(whereSeparator: \.isNewline).first.map { $0.trimmingCharacters(in: .whitespaces) }
+        let v = (text?.isEmpty ?? true) ? nil : text
+        sourceCache[gameID] = (mod, v)
+        return v
+    }
+
+    /// How strongly an import belongs to a built game: 2 = its file is the game's `source.txt`, 1 = same title id (either one), 0 = no relation by those two.
+    static func tie(_ e: ImportEntry, to g: GameEntry) -> Int {
+        let file = URL(fileURLWithPath: e.id).lastPathComponent
+        if let src = sourceName(of: g.id), src.caseInsensitiveCompare(file) == .orderedSame { return 2 }
+        return tids(of: e).contains(g.id.uppercased()) ? 1 : 0
+    }
+
+    /// Base game, update or DLC: what the file's content metas say when they were read (`ImportEntry.meta`), else its title id's numbering.
+    static func contentKind(of entry: ImportEntry) -> ContentKind {
+        ContentKind.of(meta: entry.meta, titleId: tid(of: entry))
+    }
+
+    /// The update file of this game that is on the phone (its meta is a patch of the base, else a `.nsp` whose id is the base's `| 0x800`).
+    static func updateFile(for entry: ImportEntry, library: LibraryStore) -> URL? {
+        updateFile(forTitleId: tid(of: entry), excludingImportId: entry.id, library: library)
+    }
+
+    /// The newest imported update file in `Documents` for `titleId` (used for both imported and in-place external games).
+    static func updateFile(forTitleId titleId: String?, excludingImportId: String? = nil, library: LibraryStore) -> URL? {
+        guard let base = titleId?.uppercased(), !base.isEmpty else { return nil }
+        let matches = library.imports.filter { other in
+            if let excl = excludingImportId, other.id == excl { return false }
+            switch other.meta?.kind {
+            case .application, .patch, .addOn:
+                if case .update(let of) = contentKind(of: other) { return of == base }
+                return false
+            case .other, nil:
+                break
+            }
+            return tids(of: other).contains { tid in
+                if case .update(let of) = ContentKind.of(titleId: tid) { return of == base }
+                return false
+            }
+        }
+        return newestUpdate(matches).map { URL(fileURLWithPath: $0.id) }
+    }
+
+    /// The candidate a build would take for this import: its patch meta's version, else the file name's tag, then date and size.
+    static func updateCandidate(_ e: ImportEntry) -> UpdateSelectionLogic.Candidate {
+        let url = URL(fileURLWithPath: e.id)
+        let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let ver: UInt32? = e.meta?.kind == .patch ? e.meta?.version : nil
+        return UpdateSelectionLogic.Candidate(path: e.id, name: url.lastPathComponent, metaVersion: ver,
+                                              size: vals?.fileSize.map(Int64.init) ?? e.size, modifiedAt: vals?.contentModificationDate)
+    }
+
+    /// The newest of several update files of one game (not the largest: a later update can be smaller).
+    static func newestUpdate(_ entries: [ImportEntry]) -> ImportEntry? {
+        guard entries.count > 1 else { return entries.first }
+        let byPath = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        return UpdateSelectionLogic.selectNewest(entries.map(updateCandidate)).flatMap { byPath[$0.path] }
+    }
+
+    static func tid(of ext: ExternalGame) -> String? {
+        ext.titleId ?? FolderScan.titleId(in: ext.name)
+    }
+
+    static func externalUpdate(for tid: String?, library: LibraryStore) -> ExternalGame? {
+        guard let want = tid?.uppercased(), !want.isEmpty else { return nil }
+        let matches = library.externals.filter {
+            guard case .update(let of) = ContentKind.of(titleId: Self.tid(of: $0)) else { return false }
+            return of == want
+        }
+        guard matches.count > 1 else { return matches.first }
+        let candidates = matches.map {
+            UpdateSelectionLogic.Candidate(path: $0.id, name: $0.name, metaVersion: nil, size: $0.size, modifiedAt: $0.added)
+        }
+        let pick = UpdateSelectionLogic.selectNewest(candidates)?.path
+        return matches.first { $0.id == pick } ?? matches.first
+    }
+
+    static func externalDLCs(for tid: String?, library: LibraryStore) -> [ExternalGame] {
+        guard let want = tid?.uppercased(), !want.isEmpty else { return [] }
+        return library.externals.filter {
+            guard case .dlc(let of) = ContentKind.of(titleId: Self.tid(of: $0)) else { return false }
+            return of == want
+        }
+    }
+
+    /// Why the built game `g` would be refused by the boot, or nil: the verdict of its slot, or, for the game in Documents, its framework against this app and, when it is
+    /// stale, against its own engine (`FrameworkCheck.previousEngine`, the boot's rule).  The rule `items` applies to every game, for one game (the game sheet).
+    static func bootRefusal(of g: GameEntry) -> String? {
+        guard g.built else { return nil }
+        if g.inSlot { return g.slotStaleReason }
+        let fw = FrameworkCheck.current()
+        guard fw.state == .stale else { return nil }
+        return FrameworkCheck.previousEngine(stampAt: FrameworkCheck.stampURL, titleID: g.id, flags: g.flags).bootable ? nil : fw.staleReason
+    }
+
+    func items(library: LibraryStore, sources: SourceStore, chain: ChainRunner, queue: BuildQueue) -> [ShelfItem] {
+        let hidden = UIPrefs.hidden
+        var out: [ShelfItem] = []
+        var usedImports = Set<String>()
+        var updates: [String: [ImportEntry]] = [:]   // base id -> update files
+        var dlcs: [String: Int] = [:]
+        var baseImports: [ImportEntry] = []
+        for e in library.imports {
+            // a file that is a built game's own source (by source.txt or by id) is that game, whatever kind its head's id reads as; an update / DLC whose
+            // name carries the game's id is not (`PackageMetaLogic.isBuiltGameFile`)
+            if library.games.contains(where: {
+                PackageMetaLogic.isBuiltGameFile(tie: Self.tie(e, to: $0), metaKind: e.meta?.kind, kind: Self.contentKind(of: e), headTitleId: e.titleId, gameId: $0.id)
+            }) { baseImports.append(e); continue }
+            switch Self.contentKind(of: e) {
+            case .update(let of): updates[of, default: []].append(e); usedImports.insert(e.id)
+            case .dlc(let of): dlcs[of, default: 0] += 1; usedImports.insert(e.id)
+            case .base: baseImports.append(e)
+            }
+        }
+        var externalUpdates: [String: [ExternalGame]] = [:]
+        var externalDLCs: [String: [ExternalGame]] = [:]
+        var baseExternals: [ExternalGame] = []
+        for ext in library.externals {
+            switch ContentKind.of(titleId: Self.tid(of: ext)) {
+            case .update(let of): externalUpdates[of, default: []].append(ext)
+            case .dlc(let of): externalDLCs[of, default: []].append(ext)
+            case .base: baseExternals.append(ext)
+            }
+        }
+        func extras(_ id: String?) -> String? {
+            guard let id = id?.uppercased(), !id.isEmpty else { return nil }
+            var parts: [String] = []
+            if updates[id] != nil || externalUpdates[id] != nil { parts.append(String(localized: "mise à jour")) }
+            let storedDLCs = DLCStore.files(id)
+            let extDLCPaths = externalDLCs[id]?.map(\.name) ?? []
+            let dlcCount = Set(storedDLCs.map(\.lastPathComponent) + extDLCPaths).count
+            let totalDLC = (dlcCount > 0 || DLCStore.listExists(id)) ? dlcCount : (dlcs[id] ?? 0)
+            if totalDLC > 0 { parts.append("\(totalDLC) DLC") }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }
+        /// the import of a built game: its source.txt first, then the same title id, then the same name
+        func importFor(_ g: GameEntry) -> ImportEntry? {
+            for want in [2, 1] {
+                if let e = baseImports.first(where: { Self.tie($0, to: g) == want }) { return e }
+            }
+            return baseImports.first { $0.name.caseInsensitiveCompare(g.name) == .orderedSame }
+        }
+        func fileOf(_ e: ImportEntry) -> String { URL(fileURLWithPath: e.id).lastPathComponent }
+        /// a built game opened in place (no import): its bookmark, by title id, then by name. Without it the built game had no container: « Build » after an
+        /// engine update did nothing, « Reconstruire » was greyed out (the bookmark's own row is left out, its title id being a built game's)
+        func externalFor(_ g: GameEntry) -> ExternalGame? {
+            if let e = baseExternals.first(where: { Self.tid(of: $0)?.caseInsensitiveCompare(g.id) == .orderedSame }) { return e }
+            return baseExternals.first { Self.clean($0.name).caseInsensitiveCompare(g.name) == .orderedSame || $0.name.caseInsensitiveCompare(g.name) == .orderedSame }
+        }
+
+        // built games
+        let fw = FrameworkCheck.current()
+        for g in library.games {
+            let entry = importFor(g)
+            if let entry { usedImports.insert(entry.id) }
+            // a built game with no name.txt is called by its id: the file it was built from has the real name
+            let shownName = (entry != nil && g.name.caseInsensitiveCompare(g.id) == .orderedSame) ? Self.clean(entry!.name) : g.name
+            // the same name goes with the game itself: the player, the sheet and the export title it from `GameEntry.name`
+            var g = g
+            g.name = shownName
+            // an app update that changed the engine makes the framework on disk stale: the boot refuses it, so the shelf
+            // offers the build instead of « Jouer »; one that did not change it keeps the game playable, no rebuild
+            // the active game answers to the framework in Documents; a game kept in its slot, to the stamp of its slot
+            // « Lancer avec le moteur d'origine »: a game built by an earlier engine that can boot with it stays « Jouer » (the boot applies the same rule)
+            var previousNote = g.inSlot ? g.slotPreviousEngineNote : nil
+            var previousOtherChain = g.inSlot && g.slotPreviousEngineOtherChain
+            var activeStale = fw.state == .stale
+            var activeRefusal: String?
+            if g.built, !g.inSlot, activeStale {
+                let prev = FrameworkCheck.previousEngine(stampAt: FrameworkCheck.stampURL, titleID: g.id, flags: g.flags)
+                if prev.bootable {
+                    activeStale = false
+                    previousNote = fw.previousEngineNote
+                    previousOtherChain = !prev.chain.isEmpty && prev.chain != FrameworkCheck.appShaderChain
+                } else {
+                    activeRefusal = BuiltStateLogic.line(id: g.id, verdict: "à reconstruire",
+                                                         reason: "le framework de Documents est d'un autre moteur (\(fw.staleReason)) et son moteur d'origine refuse : \(prev.reason)")
+                }
+            }
+            // the active game's verdict, once per change (a slot's is written by `LibraryStore.scanGamesOffMain`)
+            if LibraryStore.builtStateMemo.changed("active:" + g.id, activeRefusal), let activeRefusal { RunJournal.app(activeRefusal) }
+            let stale = g.built && (g.inSlot ? g.slotStaleReason != nil : activeStale)
+            let rawSourceName = entry.map { URL(fileURLWithPath: $0.id).lastPathComponent } ?? g.name
+            let resolvedIcon = g.icon ?? entry.flatMap { RemoteCovers.shared.icon(forFileName: fileOf($0), titleId: g.id, remotes: sources.files) }
+            var item = ShelfItem(id: "g:" + g.id, name: shownName, titleId: g.id, kind: entry?.kind ?? "", size: entry?.size ?? 0,
+                                 icon: resolvedIcon, state: g.built && !stale ? .built : .notBuilt,
+                                 version: GameTitleFormatter.extractVersion(rawSourceName),
+                                 importEntry: entry, game: g, extras: extras(g.id))
+            item.staleReason = stale ? (g.inSlot ? g.slotStaleReason : fw.staleReason) : nil
+            item.engineNote = g.built && !g.inSlot && fw.state == .fresh ? fw.freshNote : nil
+            item.previousEngineNote = g.built && !stale ? previousNote : nil
+            item.previousEngineOtherChain = item.previousEngineNote != nil && previousOtherChain
+            if let entry, let cur = chain.currentContainer, cur == fileOf(entry) {
+                if chain.buildRunning { item.state = .building; item.progress = chain.stageFraction }
+                else if chain.pausedContainer == cur { item.state = .paused }
+            }
+            if entry == nil, let ext = externalFor(g) {
+                item.external = ext
+                if item.kind.isEmpty { item.kind = ext.kind }
+                if item.size == 0 { item.size = ext.size }
+                let extFile = ext.name + "." + ext.kind.lowercased()
+                if chain.currentContainer == extFile {
+                    if chain.buildRunning { item.state = .building; item.progress = chain.stageFraction }
+                    else if chain.pausedContainer == extFile { item.state = .paused }
+                }
+            }
+            if (entry != nil || item.external != nil), let upd = Self.newestUpdate(updates[g.id.uppercased()] ?? []), g.built, builtWithoutUpdate(g, newest: upd) { item.updateAvailable = true }
+            _ = entry
+            out.append(item)
+        }
+        // files not built yet
+        for e in baseImports where !usedImports.contains(e.id) {
+            let tid = Self.tid(of: e)
+            let resolvedIcon = e.icon ?? RemoteCovers.shared.icon(forFileName: fileOf(e), titleId: tid, remotes: sources.files)
+            var item = ShelfItem(id: "f:" + e.id, name: Self.clean(e.name), titleId: tid, kind: e.kind, size: e.size, icon: resolvedIcon,
+                                 state: .notBuilt,
+                                 // the name's « v1.2.0 », else what the file's meta says it is (« Jeu de base », « Mise à jour v3 », « DLC »)
+                                 version: GameTitleFormatter.extractVersion(fileOf(e)) ?? e.meta.flatMap(PackageMetaLogic.label),
+                                 importEntry: e, extras: extras(tid))
+            if let cur = chain.currentContainer, cur == fileOf(e) {
+                if chain.buildRunning { item.state = .building; item.progress = chain.stageFraction }
+                else if chain.pausedContainer == cur { item.state = .paused }
+            }
+            out.append(item)
+        }
+        let localFiles = Set(library.imports.map { fileOf($0).lowercased() })
+        let existingTids = Set(out.compactMap { $0.titleId?.uppercased() })
+        for ext in baseExternals {
+            let extTid = Self.tid(of: ext)
+            if let tid = extTid?.uppercased(), !tid.isEmpty, existingTids.contains(tid) { continue }
+            let extFile = (ext.name + "." + ext.kind.lowercased()).lowercased()
+            if localFiles.contains(extFile) { continue }
+            let key = "x:" + ext.id
+            let resolvedIcon = RemoteCovers.shared.icon(forFileName: ext.name + "." + ext.kind.lowercased(), titleId: extTid, remotes: sources.files)
+            var item = ShelfItem(id: key, name: Self.clean(ext.name), titleId: extTid, kind: ext.kind, size: ext.size, icon: resolvedIcon,
+                                 state: .notBuilt, version: GameTitleFormatter.extractVersion(ext.name),
+                                 external: ext, extras: extras(extTid))
+            let extContainer = ext.name + "." + ext.kind.lowercased()
+            if let cur = chain.currentContainer, cur == extContainer {
+                if chain.buildRunning { item.state = .building; item.progress = chain.stageFraction }
+                else if chain.pausedContainer == cur { item.state = .paused }
+            }
+            out.append(item)
+        }
+        // only in a source
+        let localNames = Set(library.imports.map { fileOf($0).lowercased() })
+        let localTids = Set(out.compactMap { $0.titleId?.uppercased() })
+        var seenRemoteNames = Set<String>()
+        var seenRemoteTids = Set<String>()
+        // every update / DLC of a source by the base game it belongs to, built once (`FolderScan.companionFiles` per file walked every file
+        // for each one: quadratic, at every render of the Library)
+        var companionsByBase: [String: [RemoteFile]] = [:]
+        for f in sources.files {
+            switch ContentKind.of(titleId: f.titleId ?? FolderScan.titleId(in: f.name)) {
+            case .update(let of), .dlc(let of): companionsByBase[f.sourceId + "|" + of, default: []].append(f)
+            case .base: break
+            }
+        }
+        for r in sources.files {
+            let state = sources.downloads[r.id]
+            let rTid = (r.titleId ?? FolderScan.titleId(in: r.name))?.uppercased()
+            let rKind = ContentKind.of(titleId: rTid)
+            let isCompanion: Bool
+            if case .base = rKind { isCompanion = false } else { isCompanion = true }
+            if state == nil {
+                if isCompanion { continue }   // an update / DLC is fetched with its game
+                let lowerName = r.name.lowercased()
+                if localNames.contains(lowerName) || !seenRemoteNames.insert(lowerName).inserted { continue }
+                if let t = rTid, !t.isEmpty, localTids.contains(t) || !seenRemoteTids.insert(t).inserted { continue }
+            }
+            let companionExtras: String? = isCompanion ? nil : {
+                // the same files as `FolderScan.companionFiles(for: r, in: sources.files)`, from the index
+                let comps = rTid.map { companionsByBase[r.sourceId + "|" + $0] ?? [] }?.filter { $0.id != r.id } ?? []
+                guard !comps.isEmpty else { return nil }
+                var hasUpd = false
+                var dlcCount = 0
+                for c in comps {
+                    switch ContentKind.of(titleId: c.titleId ?? FolderScan.titleId(in: c.name)) {
+                    case .update: hasUpd = true
+                    case .dlc: dlcCount += 1
+                    case .base: break
+                    }
+                }
+                var parts: [String] = []
+                if hasUpd { parts.append(String(localized: "mise à jour")) }
+                if dlcCount > 0 { parts.append("\(dlcCount) DLC") }
+                return parts.isEmpty ? nil : parts.joined(separator: " · ")
+            }()
+            var item = ShelfItem(id: "r:" + r.id, name: Self.clean(r.display), titleId: rTid, kind: (r.name as NSString).pathExtension.uppercased(),
+                                 size: r.size, icon: RemoteCovers.shared.icon(for: r), state: state == nil ? .cloudOnly : .downloading,
+                                 whereText: sources.whereText(r), version: GameTitleFormatter.extractVersion(r.name),
+                                 downloadState: state, remote: r, extras: companionExtras, isCompanion: isCompanion)
+            if let st = state {
+                item.progress = st.fraction
+                item.progressText = Self.downloadLine(st)
+            }
+            out.append(item)
+        }
+        return out
+            .filter { !hidden.contains($0.titleId ?? $0.name) || $0.state == .building }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// Whether the game's last successful build did not take this update: no `update.used`, or one naming another
+    /// file, size, version or date (a v2 arrived after a v1 build). « Mettre à jour » is offered then.
+    private func builtWithoutUpdate(_ g: GameEntry, newest: ImportEntry) -> Bool {
+        UpdateSelectionLogic.BuiltUpdateStamp.needsRebuild(gameDir: Engine.gameDir(g.id), currentUpdate: Self.updateCandidate(newest))
+    }
+
+    static func downloadLine(_ st: DownloadState) -> String {
+        var parts = [DownloadMetricsFormatter.formatTransferred(done: st.done, total: st.total)]
+        if st.rate > 0 { parts.append(DownloadMetricsFormatter.formatSpeed(st.rate)) }
+        let eta = DownloadMetricsFormatter.formatETA(st.etaSeconds)
+        if eta != "—" { parts.append(eta) }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: Actions
+
+    func build(_ item: ShelfItem, library: LibraryStore, chain: ChainRunner, queue: BuildQueue) {
+        if let why = DeviceCompat.blockReason { notice = why; return }   // App/DeviceCompat.swift
+        guard chain.running else { start(item, library: library, chain: chain, queue: queue); return }
+        enqueue(item, library: library, chain: chain, queue: queue)
+    }
+
+    private func start(_ item: ShelfItem, library: LibraryStore, chain: ChainRunner, queue: BuildQueue) {
+        // « Contrôle de chaleur »: on a hot phone the alert asks first (Démarrer quand même / Attendre)
+        HeatGate.shared.gate(item.name) { [weak self] in self?.startNow(item, library: library, chain: chain, queue: queue) }
+    }
+
+    private func startNow(_ item: ShelfItem, library: LibraryStore, chain: ChainRunner, queue: BuildQueue) {
+        guard !chain.running else { return }
+        if item.importEntry != nil || item.external != nil, let file = item.fileName ?? item.external.map({ $0.name + "." + $0.kind.lowercased() }) {
+            queue.resumeIfPaused(file)   // a paused queue item (Reprendre): running again only now that it starts
+        }
+        let tid = item.game?.id ?? item.titleId
+        if let e = item.importEntry {
+            let upd = Self.updateFile(for: e, library: library)
+            let extUpd = upd == nil ? Self.externalUpdate(for: tid, library: library) : nil
+            let extDLCs = Self.externalDLCs(for: tid, library: library)
+            chain.start(game: item.game, container: URL(fileURLWithPath: e.id), update: upd, titleId: tid, externalUpdate: extUpd, externalDLCs: extDLCs)
+        } else if let ext = item.external {
+            let upd = Self.updateFile(forTitleId: tid, library: library)
+            let extUpd = upd == nil ? Self.externalUpdate(for: tid, library: library) : nil
+            let extDLCs = Self.externalDLCs(for: tid, library: library)
+            chain.start(game: item.game, container: nil, update: upd, external: ext, titleId: tid, externalUpdate: extUpd, externalDLCs: extDLCs)
+        } else {
+            return   // nothing to build from: no heat watch left running for a run that never started
+        }
+        queue.startHeat()
+    }
+
+    func enqueue(_ item: ShelfItem, library: LibraryStore, chain: ChainRunner, queue: BuildQueue) {
+        if let why = DeviceCompat.blockReason { notice = why; return }
+        guard let file = item.fileName ?? item.external.map({ $0.name + "." + $0.kind.lowercased() }) else { return }
+        var line = queue.add(name: file, display: item.name, rebuild: item.state == .built,
+                             buildingNow: chain.buildRunning && chain.currentContainer == file)
+        // a rebuild of a game whose engine is this version's is the player's call: say that nothing forces it
+        if item.state == .built, item.engineNote != nil, let tid = item.titleId, !Mods.rebuildNeeded(titleId: tid) {
+            line += " " + String(localized: "Rien ne l'y oblige : son moteur est celui de cette version.")
+        }
+        notice = line
+    }
+
+    func resume(_ item: ShelfItem, library: LibraryStore, chain: ChainRunner, queue: BuildQueue) {
+        if let why = DeviceCompat.blockReason { notice = why; return }
+        guard !chain.running else { return }
+        // the queue's item goes back to « En cours » in startNow, once the heat alert (if any) said go: cancelled, it stays « En pause »
+        start(item, library: library, chain: chain, queue: queue)
+    }
+
+    private var startingPlay = false
+
+    func play(_ item: ShelfItem) {
+        if let why = DeviceCompat.blockReason { notice = why; return }
+        guard let g = item.game, g.built, item.state == .built, preparing == nil, !BootRefill.shared.isBusy, !startingPlay else { return }
+        startingPlay = true
+        let go = { [weak self] in
+            guard let self else { return }
+            // « Préparer les shaders » never finished for this game: the first launch would compile them while playing
+            guard !ExportedGame.isPlayer, !self.playAnyway.contains(g.id) else { self.goPlay(g, skipRefill: true); return }
+            Task { @MainActor in
+                let plan = await ShaderPrep.shared.planNow(g.id)
+                if !ShaderPrep.shared.shouldPromptBeforePlay(plan) { self.goPlay(g) } else {
+                    self.startingPlay = false
+                    self.prepareAsk = g
+                }
+            }
+        }
+        guard !ExportedGame.isPlayer else { go(); return }
+        // The game must be the one Documents boots: when its files are in their slot, they are swapped in first (off the main thread, with a visible state).
+        Task { [weak self] in
+            let needs = await Task.detached(priority: .userInitiated) { BuildSlots.needsActivation(g.id) }.value
+            guard needs else { go(); return }
+            self?.preparing = g.name
+            let outcome = await BuildSlots.ensureActive(titleID: g.id)
+            self?.preparing = nil
+            if case .failed(let why) = outcome {
+                self?.startingPlay = false
+                self?.notice = why
+                return
+            }
+            go()
+        }
+    }
+
+    /// The play itself, once the shaders question is settled.
+    private func goPlay(_ g: GameEntry, skipRefill: Bool = false) {
+        startingPlay = true
+        Task { @MainActor in
+            // « Vérification des shaders du démarrage… »: the libraries the engine's boot head needs are compiled again first (seconds when Metal's cache still holds them, a visible bar when it
+            // does not: not a black screen). Only for a game with a preparation; « Passer » ends it (Engine/BootRefill.swift)
+            if !skipRefill && !self.playAnyway.contains(g.id) {
+                await BootRefill.shared.run(game: g)
+            }
+            self.startingPlay = false
+            guard !ShaderPrep.shared.busyElsewhere else { return }
+            // « Ce jeu ne dessinera rien »: a game whose build found no shader asks once before it plays (System/DrawNothing.swift)
+            DrawNothing.guardPlay(g) {
+                HeatGate.shared.gate(g.name) { [weak self] in
+                    UIPrefs.recordPlayed(g.id)
+                    self?.playing = g
+                }
+            }
+        }
+    }
+
+    /// The answer to « Les shaders de ce jeu ne sont pas préparés »: `prepareFirst` queues the preparation, otherwise the game starts (and is not asked again this session).
+    func answerPrepareAsk(prepareFirst: Bool) {
+        guard let g = prepareAsk else { return }
+        prepareAsk = nil
+        if prepareFirst {
+            ShaderPrep.shared.enqueue(g.id, name: g.name, scope: nil)
+            notice = String(localized: "Préparation des shaders de « \(g.name) » mise en file : suis-la dans la fiche du jeu.")
+        } else {
+            playAnyway.insert(g.id)
+            goPlay(g, skipRefill: true)
+        }
+    }
+
+    func hide(_ item: ShelfItem) {
+        var h = UIPrefs.hidden
+        h.insert(item.titleId ?? item.name)
+        UIPrefs.hidden = h
+        objectWillChange.send()
+    }
+
+    func showHidden() { UIPrefs.hidden = []; objectWillChange.send() }
+
+    /// Why `item` may not be deleted (or its download removed) now, or nil: a build or a game runs (a hot re-assembly, a queue started while the
+    /// confirmation was up: they read the game's file and folder), or a shader preparation of this game writes into `games/<id>/` (it would
+    /// recreate the folder with only its `prepare.tsv`: a ghost game).  Asked again by `delete` / `removeDownload` themselves, at confirmation.
+    func deleteBlocker(_ item: ShelfItem, chain: ChainRunner) -> String? {
+        let id = item.game?.id ?? item.titleId
+        guard chain.running || RunJournal.running || id.map({ ShaderPrep.shared.isCurrent($0) }) == true else { return nil }
+        return String(localized: "Un build, un jeu ou une préparation de shaders est en cours : rien n'est supprimé, réessaie quand c'est fini.")
+    }
+
+    /// Deletes the game: its folder under games/, the file it was built from.  With `keepSaves` a snapshot
+    /// of the save is made first, in `Documents/Saves/` (outside the game's folder); when the game has a save and that
+    /// snapshot could not be made (no space, no rights), nothing is deleted: the save lives in the folder that would go.
+    func delete(_ item: ShelfItem, keepSaves: Bool, library: LibraryStore, chain: ChainRunner) {
+        if let why = deleteBlocker(item, chain: chain) { notice = why; return }
+        let fm = FileManager.default
+        var removed: [String] = []
+        if let g = item.game, keepSaves, fm.fileExists(atPath: Saves.liveSave(g.id).path),
+           Saves.snapshot(titleID: g.id, origin: .manuelle, label: "avant la suppression") == nil {
+            notice = String(localized: "« \(item.name) » n'est pas supprimé : sa sauvegarde n'a pas pu être copiée (place ou droits). Libère de la place puis réessaie.")
+            return
+        }
+        if let g = item.game {
+            // its shader preparation leaves the queue first: run later, it made `games/<ID>/` again for its `prepare.tsv`, and the library showed that folder
+            // as a game to build, named by its id (Ocarina of Time, 2026-12-07: « Prêts à construire : 0400486024DEC000 », « Préparation des shaders · 1 jeu en attente »)
+            ShaderPrep.shared.dequeue(g.id)
+            try? fm.removeItem(at: Engine.gameDir(g.id)); removed.append(String(localized: "jeu"))
+            Task.detached(priority: .utility) { BuildSlots.remove(g.id) }
+            RunJournal.app("jeu supprimé de la bibliothèque : \(g.id.uppercased()) (dossier games/, emplacement et préparation des shaders en file ; le paquet de shaders reste)")
+        }
+        if let e = item.importEntry { try? fm.removeItem(atPath: e.id); removed.append(String(localized: "fichier")) }
+        if let ext = item.external { library.removeExternal(ext) }
+        notice = String(localized: "« \(item.name) » supprimé (\(removed.joined(separator: ", "))).")
+        library.refresh()
+    }
+
+    /// « Retirer le téléchargement (reste dans le cloud) »
+    func removeDownload(_ item: ShelfItem, library: LibraryStore, sources: SourceStore, chain: ChainRunner) {
+        guard let e = item.importEntry else { return }
+        if let why = deleteBlocker(item, chain: chain) { notice = why; return }
+        let name = URL(fileURLWithPath: e.id).lastPathComponent
+        guard sources.files.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
+            notice = String(localized: "Rien n'est retiré : ce fichier ne vient d'aucune source.")
+            return
+        }
+        try? FileManager.default.removeItem(atPath: e.id)
+        library.refresh()
+        notice = String(localized: "« \(item.name) » retiré de l'\(DeviceCompat.deviceWord) ; il reste dans sa source.")
+    }
+}
+
+/// The ambient glow of the focused cover (`Shelf.focusedGlow`): its own object, so only the glow behind the Library redraws when it changes.
+@MainActor
+final class FocusGlow: ObservableObject {
+    static let shared = FocusGlow()
+    @Published var color: Color = Theme.accent
+}
+
+/// The radial glow behind the Library, coloured like the focused cover.
+struct FocusGlowBackground: View {
+    @ObservedObject private var glow = FocusGlow.shared
+
+    var body: some View {
+        RadialGradient(
+            colors: [glow.color.opacity(0.38), glow.color.opacity(0.11), .clear],
+            center: UnitPoint(x: 0.5, y: 0.30),
+            startRadius: 0,
+            endRadius: 600
+        )
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .animation(.easeInOut(duration: 0.55), value: glow.color)
+    }
+}

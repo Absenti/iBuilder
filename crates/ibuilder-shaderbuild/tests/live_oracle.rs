@@ -17,7 +17,7 @@ fn live_translation_equals_the_phones_python() {
     if !have(&dir) || !have(&pkg()) {
         return;
     }
-    let img_path = dir.join("work/out/b-6c53446391cc.img");
+    let img_path = dir.join("work/out/b-ce42b3f44d72.img");
     if !have(&img_path) {
         return;
     }
@@ -68,6 +68,7 @@ fn live_translation_equals_the_phones_python() {
         &make,
         &log,
         None,
+        ibuilder_shaderbuild::default_air_emit(),
     )
     .unwrap();
     let want_ok: std::collections::BTreeMap<String, String> = res["ok"]
@@ -112,7 +113,7 @@ fn live_translation_equals_the_phones_python() {
         out.files.len()
     );
     // the live image of the run: the same bytes as the Python's (it is a partial build over the same packages)
-    let mine = std::fs::read(work.join("out/b-6c53446391cc.img")).unwrap();
+    let mine = std::fs::read(work.join("out/b-ce42b3f44d72.img")).unwrap();
     if mine != img {
         let keep = s2("B/run/live-rs-image.img");
         let _ = std::fs::create_dir_all(keep.parent().unwrap());
@@ -174,6 +175,7 @@ fn live_translation_with_the_real_finish_and_tools_equals_the_phones_python() {
         &make,
         &log,
         None,
+        ibuilder_shaderbuild::default_air_emit(),
     )
     .unwrap();
     assert_eq!(out.ok.len(), res["ok"].as_object().unwrap().len());

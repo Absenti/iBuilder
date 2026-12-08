@@ -294,10 +294,14 @@ for i in range(30):
     seed += 100
     shs = {}
     for j in range(rng.pick([0, 1, 3, 8, 20])):
+        # 2b67b381: {key: (control section, code area)}; every third shader is NVN2 (its SPH at the code area's start: dmsh_meshstage.pixel_reads), no RNG draw decides it
+        nvn2 = j % 3 == 2
+        ctl = ss.CTL_MAGIC + (b'\xc9\0\0\0' if nvn2 else b'\1\0\0\0') + lcg_fill(seed + j + 7, 0x40)
         code = bytearray(lcg_fill(seed + j, 0x80))
-        for w in range(6, 14): code[0x30 + 4 * w: 0x34 + 4 * w] = bytes(rng.pick([0, 0, 0, 1, 2]) for _ in range(4))
-        shs['%016x' % (seed * 31 + j * 977)] = bytes(code)
-    emit('cover', {'ps': {k: v.hex() for k, v in shs.items()}}, res(lambda: ss.pixel_input_cover(shs)))
+        base = 0 if nvn2 else 0x30
+        for w in range(6, 14): code[base + 4 * w: base + 4 + 4 * w] = bytes(rng.pick([0, 0, 0, 1, 2]) for _ in range(4))
+        shs['%016x' % (seed * 31 + j * 977)] = (ctl, bytes(code))
+    emit('cover', {'ps': {k: [c.hex(), v.hex()] for k, (c, v) in shs.items()}}, res(lambda: ss.pixel_input_cover(shs)))
 
 # ==== Unity ======================================================================================================================================
 import lz4.block, lzma

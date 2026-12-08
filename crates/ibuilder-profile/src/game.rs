@@ -6,6 +6,10 @@
 //! validation and messages, then renders the same rows, so a profile rendered here is byte-identical to the
 //! Python's. Not ported because they cannot change the profile: the multi-program `header()`, `build_modules`
 //! failures, and `UPSCALER_KEYS` (it reads `shader_map.tsv`, which the app bundle does not ship).
+//!
+//! Follows the next engine's `game.py` (nxnative 2b67b381 + NX2Apple v1.5.3 + engine-patches-next): `mem_alias_align`
+//! (a runtime profile key), `mem_map_limit` unset written `-1` (the host decides by the console), `tex_copy_staging` and
+//! `shader_covers` validated. One deliberate difference: `screen_aspect` still takes `wide` / `both` (see there).
 use crate::error::{Error, Result, fmt_err};
 use crate::pyutil::{hex, py_int0, py_lstrip, py_repr, py_split_ws, py_splitlines, py_strip};
 use std::path::{Path, PathBuf};
@@ -185,6 +189,15 @@ fn skip_parts(s: &str) -> Option<(&str, &str)> {
     (ok(a) && ok(b)).then_some((a, b))
 }
 
+/// `re.fullmatch(r'([0-9a-f]{32}):(0x[0-9a-f]+)', s)`: the main build ID and the return address offset, as written
+fn tex_copy_staging_parts(s: &str) -> Option<(&str, &str)> {
+    let (bid, pc) = s.split_once(':')?;
+    let lower_hex =
+        |x: &str| !x.is_empty() && x.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    (bid.len() == 32 && lower_hex(bid) && pc.starts_with("0x") && lower_hex(&pc[2..]))
+        .then_some((bid, pc))
+}
+
 /// `re.fullmatch(r'(applegpu_)?[A-Za-z0-9]+', w)`
 fn is_gpu_word(w: &str) -> bool {
     let t = w.strip_prefix("applegpu_").unwrap_or(w);
@@ -287,6 +300,28 @@ pub fn header_macros(g: &Game, warnings: &mut Vec<String>) -> Result<Vec<(String
         warnings.push(format!("{id}: render_cond is ignored: the host evaluates NVN conditional rendering for every game"));
     }
     let tfu = onoff(g, "tex_flush_upload", "off")?;
+    // the main build and the return address of a CPU copy into a staging texture (v1.5.3): `re.fullmatch(r'([0-9a-f]{32}):(0x[0-9a-f]+)', stage_copy)`
+    let stage_copy = g.get_or("tex_copy_staging", "");
+    let sc = if stage_copy.is_empty() {
+        None
+    } else {
+        tex_copy_staging_parts(&stage_copy)
+    };
+    if !stage_copy.is_empty() {
+        let bad = match sc {
+            None => true,
+            // int(sc[2], 16): any number of hex digits; one too large for u128 is past 0x7ffffffc anyway
+            Some((_, pc)) => match u128::from_str_radix(&pc[2..], 16) {
+                Ok(v) => !(0 < v && v <= 0x7fff_fffc) || v % 4 != 0,
+                Err(_) => true,
+            },
+        };
+        if bad {
+            return fmt_err(format!(
+                "{id}: tex_copy_staging takes a main build ID and an aligned return address offset: {stage_copy}"
+            ));
+        }
+    }
     let tdu = g.get_or("tex_dirty_upload", "off");
     if (tdu != "on" && tdu != "off") || (tdu == "on" && tfu != "on") {
         return fmt_err(format!(
@@ -296,7 +331,18 @@ pub fn header_macros(g: &Game, warnings: &mut Vec<String>) -> Result<Vec<(String
     let tbc = onoff(g, "tex_bc_cpu", "off")?;
     let tds = onoff(g, "tex_dyn_slots", "off")?;
     let vcr = onoff(g, "vconv_range", "off")?;
-    let mml = onoff(g, "mem_map_limit", "off")?;
+    let fbs = g.get_or("feedback_snap", "");
+    let gts = g.get_or("gpu_timestamps", "");
+    if !gts.is_empty() && !["segment", "submission", "off", "0", "1"].contains(&gts.as_str()) {
+        return fmt_err(format!(
+            "{id}: gpu_timestamps must be segment, submission, off, 0 or 1: {gts}"
+        ));
+    }
+    // unset: the host decides (on for a Switch 2 game, off for a Switch 1 one), written -1 (v1.5.3; the shipped engine defaulted to off)
+    let mml = g.get_or("mem_map_limit", "");
+    if !["", "on", "off"].contains(&mml.as_str()) {
+        return fmt_err(format!("{id}: mem_map_limit must be on or off: {mml}"));
+    }
     let dbr = choice(
         g,
         "draw_barriers",
@@ -330,6 +376,37 @@ pub fn header_macros(g: &Game, warnings: &mut Vec<String>) -> Result<Vec<(String
         .filter(|(a, b)| is_digits(a) && is_digits(b));
     if api_parts.is_none() {
         return fmt_err(format!("{id}: device_api must be major.minor: {api}"));
+    }
+    // additional registered builds verified to be covered by shader_versions' committed tables (v1.5.3): validated only
+    let scov = py_split_ws(&g.get_or("shader_covers", ""))
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if !scov.is_empty() {
+        let sv_s = g.get_or("shader_versions", "");
+        let sv = py_split_ws(&sv_s);
+        let bad: Vec<&str> = scov
+            .iter()
+            .filter(|v| !builds.iter().any(|(b, _)| b == *v))
+            .map(String::as_str)
+            .collect();
+        if !bad.is_empty() {
+            return fmt_err(format!(
+                "{id}: shader_covers names unregistered build(s): {}",
+                bad.join(" ")
+            ));
+        }
+        let dup: Vec<&str> = scov
+            .iter()
+            .filter(|v| sv.contains(&v.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !dup.is_empty() {
+            return fmt_err(format!(
+                "{id}: shader_covers repeats shader_versions: {}",
+                dup.join(" ")
+            ));
+        }
     }
 
     let b = |x: bool| (x as u8).to_string();
@@ -376,6 +453,10 @@ pub fn header_macros(g: &Game, warnings: &mut Vec<String>) -> Result<Vec<(String
     add("ROMFS_MARKER", q(&g.get("romfs_marker")?));
     add("MEM_RESERVE", ull(g.int("mem_reserve")?));
     add("MEM_ALIAS", ull(g.int("mem_alias")?));
+    add(
+        "MEM_ALIAS_ALIGN",
+        ull(int0(&g.get_or("mem_alias_align", "0"))?),
+    );
     add("MEM_STACK", ull(g.int("mem_stack")?));
     add("APP_POOL", ull(g.int("app_pool")?));
     add("MEM_USED", ull(int0(&g.get_or("mem_used", "0x4000000"))?));
@@ -386,7 +467,14 @@ pub fn header_macros(g: &Game, warnings: &mut Vec<String>) -> Result<Vec<(String
     add("ARGS", q(&g.get_or("game_args", "")));
     add("ENV", q(&g.get_or("game_env", "")));
     add("LAUNCH_PARAM", q(&g.get_or("launch_param", "")));
-    add("MEM_MAP_LIMIT", b(mml == "on"));
+    add(
+        "MEM_MAP_LIMIT",
+        if mml.is_empty() {
+            "-1".into()
+        } else {
+            b(mml == "on")
+        },
+    );
     add("STDALLOC_CAP", ull(int0(&g.get_or("stdalloc_cap", "0"))?));
     let sa = g.get_or("screen_aspect", "off");
     add(
@@ -394,7 +482,9 @@ pub fn header_macros(g: &Game, warnings: &mut Vec<String>) -> Result<Vec<(String
         match sa.as_str() {
             "off" => "0".into(),
             "on" => "1".into(),
-            // the patched engine's tables: `wide` (stubs follow a screen wider than 16:9: Ocarina of Time) and `both` (taller or wider); game.py: ("off", "on", "wide", "both").index(...)
+            // the shipped engine's tables: `wide` (stubs follow a screen wider than 16:9: Ocarina of Time) and `both` (taller or wider); its game.py: ("off", "on", "wide", "both").index(...).
+            // The next engine's game.py (v1.5.3) has ("off", "on") only and none of its tables uses the other two, but app/game-tables/0400486024DEC000 (Ocarina) still says `wide`:
+            // kept, deliberately (the key is not in the runtime profile, so the two only differ in refusing it)
             "wide" => "2".into(),
             "both" => "3".into(),
             _ => return fmt_err(format!("{} is not in list", py_repr(&sa))),
@@ -433,12 +523,26 @@ pub fn header_macros(g: &Game, warnings: &mut Vec<String>) -> Result<Vec<(String
     );
     add("OPMODE", b(om == "console"));
     add("PERF_BOOST", b(pm == "boost"));
+    if !fbs.is_empty() {
+        add("FEEDBACK_SNAP", q(&fbs));
+    }
     add("TEX_FLUSH_UPLOAD", b(tfu == "on"));
+    add(
+        "TEX_COPY_STAGING_BUILD",
+        format!("\"{}\"", sc.map_or("", |(bid, _)| bid)),
+    );
+    add(
+        "TEX_COPY_STAGING_PC",
+        sc.map_or("0", |(_, pc)| pc).to_string(),
+    );
     add("SHADER_KEY_SKIP_OFF", hex(sko));
     add("SHADER_KEY_SKIP_LEN", hex(skl));
     add("TEX_DIRTY_UPLOAD", b(tdu == "on"));
     add("TEX_BC_CPU", b(tbc == "on"));
     add("TEX_DYN_SLOTS", b(tds == "on"));
+    if !gts.is_empty() {
+        add("GPU_TS_SEGMENT", b(gts == "segment" || gts == "1"));
+    }
     add("DRAW_BARRIERS_GAME", b(dbr == "game"));
     add("VCONV_RANGE", b(vcr == "on"));
     if !g.get_or("device_api", "").is_empty() {
@@ -517,7 +621,7 @@ pub struct Rendered {
     pub warnings: Vec<String>,
 }
 
-const KEYS: [(&str, &str); 36] = [
+const KEYS: [(&str, &str); 37] = [
     ("title_id", "ID"),
     ("program_id", "PROGRAM_ID"),
     ("name", "NAME"),
@@ -525,6 +629,7 @@ const KEYS: [(&str, &str); 36] = [
     ("modules", "MODULES"),
     ("mem_reserve", "MEM_RESERVE"),
     ("mem_alias", "MEM_ALIAS"),
+    ("mem_alias_align", "MEM_ALIAS_ALIGN"),
     ("mem_stack", "MEM_STACK"),
     ("app_pool", "APP_POOL"),
     ("mem_used", "MEM_USED"),
@@ -744,6 +849,75 @@ mod tests {
     }
 
     #[test]
+    fn the_v153_keys_mem_alias_align_mem_map_limit_tex_copy_staging_shader_covers() {
+        // mem_alias_align: a runtime profile row right after mem_alias (hle_profile.c set_kv reads it), 0 by default
+        let r = render_profile(&game(MIN)).unwrap();
+        assert!(
+            r.text
+                .contains("\nmem_alias\t0x10000000\nmem_alias_align\t0x0\nmem_stack\t"),
+            "{}",
+            r.text
+        );
+        assert!(r.text.contains("\nmem_map_limit\t-1\n"), "{}", r.text); // unset: the host decides
+        let r = render_profile(&game(&format!(
+            "{MIN}mem_alias_align\t0x100000000\nmem_map_limit\toff\n"
+        )))
+        .unwrap();
+        assert!(r.text.contains("\nmem_alias_align\t0x100000000\n"));
+        assert!(r.text.contains("\nmem_map_limit\t0\n"));
+        let on = render_profile(&game(&format!("{MIN}mem_map_limit\ton\n"))).unwrap();
+        assert!(on.text.contains("\nmem_map_limit\t1\n"));
+        let bad = |extra: &str| {
+            render_profile(&game(&format!("{MIN}{extra}")))
+                .err()
+                .map(|e| e.to_string())
+        };
+        assert_eq!(
+            bad("mem_map_limit\tauto\n").unwrap(),
+            "0100AAAAAAAAAAAA: mem_map_limit must be on or off: auto"
+        );
+        // tex_copy_staging: two macros, not runtime profile rows
+        let m = |extra: &str| {
+            header_macros(&game(&format!("{MIN}{extra}")), &mut Vec::new()).map(|m| {
+                m.into_iter()
+                    .filter(|(k, _)| k.starts_with("DM_GAME_TEX_COPY_STAGING"))
+                    .map(|(_, v)| v)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(m("").unwrap(), vec!["\"\"", "0"]);
+        assert_eq!(
+            m("tex_copy_staging\t0123456789abcdef0123456789abcdef:0x1a4\n").unwrap(),
+            vec!["\"0123456789abcdef0123456789abcdef\"", "0x1a4"]
+        );
+        for v in [
+            "0123456789abcdef0123456789abcdef:0x1a2", // not 4-aligned
+            "0123456789abcdef0123456789abcdef:0x0",   // not > 0
+            "0123456789abcdef0123456789abcdef:0x80000000", // past 0x7ffffffc
+            "0123456789ABCDEF0123456789ABCDEF:0x100", // upper case
+            "0123456789abcdef:0x100",                 // short build ID
+            "0123456789abcdef0123456789abcdef:256",   // not hex
+        ] {
+            assert_eq!(
+                bad(&format!("tex_copy_staging\t{v}\n")).unwrap(),
+                format!(
+                    "0100AAAAAAAAAAAA: tex_copy_staging takes a main build ID and an aligned return address offset: {v}"
+                )
+            );
+        }
+        // shader_covers: registered builds only, and none of shader_versions
+        assert!(bad("build\tv1\t1.1\tmain=ef\nshader_covers\tv1\nshader_versions\tv0\n").is_none());
+        assert_eq!(
+            bad("shader_covers\tv0 v9\n").unwrap(),
+            "0100AAAAAAAAAAAA: shader_covers names unregistered build(s): v9"
+        );
+        assert_eq!(
+            bad("shader_covers\tv0\nshader_versions\tv0\n").unwrap(),
+            "0100AAAAAAAAAAAA: shader_covers repeats shader_versions: v0"
+        );
+    }
+
+    #[test]
     fn display_versions_regex() {
         assert_eq!(
             display_versions("{\"ab12\", \"1.0\"}, {\"cd\", \"x\\\"y\"}, {\"ef\", \"2\"}"),
@@ -752,5 +926,28 @@ mod tests {
                 ("ef".to_string(), "2".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn feedback_snap_and_gpu_timestamps_emit_only_when_set() {
+        let base = render_profile(&game(MIN)).unwrap();
+        assert!(!base.text.contains("\nfeedback_snap\t"));
+        assert!(!base.text.contains("\ngpu_timestamps\t"));
+
+        let r = render_profile(&game(&format!(
+            "{MIN}feedback_snap\t0123456789abcdef\ngpu_timestamps\tsegment\n"
+        )))
+        .unwrap();
+        assert!(
+            r.text.contains("\nfeedback_snap\t0123456789abcdef\n"),
+            "{}",
+            r.text
+        );
+        assert!(r.text.contains("\ngpu_timestamps\t1\n"), "{}", r.text);
+
+        let sub = render_profile(&game(&format!("{MIN}gpu_timestamps\tsubmission\n"))).unwrap();
+        assert!(sub.text.contains("\ngpu_timestamps\t0\n"), "{}", sub.text);
+
+        assert!(render_profile(&game(&format!("{MIN}gpu_timestamps\tinvalid\n"))).is_err());
     }
 }

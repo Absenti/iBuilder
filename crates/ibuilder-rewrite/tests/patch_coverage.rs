@@ -76,26 +76,53 @@ fn every_code_valued_registration_of_the_tables_is_ported() {
     }
 }
 
+/// a MATCH_CUTS function with a `check` (nso_match: `check(module, start)` before its cuts) needs the check ported, verified against the code the tables digest
+#[test]
+fn every_check_of_the_match_cuts_is_ported() {
+    let rules = tables::SDK_MATCH_CUTS
+        .iter()
+        .map(|(m, r)| (format!("sdk_patches.py {m}"), *r))
+        .chain(
+            tables::PROFILE_MATCH_CUTS
+                .iter()
+                .flat_map(|(p, mods)| mods.iter().map(move |(m, r)| (format!("{p} {m}"), *r))),
+        );
+    let mut missing: Vec<String> = Vec::new();
+    for (who, rules) in rules {
+        for r in rules {
+            for f in r.functions {
+                if let Some((name, digest)) = f.check
+                    && !ibuilder_rewrite::matching::CHECKS
+                        .iter()
+                        .any(|(n, d, _)| *n == name && *d == digest)
+                {
+                    missing.push(format!("{who}: {:?}: {name} ({digest})", r.name));
+                }
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "these MATCH_CUTS checks are not ported, or the port is older than the patch file's check (port it to matching::CHECKS with the new digest):\n  {}",
+        missing.join("\n  ")
+    );
+}
+
+/// The engine tree to compare with: IBUILDER_ENGINE_DM, else the tree `src/tables.rs` is generated from
+/// (`<repo>/target/engine-sync/base-next/dm`)
 fn engine_dm() -> Option<PathBuf> {
-    let candidates = [
-        ibuilder_testkit::local_env("IBUILDER_ENGINE_DM"),
-        Some(format!(
-            "{}/out-stage/out-engine/engine/dm",
-            ibuilder_testkit::iosbuilder_worktree()
-        )),
-    ];
-    candidates
-        .into_iter()
-        .flatten()
-        .map(PathBuf::from)
-        .find(|p| p.join("tools/patch_nso.py").is_file() && p.join("games").is_dir())
+    let dm = match ibuilder_testkit::local_env("IBUILDER_ENGINE_DM") {
+        Some(d) => PathBuf::from(d),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/engine-sync/base-next/dm"),
+    };
+    (dm.join("tools/patch_nso.py").is_file() && dm.join("games").is_dir()).then_some(dm)
 }
 
 #[test]
 fn the_engine_tree_registers_nothing_the_rewriter_cannot_rewrite() {
     let Some(dm) = engine_dm() else {
         ibuilder_testkit::skip(
-            "no engine tree on this machine (set IBUILDER_ENGINE_DM=<engine>/dm): the engine's patch files were not compared with the rewriter's tables and ports",
+            "no engine tree on this machine (<repo>/target/engine-sync/base-next/dm, or set IBUILDER_ENGINE_DM=<engine>/dm): the engine's patch files were not compared with the rewriter's tables and ports",
         );
         return;
     };

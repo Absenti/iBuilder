@@ -391,17 +391,28 @@ fn threads_and_a_resumed_memo_give_the_same_bytes() {
 #[test]
 fn a_container_this_port_does_not_read_is_an_explicit_error() {
     let g = game("c");
-    // (CRI CPK archives and Smash's data.arc, the examples before, are read now: cpk.rs, smash_arc.rs) a Next Level Games archive index
-    let mut dict = vec![0x58, 0x24, 0xf3, 0xa9];
-    dict.extend_from_slice(&lcg(1, 60));
-    std::fs::write(g.romfs.join("Data/stage.dict"), dict).unwrap();
+    // A Visual Concepts `0A` store with a method-27 (Oodle legacy LZNA) entry without an Oodle
+    // decoder (`oodle: None`) must end the split with `SplitError::Unsupported`.
+    let mut vc_store = Vec::from(*b"\xbf\xb3\x00\xaa");
+    let name = b"VS.0000000000000001.shader";
+    vc_store.extend_from_slice(b"PK\x03\x04");
+    vc_store.extend_from_slice(&20u16.to_le_bytes()); // version
+    vc_store.extend_from_slice(&0u16.to_le_bytes()); // flags
+    vc_store.extend_from_slice(&27u16.to_le_bytes()); // method 27 = Oodle LZNA
+    vc_store.extend_from_slice(&0u16.to_le_bytes()); // mtime
+    vc_store.extend_from_slice(&0u16.to_le_bytes()); // mdate
+    vc_store.extend_from_slice(&0u32.to_le_bytes()); // crc
+    vc_store.extend_from_slice(&4u32.to_le_bytes()); // comp_size
+    vc_store.extend_from_slice(&64u32.to_le_bytes()); // raw_size
+    vc_store.extend_from_slice(&(name.len() as u16).to_le_bytes()); // name_len
+    vc_store.extend_from_slice(&0u16.to_le_bytes()); // extra_len
+    vc_store.extend_from_slice(name);
+    vc_store.extend_from_slice(&[1, 2, 3, 4]);
+    std::fs::write(g.romfs.join("Data/0A"), &vc_store).unwrap();
     let (r, _, _) = run(&g, "o", 2, None);
     match r {
         Err(SplitError::Unsupported(m)) => {
-            assert!(
-                m.contains("Next Level Games") && m.contains("stage.dict"),
-                "{m}"
-            );
+            assert!(m.contains("Oodle"), "{m}");
             assert!(
                 SplitError::Unsupported(m)
                     .to_string()

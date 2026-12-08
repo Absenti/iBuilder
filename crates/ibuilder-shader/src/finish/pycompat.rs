@@ -111,17 +111,39 @@ pub fn py_int(s: &str) -> Result<i128, String> {
         let Some(d) = c.to_digit(10) else {
             return Err(bad());
         };
+        // accumulated towards the sign, so that i128::MIN (whose magnitude has no i128) is reached
         v = v
             .checked_mul(10)
-            .and_then(|x| x.checked_add(d as i128))
+            .and_then(|x| {
+                if neg {
+                    x.checked_sub(d as i128)
+                } else {
+                    x.checked_add(d as i128)
+                }
+            })
             .ok_or_else(bad)?;
     }
-    Ok(if neg { -v } else { v })
+    Ok(v)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn py_int_reaches_i128_min() {
+        assert_eq!(
+            py_int("-170141183460469231731687303715884105728"),
+            Ok(i128::MIN)
+        );
+        assert_eq!(
+            py_int("170141183460469231731687303715884105727"),
+            Ok(i128::MAX)
+        );
+        assert!(py_int("170141183460469231731687303715884105728").is_err());
+        assert!(py_int("-170141183460469231731687303715884105729").is_err());
+        assert_eq!(py_int(" -1_0 "), Ok(-10));
+    }
 
     #[test]
     fn splitlines_matches_python() {

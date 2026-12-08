@@ -1,0 +1,23 @@
+{
+ "dlc": [],
+ "files": {
+  "pkg/cs_other.bin": "9567e374a88f18cdd795aac8179d8018410ad6236642d468a15601570197af19",
+  "pkg/ps_other.bin": "1ce1c149eedfacc92054ec8d24650f76106586852aa9ba09ac394e9beb7afc54",
+  "pkg/vs_data.bin": "73452bef3c2324ba4e96f24cd557e32e2741632d100742124709277d4db229be",
+  "pkg/vs_other.bin": "a2b398816c70aa8cf0288a8bf275cce23c95daa55e9c8fb7d4bd074ea2d0b724",
+  "tables/geo_pairs.tsv": "b4989992f12bee31a87641cb7a67c9b8797eac2416099e04537fed339ccdb5ff",
+  "tables/mesh_pairs.tsv": "83289a9d391fc2b28868ab508dd2a0349a3a4a3243df99d9f4c522d4b4159598",
+  "tables/pso_pairs.tsv": "f7ff7877621c87f2aad2cfbdd8d307f55c6b02161dd3e80adb19a3eb2f668d57",
+  "tables/shader_facts.tsv": "13e8a8a3abb0c3110348442e839952e623905c0265196665cbf8f3e505cdc2a5",
+  "tables/shader_map.tsv": "34e7875919c9a3fb980921d6a74aa8265683092f146d4c91433922ad49586d30",
+  "tables/shader_pairs.tsv": "a5a149880055e6e5da2074f73bc9eb9d7793b971bcd6ea0c33d81f512ff67743"
+ },
+ "log": [
+  "[RED] /Data/mode.vfs: VFS2 entry e uses unsupported encoding mode 3 (flags 0x3) (its shaders are left out)",
+  "[RED] 1 file(s) could not be read, their shaders are left out (first: /Data/mode.vfs: VFS2 entry e uses unsupported encoding mode 3 (flags 0x3))",
+  "single-stage programs: 1 vertex shaders are paired with a cover of 1 pixel shader(s) (4cd433895263733b)",
+  "shaders: 5 (compute 1, pixel 2, vertex 2); sources other 4, data 1; compute shader answers 1 rows; variation pairs 1 (+ 1 cover)"
+ ],
+ "shaders": 5,
+ "updates": []
+}

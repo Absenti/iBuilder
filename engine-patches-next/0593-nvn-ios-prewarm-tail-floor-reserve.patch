@@ -1,0 +1,89 @@
+# engine-patches-next only: gfx/nvn: keep max(DM_PSO_TAIL_FLOOR_MB, avail0 / 8) of headroom on iOS during prewarm tail (review of 0583 vs 0586).
+#
+# WHY: 0583's warm_tail_floor_begin lowered the floor unconditionally to DM_PSO_TAIL_FLOOR_MB (1024 MB default),
+# overriding 0586's iOS headroom reserve on devices without swap. On iOS, the tail floor is now max(DM_PSO_TAIL_FLOOR_MB, avail0 / 8).
+# WHAT IT CHANGES: dm/gfx/nvn/nvn_mtl.m (g_warm_avail0, warm_tail_floor_for, warm_tail_floor_begin_ex), dm/gfx/tests/t_pso_warm.m. Chain identity unchanged.
+#
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index e4c7469..875db0e 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -18749,7 +18749,7 @@ static inline int warm_task_abort_mid(WarmPrepareState *st) {
+     return atomic_load(&g_gfx_teardown) || (st && (atomic_load(&g_warm_stop) || atomic_load_explicit(&st->detached, memory_order_acquire)));
+ }
+ static _Atomic long g_warm_done;   // lines done (the prepare screen's count)
+-static _Atomic uint64_t g_warm_avail_floor, g_warm_mp0, g_warm_avail_next_ns;
++static _Atomic uint64_t g_warm_avail_floor, g_warm_avail0, g_warm_mp0, g_warm_avail_next_ns;
+ static _Atomic int g_warm_budget_active, g_warm_mp_level;
+ static uint64_t (*g_warm_avail_fn)(void);   // test hook; NULL reads os_proc_available_memory() on iOS or working-set headroom on macOS
+ // On macOS there is no os_proc_available_memory() jetsam API and DISPATCH_SOURCE_TYPE_MEMORYPRESSURE often never fires
+@@ -18868,7 +18868,9 @@ static void warm_budget_begin(int active) {
+     int lv = on ? warm_mp_level() : 0;
+     atomic_store(&g_warm_mp_level, lv);
+     atomic_store(&g_warm_mp0, warm_mp_count(lv));
+-    uint64_t floor = on ? warm_budget_floor(warm_avail_bytes(), TARGET_OS_IPHONE) : 0;
++    uint64_t avail0 = on ? warm_avail_bytes() : 0;
++    atomic_store(&g_warm_avail0, avail0);
++    uint64_t floor = on ? warm_budget_floor(avail0, TARGET_OS_IPHONE) : 0;
+     atomic_store(&g_warm_avail_floor, floor);
+     atomic_store(&g_warm_avail_next_ns, 0);
+ }
+@@ -18915,15 +18917,27 @@ static uint64_t warm_tail_floor_bytes(void) {
+     }
+     return 1ull << 30;
+ }
+-static void warm_tail_floor_begin(void) {
++// engine-patches-next/0593: on iOS, keep at least max(DM_PSO_TAIL_FLOOR_MB, avail0 / 8) of headroom during the prewarm tail
++// so 0583 cannot lower the tail floor below 1/8 of the starting headroom on devices without swap.
++static uint64_t warm_tail_floor_for(uint64_t cfg_floor, uint64_t avail0, int is_ios) {
++    uint64_t floor = cfg_floor;
++    if (is_ios && avail0) {
++        uint64_t reserve = avail0 / 8;
++        if (reserve > floor) floor = reserve;
++    }
++    return floor;
++}
++static void warm_tail_floor_begin_ex(int is_ios) {
+     if (!atomic_load(&g_warm_budget_active) || g_pre_tool) return;   // an unbounded prewarm (macOS, the prebuild, DM_PSO_WARM_MAX=0) has no floor to move
+-    uint64_t floor = warm_tail_floor_bytes(), avail = warm_avail_bytes();
++    uint64_t avail0 = atomic_load(&g_warm_avail0);
++    uint64_t floor = warm_tail_floor_for(warm_tail_floor_bytes(), avail0, is_ios), avail = warm_avail_bytes();
+     atomic_store(&g_warm_avail_floor, floor);
+-    int expected = 2;   // stopped by the head's floor, not by the OS: the tail goes on while the absolute floor holds
++    int expected = 2;   // stopped by the head's floor, not by the OS: the tail goes on while the tail floor holds
+     int lifted = (!floor || (avail && avail >= floor)) && atomic_compare_exchange_strong(&g_warm_budget_stop, &expected, 0);
+     MLOG("pipeline prewarm tail: memory floor %llu MB of headroom (DM_PSO_TAIL_FLOOR_MB), %llu MB now%s", (unsigned long long)(floor >> 20),
+          (unsigned long long)(avail >> 20), lifted ? "; the head's floor had stopped the prewarm: the tail goes on" : "");
+ }
++static void warm_tail_floor_begin(void) { warm_tail_floor_begin_ex(TARGET_OS_IPHONE); }
+ static void warm_load_begin(void) {
+     warm_dict_reset();
+     atomic_store(&g_warm_done, 0);
+diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
+index 7fc2492..b7601c2 100644
+--- a/dm/gfx/tests/t_pso_warm.m
++++ b/dm/gfx/tests/t_pso_warm.m
+@@ -471,6 +471,23 @@ static void tail_floor_case(void) {
+     EXPECT("tail moves iOS head floor to 1 GB absolute floor", 1024, (long)(atomic_load(&g_warm_avail_floor) >> 20));
+     EXPECT("tail lifts iOS head floor stop", 0, atomic_load(&g_warm_budget_stop));
+     EXPECT("tail continues at 6.8 GB under absolute floor", 0, warm_budget_exceeded());
++    // engine-patches-next/0593: on iOS, the tail floor is max(DM_PSO_TAIL_FLOOR_MB, avail0 / 8)
++    EXPECT("iOS tail floor keeps max(1024, avail0/8) at 6 GiB (1024 MB)", 1024, (long)(warm_tail_floor_for(1024ull << 20, 6ull << 30, 1) >> 20));
++    EXPECT("iOS tail floor keeps max(512, avail0/8) at 8 GiB (1024 MB)", 1024, (long)(warm_tail_floor_for(512ull << 20, 8ull << 30, 1) >> 20));
++    EXPECT("iOS tail floor keeps max(1024, avail0/8) at 12 GiB (1536 MB)", 1536, (long)(warm_tail_floor_for(1024ull << 20, 12ull << 30, 1) >> 20));
++    EXPECT("macOS tail floor keeps configured 512 MB at 8 GiB", 512, (long)(warm_tail_floor_for(512ull << 20, 8ull << 30, 0) >> 20));
++    warm_load_begin(); unsetenv("DM_PSO_TAIL_FLOOR_MB");
++    g_fake_avail = 12ull << 30; warm_budget_begin(1);
++    g_fake_avail = 1400ull << 20;   // above 1024 MB, but under 12 GiB / 8 = 1536 MB
++    EXPECT("head stops at 1400 MB on 12 GiB device", 1, warm_budget_exceeded());
++    warm_tail_floor_begin_ex(1);
++    EXPECT("iOS tail floor at 12 GiB is 1536 MB (avail0/8)", 1536, (long)(atomic_load(&g_warm_avail_floor) >> 20));
++    EXPECT("iOS tail does not lift head stop below avail0/8", 2, atomic_load(&g_warm_budget_stop));
++    EXPECT("iOS tail stays stopped at 1400 MB (< 1536 MB)", 1, warm_budget_exceeded());
++    g_fake_avail = 1600ull << 20;
++    warm_tail_floor_begin_ex(1);
++    EXPECT("iOS tail lifts head stop once headroom >= avail0/8", 0, atomic_load(&g_warm_budget_stop));
++    EXPECT("iOS tail runs at 1600 MB (>= 1536 MB)", 0, warm_budget_exceeded());
+     unsetenv("DM_PSO_TAIL_FLOOR_MB"); g_warm_avail_fn = NULL; warm_load_begin();
+ }
+ 

@@ -11,12 +11,15 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <exception>
 #include <set>
 #include <string>
+#include <vector>
 
 #if defined(NXPOCKET_WITH_ZSIGN)
 
@@ -76,8 +79,11 @@ bool rewriteAsFreshFile(const std::string &path, std::string &reason) {
         }
         written += static_cast<size_t>(n);
     }
-    if (fsync(fd) != 0 || close(fd) != 0) {
-        reason = "the fresh copy could not be flushed: " + std::string(strerror(errno));
+    // both always run: a failed fsync must not skip the close (the descriptor would leak)
+    const int syncErr = fsync(fd) != 0 ? errno : 0;
+    const int closeErr = close(fd) != 0 ? errno : 0;
+    if (syncErr != 0 || closeErr != 0) {
+        reason = "the fresh copy could not be flushed: " + std::string(strerror(syncErr != 0 ? syncErr : closeErr));
         unlink(fresh.c_str());
         return false;
     }
@@ -89,10 +95,77 @@ bool rewriteAsFreshFile(const std::string &path, std::string &reason) {
     return true;
 }
 
-// A plist <data> element. zsign keeps digests as strings prefixed with "data:" and its plist writer turns that
-// prefix into the element; writing <string>data:...</string> instead makes codesign answer "the sealed resource
-// directory is invalid".
-std::string data(const std::string &base64) { return "<data>" + base64 + "</data>"; }
+// A plist <data> element. Named `plistData` (not `data`) to avoid C++17 ADL ambiguity with `std::data(std::string&)`.
+std::string plistData(const std::string &base64) { return "<data>" + base64 + "</data>"; }
+
+bool isCancelRequested(nxpocket_cancel_fn isCancelled, void *cancelUser) {
+    return isCancelled && isCancelled(cancelUser) != 0;
+}
+
+std::string base64Encode(const unsigned char *bytes, int len) {
+    std::string out(static_cast<size_t>(4 * ((len + 2) / 3)), '\0');
+    int written = EVP_EncodeBlock(reinterpret_cast<unsigned char *>(&out[0]), bytes, len);
+    if (written < 0) return std::string();
+    out.resize(static_cast<size_t>(written));
+    return out;
+}
+
+// Streams `path` in 1 MiB chunks computing both SHA-1 and SHA-256 (base64) while polling `isCancelled`
+// every chunk, so cancelling an export stops mid-RomFS instead of waiting for multi-GB hashing to finish.
+bool hashFileCancellable(const std::string &path, nxpocket_cancel_fn isCancelled, void *cancelUser,
+                         std::string &sha1B64, std::string &sha256B64, bool &cancelled) {
+    cancelled = false;
+    if (isCancelRequested(isCancelled, cancelUser)) {
+        cancelled = true;
+        return false;
+    }
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+
+    EVP_MD_CTX *ctx1 = EVP_MD_CTX_new();
+    EVP_MD_CTX *ctx256 = EVP_MD_CTX_new();
+    bool ok = ctx1 && ctx256
+        && EVP_DigestInit_ex(ctx1, EVP_sha1(), NULL) == 1
+        && EVP_DigestInit_ex(ctx256, EVP_sha256(), NULL) == 1;
+
+    std::vector<unsigned char> buf(1u << 20);
+    while (ok) {
+        if (isCancelRequested(isCancelled, cancelUser)) {
+            cancelled = true;
+            ok = false;
+            break;
+        }
+        ssize_t n = read(fd, buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (n == 0) break;
+        if (EVP_DigestUpdate(ctx1, buf.data(), static_cast<size_t>(n)) != 1
+            || EVP_DigestUpdate(ctx256, buf.data(), static_cast<size_t>(n)) != 1) {
+            ok = false;
+            break;
+        }
+    }
+
+    if (ok) {
+        unsigned char d1[EVP_MAX_MD_SIZE];
+        unsigned char d256[EVP_MAX_MD_SIZE];
+        unsigned int l1 = 0, l256 = 0;
+        if (EVP_DigestFinal_ex(ctx1, d1, &l1) == 1 && EVP_DigestFinal_ex(ctx256, d256, &l256) == 1) {
+            sha1B64 = base64Encode(d1, static_cast<int>(l1));
+            sha256B64 = base64Encode(d256, static_cast<int>(l256));
+        } else {
+            ok = false;
+        }
+    }
+
+    if (ctx1) EVP_MD_CTX_free(ctx1);
+    if (ctx256) EVP_MD_CTX_free(ctx256);
+    close(fd);
+    return ok;
+}
 
 std::string escape(const std::string &text) {
     std::string out;
@@ -140,38 +213,82 @@ bool endsWith(const std::string &text, const std::string &suffix) {
 // codesign rejects a bundle whose signature carries a resources slot but which has no seal on disk, and a framework
 // Apple signed always has one. Every file is sealed except the ones a more specific rule omits, the main executable
 // (covered by the Mach-O signature) and the seal itself, which cannot cover its own hash.
-bool writeCodeResources(const std::string &framework, const std::string &executableName, std::string &seal,
-                        std::string &reason) {
+bool writeCodeResources(const std::string &framework, const std::string &executableName,
+                        nxpocket_cancel_fn isCancelled, void *cancelUser,
+                        std::string &seal, std::string &reason, bool &cancelled) {
+    cancelled = false;
+    if (isCancelRequested(isCancelled, cancelUser)) {
+        cancelled = true;
+        reason = "signing cancelled";
+        return false;
+    }
     std::set<std::string> files;
     ZFile::EnumFolder(framework.c_str(), true, NULL, [&](bool isFolder, const std::string &path) {
+        if (isCancelRequested(isCancelled, cancelUser)) {
+            cancelled = true;
+            return true;
+        }
         if (!isFolder) files.insert(path.substr(framework.size() + 1));
         return false;
     });
+    if (cancelled) {
+        reason = "signing cancelled";
+        return false;
+    }
     files.erase("_CodeSignature/CodeResources");
     files.erase(executableName);
 
     std::string first = "<dict>";
     std::string second = "<dict>";
     for (const std::string &name : files) {
-        std::string sha1, sha256;
-        const std::string full = framework + "/" + name;
-        if (!ZSHA::SHABase64File(full.c_str(), sha1, sha256)) {
-            reason = "a framework file could not be hashed";
+        if (isCancelRequested(isCancelled, cancelUser)) {
+            cancelled = true;
+            reason = "signing cancelled";
             return false;
         }
+        const std::string full = framework + "/" + name;
         const bool nested = name.find(".lproj/") != std::string::npos;
         const bool omitFirst = endsWith(name, ".lproj/locversion.plist");
         const bool omitSecond = omitFirst || endsWith(name, ".DS_Store") || name == "Info.plist" || name == "PkgInfo";
         const std::string key = "<key>" + escape(name) + "</key>";
+        struct stat st;
+        if (lstat(full.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) {
+            char target[PATH_MAX];
+            ssize_t len = readlink(full.c_str(), target, sizeof(target) - 1);
+            if (len < 0) {
+                reason = "a framework symlink could not be read";
+                return false;
+            }
+            target[len] = '\0';
+            if (!omitSecond) {
+                second += key + "<dict>";
+                if (nested) second += "<key>optional</key><true/>";
+                second += "<key>symlink</key><string>"
+                    + escape(std::string(target, static_cast<size_t>(len)))
+                    + "</string></dict>";
+            }
+            continue;
+        }
+        std::string sha1, sha256;
+        bool fileCancelled = false;
+        if (!hashFileCancellable(full, isCancelled, cancelUser, sha1, sha256, fileCancelled)) {
+            if (fileCancelled) {
+                cancelled = true;
+                reason = "signing cancelled";
+            } else {
+                reason = "a framework file could not be hashed";
+            }
+            return false;
+        }
         if (!omitFirst) {
             if (nested) {
-                first += key + "<dict><key>hash</key>" + data(sha1) + "<key>optional</key><true/></dict>";
+                first += key + "<dict><key>hash</key>" + plistData(sha1) + "<key>optional</key><true/></dict>";
             } else {
-                first += key + data(sha1);
+                first += key + plistData(sha1);
             }
         }
         if (!omitSecond) {
-            second += key + "<dict><key>hash</key>" + data(sha1) + "<key>hash2</key>" + data(sha256);
+            second += key + "<dict><key>hash</key>" + plistData(sha1) + "<key>hash2</key>" + plistData(sha256);
             if (nested) second += "<key>optional</key><true/>";
             second += "</dict>";
         }
@@ -210,14 +327,20 @@ bool writeCodeResources(const std::string &framework, const std::string &executa
 
 }  // namespace
 
-int nxpocket_zsign_sign(const char *p12Path, const char *passphrase,
-                        const char *provisionPath, const char *entitlementsPath,
-                        const char *frameworkPath, const char *executableName, const char *identifier,
-                        char *error, int errorLength) {
+int nxpocket_zsign_sign_cancellable(const char *p12Path, const char *passphrase,
+                                    const char *provisionPath, const char *entitlementsPath,
+                                    const char *frameworkPath, const char *executableName, const char *identifier,
+                                    nxpocket_cancel_fn isCancelled, void *cancelUser,
+                                    char *error, int errorLength) {
+    try {
     if (!present(p12Path) || !present(provisionPath) || !present(frameworkPath)
         || !present(executableName) || !present(identifier)) {
         fail(error, errorLength, "the signing request is incomplete");
         return 1;
+    }
+    if (isCancelRequested(isCancelled, cancelUser)) {
+        fail(error, errorLength, "signing cancelled");
+        return NXPOCKET_SIGN_CANCELLED;
     }
 
     ZSignAsset asset;
@@ -264,9 +387,14 @@ int nxpocket_zsign_sign(const char *p12Path, const char *passphrase,
 
     std::string seal;
     std::string reason;
-    if (!writeCodeResources(framework, executableName, seal, reason)) {
+    bool cancelled = false;
+    if (!writeCodeResources(framework, executableName, isCancelled, cancelUser, seal, reason, cancelled)) {
         fail(error, errorLength, reason.c_str());
-        return 1;
+        return cancelled ? NXPOCKET_SIGN_CANCELLED : 1;
+    }
+    if (isCancelRequested(isCancelled, cancelUser)) {
+        fail(error, errorLength, "signing cancelled");
+        return NXPOCKET_SIGN_CANCELLED;
     }
 
     // Identifier: the app's own. That is the point of the whole design — the probe found iOS rejects an image
@@ -276,23 +404,49 @@ int nxpocket_zsign_sign(const char *p12Path, const char *passphrase,
         fail(error, errorLength, "zsign could not sign the framework binary");
         return 1;
     }
+    if (isCancelRequested(isCancelled, cancelUser)) {
+        fail(error, errorLength, "signing cancelled");
+        return NXPOCKET_SIGN_CANCELLED;
+    }
     // Sign() ends with CloseFile(), so the writable mapping is gone by now; what is left is its mark on the pages.
     if (!rewriteAsFreshFile(binary, reason)) {
         fail(error, errorLength, reason.c_str());
         return 1;
     }
     return 0;
+    } catch (const std::exception &e) {
+        fail(error, errorLength, e.what() && *e.what() ? e.what() : "C++ exception during signing");
+        return 1;
+    } catch (...) {
+        fail(error, errorLength, "unexpected C++ exception during signing");
+        return 1;
+    }
 }
 
-int nxpocket_zsign_sign_memory(const unsigned char *p12, int p12Length, const char *passphrase,
-                               const unsigned char *provision, int provisionLength,
-                               const unsigned char *entitlements, int entitlementsLength,
-                               const char *frameworkPath, const char *executableName, const char *identifier,
-                               char *error, int errorLength) {
+int nxpocket_zsign_sign(const char *p12Path, const char *passphrase,
+                        const char *provisionPath, const char *entitlementsPath,
+                        const char *frameworkPath, const char *executableName, const char *identifier,
+                        char *error, int errorLength) {
+    return nxpocket_zsign_sign_cancellable(p12Path, passphrase, provisionPath, entitlementsPath,
+                                           frameworkPath, executableName, identifier,
+                                           NULL, NULL, error, errorLength);
+}
+
+int nxpocket_zsign_sign_memory_cancellable(const unsigned char *p12, int p12Length, const char *passphrase,
+                                           const unsigned char *provision, int provisionLength,
+                                           const unsigned char *entitlements, int entitlementsLength,
+                                           const char *frameworkPath, const char *executableName, const char *identifier,
+                                           nxpocket_cancel_fn isCancelled, void *cancelUser,
+                                           char *error, int errorLength) {
+    try {
     if (!p12 || p12Length <= 0 || !provision || provisionLength <= 0
         || !present(frameworkPath) || !present(executableName) || !present(identifier)) {
         fail(error, errorLength, "the signing request is incomplete");
         return 1;
+    }
+    if (isCancelRequested(isCancelled, cancelUser)) {
+        fail(error, errorLength, "signing cancelled");
+        return NXPOCKET_SIGN_CANCELLED;
     }
 
     // Everything the signer needs is here, in memory. Nothing below writes the .p12 or the password anywhere.
@@ -331,9 +485,14 @@ int nxpocket_zsign_sign_memory(const unsigned char *p12, int p12Length, const ch
 
     std::string seal;
     std::string reason;
-    if (!writeCodeResources(framework, executableName, seal, reason)) {
+    bool cancelled = false;
+    if (!writeCodeResources(framework, executableName, isCancelled, cancelUser, seal, reason, cancelled)) {
         fail(error, errorLength, reason.c_str());
-        return 1;
+        return cancelled ? NXPOCKET_SIGN_CANCELLED : 1;
+    }
+    if (isCancelRequested(isCancelled, cancelUser)) {
+        fail(error, errorLength, "signing cancelled");
+        return NXPOCKET_SIGN_CANCELLED;
     }
 
     // The app's own identifier, so iOS accepts an image outside the bundle (probe 5C).
@@ -341,16 +500,39 @@ int nxpocket_zsign_sign_memory(const unsigned char *p12, int p12Length, const ch
         fail(error, errorLength, "zsign could not sign the framework binary");
         return 1;
     }
+    if (isCancelRequested(isCancelled, cancelUser)) {
+        fail(error, errorLength, "signing cancelled");
+        return NXPOCKET_SIGN_CANCELLED;
+    }
     if (!rewriteAsFreshFile(binary, reason)) {
         fail(error, errorLength, reason.c_str());
         return 1;
     }
     return 0;
+    } catch (const std::exception &e) {
+        fail(error, errorLength, e.what() && *e.what() ? e.what() : "C++ exception during in-memory signing");
+        return 1;
+    } catch (...) {
+        fail(error, errorLength, "unexpected C++ exception during in-memory signing");
+        return 1;
+    }
+}
+
+int nxpocket_zsign_sign_memory(const unsigned char *p12, int p12Length, const char *passphrase,
+                               const unsigned char *provision, int provisionLength,
+                               const unsigned char *entitlements, int entitlementsLength,
+                               const char *frameworkPath, const char *executableName, const char *identifier,
+                               char *error, int errorLength) {
+    return nxpocket_zsign_sign_memory_cancellable(p12, p12Length, passphrase, provision, provisionLength,
+                                                  entitlements, entitlementsLength,
+                                                  frameworkPath, executableName, identifier,
+                                                  NULL, NULL, error, errorLength);
 }
 
 int nxpocket_p12_certificate(const unsigned char *p12Bytes, int p12Length, const char *passphrase,
                              unsigned char *der, int derCapacity, int *derLength,
                              char *error, int errorLength) {
+    try {
     if (derLength) *derLength = 0;
     if (!p12Bytes || p12Length <= 0 || !der || derCapacity <= 0 || !derLength) {
         fail(error, errorLength, "the .p12 request is incomplete");
@@ -416,13 +598,26 @@ int nxpocket_p12_certificate(const unsigned char *p12Bytes, int p12Length, const
     X509_free(certificate);
     sk_X509_pop_free(chain, X509_free);
     return status;
+    } catch (const std::exception &e) {
+        fail(error, errorLength, e.what() && *e.what() ? e.what() : "C++ exception while reading .p12");
+        return NXPOCKET_P12_UNREADABLE;
+    } catch (...) {
+        fail(error, errorLength, "unexpected C++ exception while reading .p12");
+        return NXPOCKET_P12_UNREADABLE;
+    }
 }
 
-int nxpocket_sign_adhoc(const char *frameworkPath, const char *executableName, const char *identifier,
-                        char *error, int errorLength) {
+int nxpocket_sign_adhoc_cancellable(const char *frameworkPath, const char *executableName, const char *identifier,
+                                    nxpocket_cancel_fn isCancelled, void *cancelUser,
+                                    char *error, int errorLength) {
+    try {
     if (!present(frameworkPath) || !present(executableName) || !present(identifier)) {
         fail(error, errorLength, "the ad-hoc signing request is incomplete");
         return 1;
+    }
+    if (isCancelRequested(isCancelled, cancelUser)) {
+        fail(error, errorLength, "signing cancelled");
+        return NXPOCKET_SIGN_CANCELLED;
     }
 
     ZSignAsset asset;
@@ -456,9 +651,14 @@ int nxpocket_sign_adhoc(const char *frameworkPath, const char *executableName, c
     // carries a resources slot. Same writer the certified path uses.
     std::string seal;
     std::string reason;
-    if (!writeCodeResources(framework, executableName, seal, reason)) {
+    bool cancelled = false;
+    if (!writeCodeResources(framework, executableName, isCancelled, cancelUser, seal, reason, cancelled)) {
         fail(error, errorLength, reason.c_str());
-        return 1;
+        return cancelled ? NXPOCKET_SIGN_CANCELLED : 1;
+    }
+    if (isCancelRequested(isCancelled, cancelUser)) {
+        fail(error, errorLength, "signing cancelled");
+        return NXPOCKET_SIGN_CANCELLED;
     }
 
     // The identifier is the running app's own (the caller read it out of its own signature). bForce re-signs a
@@ -467,6 +667,10 @@ int nxpocket_sign_adhoc(const char *frameworkPath, const char *executableName, c
         fail(error, errorLength, "zsign could not sign the framework binary");
         return 1;
     }
+    if (isCancelRequested(isCancelled, cancelUser)) {
+        fail(error, errorLength, "signing cancelled");
+        return NXPOCKET_SIGN_CANCELLED;
+    }
     // zsign signs through a writable mapping; a fresh file with the same bytes is what the kernel will validate
     // against the signature when this same process later dlopen()s it (docs/SIGNING.md's "invalid page" trap).
     if (!rewriteAsFreshFile(binary, reason)) {
@@ -474,6 +678,19 @@ int nxpocket_sign_adhoc(const char *frameworkPath, const char *executableName, c
         return 1;
     }
     return 0;
+    } catch (const std::exception &e) {
+        fail(error, errorLength, e.what() && *e.what() ? e.what() : "C++ exception during ad-hoc signing");
+        return 1;
+    } catch (...) {
+        fail(error, errorLength, "unexpected C++ exception during ad-hoc signing");
+        return 1;
+    }
+}
+
+int nxpocket_sign_adhoc(const char *frameworkPath, const char *executableName, const char *identifier,
+                        char *error, int errorLength) {
+    return nxpocket_sign_adhoc_cancellable(frameworkPath, executableName, identifier,
+                                           NULL, NULL, error, errorLength);
 }
 
 #else
@@ -490,6 +707,16 @@ int nxpocket_zsign_sign(const char *p12Path, const char *passphrase,
                  "this build has no signing engine: run tools/build_zsign.sh and rebuild");
     }
     return 1;
+}
+
+int nxpocket_zsign_sign_cancellable(const char *p12Path, const char *passphrase,
+                                    const char *provisionPath, const char *entitlementsPath,
+                                    const char *frameworkPath, const char *executableName, const char *identifier,
+                                    nxpocket_cancel_fn isCancelled, void *cancelUser,
+                                    char *error, int errorLength) {
+    (void)isCancelled; (void)cancelUser;
+    return nxpocket_zsign_sign(p12Path, passphrase, provisionPath, entitlementsPath,
+                               frameworkPath, executableName, identifier, error, errorLength);
 }
 
 int nxpocket_p12_certificate(const unsigned char *p12, int p12Length, const char *passphrase,
@@ -518,6 +745,18 @@ int nxpocket_zsign_sign_memory(const unsigned char *p12, int p12Length, const ch
     return 1;
 }
 
+int nxpocket_zsign_sign_memory_cancellable(const unsigned char *p12, int p12Length, const char *passphrase,
+                                           const unsigned char *provision, int provisionLength,
+                                           const unsigned char *entitlements, int entitlementsLength,
+                                           const char *frameworkPath, const char *executableName, const char *identifier,
+                                           nxpocket_cancel_fn isCancelled, void *cancelUser,
+                                           char *error, int errorLength) {
+    (void)isCancelled; (void)cancelUser;
+    return nxpocket_zsign_sign_memory(p12, p12Length, passphrase, provision, provisionLength,
+                                      entitlements, entitlementsLength,
+                                      frameworkPath, executableName, identifier, error, errorLength);
+}
+
 /* A build without the signing engine: the ad-hoc path refuses, the same way the certified one does. */
 int nxpocket_sign_adhoc(const char *frameworkPath, const char *executableName, const char *identifier,
                         char *error, int errorLength) {
@@ -527,6 +766,13 @@ int nxpocket_sign_adhoc(const char *frameworkPath, const char *executableName, c
                  "this build has no signing engine: run sign/build_sign_app.sh and rebuild");
     }
     return 1;
+}
+
+int nxpocket_sign_adhoc_cancellable(const char *frameworkPath, const char *executableName, const char *identifier,
+                                    nxpocket_cancel_fn isCancelled, void *cancelUser,
+                                    char *error, int errorLength) {
+    (void)isCancelled; (void)cancelUser;
+    return nxpocket_sign_adhoc(frameworkPath, executableName, identifier, error, errorLength);
 }
 
 #endif

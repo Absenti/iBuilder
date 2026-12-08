@@ -1,0 +1,185 @@
+import Foundation
+
+/// Pure logic for choosing the newest update among multiple update containers for the same game,
+/// formatting the `content=` build signature, and tracking which update was built in `games/<id>/update.used`.
+enum UpdateSelectionLogic {
+    struct Candidate: Equatable {
+        let path: String
+        let name: String
+        let metaVersion: UInt32?
+        let size: Int64
+        let modifiedAt: Date?
+    }
+
+    /// Extracts a Switch integer title version from a filename tag such as `[v327680]`, `(v131072)`,
+    /// `[v3]` (normalized to `3 << 16 = 196608` to match `PackageMeta.version`), or standalone `v65536`.
+    /// Dotted versions like `v1.2.3` are left to `dottedVersion(_:)`.
+    static func filenameTitleVersion(_ name: String) -> UInt32? {
+        let patterns: [(String, NSRegularExpression.Options)] = [
+            (#"\[v(\d+)\]"#, [.caseInsensitive]),
+            (#"\(v(\d+)\)"#, [.caseInsensitive]),
+            (#"(?<![A-Za-z0-9.])v(\d+)(?![A-Za-z0-9]|\.\d)"#, []),
+        ]
+        let nsRange = NSRange(name.startIndex..<name.endIndex, in: name)
+        for (pat, opts) in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pat, options: opts),
+                  let match = regex.firstMatch(in: name, options: [], range: nsRange),
+                  match.numberOfRanges >= 2,
+                  let r = Range(match.range(at: 1), in: name),
+                  let raw = UInt32(name[r]) else { continue }
+            if raw > 0 && raw < 65536 {
+                return raw << 16
+            }
+            return raw
+        }
+        return nil
+    }
+
+    /// Parses a dotted version tag (`v1.10.2` -> `[1, 10, 2]`) via `GameTitleFormatter.extractVersion`.
+    static func dottedVersion(_ name: String) -> [Int] {
+        guard let tag = GameTitleFormatter.extractVersion(name) else { return [] }
+        return tag.dropFirst().split(separator: ".").compactMap { Int($0) }
+    }
+
+    /// Effective raw Switch title version (`PackageMeta.version` first, else filename integer tag, else 0).
+    static func effectiveRawVersion(_ c: Candidate) -> UInt32 {
+        c.metaVersion ?? filenameTitleVersion(c.name) ?? 0
+    }
+
+    /// Lexicographic numeric comparison of dotted versions (`[1, 10, 0] > [1, 2, 0]`, `[1, 2] == [1, 2, 0]`).
+    static func compareDotted(_ a: [Int], _ b: [Int]) -> Int {
+        let n = max(a.count, b.count)
+        for i in 0..<n {
+            let va = i < a.count ? a[i] : 0
+            let vb = i < b.count ? b[i] : 0
+            if va != vb { return va < vb ? -1 : 1 }
+        }
+        return 0
+    }
+
+    /// Strict total order: returns `true` when `a` is newer/preferred over `b`.
+    /// Order: CNMT / filename raw title version > dotted version > file modification date > file size > path.
+    static func isNewer(_ a: Candidate, than b: Candidate) -> Bool {
+        let va = effectiveRawVersion(a), vb = effectiveRawVersion(b)
+        if va != vb { return va > vb }
+        let da = dottedVersion(a.name), db = dottedVersion(b.name)
+        let dcmp = compareDotted(da, db)
+        if dcmp != 0 { return dcmp > 0 }
+        let ta = a.modifiedAt?.timeIntervalSince1970 ?? 0
+        let tb = b.modifiedAt?.timeIntervalSince1970 ?? 0
+        if ta != tb { return ta > tb }
+        if a.size != b.size { return a.size > b.size }
+        return a.path < b.path
+    }
+
+    /// Returns the newest update among `candidates` (nil when empty).
+    static func selectNewest(_ candidates: [Candidate]) -> Candidate? {
+        candidates.sorted(by: isNewer).first
+    }
+
+    /// Formats `content=` for `gameapp.config` (and the `gameapp.framework` stamp):
+    /// records both the update file and attached DLC files so content changes are visible in the stamp.
+    static func contentSignature(update: URL?, dlcs: [URL]) -> String {
+        var parts: [String] = []
+        if let update { parts.append("upd:\(update.lastPathComponent)") }
+        if !dlcs.isEmpty {
+            parts.append("dlc:\(dlcs.map(\.lastPathComponent).joined(separator: ","))")
+        }
+        return parts.joined(separator: ";")
+    }
+
+    /// Tracks which exact update file went into the last successful build (`Documents/games/<id>/update.used`),
+    /// so arriving updates (first update OR a newer v2 after a v1 build, from NAS or Files) mark the game
+    /// as needing a rebuild.
+    enum BuiltUpdateStamp {
+        struct Record: Equatable {
+            let file: String
+            let size: Int64
+            let mtime: Int64
+            let version: UInt32
+        }
+
+        static func stampURL(gameDir: URL) -> URL {
+            gameDir.appendingPathComponent("update.used")
+        }
+
+        static func encode(_ candidate: Candidate) -> String {
+            let mtime = Int64((candidate.modifiedAt?.timeIntervalSince1970 ?? 0).rounded(.towardZero))
+            let ver = effectiveRawVersion(candidate)
+            return "file=\(candidate.name)\nsize=\(candidate.size)\nmtime=\(mtime)\nversion=\(ver)\n"
+        }
+
+        /// Parses a structured `update.used`. Returns `nil` for legacy `"1\n"` stamps.
+        static func parse(_ text: String) -> Record? {
+            var file: String?
+            var size: Int64?
+            var mtime: Int64?
+            var version: UInt32 = 0
+            for raw in text.split(whereSeparator: \.isNewline) {
+                let line = raw.trimmingCharacters(in: .whitespaces)
+                guard let eq = line.firstIndex(of: "=") else { continue }
+                let k = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
+                let v = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                switch k {
+                case "file": if !v.isEmpty { file = v }
+                case "size": size = Int64(v)
+                case "mtime": mtime = Int64(v)
+                case "version": version = UInt32(v) ?? 0
+                default: break
+                }
+            }
+            guard let file, let size, let mtime else { return nil }
+            return Record(file: file, size: size, mtime: mtime, version: version)
+        }
+
+        /// Returns `true` when `currentUpdate` is not yet included in the game's last successful build:
+        /// - No stamp exists (`stampText == nil`) -> rebuild needed.
+        /// - Structured stamp differs in filename, size, version, or modification timestamp -> rebuild needed.
+        /// - Legacy `"1\n"` stamp -> rebuild needed if `currentUpdate` arrived strictly after `stampModifiedAt`.
+        static func needsRebuild(
+            stampText: String?,
+            stampModifiedAt: Date?,
+            currentUpdate: Candidate?
+        ) -> Bool {
+            guard let currentUpdate else { return false }
+            guard let stampText else { return true }
+            if let rec = parse(stampText) {
+                if rec.file.caseInsensitiveCompare(currentUpdate.name) != .orderedSame { return true }
+                if rec.size != currentUpdate.size { return true }
+                let curVer = effectiveRawVersion(currentUpdate)
+                if rec.version > 0 && curVer > 0 && rec.version != curVer { return true }
+                if let mod = currentUpdate.modifiedAt {
+                    let curMtime = Int64(mod.timeIntervalSince1970.rounded(.towardZero))
+                    if rec.mtime > 0 && curMtime != rec.mtime { return true }
+                }
+                return false
+            }
+            // Legacy `"1\n"` stamp written before structured update tracking:
+            // flag a rebuild if a newer update arrived after the legacy stamp was written.
+            if let stampMod = stampModifiedAt, let curMod = currentUpdate.modifiedAt, curMod > stampMod {
+                return true
+            }
+            return false
+        }
+
+        /// Records the update used by a successful build (or removes `update.used` when built with no update).
+        static func record(gameDir: URL, update: Candidate?) {
+            let url = stampURL(gameDir: gameDir)
+            if let update {
+                try? FileManager.default.createDirectory(at: gameDir, withIntermediateDirectories: true)
+                try? encode(update).write(to: url, atomically: true, encoding: .utf8)
+            } else {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+
+        /// Reads `gameDir/update.used` from disk and checks whether `currentUpdate` needs a rebuild.
+        static func needsRebuild(gameDir: URL, currentUpdate: Candidate?) -> Bool {
+            guard let currentUpdate else { return false }
+            let url = stampURL(gameDir: gameDir)
+            let text = try? String(contentsOf: url, encoding: .utf8)
+            let mod = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+            return needsRebuild(stampText: text, stampModifiedAt: mod, currentUpdate: currentUpdate)
+        }
+    }
+}

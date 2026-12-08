@@ -1,0 +1,97 @@
+# engine-patches-next only: gfx/nvn: the prewarm tail stops on memory (the OS's pressure, the tail's floor of 0583) and never counts a task it left out as walked.
+#
+# WHY: the tail's walk (warm_tail_start) only stopped on the process or the graphics ending. warm_budget_exceeded was met inside a render task, between its rows, and
+# nowhere else: under the OS's memory pressure or the tail's floor every worker went on loading shaders and building compute and task / mesh pipelines (a Jetsam risk),
+# the render tasks it cut short were marked done, and the tail then saved the seed's end in pso_tail.tsv: the next starts left those pipelines out for good (16 of 30
+# seed tasks in the test) and they were built on the submit thread in play.
+# WHAT IT CHANGES: dm/gfx/nvn/nvn_mtl.m: the walk checks warm_budget_exceeded before each task (and after a thermal wait); a task is marked done only when no memory
+# stop was met; a tail stopped on memory saves the position it reached (not the seed's end), says so, and ends as a partial prewarm (warm_finish_ex(0, 0): no sweep
+# of the archive). dm/gfx/tests/t_pso_tail_workers.m: case 6. Chain identity unchanged.
+#
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index a086857..fe0e8ee 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -19693,9 +19693,10 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+     // one worker's walk: the tail's loop of 0412 / 0415, for any number of them
+     void (^walk)(void) = ^{
+         for (;;) {
+-            if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) break;
++            // engine-patches-next/0584: the memory stop (warm_budget_exceeded: the OS's pressure, the tail's floor of 0583) ends the walk too, as it ends the head's
++            if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break;
+             while (atomic_load(&g_warm_pause) && !atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) usleep((useconds_t)g_warm_tail_poll_ms * 1000);   // graphics suspended
+-            if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) break;
++            if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break;
+             long i = warm_claim_index(&r->next, n); if (i < 0) break;
+             WarmTask *t = tasks[(NSUInteger)i];
+             if (t->src == seed) {
+@@ -19704,7 +19705,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+                     int th = warm_thermal(); uint64_t w0 = bp_now();
+                     if (th >= 2 && !atomic_exchange(&r->hot_said, 1)) MLOG("pipeline prewarm tail: the device is hot (thermal state %d): the seed list's rows wait (this device's rows do not; DM_PSO_TAIL_HOT=1: no wait)", th);
+                     while (th >= 2 && !atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) { usleep((useconds_t)g_warm_tail_poll_ms * 1000); th = warm_thermal(); }
+-                    if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) break;
++                    if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break;
+                     if (bp_now() - w0 > 1000000000ull && atomic_exchange(&r->hot_said, 0)) MLOG("pipeline prewarm tail: cool again after %.0f s: the seed list's rows go on", (bp_now() - w0) / 1e9);
+                 }
+             }
+@@ -19712,7 +19713,8 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+             @autoreleasepool { warm_task(t); }
+             int k = t->kind & 3; atomic_fetch_add(&r->ns[k], bp_now() - a); atomic_fetch_add(&r->cnt[k], 1);
+             atomic_fetch_add(&r->ran, 1);
+-            if (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) atomic_store(&r->done[i], 1);   // a stop met inside a render task leaves its other pipelines out: that task is not walked
++            // a stop met inside a render task leaves its other pipelines out: that task is not walked (engine-patches-next/0584: a memory stop too, which warm_task_c meets between rows)
++            if (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop) && !atomic_load(&g_warm_budget_stop)) atomic_store(&r->done[i], 1);
+             uint64_t now = bp_now(), last = atomic_load(&r->last);
+             if (now - last >= 60 * NSEC_PER_SEC && atomic_compare_exchange_strong(&r->last, &last, now)) {
+                 long at = warm_tail_position(r, tasks, seed, seed_end);
+@@ -19732,7 +19734,15 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+         long ran = atomic_load(&r->ran), left_out = atomic_load(&r->left_out), at = warm_tail_position(r, tasks, seed, seed_end);
+         char per[160] = ""; size_t o = 0;
+         for (int j = 0; j < 4; j++) { uint64_t c = atomic_load(&r->cnt[j]); if (c && o < sizeof per) o += (size_t)snprintf(per + o, sizeof per - o, " %s %llu (%.0f ms each)", kname[j], (unsigned long long)c, atomic_load(&r->ns[j]) / 1e6 / (double)c); }
+-        if (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) {
++        int mem_stop = atomic_load(&g_warm_budget_stop);
++        if (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop) && mem_stop) {
++            // engine-patches-next/0584: stopped on memory: the position is where the walk got to (not the seed's end), so the next start builds what this one left out
++            if (seed >= 0 && !user_only && at > skip_line) warm_tail_save(at);
++            MLOG("pipeline prewarm tail: stopped on memory (%s) after %ld of %ld tasks, %.1f s: the rest is built at the next start or on demand", mem_stop == 1 ? "the OS's memory pressure" : "under the headroom floor",
++                 ran, n - from - skipping, (bp_now() - t0) / 1e9);
++            if (ran) MLOG("pipeline prewarm tail: time per task, summed over its %d worker%s:%s", workers, workers == 1 ? "" : "s", per);
++            warm_finish_ex(0, 0);   // not walked whole: no sweep of the archive
++        } else if (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) {
+             if (seed >= 0 && seed_end && !user_only) warm_tail_save(seed_end > at ? seed_end : at);   // the seed list walked to its end
+             MLOG("pipeline prewarm tail: finished, %ld tasks (%ld lines) in %.1f s%s", ran, tail_lines, (bp_now() - t0) / 1e9, left_out ? " (the seed tasks earlier sessions walked left out)" : "");
+             if (ran) MLOG("pipeline prewarm tail: time per task, summed over its %d worker%s:%s", workers, workers == 1 ? "" : "s", per);
+diff --git a/dm/gfx/tests/t_pso_tail_workers.m b/dm/gfx/tests/t_pso_tail_workers.m
+index 693130b..286b174 100644
+--- a/dm/gfx/tests/t_pso_tail_workers.m
++++ b/dm/gfx/tests/t_pso_tail_workers.m
+@@ -300,6 +300,29 @@ int main(void) { @autoreleasepool {
+         EXPECT_TRUE("hot: then everything, once", each_once(items_now(), all));
+         [fm removeItemAtPath:g_user error:nil];
+     }
++    // ---- 6. engine-patches-next/0584: a memory stop (the OS's pressure) while one of three workers is held inside task 21: the others stop too, the held task's
++    //      pipelines are left out and it is not counted as walked, the position stays at it (not the seed's end), no sweep, and the next start builds the rest
++    {
++        [fm removeItemAtPath:g_state error:nil];
++        NSString *log = start("3", "utility", libs_upto(21) + 1, 15000);
++        EXPECT("memory stop: a worker reached task 21", 0, dispatch_semaphore_wait(g_gate->entered, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)));
++        atomic_store(&g_warm_budget_stop, 1); dispatch_semaphore_signal(g_gate->release);
++        EXPECT("memory stop: the tail ends", 1, wait_idle(30)); log = [log stringByAppendingString:log_since()]; show("3 workers, memory stop while one is held in task 21", log);
++        NSSet *b1 = built(); long pos = state_next();
++        int held_out = 0; for (int t = 10; t < NT; t++) if (first_line(t) < pos && ![b1 containsObject:@(t)]) held_out++;
++        EXPECT_TRUE("memory stop: the position is not the seed's end", pos > 0 && pos <= first_line(21));
++        EXPECT("memory stop: every seed task before the position was built", 0, held_out);
++        EXPECT_TRUE("memory stop: the held task is not built", ![b1 containsObject:@21]);
++        EXPECT_TRUE("memory stop: the other workers stopped (tasks left for the next start)", b1.count < NT - 1);
++        EXPECT("memory stop: no sweep of the archive", 0, atomic_load(&g_sweep_warm));
++        EXPECT_LOG("memory stop: said", log, "pipeline prewarm tail: stopped on memory (the OS's memory pressure) after ");
++        EXPECT_NOLOG("memory stop: not said finished", log, "pipeline prewarm tail: finished");
++        atomic_store(&g_warm_budget_stop, 0);
++        log = start("3", "utility", 0, 0); EXPECT("memory stop: the next start's tail finishes", 1, wait_idle(60)); log = [log stringByAppendingString:log_since()]; show("  ... the next start", log);
++        NSMutableSet *u = [NSMutableSet setWithSet:b1]; [u unionSet:built()];
++        EXPECT_TRUE("memory stop: nothing lost over the two starts", [u isEqualToSet:all]);
++        EXPECT("memory stop: then the position is the seed's end", first_line(NT - 1) + 1, state_next());
++    }
+     g_dev = g_gate->device; g_warm_thermal = NULL;
+     [fm removeItemAtPath:g_dir error:nil];
+     printf("t_pso_tail_workers: %d checks, %d failed; %s\n", checks, failed, mode);

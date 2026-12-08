@@ -1,0 +1,524 @@
+import SwiftUI
+import UIKit
+import MetalKit
+import GameController
+
+/// What the SwiftUI player needs to know about its UIKit screen.
+@MainActor
+final class GameScreenModel: ObservableObject {
+    /// The host's touch gamepad is up over the game: its gear has « Quit game », the player's own tap-for-controls is off.
+    @Published var padUp = false
+    /// The picture is on an external display and this screen is the controller.
+    @Published var onDisplay = false
+}
+
+/// The game on screen: the CAMetalLayer the engine draws into, the engine's touch gamepad over it, and the way to an
+/// external display.  A port of iBuilderRust's `GameAppGameViewController` (`GameAppMain.cs`), under the SwiftUI player.
+///
+/// * The picture is the full screen's `GameMetalView`, as the player always had it (the engine's present, or MetalFX's A1
+///   pillarbox, centres the 16:9 image inside the drawable); the pad covers the whole screen over it
+///   (`DmGamepad.m`, linked into the host; `load/front_pad.m`): 2D / 3D / Tap layouts, physical controllers too, a gear
+///   with the controller layout and « Quit game ».
+/// * The pad lives in the host, so it can only be made once the boot has dlopen'd the framework: the screen asks every
+///   half second until it has one (`gameapp_pad_create`: why 1 = not loaded yet, 2 = a host with no gamepad).
+/// * An external display (TV, AirPlay, USB-C): `ExternalDisplay` moves the picture to a window there; this screen becomes the
+///   controller (the pad over the whole phone, `gameapp_pad_layout_tv`) with a « sur la TV » cover when a hardware
+///   controller plays or the pad is not up yet.
+struct GameScreen: UIViewControllerRepresentable {
+    @ObservedObject var model: GameScreenModel
+    var gameID: String?
+    let onQuit: () -> Void
+
+    func makeUIViewController(context: Context) -> GameScreenController {
+        // Before anything else touches audio: the layer is registered once this view is in a window, and the boot waits for
+        // it, so the session is always set before the host opens its audio output (GameAudioSession.swift).
+        GameAudioSession.configure()
+        let vc = GameScreenController()
+        vc.model = model
+        vc.gameID = gameID
+        vc.onQuit = onQuit
+        return vc
+    }
+
+    func updateUIViewController(_ vc: GameScreenController, context: Context) {
+        vc.gameID = gameID
+        vc.onQuit = onQuit
+    }
+
+    static func dismantleUIViewController(_ vc: GameScreenController, coordinator: ()) { vc.teardown() }
+}
+
+final class GameScreenController: UIViewController {
+    let game: GameMetalView = GameView.makeMetalView()
+    weak var model: GameScreenModel?
+    var gameID: String?
+    var onQuit: () -> Void = {}
+
+    private var pad: UIView?
+    private var padTimer: Timer?
+    private var padRefused = false
+    private var syncedTVToHost = false
+    private var observers: [NSObjectProtocol] = []
+    private(set) var onDisplay = false
+    private var tvCover: UIView?
+    private var tvMenu: UIButton?
+    private var tvSub: UILabel?
+    private var tvToast: UILabel?
+    /// refreshes the figures under the TV cover once a second while a game runs (they are read from `PerfMeter`, which changes without any event)
+    private var telemetryTimer: Timer?
+    private var snapshotBusy = false
+    private var painter: DebugPainter?
+    private var toggleButton: UIButton?
+    private var tornDown = false
+    /// tells the running game that the app left or came back (GPU, sound, clock, focus): the engine's own front end does it, the host the app loads does not carry it
+    private var lifecycle: GameLifecycle?
+
+    /// The game screen on display (one game per process): the player's capture reads the game's picture from it.
+    private(set) static weak var current: GameScreenController?
+
+    /// The game's picture alone: the game view, wherever it is (on the phone, or moved to a TV's window), without the touch pad, the HUD
+    /// or anything SwiftUI draws over it. Capturing the key window took the phone's screen during TV play (the pad or the cover), and the
+    /// HUD and the pad with it on the phone.
+    func capturePicture() -> UIImage? {
+        let v = game
+        guard v.window != nil, v.bounds.width > 0, v.bounds.height > 0 else { return nil }
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1
+        var drawn = false
+        let img = UIGraphicsImageRenderer(bounds: v.bounds, format: fmt).image { _ in
+            drawn = v.drawHierarchy(in: v.bounds, afterScreenUpdates: false)
+        }
+        return drawn ? img : nil
+    }
+
+    /// The guide overlay is up over the game: the touch pad is hidden (a hidden view drops its tracked touches, none stays pressed under
+    /// the overlay) and comes back as it was. Nothing else is paused.
+    func setGuideUp(_ up: Bool) {
+        pad?.isHidden = up
+        guideUp = up
+    }
+    private var guideUp = false
+
+    /// `-debugPlayer`: no game, a test picture and (with `-debugTV`) a button that plays the external display.
+    static let debugPlayer = ProcessInfo.processInfo.arguments.contains("-debugPlayer")
+
+    // MARK: Lifecycle
+
+    override func loadView() {
+        let root = UIView()
+        root.backgroundColor = .black
+        root.clipsToBounds = true
+        game.frame = root.bounds
+        root.addSubview(game)
+        view = root
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        Self.current = self
+        // the game runs in this process: the library's decoded covers give their memory back to it
+        CoverImageCache.removeAll()
+        let nc = NotificationCenter.default
+        // the gear's « Quit game » (load/front_pad.m dm_game_menu posts it)
+        observers.append(nc.addObserver(forName: Notification.Name("GameAppQuitRequested"), object: nil, queue: .main) { [weak self] _ in self?.askToQuit() })
+        // a new picture shape (front_picture_shape)
+        observers.append(nc.addObserver(forName: Notification.Name("DmFrontPictureShape"), object: nil, queue: .main) { [weak self] _ in
+            self?.view.setNeedsLayout(); self?.tvView?.setNeedsLayout()
+        })
+        // a hardware controller coming or going changes what the phone shows while the picture is on a TV
+        observers.append(nc.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] _ in self?.updateTvCover() })
+        observers.append(nc.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in self?.updateTvCover() })
+        // the system may reset the audio session after an interruption: set again when the app becomes active
+        observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in GameAudioSession.configure() })
+        observers.append(nc.addObserver(forName: .hyperCoreCounterModeChanged, object: nil, queue: .main) { [weak self] _ in self?.hideNativeFpsLabel() })
+        observers.append(nc.addObserver(forName: .coolBoostStateChanged, object: nil, queue: .main) { [weak self] note in
+            guard let self, let info = note.userInfo else { return }
+            if let fpsCap = info["fpsCap"] as? Int {
+                self.game.preferredFramesPerSecond = fpsCap
+            }
+            if let padAlpha = info["padAlpha"] as? CGFloat {
+                UIView.animate(withDuration: 0.35) {
+                    self.pad?.alpha = padAlpha
+                }
+            }
+        })
+        if Self.debugPlayer { startDebug() } else { lifecycle = GameLifecycle() }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if Self.debugPlayer, ProcessInfo.processInfo.arguments.contains("-debugTV"), let phone = view.window?.windowScene {
+            ExternalDisplay.shared.useDebugDisplay(phone)   // the phone's own scene plays the external display
+        }
+        ExternalDisplay.shared.begin(self, wantsTV: ExternalDisplay.playerWantsTV(gameID: gameID))
+        lifecycle?.gameShown()
+        tryMakePad()
+        if pad == nil, !padRefused, padTimer == nil {
+            padTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tryMakePad() }
+        }
+    }
+
+    func teardown() {
+        guard !tornDown else { return }
+        tornDown = true
+        if Self.current === self { Self.current = nil }
+        lifecycle?.stop(); lifecycle = nil
+        ExternalDisplay.shared.end(self)
+        padTimer?.invalidate(); padTimer = nil
+        telemetryTimer?.invalidate(); telemetryTimer = nil
+        painter?.stop(); painter = nil
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        observers.removeAll()
+        model?.padUp = false
+        model?.onDisplay = false
+    }
+
+    deinit { padTimer?.invalidate(); telemetryTimer?.invalidate() }
+
+    // MARK: The touch gamepad
+
+    private func tryMakePad() {
+        if onDisplay, !syncedTVToHost,
+           "dm_front_set_layer".withCString({ ibuilder_host_symbol($0) }) != nil {
+            ExternalDisplay.shared.syncHostAttachment()
+            syncedTVToHost = true
+        }
+        if pad != nil || padRefused { padTimer?.invalidate(); padTimer = nil; return }
+        if onDisplay { updateTvCover() }   // the menu button needs the host, which the boot loads a moment after the window
+        let b = view.bounds
+        var why: Int32 = 0
+        guard let raw = gameapp_pad_create(Double(b.width), Double(b.height), &why) else {
+            if why == 2 {
+                if onDisplay, !syncedTVToHost {
+                    ExternalDisplay.shared.syncHostAttachment()
+                    syncedTVToHost = true
+                }
+                padRefused = true; padTimer?.invalidate(); padTimer = nil; RunJournal.app("manette tactile : cet hôte n'en a pas")
+            }
+            return   // 1: the boot has not dlopen'd the framework yet; the timer asks again
+        }
+        if onDisplay, !syncedTVToHost {
+            ExternalDisplay.shared.syncHostAttachment()
+            syncedTVToHost = true
+        }
+        padTimer?.invalidate(); padTimer = nil
+        let pad = Unmanaged<UIView>.fromOpaque(raw).takeRetainedValue()
+        self.pad = pad
+        pad.isHidden = guideUp
+        if game.superview == view {
+            view.insertSubview(pad, aboveSubview: game)
+        } else {
+            view.insertSubview(pad, at: 0)
+        }   // the picture may be on a TV
+        if let toggleButton { view.bringSubviewToFront(toggleButton) }
+        model?.padUp = true
+        hideNativeFpsLabel()
+        updateTvCover()
+        view.setNeedsLayout()
+    }
+
+    /// SwiftUI's Overlay C renders the unified `Off | FPS | HUD` counter, so hide the host's legacy UILabel("fps") subview.
+    private func hideNativeFpsLabel() {
+        pad?.subviews.first { $0.accessibilityIdentifier == "fps" }?.isHidden = true
+    }
+
+    // MARK: Layout
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let b = view.bounds
+        if onDisplay {
+            // the picture is on the display: the pad takes the whole phone screen (load/front_tv.m, the engine's onTV layout)
+            if let pad { _ = gameapp_pad_layout_tv(Unmanaged.passUnretained(pad).toOpaque(), Double(b.width), Double(b.height)) }
+            tvCover?.frame = b
+            return
+        }
+        // fill done by the app when the engine lacks dm_front_set_picture_fit: a 16:9 layer covering the screen, its edges cropped
+        // (the engine centres its 16:9 picture in whatever drawable it gets); otherwise the full screen, as before
+        view.clipsToBounds = true
+        game.frame = PictureFitFallback.frame(in: b, fill: InGameLiveBridge.appDoesPictureFill(gameID: gameID))
+        if let pad {
+            let i = view.safeAreaInsets
+            var rect = [Double](repeating: 0, count: 4)
+            // the host lays its controls out for this window and the safe area; the picture's rectangle it answers is not used
+            // here: the engine's present (or MetalFX's A1 pillarbox) already centres the 16:9 image inside the full-screen drawable
+            if gameapp_pad_layout(Unmanaged.passUnretained(pad).toOpaque(), Double(b.width), Double(b.height),
+                                  Double(i.top), Double(i.left), Double(i.bottom), Double(i.right), &rect) != 0, pad.frame.isEmpty {
+                pad.frame = b
+            }
+            hideNativeFpsLabel()
+        }
+        if let toggleButton { toggleButton.frame = CGRect(x: 16 + view.safeAreaInsets.left, y: b.height - 60 - view.safeAreaInsets.bottom, width: 170, height: 36) }
+    }
+
+    // MARK: The picture on an external display (External/ExternalDisplay.swift)
+
+    private var tvView: UIView? { onDisplay ? game.superview : nil }
+
+    /// The picture's view goes to the display's window; this screen becomes the controller.
+    func movePictureTo(_ host: UIView, maxPixels: CGFloat) {
+        onDisplay = true
+        model?.onDisplay = true
+        game.maxPixelWidth = maxPixels
+        game.removeFromSuperview()
+        host.addSubview(game)
+        host.setNeedsLayout()
+        updateTvCover()
+        view.setNeedsLayout()
+    }
+
+    /// The display is gone: the picture returns under the pad.
+    func movePictureBack() {
+        guard onDisplay else { return }
+        onDisplay = false
+        syncedTVToHost = false
+        model?.onDisplay = false
+        game.maxPixelWidth = 0
+        game.removeFromSuperview()
+        view.insertSubview(game, at: 0)
+        tvCover?.removeFromSuperview()
+        if let scale = view.window?.screen.scale { game.layer.contentsScale = scale }
+        view.setNeedsLayout()
+    }
+
+    /// The picture's rectangle in the display's window: the engine's own layout for its size (the picture's shape, « Remplie »
+    /// included), or 16:9 fitted before the host is loaded.
+    func layoutPictureOnDisplay(_ b: CGRect) {
+        var rect = [Double](repeating: 0, count: 4)
+        if gameapp_pad_layout(nil, Double(b.width), Double(b.height), 0, 0, 0, 0, &rect) != 0, rect[2] > 0, rect[3] > 0 {
+            game.frame = CGRect(x: rect[0], y: rect[1], width: rect[2], height: rect[3])
+            return
+        }
+        let w = min(b.width, b.height * 16 / 9), h = w * 9 / 16
+        game.frame = CGRect(x: (b.width - w) / 2, y: (b.height - h) / 2, width: w, height: h)
+    }
+
+    private static func hardwareController() -> Bool {
+        GCController.controllers().contains { $0.extendedGamepad != nil }
+    }
+
+    /// « Le jeu s'affiche sur la TV » over the pad while a hardware controller plays (the engine's pad hides its controls AND its
+    /// gear then, in this layout) or before the pad exists; the button on it is the host's own in-game menu.
+    private func updateTvCover() {
+        let show = onDisplay && (Self.hardwareController() || pad == nil)
+        guard show else {
+            tvCover?.removeFromSuperview()
+            telemetryTimer?.invalidate(); telemetryTimer = nil
+            return
+        }
+        if tvCover == nil { makeTvCover() }
+        refreshTvTelemetry()
+        if telemetryTimer == nil {
+            telemetryTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refreshTvTelemetry() }
+        }
+        if tvMenu?.menu == nil, let raw = gameapp_game_menu() {   // nil until the host is loaded: asked again at the next update
+            tvMenu?.menu = Unmanaged<UIMenu>.fromOpaque(raw).takeRetainedValue()
+        }
+        tvMenu?.isHidden = tvMenu?.menu == nil
+        tvCover?.frame = view.bounds
+        if let cover = tvCover, cover.superview !== view { view.addSubview(cover) }
+        if let toggleButton { view.bringSubviewToFront(toggleButton) }
+    }
+
+    /// The line under « Le jeu s'affiche sur la TV »: what the pad is doing and, once the meter has frames, its figures.
+    private func refreshTvTelemetry() {
+        let base = pad == nil ? String(localized: "Le jeu démarre.") : String(localized: "Ta manette est branchée. L'engrenage ouvre le menu du jeu.")
+        let perf = PerfMeter.shared
+        tvSub?.text = perf.count > 0 ? "\(base)\n\(perf.hudLine)" : base
+    }
+
+    /// A short message at the bottom of the cover (the snapshot's answer), gone after a few seconds.
+    private func showTvToast(_ text: String, ok: Bool) {
+        guard let cover = tvCover else { return }
+        tvToast?.removeFromSuperview()
+        let label = UILabel()
+        label.text = "  \(text)  "
+        label.font = .systemFont(ofSize: 14, weight: .semibold)
+        label.textColor = ok ? UIColor(red: 0.435, green: 0.78, blue: 0.51, alpha: 1) : UIColor(red: 0.925, green: 0.42, blue: 0.4, alpha: 1)
+        label.backgroundColor = UIColor.black.withAlphaComponent(0.6)
+        label.layer.cornerRadius = 14
+        label.layer.masksToBounds = true
+        label.numberOfLines = 0
+        label.textAlignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        cover.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: cover.centerXAnchor),
+            label.bottomAnchor.constraint(equalTo: cover.safeAreaLayoutGuide.bottomAnchor, constant: -24),
+            label.leadingAnchor.constraint(greaterThanOrEqualTo: cover.leadingAnchor, constant: 24),
+        ])
+        tvToast = label
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self, weak label] in
+            guard let label, self?.tvToast === label else { return }
+            label.removeFromSuperview()
+            self?.tvToast = nil
+        }
+    }
+
+    /// « Snapshot » during a game: a clone of the live save made off the main thread (`LiveSaveCopy`), with thumbnail, and its answer on the cover.
+    private func takeSnapshot() {
+        guard let gid = gameID, !gid.isEmpty, !snapshotBusy else { return }
+        snapshotBusy = true
+        let thumbData = capturePicture().flatMap { LiveSaveCopy.encodeThumbnail($0) }
+        Task.detached(priority: .utility) { [weak self] in
+            let r = LiveSaveCopy.snapshot(titleID: gid, thumbnailJPEG: thumbData)
+            await self?.snapshotDone(r.message, ok: r.ok)
+        }
+    }
+
+    @MainActor private func snapshotDone(_ message: String, ok: Bool) {
+        snapshotBusy = false
+        showTvToast(message, ok: ok)
+    }
+
+    private func makeTvCover() {
+        let cover = UIView()
+        cover.backgroundColor = UIColor(red: 0.055, green: 0.055, blue: 0.07, alpha: 1)   // Theme.ground
+        cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        cover.accessibilityIdentifier = "tv-cover"
+        let icon = UIImageView(image: UIImage(systemName: "tv"))
+        icon.tintColor = UIColor.white.withAlphaComponent(0.55)
+        icon.contentMode = .scaleAspectFit
+        let title = UILabel()
+        title.text = String(localized: "Le jeu s'affiche sur la TV")
+        title.textColor = UIColor(red: 0.945, green: 0.925, blue: 0.89, alpha: 1)   // Theme.text
+        title.font = .boldSystemFont(ofSize: 24)
+        title.textAlignment = .center
+        title.numberOfLines = 0
+        let sub = UILabel()
+        sub.textColor = UIColor.white.withAlphaComponent(0.62)
+        sub.font = .systemFont(ofSize: 15)
+        sub.textAlignment = .center
+        sub.numberOfLines = 0
+        let stack = UIStackView(arrangedSubviews: [icon, title, sub])
+        stack.axis = .vertical
+        stack.spacing = 10
+        stack.alignment = .center
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        cover.addSubview(stack)
+        let menu = UIButton(type: .system)
+        menu.setImage(UIImage(systemName: "gearshape.fill"), for: .normal)
+        menu.tintColor = .white
+        menu.backgroundColor = UIColor.white.withAlphaComponent(0.14)
+        menu.layer.cornerRadius = 22
+        menu.showsMenuAsPrimaryAction = true
+        menu.accessibilityIdentifier = "tv-menu"
+        menu.accessibilityLabel = String(localized: "Menu du jeu")
+        menu.translatesAutoresizingMaskIntoConstraints = false
+        cover.addSubview(menu)
+        var snapConfig = UIButton.Configuration.plain()
+        snapConfig.title = String(localized: "Copier la sauvegarde")
+        snapConfig.baseForegroundColor = .white
+        snapConfig.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
+        snapConfig.background.backgroundColor = UIColor.white.withAlphaComponent(0.14)
+        snapConfig.background.cornerRadius = 16
+        snapConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+            var a = attrs
+            a.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
+            return a
+        }
+        let snapBtn = UIButton(configuration: snapConfig)
+        snapBtn.accessibilityIdentifier = "tv-snapshot"
+        snapBtn.translatesAutoresizingMaskIntoConstraints = false
+        snapBtn.addAction(UIAction { [weak self] _ in self?.takeSnapshot() }, for: .touchUpInside)
+        cover.addSubview(snapBtn)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: cover.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: cover.centerYAnchor, constant: -70),   // above the boot panel, which sits low while the picture is on the TV
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: cover.leadingAnchor, constant: 24),
+            icon.heightAnchor.constraint(equalToConstant: 56),
+            menu.topAnchor.constraint(equalTo: cover.safeAreaLayoutGuide.topAnchor, constant: 12),
+            menu.centerXAnchor.constraint(equalTo: cover.centerXAnchor),
+            menu.widthAnchor.constraint(equalToConstant: 44),
+            menu.heightAnchor.constraint(equalToConstant: 44),
+            snapBtn.topAnchor.constraint(equalTo: cover.safeAreaLayoutGuide.topAnchor, constant: 16),
+            snapBtn.trailingAnchor.constraint(equalTo: cover.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+        ])
+        tvCover = cover; tvMenu = menu; tvSub = sub
+    }
+
+    // MARK: Quit
+
+    private func askToQuit() {
+        guard presentedViewController == nil else { return }
+        let alert = UIAlertController(title: Engine.quitAlertTitle, message: Engine.quitAlertMessage, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: String(localized: "Quitter"), style: .destructive) { [weak self] _ in self?.onQuit() })
+        alert.addAction(UIAlertAction(title: String(localized: "Continuer à jouer"), style: .cancel))
+        present(alert, animated: true)
+    }
+
+    // MARK: Debug stand-in (no game)
+
+    private func startDebug() {
+        painter = DebugPainter(layer: game.layer as! CAMetalLayer)
+        painter?.start()
+        if ProcessInfo.processInfo.arguments.contains("-debugTV") {
+            let b = UIButton(type: .system)
+            b.setTitle("debug : basculer la TV", for: .normal)
+            b.backgroundColor = UIColor.white.withAlphaComponent(0.85)
+            b.layer.cornerRadius = 10
+            b.accessibilityIdentifier = "debug-toggle-tv"
+            b.addAction(UIAction { [weak self] _ in
+                guard let self else { return }
+                ExternalDisplay.shared.debugToggle()
+                if let b = self.toggleButton { self.view.bringSubviewToFront(b) }
+            }, for: .touchUpInside)
+            view.addSubview(b)
+            toggleButton = b
+        }
+    }
+
+    var drawableInfoForDebug: String {
+        let l = game.layer as? CAMetalLayer
+        let s = l?.drawableSize ?? .zero
+        let screen = game.window?.screen.bounds.size ?? .zero
+        return "drawable \(Int(s.width))x\(Int(s.height)) contentsScale \(l?.contentsScale ?? 0) sur \(Int(screen.width))x\(Int(screen.height)) pt · image sur l'écran externe : \(onDisplay)"
+    }
+}
+
+/// The game window's test picture when there is no game: the layer cleared to a colour that moves with time, so a frozen
+/// present shows, and the drawable's size written to `Documents/debug-external.log` once a second.
+@MainActor
+private final class DebugPainter {
+    private let layer: CAMetalLayer
+    private let queue: MTLCommandQueue?
+    private var link: CADisplayLink?
+    private var frame = 0
+    private let logURL = Engine.documents.appendingPathComponent("debug-external.log")
+
+    init(layer: CAMetalLayer) {
+        self.layer = layer
+        layer.device = MTLCreateSystemDefaultDevice()
+        queue = layer.device?.makeCommandQueue()
+        try? "".write(to: logURL, atomically: true, encoding: .utf8)
+    }
+
+    func start() {
+        let l = CADisplayLink(target: self, selector: #selector(tick))
+        l.preferredFramesPerSecond = 30
+        l.add(to: .main, forMode: .common)
+        link = l
+    }
+
+    func stop() { link?.invalidate(); link = nil }
+
+    @objc private func tick() {
+        frame += 1
+        let size = layer.drawableSize
+        guard size.width >= 1, size.height >= 1, let queue, let drawable = layer.nextDrawable() else { return }
+        let t = Double(frame) / 60
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = drawable.texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.15 + 0.1 * sin(t), green: 0.35, blue: 0.55 + 0.2 * cos(t), alpha: 1)
+        guard let cb = queue.makeCommandBuffer(), let enc = cb.makeRenderCommandEncoder(descriptor: pass) else { return }
+        enc.endEncoding()
+        cb.present(drawable)
+        cb.commit()
+        if frame % 30 == 0 {
+            let line = "drawable \(Int(size.width))x\(Int(size.height)) contentsScale \(layer.contentsScale) · image sur l'écran externe : \(ExternalDisplay.shared.onDisplay)\n"
+            if let h = try? FileHandle(forWritingTo: logURL) { _ = try? h.seekToEnd(); try? h.write(contentsOf: Data(line.utf8)); try? h.close() }
+        }
+    }
+}

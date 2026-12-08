@@ -304,13 +304,19 @@ pub struct Footer {
     pub frozen: bool,
 }
 
+const LEGACY_FOOTER: [u32; 3] = [4, 5, 6];
+const LEGACY: [u32; 5] = [4, 5, 6, 8, 9];
+const LSLG_MIN_SIZE: usize = 8 + 0x708;
+
 /// `footer(f)`
 pub fn footer(src: &dyn Source) -> UeRes<Footer> {
     let (back, ver) = magic_back(src)?;
-    if ([4, 11, 12].contains(&ver) && (ver == 4) != (back == 0x2c))
-        || (ver == 8 && back == 0x2c)
-        || ((ver == 9) != (back == 0xcd))
-    {
+    if !LEGACY.contains(&ver) && ver != 11 && ver != 12 {
+        return val(format!(
+            "pak version {ver}, only 4, 5, 6, 8, 9, 11 and 12 are read"
+        ));
+    }
+    if (LEGACY_FOOTER.contains(&ver) != (back == 0x2c)) || ((ver == 9) != (back == 0xcd)) {
         return val(format!(
             "a version {ver} pak footer with its magic {back:#x} bytes from the end, where that version has none"
         ));
@@ -321,17 +327,13 @@ pub fn footer(src: &dyn Source) -> UeRes<Footer> {
             .map_err(|e| UeErr::Value(format!("OSError: {e}")))
     };
     let (enc, ioff, isz, methods, frozen);
-    if ver == 4 {
+    if LEGACY_FOOTER.contains(&ver) {
         let ft = rd(size - 0x2d, 0x2d)?;
         ioff = u64::from_le_bytes(ft[9..17].try_into().unwrap());
         isz = u64::from_le_bytes(ft[17..25].try_into().unwrap());
         enc = ft[0];
         methods = (1..8).map(|i| legacy_method(i as i64)).collect::<Vec<_>>();
         frozen = false;
-    } else if ![8, 9, 11, 12].contains(&ver) {
-        return val(format!(
-            "pak version {ver}, only 4, 8, 9, 11 and 12 are read"
-        ));
     } else {
         let n = (back + 21) as usize;
         let ft = rd(size - back - 21, n)?;
@@ -390,6 +392,7 @@ pub struct PakEntry {
     pub raw: i128,
     pub method: String,
     pub encrypted: bool,
+    pub deleted: bool,
     pub block_size: i128,
     /// (start from the entry's offset, stored length)
     pub blocks: Vec<(i128, i128)>,
@@ -547,6 +550,7 @@ fn frozen_pak_index(
                     String::new()
                 },
                 encrypted: flags & 1 != 0,
+                deleted: false,
                 block_size: bsz,
                 blocks,
             },
@@ -577,6 +581,116 @@ fn frozen_pak_index(
         }
     }
     Ok((mount, files))
+}
+
+/// `pak6_entries(r, count, data_end, compact)`: version 6's standard FPakEntry or Borderlands 3's compact layout.
+fn pak6_entries(
+    r: &mut R<'_>,
+    count: i32,
+    data_end: i128,
+    compact: bool,
+) -> UeRes<(i128, BTreeMap<String, PakEntry>)> {
+    let stored_header: i128 = if compact { 18 } else { 53 };
+    let rem = r.len() - r.pos();
+    if count < 0 || (count as i128) > rem / (5 + stored_header) {
+        return val("invalid version 6 entry count");
+    }
+    let mut files = BTreeMap::new();
+    for _ in 0..count {
+        let name = r.fstr()?;
+        let (off, size, raw, method): (i128, i128, i128, i64) = if compact {
+            r.need(17)?;
+            (
+                r.i64()? as i128,
+                r.u32()? as i128,
+                r.u32()? as i128,
+                r.u8()? as i64,
+            )
+        } else {
+            r.need(28)?;
+            let o = r.i64()? as i128;
+            let s = r.i64()? as i128;
+            let rw = r.i64()? as i128;
+            let m = r.i32()? as i64;
+            r.raw(20)?;
+            (o, s, rw, m)
+        };
+        if name.is_empty()
+            || name.contains('\0')
+            || size < 0
+            || raw < 0
+            || !(0..=7).contains(&method)
+        {
+            return val("invalid version 6 entry name, size or method");
+        }
+        let n = if method != 0 { r.count()? } else { 0 };
+        if n < 0 || (n as i128) > (r.len() - r.pos()) / 16 {
+            return val("invalid version 6 block count");
+        }
+        let mut bounds = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            r.need(16)?;
+            bounds.push((r.i64()? as i128, r.i64()? as i128));
+        }
+        let flags = r.u8()?;
+        let block_size: i128 = if compact { 65536 } else { r.u32()? as i128 };
+        if flags & !3 != 0 {
+            return val("unknown version 6 entry flags");
+        }
+        let encrypted = flags & 1 != 0;
+        let deleted = flags & 2 != 0;
+        let header = stored_header + if method != 0 { 4 + 16 * n as i128 } else { 0 };
+        if !deleted {
+            let padded = if encrypted { (size + 15) & !15 } else { size };
+            if off < 0 || off + header + padded > data_end {
+                return val("version 6 file data out of range");
+            }
+            if method != 0 {
+                if block_size == 0 || n as i128 != (raw + block_size - 1) / block_size {
+                    return val("version 6 blocks do not cover the raw size");
+                }
+                let mut end = header;
+                for &(a, b) in &bounds {
+                    let next_end = if encrypted {
+                        a + ((b - a + 15) & !15)
+                    } else {
+                        b
+                    };
+                    if !(end <= a && a < b && b <= next_end && next_end <= header + padded) {
+                        return val("version 6 compressed block out of range");
+                    }
+                    end = next_end;
+                }
+            }
+        }
+        let blocks: Vec<(i128, i128)> = bounds.into_iter().map(|(a, b)| (a, b - a)).collect();
+        files.insert(
+            name,
+            PakEntry {
+                off,
+                size,
+                raw,
+                method: if method != 0 {
+                    legacy_method(method)
+                } else {
+                    String::new()
+                },
+                encrypted,
+                deleted,
+                block_size,
+                blocks,
+            },
+        );
+    }
+    let pos = r.pos() as usize;
+    let b = r.bytes();
+    let padding = &b[pos..];
+    if padding.len() > 15
+        || (padding.iter().any(|&x| x != 0) && padding != &b[..padding.len().min(b.len())])
+    {
+        return val("unconsumed version 6 index bytes");
+    }
+    Ok((stored_header, files))
 }
 
 impl<'s> Pak<'s> {
@@ -617,7 +731,26 @@ impl<'s> Pak<'s> {
         let mut r = R::new(&idx, 0, what);
         pak.mount = r.fstr()?;
         let count = r.i32()?;
-        if [4, 8, 9].contains(&ft.version) {
+        if ft.version == 6 {
+            let start = r.pos();
+            let mut errors = Vec::new();
+            for compact in [false, true] {
+                r.seek(start);
+                match pak6_entries(&mut r, count, ft.ioff as i128, compact) {
+                    Ok((sh, files)) => {
+                        pak.stored_header = sh;
+                        pak.files = Files::Legacy(files);
+                        return Ok(pak);
+                    }
+                    Err(e) => errors.push(e.text().to_string()),
+                }
+            }
+            return val(format!(
+                "{path}: neither version 6 index layout is valid: {}",
+                errors.join("; ")
+            ));
+        }
+        if LEGACY.contains(&ft.version) {
             let mut files = BTreeMap::new();
             for _ in 0..count.max(0) {
                 let name = r.fstr()?;
@@ -670,6 +803,7 @@ impl<'s> Pak<'s> {
                         size,
                         method,
                         encrypted: e != 0,
+                        deleted: false,
                         block_size: bsz as i128,
                         blocks: if blocks.is_empty() {
                             vec![(head, size)]
@@ -803,6 +937,7 @@ impl<'s> Pak<'s> {
                 String::new()
             },
             encrypted: enc_ != 0,
+            deleted: false,
             block_size: bsz,
             blocks,
         })
@@ -823,25 +958,37 @@ impl<'s> Pak<'s> {
         }
     }
 
-    /// `read(path, decode=oodle)` (`oodle` = true: a method this port has no decoder for is the Python's red text with no Mac host; false: `decode=None`, its ValueError)
-    pub fn read(&self, name: &str, zstd: &dyn Zstd, oodle: bool) -> UeRes<Vec<u8>> {
+    /// `read(path, decode=oodle)`: when `oodle` is `Some`, decodes Oodle/LZ5 blocks with it; otherwise `oodle_red = true` returns `OODLE_RED`, `false` returns `ValueError`.
+    pub fn read(
+        &self,
+        name: &str,
+        zstd: &dyn Zstd,
+        oodle: Option<&dyn crate::oodle::OodleDecoder>,
+        oodle_red: bool,
+    ) -> UeRes<Vec<u8>> {
         let e = self.entry(name)?;
+        if e.deleted {
+            return val(format!("{}: {name} is a deleted pak entry", self.path));
+        }
         if e.method.is_empty() {
             return self.read_at(e.off + self.stored_header, e.size, e.encrypted);
         }
         #[derive(PartialEq)]
         enum M {
             Zlib,
+            Gzip,
             Zstd,
             Lz4,
             Other,
         }
         let m = match e.method.as_str() {
             "Zlib" => M::Zlib,
+            // a standard stream, not the game's: it went to the Oodle decoder (no decoder: the Oodle red line) and could not decode
+            "Gzip" => M::Gzip,
             "Zstd" => M::Zstd,
             "LZ4" => M::Lz4,
             _ => {
-                if !oodle {
+                if oodle.is_none() && !oodle_red {
                     return val(format!("{name} is {}-compressed in the pak", e.method));
                 }
                 M::Other
@@ -880,6 +1027,7 @@ impl<'s> Pak<'s> {
             };
             let d = match m {
                 M::Zlib => zlib_block(&b, k).map_err(bad)?,
+                M::Gzip => gzip_block(&b, k).map_err(bad)?,
                 M::Zstd => zstd_block(zstd, &b, k).map_err(bad)?,
                 M::Lz4 => {
                     if k > 255 * b.len() as i128 {
@@ -891,7 +1039,10 @@ impl<'s> Pak<'s> {
                     }
                     lz4_block(&b, k as usize).map_err(bad)?
                 }
-                M::Other => return Err(UeErr::Red(OODLE_RED.into())),
+                M::Other => match oodle {
+                    Some(dec) => dec.decode(&b, k as usize, false).map_err(bad)?,
+                    None => return Err(UeErr::Red(OODLE_RED.into())),
+                },
             };
             if d.len() as i128 != k {
                 return val(format!(
@@ -924,6 +1075,18 @@ impl<'s> Pak<'s> {
 }
 
 /// `zlib_block(b, k)`: a Zlib block of k raw bytes, inflated no further than k; `Err` = the `zlib.error` text
+/// A Gzip block of `k` raw bytes (legacy compression flag 2), bounded like [`zlib_block`]: more than `k` bytes is an error, not a longer buffer.
+pub fn gzip_block(b: &[u8], k: i128) -> Result<Vec<u8>, String> {
+    if k < 0 || k > inflate::MAX_DECODED as i128 {
+        return Err(inflate::cap_error(inflate::MAX_DECODED));
+    }
+    let out = inflate::gunzip(b, k as usize)?;
+    if out.len() as i128 > k {
+        return Err(format!("the stream holds more than its {k} raw bytes"));
+    }
+    Ok(out)
+}
+
 pub fn zlib_block(b: &[u8], k: i128) -> Result<Vec<u8>, String> {
     let lim = k.max(1) as usize;
     if lim > inflate::MAX_DECODED {
@@ -989,13 +1152,16 @@ pub fn pak_shader_sources(
     beside: &dyn Fn() -> bool,
 ) -> UeRes<(bool, bool)> {
     let ft = footer(src)?;
-    if ft.version == 9 || (ft.version == 8 && ft.methods.len() == 4) {
+    // versions 5, 6, 8 and 9 can supply both sources
+    if [5, 6, 8, 9].contains(&ft.version) {
         if ft.encrypted && key.is_none() {
             return Ok((false, true));
         }
         let pak = Pak::open(path, src, key)?;
         let names = pak.names();
-        let archives = names.iter().any(|n| n.ends_with(".ushaderbytecode"));
+        let archives = names
+            .iter()
+            .any(|n| n.ends_with(".ushaderbytecode") && pak.entry(n).is_ok_and(|e| !e.deleted));
         let members = names.iter().any(|n| {
             n.ends_with(".uexp")
                 || n.rsplit('/')
@@ -1005,7 +1171,7 @@ pub fn pak_shader_sources(
         });
         return Ok((members || beside(), archives));
     }
-    if [4, 8, 9].contains(&ft.version) {
+    if LEGACY.contains(&ft.version) {
         return Ok((true, false));
     }
     if ft.encrypted && key.is_none() {
@@ -1038,9 +1204,22 @@ pub fn pak_shader_sources(
     r.need(16)?;
     let (doff, dsz) = (r.u64()?, r.u64()?);
     let d = at(doff as i128, dsz as i128)?;
-    let inline = !contains(&d, b".ushaderbytecode\0")
-        && (contains(&d, b".uexp\0") || (contains(&d, b"GlobalShaderCache-") && beside()));
-    Ok((inline, !inline))
+    // 2b67b381: each marker in ASCII or UTF-16LE; the first that is there decides, a directory with none supplies neither source
+    let indexed = |m: &str| {
+        let wide: Vec<u8> = m.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        contains(&d, m.as_bytes()) || contains(&d, &wide)
+    };
+    if indexed(".ushaderbytecode\0") {
+        return Ok((false, true));
+    }
+    if indexed(".uexp\0") {
+        return Ok((true, false));
+    }
+    if indexed("GlobalShaderCache-") {
+        let inline = beside();
+        return Ok((inline, !inline));
+    }
+    Ok((false, false))
 }
 
 // ---- the AES key in main ------------------------------------------------------------------------------------------------------------------
@@ -1299,7 +1478,7 @@ pub fn label_of(mount: &str, name: &str) -> String {
 /// The planned jobs, and the `(root, rel)` of the paks and containers they take out of the plain list
 pub type Planned = (Vec<UeJob>, HashSet<(usize, String)>);
 /// `(root, folder, normpath(mount + name))` -> `(pak, name, raw size)`: one file of the merged view
-type ViewItem = ((usize, String, String), (usize, String, i128));
+type ViewOp = ((usize, String, String), Option<(usize, String, i128)>);
 /// One decoded archive by file name: its shaders `(frequency, bytes)`
 pub type NamedArchive = (String, Vec<(u8, Vec<u8>)>);
 /// A container beside an inline pak: its `.utoc`, path, key and `.ucas` partitions
@@ -1463,7 +1642,7 @@ pub fn legacy_jobs(
                 continue;
             }
         };
-        let got = (|| -> UeRes<(Option<[u8; 32]>, Vec<ViewItem>)> {
+        let got = (|| -> UeRes<(Option<[u8; 32]>, Vec<ViewOp>)> {
             let k = keys.key(path, &src)?;
             let pk = Pak::open(path, &src, k)?;
             let mut v = Vec::new();
@@ -1471,22 +1650,33 @@ pub fn legacy_jobs(
                 if *archives && name.ends_with(".ushaderbytecode") {
                     continue;
                 }
-                let raw = pk.entry(&name)?.raw;
-                v.push((
-                    (
-                        f.root,
-                        dir_of(&f.rel).to_string(),
-                        normpath(&format!("{}{name}", pk.mount)),
-                    ),
-                    (pi, name, raw),
-                ));
+                let e = pk.entry(&name)?;
+                let id = (
+                    f.root,
+                    dir_of(&f.rel).to_string(),
+                    normpath(&format!("{}{name}", pk.mount)),
+                );
+                if e.deleted {
+                    v.push((id, None));
+                } else {
+                    v.push((id, Some((pi, name, e.raw))));
+                }
             }
             Ok((k, v))
         })();
         match got {
             Ok((k, v)) => {
                 pak_keys.insert(pi, k);
-                view.extend(v);
+                for (id, item) in v {
+                    match item {
+                        Some(val) => {
+                            view.insert(id, val);
+                        }
+                        None => {
+                            view.remove(&id);
+                        }
+                    }
+                }
             }
             Err(e) => log(&format!(
                 "[RED] /{}: the pak cannot be read ({}); its shaders are left out",
@@ -1618,7 +1808,7 @@ pub fn legacy_shaders(
                 let pk = &pk;
                 items.push((
                     format!("/{}#{}", job.file.rel, label_of(&pk.mount, name)),
-                    Box::new(move || pk.read(name, cx.zstd, true)),
+                    Box::new(move || pk.read(name, cx.zstd, cx.oodle, true)),
                 ));
             }
         }
@@ -1635,7 +1825,7 @@ pub fn legacy_shaders(
                     .unwrap_or_else(|| crate::uestore::hex8(&toc.ids[i]));
                 items.push((
                     format!("/{}#{name}", job.file.rel),
-                    Box::new(move || toc.read(i, &|| UeErr::Red(OODLE_RED.into()))),
+                    Box::new(move || toc.read(i, &|| UeErr::Red(OODLE_RED.into()), cx.oodle)),
                 ));
             }
         }
@@ -1645,7 +1835,7 @@ pub fn legacy_shaders(
         let r = (|| -> UeRes<()> {
             let d = read()?;
             let mut found = Vec::new();
-            inline_shaders(&d, &label, &mut found)?;
+            inline_shaders(&d, &label, &mut found, cx.oodle)?;
             out.extend(found);
             Ok(())
         })();
@@ -1800,26 +1990,49 @@ fn shader_map_entries(
 
 /// `ue_inline_shaders(d, label, out)`: the shader records a cooked package or global shader cache keeps inline: zlib streams with their length in front, stored LSLG records,
 /// LZ4 blocks of FShaderMapResourceCode, and tables of the shader map (whose Oodle streams need the game's decoder: with none, the Python's red text)
-pub fn inline_shaders(d: &[u8], label: &str, out: &mut Vec<Shader>) -> UeRes<()> {
-    let take = |s: &[u8], at: usize, out: &mut Vec<Shader>| -> UeRes<()> {
+pub fn inline_shaders(
+    d: &[u8],
+    label: &str,
+    out: &mut Vec<Shader>,
+    oodle: Option<&dyn crate::oodle::OodleDecoder>,
+) -> UeRes<()> {
+    // 2b67b381: a standalone GLSLC output in a pak (ACE COMBAT 7's trueSKY plugin)
+    if starts(d, &crate::ctl::GLSLC_MAGIC) && crate::glslc::glslc_layout(d, 0)?.0 == d.len() {
+        out.extend(crate::glslc::glslc_shaders_at(d, label, false, &[0])?);
+    }
+    let take = |s: &[u8], at: usize, out: &mut Vec<Shader>, probe: bool| -> UeRes<bool> {
         let Some((tag, ctl, code)) = lslg(s) else {
+            if probe {
+                return Ok(false);
+            }
             return Err(UeErr::Red(format!(
                 "{label}: the shader record at {at:#x} is not an LSLG record of the known layout"
             )));
         };
         let Some(st) = ue_tag(&tag) else {
+            if probe {
+                return Ok(false);
+            }
             return Err(UeErr::Red(format!(
                 "{label}: the shader record at {at:#x} has stage tag {tag}"
             )));
         };
-        if let Some(w) = check(st, ctl, code)? {
+        let why = if code.is_empty() {
+            Some("empty code area")
+        } else {
+            check(st, ctl, code)?
+        };
+        if let Some(w) = why {
+            if probe {
+                return Ok(false);
+            }
             return Err(UeErr::Red(format!(
                 "{label}: shader at {at:#x} ({}): {w}",
                 st.short()
             )));
         }
         out.push(Shader::new(format!("{label}#UE{at:x}"), st, ctl, code));
-        Ok(())
+        Ok(true)
     };
     let len_before = |i: usize| -> usize {
         if i >= 4 {
@@ -1846,14 +2059,13 @@ pub fn inline_shaders(d: &[u8], label: &str, out: &mut Vec<Shader>) -> UeRes<()>
             continue;
         };
         if s.eof && s.used == n && starts(&s.out, b"LSLG") {
-            take(&s.out, i, out)?;
+            take(&s.out, i, out, false)?;
         }
     }
     // stored records and LZ4 blocks
     for i in find_all(d, b"LSLG") {
         let n = len_before(i);
-        if 2 <= n && n <= d.len() - i && lslg(&d[i..i + n]).is_some() {
-            take(&d[i..i + n], i, out)?;
+        if 2 <= n && n <= d.len() - i && take(&d[i..i + n], i, out, true)? {
             continue;
         }
         let lo = (i as i64 - 6).max(4);
@@ -1882,7 +2094,7 @@ pub fn inline_shaders(d: &[u8], label: &str, out: &mut Vec<Shader>) -> UeRes<()>
                 continue;
             };
             if s.len() == raw && starts(&s, b"LSLG") {
-                take(&s, ju, out)?;
+                take(&s, ju, out, false)?;
                 break;
             }
         }
@@ -1891,14 +2103,21 @@ pub fn inline_shaders(d: &[u8], label: &str, out: &mut Vec<Shader>) -> UeRes<()>
     let mut first: HashMap<usize, Vec<u8>> = HashMap::new();
     let mut proved = |row: (usize, usize, u32, u8)| -> UeRes<bool> {
         let (at, n, raw, _) = row;
-        if n as u64 != raw as u64 {
-            return Err(UeErr::Red(OODLE_RED.into()));
-        }
-        let s = &d[at..at + n];
-        if lslg(s).is_none() && sage_record(s).is_none() {
+        let s = if n as u64 != raw as u64 {
+            let Some(dec) = oodle else {
+                return Err(UeErr::Red(OODLE_RED.into()));
+            };
+            let Some(dec_bytes) = dec.try_decode(&d[at..at + n], raw as usize, false) else {
+                return Ok(false);
+            };
+            dec_bytes
+        } else {
+            d[at..at + n].to_vec()
+        };
+        if lslg(&s).is_none() && sage_record(&s).is_none() {
             return Ok(false);
         }
-        first.insert(at, s.to_vec());
+        first.insert(at, s);
         Ok(true)
     };
     let rows = shader_map_entries(d, &mut proved)?;
@@ -1907,14 +2126,19 @@ pub fn inline_shaders(d: &[u8], label: &str, out: &mut Vec<Shader>) -> UeRes<()>
             Some(s) => s,
             None => {
                 if n as u64 != raw as u64 {
-                    return Err(UeErr::Red(OODLE_RED.into()));
+                    let Some(dec) = oodle else {
+                        return Err(UeErr::Red(OODLE_RED.into()));
+                    };
+                    dec.decode(&d[at..at + n], raw as usize, false)
+                        .map_err(|e| UeErr::Red(format!("{label}: Oodle at {at:#x}: {e}")))?
+                } else {
+                    d[at..at + n].to_vec()
                 }
-                d[at..at + n].to_vec()
             }
         };
         if starts(&s, b"LSLG") {
             if n as u64 != raw as u64 {
-                take(&s, at, out)?;
+                take(&s, at, out, false)?;
             }
             continue;
         }
@@ -1940,6 +2164,25 @@ pub fn inline_shaders(d: &[u8], label: &str, out: &mut Vec<Shader>) -> UeRes<()>
             ctl,
             code,
         ));
+    }
+    // UE4 also stores Oodle records in {u64 raw size, u32 stored size, code} frames (Borderlands 3).
+    if let Some(dec) = oodle {
+        for at in memchr::memchr_iter(0x8c, d) {
+            if at < 12 || !matches!(d.get(at + 1), Some(0x06 | 0x0a | 0x0b | 0x0c)) {
+                continue;
+            }
+            let raw = u64::from_le_bytes(d[at - 12..at - 4].try_into().unwrap());
+            let n = u32::from_le_bytes(d[at - 4..at].try_into().unwrap()) as u64;
+            if raw < LSLG_MIN_SIZE as u64
+                || !(8 <= n && n < raw && raw <= (1u64 << 26))
+                || n > (d.len() - at) as u64
+            {
+                continue;
+            }
+            if let Some(s) = dec.try_decode(&d[at..at + n as usize], raw as usize, false) {
+                let _ = take(&s, at, out, true)?;
+            }
+        }
     }
     Ok(())
 }
@@ -2033,7 +2276,11 @@ fn archive_v1(b: &[u8], what: &str) -> UeRes<Vec<(u8, Vec<u8>)>> {
 }
 
 /// The shaders of one archive file, decoded (what `uepak.job` + `finish` leave in `ue_shaders/<name>`): (frequency, bytes)
-pub fn decoded_shaders(b: &[u8], what: &str) -> Result<Vec<(u8, Vec<u8>)>, Failure> {
+pub fn decoded_shaders(
+    b: &[u8],
+    what: &str,
+    oodle: Option<&dyn crate::oodle::OodleDecoder>,
+) -> Result<Vec<(u8, Vec<u8>)>, Failure> {
     let ve = |e: UeErr| Failure::Red(format!("ValueError: {}", e.text()));
     if starts(b, &[1, 0, 0, 0]) {
         return archive_v1(b, what).map_err(ve);
@@ -2048,16 +2295,19 @@ pub fn decoded_shaders(b: &[u8], what: &str) -> Result<Vec<(u8, Vec<u8>)>, Failu
         let c = slice(off, size);
         let d = if size == raw {
             c.to_vec()
+        } else if let Some(d) = (raw as u64 <= 255 * c.len() as u64)
+            .then(|| lz4_block(c, raw as usize).ok())
+            .flatten()
+            .filter(|d| d.len() == raw as usize && starts(d, b"LSLG"))
+        {
+            d
+        } else if let Some(dec) = oodle {
+            dec.decode(c, raw as usize, false)
+                .map_err(|e| Failure::Red(format!("{what}: shader {i} Oodle: {e}")))?
         } else {
-            match (raw as u64 <= 255 * c.len() as u64)
-                .then(|| lz4_block(c, raw as usize).ok())
-                .flatten()
-            {
-                Some(d) if d.len() == raw as usize && starts(&d, b"LSLG") => d,
-                _ => unsupported!(
-                    "Unreal Engine shader code archive with Oodle-compressed shaders ({what}: shader {i}). {OODLE_WHY}"
-                ),
-            }
+            unsupported!(
+                "Unreal Engine shader code archive with Oodle-compressed shaders ({what}: shader {i}). {OODLE_WHY}"
+            );
         };
         if d.len() != raw as usize {
             red!(
@@ -2150,6 +2400,7 @@ pub fn archives(
     zstd: &dyn Zstd,
     main: &std::path::Path,
     top: &dyn Fn(&FileRef) -> Option<String>,
+    oodle_dec: Option<&dyn crate::oodle::OodleDecoder>,
 ) -> Result<Vec<NamedArchive>, SplitError> {
     let mut by_name: BTreeMap<String, Vec<(u8, Vec<u8>)>> = BTreeMap::new();
     let ue = |e: UeErr| match e {
@@ -2165,14 +2416,64 @@ pub fn archives(
         .map(|f| (*f, path_of(f)))
         .collect();
     found.sort_by_cached_key(|(_, p)| mount_order(p));
-    let tocs: Vec<Toc> = found
+    let mut tocs: Vec<Toc> = found
         .iter()
         .filter_map(|(f, p)| open_toc(f, p, None, &lookup).ok())
         .collect();
+    let mut keys = Keys::new(vec![main.to_path_buf()]);
     if tocs
         .iter()
         .any(|t| !t.of_type(IO_SHADER_LIBRARY).is_empty())
     {
+        // Map each encryption GUID to a pak index that can verify the game's key for it (`encrypted_pak_indexes`).
+        if tocs.iter().any(|t| t.encrypted) {
+            let mut key_sources: HashMap<[u8; 16], (&FileRef, String)> = HashMap::new();
+            let mut paks_sorted: Vec<&FileRef> = files
+                .iter()
+                .copied()
+                .filter(|f| f.rel.ends_with(".pak"))
+                .collect();
+            paks_sorted.sort_by(|a, b| a.rel.cmp(&b.rel));
+            for f in paks_sorted {
+                let Ok(src) = f.loc.open() else { continue };
+                let Ok(ft) = footer(&src) else { continue };
+                if !ft.encrypted || LEGACY_FOOTER.contains(&ft.version) {
+                    continue;
+                }
+                let Ok((back, _)) = magic_back(&src) else {
+                    continue;
+                };
+                let size = src.len();
+                if size < back + 17 {
+                    continue;
+                }
+                if let Ok(guid_bytes) = src.read(size - back - 17, 16)
+                    && guid_bytes.len() == 16
+                {
+                    let guid: [u8; 16] = guid_bytes.try_into().unwrap();
+                    key_sources.entry(guid).or_insert((f, path_of(f)));
+                }
+            }
+            let mut io_keys: HashMap<[u8; 16], [u8; 32]> = HashMap::new();
+            for toc in &mut tocs {
+                if toc.encrypted && !toc.has_key() {
+                    let guid = toc.key_guid;
+                    if let Some(&k) = io_keys.get(&guid) {
+                        toc.set_key(k);
+                    } else if let Some((pf, pp)) = key_sources.get(&guid) {
+                        let psrc = pf
+                            .loc
+                            .open()
+                            .map_err(|e| SplitError::Red(format!("OSError: {e}")))?;
+                        let k = keys.key(pp, &psrc).map_err(ue)?;
+                        if let Some(k) = k {
+                            io_keys.insert(guid, k);
+                            toc.set_key(k);
+                        }
+                    }
+                }
+            }
+        }
         let manifests: Vec<Vec<u8>> = files
             .iter()
             .filter(|f| top(f).is_some_and(|n| n.starts_with("Manifest_") && n.ends_with(".txt")))
@@ -2201,19 +2502,32 @@ pub fn archives(
                 if !seen.insert(toc.ids[i]) {
                     continue;
                 }
+                if toc.encrypted && !toc.has_key() {
+                    return Err(SplitError::Red(format!(
+                        "{}: the container is encrypted and no key was given (no pak index with the same encryption GUID)",
+                        toc.path
+                    )));
+                }
                 let name = format!(
                     "{}.ushaderbytecode",
                     crate::uestore::io_library_name(&toc.ids[i], &names)
                 );
-                let sh = crate::uestore::io_archive(&tocs, t, i, &|c| chunk.get(c).copied(), &oodle)
-                    .map_err(|e| match e {
-                        UeErr::Value(m) if m.ends_with("the container is encrypted and no key was given") => {
-                            SplitError::Unsupported(format!(
-                                "Unreal Engine IoStore shader library in an encrypted container ({m}; upstream reads none either)"
-                            ))
-                        }
-                        e => ue(e),
-                    })?;
+                let sh = crate::uestore::io_archive(
+                    &tocs,
+                    t,
+                    i,
+                    &|c| chunk.get(c).copied(),
+                    &oodle,
+                    oodle_dec,
+                )
+                .map_err(|e| match e {
+                    UeErr::Value(m)
+                        if m.ends_with("the container is encrypted and no key was given") =>
+                    {
+                        SplitError::Red(format!("{m} (no pak index with the same encryption GUID)"))
+                    }
+                    e => ue(e),
+                })?;
                 by_name.insert(name, sh);
             }
         }
@@ -2225,7 +2539,6 @@ pub fn archives(
         .filter(|f| f.rel.ends_with(".pak"))
         .collect();
     paks.sort_by(|a, b| a.rel.cmp(&b.rel));
-    let mut keys = Keys::new(vec![main.to_path_buf()]);
     for f in paks {
         let Ok(src) = f.loc.open() else { continue };
         let path = path_of(f);
@@ -2245,11 +2558,11 @@ pub fn archives(
         for name in pk
             .names()
             .into_iter()
-            .filter(|n| n.ends_with(".ushaderbytecode"))
+            .filter(|n| n.ends_with(".ushaderbytecode") && pk.entry(n).is_ok_and(|e| !e.deleted))
         {
-            let b = pk.read(&name, zstd, false).map_err(ue)?;
+            let b = pk.read(&name, zstd, oodle_dec, false).map_err(ue)?;
             let what = format!("{path}: {name}");
-            let sh = decoded_shaders(&b, &what).map_err(|e| match e {
+            let sh = decoded_shaders(&b, &what, oodle_dec).map_err(|e| match e {
                 Failure::Unsupported(m) => SplitError::Unsupported(m),
                 e => SplitError::Red(e.to_string()),
             })?;

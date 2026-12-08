@@ -1,0 +1,37 @@
+# engine-patches-next only: host/net: reset native/peer to -1 on teardown and guard against eventfd peer leak (G-2.10).
+#
+# WHY: Upstream 2863bbd9 (in v1.5.4) already closes g_net[i].peer for NET_EVENT in dm_net_backend_teardown, but still zero-initializes slots with .native = 0, .peer = 0 instead of -1.
+# WHAT IT CHANGES: dm/host/hle_net_backend.c, dm/host/tests/t_net.c: reset native and peer to -1 on teardown, and keep the no-fd-leak regression check in t_net. Chain identity unchanged.
+#
+diff --git a/dm/host/hle_net_backend.c b/dm/host/hle_net_backend.c
+index ee1b516..ba63b47 100644
+--- a/dm/host/hle_net_backend.c
++++ b/dm/host/hle_net_backend.c
+@@ -1155,7 +1155,7 @@ void dm_net_backend_teardown(void) {
+                 close(fd);
+             }
+         }
+-        g_net[i] = (net_slot){.generation = g_net[i].generation + 1};
++        g_net[i] = (net_slot){.native = -1, .peer = -1, .generation = g_net[i].generation + 1};
+     }
+     g_net_mode = DM_NET_OFF;
+     atomic_store_explicit(&g_net_known, 0, memory_order_release);
+diff --git a/dm/host/tests/t_net.c b/dm/host/tests/t_net.c
+index c8c1219..87082f1 100644
+--- a/dm/host/tests/t_net.c
++++ b/dm/host/tests/t_net.c
+@@ -357,6 +357,14 @@ int main(int argc, char **argv) {
+     h_nifm_Cancel();
+ 
+     h_sk_Close(u); h_sk_Close(v); h_sk_Close(event);
++    // Verify dm_net_backend_teardown closes both ends of an open eventfd socketpair (no peer fd leak)
++    int fds_before = 0, fds_after = 0;
++    for (int fd = 0; fd < 512; fd++) if (fcntl(fd, F_GETFD) >= 0) fds_before++;
++    int leaked_efd = dm_net_eventfd(1, 0);
++    CHECK(leaked_efd >= DM_NET_FD_BASE, "teardown: eventfd opened");
++    dm_net_backend_teardown();
++    for (int fd = 0; fd < 512; fd++) if (fcntl(fd, F_GETFD) >= 0) fds_after++;
++    CHECK(fds_after == fds_before, "teardown: closes both ends of eventfd socketpair without leaking peer fd");
+     CHECK(atomic_load(&g_wait_depth) == 0, "no wait left the guest core released");
+     printf("t_net%s: %d checks, %d failed\n", online ? " (--online)" : "", checks, failed);
+     return failed != 0;

@@ -1,0 +1,63 @@
+               OpCapability Shader
+               OpCapability SampledBuffer
+               OpCapability ImageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 8 8 1
+               OpName %buf "cp_t_cb3_10"
+               OpName %tex "cp_t_cb3_14"
+               OpName %img "cp_i0"
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %buf DescriptorSet 0
+               OpDecorate %buf Binding 0
+               OpDecorate %tex DescriptorSet 0
+               OpDecorate %tex Binding 1
+               OpDecorate %img DescriptorSet 0
+               OpDecorate %img Binding 2
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+        %v3u = OpTypeVector %uint 3
+        %v2i = OpTypeVector %int 2
+        %v4f = OpTypeVector %float 4
+       %pv3u = OpTypePointer Input %v3u
+        %gid = OpVariable %pv3u Input
+       %tbuf = OpTypeImage %float Buffer 0 0 0 1 Unknown
+       %sbuf = OpTypeSampledImage %tbuf
+         %u2 = OpConstant %uint 2
+      %abuf = OpTypeArray %sbuf %u2
+      %pabuf = OpTypePointer UniformConstant %abuf
+      %pelem = OpTypePointer UniformConstant %sbuf
+        %buf = OpVariable %pabuf UniformConstant
+       %timg = OpTypeImage %float 2D 0 0 0 1 Unknown
+       %simg = OpTypeSampledImage %timg
+       %ptex = OpTypePointer UniformConstant %simg
+        %tex = OpVariable %ptex UniformConstant
+      %wimg = OpTypeImage %float 2D 0 0 0 2 Rgba8
+       %pimg = OpTypePointer UniformConstant %wimg
+        %img = OpVariable %pimg UniformConstant
+         %c0 = OpConstant %int 0
+         %c1 = OpConstant %int 1
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+          %g = OpLoad %v3u %gid
+         %gx = OpCompositeExtract %uint %g 0
+         %gy = OpCompositeExtract %uint %g 1
+         %xi = OpBitcast %int %gx
+         %yi = OpBitcast %int %gy
+          %c = OpCompositeConstruct %v2i %xi %yi
+         %ix = OpBitwiseAnd %int %xi %c1
+         %ep = OpAccessChain %pelem %buf %ix
+          %b = OpLoad %sbuf %ep
+         %bi = OpImage %tbuf %b
+         %bv = OpImageFetch %v4f %bi %xi
+          %t = OpLoad %simg %tex
+         %ti = OpImage %timg %t
+         %tv = OpImageFetch %v4f %ti %c Lod %c0
+          %s = OpFAdd %v4f %bv %tv
+          %i = OpLoad %wimg %img
+               OpImageWrite %i %c %s
+               OpReturn
+               OpFunctionEnd

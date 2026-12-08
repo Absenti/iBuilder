@@ -171,7 +171,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             guards::select_guards(s).map(|c| ch(&c)).unwrap_or(false)
         });
         time("mul_extended", &|s| ch(&ampere::mul_extended(s)));
-        time("float_add_msl", &|s| ch(&ampere::float_add_msl(s)));
+        time("float_add_msl", &|s| {
+            ampere::float_add_msl(s).map(|c| ch(&c)).unwrap_or(false)
+        });
         time("gather_offsets", &|s| {
             ampere::gather_offsets(s).map(|c| ch(&c)).unwrap_or(false)
         });

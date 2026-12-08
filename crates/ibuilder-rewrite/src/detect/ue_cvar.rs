@@ -9,12 +9,16 @@ use ibuilder_a64::bits::{add_imm, adrp_page, branch_target, is_adrp};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// the variables the host may write
-pub const NAMES: [&str; 5] = [
+pub const NAMES: [&str; 9] = [
     "t.MaxFPS",
     "rhi.SyncInterval",
     "nvn.SyncInterval",
     "r.Streaming.PoolSize",
     "Project.FrameRateLimit",
+    "r.ViewDistanceScale",
+    "foliage.LODDistanceScale",
+    "r.Shadow.DistanceScale",
+    "r.MipMapLODBias",
 ];
 const RET: u32 = 0xD65F03C0;
 

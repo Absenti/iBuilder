@@ -1,0 +1,497 @@
+diff --git a/dm/gfx/nvn/nvn_aniso.h b/dm/gfx/nvn/nvn_aniso.h
+index 191eb23..b367b4b 100644
+--- a/dm/gfx/nvn/nvn_aniso.h
++++ b/dm/gfx/nvn/nvn_aniso.h
+@@ -14,15 +14,40 @@
+ #include <stdlib.h>
+ 
+ // minf: NVN minification filter (0 nearest, 1 linear, 2 / 3 nearest / linear with nearest mip, 4 / 5 with linear mips); magf: 0 nearest, 1 linear
+-static inline float nvn_aniso_floor(int minf, int magf, int cmp_mode, int reduction, float lod_min, float lod_max, float aniso, int floor_) {
++static inline int nvn_is_surface_sampler(int minf, int magf, int cmp_mode, int reduction, float lod_min, float lod_max) {
+     float lo = lod_min < 0.0f ? 0.0f : lod_min;
+-    if (floor_ <= 1 || magf == 0 || !(minf == 3 || minf == 5) || cmp_mode || reduction || lod_max <= lo) return aniso;
++    return magf != 0 && (minf == 3 || minf == 5) && !cmp_mode && !reduction && lod_max > lo;
++}
++
++static inline float nvn_aniso_floor(int minf, int magf, int cmp_mode, int reduction, float lod_min, float lod_max, float aniso, int floor_) {
++    if (floor_ <= 1 || !nvn_is_surface_sampler(minf, magf, cmp_mode, reduction, lod_min, lod_max)) return aniso;
+     return aniso > (float)floor_ ? aniso : (float)floor_;
+ }
+ 
+ // Whether a raised sampler keeps its floor for the texture view it reads: only with more than one mip level. levels 0 = unknown (no texture), the floor stays
+ static inline int nvn_aniso_tex(unsigned levels) { return levels != 1; }
+ 
++static inline int nvn_aniso_cap_env(const char *e) {
++    if (!e || !*e) return 0;
++    char *end = NULL;
++    long v = strtol(e, &end, 10);
++    if (!end || *end != '\0' || v < 1 || v > 16) return 0;
++    return (int)v;
++}
++
++static inline float nvn_aniso_cap(int minf, int magf, int cmp_mode, int reduction, float lod_min, float lod_max, float aniso, int cap_) {
++    if (cap_ < 1 || !nvn_is_surface_sampler(minf, magf, cmp_mode, reduction, lod_min, lod_max)) return aniso;
++    return aniso > (float)cap_ ? (float)cap_ : aniso;
++}
++
++static inline int nvn_no_trilinear_env(const char *e) {
++    return e && e[0] == '1' && e[1] == '\0';
++}
++
++static inline int nvn_mip_filter_no_trilinear(int minf, int magf, int cmp_mode, int reduction, float lod_min, float lod_max, int no_trilinear) {
++    return no_trilinear && minf == 5 && nvn_is_surface_sampler(minf, magf, cmp_mode, reduction, lod_min, lod_max);
++}
++
+ // The switch's value: 0 (off) unless it is an exact integer in 2..16; read once
+ static inline int nvn_aniso_env(const char *e) {
+     if (!e || !*e) return 0;
+@@ -43,8 +68,7 @@ static inline float nvn_lod_bias_env(const char *e) {
+ }
+ 
+ static inline float nvn_lod_bias_apply(int minf, int magf, int cmp_mode, int reduction, float lod_min, float lod_max, float base_bias, float extra_bias) {
+-    float lo = lod_min < 0.0f ? 0.0f : lod_min;
+-    if (extra_bias <= 0.0f || magf == 0 || !(minf == 3 || minf == 5) || cmp_mode || reduction || lod_max <= lo) return base_bias;
++    if (extra_bias <= 0.0f || !nvn_is_surface_sampler(minf, magf, cmp_mode, reduction, lod_min, lod_max)) return base_bias;
+     float b = base_bias + extra_bias;
+     return b < -16.0f ? -16.0f : b > 15.99f ? 15.99f : b;
+ }
+diff --git a/dm/gfx/nvn/nvn_gfx_exp.h b/dm/gfx/nvn/nvn_gfx_exp.h
+new file mode 100644
+index 0000000..2b9c0be
+--- /dev/null
++++ b/dm/gfx/nvn/nvn_gfx_exp.h
+@@ -0,0 +1,107 @@
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++enum {
++    NVN_FEAT_SHADOWS   = 1u << 0,
++    NVN_FEAT_TESS      = 1u << 1,
++    NVN_FEAT_GEO       = 1u << 2,
++    NVN_FEAT_BLOOM     = 1u << 3,
++    NVN_FEAT_CUBEMAP   = 1u << 4,
++    NVN_FEAT_TRILINEAR = 1u << 5,
++    NVN_FEAT_ANISO     = 1u << 6,
++};
++
++static inline size_t nvn_gfx_features_format(uint32_t mask, char *buf, size_t cap) {
++    if (!buf || cap == 0) return 0;
++    static const struct { uint32_t bit; const char *name; } kFeats[] = {
++        { NVN_FEAT_SHADOWS,   "shadows" },
++        { NVN_FEAT_TESS,      "tess" },
++        { NVN_FEAT_GEO,       "geo" },
++        { NVN_FEAT_BLOOM,     "bloom" },
++        { NVN_FEAT_CUBEMAP,   "cubemap" },
++        { NVN_FEAT_TRILINEAR, "trilinear" },
++        { NVN_FEAT_ANISO,     "aniso" },
++    };
++    size_t pos = 0;
++    buf[0] = '\0';
++    for (size_t i = 0; i < sizeof kFeats / sizeof kFeats[0]; i++) {
++        if (!(mask & kFeats[i].bit)) continue;
++        size_t n = strlen(kFeats[i].name);
++        if (pos + n + 2 > cap) break;
++        memcpy(buf + pos, kFeats[i].name, n);
++        pos += n;
++        buf[pos++] = '\n';
++        buf[pos] = '\0';
++    }
++    return pos;
++}
++
++static inline uint32_t nvn_gfx_features_parse(const char *s) {
++    if (!s) return 0u;
++    static const struct { uint32_t bit; const char *name; } kFeats[] = {
++        { NVN_FEAT_SHADOWS,   "shadows" },
++        { NVN_FEAT_TESS,      "tess" },
++        { NVN_FEAT_GEO,       "geo" },
++        { NVN_FEAT_BLOOM,     "bloom" },
++        { NVN_FEAT_CUBEMAP,   "cubemap" },
++        { NVN_FEAT_TRILINEAR, "trilinear" },
++        { NVN_FEAT_ANISO,     "aniso" },
++    };
++    uint32_t mask = 0u;
++    const char *p = s;
++    while (*p) {
++        while (*p == '\n' || *p == '\r' || *p == ',' || *p == ' ' || *p == '\t') p++;
++        if (!*p) break;
++        const char *q = p;
++        while (*q && *q != '\n' && *q != '\r' && *q != ',' && *q != ' ' && *q != '\t') q++;
++        size_t len = (size_t)(q - p);
++        for (size_t i = 0; i < sizeof kFeats / sizeof kFeats[0]; i++) {
++            if (strlen(kFeats[i].name) == len && memcmp(p, kFeats[i].name, len) == 0) {
++                mask |= kFeats[i].bit;
++                break;
++            }
++        }
++        p = q;
++    }
++    return mask;
++}
++
++static inline int nvn_bool_env(const char *v) {
++    return v && v[0] == '1' && v[1] == '\0';
++}
++
++static inline int nvn_shadow_rate_env(const char *v) {
++    if (!v || v[1] != '\0') return 0;
++    if (v[0] == '2') return 2;
++    if (v[0] == '3') return 3;
++    return 0;
++}
++
++static inline int nvn_shadow_frame_skip(uint64_t frame, int rate) {
++    return rate >= 2 && (frame % (uint64_t)rate) != 0ull;
++}
++
++typedef struct {
++    uint32_t width;
++    uint32_t height;
++    int n_color;
++    int has_depth;
++    int is_hdr_float;
++    int vis_counting;
++    int rast_discard;
++    int has_sw_or_img;
++} nvn_skip_bloom_desc;
++
++// Skip low-resolution single-target HDR float bloom/glow/DOF passes (>= 32x18 and <= 640x360)
++// while protecting 1x1/8x8 auto-exposure targets, depth passes, MRTs, and SSBO/image writes.
++static inline int nvn_should_skip_bloom_draw(const nvn_skip_bloom_desc *d) {
++    if (!d || d->n_color != 1 || d->has_depth || !d->is_hdr_float) return 0;
++    if (d->vis_counting || d->rast_discard || d->has_sw_or_img) return 0;
++    return d->width >= 32u && d->height >= 18u && d->width <= 640u && d->height <= 360u;
++}
++
++static inline int nvn_should_skip_cubemap_draw(int is_cube_target, int has_color, int vis_counting, int rast_discard, int has_sw_or_img) {
++    return is_cube_target && has_color && !vis_counting && !rast_discard && !has_sw_or_img;
++}
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index d228a8f..b5d262e 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -60,6 +60,7 @@
+ #include "nvn_rt_recycle.h"
+ #include "nvn_mip_skip.h"
+ #include "nvn_skip_shadows.h"
++#include "nvn_gfx_exp.h"
+ #include "nvn_warm_head.h"   // DM_PSO_PREPARE_PERCENT: the head of the prewarm lists built before the first frame (pure C, dm/gfx/tests/t_warm_head.c)
+ #include "msl_image.h"
+ #include "../msl_mount.h"
+@@ -13778,7 +13779,51 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
+     if (g_sview_u[sid]) { *rid_out = g_srid_u[sid]; return (__bridge id<MTLSamplerState>)g_sview_u[sid]; }
+     return nil;
+ }
++static _Atomic uint32_t g_gfx_feat_mask = 0;
++static os_unfair_lock g_gfx_feat_lock = OS_UNFAIR_LOCK_INIT;
++static int g_gfx_feat_loaded = 0;
++static NSString *gfx_features_path(void) {
++    const char *save = getenv("DM_SAVE");
++    return save && *save ? [[@(save) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"gfx_features.txt"] : nil;
++}
++static __attribute__((noinline, cold)) void gfx_feat_note_slow(uint32_t bit) {
++    os_unfair_lock_lock(&g_gfx_feat_lock);
++    NSString *path = gfx_features_path();
++    if (!g_gfx_feat_loaded) {
++        g_gfx_feat_loaded = 1;
++        if (path) {
++            NSString *existing = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
++            if (existing) atomic_fetch_or_explicit(&g_gfx_feat_mask, nvn_gfx_features_parse(existing.UTF8String), memory_order_relaxed);
++        }
++    }
++    uint32_t prev = atomic_fetch_or_explicit(&g_gfx_feat_mask, bit, memory_order_relaxed);
++    if ((prev & bit) == 0 && path) {
++        uint32_t cur = prev | bit;
++        char buf[128];
++        size_t n = nvn_gfx_features_format(cur, buf, sizeof buf);
++        if (n > 0) {
++            const char *fp = path.fileSystemRepresentation;
++            char tmp[1024];
++            if (snprintf(tmp, sizeof tmp, "%s.tmp", fp) < (int)sizeof tmp) {
++                FILE *f = fopen(tmp, "wb");
++                if (f) {
++                    fwrite(buf, 1, n, f);
++                    fclose(f);
++                    rename(tmp, fp);
++                }
++            }
++        }
++    }
++    os_unfair_lock_unlock(&g_gfx_feat_lock);
++}
++static inline void gfx_feat_note(uint32_t bit) {
++    if (__builtin_expect((atomic_load_explicit(&g_gfx_feat_mask, memory_order_relaxed) & bit) != 0, 1)) return;
++    gfx_feat_note_slow(bit);
++}
++
+ static int g_aniso_floor = -1;
++static int g_aniso_cap = -1;
++static int g_no_trilinear = -1;
+ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
+     if (sid == SAMP_POOL_ZERO) return samp_pool_zero();
+     if (g_spool_n && sid >= g_spool_n) { if (!g_stat_samp_oob++) MLOG("sampler ID %d outside the pool (capacity %d) treated as an empty slot", sid, g_spool_n); return nil; }
+@@ -13800,12 +13845,28 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
+     d.lodBias = nvn_lod_bias_apply(p.minf, p.magf, p.cmp_mode, p.reduction, p.lod_min, p.lod_max,
+                                    p.lod_bias < -16 ? -16 : p.lod_bias > 15.99f ? 15.99f : p.lod_bias,
+                                    g_lod_bias_extra);   // SetLodBias: Maxwell's sampler bias, Metal 26's range [-16, 15.99]
++    if (nvn_is_surface_sampler(p.minf, p.magf, p.cmp_mode, p.reduction, p.lod_min, p.lod_max)) {
++        if (p.minf == 5) gfx_feat_note(NVN_FEAT_TRILINEAR);
++        if (p.aniso > 1.0f) gfx_feat_note(NVN_FEAT_ANISO);
++    }
++    if (g_no_trilinear < 0) {
++        g_no_trilinear = nvn_no_trilinear_env(getenv("DM_NVN_NO_TRILINEAR"));
++        if (g_no_trilinear) MLOG("DM_NVN_NO_TRILINEAR: surface samplers use nearest mip filter");
++    }
++    if (nvn_mip_filter_no_trilinear(p.minf, p.magf, p.cmp_mode, p.reduction, p.lod_min, p.lod_max, g_no_trilinear)) {
++        d.mipFilter = MTLSamplerMipFilterNearest;
++    }
+     if (g_aniso_floor < 0) {
+         g_aniso_floor = nvn_aniso_env(getenv("DM_NVN_ANISO"));
+         if (g_aniso_floor) MLOG("DM_NVN_ANISO: surface samplers filter with anisotropy %d or more", g_aniso_floor);
+     }
++    if (g_aniso_cap < 0) {
++        g_aniso_cap = nvn_aniso_cap_env(getenv("DM_NVN_ANISO_CAP"));
++        if (g_aniso_cap) MLOG("DM_NVN_ANISO_CAP: capping surface sampler anisotropy at %dx", g_aniso_cap);
++    }
+     float aniso = nvn_aniso_floor(p.minf, p.magf, p.cmp_mode, p.reduction, p.lod_min, p.lod_max, p.aniso, g_aniso_floor);
+     NSUInteger game_aniso = p.aniso < 1 ? 1 : p.aniso > 16 ? 16 : (NSUInteger)p.aniso;
++    aniso = nvn_aniso_cap(p.minf, p.magf, p.cmp_mode, p.reduction, p.lod_min, p.lod_max, aniso, g_aniso_cap);
+     d.maxAnisotropy = aniso < 1 ? 1 : aniso > 16 ? 16 : (NSUInteger)aniso;
+     if (p.cmp_mode) d.compareFunction = (MTLCompareFunction)(p.cmp_func - 1);
+     // Reduction (NVN 1 min / 2 max): the minimum or maximum of the texels a filtered sample covers, per channel (Metal 26). Pokémon Legends: Z-A builds its depth pyramid with a min sampler
+@@ -26418,6 +26479,50 @@ static inline int skip_shadow_draw_enabled(void) {
+     }
+     return g_skip_shadows;
+ }
++static int g_shadow_rate = -1;
++static inline int shadow_rate(void) {
++    if (__builtin_expect(g_shadow_rate < 0, 0)) {
++        g_shadow_rate = nvn_shadow_rate_env(getenv("DM_NVN_SHADOW_RATE"));
++        if (g_shadow_rate) MLOG("DM_NVN_SHADOW_RATE: updating square depth-only shadow passes 1/%d frames", g_shadow_rate);
++    }
++    return g_shadow_rate;
++}
++static int g_skip_tess = -1;
++static inline int skip_tess_enabled(void) {
++    if (__builtin_expect(g_skip_tess < 0, 0)) {
++        g_skip_tess = nvn_bool_env(getenv("DM_NVN_SKIP_TESS"));
++        if (g_skip_tess) MLOG("DM_NVN_SKIP_TESS: skipping tessellation draws");
++    }
++    return g_skip_tess;
++}
++static int g_skip_geo = -1;
++static inline int skip_geo_enabled(void) {
++    if (__builtin_expect(g_skip_geo < 0, 0)) {
++        g_skip_geo = nvn_bool_env(getenv("DM_NVN_SKIP_GEO"));
++        if (g_skip_geo) MLOG("DM_NVN_SKIP_GEO: skipping geometry shader draws");
++    }
++    return g_skip_geo;
++}
++static int g_skip_bloom = -1;
++static inline int skip_bloom_enabled(void) {
++    if (__builtin_expect(g_skip_bloom < 0, 0)) {
++        g_skip_bloom = nvn_bool_env(getenv("DM_NVN_SKIP_BLOOM"));
++        if (g_skip_bloom) MLOG("DM_NVN_SKIP_BLOOM: skipping low-res HDR float bloom/glow passes");
++    }
++    return g_skip_bloom;
++}
++static int g_skip_cubemap = -1;
++static inline int skip_cubemap_enabled(void) {
++    if (__builtin_expect(g_skip_cubemap < 0, 0)) {
++        g_skip_cubemap = nvn_bool_env(getenv("DM_NVN_SKIP_CUBEMAP"));
++        if (g_skip_cubemap) MLOG("DM_NVN_SKIP_CUBEMAP: skipping dynamic cubemap render passes");
++    }
++    return g_skip_cubemap;
++}
++static inline int rt_has_color(void) {
++    for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i]) return 1;
++    return 0;
++}
+ static __attribute__((noinline, cold)) int skip_fs_draw_slow(__unsafe_unretained NvProg *pr);
+ static inline int skip_fs_draw(__unsafe_unretained NvProg *pr) {   // DM_NVN_SKIP_FS (diagnostic), also for task / mesh draws
+     if (__builtin_expect(g_skip_fs_n == 0 && g_ub_n == 0, 1)) return 0;
+@@ -28038,15 +28143,23 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+         if (bound_pr && (dw ? dw->prim : di->prim) == 14 && bound_pr->sh[3] && bound_pr->sh[4]) {   // patches, with or without a geometry shader after the domain: nvn_tess.inc
+             if ((dw && dw->mdi_cnt && !mdi_live(dw->mdi_cnt, dw->mdi_i)) || (di && di->mdi_cnt && !mdi_live(di->mdi_cnt, di->mdi_i))) return;
+             if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(bound_pr, di);
++            gfx_feat_note(NVN_FEAT_TESS);
+             ua_prepare_prog(bound_pr, 0x1f);
+             image_prepare(bound_pr, 0x1f);
++            if (__builtin_expect(skip_tess_enabled(), 0) && !g_vis_counting && !S.rast_discard && prog_swrites(bound_pr) == 0 && bound_pr->c_img <= 1) {
++                drop_note(DR_DIAG, "DM_NVN_SKIP_TESS"); return;
++            }
+             tess_draw(bound_pr, dw, di); return;
+         }
+         if (bound_pr && bound_pr->sh[2] && bound_pr->sh[2]->geo_vertices) {
+             if ((dw && dw->mdi_cnt && !mdi_live(dw->mdi_cnt, dw->mdi_i)) || (di && di->mdi_cnt && !mdi_live(di->mdi_cnt, di->mdi_i))) return;
+             if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(bound_pr, di);
++            gfx_feat_note(NVN_FEAT_GEO);
+             ua_prepare_prog(bound_pr, 0x1f);
+             image_prepare(bound_pr, (1u << 0) | (1u << 2));
++            if (__builtin_expect(skip_geo_enabled(), 0) && !g_vis_counting && !S.rast_discard && prog_swrites(bound_pr) == 0 && bound_pr->c_img <= 1) {
++                drop_note(DR_DIAG, "DM_NVN_SKIP_GEO"); return;
++            }
+             geo_draw(bound_pr, dw, di, 0); return;
+         }
+     }
+@@ -28072,9 +28185,8 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+     if (S.rast_discard && (!pr->sh[0] || !pr->sh[0]->discard_fn)) { PD("Z %llu draw skipped: rasterizer discard with no vertex storage or image writes vs=%s", g_stat_pass + !g_enc, pr->sh[0] ? pr->sh[0]->key : "-"); drop_note(DR_RASTDISC, NULL); return; }
+     if (g_nubd && (g_enc || ubd_lazy()) && ubd_conflict(pr, dw, di)) { g_ubd_conflicts++; rp_end(); ubd_land(); }   // land the deferred inline updates before this draw (see ubd_conflict)
+     if (__builtin_expect(g_vsdump_on != 0, 0)) vertex_dump(pr->sh[0], dw, di);
+-    if (__builtin_expect(skip_shadow_draw_enabled(), 0) && R.rt.depth) {
+-        int has_color = 0;
+-        for (int i = 0; i < R.rt.n && i < 8 && !has_color; i++) if (R.rt.color[i]) has_color = 1;
++    if (R.rt.depth && (skip_shadow_draw_enabled() || shadow_rate() >= 2 || !(atomic_load_explicit(&g_gfx_feat_mask, memory_order_relaxed) & NVN_FEAT_SHADOWS))) {
++        int has_color = rt_has_color();
+         uint64_t s_; int lv = 0, sl = 0; rt_sub(&R.rt, 8, &s_, &lv, &sl);
+         const tex_t *dt = R.rt.depth;
+         nvn_skip_shadow_desc sd = {
+@@ -28086,7 +28198,51 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+             .rast_discard = S.rast_discard != 0,
+             .has_sw_or_img = !pr || prog_swrites(pr) != 0 || pr->c_img > 1,
+         };
+-        if (nvn_should_skip_shadow_draw(&sd)) { drop_note(DR_DIAG, "DM_NVN_SKIP_SHADOWS"); return; }
++        if (nvn_should_skip_shadow_draw(&sd)) {
++            gfx_feat_note(NVN_FEAT_SHADOWS);
++            if (skip_shadow_draw_enabled()) { drop_note(DR_DIAG, "DM_NVN_SKIP_SHADOWS"); return; }
++            if (nvn_shadow_frame_skip(atomic_load(&g_cur_frame), shadow_rate())) { drop_note(DR_DIAG, "DM_NVN_SHADOW_RATE"); return; }
++        }
++    }
++    if (R.rt.n > 0 && (skip_cubemap_enabled() || !(atomic_load_explicit(&g_gfx_feat_mask, memory_order_relaxed) & NVN_FEAT_CUBEMAP))) {
++        int is_cube = 0;
++        for (int i = 0; i < R.rt.n && i < 8 && !is_cube; i++) {
++            if (!R.rt.color[i]) continue;
++            int tgt = R.rt.has_cview[i] && R.rt.cview[i].set_target ? R.rt.cview[i].target : R.rt.color[i]->d.target;
++            if (tgt == 8 || tgt == 9) is_cube = 1;
++        }
++        if (is_cube) {
++            gfx_feat_note(NVN_FEAT_CUBEMAP);
++            if (skip_cubemap_enabled() && nvn_should_skip_cubemap_draw(1, 1, g_vis_counting != 0, S.rast_discard != 0, !pr || prog_swrites(pr) != 0 || pr->c_img > 1)) {
++                drop_note(DR_DIAG, "DM_NVN_SKIP_CUBEMAP"); return;
++            }
++        }
++    }
++    if (!R.rt.depth && R.rt.n > 0 && (skip_bloom_enabled() || !(atomic_load_explicit(&g_gfx_feat_mask, memory_order_relaxed) & NVN_FEAT_BLOOM))) {
++        int n_color = 0, c0_i = -1;
++        for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i]) { if (c0_i < 0) c0_i = i; n_color++; }
++        if (n_color == 1 && c0_i >= 0) {
++            const tex_t *c0 = R.rt.color[c0_i];
++            uint64_t s_; int lv = 0, sl = 0; rt_sub(&R.rt, c0_i, &s_, &lv, &sl);
++            int fmt = R.rt.has_cview[c0_i] && R.rt.cview[c0_i].set_format ? R.rt.cview[c0_i].format : c0->d.format;
++            MTLPixelFormat pf = 0; uint8_t swz[4];
++            if (nvn_fmt_to_mtl(fmt, &pf, swz)) {
++                nvn_skip_bloom_desc bd = {
++                    .width = MAX(c0->d.width >> lv, 1u),
++                    .height = MAX(c0->d.height >> lv, 1u),
++                    .n_color = 1,
++                    .has_depth = 0,
++                    .is_hdr_float = (pf == MTLPixelFormatRG11B10Float || pf == MTLPixelFormatRGBA16Float),
++                    .vis_counting = g_vis_counting != 0,
++                    .rast_discard = S.rast_discard != 0,
++                    .has_sw_or_img = !pr || prog_swrites(pr) != 0 || pr->c_img > 1,
++                };
++                if (nvn_should_skip_bloom_draw(&bd)) {
++                    gfx_feat_note(NVN_FEAT_BLOOM);
++                    if (skip_bloom_enabled()) { drop_note(DR_DIAG, "DM_NVN_SKIP_BLOOM"); return; }
++                }
++            }
++        }
+     }
+     if (__builtin_expect(g_nlc != 0, 0)) {
+         uint64_t l0 = g_lc_landed;
+@@ -31684,6 +31840,13 @@ void mtl_exec(const uint8_t *p) {
+             case OP_CLEAR_DS: {
+                 const p_clear_ds *c = a;
+                 if (g_rc_skip) { PD("c %llu depth-stencil clear skipped by conditional rendering", g_stat_pass); break; }
++                if (__builtin_expect(shadow_rate() >= 2, 0) && R.rt.depth && c->depth_mask && !rt_has_color()) {
++                    uint64_t s_; int lv = 0, sl = 0; rt_sub(&R.rt, 8, &s_, &lv, &sl);
++                    uint32_t w = MAX(R.rt.depth->d.width >> lv, 1u), h = MAX(R.rt.depth->d.height >> lv, 1u);
++                    if (w >= 512u && w == h && nvn_shadow_frame_skip(atomic_load(&g_cur_frame), shadow_rate())) {
++                        PD("c %llu shadow clear skipped (DM_NVN_SHADOW_RATE)", g_stat_pass); break;
++                    }
++                }
+                 g_fb_tiled_bar = 0;
+                 if (g_rt_merged || g_sm_pass || g_fsp_pass) rp_end();
+                 // A load-action clear covers the whole attachment and every stencil bit. A clear whose scissor does not cover the depth target, or whose stencil mask is partial, is drawn as a triangle
+diff --git a/dm/gfx/tests/t_perf_tuning.m b/dm/gfx/tests/t_perf_tuning.m
+index 377670a..26a537f 100644
+--- a/dm/gfx/tests/t_perf_tuning.m
++++ b/dm/gfx/tests/t_perf_tuning.m
+@@ -1,6 +1,7 @@
+ #include "../nvn/nvn_aniso.h"
+ #include "../nvn/nvn_mip_skip.h"
+ #include "../nvn/nvn_skip_shadows.h"
++#include "../nvn/nvn_gfx_exp.h"
+ #include <assert.h>
+ #include <math.h>
+ #include <stdio.h>
+@@ -63,6 +64,67 @@ int main(void) {
+     nvn_skip_shadow_desc sd_sw = { .width = 1024, .height = 1024, .has_depth = 1, .has_sw_or_img = 1 };
+     assert(nvn_should_skip_shadow_draw(&sd_sw) == 0);
+ 
++    // 5. DM_NVN_ANISO_CAP and DM_NVN_NO_TRILINEAR
++    assert(nvn_aniso_cap_env(NULL) == 0);
++    assert(nvn_aniso_cap_env("0") == 0);
++    assert(nvn_aniso_cap_env("17") == 0);
++    assert(nvn_aniso_cap_env("1") == 1);
++    assert(nvn_aniso_cap_env("2") == 2);
++    assert(fabsf(nvn_aniso_cap(5, 1, 0, 0, 0.0f, 10.0f, 8.0f, 2) - 2.0f) < 1e-5f);
++    assert(fabsf(nvn_aniso_cap(5, 1, 0, 0, 0.0f, 10.0f, 1.0f, 2) - 1.0f) < 1e-5f);
++    assert(fabsf(nvn_aniso_cap(5, 1, 1, 0, 0.0f, 10.0f, 8.0f, 1) - 8.0f) < 1e-5f);   // shadow cmp untouched
++    assert(fabsf(nvn_aniso_cap(5, 1, 0, 1, 0.0f, 10.0f, 8.0f, 1) - 8.0f) < 1e-5f);   // reduction untouched
++    assert(fabsf(nvn_aniso_cap(5, 1, 0, 0, 2.0f, 2.0f, 8.0f, 1) - 8.0f) < 1e-5f);    // flat LOD untouched
++    assert(fabsf(nvn_aniso_cap(0, 0, 0, 0, 0.0f, 10.0f, 8.0f, 1) - 8.0f) < 1e-5f);   // nearest untouched
++
++    assert(nvn_no_trilinear_env(NULL) == 0);
++    assert(nvn_no_trilinear_env("0") == 0);
++    assert(nvn_no_trilinear_env("1") == 1);
++    assert(nvn_mip_filter_no_trilinear(5, 1, 0, 0, 0.0f, 10.0f, 1) == 1);
++    assert(nvn_mip_filter_no_trilinear(3, 1, 0, 0, 0.0f, 10.0f, 1) == 0);   // already nearest mip
++    assert(nvn_mip_filter_no_trilinear(5, 1, 1, 0, 0.0f, 10.0f, 1) == 0);   // shadow cmp untouched
++    assert(nvn_mip_filter_no_trilinear(5, 1, 0, 1, 0.0f, 10.0f, 1) == 0);   // reduction untouched
++
++    // 6. DM_NVN_SHADOW_RATE
++    assert(nvn_shadow_rate_env(NULL) == 0);
++    assert(nvn_shadow_rate_env("1") == 0);
++    assert(nvn_shadow_rate_env("2") == 2);
++    assert(nvn_shadow_rate_env("3") == 3);
++    assert(nvn_shadow_frame_skip(0, 2) == 0);
++    assert(nvn_shadow_frame_skip(1, 2) == 1);
++    assert(nvn_shadow_frame_skip(2, 2) == 0);
++    assert(nvn_shadow_frame_skip(0, 3) == 0);
++    assert(nvn_shadow_frame_skip(1, 3) == 1);
++    assert(nvn_shadow_frame_skip(2, 3) == 1);
++    assert(nvn_shadow_frame_skip(3, 3) == 0);
++
++    // 7. DM_NVN_SKIP_BLOOM & DM_NVN_SKIP_CUBEMAP
++    nvn_skip_bloom_desc b_ok = { .width = 320, .height = 180, .n_color = 1, .is_hdr_float = 1 };
++    assert(nvn_should_skip_bloom_draw(&b_ok) == 1);
++    nvn_skip_bloom_desc b_tiny = { .width = 8, .height = 8, .n_color = 1, .is_hdr_float = 1 };
++    assert(nvn_should_skip_bloom_draw(&b_tiny) == 0);   // auto-exposure protected
++    nvn_skip_bloom_desc b_big = { .width = 1280, .height = 720, .n_color = 1, .is_hdr_float = 1 };
++    assert(nvn_should_skip_bloom_draw(&b_big) == 0);
++    nvn_skip_bloom_desc b_ldr = { .width = 320, .height = 180, .n_color = 1, .is_hdr_float = 0 };
++    assert(nvn_should_skip_bloom_draw(&b_ldr) == 0);
++    nvn_skip_bloom_desc b_depth = { .width = 320, .height = 180, .n_color = 1, .has_depth = 1, .is_hdr_float = 1 };
++    assert(nvn_should_skip_bloom_draw(&b_depth) == 0);
++    nvn_skip_bloom_desc b_mrt = { .width = 320, .height = 180, .n_color = 2, .is_hdr_float = 1 };
++    assert(nvn_should_skip_bloom_draw(&b_mrt) == 0);
++    nvn_skip_bloom_desc b_sw = { .width = 320, .height = 180, .n_color = 1, .is_hdr_float = 1, .has_sw_or_img = 1 };
++    assert(nvn_should_skip_bloom_draw(&b_sw) == 0);
++
++    assert(nvn_should_skip_cubemap_draw(1, 1, 0, 0, 0) == 1);
++    assert(nvn_should_skip_cubemap_draw(0, 1, 0, 0, 0) == 0);
++    assert(nvn_should_skip_cubemap_draw(1, 1, 0, 0, 1) == 0);
++
++    // 8. gfx_features.txt format/parse round-trip
++    uint32_t all_feats = NVN_FEAT_SHADOWS | NVN_FEAT_TESS | NVN_FEAT_GEO | NVN_FEAT_BLOOM | NVN_FEAT_CUBEMAP | NVN_FEAT_TRILINEAR | NVN_FEAT_ANISO;
++    char fbuf[128];
++    assert(nvn_gfx_features_format(all_feats, fbuf, sizeof fbuf) > 0);
++    assert(nvn_gfx_features_parse(fbuf) == all_feats);
++    assert(nvn_gfx_features_parse("shadows\nbloom\nunknown\n") == (NVN_FEAT_SHADOWS | NVN_FEAT_BLOOM));
++
+     puts("t_perf_tuning: PASS");
+     return 0;
+ }

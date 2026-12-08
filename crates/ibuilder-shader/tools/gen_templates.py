@@ -22,7 +22,8 @@ const('MEMBAR', 'threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_thre
 const('MEMBAR_FENCE', 'atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);   // MEMBAR (membar_fence)')
 const('BLEND_ZERO_PARAM', rw.BLEND_ZERO_PARAM)
 bits, rb = abi.BLEND_ZERO_BITS, abi.BLEND_ROUND_BITS
-full = rw.BLEND_ZERO % ((1 << bits) - 1, (1 << rb) - 1, abi.ROUND_8, abi.ROUND_16, '@@COLS@@')
+# nxnative 34a7b06 (59fc8445, 3cf75061): the 16-bit float rounding (ROUND_F16) and the blend-off function constant (BLEND_OFF_FC) are format arguments too
+full = rw.BLEND_ZERO % ((1 << bits) - 1, (1 << rb) - 1, abi.ROUND_F16, abi.ROUND_8, abi.ROUND_16, abi.BLEND_OFF_FC, '@@COLS@@')
 pre, post = full.split('@@COLS@@')
 const('BLEND_ZERO_PRE', pre); const('BLEND_ZERO_POST', post)
 out.append(f'pub const BLEND_ZERO_BITS: u32 = {bits};\npub const BLEND_ROUND_BITS: u32 = {rb};\n')
@@ -44,5 +45,9 @@ looped = rw.compute_loops(probe)[0]
 assert looped.startswith(head)
 const('LOOP_HELPER', looped[len(head):looped.index('kernel void main0(')])
 const('BUFFER_POOL_READ', rf.BUFFER_POOL_READ)
+# nxnative 2b67b381: the wrapped 1D fetch helper of a row-fetch pool (pool_arrays, `_cb0_40000001`); an older tree has none (the generator still remakes its file)
+if hasattr(rf, 'ROW_POOL_READ'): const('ROW_POOL_READ', rf.ROW_POOL_READ)
+# nxnative 34a7b06 (73150dd9): the noinline float atomic add helper float_add_msl puts after `using namespace metal;`
+const('FLOAT_ADD_HELPER', rw.FLOAT_ADD_HELPER)
 out.append('pub const HMMA_ARGS: [&str; %d] = [%s];\n' % (len(rw.HMMA_ARGS), ', '.join('"%s"' % a for a in rw.HMMA_ARGS)))
 sys.stdout.write(''.join(out))

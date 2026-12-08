@@ -6,10 +6,14 @@ OK
 #include <simd/simd.h>
 
 using namespace metal;
+#ifndef DM_ATOMIC_ADD_F32
+#define DM_ATOMIC_ADD_F32
+static __attribute__((noinline)) void dm_atomic_add_f32(device atomic_float* p, float v) { atomic_fetch_add_explicit(p, v, memory_order_relaxed); }
+#endif
 
 kernel void main0()
 {
-atomic_fetch_add_explicit((device atomic_float*)&q);z(, 1.0, memory_order_relaxed);
+dm_atomic_add_f32((device atomic_float*)&q);z(, 1.0);
 bool _70 = false;
 }
 }

@@ -59,6 +59,12 @@ pub struct FrameworkStamp {
     pub content: Option<String>,
     /// `signature=adhoc-export`: stage 4b signed the framework ad hoc (no identity on this install): built for export only, never booted here
     pub export_only: bool,
+    /// `shader_chain=`: the shader chain of the library stage 3 built for this framework (the chain of the host it was grafted onto). `None` for a stamp written before it
+    /// existed: `crate::previous_engine` then reads the chain from the game's pack.
+    pub shader_chain: Option<String>,
+    /// `hyper_abi=`: `HYPER_ABI_VERSION` (`contracts/hyper_abi.h`) of the app that built it: the interface between the app and the host inside the framework. `None` for a stamp
+    /// written before it existed (the version was 1 from the first commit until this line was added).
+    pub hyper_abi: Option<u32>,
 }
 
 /// `ParseFrameworkStamp`: `key=value` lines (app_build, framework_id, game, content). `None` when there is no stamp or it names no build.
@@ -66,6 +72,7 @@ pub fn parse_framework_stamp(content: Option<&str>) -> Option<FrameworkStamp> {
     let content = content?;
     let (mut build, mut game, mut built, mut export_only) = (None, None, None, false);
     let mut framework_id = None;
+    let (mut shader_chain, mut hyper_abi) = (None, None);
     for raw in content.split('\n') {
         let line = raw.trim();
         let Some(eq) = line.find('=').filter(|&i| i > 0) else {
@@ -78,6 +85,9 @@ pub fn parse_framework_stamp(content: Option<&str>) -> Option<FrameworkStamp> {
             "game" => game = Some(value),
             "content" => built = Some(value),
             "signature" => export_only = value == crate::assemble::EXPORT_ONLY_SIGNATURE,
+            "shader_chain" => shader_chain = Some(value).filter(|v| !v.is_empty()),
+            // a value that is not a number is not a version this app knows: u32::MAX matches no app
+            "hyper_abi" => hyper_abi = Some(value.parse().unwrap_or(u32::MAX)),
             _ => {}
         }
     }
@@ -88,6 +98,8 @@ pub fn parse_framework_stamp(content: Option<&str>) -> Option<FrameworkStamp> {
             game: game.unwrap_or_default(),
             content: built,
             export_only,
+            shader_chain,
+            hyper_abi,
         }),
         _ => None,
     }
@@ -180,6 +192,26 @@ pub fn last_exit_cause<S: AsRef<str>>(guest_lines: &[S]) -> Option<String> {
         .map(|l| l.as_ref())
         .find(|l| l.contains("received ") && l.contains(": graceful exit"))
         .map(|l| l.trim().to_string())
+}
+
+/// [`last_exit_cause`] for the LAST boot's section of a guest log (`GUEST_RUN_BANNER` to the end; the
+/// whole file when it has none), read from its end (`util::rfind_line`). The log is opened `O_APPEND`
+/// and holds every boot of every game: a cause written by an EARLIER run must never classify this one
+/// (a game that exited itself once, then got killed by jetsam, would read as "it exited itself" — no
+/// interruption banner, no diagnosis, and `Store::reconcile` would not count the failed start).
+/// The banner precedes a run's `[dm]` lines (`log::FileLog::open` writes it when the run's log opens),
+/// so the scan stops there. `None` when the last section holds no cause (or the log cannot be read).
+pub fn last_exit_cause_of(guest_log: &Path) -> Option<String> {
+    let found = crate::util::rfind_line(guest_log, |l| {
+        if l.contains("received ") && l.contains(": graceful exit") {
+            Some(Some(l.trim().to_string()))
+        } else if l.starts_with(crate::markers::GUEST_RUN_BANNER) {
+            Some(None) // this run starts here: nothing of it lies before the banner
+        } else {
+            None
+        }
+    });
+    found.ok().flatten().and_then(|(line, _)| line)
 }
 
 /// `LastRunLine`: the last line of `gameapp.chain.log` that belongs to the PREVIOUS run. The launch constructor writes its census and reservation lines into the same
@@ -552,13 +584,44 @@ pub fn report_interrupted_run(docs: &Docs) -> Option<InterruptedReport> {
     } else {
         Some(guest_last.as_str())
     };
-    let kind = classify_previous_run(Some(&stage_line), Some(&chain_last), guest_opt);
+    let cause = last_exit_cause_of(&docs.guest_log());
+    let kind = classify_previous_run_exit(
+        Some(&stage_line),
+        Some(&chain_last),
+        guest_opt,
+        cause.as_deref(),
+    );
+    // Le verdict sur la partie précédente, avec sa raison : c'est la question qu'on se pose trois
+    // semaines plus tard (« pourquoi ce bandeau d'interruption ? »), et les journaux bruts n'y
+    // répondent pas sans relire quatre fichiers. Borné et jamais bloquant (hc_core::decisions).
+    let _ = hc_core::decisions::record(
+        docs.root(),
+        crate::util::now_secs(),
+        "exit",
+        &[
+            ("run", &format!("{kind:?}")),
+            ("stage", stage_line.as_str()),
+            ("cause", cause.as_deref().unwrap_or("-")),
+            ("started", started.as_str()),
+        ],
+    );
     let mut notes = vec![String::new()];
-    if matches!(kind, PreviousRun::DesignedEnd | PreviousRun::PlayerEnd) {
-        notes.push(if kind == PreviousRun::PlayerEnd {
-            format!("Previous run ended when you quit the game — the designed end, and the guest's exit completed (started {started}).")
-        } else {
-            format!("Previous run ended at its boot time limit — the designed end, and the guest's exit completed (started {started}).")
+    if matches!(
+        kind,
+        PreviousRun::DesignedEnd | PreviousRun::PlayerEnd | PreviousRun::GuestExit
+    ) {
+        notes.push(match kind {
+            PreviousRun::PlayerEnd => format!(
+                "Previous run ended when you quit the game — the designed end, and the guest's exit completed (started {started})."
+            ),
+            // the guest asked to leave (`svcExitProcess`): an end of the game, not a kill — the
+            // banner below is reserved for a run that died, and its wording would be false here
+            PreviousRun::GuestExit => format!(
+                "Previous run ended by the game itself (`svcExitProcess`: the guest asked to exit, not a kill) — started {started}."
+            ),
+            _ => format!(
+                "Previous run ended at its boot time limit — the designed end, and the guest's exit completed (started {started})."
+            ),
         });
         let _ = fs::remove_file(&marker);
         return Some(InterruptedReport {
@@ -640,6 +703,179 @@ pub struct LaunchPlan {
     pub notes: Vec<String>,
 }
 
+/// The facts the launch decision is taken on, written with it (`in=` on the journal's `launch` line), so the journal of a device, read on a Mac,
+/// replays the decision ([`launch_kind`], [`replay_journal`]): a launch line whose recorded action is not the replayed one is a decision this code
+/// would no longer take.  A fact the decision never reached stays false (the branches are tried in order and the first one that applies decides).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchInputs {
+    /// the previous run was interrupted (a kill, a fault): nothing starts
+    pub interrupted: bool,
+    /// `gameapp.args` was there
+    pub args: bool,
+    /// and it was read into a request
+    pub args_ok: bool,
+    /// `gameapp.continue` was there
+    pub cont: bool,
+    /// and it names a game
+    pub cont_game: bool,
+    /// `gameapp.boot-only` was there
+    pub boot: bool,
+    /// and it was readable
+    pub boot_read: bool,
+    /// a distribution certificate: no code runs from Documents
+    pub dist: bool,
+    /// the framework on disk was built by this version of the app
+    pub fw_fresh: bool,
+    /// signed ad hoc for export only
+    pub export_only: bool,
+    /// a boot from this request was started and never came back
+    pub attempted: bool,
+}
+
+impl LaunchInputs {
+    fn flags(&self) -> [(&'static str, bool); 11] {
+        [
+            ("interrupted", self.interrupted),
+            ("args", self.args),
+            ("args_ok", self.args_ok),
+            ("cont", self.cont),
+            ("cont_game", self.cont_game),
+            ("boot", self.boot),
+            ("boot_read", self.boot_read),
+            ("dist", self.dist),
+            ("fw_fresh", self.fw_fresh),
+            ("export_only", self.export_only),
+            ("attempted", self.attempted),
+        ]
+    }
+
+    /// The true facts joined by `+` (`-` for none): `args+args_ok`.
+    pub fn encode(&self) -> String {
+        let on: Vec<&str> = self
+            .flags()
+            .iter()
+            .filter(|(_, v)| *v)
+            .map(|(k, _)| *k)
+            .collect();
+        if on.is_empty() {
+            "-".into()
+        } else {
+            on.join("+")
+        }
+    }
+
+    /// The reverse of [`encode`](Self::encode); `None` for a name this code does not know (a journal of another version: not replayed, never guessed).
+    pub fn decode(text: &str) -> Option<LaunchInputs> {
+        let mut i = LaunchInputs::default();
+        for name in text
+            .trim()
+            .split('+')
+            .filter(|n| !n.is_empty() && *n != "-")
+        {
+            let f = match name {
+                "interrupted" => &mut i.interrupted,
+                "args" => &mut i.args,
+                "args_ok" => &mut i.args_ok,
+                "cont" => &mut i.cont,
+                "cont_game" => &mut i.cont_game,
+                "boot" => &mut i.boot,
+                "boot_read" => &mut i.boot_read,
+                "dist" => &mut i.dist,
+                "fw_fresh" => &mut i.fw_fresh,
+                "export_only" => &mut i.export_only,
+                "attempted" => &mut i.attempted,
+                _ => return None,
+            };
+            *f = true;
+        }
+        Some(i)
+    }
+}
+
+/// The decision of [`decide_launch`] from its facts alone, as the name of the [`LaunchAction`] variant.  Pure: the journal's replay.
+pub fn launch_kind(i: &LaunchInputs) -> &'static str {
+    if i.interrupted {
+        "Nothing"
+    } else if i.args {
+        if i.args_ok { "Run" } else { "Nothing" }
+    } else if i.cont {
+        if i.cont_game {
+            "ContinueBuild"
+        } else {
+            "Nothing"
+        }
+    } else if i.boot && i.boot_read && !i.dist && i.fw_fresh && !i.export_only && !i.attempted {
+        "BootOnly"
+    } else {
+        "Nothing"
+    }
+}
+
+/// The app's version and the device's model, for the journal's `launch` lines (`hc_core::decisions::set_context`), and one `app` line in the
+/// journal of `docs`: a journal shared from a device says which app and which device wrote the lines after it.
+pub fn set_journal_context(docs: &Docs, app: &str, device: &str) {
+    hc_core::decisions::set_context(app, device);
+    let _ = hc_core::decisions::record(
+        docs.root(),
+        crate::util::now_secs(),
+        "app",
+        &[("version", app), ("device", device)],
+    );
+}
+
+/// The name of an action's variant, as the journal writes it (`kind=`).
+pub fn action_kind(a: &LaunchAction) -> &'static str {
+    match a {
+        LaunchAction::Nothing => "Nothing",
+        LaunchAction::Run(_) => "Run",
+        LaunchAction::ContinueBuild { .. } => "ContinueBuild",
+        LaunchAction::BootOnly => "BootOnly",
+    }
+}
+
+/// One launch line of a journal, replayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replayed {
+    pub at: i64,
+    /// what the device decided (`kind=`)
+    pub recorded: String,
+    /// what this code decides from the same facts; `None`: the line has no `in=` (an older journal) or a fact this code does not know
+    pub replayed: Option<&'static str>,
+    pub app: String,
+    pub device: String,
+}
+
+impl Replayed {
+    pub fn matches(&self) -> Option<bool> {
+        self.replayed.map(|r| r == self.recorded)
+    }
+}
+
+/// Every `launch` line of a journal's text (`gameapp.decisions.tsv`, the `.1` first when both are given one after the other), replayed.
+pub fn replay_journal(text: &str) -> Vec<Replayed> {
+    text.lines()
+        .filter_map(hc_core::decisions::Decision::parse)
+        .filter(|d| d.kind == "launch")
+        .map(|d| {
+            let get = |k: &str| {
+                d.fields
+                    .iter()
+                    .find(|(key, _)| key == k)
+                    .map(|(_, v)| v.clone())
+            };
+            Replayed {
+                at: d.at,
+                recorded: get("kind").unwrap_or_default(),
+                replayed: get("in")
+                    .and_then(|t| LaunchInputs::decode(&t))
+                    .map(|i| launch_kind(&i)),
+                app: get("app").unwrap_or_default(),
+                device: get("device").unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
 /// The launch path of `GameAppViewController.ViewDidLoad`, in its order: report an interrupted run first (and then start NOTHING: after a kill an auto-run on every launch
 /// became a loop of ~3.5 GiB attempts, docs/MEMORY.md), else a one-shot `gameapp.args`, else a pending continuation, else the chain's own boot-only request. A reopen after
 /// a CLEAN end finishes the refusing run; a reopen after a kill is not a request, so this can never become a retry loop.
@@ -652,6 +888,12 @@ pub fn decide_launch(docs: &Docs, facts: &LaunchFacts<'_>) -> LaunchPlan {
         notes.extend(r.notes);
     }
     let mut action = LaunchAction::Nothing;
+    let mut inputs = LaunchInputs {
+        interrupted,
+        args: had_args,
+        dist: facts.cannot_run_here,
+        ..Default::default()
+    };
     if interrupted {
         if had_args {
             notes.push("gameapp.args present, but the previous run was interrupted — not starting again; tap Set up and play on a game to start one".into());
@@ -666,13 +908,16 @@ pub fn decide_launch(docs: &Docs, facts: &LaunchFacts<'_>) -> LaunchPlan {
                 {
                     notes.push("gameapp.args: paths re-resolved under the current Documents (the stored ones were stale)".into());
                 }
+                inputs.args_ok = true;
                 action = LaunchAction::Run(r);
             }
             Err(e) => notes.push(e),
         }
     } else if docs.continue_file().exists() {
+        inputs.cont = true;
         let text = read_text(&docs.continue_file()).unwrap_or_default();
         let game = key_of(&text, "game");
+        inputs.cont_game = !game.is_empty();
         if game.is_empty() {
             let _ = fs::remove_file(docs.continue_file());
         } else {
@@ -685,7 +930,9 @@ pub fn decide_launch(docs: &Docs, facts: &LaunchFacts<'_>) -> LaunchPlan {
             };
         }
     } else if docs.boot_only().exists() {
+        inputs.boot = true;
         let content = read_text(&docs.boot_only());
+        inputs.boot_read = content.is_ok();
         if let Err(e) = &content {
             notes.push(format!("gameapp.boot-only is unreadable: {e} — not starting; tap Play to boot the framework"));
         }
@@ -703,6 +950,11 @@ pub fn decide_launch(docs: &Docs, facts: &LaunchFacts<'_>) -> LaunchPlan {
                 facts.current_build,
                 facts.current_framework_id,
             );
+            inputs.fw_fresh = fw == FrameworkState::Fresh;
+            inputs.export_only =
+                parse_framework_stamp(stamp.as_deref()).is_some_and(|s| s.export_only);
+            inputs.attempted =
+                classify_boot_request(true, Some(&req)) == BootRequestState::Attempted;
             if facts.cannot_run_here {
                 // A distribution certificate: the boot would be refused at the dlopen ("file system sandbox blocked mmap()"), and starting it at every launch was the "iBuilder starts again" loop (2026-11-18).
                 let _ = fs::remove_file(docs.boot_only());
@@ -723,6 +975,25 @@ pub fn decide_launch(docs: &Docs, facts: &LaunchFacts<'_>) -> LaunchPlan {
             }
         }
     }
+    // the facts and the pure rule agree: a branch added above without its fact would make every replay of it wrong
+    debug_assert_eq!(launch_kind(&inputs), action_kind(&action), "{inputs:?}");
+    // Ce que l'écran décide, et pourquoi : une ligne, pas une explication reconstruite plus tard. Les faits (`in=`) la rendent rejouable
+    // (`replay_journal`), l'app et l'appareil (`hc_core::decisions::context`) disent d'où vient la ligne.
+    let (app, device) = hc_core::decisions::context().unwrap_or_default();
+    let _ = hc_core::decisions::record(
+        docs.root(),
+        crate::util::now_secs(),
+        "launch",
+        &[
+            ("kind", action_kind(&action)),
+            ("in", inputs.encode().as_str()),
+            ("interrupted", if interrupted { "yes" } else { "no" }),
+            ("app", app.as_str()),
+            ("device", device.as_str()),
+            ("action", &format!("{action:?}")),
+            ("notes", notes.join(" | ").as_str()),
+        ],
+    );
     LaunchPlan {
         action,
         interrupted,
@@ -1570,5 +1841,236 @@ mod tests {
             std::fs::read_to_string(docs.boot_only()).unwrap(),
             "attempted pid 1"
         );
+    }
+
+    /// A game that calls `svcExitProcess` ends itself, then the host goes on writing into the guest
+    /// log: the last line is not the exit line, so the classification used to read "killed or
+    /// unknown" and every launch showed the interruption banner after a normal game exit.
+    #[test]
+    fn a_game_that_ended_itself_is_not_an_interruption() {
+        let d = TempDir::new("launch-guest-exit");
+        let docs = Docs::new(d.path());
+        write(docs.join("Grizzy.nsp"), "x");
+        write(
+            docs.running(),
+            "2026-01-01T00:00:00.0000000Z pid 5\ngame=Grizzy.nsp",
+        );
+        write(
+            docs.stage_file(),
+            "stage 5/5: booting the guest (dlopen + dm_host_probe_boot -> nnMain)\n",
+        );
+        write(
+            docs.chain_log(),
+            "[gameapp] dm_host_probe_boot(patched=\"x\" modules=\"main\", profile=\"p\")\n",
+        );
+        // the banner is written when a run's log opens (`log::FileLog::open`), before the guest's own
+        // lines: the order the real journal has, and what lets the scan stop at a run's start
+        write(
+            docs.guest_log(),
+            "==== guest output, pid 10757 (what the host and the game wrote to fd 1/2) ====\n\
+             [dm] >>> nnMain\n\
+             [dm] svcExitProcess\n\
+             [dm] received svcExitProcess: graceful exit\n\
+             [dm] graceful exit done (0.000 s)\n\
+             [dm] [nvn] null device: 743 names\n",
+        );
+        assert_eq!(
+            last_exit_cause_of(&docs.guest_log()).as_deref(),
+            Some("[dm] received svcExitProcess: graceful exit")
+        );
+        let r = report_interrupted_run(&docs).unwrap();
+        assert!(!r.interrupted, "{:?}", r.notes);
+        assert_eq!(r.kind, PreviousRun::GuestExit);
+        assert!(!docs.running().exists(), "the marker is consumed once");
+        assert!(
+            r.notes.iter().any(|n| n.contains("by the game itself")),
+            "{:?}",
+            r.notes
+        );
+    }
+
+    /// The journal is append-only across launches: a clean exit of an EARLIER launch must not classify
+    /// the launch that follows it, which was killed by jetsam (banner, no signal line, nothing after).
+    /// Reading the whole file made that run read as "the game ended itself": no interruption banner,
+    /// no diagnosis, and `Store::reconcile` did not count the failed start of an OTA host on trial.
+    #[test]
+    fn an_exit_cause_of_an_earlier_launch_does_not_classify_this_one() {
+        let d = TempDir::new("launch-stale-cause");
+        let docs = Docs::new(d.path());
+        write(docs.join("Grizzy.nsp"), "x");
+        write(
+            docs.running(),
+            "2026-01-01T00:00:00.0000000Z pid 5\ngame=Grizzy.nsp",
+        );
+        write(
+            docs.stage_file(),
+            "stage 5/5: booting the guest (dlopen + dm_host_probe_boot -> nnMain)\n",
+        );
+        write(
+            docs.chain_log(),
+            "[gameapp] dm_host_probe_boot(patched=\"x\" modules=\"main\", profile=\"p\")\n",
+        );
+        write(
+            docs.guest_log(),
+            "==== guest output, pid 100 (run 1: the game ended itself) ====\n\
+             [dm] >>> nnMain\n\
+             [dm] received svcExitProcess: graceful exit\n\
+             [dm] graceful exit done (0.000 s)\n\
+             \n\
+             ==== guest output, pid 200 (run 2: killed, nothing written after the banner) ====\n",
+        );
+        assert_eq!(
+            last_exit_cause_of(&docs.guest_log()),
+            None,
+            "run 1's cause is not run 2's"
+        );
+        let r = report_interrupted_run(&docs).unwrap();
+        assert!(r.interrupted, "{:?}", r.notes);
+        assert_eq!(r.kind, PreviousRun::KilledOrUnknown);
+    }
+}
+
+/// Le journal de décisions borné (amélioration 9) : après coup, sur l'iPhone, la question est
+/// « pourquoi ce bandeau / pourquoi ce lancement ? ». Une ligne par décision, avec sa raison.
+#[cfg(test)]
+mod decision_journal_tests {
+    use super::*;
+    use crate::testutil::{TempDir, write};
+
+    #[test]
+    fn a_killed_run_and_the_launch_after_it_both_leave_a_line() {
+        let d = TempDir::new("decisions");
+        let docs = Docs::new(d.path());
+        // A previous run left its marker and no clean end anywhere: the kill verdict.
+        write(docs.running(), "started 2026-01-01\n");
+        write(docs.stage_file(), "[dm] build: stage 3\n");
+        write(docs.chain_log(), "[dm] build: stage 3\n");
+        let fw = d.join("DmGameProbe.framework/DmGameProbe");
+        let flat = d.join("extract/flat");
+        let plan = decide_launch(
+            &docs,
+            &LaunchFacts {
+                current_build: "1.0",
+                current_framework_id: "",
+                cannot_run_here: false,
+                framework: &fw,
+                flat: &flat,
+            },
+        );
+        assert!(plan.interrupted, "{:?}", plan.notes);
+        let lines = hc_core::decisions::read(docs.root());
+        assert!(lines.iter().any(|l| l.kind == "exit"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.kind == "launch"), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.fields.is_empty()),
+            "every decision carries its reason: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_inputs_survive_the_journal_and_replay_to_the_same_decision() {
+        for i in [
+            LaunchInputs::default(),
+            LaunchInputs {
+                args: true,
+                args_ok: true,
+                ..Default::default()
+            },
+            LaunchInputs {
+                interrupted: true,
+                args: true,
+                ..Default::default()
+            },
+            LaunchInputs {
+                boot: true,
+                boot_read: true,
+                fw_fresh: true,
+                ..Default::default()
+            },
+            LaunchInputs {
+                boot: true,
+                boot_read: true,
+                fw_fresh: true,
+                attempted: true,
+                dist: true,
+                ..Default::default()
+            },
+            LaunchInputs {
+                cont: true,
+                cont_game: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                LaunchInputs::decode(&i.encode()),
+                Some(i.clone()),
+                "{}",
+                i.encode()
+            );
+        }
+        assert_eq!(
+            LaunchInputs::decode("args+from_the_future"),
+            None,
+            "an unknown fact is not guessed"
+        );
+        assert_eq!(
+            launch_kind(&LaunchInputs {
+                boot: true,
+                boot_read: true,
+                fw_fresh: true,
+                ..Default::default()
+            }),
+            "BootOnly"
+        );
+        assert_eq!(
+            launch_kind(&LaunchInputs {
+                boot: true,
+                boot_read: true,
+                fw_fresh: true,
+                export_only: true,
+                ..Default::default()
+            }),
+            "Nothing"
+        );
+        assert_eq!(
+            launch_kind(&LaunchInputs {
+                interrupted: true,
+                args: true,
+                args_ok: true,
+                ..Default::default()
+            }),
+            "Nothing"
+        );
+    }
+
+    #[test]
+    fn a_device_journal_replays_on_the_mac() {
+        let d = TempDir::new("decisions-replay");
+        let docs = Docs::new(d.path());
+        let fw = d.join("DmGameProbe.framework/DmGameProbe");
+        let flat = d.join("extract/flat");
+        let f = LaunchFacts {
+            current_build: "B",
+            current_framework_id: "",
+            cannot_run_here: false,
+            framework: &fw,
+            flat: &flat,
+        };
+        // a launch with nothing to do, then one after a kill, then one with an unreadable request
+        decide_launch(&docs, &f);
+        write(docs.running(), "started 2026-01-01\n");
+        write(docs.stage_file(), "[dm] build: stage 3\n");
+        decide_launch(&docs, &f);
+        write(docs.continue_file(), "stage=3\n");
+        decide_launch(&docs, &f);
+        let mut text = fs::read_to_string(hc_core::decisions::path_in(docs.root())).unwrap();
+        // a line of an older journal (no `in=`) and one whose recorded action this code would not take
+        text.push_str("5\tlaunch\tkind=Nothing\taction=Nothing\n");
+        text.push_str("6\tlaunch\tkind=BootOnly\tin=-\n");
+        let r = replay_journal(&text);
+        assert_eq!(r.len(), 5, "{r:?}");
+        assert!(r[..3].iter().all(|x| x.matches() == Some(true)), "{r:?}");
+        assert_eq!(r[3].matches(), None);
+        assert_eq!(r[4].matches(), Some(false));
     }
 }

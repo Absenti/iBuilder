@@ -1,0 +1,527 @@
+# engine-patches-next only: Apple Silicon FEAT_WFxT power-saving spin pause (dm_spin.h, DM_WFET) and frame workgroup coordination (frame_wg.h, DM_FRAME_WG); test t_wfet_wg.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index d85764b..cb58433 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -25,6 +25,8 @@
+ #endif
+ #include <os/os_sync_wait_on_address.h>   // the uniform copy hand-off (nvn_rec.h ubc_wait)
+ #include <malloc/malloc.h>
++#include "../../host/dm_spin.h"
++#include "../../host/frame_wg.h"
+ #if TARGET_OS_IPHONE
+ #include <os/proc.h>   // os_proc_available_memory: for the memory readout line
+ #endif
+@@ -3184,6 +3186,7 @@ void mtl_prepare(void) {
+ enum { MLZ_W_NONE, MLZ_W_LOAD, MLZ_W_LOAD_S, MLZ_W_OWN_CLEAR, MLZ_W_CLEAR_ONLY, MLZ_W_VIEW, MLZ_W_POOL, MLZ_W_SAMPLE, MLZ_W_COPY_SRC, MLZ_W_COPY_DST, MLZ_W_CLEAR_TEX,
+        MLZ_W_CPU, MLZ_W_DLSS, MLZ_W_NOT_FUSED, MLZ_W_REMADE, MLZ_W_AHEAD, MLZ_W_PASS, MLZ_W_RELEASE, MLZ_W_MAKE, MLZ_W_HEAP, MLZ_W_N };
+ void mtl_sub_begin(void) {
++    dm_frame_wg_frame_begin(0);
+     mtl_init(); g_sub_serial++; g_seg = 0; g_vis_need = 1; g_fb_tiled_bar = 0;   // until its first samples-passed reset or report (vis_need_scan)
+     g_msf_n = 0;   // 0542: a plan names an op of one submission's command memory (freed after it; a new one can reuse the address)
+     treg_sparse_notes();   // the mappings made before this submission
+@@ -32835,6 +32838,7 @@ static void hud_layer(CAMetalLayer *layer) {
+     });
+ }
+ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint64_t frame, uint64_t ticket, const int crop[4], uint64_t ev_val, unsigned flags, id<CAMetalDrawable> supplied, double target_ts, double latch_ts, uint64_t snap_v, uint64_t pin_serial, int *pin_handed) {
++    dm_frame_wg_frame_begin(period > 0 ? (uint64_t)(period * 1e9) : 16666667ull);
+     t_present_vi = (flags & PRESENT_VI_HDR) != 0;
+     t_present_origin_ll = (flags & PRESENT_ORIGIN_LL) != 0;
+     if (g_present_stall_ns) { struct timespec ts = {0, (long)g_present_stall_ns}; nanosleep(&ts, NULL); }
+diff --git a/dm/gfx/nvn/nvn_rec.h b/dm/gfx/nvn/nvn_rec.h
+index ac779be..ca56f48 100644
+--- a/dm/gfx/nvn/nvn_rec.h
++++ b/dm/gfx/nvn/nvn_rec.h
+@@ -41,9 +41,19 @@ static inline void ubc_kick(void) {
+ }
+ static void *ubc_thread(void *arg) {
+     (void)arg; pthread_setname_np("dm-ub-copy"); pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++    dm_frame_wg_join_current();
+     for (uint64_t t = 0;;) {
+         uint64_t h = atomic_load_explicit(&g_ubc_head, memory_order_acquire);
+-        for (int spin = 0; spin < 2000 && t == h && !atomic_load_explicit(&g_ubc_stop, memory_order_relaxed); spin++) h = atomic_load_explicit(&g_ubc_head, memory_order_acquire);   // a submission queues copies in bursts: stay awake a moment
++        int wfet = dm_wfet_enabled();
++        int max_spin = wfet ? 512 : 2000;
++        for (int spin = 0; spin < max_spin && t == h && !atomic_load_explicit(&g_ubc_stop, memory_order_relaxed); spin++) {
++#if defined(__aarch64__)
++            if (spin < 256 || !wfet) __builtin_arm_yield(); else dm_spin_pause_ns(200);
++#else
++            if (spin >= 256 && wfet) dm_spin_pause_ns(200);
++#endif
++            h = atomic_load_explicit(&g_ubc_head, memory_order_acquire);
++        }   // a submission queues copies in bursts: stay awake a moment
+         while (t == h && !atomic_load(&g_ubc_stop)) {   // the flag first, then the word (both sequentially consistent, as the pusher's store and flag load): a push sees the flag or this sees the push
+             atomic_store(&g_ubc_sleeping, 1);
+             if ((h = atomic_load(&g_ubc_head)) != t || atomic_load(&g_ubc_stop)) break;
+@@ -59,14 +69,25 @@ static void *ubc_thread(void *arg) {
+         if (atomic_load(&g_ubc_waiting)) { atomic_fetch_add_explicit(&g_ubc_wakes, 1, memory_order_relaxed); os_sync_wake_by_address_all(&g_ubc_done, sizeof g_ubc_done, OS_SYNC_WAKE_BY_ADDRESS_NONE); }
+     }
+     atomic_store(&g_ubc_exited, 1);
++    dm_frame_wg_leave_current();
+     return NULL;
+ }
+ // Wait until the first seq ops are made (the replay thread, or the encode thread at a commit): spin a moment, then sleep on g_ubc_done
+ static void ubc_wait(uint64_t seq) {
+     if (atomic_load_explicit(&g_ubc_done, memory_order_acquire) >= seq) return;
+     uint64_t w0 = ws_t0();
++    int wfet = dm_wfet_enabled();
++    int max_spin = wfet ? 512 : UBC_SPIN;
+     for (int spin = 0;; spin++) {   // the copies are queued, so the copy thread is awake or woken by their push
+-        if (spin < UBC_SPIN) { __builtin_arm_yield(); if (atomic_load_explicit(&g_ubc_done, memory_order_acquire) >= seq) break; continue; }
++        if (spin < max_spin) {
++#if defined(__aarch64__)
++            if (spin < 256 || !wfet) __builtin_arm_yield(); else dm_spin_pause_ns(200);
++#else
++            if (spin >= 256 && wfet) dm_spin_pause_ns(200);
++#endif
++            if (atomic_load_explicit(&g_ubc_done, memory_order_acquire) >= seq) break;
++            continue;
++        }
+         atomic_fetch_add(&g_ubc_waiting, 1);   // counted first, then the word (as the copy thread's store and count load): it sees this waiter or this sees its store
+         uint64_t d = atomic_load(&g_ubc_done);
+         if (d < seq) os_sync_wait_on_address(&g_ubc_done, d, sizeof g_ubc_done, OS_SYNC_WAIT_ON_ADDRESS_NONE);
+@@ -354,6 +375,7 @@ static void rec_exec(const rec_t *r) {
+ static void *rec_thread(void *arg) {
+     (void)arg; pthread_setname_np("dm-encode");
+     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++    dm_frame_wg_join_current();
+     void *rt = nvn_rt_join("encode thread");   // it makes the frame's Metal calls: it declares the frame's deadline too (hle_nvn.c rt_tick)
+     for (;;) {
+         pthread_mutex_lock(&g_rb_mu);
+@@ -378,6 +400,7 @@ static void *rec_thread(void *arg) {
+         if (!g_rb_head) pthread_cond_broadcast(&g_rb_idle);
+         pthread_mutex_unlock(&g_rb_mu);
+     }
++    dm_frame_wg_leave_current();
+     return NULL;
+ }
+ 
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index 47f0e8d..d8d765e 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -566,6 +566,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     atomic_store(&g_seg_inflight, 0);
+     atomic_store(&g_slow_res_commits, 0); atomic_store(&g_slow_queue_commits, 0);
+     atomic_store(&g_link_presenting, 0); atomic_store(&g_present_suspended, 0); atomic_store(&g_present_discard, 0);
++    dm_frame_wg_teardown();
+     g_present_link_env = 0;
+     atomic_store(&g_fstep_fine, 0);
+     g_link_applied = 0; g_link_vrr_was = 0; g_link_gvrr_was = 0; g_link_hz_was = 0; g_link_waited = 0;
+diff --git a/dm/host/dm_spin.h b/dm/host/dm_spin.h
+new file mode 100644
+index 0000000..2435105
+--- /dev/null
++++ b/dm/host/dm_spin.h
+@@ -0,0 +1,59 @@
++// Apple Silicon FEAT_WFxT power-saving spin pause (DM_WFET=0|1, auto when FEAT_WFxT is present).
++#pragma once
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdatomic.h>
++#include <sys/sysctl.h>
++
++static _Atomic int g_dm_wfet_state = -1; // -1 uninit, 0 off/unsupported, 1 enabled
++static _Atomic uint64_t g_dm_cntfrq;
++
++static inline int dm_wfet_supported(void) {
++#if defined(__aarch64__)
++    int v = 0; size_t sz = sizeof(v);
++    if (sysctlbyname("hw.optional.arm.FEAT_WFxT", &v, &sz, NULL, 0) == 0 && v == 1) return 1;
++#endif
++    return 0;
++}
++
++static inline void dm_wfet_init(void) {
++    const char *e = getenv("DM_WFET");
++    if (e && !strcmp(e, "0")) { atomic_store_explicit(&g_dm_wfet_state, 0, memory_order_release); return; }
++    int sup = dm_wfet_supported();
++#if defined(__aarch64__)
++    if (sup) {
++        uint64_t freq = 0;
++        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
++        atomic_store_explicit(&g_dm_cntfrq, freq, memory_order_relaxed);
++        atomic_store_explicit(&g_dm_wfet_state, freq ? 1 : 0, memory_order_release);
++        return;
++    }
++#endif
++    (void)sup;
++    atomic_store_explicit(&g_dm_wfet_state, 0, memory_order_release);
++}
++
++static inline int dm_wfet_enabled(void) {
++    int st = atomic_load_explicit(&g_dm_wfet_state, memory_order_acquire);
++    if (__builtin_expect(st < 0, 0)) { dm_wfet_init(); st = atomic_load_explicit(&g_dm_wfet_state, memory_order_acquire); }
++    return st == 1;
++}
++
++static inline void dm_spin_pause_ns(uint64_t ns) {
++#if defined(__aarch64__)
++    uint64_t freq = atomic_load_explicit(&g_dm_cntfrq, memory_order_relaxed);
++    if (ns > 0 && dm_wfet_enabled() && freq > 0) {
++        uint64_t ticks = (ns * freq) / 1000000000ull;
++        if (ticks == 0) ticks = 1;
++        uint64_t now = 0;
++        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
++        register uint64_t deadline __asm__("x0") = now + ticks;
++        __asm__ volatile(".inst 0xd5031000" :: "r"(deadline) : "memory"); // wfet x0
++        return;
++    }
++    __asm__ volatile("yield" ::: "memory");
++#else
++    (void)ns;
++#endif
++}
+diff --git a/dm/host/frame_wg.h b/dm/host/frame_wg.h
+new file mode 100644
+index 0000000..f92c7c3
+--- /dev/null
++++ b/dm/host/frame_wg.h
+@@ -0,0 +1,180 @@
++// Frame workgroup coordination (DM_FRAME_WG=0|1, default 1).
++// Uses public <os/workgroup.h> os_workgroup_parallel_create on both macOS 11+ and iOS 14+ (no private SPIs).
++#pragma once
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdatomic.h>
++#include <pthread.h>
++#include <pthread/qos.h>
++#include <os/workgroup.h>
++
++static _Atomic int g_frame_wg_on = -1;
++static _Atomic uint64_t g_frame_wg_epoch = 1;
++static pthread_mutex_t g_frame_wg_mu = PTHREAD_MUTEX_INITIALIZER;
++static os_workgroup_t g_frame_wg;
++
++typedef struct {
++    void *wg_ptr;
++    os_workgroup_join_token_s tok;
++    uint64_t epoch;
++} dm_frame_wg_thr_t;
++
++static pthread_once_t g_frame_wg_key_once = PTHREAD_ONCE_INIT;
++static pthread_key_t g_frame_wg_key;
++
++static inline os_workgroup_t dm_frame_wg_borrow(void *p) {
++#if __has_feature(objc_arc)
++    return (__bridge os_workgroup_t)p;
++#else
++    return (os_workgroup_t)p;
++#endif
++}
++
++static inline void *dm_frame_wg_retain_ptr(os_workgroup_t wg) {
++#if __has_feature(objc_arc)
++    return (__bridge_retained void *)wg;
++#else
++    return (void *)os_retain(wg);
++#endif
++}
++
++static inline void dm_frame_wg_release_ptr(void *p) {
++    if (!p) return;
++#if __has_feature(objc_arc)
++    (void)(__bridge_transfer os_workgroup_t)p;
++#else
++    os_release((os_workgroup_t)p);
++#endif
++}
++
++static void dm_frame_wg_thr_leave(dm_frame_wg_thr_t *s) {
++    if (!s || !s->wg_ptr) return;
++    if (__builtin_available(iOS 14.0, macOS 11.0, *)) {
++        os_workgroup_leave(dm_frame_wg_borrow(s->wg_ptr), &s->tok);
++    }
++    dm_frame_wg_release_ptr(s->wg_ptr);
++    s->wg_ptr = NULL;
++    s->epoch = 0;
++}
++
++static void dm_frame_wg_thr_dtor(void *p) {
++    dm_frame_wg_thr_t *s = (dm_frame_wg_thr_t *)p;
++    if (!s) return;
++    dm_frame_wg_thr_leave(s);
++    free(s);
++}
++
++static void dm_frame_wg_key_init(void) {
++    pthread_key_create(&g_frame_wg_key, dm_frame_wg_thr_dtor);
++}
++
++static inline dm_frame_wg_thr_t *dm_frame_wg_thr_get(int create) {
++    pthread_once(&g_frame_wg_key_once, dm_frame_wg_key_init);
++    dm_frame_wg_thr_t *s = (dm_frame_wg_thr_t *)pthread_getspecific(g_frame_wg_key);
++    if (!s && create) {
++        s = (dm_frame_wg_thr_t *)calloc(1, sizeof(*s));
++        if (s) pthread_setspecific(g_frame_wg_key, s);
++    }
++    return s;
++}
++
++static inline int dm_frame_wg_enabled(void) {
++    int v = atomic_load_explicit(&g_frame_wg_on, memory_order_acquire);
++    if (__builtin_expect(v < 0, 0)) {
++        const char *e = getenv("DM_FRAME_WG");
++        v = !(e && !strcmp(e, "0"));
++        atomic_store_explicit(&g_frame_wg_on, v, memory_order_release);
++    }
++    return v;
++}
++
++static inline void dm_frame_wg_init(void) {
++    if (!dm_frame_wg_enabled()) return;
++    pthread_mutex_lock(&g_frame_wg_mu);
++    if (!g_frame_wg) {
++        if (__builtin_available(iOS 14.0, macOS 11.0, *)) {
++            g_frame_wg = (os_workgroup_t)os_workgroup_parallel_create("dm.frame", NULL);
++        }
++    }
++    pthread_mutex_unlock(&g_frame_wg_mu);
++}
++
++static inline void dm_frame_wg_leave_current(void) {
++    dm_frame_wg_thr_t *s = dm_frame_wg_thr_get(0);
++    dm_frame_wg_thr_leave(s);
++}
++
++static inline void dm_frame_wg_join_current(void) {
++    if (!dm_frame_wg_enabled()) return;
++    uint64_t ep = atomic_load_explicit(&g_frame_wg_epoch, memory_order_acquire);
++    dm_frame_wg_thr_t *s = dm_frame_wg_thr_get(0);
++    if (s && s->epoch == ep) return;
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++    if (s && s->wg_ptr) dm_frame_wg_thr_leave(s);
++    os_workgroup_t wg = NULL;
++    uint64_t cur_ep = 0;
++    pthread_mutex_lock(&g_frame_wg_mu);
++    if (!g_frame_wg) {
++        if (__builtin_available(iOS 14.0, macOS 11.0, *)) {
++            g_frame_wg = (os_workgroup_t)os_workgroup_parallel_create("dm.frame", NULL);
++        }
++    }
++    if (g_frame_wg) {
++#if __has_feature(objc_arc)
++        wg = g_frame_wg;
++#else
++        wg = (os_workgroup_t)os_retain(g_frame_wg);
++#endif
++    }
++    cur_ep = atomic_load_explicit(&g_frame_wg_epoch, memory_order_acquire);
++    pthread_mutex_unlock(&g_frame_wg_mu);
++    if (wg) {
++        if (!s) s = dm_frame_wg_thr_get(1);
++        if (s) {
++            if (__builtin_available(iOS 14.0, macOS 11.0, *)) {
++                if (os_workgroup_join(wg, &s->tok) == 0) {
++                    s->wg_ptr = dm_frame_wg_retain_ptr(wg);
++                }
++            }
++            s->epoch = cur_ep;
++        }
++#if !__has_feature(objc_arc)
++        os_release(wg);
++#endif
++    }
++}
++
++static inline void dm_frame_wg_frame_begin(uint64_t period_ns) {
++    (void)period_ns;
++    if (!dm_frame_wg_enabled()) return;
++    uint64_t ep = atomic_load_explicit(&g_frame_wg_epoch, memory_order_acquire);
++    dm_frame_wg_thr_t *s = dm_frame_wg_thr_get(0);
++    if (__builtin_expect(!s || s->epoch != ep, 0)) dm_frame_wg_join_current();
++}
++
++static inline void dm_frame_wg_frame_end(void) {
++    // Kept joined for the life of the present/render/encode/copy thread; left on exit or teardown.
++}
++
++static inline void dm_frame_wg_teardown(void) {
++    pthread_mutex_lock(&g_frame_wg_mu);
++    atomic_fetch_add_explicit(&g_frame_wg_epoch, 1, memory_order_acq_rel);
++    os_workgroup_t old_wg = g_frame_wg;
++    g_frame_wg = NULL;
++    atomic_store_explicit(&g_frame_wg_on, -1, memory_order_release);
++    pthread_mutex_unlock(&g_frame_wg_mu);
++    if (old_wg) {
++        if (__builtin_available(iOS 14.0, macOS 11.0, *)) {
++            os_workgroup_cancel(old_wg);
++        }
++    }
++    dm_frame_wg_leave_current();
++    if (old_wg) {
++#if !__has_feature(objc_arc)
++        os_release(old_wg);
++#else
++        old_wg = nil;
++#endif
++    }
++}
+diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
+index 08e849b..eabd1b9 100644
+--- a/dm/host/hle_thread.c
++++ b/dm/host/hle_thread.c
+@@ -22,6 +22,7 @@
+ #include <pthread/qos.h>
+ #include <dlfcn.h>
+ #include <stdatomic.h>
++#include "dm_spin.h"
+ #include "hle_thread_teardown_decl.inc"
+ 
+ #define R_TIMEOUT     0xEA01u   // Kernel module 1, description 117
+@@ -1050,6 +1051,7 @@ static void yield_spin_init(void) {
+     if (g_yield_clock != 2) LOG("DM_YIELD_CLOCK=%d: yield loops that read the clock %s", g_yield_clock, g_yield_clock ? "back off from their start, with no sleep to a predicted end" : "back off after the start, as other yields");
+     e = getenv("DM_SPIN"); const char *p = getenv("DM_SPIN_POLL");
+     g_spin_poll_ns = (p && *p ? strtoull(p, 0, 10) : 2000) * 1000; g_spin_on = !(e && *e && atoi(e) == 0);
++    dm_wfet_init();
+     if (!g_spin_on) LOG("DM_SPIN=0: spin waits do not yield or sleep");
+     else if (p && *p) LOG("DM_SPIN_POLL: spin waits poll for %llu µs, then yield", (unsigned long long)(g_spin_poll_ns / 1000));
+ }
+@@ -1066,7 +1068,8 @@ static void backoff_sleep(thr_t *me, uint64_t bo) { me->nbackoff++; me->sleeping
+ // sched_yield, or a short sleep once the wait has lasted run_ns past the back-off's start
+ static void yield_for(thr_t *me, uint64_t run_ns, int clock) {
+     uint64_t bo = yield_backoff_ns(run_ns, clock);
+-    if (bo) backoff_sleep(me, bo); else sched_yield();
++    if (bo) backoff_sleep(me, bo);
++    else { dm_spin_pause_ns(500); sched_yield(); }
+ }
+ // One yield SVC of the calling thread (me may be NULL); regs = the guest registers at the SVC.
+ // A run of yields is a wait only while the loop makes no progress: it also starts again when the caller's callee-saved registers x19–x28 differ from the last yield's. The SDK's
+@@ -1168,6 +1171,7 @@ void dm_spin_wait(uint64_t gate, uint64_t site) {
+     me->srun_svc = me->nsvc; me->nspin++;
+     if (site != me->spin_site || !me->spin_mod) { const module_t *m = module_of((void *)gate); me->spin_mod = m ? m->name : "?"; me->spin_site = site; }
+     if (g_spin_on && now - me->srun_t0 >= g_spin_poll_ns) { me->nyield++; yield_for(me, now - me->srun_t0, 0); }
++    else if (g_spin_on) dm_spin_pause_ns(200);
+     me->spin_ret = now_ns();
+ }
+ // Short timed waits as polls. A wait with a timeout under 20 µs (a condition variable, WaitSynchronization or WaitForAddress) that times out is a poll, as a SleepThread that short is
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+index 6b09062..0cef2f3 100644
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -720,3 +720,15 @@ $(B)/t_pad_map: t_pad_map.c ../pad_map.h ../steam_input.h ../dm_input.h | $(B)
+ 	$(CLANG) -O1 -Wall -Werror -o $@ t_pad_map.c
+ $(B)/t_controllers_mac: t_controllers_mac.m ../home_quit.h ../mac_menu_l10n.h ../pad_hid.h ../pad_hid_mac.h ../pad_gip.h ../pad_gip_mac.h ../pad_pro.h ../pad_apple.h ../input_map.h ../input_preferences_mac.h ../controllers_mac.m ../controllers_mac.h ../pad_jc1.h ../pad_jc1_mac.h ../pad_map.h ../pad_motion.h ../steam_input.h ../pad_slots.h ../front.h ../dm_input.h ../haptics_apple.h ../hle_haptics.h ../dm.h ../motion_apple.h ../motion_pro_mac.h ../motion_pro.h $(GAME_H) | $(B)
+ 	$(CLANG) $(GINC) -O1 -fobjc-arc -Wall -Werror -Wno-unused-function -o $@ t_controllers_mac.m -framework Cocoa -framework GameController -framework IOKit -framework IOUSBHost
++
++# engine-patches-next/0553: FEAT_WFxT spin pause (dm_spin.h) and frame workgroup (frame_wg.h)
++$(B)/t_wfet_wg: t_wfet_wg.c ../dm_spin.h ../frame_wg.h | $(B)
++	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ t_wfet_wg.c
++$(B)/t_wfet_wg_arc: t_wfet_wg.c ../dm_spin.h ../frame_wg.h | $(B)
++	$(CLANG) -O1 -g -fobjc-arc -x objective-c -Wall -Werror -Wno-unused-function -I.. -o $@ t_wfet_wg.c -framework Foundation
++.PHONY: check_t_wfet_wg
++check_t_wfet_wg: $(B)/t_wfet_wg $(B)/t_wfet_wg_arc
++	DM_WFET=1 DM_FRAME_WG=1 $(B)/t_wfet_wg
++	DM_WFET=0 DM_FRAME_WG=0 $(B)/t_wfet_wg
++	DM_WFET=1 DM_FRAME_WG=1 $(B)/t_wfet_wg_arc
++	DM_WFET=0 DM_FRAME_WG=0 $(B)/t_wfet_wg_arc
+diff --git a/dm/host/tests/t_wfet_wg.c b/dm/host/tests/t_wfet_wg.c
+new file mode 100644
+index 0000000..0180117
+--- /dev/null
++++ b/dm/host/tests/t_wfet_wg.c
+@@ -0,0 +1,101 @@
++// engine-patches-next/0553: FEAT_WFxT spin pause and frame workgroup lifecycle tests.
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <pthread.h>
++#include "dm_spin.h"
++#include "frame_wg.h"
++
++static int checks, failed;
++#define CHECK(c, ...) do { checks++; if (!(c)) { failed++; printf("  FAIL (line %d): ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
++
++static void *exit_without_leave_worker(void *arg) {
++    (void)arg;
++    dm_frame_wg_join_current();
++    dm_frame_wg_frame_begin(16666667ull);
++    return NULL; // pthread_key_t destructor must leave cleanly on exit
++}
++
++static struct {
++    pthread_mutex_t mu;
++    pthread_cond_t cv;
++    int phase;
++    uint64_t ep1;
++    uint64_t ep2;
++} g_surv = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0 };
++
++static void *surviving_worker(void *arg) {
++    (void)arg;
++    dm_frame_wg_join_current();
++    dm_frame_wg_thr_t *s1 = dm_frame_wg_thr_get(0);
++    g_surv.ep1 = s1 ? s1->epoch : 0;
++
++    pthread_mutex_lock(&g_surv.mu);
++    g_surv.phase = 1;
++    pthread_cond_broadcast(&g_surv.cv);
++    while (g_surv.phase < 2) pthread_cond_wait(&g_surv.cv, &g_surv.mu);
++    pthread_mutex_unlock(&g_surv.mu);
++
++    dm_frame_wg_frame_begin(16666667ull);
++    dm_frame_wg_thr_t *s2 = dm_frame_wg_thr_get(0);
++    g_surv.ep2 = s2 ? s2->epoch : 0;
++    return NULL; // destructor leaves session 2 workgroup
++}
++
++int main(void) {
++    int sup = dm_wfet_supported();
++    CHECK(sup == 0 || sup == 1, "dm_wfet_supported returns 0 or 1 (%d)", sup);
++    dm_wfet_init();
++    const char *ew = getenv("DM_WFET");
++    if (ew && !strcmp(ew, "0")) {
++        CHECK(dm_wfet_enabled() == 0, "DM_WFET=0 disables wfet");
++    } else {
++        CHECK(dm_wfet_enabled() == sup, "DM_WFET=1 matches hardware FEAT_WFxT (%d)", sup);
++    }
++    dm_spin_pause_ns(1000);
++    dm_spin_pause_ns(0);
++
++    const char *ewg = getenv("DM_FRAME_WG");
++    int wg_want = !(ewg && !strcmp(ewg, "0"));
++    CHECK(dm_frame_wg_enabled() == wg_want, "DM_FRAME_WG matches env (%d)", wg_want);
++    dm_frame_wg_init();
++    uint64_t ep0 = atomic_load_explicit(&g_frame_wg_epoch, memory_order_acquire);
++    dm_frame_wg_frame_begin(16666667ull);
++    dm_frame_wg_frame_begin(16666667ull);
++    dm_frame_wg_thr_t *s0 = dm_frame_wg_thr_get(0);
++    if (wg_want) CHECK(s0 && s0->epoch == ep0, "frame_begin syncs thread epoch once");
++    dm_frame_wg_frame_end();
++
++    // Thread-exit destructor leave without explicit dm_frame_wg_leave_current()
++    pthread_t t1;
++    CHECK(pthread_create(&t1, NULL, exit_without_leave_worker, NULL) == 0, "spawn exit_without_leave_worker");
++    pthread_join(t1, NULL);
++
++    // Cross-session teardown + re-init with a surviving worker thread
++    g_surv.phase = 0; g_surv.ep1 = 0; g_surv.ep2 = 0;
++    pthread_t t2;
++    CHECK(pthread_create(&t2, NULL, surviving_worker, NULL) == 0, "spawn surviving_worker");
++    pthread_mutex_lock(&g_surv.mu);
++    while (g_surv.phase < 1) pthread_cond_wait(&g_surv.cv, &g_surv.mu);
++    pthread_mutex_unlock(&g_surv.mu);
++
++    dm_frame_wg_teardown();
++    CHECK(atomic_load_explicit(&g_frame_wg_epoch, memory_order_acquire) == ep0 + 1, "teardown bumps epoch");
++    if (wg_want) setenv("DM_FRAME_WG", "1", 1); else setenv("DM_FRAME_WG", "0", 1);
++    dm_frame_wg_init();
++
++    pthread_mutex_lock(&g_surv.mu);
++    g_surv.phase = 2;
++    pthread_cond_broadcast(&g_surv.cv);
++    pthread_mutex_unlock(&g_surv.mu);
++    pthread_join(t2, NULL);
++
++    if (wg_want) {
++        CHECK(g_surv.ep1 == ep0, "surviving worker joined session 1 (%llu == %llu)", (unsigned long long)g_surv.ep1, (unsigned long long)ep0);
++        CHECK(g_surv.ep2 == ep0 + 1, "surviving worker re-joined session 2 (%llu == %llu)", (unsigned long long)g_surv.ep2, (unsigned long long)(ep0 + 1));
++    }
++
++    dm_frame_wg_teardown();
++    printf("t_wfet_wg (wfet=%d wg=%d): %d checks, %d failed\n", dm_wfet_enabled(), wg_want, checks, failed);
++    return failed ? 1 : 0;
++}

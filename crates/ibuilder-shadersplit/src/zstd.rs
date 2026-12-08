@@ -18,7 +18,7 @@ pub trait Zstd: Send + Sync {
     ) -> Result<Vec<u8>, String>;
 }
 
-/// The pure-Rust decoder
+/// The C `libzstd` decoder (named `Ruzstd` for API compatibility with callers)
 #[derive(Default, Clone, Copy)]
 pub struct Ruzstd;
 
@@ -33,6 +33,38 @@ impl Zstd for Ruzstd {
     }
 }
 
+fn cached_dict(
+    raw: &[u8],
+) -> Result<std::sync::Arc<zstd::dict::DecoderDictionary<'static>>, String> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    if raw.len() < 8 {
+        return Err("zstd dictionary is shorter than its header".into());
+    }
+    static CACHE: OnceLock<Mutex<HashMap<Vec<u8>, Arc<zstd::dict::DecoderDictionary<'static>>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let g = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(d) = g.get(raw) {
+            return Ok(Arc::clone(d));
+        }
+    }
+    // Validate and build outside the mutex so a corrupt dictionary cannot panic or poison the cache.
+    if zstd::zstd_safe::DDict::try_create(raw).is_none() {
+        return Err("zstd: invalid or corrupt dictionary".into());
+    }
+    let d = Arc::new(zstd::dict::DecoderDictionary::copy(raw));
+    let mut g = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = g.get(raw) {
+        return Ok(Arc::clone(existing));
+    }
+    if g.len() < 64 {
+        g.insert(raw.to_vec(), Arc::clone(&d));
+    }
+    Ok(d)
+}
+
 impl Ruzstd {
     /// [`Zstd::decompress`] with the cap on an unlimited decode as a parameter (the tests use a small one). A frame of RLE blocks is 32,768:1: 41 KB of input decoded to 1.25 GiB (2.2 GB RSS) before the cap.
     pub fn decompress_capped(
@@ -42,33 +74,53 @@ impl Ruzstd {
         max_length: Option<usize>,
         cap: usize,
     ) -> Result<Vec<u8>, String> {
-        use ruzstd::decoding::{Dictionary, FrameDecoder, StreamingDecoder};
-        let decoder = || -> Result<FrameDecoder, String> {
-            let mut fd = FrameDecoder::new();
-            if let Some(raw) = dict {
-                if raw.len() < 8 {
-                    return Err("zstd dictionary is shorter than its header".into());
-                }
-                let d =
-                    Dictionary::decode_dict(raw).map_err(|e| format!("zstd dictionary: {e}"))?;
-                fd.add_dict(d)
-                    .map_err(|e| format!("zstd dictionary: {e}"))?;
-            }
-            Ok(fd)
+        use std::cell::RefCell;
+        let prep_dict = match dict {
+            Some(raw) => Some(cached_dict(raw)?),
+            None => None,
         };
+        // Fast path: single frame with known uncompressed size <= cap and no max_length or dict
+        if max_length.is_none()
+            && prep_dict.is_none()
+            && data.len() >= 4
+            && data[..4] == ZSTD_MAGIC
+            && let Some(sz) = frame_size(data)
+            && sz <= cap as u64
+            && frame_len(data, 0) == Some(data.len())
+        {
+            thread_local! {
+                static DECOMP: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { RefCell::new(None) };
+            }
+            let fast = DECOMP.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = zstd::bulk::Decompressor::new().ok();
+                }
+                slot.as_mut().map(|d| {
+                    d.decompress(data, sz as usize)
+                        .map_err(|e| format!("zstd: {e}"))
+                })
+            });
+            if let Some(res) = fast {
+                return res;
+            }
+        }
+
         let mut out = Vec::new();
         if let Some(n) = max_length {
-            // `ZstdDecompressor().decompress(data, max_length)`: one frame
-            let mut sd = StreamingDecoder::new_with_decoder(data, decoder()?)
-                .map_err(|e| format!("zstd: {e}"))?;
-            (&mut sd)
+            let mut dec = match &prep_dict {
+                Some(d) => zstd::stream::read::Decoder::with_prepared_dictionary(data, d.as_ref())
+                    .map_err(|e| format!("zstd: {e}"))?,
+                None => zstd::stream::read::Decoder::with_buffer(data)
+                    .map_err(|e| format!("zstd: {e}"))?,
+            };
+            (&mut dec)
                 .take(n as u64)
                 .read_to_end(&mut out)
                 .map_err(|e| format!("zstd: {e}"))?;
             return Ok(out);
         }
-        // `zstd.decompress(data)`: every frame, one after the other (6aaf73ba: the files the zstd command decoded are decoded in process, concatenated frames included); a skippable frame
-        // gives nothing, anything else after a frame is an error
+
         let mut rest: &[u8] = data;
         loop {
             if rest.len() >= 8 && rest[0] & 0xf0 == 0x50 && rest[1..4] == [0x2a, 0x4d, 0x18] {
@@ -78,11 +130,17 @@ impl Ruzstd {
                 }
                 rest = &rest[8 + n..];
             } else {
-                let mut sd = StreamingDecoder::new_with_decoder(&mut rest, decoder()?)
-                    .map_err(|e| format!("zstd: {e}"))?;
+                let mut dec = match &prep_dict {
+                    Some(d) => {
+                        zstd::stream::read::Decoder::with_prepared_dictionary(&mut rest, d.as_ref())
+                            .map_err(|e| format!("zstd: {e}"))?
+                    }
+                    None => zstd::stream::read::Decoder::with_buffer(&mut rest)
+                        .map_err(|e| format!("zstd: {e}"))?,
+                };
                 // one byte more than the cap is read, to tell "fits exactly" from "passes it"
                 let room = (cap as u64 + 1).saturating_sub(out.len() as u64);
-                (&mut sd)
+                (&mut dec)
                     .take(room)
                     .read_to_end(&mut out)
                     .map_err(|e| format!("zstd: {e}"))?;
@@ -219,4 +277,29 @@ pub fn peek_cut(d: &[u8], n: usize) -> Result<Option<Vec<u8>>, ()> {
         }
     }
     Ok((out.len() >= n).then(|| out[..n].to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_zstd_dictionary_returns_error_without_poisoning_cache() {
+        // ZSTD formatted dictionary magic (0xEC30A437 LE) + dictID + truncated/corrupt entropy tables:
+        // libzstd's ZSTD_createDDict returns NULL on this input.
+        let mut bad_dict = vec![0x37, 0xa4, 0x30, 0xec, 0x01, 0x00, 0x00, 0x00];
+        bad_dict.extend_from_slice(&[0xff; 16]);
+        let frame = zstd::bulk::compress(b"hello world", 0).unwrap();
+        let err = Ruzstd
+            .decompress(&frame, Some(&bad_dict), None)
+            .expect_err("corrupt dictionary must fail with Err, not panic");
+        assert!(err.contains("dictionary"), "unexpected error: {err}");
+
+        // Cache mutex must remain usable for a subsequent valid raw-content dictionary.
+        let good_dict = b"raw-content-dictionary-bytes";
+        let out = Ruzstd
+            .decompress(&frame, Some(good_dict), None)
+            .expect("subsequent decompression after bad dict must succeed");
+        assert_eq!(out, b"hello world");
+    }
 }

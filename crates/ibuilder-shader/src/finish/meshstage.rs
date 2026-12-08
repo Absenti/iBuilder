@@ -92,6 +92,9 @@ pub struct MeshInfo {
     pub primitive_system: Option<i64>,
     pub primitive_builtins: Option<Vec<i64>>,
     pub spill: bool,
+    /// nxnative 34a7b06 (685d2aec): to_stage found per-primitive outputs or system values; the build writes the reflection's `mesh_stage.prim` from it (Metal 4 specialization zeros
+    /// per-primitive outputs, so the host builds this mesh shader's pipelines whole)
+    pub prim: bool,
     pub refused: Option<String>,
 }
 
@@ -133,6 +136,9 @@ impl MeshInfo {
         }
         if self.spill {
             m.insert("spill".into(), json!(1));
+        }
+        if self.prim {
+            m.insert("prim".into(), json!(1));
         }
         if let Some(r) = &self.refused {
             m.insert("refused".into(), json!(r));
@@ -191,6 +197,10 @@ impl MeshInfo {
         }
         i.spill = o
             .get("spill")
+            .map(|x| !x.is_null() && x != &json!(0) && x != &json!(false))
+            .unwrap_or(false);
+        i.prim = o
+            .get("prim")
             .map(|x| !x.is_null() && x != &json!(0) && x != &json!(false))
             .unwrap_or(false);
         i.refused = o
@@ -904,6 +914,9 @@ pub fn to_stage(
             .collect()
     };
     let pb = primitive_builtins(i);
+    if !pm.is_empty() || !pb.is_empty() {
+        i.prim = true;
+    }
     let read = |n: i64| -> Option<i64> { reads.map(|r| r.get(&n).copied().unwrap_or(0)) };
     let vm_ints: Vec<i64> = vm
         .iter()

@@ -1,5 +1,5 @@
 //! Unreal Engine 4 / 5's FMallocBinned3 in any module, found by what the engine itself holds, without a build ID
-//! (`ue_malloc.py`). The chain, each link unique or nothing is cut: the allocator's name (UTF-16 "Binned3"), its
+//! (`ue_malloc.py`). The chain, each link unique or nothing is cut: the allocator's name (UTF-8 or UTF-16 "Binned3"), its
 //! getter (GetDescriptiveName), the one data word holding the getter (a vtable slot), the constructor (the one
 //! function other than the vtable's two destructors that stores the vtable's address), and its call sites.
 
@@ -11,18 +11,108 @@ use std::collections::{BTreeMap, BTreeSet};
 /// the getter's slot -> the slot layouts of hle_uemalloc.c
 fn layout(slot: i64) -> Option<&'static str> {
     match slot {
+        17 => Some("Unreal Engine 4.24"),
         19 => Some("Unreal Engine 4.26 / 4.27"),
         22 => Some("Unreal Engine 5"),
-        26 => Some("Unreal Engine 5.6"),
+        23 => Some("Unreal Engine 4.27 with async trim"),
+        26 => Some("Unreal Engine 5.5 / 5.6"),
         _ => None,
     }
 }
 const RET: u32 = 0xD65F03C0;
+const TYPE_NAME: &[u8] = b"14FMallocBinned3\0";
 
 pub struct Found {
     pub calls: Vec<i64>,
     pub vtable: i64,
     pub slot: i64,
+    /// (the allocator's global, the GOT slot that holds the address of that global) when the constructor publishes
+    /// both before returning (UE 5.7.3): the observation gate replays the two stores
+    pub publish: Option<(i64, i64)>,
+}
+
+/// `loader_census.adrp`: (rd, page)
+fn adrp_of(w: u32, pc: i64) -> Option<(u32, i64)> {
+    is_adrp(w).then_some((w & 31, adrp_page(w, pc)))
+}
+/// `loader_census.addimm`: (rd, rn, imm12)
+fn addimm(w: u32) -> Option<(u32, u32, i64)> {
+    (w & 0xffc00000 == 0x91000000).then_some((w & 31, (w >> 5) & 31, ((w >> 10) & 0xfff) as i64))
+}
+/// `loader_census.ldr64`: (rt, rn, byte offset)
+fn ldr64(w: u32) -> Option<(u32, u32, i64)> {
+    (w & 0xffc00000 == 0xf9400000).then_some((
+        w & 31,
+        (w >> 5) & 31,
+        ((w >> 10) & 0xfff) as i64 * 8,
+    ))
+}
+
+/// `publication`: match the constructor's final stores: global = this; **got_slot = &global
+fn publication(
+    img: &[u8],
+    ctor: i64,
+    text_end: i64,
+    data_off: i64,
+    data_end: i64,
+    rel: &Rel,
+) -> Option<(i64, i64)> {
+    let w = |a: i64| word(img, a);
+    let end = (ctor..text_end.min(ctor + 0x1000))
+        .step_by(4)
+        .find(|&p| w(p) == RET)?;
+    // The object is copied from x0 to a callee-saved register in the prologue.
+    let saved: BTreeSet<u32> = (ctor..end.min(ctor + 64))
+        .step_by(4)
+        .map(w)
+        .filter(|&x| x & 0xffffffe0 == 0xaa0003e0 && (19..=28).contains(&(x & 31)))
+        .map(|x| x & 31)
+        .collect();
+    let mut matches = Vec::new();
+    for p in ((ctor.max(end - 0x80))..end - 24).step_by(4) {
+        let (Some(first), Some(got), again) = (
+            adrp_of(w(p), p),
+            adrp_of(w(p + 4), p + 4),
+            adrp_of(w(p + 12), p + 12),
+        ) else {
+            continue;
+        };
+        if Some(first) != again || first.0 == got.0 || first.0 == 31 || got.0 == 31 {
+            continue;
+        }
+        let (store, add, load) = (w(p + 8), addimm(w(p + 16)), ldr64(w(p + 20)));
+        let (base, page) = first;
+        if store & 0xffc003e0 != 0xf9000000 | base << 5 || !saved.contains(&(store & 31)) {
+            continue;
+        }
+        let offset = ((store >> 10) & 0xfff) as i64 * 8;
+        let Some(load) = load else { continue };
+        if add != Some((base, base, offset)) || (load.0, load.1) != (got.0, got.0) {
+            continue;
+        }
+        if w(p + 24) != 0xf9000000 | got.0 << 5 | base {
+            continue;
+        }
+        let (global_addr, got_slot) = (page + offset, got.1 + load.2);
+        let Some(pointer_addr) = rel.get(got_slot) else {
+            continue;
+        };
+        if pointer_addr == global_addr || pointer_addr % 8 != 0 {
+            continue;
+        }
+        if data_off <= global_addr
+            && global_addr <= data_end - 8
+            && data_off <= pointer_addr
+            && pointer_addr <= data_end - 8
+        {
+            matches.push((global_addr, got_slot));
+        }
+    }
+    if matches.len() == 1 {
+        matches.pop()
+    } else {
+        None
+    }
 }
 
 fn is_adrp_rd(w: u32, rd: u32) -> bool {
@@ -36,34 +126,35 @@ pub fn find_malloc(
     text_end: i64,
     ro_off: i64,
     data_off: i64,
+    data_end: i64,
 ) -> (Option<Found>, String) {
-    let name: Vec<u8> = "Binned3"
+    let mut names = Vec::new();
+    let utf16: Vec<u8> = "Binned3\0"
         .encode_utf16()
         .flat_map(|u| u.to_le_bytes())
-        .chain([0, 0])
         .collect();
-    let mut names = Vec::new();
-    let mut s: i64 = -1;
-    loop {
-        match find(img, &name, s + 1, data_off) {
-            None => break,
-            Some(p) => {
-                let p = p as i64;
-                s = p;
-                if p >= ro_off
-                    && p % 2 == 0
-                    && (p == ro_off || img[p as usize - 2..p as usize] == [0, 0])
-                {
-                    names.push(p);
-                }
+    for (name, width) in [(b"Binned3\0".to_vec(), 1i64), (utf16, 2)] {
+        let mut s = find(img, &name, ro_off, data_off);
+        while let Some(p) = s {
+            let p = p as i64;
+            if p % width == 0
+                && (p == ro_off
+                    || img[(p - width) as usize..p as usize]
+                        .iter()
+                        .all(|&b| b == 0))
+            {
+                names.push(p);
             }
+            s = find(img, &name, p + 1, data_off);
         }
     }
     if names.is_empty() {
         return (None, "no FMallocBinned3 name".into());
     }
     if names.len() > 1 {
-        let l: Vec<String> = names.iter().map(|x| format!("{x:#x}")).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        let l: Vec<String> = sorted.iter().map(|x| format!("{x:#x}")).collect();
         return (
             None,
             format!(
@@ -153,13 +244,35 @@ pub fn find_malloc(
         vt -= 8;
     }
     let slot = (slots[0] - vt) / 8;
-    if (value(vt - 16), value(vt - 8)) != (0, 0) {
+    if vt - 16 < data_off || value(vt - 16) != 0 {
         return (
             None,
-            format!(
-                "[RED] FMallocBinned3 vtable at {vt:#x}: no offset to top and RTTI words of 0 before it"
-            ),
+            format!("[RED] FMallocBinned3 vtable at {vt:#x}: no zero offset-to-top word"),
         );
+    }
+    let typeinfo = value(vt - 8);
+    if typeinfo != 0 {
+        if typeinfo % 8 != 0 || !(data_off <= typeinfo && typeinfo <= img.len() as i64 - 16) {
+            return (
+                None,
+                format!(
+                    "[RED] FMallocBinned3 vtable at {vt:#x}: invalid RTTI pointer {typeinfo:#x}"
+                ),
+            );
+        }
+        // Itanium typeinfo stores its mangled name immediately after its own vptr.
+        let name = value(typeinfo + 8);
+        if !(ro_off <= name && name < data_off)
+            || img.get(name as usize..(name as usize).saturating_add(TYPE_NAME.len()))
+                != Some(TYPE_NAME)
+        {
+            return (
+                None,
+                format!(
+                    "[RED] FMallocBinned3 vtable at {vt:#x}: RTTI does not name FMallocBinned3"
+                ),
+            );
+        }
     }
     let Some(lay) = layout(slot) else {
         return (
@@ -255,9 +368,16 @@ pub fn find_malloc(
             ),
         );
     }
+    let publish = publication(img, c, text_end, data_off, data_end, &rel);
+    let detail = match publish {
+        Some((g, s)) => {
+            format!(", publishes the allocator at {g:#x} and its address through GOT slot {s:#x}")
+        }
+        None => String::new(),
+    };
     let cl: Vec<String> = calls.iter().map(|x| format!("{x:#x}")).collect();
     let why = format!(
-        "FMallocBinned3 ({lay}): its constructor at {c:#x}, called at {}; its vtable {vt:#x}, the name getter slot {slot}",
+        "FMallocBinned3 ({lay}): its constructor at {c:#x}, called at {}; its vtable {vt:#x}, the name getter slot {slot}{detail}",
         cl.join(", ")
     );
     (
@@ -265,6 +385,7 @@ pub fn find_malloc(
             calls,
             vtable: vt,
             slot,
+            publish,
         }),
         why,
     )

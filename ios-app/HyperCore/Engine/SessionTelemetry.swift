@@ -1,0 +1,118 @@
+import Foundation
+
+/// Downsampled per-second sample from a play session for the Style H thermal/FPS timeline chart.
+struct SessionPoint: Codable, Equatable {
+    var tSec: Int
+    var fps: Double
+    var gpuMs: Double?
+    var thermalRaw: Int
+    var memMB: Int
+}
+
+/// Persisted summary & timeline of a game's most recent play session (`Documents/games/<tid>/last_session.json`).
+struct SessionRecord: Codable, Equatable {
+    var recordedAt: Date
+    var avgFps: Double
+    var avgGpuMs: Double?
+    var peakThermalRaw: Int
+    var peakMemMB: Int
+    var points: [SessionPoint]
+
+    var durationSec: Int {
+        points.last?.tSec ?? 0
+    }
+
+    /// The session's mean GPU time: the mean of its per-second samples that have one. (The record used to take the meter's rolling mean of
+    /// its last few hundred frames at the moment of the save, so the « session » figure was the last seconds'.)
+    static func averageGpuMs(_ points: [SessionPoint]) -> Double? {
+        let v = points.compactMap(\.gpuMs).filter { $0.isFinite && $0 > 0 }
+        return v.isEmpty ? nil : v.reduce(0, +) / Double(v.count)
+    }
+
+    var thermalDisplayLabel: String {
+        switch peakThermalRaw {
+        case 0: return String(localized: "Nominal")
+        case 1: return String(localized: "Correct")
+        case 2: return String(localized: "Sérieux")
+        default: return String(localized: "Critique")
+        }
+    }
+}
+
+enum SessionTelemetryStore {
+    private static let cacheLock = NSLock()
+    private static var cache: [String: SessionRecord?] = [:]
+
+    private static func cacheKey(titleID: String, documentsDir: URL) -> String {
+        "\(documentsDir.path)|\(titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())"
+    }
+
+    static func clearCache() {
+        cacheLock.lock()
+        cache.removeAll()
+        cacheLock.unlock()
+    }
+    static func url(for titleID: String, documentsDir: URL) -> URL {
+        let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return documentsDir.appendingPathComponent("games/\(tid)/last_session.json")
+    }
+
+    static func downsample(_ points: [SessionPoint], maxPoints: Int = 60) -> [SessionPoint] {
+        guard maxPoints >= 2, points.count > maxPoints else { return points }
+        var out: [SessionPoint] = []
+        out.reserveCapacity(maxPoints)
+        let step = Double(points.count - 1) / Double(maxPoints - 1)
+        for i in 0..<maxPoints {
+            let idx = min(points.count - 1, Int((Double(i) * step).rounded()))
+            out.append(points[idx])
+        }
+        return out
+    }
+
+    @discardableResult
+    static func save(_ record: SessionRecord, titleID: String, documentsDir: URL) -> Bool {
+        let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !tid.isEmpty else { return false }
+        let dst = url(for: tid, documentsDir: documentsDir)
+        let dir = dst.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var normalized = record
+        normalized.points = downsample(record.points, maxPoints: 60)
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        guard let data = try? enc.encode(normalized) else { return false }
+        let ok = (try? data.write(to: dst, options: .atomic)) != nil
+        if ok {
+            let key = cacheKey(titleID: tid, documentsDir: documentsDir)
+            cacheLock.lock()
+            cache[key] = normalized
+            cacheLock.unlock()
+        }
+        return ok
+    }
+
+    static func load(titleID: String, documentsDir: URL) -> SessionRecord? {
+        let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !tid.isEmpty else { return nil }
+        let key = cacheKey(titleID: tid, documentsDir: documentsDir)
+        cacheLock.lock()
+        if let hit = cache[key] {
+            cacheLock.unlock()
+            return hit
+        }
+        cacheLock.unlock()
+        let src = url(for: tid, documentsDir: documentsDir)
+        let rec: SessionRecord?
+        if let data = try? Data(contentsOf: src) {
+            let dec = JSONDecoder()
+            dec.dateDecodingStrategy = .iso8601
+            rec = try? dec.decode(SessionRecord.self, from: data)
+        } else {
+            rec = nil
+        }
+        cacheLock.lock()
+        cache[key] = rec
+        cacheLock.unlock()
+        return rec
+    }
+}

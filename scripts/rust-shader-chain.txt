@@ -1,0 +1,6 @@
+# The shader chain the Rust stage 3 (crates/ibuilder-shader, -shaderbuild, -shadersplit) builds libraries for. First non-comment line only.
+# e35f77e5041d = nxnative 100a5f2, the pin of LNPANDY/NX2Apple v1.5.4 (the next engine, IBUILDER_ENGINE_NEXT=1): the port of the chain up to nxnative 2b67b381
+# (v1.5.3, da51882ee408; docs/SHADER-CHAIN-PORT.md) and of 2b67b381 -> 100a5f2 (docs/SHADER-CHAIN-PORT-v154.md), verified against the engine's own Python. It is ibuilder_shader::CHAIN
+# (crates/ibuilder-shader/tests/chain_id.rs checks the two agree): the stage stamps its libraries with it and refuses, by name, a build for any other host chain -- so the
+# shipped host (6c53446391cc, nxnative 033793f0) gets no library from this stage 3 at all, rather than one it would read wrong.
+e35f77e5041d

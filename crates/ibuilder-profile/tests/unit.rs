@@ -360,7 +360,10 @@ fn derive_writes_the_provisional_profile_and_reuses_it() {
     fs::write(reg.join("game.tsv"), "title_id\t0100BBBB00000000\nprogram_id\t0100BBBB00000000\nname\tReg\nromfs_marker\tx\nmodules\tmain\nmem_reserve\t0x40000000\nmem_alias\t0x10000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nbuild\tv1\t9.9\tmain=beef\n").unwrap();
     let mut log3 = Vec::new();
     derive(&cfg, &mut |m| log3.push(m.to_string())).unwrap();
-    assert!(log3[1].contains("(registered, not derived)"), "{log3:?}");
+    assert!(
+        log3.iter().any(|l| l.contains("(registered, not derived)")),
+        "{log3:?}"
+    );
     assert!(
         fs::read_to_string(d.join("out/profile.tsv"))
             .unwrap()
@@ -507,4 +510,829 @@ fn nso_loads_zbic_segments_and_checks_them() {
     bad[n - 5] ^= 0x10;
     let e = nso::load_bytes(&bad, "t").unwrap_err().to_string();
     assert!(e.contains("ZBIC") || e.contains("SHA-256"), "{e}");
+}
+
+// ---- upstream game profiles (src/upstream.rs, docs/UPSTREAM-PROFILES.md): no network, a fake GitHub behind the Fetcher trait ----------------
+
+mod upstream_profiles {
+    use super::*;
+    use ibuilder_profile::upstream::{
+        Fetcher, Found, Miss, Upstream, git_blob_sha1, known_keys, lookup,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    const ID: &str = "0100BBBB00000000";
+    const COMMIT: &str = "2caac44f409feff3d70c1db50dec7bb6921a5903";
+    const API: &str = "https://api.test";
+    const RAW: &str = "https://raw.test";
+    const GAME: &str = "# an upstream table\ntitle_id\t0100BBBB00000000\nprogram_id\t0100BBBB00000000\nname\tUpstream Game\nromfs_marker\tData/a.resS\nmodules\tmain sdk\nmem_reserve\t0x40000000\nmem_alias\t0x10000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nfps_target\t30\nbuild\tv0\t1.0.0\tmain=beef\n";
+
+    /// GitHub as the lookup sees it: `main` resolves to COMMIT; the contents API lists a folder; raw serves its files. Every URL asked is kept.
+    #[derive(Default)]
+    struct FakeGitHub {
+        folders: BTreeMap<String, Vec<(String, Vec<u8>)>>,
+        urls: Mutex<Vec<String>>,
+        rate_limited: bool,
+        /// a URL containing this gets no answer (a timeout)
+        no_answer: Option<String>,
+        /// this file arrives with one byte changed
+        corrupt: Option<String>,
+    }
+
+    impl FakeGitHub {
+        fn with(files: &[(&str, &[u8])]) -> FakeGitHub {
+            let mut f = FakeGitHub::default();
+            f.folders.insert(
+                ID.into(),
+                files
+                    .iter()
+                    .map(|(n, b)| (n.to_string(), b.to_vec()))
+                    .collect(),
+            );
+            f
+        }
+        fn asked(&self) -> Vec<String> {
+            self.urls.lock().unwrap().clone()
+        }
+    }
+
+    impl Fetcher for FakeGitHub {
+        fn get(&self, url: &str, _accept: &str, max: u64, out: &Path) -> Result<u16, String> {
+            self.urls.lock().unwrap().push(url.to_string());
+            if self.no_answer.as_deref().is_some_and(|s| url.contains(s)) {
+                return Err("timed out".into());
+            }
+            let reply = |status: u16, body: &[u8]| -> Result<u16, String> {
+                if body.len() as u64 > max {
+                    return Err("too big".into());
+                }
+                fs::write(out, body).unwrap();
+                Ok(status)
+            };
+            if let Some(rest) = url.strip_prefix(&format!("{API}/repos/seedds/nxnative/")) {
+                if self.rate_limited {
+                    return reply(
+                        403,
+                        b"{\"message\":\"API rate limit exceeded for 192.0.2.1.\"}",
+                    );
+                }
+                if rest == "commits/main" {
+                    return reply(200, COMMIT.as_bytes());
+                }
+                let want = format!("?ref={COMMIT}");
+                if let Some(id) = rest
+                    .strip_prefix("contents/dm/games/")
+                    .and_then(|r| r.strip_suffix(want.as_str()))
+                {
+                    return match self.folders.get(id) {
+                        None => reply(404, b"{\"message\":\"Not Found\"}"),
+                        Some(files) => {
+                            let v: Vec<serde_json::Value> = files
+                                .iter()
+                                .map(|(n, b)| {
+                                    serde_json::json!({"name": n, "path": format!("dm/games/{id}/{n}"), "type": "file", "size": b.len(), "sha": git_blob_sha1(b)})
+                                })
+                                .collect();
+                            reply(200, serde_json::to_string(&v).unwrap().as_bytes())
+                        }
+                    };
+                }
+            }
+            if let Some(rest) =
+                url.strip_prefix(&format!("{RAW}/seedds/nxnative/{COMMIT}/dm/games/"))
+            {
+                let (id, name) = rest.split_once('/').unwrap();
+                if let Some((_, b)) = self
+                    .folders
+                    .get(id)
+                    .and_then(|f| f.iter().find(|(n, _)| n == name))
+                {
+                    let mut b = b.clone();
+                    if self.corrupt.as_deref() == Some(name) {
+                        b[0] ^= 1;
+                    }
+                    return reply(200, &b);
+                }
+            }
+            reply(404, b"404: Not Found")
+        }
+    }
+
+    /// No network at all: any request is a failure of the test.
+    struct Offline;
+    impl Fetcher for Offline {
+        fn get(&self, url: &str, _: &str, _: u64, _: &Path) -> Result<u16, String> {
+            panic!("a request was made offline: {url}")
+        }
+    }
+
+    fn upstream(root: &Path, f: Option<Arc<dyn Fetcher>>) -> Upstream {
+        let mut u = Upstream::new(root.join("profiles-cache"), f);
+        u.api_base = API.into();
+        u.raw_base = RAW.into();
+        u
+    }
+
+    /// A tiny game the provisional derivation can read (the test above's), its title ID ID.
+    fn game(d: &Path) -> DeriveConfig {
+        let ex = d.join("extract");
+        exefs(
+            &ex.join("ExeFS"),
+            &[
+                (
+                    "main",
+                    nso(&spec(&[("nnMain", true, 1)], b"NintendoSDK_nnSdk-12_0_0")),
+                ),
+                ("sdk", nso(&spec(&[("f", true, 1)], b""))),
+                ("main.npdm", npdm(0x1000000, 0x0100BBBB00000000)),
+            ],
+        );
+        let rom = manifest(&ex, &["/Data/a.resS\t9000000\t00", "/Data/b.dat\t1\t00"]);
+        let bundle = d.join("bundle");
+        for s in ["dm/games", "dm/host", "dm/gfx"] {
+            fs::create_dir_all(bundle.join(s)).unwrap();
+        }
+        let mut cfg = DeriveConfig::new(&ex, &bundle);
+        cfg.romfs = Some(rom);
+        cfg.profile = Some(d.join("profile.tsv"));
+        cfg.profile_out = Some(d.join("profile-derived").join(ID));
+        cfg
+    }
+
+    fn run(cfg: &DeriveConfig) -> (PathBuf, Vec<String>) {
+        let mut log = Vec::new();
+        let out = derive(cfg, &mut |m| log.push(m.to_string())).unwrap();
+        (out, log)
+    }
+
+    fn leftovers(root: &Path) -> Vec<String> {
+        fs::read_dir(root.join("profiles-cache"))
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.contains(".part-") || n.contains(".old-") || n == ID)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn pso_row(hex_len: usize) -> String {
+        format!("R\t{}\n", "0".repeat(hex_len))
+    }
+
+    #[test]
+    fn an_upstream_profile_is_fetched_checked_cached_and_rendered_like_a_registered_one() {
+        let d = tmp("upstream-fetch");
+        let pso = format!("# seed\nS\tk_b\t0\n{}{}", pso_row(1024), pso_row(10));
+        let big = vec![b'x'; 100_000];
+        let gh = Arc::new(FakeGitHub::with(&[
+            ("README.md", b"# notes"),
+            ("game.tsv", GAME.as_bytes()),
+            ("patches.py", b"CUTS = {}"),
+            ("pso_manifest.tsv", pso.as_bytes()),
+            ("shader_map.tsv", &big),
+        ]));
+        let mut cfg = game(&d);
+        cfg.upstream = Some(upstream(&d, Some(gh.clone())));
+        let (out, log) = run(&cfg);
+        let bytes = GAME.len() + pso.len();
+        assert!(
+            log.iter().any(|l| *l
+                == format!(
+                    "profile: upstream seedds/nxnative@{COMMIT} dm/games/{ID} (2 files, {bytes} bytes) -- game.py profile renders it"
+                )),
+            "{log:#?}"
+        );
+        assert_eq!(
+            log.last().unwrap(),
+            &format!(
+                "profile source: upstream fetched (seedds/nxnative@{COMMIT} dm/games/{ID} (2 files, {bytes} bytes))"
+            )
+        );
+        assert!(
+            log.iter()
+                .any(|l| l
+                    .contains("1 of 2 pipeline rows have a key layout this host does not read")),
+            "{log:#?}"
+        );
+        assert!(
+            log.iter().any(|l| l.contains("code patches (patches.py)")),
+            "{log:#?}"
+        );
+        // only the files the app consumes, from one commit, and nothing but the title ID's path asked
+        let cache = d.join("profiles-cache").join(ID);
+        let mut names: Vec<String> = fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["game.tsv", "provenance.txt", "pso_manifest.tsv"]);
+        assert_eq!(
+            gh.asked(),
+            [
+                format!("{API}/repos/seedds/nxnative/commits/main"),
+                format!("{API}/repos/seedds/nxnative/contents/dm/games/{ID}?ref={COMMIT}"),
+                format!("{RAW}/seedds/nxnative/{COMMIT}/dm/games/{ID}/game.tsv"),
+                format!("{RAW}/seedds/nxnative/{COMMIT}/dm/games/{ID}/pso_manifest.tsv"),
+            ]
+        );
+        let prov = fs::read_to_string(cache.join("provenance.txt")).unwrap();
+        assert!(
+            prov.contains(&format!("\ncommit\t{COMMIT}\n"))
+                && prov.contains("\nskipped\tpatches.py\n"),
+            "{prov}"
+        );
+        assert!(
+            !d.join("profile-derived").join(ID).exists(),
+            "nothing provisional was derived"
+        );
+        assert!(leftovers(&d) == [ID.to_string()], "{:?}", leftovers(&d));
+        // the same table, registered in a bundle, renders the same profile (but for the header line naming the folder)
+        let reg = tmp("upstream-fetch-registered");
+        let mut rcfg = game(&reg);
+        fs::create_dir_all(rcfg.bundle.join("dm/games").join(ID)).unwrap();
+        fs::write(rcfg.bundle.join("dm/games").join(ID).join("game.tsv"), GAME).unwrap();
+        rcfg.upstream = None;
+        let (rout, rlog) = run(&rcfg);
+        assert_eq!(
+            rlog.last().unwrap(),
+            &format!("profile source: registered (dm/games/{ID}/game.tsv in the bundle)")
+        );
+        let body = |p: &Path| {
+            fs::read_to_string(p)
+                .unwrap()
+                .lines()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(body(&out), body(&rout));
+        assert!(body(&out).contains("\nfps_target\t30\n"));
+        // the second build is served from the cache, with no request at all
+        cfg.upstream = Some(upstream(&d, Some(Arc::new(Offline))));
+        let (_, log2) = run(&cfg);
+        assert!(
+            log2.last()
+                .unwrap()
+                .starts_with("profile source: upstream cache (seedds/nxnative@"),
+            "{log2:#?}"
+        );
+        // ... and so with upstream profiles off (no fetcher): the cache is local data
+        cfg.upstream = Some(upstream(&d, None));
+        let (_, log3) = run(&cfg);
+        assert!(
+            log3.last()
+                .unwrap()
+                .starts_with("profile source: upstream cache"),
+            "{log3:#?}"
+        );
+    }
+
+    #[test]
+    fn a_title_id_upstream_does_not_know_gets_the_provisional_profile_and_is_not_asked_again_for_a_day()
+     {
+        let d = tmp("upstream-404");
+        let gh = Arc::new(FakeGitHub::default());
+        let mut cfg = game(&d);
+        cfg.upstream = Some(upstream(&d, Some(gh.clone())));
+        let (_, log) = run(&cfg);
+        assert!(
+            log.iter().any(|l| l.starts_with(&format!(
+                "profile: upstream: not upstream: seedds/nxnative@{} has no dm/games/{ID}",
+                &COMMIT[..12]
+            ))),
+            "{log:#?}"
+        );
+        assert!(
+            log.last()
+                .unwrap()
+                .starts_with("profile source: provisional ("),
+            "{log:#?}"
+        );
+        assert!(
+            d.join("profile-derived")
+                .join(ID)
+                .join("game.tsv")
+                .is_file()
+        );
+        assert_eq!(gh.asked().len(), 2);
+        assert!(d.join("profiles-cache/.unknown").join(ID).is_file());
+        // the next build within a day asks nothing
+        let (_, log2) = run(&cfg);
+        assert_eq!(gh.asked().len(), 2, "{:?}", gh.asked());
+        assert!(
+            log2.iter().any(|l| l.contains("asked again after 24 h")),
+            "{log2:#?}"
+        );
+        assert!(leftovers(&d).is_empty(), "{:?}", leftovers(&d));
+    }
+
+    #[test]
+    fn upstream_profiles_off_ask_nothing_and_say_so() {
+        let d = tmp("upstream-off");
+        let mut cfg = game(&d);
+        cfg.upstream = Some(upstream(&d, None));
+        let (_, log) = run(&cfg);
+        let last = log.last().unwrap();
+        assert!(
+            last.starts_with("profile source: provisional (")
+                && last.contains(
+                    "upstream profiles are off (profile_upstream=0), so seedds/nxnative was not asked"
+                ),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_a_timeout_or_a_damaged_answer_leaves_nothing_behind() {
+        let known = known_keys(Path::new("/nonexistent"));
+        let files: &[(&str, &[u8])] = &[
+            ("game.tsv", GAME.as_bytes()),
+            ("pso_manifest.tsv", b"S\tk\t0\n"),
+        ];
+        let cases: Vec<(FakeGitHub, &str)> = vec![
+            (
+                FakeGitHub {
+                    rate_limited: true,
+                    ..FakeGitHub::with(files)
+                },
+                "rate limit",
+            ),
+            (
+                FakeGitHub {
+                    no_answer: Some("pso_manifest".into()),
+                    ..FakeGitHub::with(files)
+                },
+                "timed out",
+            ),
+            (
+                FakeGitHub {
+                    corrupt: Some("game.tsv".into()),
+                    ..FakeGitHub::with(files)
+                },
+                "that are not the listed file",
+            ),
+        ];
+        for (i, (gh, why)) in cases.into_iter().enumerate() {
+            let d = tmp(&format!("upstream-fail-{i}"));
+            let up = upstream(&d, Some(Arc::new(gh)));
+            let r = lookup(&up, ID, &known, &mut |_| {});
+            match r {
+                Err(Miss::Failed(m)) => assert!(m.contains(why), "{m}"),
+                other => panic!("{why}: {other:?}"),
+            }
+            assert!(leftovers(&d).is_empty(), "{why}: {:?}", leftovers(&d));
+            assert!(
+                !d.join("profiles-cache/.unknown").join(ID).exists(),
+                "a failure is not a 'not upstream'"
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_this_host_cannot_read_is_refused_by_name() {
+        let known = known_keys(Path::new("/nonexistent"));
+        let refuse = |text: String| -> String {
+            let d = tmp("upstream-refuse");
+            let up = upstream(
+                &d,
+                Some(Arc::new(FakeGitHub::with(&[("game.tsv", text.as_bytes())]))),
+            );
+            let r = lookup(&up, ID, &known, &mut |_| {});
+            assert!(leftovers(&d).is_empty(), "{:?}", leftovers(&d));
+            match r {
+                Err(Miss::Refused(m)) => m,
+                other => panic!("{other:?}"),
+            }
+        };
+        let m = refuse(format!("{GAME}future_unknown_key\t1\n"));
+        assert!(
+            m.contains("keys this app's engine does not know: future_unknown_key"),
+            "{m}"
+        );
+        assert!(
+            refuse(GAME.replace("fps_target\t30", "fps_target\t45"))
+                .contains("does not render: 0100BBBB00000000: fps_target must be 0, 30 or 60: 45")
+        );
+        assert!(
+            refuse(GAME.replace("title_id\t0100BBBB00000000", "title_id\t0100CCCC00000000"))
+                .contains("says title_id 0100CCCC00000000")
+        );
+        // keys newer than the engine that its host never reads are taken, and named
+        let d = tmp("upstream-inert");
+        let text = format!("{GAME}ios_seen_shaders\t1\njit_boot_route\tx\nnro_optional\ta b\n");
+        let up = upstream(
+            &d,
+            Some(Arc::new(FakeGitHub::with(&[("game.tsv", text.as_bytes())]))),
+        );
+        let mut log = Vec::new();
+        assert!(matches!(
+            lookup(&up, ID, &known, &mut |l| log.push(l.to_string())),
+            Ok(Found::Fetched(..))
+        ));
+        assert!(
+            log.iter().any(|l| l.contains(
+                "which its host does not read: ios_seen_shaders, jit_boot_route, nro_optional"
+            )),
+            "{log:#?}"
+        );
+        // the keys the v1.5.3 game.py reads are schema keys now: taken without a note, and checked like the rest
+        let d = tmp("upstream-v153-keys");
+        let text = format!(
+            "{GAME}mem_alias_align\t0x200000\ntex_copy_staging\t0123456789abcdef0123456789abcdef:0x100\nrender_cap\t1920x1080 1600x900\n"
+        );
+        let up = upstream(
+            &d,
+            Some(Arc::new(FakeGitHub::with(&[("game.tsv", text.as_bytes())]))),
+        );
+        let mut log = Vec::new();
+        assert!(matches!(
+            lookup(&up, ID, &known, &mut |l| log.push(l.to_string())),
+            Ok(Found::Fetched(..))
+        ));
+        assert!(
+            !log.iter()
+                .any(|l| l.contains("which its host does not read")),
+            "{log:#?}"
+        );
+        assert!(refuse(format!("{GAME}tex_copy_staging\tx\n")).contains(
+            "tex_copy_staging takes a main build ID and an aligned return address offset: x"
+        ));
+        // a bundled profile that uses a key teaches it: an app built from a newer engine takes the newer tables
+        let b = tmp("upstream-bundle-keys");
+        fs::create_dir_all(b.join("X")).unwrap();
+        fs::write(b.join("X/game.tsv"), "future_bundle_key\tx\n").unwrap();
+        assert!(known_keys(&b).contains("future_bundle_key"));
+    }
+
+    #[test]
+    fn a_damaged_cache_is_removed_and_fetched_again() {
+        let known = known_keys(Path::new("/nonexistent"));
+        let d = tmp("upstream-damaged");
+        let gh = Arc::new(FakeGitHub::with(&[("game.tsv", GAME.as_bytes())]));
+        let up = upstream(&d, Some(gh.clone()));
+        assert!(matches!(
+            lookup(&up, ID, &known, &mut |_| {}),
+            Ok(Found::Fetched(..))
+        ));
+        let cached = d.join("profiles-cache").join(ID).join("game.tsv");
+        fs::write(&cached, GAME.replace("Upstream Game", "Edited Game")).unwrap();
+        let mut log = Vec::new();
+        assert!(matches!(
+            lookup(&up, ID, &known, &mut |l| log.push(l.to_string())),
+            Ok(Found::Fetched(..))
+        ));
+        assert!(
+            log.iter()
+                .any(|l| l.contains("is damaged (game.tsv does not match its record): removed")),
+            "{log:#?}"
+        );
+        assert_eq!(fs::read_to_string(&cached).unwrap(), GAME);
+        // without a fetcher a damaged cache is not used either
+        fs::write(&cached, "x").unwrap();
+        assert_eq!(
+            lookup(&upstream(&d, None), ID, &known, &mut |_| {}).unwrap_err(),
+            Miss::Off
+        );
+    }
+
+    #[test]
+    fn an_upstream_table_replaces_a_provisional_one_and_a_registered_table_wins_over_both() {
+        let d = tmp("upstream-replace");
+        let mut cfg = game(&d);
+        let (_, log) = run(&cfg); // no upstream at all: the provisional table, as before
+        assert!(
+            log.last()
+                .unwrap()
+                .starts_with("profile source: provisional")
+        );
+        let pdir = d.join("profile-derived").join(ID);
+        assert!(pdir.join("game.tsv").is_file());
+        cfg.upstream = Some(upstream(
+            &d,
+            Some(Arc::new(FakeGitHub::with(&[("game.tsv", GAME.as_bytes())]))),
+        ));
+        let (out, log2) = run(&cfg);
+        assert!(
+            log2.iter()
+                .any(|l| l.contains("the provisional table derived before")
+                    && l.contains(".replaced")),
+            "{log2:#?}"
+        );
+        assert!(
+            !pdir.exists()
+                && d.join("profiles-cache/.replaced")
+                    .join(ID)
+                    .join("game.tsv")
+                    .is_file()
+        );
+        assert!(
+            fs::read_to_string(&out)
+                .unwrap()
+                .contains("\nname\tUpstream Game\n")
+        );
+        let reg = cfg.bundle.join("dm/games").join(ID);
+        fs::create_dir_all(&reg).unwrap();
+        fs::write(
+            reg.join("game.tsv"),
+            GAME.replace("Upstream Game", "Registered Game"),
+        )
+        .unwrap();
+        let (out, log3) = run(&cfg);
+        assert!(
+            log3.last()
+                .unwrap()
+                .starts_with("profile source: registered")
+        );
+        assert!(
+            fs::read_to_string(&out)
+                .unwrap()
+                .contains("\nname\tRegistered Game\n")
+        );
+    }
+
+    /// This device's heap check copies a registered (or upstream) table into `profile-derived/<id>` with the memory keys the game asked for. A later
+    /// correction of the table (a new app version, a refreshed upstream cache) still reaches profile.tsv and the copy the stages after this one read
+    /// (`game_table_dir`: the derived folder first), and the device's keys stay.
+    #[test]
+    fn a_table_corrected_after_a_heap_check_reaches_the_profile_with_the_device_keys() {
+        let d = tmp("device-keys");
+        let mut cfg = game(&d);
+        let reg = cfg.bundle.join("dm/games").join(ID);
+        fs::create_dir_all(&reg).unwrap();
+        fs::write(
+            reg.join("game.tsv"),
+            GAME.replace("Upstream Game", "Registered Game"),
+        )
+        .unwrap();
+        run(&cfg);
+        // what apply_heap_check leaves: the table copied, a key changed in place, a key the table has not added, each under its note
+        let pdir = d.join("profile-derived").join(ID);
+        fs::create_dir_all(&pdir).unwrap();
+        let adjusted = GAME
+            .replace("Upstream Game", "Registered Game")
+            .replace("mem_alias\t0x10000000", "mem_alias\t0x40000000")
+            + "# heap check (this device): mem_alias 0x40000000: the game asked for a 3.00 GB heap\n# heap check (this device): stdalloc_cap 0x40000000: no heap set\nstdalloc_cap\t0x40000000\n";
+        fs::write(pdir.join("game.tsv"), &adjusted).unwrap();
+        // the app's next version corrects another row of the table
+        fs::write(
+            reg.join("game.tsv"),
+            GAME.replace("Upstream Game", "Registered Game v2")
+                .replace("fps_target\t30", "fps_target\t60"),
+        )
+        .unwrap();
+        let (out, log) = run(&cfg);
+        assert!(
+            log.last()
+                .unwrap()
+                .starts_with("profile source: registered+device"),
+            "{log:#?}"
+        );
+        let prof = fs::read_to_string(&out).unwrap();
+        assert!(prof.contains("\nname\tRegistered Game v2\n"), "{prof}");
+        assert!(prof.contains("\nmem_alias\t0x40000000\n"), "{prof}");
+        let copy = fs::read_to_string(pdir.join("game.tsv")).unwrap();
+        for want in [
+            "\nname\tRegistered Game v2\n",
+            "\nfps_target\t60\n",
+            "\nmem_alias\t0x40000000\n",
+            "\nstdalloc_cap\t0x40000000\n",
+            "\n# heap check (this device): mem_alias 0x40000000: the game asked for a 3.00 GB heap\n",
+            "\n# heap check (this device): stdalloc_cap 0x40000000: no heap set\n",
+        ] {
+            assert!(copy.contains(want), "{want:?} not in\n{copy}");
+        }
+        assert!(
+            !copy.contains("\nmem_alias\t0x10000000\n") && !copy.contains("fps_target\t30"),
+            "{copy}"
+        );
+        assert!(
+            log.iter()
+                .any(|l| l.contains("made again from") && l.contains("mem_alias, stdalloc_cap")),
+            "{log:#?}"
+        );
+        // a second build with the same table changes nothing
+        let (_, log2) = run(&cfg);
+        assert!(
+            !log2.iter().any(|l| l.contains("made again from")),
+            "{log2:#?}"
+        );
+        assert_eq!(fs::read_to_string(pdir.join("game.tsv")).unwrap(), copy);
+
+        // the same over an upstream table: its cache corrected, the device's key kept
+        fs::remove_dir_all(&reg).unwrap();
+        fs::write(
+            pdir.join("game.tsv"),
+            GAME.replace("mem_alias\t0x10000000", "mem_alias\t0x40000000")
+                + "# first boot heap (this device): mem_alias 0x40000000: main sets a heap\n",
+        )
+        .unwrap();
+        cfg.upstream = Some(upstream(
+            &d,
+            Some(Arc::new(FakeGitHub::with(&[(
+                "game.tsv",
+                GAME.replace("Upstream Game", "Upstream Game v2").as_bytes(),
+            )]))),
+        ));
+        let (out, log3) = run(&cfg);
+        let prof = fs::read_to_string(&out).unwrap();
+        assert!(
+            prof.contains("\nname\tUpstream Game v2\n")
+                && prof.contains("\nmem_alias\t0x40000000\n"),
+            "{prof}\n{log3:#?}"
+        );
+        let copy = fs::read_to_string(pdir.join("game.tsv")).unwrap();
+        assert!(
+            copy.contains("\nname\tUpstream Game v2\n")
+                && copy.contains("\nmem_alias\t0x40000000\n"),
+            "{copy}"
+        );
+        assert!(
+            copy.contains(
+                "\n# first boot heap (this device): mem_alias 0x40000000: main sets a heap\n"
+            ),
+            "{copy}"
+        );
+    }
+
+    /// A provisional table is derived from one build of the game: a build of another version (its `main` has another build ID, here a `main` that
+    /// now takes `movie_open` from a new `subsdk0`) derives it again, so its modules are the new version's, and this device's heap check is carried
+    /// over; the same build reuses it.
+    #[test]
+    fn a_provisional_table_is_derived_again_for_another_build_of_the_game() {
+        let d = tmp("provisional-rebuild");
+        let cfg = game(&d);
+        run(&cfg);
+        let pdir = d.join("profile-derived").join(ID);
+        let gtsv = pdir.join("game.tsv");
+        let v1 = fs::read_to_string(&gtsv).unwrap();
+        let bid1 = "07".repeat(16);
+        assert!(v1.contains(&format!("\tmain={bid1}")), "{v1}");
+        assert!(v1.contains("\nmodules\tmain sdk\n"), "{v1}");
+        // what apply_heap_check leaves in a provisional table: the key changed in place, its note after the table; a shader table filled since
+        let alias = v1
+            .lines()
+            .find(|l| l.starts_with("mem_alias\t"))
+            .unwrap()
+            .to_string();
+        let adjusted = v1.replace(&alias, "mem_alias\t0x50000000")
+            + "# heap check (this device): mem_alias 0x50000000: the game asked for a 3.00 GB heap\n";
+        fs::write(&gtsv, &adjusted).unwrap();
+        fs::write(pdir.join("shader_map.tsv"), "# kind: evidence\nrows\n").unwrap();
+        // the same build: reused as it is
+        let (_, log) = run(&cfg);
+        assert!(
+            log[0].starts_with("profile: reusing the provisional table"),
+            "{log:#?}"
+        );
+        assert_eq!(fs::read_to_string(&gtsv).unwrap(), adjusted);
+        // the game's update: another main, which takes a symbol from a new module
+        let mut main = spec(
+            &[("nnMain", true, 1), ("movie_open", false, 1)],
+            b"NintendoSDK_nnSdk-12_0_0",
+        );
+        main.bid = [8; 0x20];
+        exefs(
+            &cfg.extract_out.join("ExeFS"),
+            &[
+                ("main", nso(&main)),
+                (
+                    "subsdk0",
+                    nso(&spec(&[("movie_open", true, 1)], b"NintendoSDK_movie-3_1")),
+                ),
+            ],
+        );
+        let (out, log) = run(&cfg);
+        assert!(
+            log[0].contains("was derived from another build of the game")
+                && log[0].contains(&"08".repeat(16)),
+            "{log:#?}"
+        );
+        assert!(
+            log.iter()
+                .any(|l| l.contains("heap check carried over: mem_alias")),
+            "{log:#?}"
+        );
+        let v2 = fs::read_to_string(&gtsv).unwrap();
+        assert!(
+            v2.contains(&format!("\tmain={}", "08".repeat(16)))
+                && !v2.contains(&format!("main={bid1}")),
+            "{v2}"
+        );
+        assert!(v2.contains("\nmodules\tmain subsdk0 sdk\n"), "{v2}");
+        assert!(
+            v2.contains("\nmem_alias\t0x50000000\n")
+                && v2.contains("\n# heap check (this device): mem_alias 0x50000000: the game asked for a 3.00 GB heap\n")
+                && !v2.contains(&alias),
+            "{v2}"
+        );
+        let prof = fs::read_to_string(&out).unwrap();
+        assert!(
+            prof.contains("\nmodules\tmain subsdk0 sdk\n")
+                && prof.contains("\nmem_alias\t0x50000000\n"),
+            "{prof}"
+        );
+        assert_eq!(
+            fs::read_to_string(pdir.join("shader_map.tsv")).unwrap(),
+            "# kind: evidence\nrows\n"
+        );
+        // and that build reuses the new table
+        let (_, log) = run(&cfg);
+        assert!(
+            log[0].starts_with("profile: reusing the provisional table"),
+            "{log:#?}"
+        );
+    }
+
+    /// A game built while the app did not know it keeps a provisional table in `profile-derived/<id>`; once an app update bundles
+    /// `dm/games/<id>/game.tsv`, the provisional one is set aside, so the stages after the profile (`game_table_dir`: the derived folder
+    /// first) read the registered table, not the guess.
+    #[test]
+    fn a_registered_table_sets_a_provisional_one_aside() {
+        let d = tmp("registered-replace");
+        let cfg = game(&d); // no upstream lookup: the cache is still Documents/profiles-cache
+        run(&cfg);
+        let pdir = d.join("profile-derived").join(ID);
+        assert!(pdir.join("game.tsv").is_file());
+        let reg = cfg.bundle.join("dm/games").join(ID);
+        fs::create_dir_all(&reg).unwrap();
+        fs::write(
+            reg.join("game.tsv"),
+            GAME.replace("Upstream Game", "Registered Game"),
+        )
+        .unwrap();
+        let (out, log) = run(&cfg);
+        assert!(
+            log.last()
+                .unwrap()
+                .starts_with("profile source: registered ("),
+            "{log:#?}"
+        );
+        assert!(
+            fs::read_to_string(&out)
+                .unwrap()
+                .contains("\nname\tRegistered Game\n")
+        );
+        assert!(
+            log.iter()
+                .any(|l| l.contains("the provisional table derived before")
+                    && l.contains(".replaced")),
+            "{log:#?}"
+        );
+        // game_table_dir's first place has no table any more: the bundle's is the one read after this stage
+        assert!(!pdir.join("game.tsv").exists());
+        assert!(
+            d.join("profiles-cache/.replaced")
+                .join(ID)
+                .join("game.tsv")
+                .is_file()
+        );
+        // and the next build renders the registered table again, nothing to set aside
+        let (_, log2) = run(&cfg);
+        assert!(
+            !log2
+                .iter()
+                .any(|l| l.contains("the provisional table derived before")),
+            "{log2:#?}"
+        );
+    }
+}
+
+#[test]
+fn derive_refuses_a_32_bit_program_by_name_not_with_a_dynamic_table_keyerror() {
+    // Ni no Kuni (0100E5600D446000): main.npdm's Is64BitInstruction is clear, the modules' dynamic tables have 8-byte entries
+    let d = tmp("arm32");
+    let ex = d.join("extract");
+    fs::create_dir_all(ex.join("ExeFS")).unwrap();
+    let mut npdm = vec![0u8; 0x80];
+    npdm[..4].copy_from_slice(b"META");
+    npdm[0x0C] = 0x04;
+    fs::write(ex.join("ExeFS/main.npdm"), npdm).unwrap();
+    fs::write(
+        ex.join("ExeFS/main"),
+        nso(&NsoSpec {
+            syms: &[],
+            extra_ro: b"",
+            bss: 0,
+            compress: true,
+            check_hash: true,
+            bid: [1; 0x20],
+        }),
+    )
+    .unwrap();
+    fs::write(ex.join("RomFS.img.id"), r#"{"title": "0100E5600D446000"}"#).unwrap();
+    fs::create_dir_all(d.join("bundle/dm/games")).unwrap();
+    fs::create_dir_all(d.join("bundle/dm/host")).unwrap();
+    fs::create_dir_all(d.join("bundle/dm/gfx")).unwrap();
+    let mut cfg = DeriveConfig::new(&ex, d.join("bundle"));
+    cfg.romfs = Some(manifest(&ex, &["/Data/a.dat\t1\t00"]));
+    cfg.profile = Some(d.join("profile.tsv"));
+    cfg.hooks = Some(HookSet::default());
+    let r = derive(&cfg, &mut |_| {});
+    let e = r.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("32-bit ARM program"), "{e}");
+    assert!(!e.contains("KeyError"), "{e}");
+    assert!(!d.join("profile.tsv").exists());
 }

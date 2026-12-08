@@ -129,6 +129,11 @@ pub fn far_plane(body: &str) -> bool {
 re!(RE_OUT_STRUCT, r"(?s)struct main0_out\s*\{(.*?)\};");
 re!(RE_COLOR_IDX, r"\[\[color\((\d+)\)\]\]");
 re!(
+    RE_EARLY_Z,
+    r"(?m)^\s*\[\[\s*early_fragment_tests\s*\]\]\s+fragment\b"
+);
+re!(RE_WRITES_DEPTH, r"\[\[\s*depth\(");
+re!(
     RE_COLOR_DECL,
     r"(?m)^\s*(\w+)\s+\w+\s*\[\[color\((\d+)\)[^\]]*\]\];"
 );
@@ -169,13 +174,21 @@ pub fn raster_facts(stage: &str, src: &str) -> J {
             RE_COLOR_DECL
                 .captures_iter(&mem)
                 .filter(|m| prefixes.iter().any(|p| m[1].starts_with(p)))
-                .map(|m| 1i64 << m[2].parse::<i64>().unwrap_or(0))
-                .sum()
+                .map(|m| match m[2].parse::<u32>() {
+                    Ok(n) if n < 63 => 1i64 << n,
+                    // past the 63rd bit there is no bitmap slot (a colour output has at most 8)
+                    Ok(_) => 0,
+                    Err(_) => 1,
+                })
+                .fold(0i64, i64::saturating_add)
         };
         return J::obj()
             .with("discard", src.contains("discard_fragment") as i64)
             .with("sample_mask", mem.contains("sample_mask") as i64)
             .with("primitive_id", src.contains("[[primitive_id]]") as i64)
+            // nxnative 5a4e444f: the host splits a late-depth probe draw when the shader forces early tests or writes depth
+            .with("early_z", RE_EARLY_Z.is_match(src) as i64)
+            .with("writes_depth", RE_WRITES_DEPTH.is_match(src) as i64)
             .with("colors", J::Arr(colors.into_iter().map(J::Int).collect()))
             .with("float_colors", bits(&["float", "half"]))
             .with("uint_colors", bits(&["uint"]))
@@ -485,15 +498,60 @@ pub fn decode_ubo_tex(name: &str) -> Option<((i64, i64), UboS)> {
     Some(((tb - 3, o0 * 4), us))
 }
 
-pub fn decode_ubo_samp_id(name: &str) -> Option<(i64, i64)> {
+/// `decode_ubo_samp_id(name)` (nxnative 100a5f2, 22dd3354): scalar handle type 2 (Ryujinx's SeparateSamplerId: texture word OR (sampler ID << 20)) -> (the texture's
+/// (uniform slot, byte offset), or None for a texture in c2; the sampler ID's (uniform slot, byte offset))
+pub type UboSlot = (i64, i64);
+
+pub fn decode_ubo_samp_id(name: &str) -> Option<(Option<UboSlot>, UboSlot)> {
     let m = RE_UBO_SAMP_ID.captures(name)?;
     let (slots, h) = (dec(&m[1]), hex(&m[2]));
-    let sb = (slots >> 16) - 1;
-    if h >> 28 == 2 && slots & 0xffff == 2 && (3..=16).contains(&sb) {
-        Some((sb - 3, handle_parts(h).1 * 4))
-    } else {
-        None
+    let (tb, sb) = (slots & 0xffff, (slots >> 16) - 1);
+    if h >> 28 != 2 || !(2..=16).contains(&tb) || !(3..=16).contains(&sb) {
+        return None;
     }
+    let (o0, o1, _) = handle_parts(h);
+    let texture = (tb != 2).then_some((tb - 3, o0 * 4));
+    Some((texture, (sb - 3, o1 * 4)))
+}
+
+re!(RE_ARRAY_TY, r"^array<(.+), (\d+)>$");
+
+/// `c2_slot_array(name, ty, res)` (nxnative 05855df1): a non-pooled fallback array (`<stage>_<tb|s>_cb0_40000000`, `array<element, n>` with n <= 32) whose handle the
+/// translator proved comes only from c2's tables within slots 0..31 (BindlessElimination.IsC2SlotHandle -> Program.cs `c2_slots`): KIND_SAMP_C2D or KIND_TEX_C2D, or None
+pub fn c2_slot_array(name: &str, ty: &str, res: &Value) -> Option<&'static str> {
+    if !name.ends_with("_cb0_40000000") {
+        return None;
+    }
+    let m = RE_ARRAY_TY.captures(ty)?;
+    let (el, n) = (&m[1], dec(&m[2]));
+    if !(1..=32).contains(&n) {
+        return None;
+    }
+    let want_samp = if el == "sampler" {
+        true
+    } else if el.starts_with("texture_buffer") {
+        false
+    } else {
+        return None;
+    };
+    let eq = |t: &Value, k: &str, x: i64| t.get(k).is_some_and(|v| json_eq_int(v, x));
+    let proven = res
+        .get("textures")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .any(|t| {
+            eq(t, "cbuf_slot", 0)
+                && eq(t, "handle", 0x4000_0000)
+                && eq(t, "array", n)
+                && t.get("c2_slots") == Some(&Value::Bool(true))
+                && eq(t, "type", 0) == want_samp
+        });
+    proven.then_some(if want_samp {
+        abi::KIND_SAMP_C2D
+    } else {
+        abi::KIND_TEX_C2D
+    })
 }
 
 pub fn decode_ubo_img(name: &str) -> Option<(i64, i64)> {
@@ -633,6 +691,68 @@ fn helper_reg(nm: &str) -> Option<i64> {
     }
 }
 
+/// Shared UBO texture/sampler binding fields matching `reflect()`.
+pub fn apply_ubo_tex_samp(e: &mut J, ut: (i64, i64), us: UboS, smplr: bool, is_tbuf: bool) {
+    let other = match us {
+        UboS::Id(_) | UboS::C2(_) => false,
+        UboS::At(a, b) => (a, b) != ut,
+    };
+    if smplr && matches!(us, UboS::C2(_)) {
+        let UboS::C2(soff) = us else { unreachable!() };
+        e.set("kind", abi::KIND_SAMP_UBO);
+        e.set("reg", ut.0);
+        e.set("off", ut.1);
+        e.set("soff", soff);
+        e.set("sreg", abi::SREG_C2);
+    } else if smplr {
+        match us {
+            UboS::Id(id) => {
+                e.set("kind", abi::KIND_SAMP_ID);
+                e.set("reg", id);
+            }
+            UboS::At(a, b) => {
+                e.set("kind", abi::KIND_SAMP_UBO);
+                e.set("reg", a);
+                e.set("off", b);
+                if other {
+                    e.set("soff", ut.1);
+                    e.set("sreg", ut.0);
+                }
+            }
+            UboS::C2(_) => unreachable!(),
+        }
+    } else {
+        e.set(
+            "kind",
+            if is_tbuf {
+                abi::KIND_TBUF_UBO
+            } else {
+                abi::KIND_TEX_UBO
+            },
+        );
+        e.set("reg", ut.0);
+        e.set("off", ut.1);
+        if other && let UboS::At(a, b) = us {
+            e.set("soff", b);
+            e.set("sreg", a);
+        }
+    }
+}
+
+/// Shared non-UBO sampler binding fields matching `reflect()`.
+pub fn apply_tex_samp(e: &mut J, base_nm: &str, t: Option<i64>, s: Option<i64>, tyc: i64) {
+    if tyc == 3 {
+        e.set("kind", abi::KIND_SAMP_ID);
+        e.set("reg", const_sampler(base_nm));
+    } else if tyc != 0 {
+        e.set("kind", abi::KIND_SAMP);
+        e.set("reg", s);
+    } else {
+        e.set("kind", abi::KIND_SAMP_TEX);
+        e.set("reg", t);
+    }
+}
+
 /// `reflect(key, stage, msl, res)` -> the bindings (ordered dicts), or the `ValueError` message
 pub fn reflect(key: &str, stage: &str, msl: &str, res: &Value) -> Result<Vec<J>, String> {
     let body = RE_DESC_STRUCT
@@ -661,7 +781,14 @@ pub fn reflect(key: &str, stage: &str, msl: &str, res: &Value) -> Result<Vec<J>,
             // `re.search(rf'struct spvPool_{re.escape(nm)}\s*\{{\s*uint n;...', msl)`: the literal head searched, the fixed tail matched after it (no pattern per member)
             super::rx::lit_then(
                 msl,
-                &format!("struct spvPool_{nm}"),
+                &format!(
+                    "struct {}_{nm}",
+                    if crate::pool::pool_row_fetch(&nm) {
+                        "spvPoolRows"
+                    } else {
+                        "spvPool"
+                    }
+                ),
                 r"\s*\{\s*uint n;\s*(?:uint bias;\s*)?ulong seen;\s*array<(.+), \d+> e;",
             )
             .map(|c| c[1].to_string())
@@ -680,7 +807,7 @@ pub fn reflect(key: &str, stage: &str, msl: &str, res: &Value) -> Result<Vec<J>,
         } else if let Some(r) = helper_reg(&nm) {
             e.set("kind", abi::KIND_GEOMETRY);
             e.set("reg", r);
-        } else if let (Some(el), false) = (&pool_elem, nm.ends_with("_cb0_40000000")) {
+        } else if let (Some(el), false) = (&pool_elem, crate::pool::pool_fallback(&nm)) {
             let (ut, us) =
                 decode_ubo_tex(nm.strip_suffix("Smplr").unwrap_or(&nm)).ok_or_else(|| {
                     "pool_arrays made this pool for a name it does not decode".to_string()
@@ -705,11 +832,47 @@ pub fn reflect(key: &str, stage: &str, msl: &str, res: &Value) -> Result<Vec<J>,
                 "kind",
                 if el == "sampler" {
                     abi::KIND_SAMP_POOL
+                } else if crate::pool::pool_image(&nm) {
+                    abi::KIND_IMG_POOL
                 } else {
                     abi::KIND_TEX_POOL
                 },
             );
             e.set("elem", el.as_str());
+            if crate::pool::pool_row_fetch(&nm) {
+                e.set("fetch1d", true);
+            }
+            if e.get("kind").and_then(|k| k.as_str()) == Some(abi::KIND_IMG_POOL)
+                && msl.contains(".atomic_")
+            {
+                // nxnative 2b67b381: each rewritten access is `(&pool->e[0])[index]`: this pool's own call decides, so a second, ordinary pool keeps its usage.
+                // `any(msl.startswith('.atomic_', pool_index_end(msl, a.end(), nm)) for a in re.finditer(rf'\b{nm}->e\[0\]\)\[', msl))`: in order, the first atomic one
+                // stops it (a later unbalanced index is never looked at), an unbalanced index before it is the ValueError `<nm>: unbalanced pool index`
+                let head = format!("{nm}->e[0])[");
+                let mb = msl.as_bytes();
+                let mut from = 0;
+                let mut atomic = false;
+                while let Some(p) = msl[from..].find(&head) {
+                    let s = from + p;
+                    let at = s + head.len();
+                    from = at;
+                    if s > 0 && (mb[s - 1].is_ascii_alphanumeric() || mb[s - 1] == b'_') {
+                        continue; // `\b`: the name is not the tail of a longer word
+                    }
+                    let end = crate::pool::pool_index_end(msl, at, &nm)
+                        .map_err(|_| format!("{nm}: unbalanced pool index"))?;
+                    if msl[end..].starts_with(".atomic_") {
+                        atomic = true;
+                        break;
+                    }
+                }
+                if atomic {
+                    e.set("atomic", true);
+                    e.set("rw", true);
+                }
+            }
+        } else if nm == abi::TEX_QUERY_MEMBER {
+            e.set("kind", abi::KIND_TEX_QUERY);
         } else if nm == "support_buffer" {
             e.set("kind", abi::KIND_SUPPORT);
         } else if let Some(c) = RE_C_N.captures(&nm) {
@@ -745,68 +908,48 @@ pub fn reflect(key: &str, stage: &str, msl: &str, res: &Value) -> Result<Vec<J>,
         } else if let Some(c) = RE_S_N.captures(&nm) {
             e.set("kind", abi::KIND_SBUF);
             e.set("index", dec(&c[1]));
-        } else if let (true, Some(si)) = (
-            ty == "sampler" && smplr,
-            if smplr {
-                decode_ubo_samp_id(&base_nm)
-            } else {
-                None
-            },
-        ) {
-            e.set("kind", abi::KIND_SAMP_UBO);
-            e.set("reg", si.0);
-            e.set("off", si.1);
-            e.set("raw_id", true);
-        } else if let Some((ut, us)) = decode_ubo_tex(&base_nm) {
-            let other = match us {
-                UboS::Id(_) | UboS::C2(_) => false,
-                UboS::At(a, b) => (a, b) != ut,
-            };
-            if smplr && matches!(us, UboS::C2(_)) {
-                let UboS::C2(soff) = us else { unreachable!() };
+        } else if let Some((texture, sampler)) = (!ty.starts_with("array<"))
+            .then(|| decode_ubo_samp_id(&base_nm))
+            .flatten()
+            .filter(|(t, _)| ty == "sampler" || t.is_some())
+        {
+            // nxnative 22dd3354: a sampler ID in a uniform buffer word (handle type 2), and now also its texture there (DOOM Eternal)
+            if ty == "sampler" {
                 e.set("kind", abi::KIND_SAMP_UBO);
-                e.set("reg", ut.0);
-                e.set("off", ut.1);
-                e.set("soff", soff);
-                e.set("sreg", abi::SREG_C2);
-            } else if smplr {
-                match us {
-                    UboS::Id(id) => {
-                        e.set("kind", abi::KIND_SAMP_ID);
-                        e.set("reg", id);
-                    }
-                    UboS::At(a, b) => {
-                        e.set("kind", abi::KIND_SAMP_UBO);
-                        e.set("reg", a);
-                        e.set("off", b);
-                        if other {
-                            e.set("soff", ut.1);
-                            e.set("sreg", ut.0);
-                        }
-                    }
-                    UboS::C2(_) => unreachable!(),
+                e.set("reg", sampler.0);
+                e.set("off", sampler.1);
+                e.set("raw_id", true);
+                if let Some(t) = texture {
+                    e.set("sreg", t.0);
+                    e.set("soff", t.1);
                 }
-            } else if ty.contains("texture_buffer") {
-                e.set("kind", abi::KIND_TBUF_UBO);
-                e.set("reg", ut.0);
-                e.set("off", ut.1);
-                if other && let UboS::At(a, b) = us {
-                    e.set("soff", b);
-                    e.set("sreg", a);
-                }
-                if !ty.starts_with("array<")
+            } else if let Some(t) = texture {
+                let kind = if ty.contains("texture_buffer") {
+                    abi::KIND_TBUF_UBO
+                } else {
+                    abi::KIND_TEX_UBO
+                };
+                e.set("kind", kind);
+                e.set("reg", t.0);
+                e.set("off", t.1);
+                e.set("sreg", sampler.0);
+                e.set("soff", sampler.1);
+                e.set("raw_id", true);
+                if kind == abi::KIND_TBUF_UBO
                     && let Some(x) = buffer_image_bias(&nm, res)
                 {
                     e.set("tbx", x);
                 }
-            } else {
-                e.set("kind", abi::KIND_TEX_UBO);
-                e.set("reg", ut.0);
-                e.set("off", ut.1);
-                if other && let UboS::At(a, b) = us {
-                    e.set("soff", b);
-                    e.set("sreg", a);
-                }
+            }
+        } else if let Some((ut, us)) = decode_ubo_tex(&base_nm) {
+            let is_tbuf = ty.contains("texture_buffer");
+            apply_ubo_tex_samp(&mut e, ut, us, smplr, is_tbuf);
+            if !smplr
+                && is_tbuf
+                && !ty.starts_with("array<")
+                && let Some(x) = buffer_image_bias(&nm, res)
+            {
+                e.set("tbx", x);
             }
         } else if let Some(ui) = decode_ubo_img(&nm) {
             e.set("kind", abi::KIND_IMG_UBO);
@@ -817,6 +960,15 @@ pub fn reflect(key: &str, stage: &str, msl: &str, res: &Value) -> Result<Vec<J>,
             }
             if has_word(msl, &format!("{nm}.atomic_")) {
                 e.set("atomic", true);
+            }
+        } else if let Some(c2d) = c2_slot_array(&nm, &ty, res) {
+            // nxnative 05855df1: a proven c2-only dynamic slot array
+            e.set("kind", c2d);
+            if c2d == abi::KIND_TEX_C2D
+                && ty.contains("texture_buffer")
+                && let Some(x) = buffer_image_bias(&nm, res)
+            {
+                e.set("tbx", x);
             }
         } else if let Some((off, soff)) = c2_array(&nm, &ty) {
             e.set(
@@ -840,20 +992,27 @@ pub fn reflect(key: &str, stage: &str, msl: &str, res: &Value) -> Result<Vec<J>,
         } else if smplr {
             let (t, s, tyc) = decode_tex(&base_nm)
                 .ok_or_else(|| format!("{key}: a sampler whose name does not decode ({nm})"))?;
-            if tyc == 3 {
-                e.set("kind", abi::KIND_SAMP_ID);
-                e.set("reg", const_sampler(&base_nm));
-            } else if tyc != 0 {
-                e.set("kind", abi::KIND_SAMP);
-                e.set("reg", s);
-            } else {
-                e.set("kind", abi::KIND_SAMP_TEX);
-                e.set("reg", t);
-            }
+            // nxnative c01f2964: a type-0 handle with only a c2 sampler slot (below C2_SEP_SLOTS) is that sampler
+            let c2_samp = tyc != 3 && t.is_none() && s.is_some_and(|s| s < abi::C2_SEP_SLOTS);
+            apply_tex_samp(
+                &mut e,
+                &base_nm,
+                t,
+                s,
+                if c2_samp && tyc == 0 { 1 } else { tyc },
+            );
         } else {
             let d = decode_tex(&nm);
             match d {
                 None => e.set("kind", abi::KIND_UNKNOWN),
+                // nxnative c01f2964: a whole handle read from c2's sampler table (Frostpunk's SMAA TEX/TEXS): that word's texture ID, through the driver-table path
+                Some((None, Some(s), 0))
+                    if s < abi::C2_SEP_SLOTS
+                        && (ty.starts_with("texture") || ty.starts_with("depth")) =>
+                {
+                    e.set("kind", abi::KIND_TEX_C2A);
+                    e.set("off", abi::C2_SAMP + abi::C2_ROW * s);
+                }
                 Some((t, _, _)) => {
                     let kind = if RE_IS_IMG.is_match(&nm) {
                         abi::KIND_IMG
@@ -896,7 +1055,7 @@ pub fn reflect(key: &str, stage: &str, msl: &str, res: &Value) -> Result<Vec<J>,
         // a texture whose offset table entry is a wrapped 1D fetch's (row_bias): bound as rows, its logical width in the table's second group
         let texture = matches!(
             e.get("kind").and_then(|k| k.as_str()),
-            Some(abi::KIND_TEX | abi::KIND_TEX_UBO | abi::KIND_TEX_C2A)
+            Some(abi::KIND_TEX | abi::KIND_TEX_UBO | abi::KIND_TEX_C2A | abi::KIND_TEX_C2D)
         );
         if texture
             && let Some(x) = buffer_image_bias(&nm, res)
@@ -941,7 +1100,7 @@ pub fn reflect(key: &str, stage: &str, msl: &str, res: &Value) -> Result<Vec<J>,
         let cb_off = b.and_then(|b| jint(b, "cb_offset"));
         let flags = b.and_then(|b| jint(b, "flags")).unwrap_or(0);
         let off = if cb_slot == Some(0) {
-            cb_off.map(|o| o * 4)
+            cb_off.map(|o| o.saturating_mul(4))
         } else {
             None
         };
@@ -970,17 +1129,19 @@ pub fn reflect(key: &str, stage: &str, msl: &str, res: &Value) -> Result<Vec<J>,
             e.set("reg", (off.unwrap() - abi::C0_CS_UBO) / abi::C0_ROW);
         } else if cb_slot == Some(abi::PUSH_BANK) {
             e.set("kind", abi::KIND_SBUF_PUSH);
-            e.set("off", cb_off.unwrap_or(0) * 4);
+            e.set("off", cb_off.unwrap_or(0).saturating_mul(4));
         } else if cb_slot.map(|s| s >= 3).unwrap_or(false) {
             e.set("kind", abi::KIND_SBUF_UBO);
             e.set("reg", cb_slot.unwrap() - 3);
-            e.set("off", cb_off.unwrap_or(0) * 4);
+            e.set("off", cb_off.unwrap_or(0).saturating_mul(4));
         } else {
             let reg = match (off, base) {
+                // i128 like Python's integers: a huge negative `cb_offset` must not overflow `o - bs`.
                 (Some(o), Some(bs))
-                    if 0 <= o - bs
-                        && o - bs < abi::C0_ROW * abi::C0_SSBO_SLOTS
-                        && (o - bs) % abi::C0_ROW == 0 =>
+                    if 0 <= o as i128 - bs as i128
+                        && (o as i128 - bs as i128)
+                            < (abi::C0_ROW * abi::C0_SSBO_SLOTS) as i128
+                        && (o as i128 - bs as i128) % abi::C0_ROW as i128 == 0 =>
                 {
                     J::Int((o - bs) / abi::C0_ROW)
                 }
@@ -992,7 +1153,13 @@ pub fn reflect(key: &str, stage: &str, msl: &str, res: &Value) -> Result<Vec<J>,
         if b.is_some() && flags & 2 != 0 {
             let kind = e.get("kind").and_then(|k| k.as_str()).unwrap_or("");
             let slot = b.and_then(|b| jint(b, "slot")).unwrap_or(-1);
-            if !(kind == abi::KIND_SBUF_UBO || kind == abi::KIND_SBUF_PUSH)
+            if ![
+                abi::KIND_SBUF,
+                abi::KIND_UBO_PTR,
+                abi::KIND_SBUF_UBO,
+                abi::KIND_SBUF_PUSH,
+            ]
+            .contains(&kind)
                 || !(0..abi::SBLEN_SLOTS).contains(&slot)
             {
                 return Err(format!(
@@ -1444,30 +1611,33 @@ fn ev(cx: &IndexCtx, n: &Node, depth: u32) -> Option<(i64, i64)> {
     }
 }
 
-pub fn index_range(src: &str, expr: &str) -> Option<(i64, i64)> {
-    let sets: BTreeSet<&str> = RE_INDEX_SET
-        .captures_iter(src)
-        .map(|c| c.get(1).unwrap().as_str())
-        .collect();
-    let mut defs: HashMap<&str, Vec<&str>> = HashMap::new();
-    for c in RE_INDEX_DEF.captures_iter(src) {
-        defs.entry(c.get(1).unwrap().as_str())
-            .or_default()
-            .push(c.get(2).unwrap().as_str());
-    }
-    let mut float_defs: HashMap<&str, &str> = HashMap::new();
-    for c in RE_FLOAT_DEF.captures_iter(src) {
-        float_defs.insert(c.get(1).unwrap().as_str(), c.get(2).unwrap().as_str());
-    }
-    parse_index(
-        &IndexCtx {
+impl<'a> IndexCtx<'a> {
+    fn build(src: &'a str) -> Self {
+        let sets: BTreeSet<&'a str> = RE_INDEX_SET
+            .captures_iter(src)
+            .map(|c| c.get(1).unwrap().as_str())
+            .collect();
+        let mut defs: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        for c in RE_INDEX_DEF.captures_iter(src) {
+            defs.entry(c.get(1).unwrap().as_str())
+                .or_default()
+                .push(c.get(2).unwrap().as_str());
+        }
+        let mut float_defs: HashMap<&'a str, &'a str> = HashMap::new();
+        for c in RE_FLOAT_DEF.captures_iter(src) {
+            float_defs.insert(c.get(1).unwrap().as_str(), c.get(2).unwrap().as_str());
+        }
+        IndexCtx {
             defs,
             sets,
             float_defs,
-        },
-        expr,
-        0,
-    )
+        }
+    }
+}
+
+pub fn index_range(src: &str, expr: &str) -> Option<(i64, i64)> {
+    let ctx = IndexCtx::build(src);
+    parse_index(&ctx, expr, 0)
 }
 
 /// `index * 16` clamped to the i64 range (the reflection json's integers)
@@ -1480,6 +1650,7 @@ fn row_offset(index: i128) -> i64 {
 /// `drv_reads(src)`: {"0": {vec4_offsets, dynamic}, "2": {...}} (a bank without a read is absent)
 pub fn drv_reads(src: &str) -> J {
     let mut out = J::obj();
+    let mut idx_ctx: Option<IndexCtx<'_>> = None;
     for (bank, re) in [(0, &*RE_FP0), (2, &*RE_FP2)] {
         let (mut offs, mut dynamic) = (BTreeSet::<i64>::new(), false);
         for m in re.captures_iter(src) {
@@ -1491,7 +1662,8 @@ pub fn drv_reads(src: &str) -> J {
                 offs.insert(row_offset(idx.parse::<i128>().unwrap_or(i128::MAX)));
                 continue;
             }
-            match index_range(src, g) {
+            let ctx = idx_ctx.get_or_insert_with(|| IndexCtx::build(src));
+            match parse_index(ctx, g, 0) {
                 Some(r) if r.1 - r.0 < 16 => {
                     // `range(lo * 16, hi * 16 + 16, 16)`: a constant index is not bounded by index_range, so the products are taken in i128
                     let (mut o, end) = (r.0 as i128 * 16, r.1 as i128 * 16 + 16);
@@ -1593,6 +1765,32 @@ pub fn user_locations(msl: &str) -> BTreeSet<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_colour_index_past_the_bitmap_does_not_overflow_the_shift() {
+        let msl = "struct main0_out\n{\n    float4 a [[color(0)]];\n    float4 b [[color(64)]];\n    float4 c [[color(200)]];\n};\n";
+        let msl = format!("{msl}fragment main0_out main0() {{}}");
+        let f = raster_facts("ps", &msl);
+        assert_eq!(f.get("float_colors").and_then(|v| v.as_i64()), Some(1));
+    }
+
+    #[test]
+    fn a_huge_sbuf_cb_offset_saturates_instead_of_overflowing() {
+        let msl = "struct spvDescriptorSetBuffer0\n{\n    device uint* fp_s0 [[id(0)]];\n};\n";
+        for slot in [0i64, 3, 1] {
+            let res = serde_json::json!({
+                "sbufs": [{"binding": 0, "cb_slot": slot, "cb_offset": i64::MAX / 2}]
+            });
+            let _ = reflect("k", "fs", msl, &res);
+        }
+        // a huge negative offset with a c0 base (vs / cs): `o - bs` overflowed
+        for stage in ["vs", "cs"] {
+            let res = serde_json::json!({
+                "sbufs": [{"binding": 0, "cb_slot": 0, "cb_offset": i64::MIN}]
+            });
+            let _ = reflect("k", stage, msl, &res);
+        }
+    }
 
     #[test]
     fn a_constant_driver_index_past_i64_is_still_an_unfillable_read() {

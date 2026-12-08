@@ -12,12 +12,14 @@
 //! (`Store::uncached_stage_path`) gets none, so the next build makes it again.
 use crate::cache::{Meta, read_header, write_atomic};
 use ibuilder_shader::romfs;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The first field of a digests table
 pub const DIGESTS_MAGIC: &str = "DMSBLIB1";
@@ -152,6 +154,9 @@ impl Previous {
                 .into_iter()
                 .map(|(n, o, l)| (n.to_string(), o, l))
                 .collect(),
+            packed: false,
+            pack_cas: None,
+            cacheable: true,
         })
     }
 
@@ -189,7 +194,8 @@ fn origin_of(path: &Path) -> Origin {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     if is_digest(&name) {
-        if let Some(st) = read_header(path) {
+        // a plain entry, or a packed one of a kept cache (its header alone: the frame is unpacked when its files are copied)
+        if let Some(st) = read_header(path).or_else(|| crate::cache::read_packed_header(path)) {
             return Origin::Entry {
                 digest: name,
                 meta: String::from_utf8_lossy(&st.meta.to_json()).into_owned(),
@@ -209,14 +215,36 @@ fn origin_of(path: &Path) -> Origin {
 /// Where a library file's bytes come from
 #[derive(Clone, Debug)]
 pub enum Source {
-    Range { path: PathBuf, off: u64, len: u64 },
+    Range {
+        path: PathBuf,
+        off: u64,
+        len: u64,
+    },
+    /// a range of the UNPACKED bytes of a packed cache entry (`cache::Stored::packed`): the writer unpacks the entry (once for the files of one entry that follow each other)
+    Packed {
+        path: PathBuf,
+        off: u64,
+        len: u64,
+    },
+    PackCas {
+        pack: Arc<crate::packcas::PackCas>,
+        digest: String,
+        name: String,
+        len: u64,
+    },
     Bytes(Vec<u8>),
 }
+
+/// Precomputed per-file origin (`file_name -> (digest, meta_json, entry_names)`) built in RAM by `build.rs`
+/// so `write_image*` avoids re-opening 40k+ stage/cache files on 1 thread.
+pub type PrecomputedOrigins = HashMap<String, Arc<(String, String, Vec<String>)>>;
 
 impl Source {
     pub fn len(&self) -> u64 {
         match self {
-            Source::Range { len, .. } => *len,
+            Source::Range { len, .. }
+            | Source::Packed { len, .. }
+            | Source::PackCas { len, .. } => *len,
             Source::Bytes(b) => b.len() as u64,
         }
     }
@@ -228,9 +256,86 @@ impl Source {
 const HEAD: u64 = 32;
 const COPY: usize = 8 << 20;
 
+/// Which cache entry (or old image) each source file lies in, read before anything is written (an old image at the output path itself is read as it was)
+fn origins_of_files(files: &[(String, Source)]) -> HashMap<PathBuf, Origin> {
+    let mut origins: HashMap<PathBuf, Origin> = HashMap::new();
+    for (_, src) in files {
+        if let Source::Range { path, .. } | Source::Packed { path, .. } = src
+            && !origins.contains_key(path)
+        {
+            origins.insert(path.clone(), origin_of(path));
+        }
+    }
+    origins
+}
+
+fn by_name_of(origins: &HashMap<PathBuf, Origin>) -> HashMap<PathBuf, ByName<'_>> {
+    origins
+        .iter()
+        .filter_map(|(p, o)| match o {
+            Origin::Library(prev) => Some((p.clone(), prev.by_name())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The shader (digest, meta json, file names) a source file belongs to, when it lies in a cache entry or an old image that says so
+fn shader_of(
+    origins: &HashMap<PathBuf, Origin>,
+    by_name: &HashMap<PathBuf, ByName<'_>>,
+    precomputed: Option<&PrecomputedOrigins>,
+    src: &Source,
+    name: &str,
+) -> Option<(String, String, Vec<String>)> {
+    if let Some(pre) = precomputed
+        && let Some(hit) = pre.get(name)
+    {
+        return Some((**hit).clone());
+    }
+    let (Source::Range { path, .. } | Source::Packed { path, .. }) = src else {
+        return None;
+    };
+    match origins.get(path) {
+        Some(Origin::Entry {
+            digest,
+            meta,
+            names,
+        }) => Some((digest.clone(), meta.clone(), names.clone())),
+        Some(Origin::Library(_)) => {
+            by_name
+                .get(path)
+                .and_then(|m| m.get(name))
+                .map(|(d, meta, names)| {
+                    (
+                        d.to_string(),
+                        meta.to_string(),
+                        names.iter().map(|n| n.to_string()).collect(),
+                    )
+                })
+        }
+        _ => None,
+    }
+}
+
+/// The sha256 of an image's index and name pool (what its digests table is tied to)
+fn tail_sha_of(idx: &[u8], pool: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(idx);
+    h.update(pool);
+    crate::key::hex_of(&h.finalize())
+}
+
 /// Writes the image (`<dst>.part`, then a rename: an image is whole or absent). Returns `(size, file count)`. A failed write, or a failed rename, removes its `.part`, so a
 /// full drive gets its space back (nxnative e3f2d21f, `shader_lib.write`); only a killed one leaves the `.part`.
-pub fn write_image(mut files: Vec<(String, Source)>, dst: &Path) -> std::io::Result<(u64, usize)> {
+pub fn write_image(files: Vec<(String, Source)>, dst: &Path) -> std::io::Result<(u64, usize)> {
+    write_image_with_origins(files, dst, None)
+}
+
+pub fn write_image_with_origins(
+    mut files: Vec<(String, Source)>,
+    dst: &Path,
+    precomputed: Option<&PrecomputedOrigins>,
+) -> std::io::Result<(u64, usize)> {
     files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     if let Some(w) = files.windows(2).find(|w| w[0].0 == w[1].0) {
         return Err(std::io::Error::other(format!(
@@ -239,21 +344,12 @@ pub fn write_image(mut files: Vec<(String, Source)>, dst: &Path) -> std::io::Res
         )));
     }
     // which shader each file belongs to (read before anything is written: an old image at `dst` itself is read as it was)
-    let mut origins: HashMap<PathBuf, Origin> = HashMap::new();
-    for (_, src) in &files {
-        if let Source::Range { path, .. } = src
-            && !origins.contains_key(path)
-        {
-            origins.insert(path.clone(), origin_of(path));
-        }
-    }
-    let by_name: HashMap<PathBuf, ByName<'_>> = origins
-        .iter()
-        .filter_map(|(p, o)| match o {
-            Origin::Library(prev) => Some((p.clone(), prev.by_name())),
-            _ => None,
-        })
-        .collect();
+    let origins = if precomputed.is_some() {
+        HashMap::new()
+    } else {
+        origins_of_files(&files)
+    };
+    let by_name = by_name_of(&origins);
     let table = digests_path(dst);
     let _ = std::fs::remove_file(&table); // a table never outlives the image it was made for
     let mut placed: Placed = BTreeMap::new();
@@ -267,70 +363,120 @@ pub fn write_image(mut files: Vec<(String, Source)>, dst: &Path) -> std::io::Res
         let mut ents: Vec<(u64, u64)> = Vec::with_capacity(files.len());
         let mut buf = vec![0u8; COPY];
         let mut open: Option<(PathBuf, File)> = None;
-        for (name, src) in &files {
-            let pad = (romfs::ALIGN - off % romfs::ALIGN) % romfs::ALIGN;
-            if pad > 0 {
-                w.write_all(&vec![0u8; pad as usize])?;
-                off += pad;
+        // the unpacked bytes of the packed entry the last file came from (an entry's files follow each other in name order)
+        let mut unpacked: Option<(PathBuf, Vec<u8>)> = None;
+        const ZERO_PAD: [u8; 16] = [0u8; 16];
+        for chunk in files.chunks(128) {
+            let mut pack_keys: Vec<(&Arc<crate::packcas::PackCas>, &str)> = Vec::new();
+            let mut seen_pack: HashMap<(usize, &str), usize> = HashMap::new();
+            for (_, src) in chunk {
+                if let Source::PackCas { pack, digest, .. } = src {
+                    let pk = (Arc::as_ptr(pack) as usize, digest.as_str());
+                    seen_pack.entry(pk).or_insert_with(|| {
+                        let idx = pack_keys.len();
+                        pack_keys.push((pack, digest.as_str()));
+                        idx
+                    });
+                }
             }
-            match src {
-                Source::Bytes(b) => w.write_all(b)?,
-                Source::Range { path, off: at, len } => {
-                    if open.as_ref().map(|o| &o.0 != path).unwrap_or(true) {
-                        open = Some((
-                            path.clone(),
-                            File::open(path).map_err(|e| {
+            let unpacked_pack: Vec<HashMap<String, Vec<u8>>> = pack_keys
+                .par_iter()
+                .map(|(pack, digest)| {
+                    let (_, entry_files) = pack
+                        .get(digest)
+                        .map_err(std::io::Error::from)?
+                        .ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                format!("pack entry missing for {digest}"),
+                            )
+                        })?;
+                    Ok(entry_files.into_iter().collect())
+                })
+                .collect::<std::io::Result<Vec<_>>>()?;
+
+            for (name, src) in chunk {
+                let pad = (romfs::ALIGN - off % romfs::ALIGN) % romfs::ALIGN;
+                if pad > 0 {
+                    w.write_all(&ZERO_PAD[..pad as usize])?;
+                    off += pad;
+                }
+                match src {
+                    Source::Bytes(b) => w.write_all(b)?,
+                    Source::PackCas {
+                        pack,
+                        digest,
+                        name: entry_name,
+                        ..
+                    } => {
+                        let idx = seen_pack[&(Arc::as_ptr(pack) as usize, digest.as_str())];
+                        let bytes = unpacked_pack[idx]
+                            .get(entry_name)
+                            .map(|b| b.as_slice())
+                            .ok_or_else(|| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::NotFound,
+                                    format!("file missing in pack entry for {name}"),
+                                )
+                            })?;
+                        w.write_all(bytes)?;
+                    }
+                    Source::Packed { path, off: at, len } => {
+                        if unpacked.as_ref().map(|u| &u.0 != path).unwrap_or(true) {
+                            let raw = crate::cache::read_unpacked(path).map_err(|e| {
+                                std::io::Error::new(e.kind(), format!("{e} (the file of {name})"))
+                            })?;
+                            unpacked = Some((path.clone(), raw));
+                        }
+                        let raw = &unpacked.as_ref().unwrap().1;
+                        let (a, b) = (*at as usize, (*at + *len) as usize);
+                        let bytes = raw.get(a..b).ok_or_else(|| {
+                            std::io::Error::other(format!(
+                                "{} is shorter than its table says (the file of {name})",
+                                path.display()
+                            ))
+                        })?;
+                        w.write_all(bytes)?;
+                    }
+                    Source::Range { path, off: at, len } => {
+                        if open.as_ref().map(|o| &o.0 != path).unwrap_or(true) {
+                            open = Some((
+                                path.clone(),
+                                File::open(path).map_err(|e| {
+                                    std::io::Error::new(
+                                        e.kind(),
+                                        format!("{}: {e} (the file of {name})", path.display()),
+                                    )
+                                })?,
+                            ));
+                        }
+                        let fh = &open.as_ref().unwrap().1;
+                        let mut done = 0u64;
+                        while done < *len {
+                            let n = ((*len - done) as usize).min(COPY);
+                            fh.read_exact_at(&mut buf[..n], at + done).map_err(|e| {
                                 std::io::Error::new(
                                     e.kind(),
                                     format!("{}: {e} (the file of {name})", path.display()),
                                 )
-                            })?,
-                        ));
-                    }
-                    let fh = &open.as_ref().unwrap().1;
-                    let mut done = 0u64;
-                    while done < *len {
-                        let n = ((*len - done) as usize).min(COPY);
-                        fh.read_exact_at(&mut buf[..n], at + done).map_err(|e| {
-                            std::io::Error::new(
-                                e.kind(),
-                                format!("{}: {e} (the file of {name})", path.display()),
-                            )
-                        })?;
-                        w.write_all(&buf[..n])?;
-                        done += n as u64;
+                            })?;
+                            w.write_all(&buf[..n])?;
+                            done += n as u64;
+                        }
                     }
                 }
-            }
-            if let Source::Range { path, .. } = src {
-                let who: Option<(String, String, Vec<String>)> = match origins.get(path) {
-                    Some(Origin::Entry {
-                        digest,
-                        meta,
-                        names,
-                    }) => Some((digest.clone(), meta.clone(), names.clone())),
-                    Some(Origin::Library(_)) => by_name
-                        .get(path)
-                        .and_then(|m| m.get(name.as_str()))
-                        .map(|(d, meta, names)| {
-                            (
-                                d.to_string(),
-                                meta.to_string(),
-                                names.iter().map(|n| n.to_string()).collect(),
-                            )
-                        }),
-                    _ => None,
-                };
-                if let Some((d, meta, names)) = who {
+                if let Some((d, meta, names)) =
+                    shader_of(&origins, &by_name, precomputed, src, name)
+                {
                     placed
                         .entry(d)
                         .or_insert_with(|| (meta, names, Vec::new()))
                         .2
                         .push((name.clone(), off, src.len()));
                 }
+                ents.push((off, src.len()));
+                off += src.len();
             }
-            ents.push((off, src.len()));
-            off += src.len();
         }
         let mut pool: Vec<u8> = Vec::new();
         let mut idx: Vec<u8> = Vec::with_capacity((files.len() + 1) * 24);
@@ -348,10 +494,7 @@ pub fn write_image(mut files: Vec<(String, Source)>, dst: &Path) -> std::io::Res
         }
         w.write_all(&idx)?;
         w.write_all(&pool)?;
-        let mut h = Sha256::new();
-        h.update(&idx);
-        h.update(&pool);
-        tail_sha = crate::key::hex_of(&h.finalize());
+        tail_sha = tail_sha_of(&idx, &pool);
         let mut f = w.into_inner().map_err(|e| e.into_error())?;
         f.seek(SeekFrom::Start(0))?;
         f.write_all(&romfs::header(
@@ -375,6 +518,318 @@ pub fn write_image(mut files: Vec<(String, Source)>, dst: &Path) -> std::io::Res
             Err(e)
         }
     }
+}
+
+/// Streams a `DMROMFS1` library image while deduplicating identical file payloads by SHA-256.
+/// Returns `(image_bytes, file_count, saved_bytes)`.
+fn read_source_bytes(name: &str, src: &Source) -> std::io::Result<Vec<u8>> {
+    match src {
+        Source::Bytes(b) => Ok(b.clone()),
+        Source::PackCas {
+            pack,
+            digest,
+            name: entry_name,
+            ..
+        } => {
+            let (_, entry_files) =
+                pack.get(digest)
+                    .map_err(std::io::Error::from)?
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("pack entry missing for {name}"),
+                        )
+                    })?;
+            entry_files
+                .into_iter()
+                .find(|(n, _)| n == entry_name)
+                .map(|(_, b)| b)
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("file missing in pack entry for {name}"),
+                    )
+                })
+        }
+        Source::Packed { path, off: at, len } => {
+            let raw = crate::cache::read_unpacked(path)?;
+            raw.get(*at as usize..(*at + *len) as usize)
+                .map(|s| s.to_vec())
+                .ok_or_else(|| std::io::Error::other(format!("short packed {name}")))
+        }
+        Source::Range { path, off: at, len } => {
+            let fh = File::open(path)?;
+            let mut data = vec![0u8; *len as usize];
+            fh.read_exact_at(&mut data, *at)?;
+            Ok(data)
+        }
+    }
+}
+
+pub fn write_image_dedup(
+    files: Vec<(String, Source)>,
+    dst: &Path,
+) -> std::io::Result<(u64, usize, u64)> {
+    write_image_dedup_with_origins(files, dst, None)
+}
+
+pub fn write_image_dedup_with_origins(
+    mut files: Vec<(String, Source)>,
+    dst: &Path,
+    precomputed: Option<&PrecomputedOrigins>,
+) -> std::io::Result<(u64, usize, u64)> {
+    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    if let Some(w) = files.windows(2).find(|w| w[0].0 == w[1].0) {
+        return Err(std::io::Error::other(format!(
+            "duplicate library entry {:?}",
+            w[0].0
+        )));
+    }
+    // as `write_image`: which shader each file belongs to is read before anything is written, a stale table never outlives its image, and the new image gets the table that lets the next
+    // build reuse its unchanged shaders (a shared extent is one range for several files: the table's ranges are into the image, wherever they lie)
+    let origins = if precomputed.is_some() {
+        HashMap::new()
+    } else {
+        origins_of_files(&files)
+    };
+    let by_name = by_name_of(&origins);
+    let table = digests_path(dst);
+    let _ = std::fs::remove_file(&table);
+    let mut placed: Placed = BTreeMap::new();
+    let mut tail_sha = String::new();
+    let part = dst.with_extension("img.part");
+    let res = (|| -> std::io::Result<(u64, usize, u64)> {
+        let f = File::create(&part)?;
+        let mut w = std::io::BufWriter::with_capacity(COPY, f);
+        let mut off = HEAD;
+        w.write_all(&[0u8; HEAD as usize])?;
+        let mut ents: Vec<(u64, u64)> = Vec::with_capacity(files.len());
+        let mut seen_hashes: HashMap<[u8; 32], (u64, u64)> = HashMap::new();
+        let mut saved_bytes = 0u64;
+        const ZERO_PAD: [u8; 16] = [0u8; 16];
+
+        for chunk in files.chunks(512) {
+            // Pre-decompress each distinct PackCas digest and Packed file in this chunk ONCE in parallel
+            // instead of 3-4x per shader (one per _b.json / _b.* / _bx / _bf file).
+            let mut pack_keys: Vec<(&Arc<crate::packcas::PackCas>, &str)> = Vec::new();
+            let mut seen_pack: HashMap<(usize, &str), usize> = HashMap::new();
+            let mut packed_paths: Vec<&PathBuf> = Vec::new();
+            let mut seen_packed: HashMap<&PathBuf, usize> = HashMap::new();
+            for (_, src) in chunk {
+                match src {
+                    Source::PackCas { pack, digest, .. } => {
+                        let pk = (Arc::as_ptr(pack) as usize, digest.as_str());
+                        seen_pack.entry(pk).or_insert_with(|| {
+                            let idx = pack_keys.len();
+                            pack_keys.push((pack, digest.as_str()));
+                            idx
+                        });
+                    }
+                    Source::Packed { path, .. } => {
+                        seen_packed.entry(path).or_insert_with(|| {
+                            let idx = packed_paths.len();
+                            packed_paths.push(path);
+                            idx
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            let unpacked_pack: Vec<std::io::Result<HashMap<String, Vec<u8>>>> = pack_keys
+                .par_iter()
+                .map(|(pack, digest)| {
+                    let (_, entry_files) = pack
+                        .get(digest)
+                        .map_err(std::io::Error::from)?
+                        .ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                format!("pack entry missing for {digest}"),
+                            )
+                        })?;
+                    Ok(entry_files.into_iter().collect())
+                })
+                .collect();
+            let unpacked_packed: Vec<std::io::Result<Vec<u8>>> = packed_paths
+                .par_iter()
+                .map(|p| crate::cache::read_unpacked(p))
+                .collect();
+            let unpacked_pack: Vec<HashMap<String, Vec<u8>>> = unpacked_pack
+                .into_iter()
+                .collect::<std::io::Result<Vec<_>>>(
+            )?;
+            let unpacked_packed: Vec<Vec<u8>> = unpacked_packed
+                .into_iter()
+                .collect::<std::io::Result<Vec<_>>>()?;
+
+            type Prepared = (Option<Vec<u8>>, [u8; 32]);
+            let prepared: Vec<std::io::Result<Prepared>> = chunk
+                .par_iter()
+                .map(|(name, src)| match src {
+                    Source::PackCas {
+                        pack,
+                        digest,
+                        name: entry_name,
+                        ..
+                    } => {
+                        let idx = seen_pack[&(Arc::as_ptr(pack) as usize, digest.as_str())];
+                        let slice = unpacked_pack[idx]
+                            .get(entry_name)
+                            .map(|b| b.as_slice())
+                            .ok_or_else(|| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::NotFound,
+                                    format!("file missing in pack entry for {name}"),
+                                )
+                            })?;
+                        Ok((None, Sha256::digest(slice).into()))
+                    }
+                    Source::Packed { path, off: at, len } => {
+                        let idx = seen_packed[path];
+                        let raw = &unpacked_packed[idx];
+                        let slice = raw
+                            .get(*at as usize..(*at + *len) as usize)
+                            .ok_or_else(|| std::io::Error::other(format!("short packed {name}")))?;
+                        Ok((None, Sha256::digest(slice).into()))
+                    }
+                    _ => {
+                        let data = read_source_bytes(name, src)?;
+                        let hash: [u8; 32] = Sha256::digest(&data).into();
+                        Ok((Some(data), hash))
+                    }
+                })
+                .collect();
+            for ((name, src), item) in chunk.iter().zip(prepared) {
+                let (owned_data, hash) = item?;
+                if let Some(&(prev_off, prev_len)) = seen_hashes.get(&hash) {
+                    saved_bytes += prev_len;
+                    ents.push((prev_off, prev_len));
+                    if let Some((d, meta, names)) =
+                        shader_of(&origins, &by_name, precomputed, src, name)
+                    {
+                        placed
+                            .entry(d)
+                            .or_insert_with(|| (meta, names, Vec::new()))
+                            .2
+                            .push((name.clone(), prev_off, prev_len));
+                    }
+                    continue;
+                }
+                let slice: &[u8] = match (&owned_data, src) {
+                    (Some(d), _) => d.as_slice(),
+                    (
+                        None,
+                        Source::PackCas {
+                            pack,
+                            digest,
+                            name: entry_name,
+                            ..
+                        },
+                    ) => {
+                        let idx = seen_pack[&(Arc::as_ptr(pack) as usize, digest.as_str())];
+                        unpacked_pack[idx][entry_name].as_slice()
+                    }
+                    (None, Source::Packed { path, off: at, len }) => {
+                        let idx = seen_packed[path];
+                        &unpacked_packed[idx][*at as usize..(*at + *len) as usize]
+                    }
+                    (None, _) => unreachable!(),
+                };
+                let pad = (romfs::ALIGN - off % romfs::ALIGN) % romfs::ALIGN;
+                if pad > 0 {
+                    w.write_all(&ZERO_PAD[..pad as usize])?;
+                    off += pad;
+                }
+                w.write_all(slice)?;
+                let len = slice.len() as u64;
+                seen_hashes.insert(hash, (off, len));
+                if let Some((d, meta, names)) =
+                    shader_of(&origins, &by_name, precomputed, src, name)
+                {
+                    placed
+                        .entry(d)
+                        .or_insert_with(|| (meta, names, Vec::new()))
+                        .2
+                        .push((name.clone(), off, len));
+                }
+                ents.push((off, len));
+                off += len;
+            }
+        }
+        let pad = (romfs::ALIGN - off % romfs::ALIGN) % romfs::ALIGN;
+        if pad > 0 {
+            w.write_all(&ZERO_PAD[..pad as usize])?;
+            off += pad;
+        }
+        let mut pool: Vec<u8> = Vec::new();
+        let mut idx: Vec<u8> = Vec::with_capacity((files.len() + 1) * 24);
+        idx.extend_from_slice(&1u64.to_le_bytes());
+        idx.extend_from_slice(&(files.len() as u64).to_le_bytes());
+        idx.extend_from_slice(&[0u8; 8]);
+        for ((name, _), (a, b)) in files.iter().zip(&ents) {
+            idx.extend_from_slice(&a.to_le_bytes());
+            idx.extend_from_slice(&b.to_le_bytes());
+            idx.extend_from_slice(&(pool.len() as u32).to_le_bytes());
+            idx.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            idx.push(1);
+            idx.push(0);
+            pool.extend_from_slice(name.as_bytes());
+        }
+        w.write_all(&idx)?;
+        w.write_all(&pool)?;
+        tail_sha = tail_sha_of(&idx, &pool);
+        let mut f = w.into_inner().map_err(|e| e.into_error())?;
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(&romfs::header(
+            off,
+            (idx.len() + pool.len()) as u64,
+            files.len() as u64 + 1,
+        ))?;
+        f.flush()?;
+        Ok((
+            off + (idx.len() + pool.len()) as u64,
+            files.len(),
+            saved_bytes,
+        ))
+    })();
+    match res {
+        Ok(r) => {
+            std::fs::rename(&part, dst).inspect_err(|_| {
+                let _ = std::fs::remove_file(&part);
+            })?;
+            write_digests(&table, dst, &tail_sha, placed);
+            Ok(r)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            Err(e)
+        }
+    }
+}
+
+/// Streams `src` into a zstd level-1 compressed archive `dst`, returning compressed byte count.
+pub fn compress_image_zstd(src: &Path, dst: &Path) -> std::io::Result<u64> {
+    let mut input = std::io::BufReader::with_capacity(COPY, File::open(src)?);
+    let tmp = dst.with_extension("zst.part");
+    let out_file = File::create(&tmp)?;
+    let mut enc = zstd::stream::Encoder::new(out_file, 1).map_err(std::io::Error::other)?;
+    std::io::copy(&mut input, &mut enc)?;
+    let out_file = enc.finish()?;
+    let len = out_file.metadata()?.len();
+    std::fs::rename(&tmp, dst)?;
+    Ok(len)
+}
+
+/// Decompresses a zstd-compressed image `src` into `dst`, returning plain byte count.
+pub fn decompress_image_zstd(src: &Path, dst: &Path) -> std::io::Result<u64> {
+    let input = std::io::BufReader::with_capacity(COPY, File::open(src)?);
+    let mut dec = zstd::stream::Decoder::new(input).map_err(std::io::Error::other)?;
+    let tmp = dst.with_extension("img.part");
+    let mut out = std::io::BufWriter::with_capacity(COPY, File::create(&tmp)?);
+    let n = std::io::copy(&mut dec, &mut out)?;
+    out.flush()?;
+    std::fs::rename(&tmp, dst)?;
+    Ok(n)
 }
 
 /// The digests table of an image just written: a line for every shader whose files are ALL in the image (a name with a tab or a line break in it cannot be written, and its shader
@@ -419,6 +874,101 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_image_from_packed_entries_is_the_image_from_plain_ones_and_has_the_same_table() {
+        use crate::cache::{Meta, encode, encode_packed};
+        let dir = std::env::temp_dir().join(format!("ibsb-libpk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["plain", "packed"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let msl = |n: usize| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| format!("float _{i} = in.m_{}.x;\n", i % 7).into_bytes())
+                .collect()
+        };
+        let meta = Meta {
+            c1: vec![],
+            cb: None,
+            tables: true,
+            locs: vec![1],
+        };
+        let mut srcs: [Vec<(String, Source)>; 2] = [Vec::new(), Vec::new()];
+        for (i, digest) in ["a".repeat(64), "b".repeat(64), "c".repeat(64)]
+            .iter()
+            .enumerate()
+        {
+            let k = format!("{i}00000000000000{i}");
+            let files = vec![
+                (
+                    format!("{k}_b.json"),
+                    format!("{{\"k\": {i}}}").into_bytes(),
+                ),
+                (format!("{k}_b.metal"), msl(300 + 100 * i)),
+                (format!("{k}_bx.metal"), msl(50)),
+            ];
+            let plain = dir.join("plain").join(digest);
+            let packed = dir.join("packed").join(digest);
+            std::fs::write(&plain, encode(&meta, &files)).unwrap();
+            std::fs::write(&packed, encode_packed(&meta, &files).unwrap()).unwrap();
+            let st = crate::cache::read_header(&plain).unwrap();
+            let pk = crate::cache::read_packed_header(&packed).unwrap();
+            assert_eq!(st.files.len(), pk.files.len());
+            for (a, b) in st.files.iter().zip(&pk.files) {
+                srcs[0].push((
+                    a.0.clone(),
+                    Source::Range {
+                        path: plain.clone(),
+                        off: a.1,
+                        len: a.2,
+                    },
+                ));
+                srcs[1].push((
+                    b.0.clone(),
+                    Source::Packed {
+                        path: packed.clone(),
+                        off: b.1,
+                        len: b.2,
+                    },
+                ));
+            }
+        }
+        let [a, b] = srcs;
+        let (ia, ib) = (dir.join("a.img"), dir.join("b.img"));
+        write_image(a, &ia).unwrap();
+        write_image(b, &ib).unwrap();
+        assert_eq!(std::fs::read(&ia).unwrap(), std::fs::read(&ib).unwrap());
+        // the digests tables name the same shaders, files and places (the image is the same size and the time stamps differ: the first line is its own)
+        let (ta, tb) = (
+            std::fs::read_to_string(digests_path(&ia)).unwrap(),
+            std::fs::read_to_string(digests_path(&ib)).unwrap(),
+        );
+        assert_eq!(
+            ta.lines().skip(1).collect::<Vec<_>>(),
+            tb.lines().skip(1).collect::<Vec<_>>()
+        );
+        assert_eq!(ta.lines().count(), 4, "a line per shader");
+        // an entry that is not whole stops the write with the file's name (the build then fails as it does for a vanished plain entry)
+        let bad = dir.join("packed").join("c".repeat(64));
+        let cut = std::fs::read(&bad).unwrap();
+        std::fs::write(&bad, &cut[..cut.len() - 8]).unwrap();
+        let err = write_image(
+            vec![(
+                "x".into(),
+                Source::Packed {
+                    path: bad,
+                    off: 0,
+                    len: 3,
+                },
+            )],
+            &dir.join("c.img"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("the file of x"), "{err}");
+        assert!(!dir.join("c.img.part").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn streamed_image_equals_the_in_memory_writer_and_reads_back() {
         let dir = std::env::temp_dir().join(format!("ibsb-lib-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -457,9 +1007,10 @@ mod tests {
                     n.clone(),
                     match s {
                         Source::Bytes(b) => b.clone(),
-                        Source::Range { off, len, .. } => {
+                        Source::Range { off, len, .. } | Source::Packed { off, len, .. } => {
                             data[*off as usize..(*off + *len) as usize].to_vec()
                         }
+                        Source::PackCas { .. } => unreachable!(),
                     },
                 )
             })
@@ -506,6 +1057,112 @@ mod tests {
         )
         .unwrap_err();
         assert!(!dir.join("c.img.part").exists() && !dst2.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dedup_image_shares_identical_extents_and_zstd_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("ibsb-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = b"fragment float4 main0() { return float4(0.5); }\n".repeat(40);
+        let img_path = dir.join("b-dedup.img");
+        let (size, count, saved) = write_image_dedup(
+            vec![
+                ("aaaa_b.metal".into(), Source::Bytes(body.clone())),
+                ("aaaa_bx.metal".into(), Source::Bytes(body.clone())),
+                ("aaaa_bf.metal".into(), Source::Bytes(body.clone())),
+            ],
+            &img_path,
+        )
+        .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(saved, body.len() as u64 * 2);
+        assert!(size < body.len() as u64 * 2);
+        let img_bytes = std::fs::read(&img_path).unwrap();
+        let img = romfs::Image::open(&img_bytes).unwrap();
+        assert_eq!(img.bytes(img.find("aaaa_b.metal").unwrap()), &body[..]);
+        assert_eq!(img.bytes(img.find("aaaa_bx.metal").unwrap()), &body[..]);
+
+        let zst_path = dir.join("b-dedup.img.zst");
+        let zlen = compress_image_zstd(&img_path, &zst_path).unwrap();
+        assert!(zlen < size);
+        let restored = dir.join("restored.img");
+        decompress_image_zstd(&zst_path, &restored).unwrap();
+        assert_eq!(
+            std::fs::read(&img_path).unwrap(),
+            std::fs::read(&restored).unwrap()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_dedup_image_has_a_digests_table_and_never_keeps_a_stale_one() {
+        use crate::cache::{Meta, encode};
+        let dir = std::env::temp_dir().join(format!("ibsb-dedup-table-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = b"fragment float4 main0() { return float4(0.25); }\n".repeat(30);
+        let meta = Meta {
+            tables: true,
+            locs: vec![1],
+            ..Default::default()
+        };
+        // two shaders whose `_b.metal` are the same bytes (so their extents are shared) and whose json differ
+        let mut srcs = Vec::new();
+        type Entry = (String, Vec<(String, Vec<u8>)>);
+        let mut want: Vec<Entry> = Vec::new();
+        for (i, digest) in ["a".repeat(64), "b".repeat(64)].iter().enumerate() {
+            let k = format!("{i}0000000000000{i}");
+            let files = vec![
+                (
+                    format!("{k}_b.json"),
+                    format!("{{\"k\": {i}}}").into_bytes(),
+                ),
+                (format!("{k}_b.metal"), body.clone()),
+            ];
+            let path = dir.join(digest);
+            std::fs::write(&path, encode(&meta, &files)).unwrap();
+            let st = crate::cache::read_header(&path).unwrap();
+            for (n, off, len) in &st.files {
+                srcs.push((
+                    n.clone(),
+                    Source::Range {
+                        path: path.clone(),
+                        off: *off,
+                        len: *len,
+                    },
+                ));
+            }
+            want.push((digest.clone(), files));
+        }
+        let img = dir.join("b-chain.img");
+        // a table from an earlier build is at the destination: it is of the old image, and must not outlive it
+        std::fs::write(digests_path(&img), b"stale").unwrap();
+        let (_, _, saved) = write_image_dedup(srcs.clone(), &img).unwrap();
+        assert_eq!(
+            saved,
+            body.len() as u64,
+            "the identical extent is stored once"
+        );
+        let table = std::fs::read_to_string(digests_path(&img)).unwrap();
+        assert!(
+            table.starts_with(DIGESTS_MAGIC),
+            "a table is written for the dedup image: {table}"
+        );
+        assert_eq!(table.lines().count(), 3, "a line per shader");
+        // the table is believed (it is tied to this image) and serves both shaders' bytes, the shared extent included
+        let prev = Previous::open(&img).unwrap();
+        assert_eq!(prev.len(), 2);
+        for (digest, files) in &want {
+            let st = prev.lookup(digest).expect("served from the old image");
+            assert_eq!(&st.read_all().unwrap(), files);
+        }
+        // the plain writer's table lists the same shaders
+        let plain = dir.join("plain.img");
+        write_image(srcs, &plain).unwrap();
+        let tp = std::fs::read_to_string(digests_path(&plain)).unwrap();
+        assert_eq!(tp.lines().count(), table.lines().count());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

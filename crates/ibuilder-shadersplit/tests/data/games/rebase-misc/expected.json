@@ -9,14 +9,16 @@
   "pkg/vs_data.bin": "8f78260b35fa5aeceaf38429454010d8b6a21586d4df8aef0c6497eb5fcc784b",
   "pkg/vs_main.bin": "f76e63f353c1c06998845081eef73c9b62efd0d89f8a6ab9e35f6db60d0852a0",
   "pkg/vs_pack.bin": "d71bb22dd668b30953f8385016d54e329815d13431c992debb924045ccd5bed4",
+  "tables/geo_pairs.tsv": "b4989992f12bee31a87641cb7a67c9b8797eac2416099e04537fed339ccdb5ff",
+  "tables/mesh_pairs.tsv": "83289a9d391fc2b28868ab508dd2a0349a3a4a3243df99d9f4c522d4b4159598",
   "tables/pso_pairs.tsv": "f7ff7877621c87f2aad2cfbdd8d307f55c6b02161dd3e80adb19a3eb2f668d57",
   "tables/shader_facts.tsv": "8d82eb77e1b1241fb77bb01a9a65f8c5b4f786f68e96784bf1ec4a2af5bde8f6",
   "tables/shader_map.tsv": "4897ce60cb245fa9df4238648edb8f8ccd3e27e5bf08b5b5b6289ebba5efde6a",
-  "tables/shader_pairs.tsv": "12d2ed9ccd2e3fe8bdfe8a39e32700cf3b65f0a23c440a38bf9da477435b4b4b"
+  "tables/shader_pairs.tsv": "03c70496d88616ea3680adec6014a78016e0b3f91ef350acdd98690837c5606a"
  },
  "log": [
   "single-stage programs: 4 vertex shaders are paired with a cover of 1 pixel shader(s) (4083211acbc2beac)",
-  "shaders: 23 (compute 4, pixel 10, raytracing 2, vertex 7); sources data 12, pack 9, main 2; compute shader answers 4 rows; variation pairs 7"
+  "shaders: 23 (compute 4, pixel 10, raytracing 2, vertex 7); sources data 12, pack 9, main 2; compute shader answers 4 rows; variation pairs 3 (+ 4 cover)"
  ],
  "shaders": 23,
  "updates": []

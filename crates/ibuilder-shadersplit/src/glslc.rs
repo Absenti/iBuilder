@@ -209,23 +209,27 @@ fn glslc_shaders_core(
             Some(c) => c,
             None => continue,
         };
-        if find_in(d, &CTL_MAGIC, c + 4, h + size).is_some() {
-            let p = glslc_program_at(d, h, size, label, hl)?;
-            accept(&mut out, h, size, p);
-            continue;
-        }
-        // The output's own section header says where its control section and code area are (glslc_section), and is read first
-        if let Some(sec) = glslc_section(d, h, size)?
-            && sec.len() == 1
-            && let Some(st) = glslc_stage(&sec[0].0, &sec[0].1)?
-            && check(st, &sec[0].0, &sec[0].1)?.is_none()
+        // The output's own section header says where its control section and code area are (glslc_section), and is read first.
+        // Extra CTL magic in Team Ninja's GLSLC metadata does not add a GPU section.
+        let sec = glslc_section(d, h, size)?;
+        if let Some(ref secs) = sec
+            && secs.len() == 1
+            && let Some(st) = glslc_stage(&secs[0].0, &secs[0].1)?
+            && check(st, &secs[0].0, &secs[0].1)?.is_none()
         {
             let p = vec![sh(
                 format!("{label}#GLSLC@{hl:#x}"),
                 st,
-                &sec[0].0,
-                &sec[0].1,
+                &secs[0].0,
+                &secs[0].1,
             )];
+            accept(&mut out, h, size, p);
+            continue;
+        }
+        if sec.as_ref().is_some_and(|s| s.len() > 1)
+            || find_in(d, &CTL_MAGIC, c + 4, h + size).is_some()
+        {
+            let p = glslc_program_at(d, h, size, label, hl)?;
             accept(&mut out, h, size, p);
             continue;
         }
@@ -274,7 +278,8 @@ pub fn rgxd_shaders(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<Shader>> {
             continue;
         }
         let (code, ctl) = (at(d, h + 16, nk), at(d, h + 16 + nk, nc));
-        let st = if ctl.len() >= 4 && ctl[..4] == CTL_MAGIC && ctl.len() >= 0x760 {
+        let st = if nvn2_ctl(ctl) || (ctl.len() >= 4 && ctl[..4] == CTL_MAGIC && ctl.len() >= 0x760)
+        {
             glslc_stage(ctl, code)?
         } else {
             None
@@ -554,11 +559,13 @@ pub type Adjacent<'a> = (usize, St, &'a [u8], &'a [u8]);
 /// `adjacent_shader(d, c, start, end)` (9f834e41): an unreferenced control section's unique adjacent code area (TT Games), right after its length (as it is, or at 16-byte alignment) or
 /// right before it, inside `[start, end)` (`end` None: the data's end). Headerless compute neighbours can both pass the size checks: then only one headed candidate, or one whose code has an
 /// EXIT in an instruction slot of a valid scheduling stream, is taken; an ambiguous pair is left out
+/// `require_compute_exit` (2b67b381, `ttdat_programs(strict=False)`): every headerless compute neighbour needs an EXIT, not only an unaligned control section's
 pub fn adjacent_shader(
     d: &[u8],
     c: usize,
     start: usize,
     end: Option<usize>,
+    require_compute_exit: bool,
 ) -> Res<Option<Adjacent<'_>>> {
     let end = end.unwrap_or(d.len());
     if c < start || c + 0x760 > end {
@@ -569,12 +576,46 @@ pub fn adjacent_shader(
         return Ok(None);
     }
     let ctl = &d[c..c + cn];
+    // Maxwell's control word has three 21-bit schedules and a zero high bit: misaligned metadata can hold EXIT bytes too, but is not a stream of valid scheduling groups
+    let has_exit = |st: St, code: &[u8]| -> Res<bool> {
+        let s = if sl(code, 0, 4) == CS_MAGIC { 0x100 } else { 0 }; // as dmsh_build.py's compute header
+        let c1 = u32le(ctl, 0x700)? as usize;
+        let e = if s < c1 && c1 <= code.len() {
+            c1
+        } else {
+            code.len()
+        } as i64;
+        if st != St::Cs {
+            return Ok(false);
+        }
+        let mut i = s as i64;
+        while i < e - 7 {
+            if u64le(code, i as usize)? >> 63 != 0 {
+                return Ok(false);
+            }
+            i += 32;
+        }
+        let mut i = s as i64;
+        while i < e - 7 {
+            if (i - s as i64) % 32 != 0 && u64le(code, i as usize)? >> 52 == 0xe30 {
+                return Ok(true);
+            }
+            i += 8;
+        }
+        Ok(false)
+    };
+    // 48781edc (The Ezio Collection): the 16-byte aligned neighbour only for an aligned control section whose gap is zeros or which a header ends
+    let aligned = (c + cn + 15) & !15;
+    let mut offs: Vec<i64> = vec![(c + cn) as i64];
+    if aligned != c + cn && c & 3 == 0 && {
+        let m = sl(d, aligned, aligned + 4);
+        sl(d, c + cn, aligned).iter().all(|&b| b == 0) || m == GFX_MAGIC || m == CS_MAGIC
+    } {
+        offs.push(aligned as i64);
+    }
+    offs.push(c as i64 - kn as i64);
     let mut ks: Vec<i64> = Vec::new();
-    for k in [
-        (c + cn) as i64,
-        ((c + cn + 15) & !15) as i64,
-        c as i64 - kn as i64,
-    ] {
+    for k in offs {
         if !ks.contains(&k) {
             ks.push(k); // dict.fromkeys: once each, in order
         }
@@ -590,8 +631,13 @@ pub fn adjacent_shader(
             continue;
         }
         let st = glslc_stage(ctl, code)?;
-        if st == Some(St::Cs) && sl(code, 0, 4) != CS_MAGIC && code.iter().all(|&b| b == 0) {
-            continue; // zero padding is not a headerless compute program
+        // zero padding is not a headerless compute program, and an unaligned control section's headerless neighbour needs an EXIT
+        if st == Some(St::Cs)
+            && sl(code, 0, 4) != CS_MAGIC
+            && (code.iter().all(|&b| b == 0)
+                || ((c & 3 != 0 || require_compute_exit) && !has_exit(St::Cs, code)?))
+        {
+            continue;
         }
         if let Some(st) = st
             && check(st, ctl, code)?.is_none()
@@ -610,38 +656,9 @@ pub fn adjacent_shader(
         if headed.len() == 1 {
             return Ok(Some(*headed[0]));
         }
-        // Maxwell's control word has three 21-bit schedules and a zero high bit: misaligned metadata can hold EXIT bytes too, but is not a stream of valid scheduling groups
-        let exits = |v: &Adjacent<'_>| -> Res<bool> {
-            let (st, code) = (v.1, v.3);
-            let s = if sl(code, 0, 4) == CS_MAGIC { 0x100 } else { 0 }; // as dmsh_build.py's compute header
-            let c1 = u32le(ctl, 0x700)? as usize;
-            let e = if s < c1 && c1 <= code.len() {
-                c1
-            } else {
-                code.len()
-            } as i64;
-            if st != St::Cs {
-                return Ok(false);
-            }
-            let mut i = s as i64;
-            while i < e - 7 {
-                if u64le(code, i as usize)? >> 63 != 0 {
-                    return Ok(false);
-                }
-                i += 32;
-            }
-            let mut i = s as i64;
-            while i < e - 7 {
-                if (i - s as i64) % 32 != 0 && u64le(code, i as usize)? >> 52 == 0xe30 {
-                    return Ok(true);
-                }
-                i += 8;
-            }
-            Ok(false)
-        };
         let mut kept = Vec::new();
         for v in cands {
-            if exits(&v)? {
+            if has_exit(v.1, v.3)? {
                 kept.push(v);
             }
         }
@@ -721,8 +738,10 @@ pub fn referenced_shader_copy<'a>(
                 }
                 if ins == 0x5280_0002 | (size as u32) << 5 {
                     length = true; // MOV w2, #size
-                } else if ins & 0xffe0_ffff == 0xaa00_03e0 || ins & 0xffc0_03e0 == 0xf900_03e0 {
-                    // MOV x0, Xn / STR Xt, [sp, #offset]
+                } else if (ins & 0xffe0_ffe0 == 0xaa00_03e0 && !matches!(ins & 31, 1 | 2))
+                    || ins & 0xffc0_03e0 == 0xf900_03e0
+                {
+                    // MOV Xd, Xn (leaving x1/x2 intact) / STR Xt, [sp, #offset]
                 } else if ins & 31 > 2 && matches!(ins & 0xff00_0000, 0x9100_0000 | 0x8b00_0000) {
                     // an unrelated ADD
                 } else {
@@ -745,10 +764,10 @@ pub fn raw_shaders(
     label: &str,
     known: &HashSet<Vec<u8>>,
 ) -> Res<Vec<Shader>> {
-    // the start of the headed code area of the control section's length that ends right at it, else None
-    let adjacent = |c: usize| -> Res<Option<usize>> {
+    // the start of the headed code area of the control section's length that ends right at it, at or after `start`, else None
+    let adjacent = |c: usize, start: usize| -> Res<Option<usize>> {
         let (nctl, n) = (u32le(d, c + 0x20)? as usize, u32le(d, c + 0x704)? as usize);
-        if n < 0x80 || nctl < 0x760 || c + nctl > d.len() || n > c {
+        if n < 0x80 || nctl < 0x760 || c + nctl > d.len() || n > c || c - n < start {
             return Ok(None);
         }
         let k = c - n;
@@ -768,6 +787,9 @@ pub fn raw_shaders(
         }
     }
     for m in find_all(d, b"BNSH\0\0\0\0") {
+        if m + 0x20 > d.len() {
+            continue; // too close to the end to hold a BNSH header: not a file
+        }
         skip.push((m, m + u32le(d, m + 0x1c)? as usize));
     }
     let in_skip = |c: usize| skip.iter().any(|&(a, b)| a <= c && c < b);
@@ -776,7 +798,11 @@ pub fn raw_shaders(
         if c + 0x708 > d.len() || in_skip(c) {
             continue;
         }
-        if !(c & 3 == 0 || adjacent(c)?.is_some()) {
+        // an unaligned control section only when the code area that ends at it, or a unique neighbour (48781edc: The Ezio Collection packs its shaders byte by byte), is found
+        if !(c & 3 == 0
+            || adjacent(c, 0)?.is_some()
+            || adjacent_shader(d, c, c, None, false)?.is_some())
+        {
             continue;
         }
         let n = u32le(d, c + 0x20)? as usize;
@@ -794,12 +820,34 @@ pub fn raw_shaders(
     let mut code_of: HashMap<usize, usize> = HashMap::new();
     for &(s, c) in &rel {
         let cu = c as usize;
-        if cset.contains(&cu)
-            && rel_map.contains_key(&(s.wrapping_sub(8)))
-            && !code_of.contains_key(&cu)
-            && u32le(d, s as usize + 8)? == u32le(d, cu + 0x704)?
+        if !cset.contains(&cu) || code_of.contains_key(&cu) {
+            continue;
+        }
+        let n = u32le(d, cu + 0x704)?;
+        let su = s as usize;
+        if rel_map.contains_key(&(s.wrapping_sub(8)))
+            && su.checked_add(0xc).is_some_and(|e| e <= d.len())
+            && u32le(d, su + 8)? == n
         {
             code_of.insert(cu, rel_map[&(s - 8)] as usize);
+        } else if su.checked_add(0x28).is_some_and(|e| e <= d.len())
+            && let Some(&k) = rel_map.get(&s.wrapping_add(8))
+            && (k as i64) >= 0
+            && {
+                let m = at(d, k as usize, 4);
+                m == GFX_MAGIC || m == CS_MAGIC
+            }
+        {
+            // 2b67b381 (Tomodachi Life): 0x28-byte records {control pointer, headed code pointer, u64 0, u64 control length, u64 code length}
+            let nctl = u32le(d, cu + 0x20)? as u64;
+            if (
+                u64le(d, su + 0x10)?,
+                u64le(d, su + 0x18)?,
+                u64le(d, su + 0x20)?,
+            ) == (0, nctl, n as u64)
+            {
+                code_of.insert(cu, k as usize);
+            }
         }
     }
     let built = if ctls.iter().any(|c| !code_of.contains_key(c)) {
@@ -812,7 +860,7 @@ pub fn raw_shaders(
         HashMap::new()
     };
     let targets: HashSet<u64> = rel.iter().map(|&(_, c)| c).collect();
-    let mut out = Vec::new();
+    let (mut out, mut prev_end) = (Vec::new(), 0usize);
     for &c in &ctls {
         let (nctl, n) = (u32le(d, c + 0x20)? as usize, u32le(d, c + 0x704)? as usize);
         let r = c as i64 - n as i64 - 0x14; // a SHAD record's start (shad_record), when this control section ends one
@@ -864,6 +912,13 @@ pub fn raw_shaders(
             {
                 out.push(sh(format!("{label}#RAW@{c:#x}"), st, ctl, code));
                 why = false;
+                let ku = k as usize;
+                // 48781edc: where the shaders taken so far end, so that an adjacent neighbour is not taken out of one
+                prev_end = prev_end.max(if c <= ku && ku <= c + nctl + 16 {
+                    ku + code.len()
+                } else {
+                    c + nctl
+                });
                 break;
             }
         }
@@ -873,11 +928,12 @@ pub fn raw_shaders(
             if let Some((st, code)) = referenced_shader_copy(d, ctl, uses)? {
                 out.push(sh(format!("{label}#RAW@{c:#x}"), st, ctl, code));
                 why = false;
+                prev_end = prev_end.max(c + nctl);
             }
         }
         if why
             && !code_of.contains_key(&c)
-            && let Some(k) = adjacent(c)?
+            && let Some(k) = adjacent(c, prev_end)?
         {
             // nothing references it: the code area that ends right at it (Phyre's form)
             let code = sl(d, k, c);
@@ -886,15 +942,17 @@ pub fn raw_shaders(
             {
                 out.push(sh(format!("{label}#PHYRE@{k:#x}"), st, ctl, code));
                 why = false;
+                prev_end = prev_end.max(c + nctl);
             }
         }
-        // TT Games: a unique neighbour of an unreferenced control section (9f834e41)
+        // TT Games, The Ezio Collection: a unique neighbour of an unreferenced control section, past the shaders taken so far (9f834e41, 48781edc)
         if why
             && !code_of.contains_key(&c)
-            && let Some((_, st, ctl, code)) = adjacent_shader(d, c, 0, None)?
+            && let Some((k, st, ctl, code)) = adjacent_shader(d, c, prev_end, None, false)?
         {
             out.push(sh(format!("{label}#RAW@{c:#x}"), st, ctl, code));
             why = false;
+            prev_end = prev_end.max(k + code.len()).max(c + nctl);
         }
         if why {
             cx.print(&format!("[RED] {label} control section @{c:#x}: no code area: no data record points at one, the code builds the address of none right after or right before it, and none of its length ends at it; left out"));

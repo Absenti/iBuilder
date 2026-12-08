@@ -1,0 +1,113 @@
+#version 450
+// dmsh_tess.TESS_MSL's dm_tvert (the engine's nvn_tess.inc k_tess_msl, keep in sync), in GLSL for glslang: the point a domain
+// shader evaluates for corner k of list entry e of its patch, the patch's six factors in dm_L (MTLQuadTessellationFactorsHalf,
+// as floats). Each function is the MSL one, line for line, except: the factors are the global dm_L instead of a half pointer,
+// dm_tedge's `le` out-parameter is computed at the call (le = dm_tl(dm_L[s], ...); dm_tedge returns dm_tn(le, sp)), and
+// dm_tzip returns (out, idx) as a uvec2 instead of two out-parameters (the AIR emitter's functions take values, not pointers).
+// tess.rs merges dm_tvert and what it calls into a lowered domain shader. main() is the GPU oracle's harness only (tess.rs
+// drops it): thread i reads {e, k, factor words 0..2, lmax bits, md, 0} at uvec4 2i, 2i+1 and writes dm_tvert's point
+// (the test moves its two buffers to tess::DIRECT_SET, bindings 1 and 2: glslang refuses so large a set).
+// Regenerate dm_tvert.spv with: glslangValidator -V --target-env vulkan1.1 dm_tvert.comp -o dm_tvert.spv
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer In { uvec4 a[]; } dm_in;
+layout(std430, set = 0, binding = 1) writeonly buffer Out { vec4 o[]; } dm_out;
+
+float dm_L[6];
+
+uint dm_tsp(uint md) { return (md >> 1) & 3u; }
+float dm_tl(float h, float lmax, uint sp) { float l = h, lo = sp == 2u ? 2.0 : 1.0, hi = sp == 1u ? lmax - 1.0 : lmax; return l >= lo ? min(l, hi) : lo; }
+uint dm_tn(float l, uint sp) { return sp == 0u ? uint(ceil(l)) : sp == 1u ? uint(ceil((l - 1.0) * 0.5)) * 2u + 1u : uint(ceil(l * 0.5)) * 2u; }
+uint dm_tni(float l, uint sp) { uint n = dm_tn(l, sp); return n != 1u ? n : sp == 1u ? 3u : 2u; }
+float dm_tli(float l, uint sp) { return dm_tn(l, sp) != 1u ? l : float(dm_tni(l, sp)); }
+float dm_tpos(uint k, uint n, float l, uint sp) {
+    uint h = n / 2u; bool hi = 2u * k > n; uint kk = hi ? n - k : k; float p;
+    if (kk == 0u) p = 0.0;
+    else if (sp == 0u) p = float(kk) / float(n);
+    else if (sp == 2u) p = kk == h ? 0.5 : float(kk) / l;
+    else p = kk < h ? float(kk) / l : float(h - 1u) / l + (1.0 - float(n - 2u) / l) * 0.5;
+    return hi ? 1.0 - p : p;
+}
+bool dm_ttri(uint md) { return (md & 1u) != 0u; }
+bool dm_tones(float lmax, uint md) {
+    uint sp = dm_tsp(md), m = dm_ttri(md) ? 0x17u : 0x3fu;
+    for (uint i = 0u; i < 6u; i++) if (((m >> i) & 1u) != 0u && dm_tn(dm_tl(dm_L[i], lmax, sp), sp) != 1u) return false;
+    return true;
+}
+uint dm_tzpos(uint i, uint a, uint b) { uint n = (2u * i + 1u) * b; return i + (n <= a ? 0u : min(b, (n + a - 1u) / (2u * a))); }
+// (out, idx): corner kk of triangle t of a strip of a outer and b inner segments
+uvec2 dm_tzip(uint t, uint kk, uint a, uint b) {
+    if (t >= a + b) return uvec2(1u, 0u);
+    uint lo = 0u, hi = a;
+    while (lo < hi) { uint m = (lo + hi) / 2u; if (dm_tzpos(m, a, b) < t) lo = m + 1u; else hi = m; }
+    uint i = lo, j = t - i; bool stepA = i < a && dm_tzpos(i, a, b) == t;
+    if (kk == 0u) return uvec2(1u, i);
+    if (stepA) return uvec2(kk == 1u ? 1u : 0u, kk == 1u ? i + 1u : j);
+    return uvec2(0u, kk == 1u ? j + 1u : j);
+}
+vec3 dm_tring(uint x, uint r, uint k, uint n, float l, uint sp) {
+    vec3 w;
+    if (2u * r == n) return vec3(1.0 / 3.0);
+    float pr = dm_tpos(r, n, l, sp), q = 2.0 * pr / 3.0;
+    if (k == r || k == n - r) { uint c = k == r ? x : (x + 1u) % 3u; w = vec3(q); w[c] = 1.0 - 2.0 * q; return w; }
+    float pk = dm_tpos(k, n, l, sp);
+    w[x] = 1.0 - pk - pr / 3.0; w[(x + 1u) % 3u] = pk - pr / 3.0; w[(x + 2u) % 3u] = q;
+    return w;
+}
+vec3 dm_tvert(uint e, uint k, float lmax, uint md) {
+    uint sp = dm_tsp(md), kk = k % 3u;
+    if ((md & 8u) != 0u && kk != 0u) kk = 3u - kk;
+    if (dm_tones(lmax, md)) {
+        if (dm_ttri(md)) { uint c = k < 3u ? (kk + 2u) % 3u : 2u; vec3 w = vec3(0.0); w[c] = 1.0; return w; }
+        uvec2 d = k < 3u ? (kk == 0u ? uvec2(0u, 0u) : kk == 1u ? uvec2(1u, 0u) : uvec2(1u, 1u)) : (kk == 0u ? uvec2(0u, 0u) : kk == 1u ? uvec2(1u, 1u) : uvec2(0u, 1u));
+        return vec3(vec2(d), 0.0);
+    }
+    uvec2 z;
+    if (dm_ttri(md)) {
+        float li = dm_tl(dm_L[4], lmax, sp), le = 0.0; uint n = dm_tni(li, sp);
+        li = dm_tli(li, sp); uint r = e, s = 0u, ring = 0u, a = 0u, b = 0u;
+        for (; s < 3u; s++) { le = dm_tl(dm_L[(s + 1u) % 3u], lmax, sp); a = dm_tn(le, sp); b = n - 2u; uint c = (a + b + 1u) / 2u; if (r < c) break; r -= c; }
+        if (s == 3u) {
+            for (ring = 1u; 2u * ring + 2u <= n; ring++) { uint c = n - 2u * ring - 1u; if (r < 3u * c) { s = r / c; r -= s * c; a = n - 2u * ring; b = a - 2u; break; } r -= 3u * c; }
+            if (2u * ring + 2u > n) {
+                if (k >= 3u) return dm_tring(2u, ring, ring, n, li, sp);
+                return dm_tring((kk + 2u) % 3u, ring, ring, n, li, sp);
+            }
+        }
+        uint x = (s + 2u) % 3u;
+        z = dm_tzip(2u * r + (k < 3u ? 0u : 1u), kk, a, b);
+        if (z.x != 0u && ring == 0u) { float t = dm_tpos(z.y, a, le, sp); vec3 w = vec3(0.0); w[x] = 1.0 - t; w[(x + 1u) % 3u] = t; return w; }
+        return z.x != 0u ? dm_tring(x, ring, ring + z.y, n, li, sp) : dm_tring(x, ring + 1u, ring + 1u + z.y, n, li, sp);
+    }
+    float lu = dm_tl(dm_L[4], lmax, sp), lv = dm_tl(dm_L[5], lmax, sp);
+    uint nu = dm_tni(lu, sp), nv = dm_tni(lv, sp), ic = (nu - 2u) * (nv - 2u);
+    lu = dm_tli(lu, sp); lv = dm_tli(lv, sp);
+    if (e < ic) {
+        uint ci = e % (nu - 2u), cj = e / (nu - 2u);
+        uvec2 d = k < 3u ? (kk == 0u ? uvec2(0u, 0u) : kk == 1u ? uvec2(1u, 0u) : uvec2(1u, 1u)) : (kk == 0u ? uvec2(0u, 0u) : kk == 1u ? uvec2(1u, 1u) : uvec2(0u, 1u));
+        return vec3(dm_tpos(1u + ci + d.x, nu, lu, sp), dm_tpos(1u + cj + d.y, nv, lv, sp), 0.0);
+    }
+    uint r = e - ic, s = 0u, a = 2u, n = 2u; float le = 2.0;
+    for (; s < 4u; s++) {
+        le = dm_tl(dm_L[(s + 1u) & 3u], lmax, sp); a = dm_tn(le, sp); n = (s & 1u) != 0u ? nv : nu;
+        uint c = (a + n - 1u) / 2u;
+        if (r < c) break;
+        r -= c;
+    }
+    s = min(s, 3u);
+    z = dm_tzip(2u * r + (k < 3u ? 0u : 1u), kk, a, n - 2u);
+    if (z.x != 0u) {
+        float p = dm_tpos(s < 2u ? z.y : a - z.y, a, le, sp);
+        return s == 0u ? vec3(p, 0.0, 0.0) : s == 1u ? vec3(1.0, p, 0.0) : s == 2u ? vec3(p, 1.0, 0.0) : vec3(0.0, p, 0.0);
+    }
+    uint idx = z.y;
+    return s == 0u ? vec3(dm_tpos(1u + idx, nu, lu, sp), dm_tpos(1u, nv, lv, sp), 0.0) : s == 1u ? vec3(dm_tpos(nu - 1u, nu, lu, sp), dm_tpos(1u + idx, nv, lv, sp), 0.0)
+         : s == 2u ? vec3(dm_tpos(nu - 1u - idx, nu, lu, sp), dm_tpos(nv - 1u, nv, lv, sp), 0.0) : vec3(dm_tpos(1u, nu, lu, sp), dm_tpos(nv - 1u - idx, nv, lv, sp), 0.0);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uvec4 p = dm_in.a[2u * i], q = dm_in.a[2u * i + 1u];
+    vec2 l01 = unpackHalf2x16(p.z), l23 = unpackHalf2x16(p.w), l45 = unpackHalf2x16(q.x);
+    dm_L[0] = l01.x; dm_L[1] = l01.y; dm_L[2] = l23.x; dm_L[3] = l23.y; dm_L[4] = l45.x; dm_L[5] = l45.y;
+    dm_out.o[i] = vec4(dm_tvert(p.x, p.y, uintBitsToFloat(q.y), q.z), 0.0);
+}

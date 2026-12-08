@@ -114,9 +114,7 @@ pub fn mem_line(tag: &str, log: &dyn Log, mem: &dyn MemSource) {
     let m = mem.mem();
     crate::diag::mem_event(tag, &m);
     log.line(&format!(
-        "  [mem:{tag}] resident {:.0} MiB  peak {:.0} MiB  footprint {:.0} MiB  available {:.0} MiB  | free {:.2} GiB",
-        mib(m.resident),
-        mib(m.peak),
+        "  [mem:{tag}] Used {:.0} MB, Available {:.0} MB | free {:.2} GiB",
         mib(m.footprint),
         mib(m.available),
         m.free as f64 / 1_073_741_824.0
@@ -213,7 +211,11 @@ pub fn rewrite_jobs(
     {
         return std::cmp::max(1, n) as usize;
     }
-    let mut jobs = std::cmp::min(4, cpus);
+    let mut jobs = if cfg!(target_os = "macos") && cpus > 6 {
+        crate::sys::qos::perf_core_count().clamp(4, 8).min(cpus)
+    } else {
+        std::cmp::min(4, cpus)
+    };
     let (state, lowperf) = thermal;
     if state >= 2 {
         jobs = 1;
@@ -222,10 +224,9 @@ pub fn rewrite_jobs(
     }
     let left = mem.mem().available as i128;
     if left > 0 {
-        // the serial rewrite itself peaks near 3 GiB
         let fit = std::cmp::max(
             1,
-            1 + (left - 3200 * MIB as i128).div_euclid(150 * MIB as i128),
+            1 + (left - 1800 * MIB as i128).div_euclid(150 * MIB as i128),
         ) as usize;
         if fit < jobs {
             if let Some(log) = log {

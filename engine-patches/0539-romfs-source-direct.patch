@@ -1,0 +1,165 @@
+--- b/dm/host/romfs_image.h	2026-11-27 16:39:04
++++ a/dm/host/romfs_image.h	2026-11-27 16:41:37
+@@ -4,6 +4,7 @@
+ #include <fcntl.h>
+ #include <limits.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/stat.h>
+@@ -13,7 +14,11 @@
+ _Static_assert(sizeof(img_ent) == 24, "RomFS image entry layout");
+ #define IMG_ENT_DAMAGED 1    // in the image: this file failed the NCA's hash check and was written as read (nx_extract --allow-damaged)
+ #define IMG_ENT_REPORTED 2   // in memory only: the host has named this damaged file in its log
+-typedef struct { int fd; uint64_t n, damaged; img_ent *e; const char *names; } romfs_img;
++/* DirectArchive: a DMROMFS2 image's file data lives in the container it names, not in the image.
++ * One segment per file: the image window and the container offset it is read from. */
++typedef struct __attribute__((packed)) { uint64_t img_off, len, src_off; } img_seg;
++typedef struct { int fd; uint64_t n, damaged; img_ent *e; const char *names;
++                 int src_fd; uint32_t src_n; img_seg *src; } romfs_img;
+ typedef romfs_img romfs_image;
+ 
+ #define DM_MSL_MAGIC "DMMSLTR1"
+@@ -37,7 +42,7 @@
+ _Static_assert(sizeof(dm_msl_footer) == 64, "DMMSLTR1 footer must be 64 bytes");
+ 
+ static inline void romfs_image_close(romfs_img *m) {
+-    if (m) { close(m->fd); free(m->e); free(m); }
++    if (m) { close(m->fd); if (m->src_fd >= 0) close(m->src_fd); free(m->src); free(m->e); free(m); }
+ }
+ static inline int romfs_image_read(int fd, void *buf, size_t size, off_t off) {
+     size_t got = 0;
+@@ -49,6 +54,77 @@
+     }
+     return 1;
+ }
++// Reads a sidecar (`<image>.src`, DMSRC001) into m: the container's descriptor and one segment per
++// file.  Returns 1 when loaded; 0 (errno set) when it is absent, malformed or its container is not
++// readable.  Every number is checked against the file's own length and the container's size.
++static inline int romfs_image_src_load(romfs_img *m, const char *image_path) {
++    char p[PATH_MAX]; int n = snprintf(p, sizeof p, "%s.src", image_path);
++    if (n <= 0 || n >= (int)sizeof p) { errno = ENAMETOOLONG; return 0; }
++    int fd = open(p, O_RDONLY), ok = 0; uint8_t h[16]; struct stat st; char *path = NULL;
++    if (fd < 0) return 0;
++    if (fstat(fd, &st) || st.st_size < 16 || !romfs_image_read(fd, h, 16, 0)) goto out;
++    if (memcmp(h, "DMSRC001", 8)) { errno = EINVAL; goto out; }
++    uint32_t cnt, plen; memcpy(&cnt, h + 8, 4); memcpy(&plen, h + 12, 4);
++    if (!plen || plen > 4096u || (uint64_t)st.st_size < 16ull + plen + (uint64_t)cnt * 24ull) { errno = EINVAL; goto out; }
++    if (!(path = malloc(plen + 1)) || !romfs_image_read(fd, path, plen, 16)) { errno = ENOMEM; goto out; }
++    path[plen] = 0;
++    // The sidecar names its container relative to Documents (`IBUILDER_DOCS_ROOT`, else
++    // `$HOME/Documents`), never an absolute `/var/mobile/...` sandbox path.  Refuse the absolute
++    // form (what an older build wrote) and resolve the relative one here.
++    char resolved[PATH_MAX], home[PATH_MAX];
++    if (path[0] == '/') { errno = EINVAL; goto out; }
++    const char *docs = getenv("IBUILDER_DOCS_ROOT");
++    if (!docs || !*docs) {
++        const char *h = getenv("HOME");
++        if (!h || !*h || snprintf(home, sizeof home, "%s/Documents", h) >= (int)sizeof home) { errno = ENOENT; goto out; }
++        docs = home;
++    }
++    if (snprintf(resolved, sizeof resolved, "%s/%s", docs, path) >= (int)sizeof resolved) { errno = ENAMETOOLONG; goto out; }
++    int cfd = open(resolved, O_RDONLY); struct stat cst;
++    if (cfd < 0) goto out;
++    if (fstat(cfd, &cst)) { close(cfd); errno = EINVAL; goto out; }
++    if (cnt) { if (!(m->src = malloc((size_t)cnt * sizeof *m->src))) { close(cfd); errno = ENOMEM; goto out; } }
++    uint8_t *raw = NULL;
++    if (cnt) {
++        if (!(raw = malloc((size_t)cnt * 24u)) || !romfs_image_read(fd, raw, (size_t)cnt * 24u, 16 + plen)) { close(cfd); errno = EINVAL; goto out; }
++        uint64_t prev = 0;
++        for (uint32_t k = 0; k < cnt; k++) {
++            uint8_t *r = raw + k * 24u;
++            memcpy(&m->src[k].img_off, r, 8); memcpy(&m->src[k].len, r + 8, 8); memcpy(&m->src[k].src_off, r + 16, 8);
++            if (m->src[k].img_off < prev || m->src[k].src_off > (uint64_t)cst.st_size ||
++                m->src[k].len > (uint64_t)cst.st_size - m->src[k].src_off) { free(raw); close(cfd); errno = EINVAL; goto out; }
++            prev = m->src[k].img_off + m->src[k].len;
++        }
++        free(raw);
++    }
++    m->src_fd = cfd; m->src_n = cnt; ok = 1;
++out:
++    if (fd >= 0) close(fd);
++    free(path);
++    return ok;
++}
++
++// Reads [pos, pos+len) of a DMROMFS2 image out of its container, one segment at a time (a window
++// that straddles two files is served by two preads).  Returns the bytes read or -1 with errno set.
++static inline ssize_t romfs_image_src_pread(const romfs_img *m, uint64_t pos, void *buf, size_t len) {
++    size_t done = 0;
++    while (done < len) {
++        uint64_t at = pos + done;
++        uint32_t lo = 0, hi = m->src_n;
++        while (lo < hi) { uint32_t mid = lo + (hi - lo) / 2; if (m->src[mid].img_off <= at) lo = mid + 1; else hi = mid; }
++        if (!lo) { errno = EIO; return -1; }
++        const img_seg *s = &m->src[lo - 1];
++        uint64_t rel = at - s->img_off;
++        if (rel >= s->len) { errno = EIO; return -1; }
++        uint64_t left = s->len - rel; size_t k = left < (uint64_t)(len - done) ? (size_t)left : len - done;
++        ssize_t r = pread(m->src_fd, (char *)buf + done, k, (off_t)(s->src_off + rel));
++        if (r < 0) { if (errno == EINTR) continue; return -1; }
++        if (r == 0) break;
++        done += (size_t)r;
++    }
++    return (ssize_t)done;
++}
++
+ // Validates [0, ioff + isz) and any optional DMMSLTR1 shader trailer in [ioff + isz, file_size).
+ // When file_size == ioff + isz, zeroes *out_footer (if non-NULL) and returns 1.
+ // When file_size > ioff + isz, validates the 64-byte DMMSLTR1 footer at EOF and stores it in *out_footer (if non-NULL).
+@@ -110,12 +174,12 @@
+     }
+     if (!romfs_image_read(fd, h, sizeof h, (off_t)slice_off)) return NULL;
+     errno = EINVAL;
+-    if (memcmp(h, "DMROMFS1", 8)) goto bad;
++    if (memcmp(h, "DMROMFS1", 8) && memcmp(h, "DMROMFS2", 8)) goto bad;
+     memcpy(&ioff, h + 8, 8); memcpy(&isz, h + 16, 8); memcpy(&n, h + 24, 8);
+     if (!n || n > UINT32_MAX || ioff < sizeof h || ioff > slice_size || isz != slice_size - ioff || isz > SIZE_MAX || n > isz / sizeof(img_ent)) goto bad;
+     if (!(m = calloc(1, sizeof *m))) goto bad;
+     if (!(m->e = malloc((size_t)isz)) || !romfs_image_read(fd, m->e, (size_t)isz, (off_t)(slice_off + ioff))) goto bad;
+-    m->n = n; m->names = (const char *)m->e + n * sizeof(img_ent);
++    m->n = n; m->src_fd = -1; m->names = (const char *)m->e + n * sizeof(img_ent);
+     uint64_t pool = isz - n * sizeof(img_ent), next_child = 1;
+     errno = EINVAL;
+     if (m->e[0].type || m->e[0].nlen) goto bad;
+@@ -156,11 +220,16 @@
+     if (fd < 0) return NULL;
+     if (fstat(fd, &st) || !romfs_image_read(fd, h, sizeof h, 0)) goto bad;
+     errno = EINVAL;
+-    if (memcmp(h, "DMROMFS1", 8) || st.st_size < (off_t)sizeof h) goto bad;
++    if ((memcmp(h, "DMROMFS1", 8) && memcmp(h, "DMROMFS2", 8)) || st.st_size < (off_t)sizeof h) goto bad;
+     memcpy(&ioff, h + 8, 8); memcpy(&isz, h + 16, 8);
+     if (!romfs_check_bounds_and_trailer(fd, (uint64_t)st.st_size, ioff, isz, NULL)) goto bad;
++    int is_src = !memcmp(h, "DMROMFS2", 8);
+     romfs_img *m = romfs_image_open_slice(fd, 0, ioff + isz);
+     if (!m) goto bad;
++    if (is_src && !romfs_image_src_load(m, path)) {
++        // A DMROMFS2 image without its sidecar would read as zeros: refuse it instead.
++        int e = errno ? errno : EINVAL; romfs_image_close(m); errno = e; return NULL;
++    }
+     return m;
+ bad: {
+     int e = errno ? errno : EINVAL;
+--- b/dm/host/hle_fs.c	2026-11-27 16:39:04
++++ a/dm/host/hle_fs.c	2026-11-27 16:39:04
+@@ -1094,14 +1094,18 @@
+     h = FH_IN(h);
+     if (!h) { *out = 0; return RES_FAIL; }   // a file handle is an fd; 0 is stdin and never a file the game opened: the null handle the game keeps using after a failed open
+     size_t got = 0; int reprep = 0, fd = (int)h; int64_t base = 0;
++    const romfs_img *src_img = NULL;
+     if (IMG_H(h)) {   // an image entry: read the image's descriptor at the entry's offset, never past its end
+         const img_ent *x = &g_mnt[IMG_M(h)].img->e[IMG_K(h)];
+         fd = g_mnt[IMG_M(h)].img->fd; base = (int64_t)x->a;
++        // DirectArchive: the data region is a hole, the bytes are in the container.
++        if (g_mnt[IMG_M(h)].img->src_fd >= 0) src_img = g_mnt[IMG_M(h)].img;
+         sz = off < 0 || (uint64_t)off >= x->b ? 0 : (size_t)(x->b - off) < sz ? (size_t)(x->b - off) : sz;
+     }
+     dm_guest_write_prepare(buf, sz);   // The destination may be a texture pool page write-protected by the graphics layer: a kernel write to a read-only page returns EFAULT instead of page-faulting, so unprotect and mark dirty first
+     while (got < sz) {
+-        ssize_t r = pread(fd, (uint8_t *)buf + got, sz - got, base + off + got);
++        ssize_t r = src_img ? romfs_image_src_pread(src_img, (uint64_t)(base + off + got), (uint8_t *)buf + got, sz - got)
++                            : pread(fd, (uint8_t *)buf + got, sz - got, base + off + got);
+         if (r < 0) { if (errno == EINTR) continue;
+             // The graphics layer write-protects tracked pages again after each upload (nvn_dirty.c), so a page made writable above can be read-only again by the time pread
+             // writes it: a plain write would fault into the tracker's handler, a system call gets EFAULT. Prepare the rest again (unprotect, mark dirty) and read on. Monster Train 2

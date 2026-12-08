@@ -1,0 +1,171 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<!-- One folder per language under Localization/ (docs/LOCALIZATION.md).  English is the development region: a device language that is
+	     not listed here gets English. -->
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>fr</string>
+		<string>es</string>
+		<string>zh-Hans</string>
+	</array>
+	<key>CFBundleDisplayName</key>
+	<string>iBuilderNX</string>
+	<key>CFBundleName</key>
+	<string>iBuilderNX</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<!-- Recipient pre-filled by Réglages › Diagnostics › Envoyer le rapport AIR (the developer's report address; empty = the user chooses). -->
+	<key>IBNXReportEmail</key>
+	<string>citerne-ampere-6y@icloud.com</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>MinimumOSVersion</key>
+	<string>17.0</string>
+	<!-- Documents is where the chain works: the user must be able to drop prod.keys and a dump
+	     there from the Files app, and a build must keep running when the app is left. -->
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<!-- A .nup/.nsp/.xci/.nsz handed to the app from Files ("Ouvrir avec") or dropped in Documents.
+	     Declaring the types is what makes them selectable in the document picker on every install
+	     method (measured: a distribution-signed install could not pick a .nup until these existed). -->
+	<!-- One imported type for every dump: nsp, xci, nsz, ibz, nup.  Declared once so the picker and
+	     the Files app agree on it; a distribution-signed install could not pick a .nup until the
+	     type existed (measured). -->
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key><string>dev.ibuildernx.switch-archive</string>
+			<key>UTTypeDescription</key><string>Nintendo Switch Game Archive</string>
+			<key>UTTypeConformsTo</key>
+			<array><string>public.data</string><string>public.content</string></array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>nsp</string>
+					<string>xci</string>
+					<string>nsz</string>
+					<string>ibz</string>
+					<string>nup</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key><string>Nintendo Switch Game Archive</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array><string>dev.ibuildernx.switch-archive</string></array>
+		</dict>
+	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>processing</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>dev.ibuilder.app.build.*</string>
+		<string>dev.ibuilder.app.shaderprep</string>
+		<string>dev.ibuilder.app.prepare.*</string>
+		<string>dev.ibuilder.app.transfer.*</string>
+	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>dev.ibuilder.app</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>ibuildernx</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>sidestore</string>
+	</array>
+	<!-- The engine's in-game menu (Capture: screenshot, recording, last seconds; load/front_capture.m in the host) saves into Photos with
+	     PHAccessLevelAddOnly. iOS terminates an app that asks for Photos access without this sentence. -->
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>iBuilderNX enregistre dans Photos les captures et vidéos que tu prends depuis le menu du jeu. Il ne lit pas ta photothèque.</string>
+	<!-- iOS asks once before an app talks to a device of the local network (a HyperForge server): this is the sentence it shows. -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>iBuilderNX utilise le réseau local pour le multijoueur local (trouver les autres joueurs sur le même Wi-Fi) et pour joindre le serveur de jeux HyperForge dont tu saisis l'adresse.</string>
+	<!-- Local multiplayer (the game sheet's « Multijoueur local », DM_NETWORK=lan, engine-patches-next/0566): the engine's lan_discovery.m advertises and browses
+	     _http._tcp and checks each peer over HTTP (no multicast entitlement needed); iOS refuses a Bonjour browse of a type not listed here. -->
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_http._tcp</string>
+	</array>
+	<!-- A TV or monitor (USB-C, AirPlay): the game's picture goes there and the phone becomes the controller
+	     (External/ExternalDisplay.swift).  iOS 26 offers this scene from the entry alone; iOS 27 only to an app that
+	     registers a scene accessory, which the player screen does while a game is on.  The delegate makes no window of its
+	     own: with no window iOS goes on mirroring the phone, which is what the menus and the « Miroir » setting want.
+	     The app's own window scene is SwiftUI's: it is not listed here. -->
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleExternalDisplayNonInteractive</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>ExternalDisplay</string>
+					<key>UISceneDelegateClassName</key>
+					<string>ExternalSceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UIAppFonts</key>
+	<array>
+		<string>Outfit.ttf</string>
+		<string>DMSans.ttf</string>
+	</array>
+	<key>UIUserInterfaceStyle</key>
+	<string>Dark</string>
+	<key>UIStatusBarStyle</key>
+	<string>UIStatusBarStyleLightContent</string>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+</dict>
+</plist>

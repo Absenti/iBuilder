@@ -1,0 +1,143 @@
+import Foundation
+
+/// « Mises à jour et DLC »: which updates and DLCs of the sources can be offered for a game, and which are checked when the sheet opens.  Before,
+/// downloading a base game queued every one of them, and one that failed or was not wanted was never offered again.  Defaults: the newest update
+/// only (when every update's version can be read and one is the highest; otherwise all of them, rather than guess), every DLC.  Pure: in the
+/// Swift gate (`scripts/gate-swift-tests.sh`).
+enum CompanionChoiceLogic {
+    /// A file a source lists (`RemoteFile`, without the store).
+    struct Candidate: Equatable {
+        let id: String
+        let sourceId: String
+        /// the name it gets in games/ (the version and the title id are read from it)
+        let name: String
+        let display: String
+        let titleId: String?
+        let size: Int64
+    }
+
+    /// An update or a DLC that can be offered, as the sheet shows it.
+    struct Entry: Equatable {
+        enum Kind: Equatable { case update, dlc }
+        let id: String
+        /// the file name on the source (the version is read from it, else from `display`)
+        let name: String
+        var display: String = ""
+        let kind: Kind
+        let size: Int64
+        var sourceId: String = ""
+    }
+
+    /// An update's version as its name says it: `[v131072]` / `(v131072)` (the title version), else a bare `v131072` or a dotted `v1.2.0`.
+    /// `raw` versions and dotted ones are not compared with each other.
+    struct Version: Equatable, Comparable {
+        let raw: Bool
+        let parts: [Int]
+
+        static func < (a: Version, b: Version) -> Bool {
+            let n = max(a.parts.count, b.parts.count)
+            for i in 0..<n {
+                let x = i < a.parts.count ? a.parts[i] : 0
+                let y = i < b.parts.count ? b.parts[i] : 0
+                if x != y { return x < y }
+            }
+            return false
+        }
+    }
+
+    static func version(in name: String) -> Version? {
+        let patterns: [(String, Bool)] = [
+            (#"[\[(]v(\d+)[\])]"#, true),
+            (#"(?<![A-Za-z0-9])v(\d+(?:\.\d+)*)(?![A-Za-z0-9]|\.\d)"#, false),
+        ]
+        let range = NSRange(name.startIndex..<name.endIndex, in: name)
+        for (pattern, bracketed) in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+                  let m = regex.firstMatch(in: name, options: [], range: range),
+                  let r = Range(m.range(at: 1), in: name) else { continue }
+            let text = String(name[r])
+            let pieces = text.split(separator: ".")
+            var parts = pieces.compactMap { Int($0) }
+            guard !parts.isEmpty, parts.count == pieces.count else { continue }
+            let isRaw = bracketed || parts.count == 1
+            if isRaw, parts.count == 1, parts[0] > 0 && parts[0] < 65536 {
+                // Release numbers like `[v3]` use the same scale as Switch title versions (`3 << 16 = 196608`, matching `UpdateSelectionLogic`).
+                parts[0] = parts[0] << 16
+            }
+            return Version(raw: isRaw, parts: parts)
+        }
+        return nil
+    }
+
+    /// The entry's version: from its file name, else from the name its source shows (a LAN server's title).
+    static func version(of e: Entry) -> Version? {
+        version(in: e.name) ?? (e.display.isEmpty ? nil : version(in: e.display))
+    }
+
+    /// The updates and DLCs of `baseTitleId` among `candidates` that can be offered: not in games/ (`localNames`, compared without case), not
+    /// downloading nor queued (`busyIds`).  `sourceId`: only that source's files (a base game's download takes its companions from its own
+    /// source); nil: every source, the first one listed keeping a file name found on several.
+    static func offerable(baseTitleId: String, candidates: [Candidate], localNames: Set<String>, busyIds: Set<String>,
+                          sourceId: String? = nil) -> [Entry] {
+        let base = baseTitleId.uppercased()
+        guard !base.isEmpty, case .base = ContentKind.of(titleId: base) else { return [] }
+        let local = Set(localNames.map { $0.lowercased() })
+        var seen = Set<String>()
+        var out: [Entry] = []
+        for c in candidates {
+            if let sourceId, c.sourceId != sourceId { continue }
+            let kind: Entry.Kind
+            switch ContentKind.of(titleId: (c.titleId ?? GameTitleFormatter.titleId(in: c.name))?.uppercased()) {
+            case .update(let of) where of == base: kind = .update
+            case .dlc(let of) where of == base: kind = .dlc
+            default: continue
+            }
+            let lower = c.name.lowercased()
+            if local.contains(lower) || busyIds.contains(c.id) || !seen.insert(lower).inserted { continue }
+            out.append(Entry(id: c.id, name: c.name, display: c.display, kind: kind, size: c.size, sourceId: c.sourceId))
+        }
+        return out
+    }
+
+    /// The updates, newest first (title versions before dotted versions, unreadable last, then by name), then the DLCs by name: the order of the sheet.
+    static func ordered(_ entries: [Entry]) -> (updates: [Entry], dlcs: [Entry]) {
+        let updates = entries.filter { $0.kind == .update }.sorted { a, b in
+            switch (version(of: a), version(of: b)) {
+            case let (va?, vb?) where va.raw != vb.raw: return va.raw
+            case let (va?, vb?) where va != vb: return va > vb
+            case (.some, nil): return true
+            case (nil, .some): return false
+            default: return a.name.localizedStandardCompare(b.name) == .orderedAscending
+            }
+        }
+        let dlcs = entries.filter { $0.kind == .dlc }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return (updates, dlcs)
+    }
+
+    /// The ids checked when the sheet opens: the newest update only when it is the one highest readable version (every update read, all of the
+    /// same notation); otherwise every update.  Every DLC.
+    static func defaultSelection(_ entries: [Entry]) -> Set<String> {
+        var selected = Set(entries.filter { $0.kind == .dlc }.map(\.id))
+        let updates = entries.filter { $0.kind == .update }
+        guard !updates.isEmpty else { return selected }
+        let versions = updates.compactMap { u in version(of: u).map { (u.id, $0) } }
+        if versions.count == updates.count, let first = versions.first, versions.allSatisfy({ $0.1.raw == first.1.raw }),
+           let top = versions.map(\.1).max(), versions.filter({ $0.1 == top }).count == 1,
+           let newest = versions.first(where: { $0.1 == top }) {
+            selected.insert(newest.0)
+        } else {
+            selected.formUnion(updates.map(\.id))
+        }
+        return selected
+    }
+
+    /// What the download weighs: the base game (0 when the updates / DLCs are added to a game already here) and the checked entries.
+    static func totalBytes(base: Int64, entries: [Entry], selected: Set<String>) -> Int64 {
+        entries.reduce(max(0, base)) { $0 + (selected.contains($1.id) ? max(0, $1.size) : 0) }
+    }
+
+    /// How many updates and DLCs: the hint « 1 DLC sur le NAS » (its words are the caller's, localized there).
+    static func counts(_ entries: [Entry]) -> (updates: Int, dlcs: Int) {
+        (entries.filter { $0.kind == .update }.count, entries.filter { $0.kind == .dlc }.count)
+    }
+}

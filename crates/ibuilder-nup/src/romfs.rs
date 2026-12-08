@@ -59,17 +59,23 @@ pub fn entries(n: &Nup, d: u32) -> Vec<Entry> {
 }
 
 /// Fills in each file's data offset and size from the container's own sizes (the data starts after the header, in entry order);
-/// returns the offset where the data ends (= where the index starts)
-pub fn assign_offsets(n: &Nup, ents: &mut [Entry]) -> u64 {
+/// returns the offset where the data ends (= where the index starts). The sizes are the container's word: a sum past `u64::MAX` is an error, never a panic.
+pub fn assign_offsets(n: &Nup, ents: &mut [Entry]) -> Result<u64> {
+    assign_offsets_with(ents, |node| n.file_size(node))
+}
+
+fn assign_offsets_with(ents: &mut [Entry], size_of: impl Fn(usize) -> u64) -> Result<u64> {
     let mut off = HEAD_SIZE as u64;
     for e in ents.iter_mut() {
         if !e.is_dir {
             e.a = off;
-            e.b = n.file_size(e.node as usize);
-            off += e.b;
+            e.b = size_of(e.node as usize);
+            off = off.checked_add(e.b).ok_or_else(|| {
+                Error::Msg("the files' sizes add up to more than an image can hold".into())
+            })?;
         }
     }
-    off
+    Ok(off)
 }
 
 /// The header and the index (entries, then the name pool) of an image of `ents` whose files' a and b are filled in, the file data
@@ -279,4 +285,40 @@ pub(crate) fn hash_range(
         left -= k as u64;
     }
     Ok(Some(h.finalize().into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(node: u32) -> Entry {
+        Entry {
+            name: b"f".to_vec(),
+            node,
+            is_dir: false,
+            a: 0,
+            b: 0,
+        }
+    }
+
+    #[test]
+    fn sizes_that_add_up_past_u64_are_an_error_not_a_panic() {
+        let mut ents = vec![file(0), file(1)];
+        let sizes = [u64::MAX / 2 + 1, u64::MAX / 2 + 1];
+        let r = assign_offsets_with(&mut ents, |i| sizes[i]);
+        assert!(r.is_err());
+        // the header alone already makes the first file's end overflow
+        let mut ents = vec![file(0)];
+        assert!(assign_offsets_with(&mut ents, |_| u64::MAX).is_err());
+    }
+
+    #[test]
+    fn honest_sizes_get_consecutive_offsets() {
+        let mut ents = vec![file(0), file(1)];
+        let sizes = [10u64, 20];
+        let end = assign_offsets_with(&mut ents, |i| sizes[i]).unwrap();
+        assert_eq!(ents[0].a, HEAD_SIZE as u64);
+        assert_eq!(ents[1].a, HEAD_SIZE as u64 + 10);
+        assert_eq!(end, HEAD_SIZE as u64 + 30);
+    }
 }

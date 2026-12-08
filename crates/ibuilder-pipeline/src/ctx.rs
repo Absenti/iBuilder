@@ -50,6 +50,8 @@ pub struct Ctx {
     /// the device's GPU has no BC texture formats (`MTLDevice.supportsBCTextureCompression` is false, measured by the app: `IBUILDER_FLAG_GPU_NO_BC`): every boot asks the host to decode
     /// them on the CPU (`DM_PROF_TEX_BC_CPU=1`, `boot::set_bc_cpu`). False also when it is not known: nothing changes then
     pub gpu_without_bc: bool,
+    /// When stage 3 assembled and signed `DmGameProbe.framework` early for Oodle decoding, stage 4 reuses it instead of re-assembling.
+    pub preassembled: Option<(PathBuf, PathBuf)>,
 }
 
 /// What an adapter sees of the context (a shared view, so the context stays free to be borrowed mutably around the call).
@@ -202,6 +204,7 @@ impl CtxBuilder {
             log.clone(),
             clock.clone(),
         ));
+        thermal.set_env(env.clone());
         let timing = Timings::new(
             &docs.build_times(),
             &docs.timing_partial(),
@@ -230,6 +233,7 @@ impl CtxBuilder {
             status: BTreeMap::new(),
             export_only: false,
             gpu_without_bc: self.gpu_without_bc,
+            preassembled: None,
         }
     }
 }

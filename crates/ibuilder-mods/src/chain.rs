@@ -170,6 +170,25 @@ pub fn plan(
         }
     }
     if !quiet {
+        // patches of different mods writing the same bytes differently: the last applied wins, the other mod is broken in silence
+        let mut rows = Vec::new();
+        for (m, entry) in &out.modules {
+            let refs: Vec<&Patch> = entry.patches.iter().collect();
+            let found = crate::conflicts::overlaps(&refs);
+            for c in &found {
+                log(&format!(
+                    "mods: {m}: {} and {} write {} byte(s) differently from 0x{:x}: {} wins (applied last)",
+                    c.first, c.second, c.bytes, c.at, c.second_mod
+                ));
+            }
+            rows.extend(crate::conflicts::report_rows(m, &found));
+        }
+        let report = game_dir(docs, tid).join(crate::CONFLICTS_NAME);
+        if rows.is_empty() {
+            let _ = fs::remove_file(&report);
+        } else {
+            let _ = fs::write(&report, rows.join("\n") + "\n");
+        }
         for p in &patches {
             if p.on && !matched.contains(&(p.mod_name.clone(), p.source.clone(), p.name.clone())) {
                 log(&format!(

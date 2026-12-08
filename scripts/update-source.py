@@ -6,15 +6,15 @@ Run it with the isolated interpreter:  python3 -I scripts/update-source.py ...  
   add or replace a version (the maintainer, after `gh release create`, or .github/workflows/release.yml):
 
     # from the IPA on disk: size, sha256, version, build, minimum iOS and the permissions are all read from the file
-    python3 -I scripts/update-source.py --tag v0.1.0 --ipa dist/GameApp-rust-<build>.ipa
+    python3 -I scripts/update-source.py --tag v0.1.0 --ipa dist/iBuilderNX-<build>.ipa
 
     # from the release's assets, without downloading the IPA (what the workflow does): size and sha256 come from the release,
     # version / build / minimum iOS from the IPA's Info.plist, read with HTTP range requests (a few hundred KB, not 40 MB)
-    python3 -I scripts/update-source.py --tag v0.1.0 --ipa GameApp-rust-<build>.ipa --sha256 <hex> --size <bytes> \\
-        --from-url https://github.com/Absenti/iBuilder/releases/download/v0.1.0/GameApp-rust-<build>.ipa --date 2026-11-20T12:00:00Z
+    python3 -I scripts/update-source.py --tag v0.1.0 --ipa iBuilderNX-<build>.ipa --sha256 <hex> --size <bytes> \\
+        --from-url https://github.com/OWNER/REPO/releases/download/v0.1.0/iBuilderNX-<build>.ipa --date 2026-11-20T12:00:00Z
 
     # nothing read from anywhere: every value is explicit
-    python3 -I scripts/update-source.py --tag v0.1.0 --ipa GameApp-rust-<build>.ipa --sha256 <hex> --size <bytes> \\
+    python3 -I scripts/update-source.py --tag v0.1.0 --ipa iBuilderNX-<build>.ipa --sha256 <hex> --size <bytes> \\
         --version 1 --build 1 --min-os 26.0 --date 2026-11-20T12:00:00Z
 
   check the file:      python3 -I scripts/update-source.py --validate [--require-versions]
@@ -53,7 +53,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-REPO_DEFAULT = "Absenti/iBuilder"
+REPO_DEFAULT = "OWNER/REPO"   # replace with the published repository (owner/name); the release workflow passes --repo itself
 KEEP_DEFAULT = 10
 SOURCE_DEFAULT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "apps.json")
 USER_AGENT = "ibuilder-update-source/1"
@@ -697,7 +697,7 @@ def run_self_test():
         v = doc["apps"][0]["versions"]
         ok(len(v) == 1 and v[0]["version"] == "1" and v[0]["buildVersion"] == "1" and v[0]["minOSVersion"] == "26.0", "first version added from the IPA's own Info.plist")
         ok(v[0]["sha256"] == sha256_and_size(ipa1)[0] and v[0]["size"] == os.path.getsize(ipa1), "sha256 and size are those of the file")
-        ok(v[0]["downloadURL"] == "https://github.com/Absenti/iBuilder/releases/download/v1/App-1.ipa", "downloadURL is the release asset URL")
+        ok(v[0]["downloadURL"] == "https://github.com/OWNER/REPO/releases/download/v1/App-1.ipa", "downloadURL is the release asset URL")
         ok(list(v[0]) == list(VERSION_KEYS), "the entry's keys are in the documented order")
         before = open(src).read()
         run_update(ns(ipa=ipa1, tag="v1", date="2026-01-01T00:00:00Z", notes="first"))
@@ -776,7 +776,7 @@ def run_self_test():
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="Keep apps.json (the SideStore / AltStore source) in step with the releases. See the header of this file.")
-    p.add_argument("--file", default=SOURCE_DEFAULT, help="the source file (default: apps.json at the repository root)")
+    p.add_argument("--file", default=SOURCE_DEFAULT, help="the source file (default: apps.json)")
     p.add_argument("--validate", action="store_true", help="only check the file against the minimal schema")
     p.add_argument("--require-versions", action="store_true", help="with --validate: an app without a version is an error (what the clients do)")
     p.add_argument("--self-test", action="store_true", help="run this script's own tests (no network, no files outside a temporary folder)")

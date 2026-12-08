@@ -327,7 +327,7 @@ fn the_record_names_the_two_families() {
     }
     let rec = ibuilder_shadersplit::record::revisions();
     assert!(
-        rec.contains("smash-arc=1") && rec.contains("trinity=1"),
+        rec.contains("smash-arc=1") && rec.contains("trinity=2"),
         "{rec}"
     );
 }

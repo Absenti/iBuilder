@@ -42,7 +42,7 @@ fn tt_outcome(b: &[u8]) -> Value {
     };
     let mut members = Vec::new();
     for e in &es {
-        let d = match ttdat::read(&src, e) {
+        let d = match ttdat::read(&src, e, None) {
             Ok(d) => d,
             Err(x) => {
                 members.push(json!({"err": text(&x)}));
@@ -103,7 +103,7 @@ fn fb_outcome(root: &Path) -> Value {
             continue;
         };
         let src = f.loc.open().unwrap();
-        let b = match frostbite::read(&src, *off, *stored, *size) {
+        let b = match frostbite::read(&src, *off, *stored, *size, None) {
             Ok(b) => b,
             Err(x) => {
                 items.push(json!({"err": text(&x)}));
@@ -287,7 +287,7 @@ fn an_oodle_member_or_block_ends_the_split_with_its_name() {
         payload.len() as u64,
         10,
     );
-    match ttdat::read(&MemSource(&payload), &e) {
+    match ttdat::read(&MemSource(&payload), &e, None) {
         Err(Failure::Unsupported(m)) => {
             assert!(m.contains("Oodle") && m.contains("o.nnx_shaders"), "{m}")
         }
@@ -299,7 +299,7 @@ fn an_oodle_member_or_block_ends_the_split_with_its_name() {
     stored.extend_from_slice(&4u32.to_le_bytes());
     stored.extend_from_slice(b"last");
     let e = ("s.nnx_shaders".to_string(), 0, stored.len() as u64, 4);
-    assert_eq!(ttdat::read(&MemSource(&stored), &e).unwrap(), b"last");
+    assert_eq!(ttdat::read(&MemSource(&stored), &e, None).unwrap(), b"last");
     // a Frostbite item whose block is codec 0x19 (Oodle Leviathan): the whole split ends, as `unsupported container`
     let cas = "Data/NX/superbundlelayout/installpackage_00/cas_01.cas";
     let (r, _) = split_copy("sync-frostbite", "oodle", &|root| {
@@ -365,7 +365,7 @@ fn cat(parts: &[&[u8]]) -> Vec<u8> {
 }
 
 fn adj(d: &[u8], c: usize) -> Option<(St, Vec<u8>, Vec<u8>)> {
-    adjacent_shader(d, c, 0, None)
+    adjacent_shader(d, c, 0, None, false)
         .unwrap()
         .map(|(_, st, a, b)| (st, a.to_vec(), b.to_vec()))
 }
@@ -500,6 +500,7 @@ fn a_code_copy_built_by_address_is_taken_before_an_adjacent_one() {
         zdicts: &dicts,
         log: &|_| {},
         files: &files,
+        oodle: None,
         bahs_var: Default::default(),
     };
     let known = Default::default();

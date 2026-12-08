@@ -11,12 +11,16 @@ mock = []
 
 [dependencies]
 libc = { workspace = true }
+# the shared rules for names and text read from Documents (hc_core::text, hc_core::path)
+hc-core = { path = "../hc-core" }
 sha2 = { workspace = true }
 # launcher.json / resume.json; preserve_order keeps json.dump's insertion order (the app's settings sheet reads the file)
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 # shader packs (<id>.shaders.tar); default features off: no xattr / filetime, nothing macOS-only
 tar = { version = "0.4", default-features = false }
+# pso_manifest.tsv.gz: the prewarm seed list NX2Apple v1.5.3 ships gzipped (crate::seedlist); the same pure-Rust backend as ibuilder-shaderbuild
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 ibuilder-testkit = { path = "../ibuilder-testkit" }

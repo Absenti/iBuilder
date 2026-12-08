@@ -1,0 +1,17 @@
+[package]
+name = "hc-vfs"
+version = "0.1.0"
+edition = "2024"
+description = "PFS0 (.nsp) container reading, first step of the DirectArchive VFS"
+license = "MIT"
+
+[dependencies]
+ibuilder-shadersplit = { path = "../ibuilder-shadersplit" }
+hc-keys = { path = "../hc-keys" }
+# IVFC: the RomFS hash chain is SHA-256 per 0x4000 block; `crate::romfs::verify_ivfc` is the only
+# user, and the workspace already pins (and caches) 0.11.
+sha2 = { workspace = true }
+# The C library, bundled by zstd-sys: a `.ncz` body is zstd frames.  `default-features = false`
+# keeps the workspace's already-cached build (no legacy decoder, no dictionary builder) so the
+# crate still compiles offline.
+zstd = { version = "0.13", default-features = false }

@@ -9,6 +9,7 @@ pub mod text;
 // generated file, kept exactly as tools/gen_templates.py writes it (rustfmt would reflow it, so a regeneration would not reproduce the committed text)
 #[rustfmt::skip]
 pub mod templates;
+pub mod air_audit;
 pub mod ampere;
 pub mod atomic;
 pub mod bit0;
@@ -21,10 +22,13 @@ pub mod fsuint;
 pub mod guards;
 pub mod hmma;
 pub mod interval;
+pub mod metalwa;
+pub mod minify;
 pub mod oracle;
 pub mod pervertex;
 pub mod pool;
 pub mod post;
+pub mod pyre;
 pub mod romfs;
 pub mod side;
 pub mod steps;
@@ -37,6 +41,54 @@ pub mod wide;
 pub mod zsnap;
 
 pub use post::{Job, PostOut, Stage, post_rewrites};
+
+/// The shader chain this stage 3 implements: `dmsh_chain.version()` of nxnative 100a5f2 (the pin of LNPANDY/NX2Apple v1.5.4), whose Python finisher, rewrites, library ABI
+/// (`finish::abi`) and split these crates port. A library is stamped with it (its name `b-<chain>.img` and every json's `chain`), and a build asked for another chain (the host's,
+/// `shader_chain` from the host dylib) is refused by name: a library of these contents stamped with another chain's id would be accepted by that host and read wrong.
+/// `scripts/rust-shader-chain.txt` says the same (package-ipa.sh pairs a host with this stage only when they agree; `tests/chain_id.rs` checks the two).
+pub const CHAIN: &str = "e35f77e5041d";
+
+/// Descriptor of a supported upstream shader ABI chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainSpec {
+    pub id: &'static str,
+    pub upstream: &'static str,
+    pub active: bool,
+}
+
+/// Known upstream shader chains (`e35f77e5041d` is active; `6c53446391cc` is legacy pre-pin).
+pub const KNOWN_CHAINS: &[ChainSpec] = &[
+    ChainSpec {
+        id: "e35f77e5041d",
+        upstream: "nxnative 100a5f2 (NX2Apple v1.5.4)",
+        active: true,
+    },
+    ChainSpec {
+        id: "da51882ee408",
+        upstream: "nxnative 2b67b381 (NX2Apple v1.5.3)",
+        active: false,
+    },
+    ChainSpec {
+        id: "ce42b3f44d72",
+        upstream: "nxnative 34a7b06 (NX2Apple v1.5.2)",
+        active: false,
+    },
+    ChainSpec {
+        id: "6c53446391cc",
+        upstream: "nxnative 033793f0 (legacy)",
+        active: false,
+    },
+];
+
+/// The refusal of a build for another chain than [`CHAIN`], by name
+pub fn chain_mismatch(asked: &str) -> Option<String> {
+    (asked != CHAIN).then(|| {
+        format!(
+            "[RED] shader chain {asked} asked (the host's), but this stage 3 builds libraries of chain {CHAIN} only (nxnative 100a5f2): a library it built would carry the id {asked} \
+             with another chain's contents. Pair this app with a host of chain {CHAIN}, or an app whose stage 3 implements {asked}"
+        )
+    })
+}
 
 /// Why the chain did not produce an output.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -182,6 +182,14 @@ fn which_synthetic_games_a_new_app_splits_again() {
                 // nxnative 033793f0: the new families (bahs, mtarc, nxcx, rage-wad, redengine, sharc, telltale, vbf) and ipk / ue3 / zip 2. bahs claims the containers agl BAHS
                 // files ship in (SARC, Yaz0, zstd: misc, rest-zstd) and is used by plain's BAHS shaders
                 || n.starts_with("rest-")
+                // nxnative 34a7b06: dbx, forge, nsgz, shadercache-nx, vfs2, zxnb (new), cpk 2, cra 2, ue3 3, unity 2, unreal-pak 3 (tools/gen_sync34.py, gen_sync34_unity.py)
+                || n.starts_with("sync34-")
+                // nxnative 2b67b381: bethesda, bl, datnx, pak2, ppkg, renderdragon, spelunky, vc (new), apf 2, bahs 2, redengine 2, ue3 4, unity 3, unreal-pak 4
+                // (tools/gen_sync153.py, docs/SHADER-SPLIT-PORT-v153.md)
+                || n.starts_with("sync153-")
+                // nxnative 100a5f2: bpak, drp, glslcobj, halley, hbh1, hvp, idcl, iga, ktgl-databin, liquid, parc, saber, tiger, vfs3 (new), mvgl 2, phyre 3, redengine 3, rpf6 2, snowdrop 3, ttdat 3, ue3 6, unreal-pak 6, zip 4
+                // (tools/gen_sync154.py, docs/SHADER-SPLIT-PORT-v154.md)
+                || n.starts_with("sync154-")
                 || *n == "misc"
                 || *n == "plain"
                 || *n == "zip",
@@ -221,6 +229,14 @@ fn which_synthetic_games_a_new_app_splits_again() {
         "ue-io-bundles",
         "ue-io-lib",
         "ue-v8-kakarot",
+        "sync153-bl",
+        "sync153-datnx",
+        "sync153-packs",
+        "sync153-spelunky",
+        "sync153-vc",
+        "sync154-archives1",
+        "sync154-archives2",
+        "sync154-engines",
     ] {
         assert!(names.contains(&must), "{must}: {legacy_stale:?}");
     }

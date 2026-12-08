@@ -1,0 +1,39 @@
+# engine-patches-next only: nvn/teardown: free 0568's protection scratch lists and reset 0569's indirect-count write stamp when a game is torn down (ours, from the release review).
+#
+# Upstream: none (iBuilderNX; the Mac host does not tear down in process). Follows 0568 (nxnative e3f73525) and 0569 (nxnative 20498f7a).
+#
+# WHY: Gemini's review of 0568-0574: nvn_dirty_teardown freed g_open but not 0568's g_prot / g_ov scratch lists, so each relaunch of a game in the same iOS process
+# leaked a few KB, and the protection counters g_prot_begun / g_prot_done kept their old values; nvn_teardown.inc reset g_mdi_epoch but not 0569's g_mdi_wr.
+#
+# WHAT IT CHANGES: dm/gfx/nvn/nvn_dirty.c (nvn_dirty_teardown), dm/gfx/nvn/nvn_teardown.inc. Tests: t_dirty_slots, t_dirty_race, t_nvn (599 checks).
+# Default: on. Chain identity unchanged (no shader-chain file is touched).
+#
+
+diff --git a/dm/gfx/nvn/nvn_dirty.c b/dm/gfx/nvn/nvn_dirty.c
+index 9d71ba1..3fdba04 100644
+--- a/dm/gfx/nvn/nvn_dirty.c
++++ b/dm/gfx/nvn/nvn_dirty.c
+@@ -774,6 +774,10 @@ void nvn_dirty_teardown(void) {
+     atomic_store(&g_busy_red, 0);
+     atomic_store(&g_mp_begun, 0);
+     atomic_store(&g_mp_done, 0);
++    free(g_prot); g_prot = NULL; g_nprot = g_cprot = 0;   // the shared-page and overlap scratch lists (0568): a relaunched game in the same process starts without them
++    free(g_ov); g_ov = NULL; g_cov = 0;
++    atomic_store(&g_prot_begun, 0);
++    atomic_store(&g_prot_done, 0);
+     atomic_fetch_add(&g_range_epoch, 1);   // even again, a registry no cache entry was made against
+     pthread_mutex_unlock(&g_slot_mu);
+ }
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index d22f393..af3aea1 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -635,7 +635,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     g_gp_heap = nil; g_gp_n = 0; g_gp_state = 0; g_gp_cur = -1; g_gp_f0 = -2; g_gp_f1 = 0; g_gp_every = 0; g_gp_frame = 0; g_gp_e = NULL; atomic_store(&g_gp_busy, 0);
+     g_pso_fsfn = nil; g_pso_lmap = NULL; g_pso_fz = (pso_fz_desc){0};
+     g_ev = nil; g_ext_ev = nil;
+-    g_mdi_waits = 0; g_mdi_epoch = ~0ull; g_mdi_sub = 0; g_mdi_addr = 0; g_mdi_count = 0;   // the indirect-count multi-draw's last count (mdi_count)
++    g_mdi_waits = 0; g_mdi_epoch = ~0ull; g_mdi_sub = 0; g_mdi_addr = 0; g_mdi_count = 0; g_mdi_wr = ~0ull;   // the indirect-count multi-draw's last count (mdi_count)
+     for (int i = 0; i < DLSS_KEEP; i++) { g_dlss[i].sc = nil; g_dlss[i] = (dlss_scaler){0}; }
+     g_dlss_use = 0;
+     pthread_mutex_lock(&g_dlss_retire_mu);

@@ -16,9 +16,13 @@ path = "src/bin/ibuilder.rs"
 # Each stage worker is wired through a feature; a feature is on only because its crate exists and builds (they are other agents' crates: path dependencies, read-only).
 # With a feature off the stage fails with a message that names it (adapters::Unwired).
 [features]
-default = ["profile", "rewrite", "macho", "sign", "mods", "shaders", "shader-finish", "shadersplit", "glvk", "nup"]
+default = ["profile", "rewrite", "macho", "sign", "mods", "shaders", "shader-finish", "shadersplit", "glvk", "nup", "nsp"]
 # stage 1 for a Switch 2 `.nup` container (`ibuilder-nup`: the Rust port of pack_nup.py): `ibuilder --nup FILE --out DIR`, the pipeline's `nup` config key
 nup = ["dep:ibuilder-nup"]
+# stage 1 for a `.nsp` / `.xci` game (`hc-vfs`: the container detected, the program NCA's ExeFS and RomFS read by extents): `ibuilder --nsp FILE --keys prod.keys --out DIR`,
+# the pipeline's `nsp` config key. No C#, no .nup, no pre-extracted files in between.
+# with `IBUILDER_ROMFS_SOURCE`, the RomFS is a DirectArchive descriptor (`ibuilder-nup`'s romfs_nca) instead of the full image
+nsp = ["dep:hc-vfs", "dep:hc-keys", "dep:ibuilder-nup"]
 profile = ["dep:ibuilder-profile"]
 rewrite = ["dep:ibuilder-rewrite", "dep:memmap2"]
 macho = ["dep:ibuilder-macho"]
@@ -50,6 +54,9 @@ ibuilder-macho = { path = "../ibuilder-macho", optional = true }
 ibuilder-sign = { path = "../ibuilder-sign", optional = true }
 ibuilder-mods = { path = "../ibuilder-mods", optional = true }
 ibuilder-nup = { path = "../ibuilder-nup", optional = true }
+# stage 1 for a .nsp / .xci: the container reader, and the prod.keys parser it decrypts NCAs with
+hc-vfs = { path = "../hc-vfs", optional = true }
+hc-keys = { path = "../hc-keys", optional = true }
 ibuilder-shaderbuild = { path = "../ibuilder-shaderbuild", optional = true }
 ibuilder-shadersplit = { path = "../ibuilder-shadersplit", optional = true }
 ibuilder-glvk = { path = "../ibuilder-glvk", optional = true }

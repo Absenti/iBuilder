@@ -1,20 +1,18 @@
 name: Release
 
-# The ONE path from a published GitHub release to the SideStore / AltStore source (apps.json, docs/BUILDING.md). It replaces the former sidestore-source.yml.
+# The ONE path from a published GitHub release to the SideStore / AltStore source (apps.json, docs/BUILDING.md).
 #
-# Why the IPA is not built here: scripts/build-app.sh needs the prebuilt engine host and inputs that are not in this repository (docs/BUILDING.md), so the maintainer builds the IPA on a Mac
-# and uploads it to the release. This workflow then checks what was uploaded before anything points phones at it:
+# Why the IPA is not built here: scripts/package-ipa.sh needs the prebuilt engine host and inputs that are not in this repository (docs/BUILDING.md), so the maintainer builds the IPA on a
+# Mac and uploads it to the release. This workflow then checks what was uploaded before anything points phones at it:
 #
 #   verify (macOS)  1. reads the release: exactly one .ipa asset and its <ipa>.sha256 asset; the sha256 must match the file downloaded here AND the digest GitHub computed for the asset;
-#                   2. runs the IPA verifier of the TAGGED tree (app/verify_ipa.sh at the release's tag, with the scripts/lib-spawn.sh it sources) on the downloaded IPA;
-#                   3. if the release also carries <ipa>.verify.tar.gz or <ipa>.verify.zip (the <ipa>.verify/ folder scripts/build-app.sh writes next to the IPA, with the verifier
-#                      that built it), runs that verifier too; both must pass. At least one verifier must have run;
-#                   4. runs scripts/check-no-spawn.sh on the .app inside the IPA (the no-spawn promise, measured on the real bundle).
-#   source (Linux)  5. only if verify passed: scripts/update-source.py adds the version to apps.json (size and sha256 as verified, version / build / minimum iOS from the IPA's Info.plist,
-#                      date = the release's published_at, downloadURL = the asset's URL), validates the file, and opens a PULL REQUEST release/apps-json-<tag>.
-#                      main is protected by a ruleset (no direct push), so the change is reviewed and merged like any other; merging it is what publishes the update.
+#                   2. runs the IPA verifier of the TAGGED tree (scripts/verify-ipa.sh <ipa> device, at the release's tag) on the downloaded IPA;
+#                   3. runs scripts/check-no-spawn.sh on the .app inside the IPA (the no-spawn promise, measured on the real bundle).
+#   source (Linux)  4. only if verify passed: scripts/update-source.py adds the version to apps.json (size and sha256 as verified, version / build / minimum iOS from the IPA's
+#                      Info.plist, date = the release's published_at, downloadURL = the asset's URL), validates the file, and opens a PULL REQUEST release/apps-json-<tag>.
+#                      If main is protected (no direct push), the change is reviewed and merged like any other; merging it is what publishes the update.
 #
-# Release assets the maintainer uploads:  <name>.ipa   <name>.ipa.sha256   and optionally  <name>.ipa.verify.tar.gz  (tar -czf <name>.ipa.verify.tar.gz -C dist <name>.ipa.verify)
+# Release assets the maintainer uploads:  <name>.ipa   <name>.ipa.sha256   (scripts/release-local.sh leaves both in dist/release/)
 #
 # Needs, once, in the repository settings: Actions > General > Workflow permissions > "Allow GitHub Actions to create and approve pull requests". Without it the branch is pushed and
 # the run prints the link to open the pull request by hand.
@@ -70,7 +68,7 @@ jobs:
         run: |
           [[ "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]] || { echo "::error::the tag '$TAG' is not one this workflow accepts (letters, digits, . _ -)"; exit 1; }
 
-      # The tree the release was cut from: its app/verify_ipa.sh and scripts/ are the reviewed verifier.
+      # The tree the release was cut from: its scripts/verify-ipa.sh and scripts/check-no-spawn.sh are the reviewed verifiers.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ env.TAG }}
@@ -99,11 +97,6 @@ jobs:
 
           dl="$RUNNER_TEMP/dl"; mkdir -p "$dl"
           gh release download "$TAG" --repo "$REPO" --dir "$dl" --clobber --pattern "$ipa" --pattern "$ipa.sha256"
-          for v in "$ipa.verify.tar.gz" "$ipa.verify.zip"; do
-            if [ "$(jq --arg n "$v" '[.assets[] | select(.name == $n)] | length' "$release")" -eq 1 ]; then
-              gh release download "$TAG" --repo "$REPO" --dir "$dl" --clobber --pattern "$v"
-            fi
-          done
 
           sha="$(awk 'NR == 1 { print tolower($1) }' "$dl/$ipa.sha256")"
           named="$(awk 'NR == 1 { sub(/^\*/, "", $2); print $2 }' "$dl/$ipa.sha256")"
@@ -117,60 +110,16 @@ jobs:
           {
             echo "ipa=$ipa"; echo "size=$size"; echo "sha256=$sha"; echo "url=$url"; echo "published=$published"; echo "prerelease=$prerelease"
           } >> "$GITHUB_OUTPUT"
-          { echo "IPA=$dl/$ipa"; echo "DL=$dl"; } >> "$GITHUB_ENV"
+          echo "IPA=$dl/$ipa" >> "$GITHUB_ENV"
           echo "release $TAG: $ipa, $size bytes, sha256 $sha (GitHub's digest: ${digest:-not reported})" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Run the verifiers
+      - name: scripts/verify-ipa.sh of the tag
         run: |
-          set +e -uo pipefail   # every verifier runs and reports; the step's status is decided at the end
-          # what verify_ipa.sh compares CFBundleShortVersionString / CFBundleVersion with: the IPA's own values (the source copies them; the version check belongs to the build)
-          ex="$RUNNER_TEMP/plist"; mkdir -p "$ex"
-          unzip -q -o "$IPA" 'Payload/*.app/Info.plist' -d "$ex"
-          plists=("$ex"/Payload/*.app/Info.plist)
-          plist="${plists[0]}"
-          [ -f "$plist" ] || { echo "::error::no Payload/*.app/Info.plist in the IPA"; exit 1; }
-          APP_VERSION="$(plutil -extract CFBundleShortVersionString raw "$plist")"
-          APP_BUILD_NUMBER="$(plutil -extract CFBundleVersion raw "$plist")"
-          export APP_VERSION APP_BUILD_NUMBER
-          echo "Info.plist: version $APP_VERSION, build $APP_BUILD_NUMBER, minimum iOS $(plutil -extract MinimumOSVersion raw "$plist")"
-          ran=0; bad=0
-          # The verifier looks for the BUILD machine's home directory (/Users/$USER/, $HOME/) in the bundle. On a runner that is /Users/runner/, which
-          # also appears in Microsoft's own libcoreclr (built on GitHub runners): a stand-in user and home make the check about the maintainer's machine only.
-          VHOME="$RUNNER_TEMP/verifier-home"; mkdir -p "$VHOME"
-          if [ -f app/verify_ipa.sh ]; then
-            echo "::group::app/verify_ipa.sh of the tag $TAG"
-            USER=ci-verifier HOME="$VHOME" bash app/verify_ipa.sh "$IPA" 2>&1 | tee "$RUNNER_TEMP/verify-tree.txt"; rc=${PIPESTATUS[0]}
-            echo "::endgroup::"
-            ran=$((ran + 1)); [ "$rc" -eq 0 ] || { echo "::error::app/verify_ipa.sh of the tag failed (exit $rc)"; bad=1; }
-          else
-            echo "::warning::the tag $TAG has no app/verify_ipa.sh"
-          fi
-          shipped=""
-          for v in "$DL"/*.ipa.verify.tar.gz "$DL"/*.ipa.verify.zip; do
-            [ -f "$v" ] || continue
-            dest="$RUNNER_TEMP/shipped-verifier"; rm -rf "$dest"; mkdir -p "$dest"
-            case "$v" in
-              *.tar.gz) tar -xzf "$v" -C "$dest" ;;
-              *.zip) unzip -q "$v" -d "$dest" ;;
-            esac
-            shipped="$(find "$dest" -type f -name verify_ipa.sh | head -n 1)"
-            [ -n "$shipped" ] || { echo "::error::$(basename "$v") holds no verify_ipa.sh"; bad=1; }
-          done
-          if [ -n "$shipped" ]; then
-            echo "::group::the verifier shipped with the IPA (${shipped#"$RUNNER_TEMP/"})"
-            USER=ci-verifier HOME="$VHOME" bash "$shipped" "$IPA" 2>&1 | tee "$RUNNER_TEMP/verify-shipped.txt"; rc=${PIPESTATUS[0]}
-            echo "::endgroup::"
-            ran=$((ran + 1)); [ "$rc" -eq 0 ] || { echo "::error::the shipped verifier failed (exit $rc)"; bad=1; }
-          fi
-          [ "$ran" -gt 0 ] || { echo "::error::no verifier ran: neither app/verify_ipa.sh at the tag nor a <ipa>.verify archive in the release"; exit 1; }
-          {
-            echo "### IPA verification ($ran verifier(s))"
-            for f in "$RUNNER_TEMP"/verify-tree.txt "$RUNNER_TEMP"/verify-shipped.txt; do
-              [ -f "$f" ] || continue
-              echo "* $(basename "$f" .txt): $(grep -c 'PASS' "$f") PASS, $(grep -c 'FAIL' "$f") FAIL"
-            done
-          } >> "$GITHUB_STEP_SUMMARY"
-          exit "$bad"
+          set -uo pipefail
+          [ -f scripts/verify-ipa.sh ] || { echo "::error::the tag $TAG has no scripts/verify-ipa.sh"; exit 1; }
+          bash scripts/verify-ipa.sh "$IPA" device 2>&1 | tee "$RUNNER_TEMP/verify.txt"; rc=${PIPESTATUS[0]}
+          echo "### IPA verification: $(grep -c 'PASS' "$RUNNER_TEMP/verify.txt") PASS, $(grep -c 'FAIL' "$RUNNER_TEMP/verify.txt") FAIL" >> "$GITHUB_STEP_SUMMARY"
+          [ "$rc" -eq 0 ] || { echo "::error::scripts/verify-ipa.sh of the tag failed (exit $rc)"; exit 1; }
 
       - name: scripts/check-no-spawn.sh on the app inside the IPA
         run: |
@@ -210,11 +159,11 @@ jobs:
         run: |
           set -euo pipefail
           gh api "repos/$REPO/releases/tags/$TAG" --jq '.body // ""' > "$RUNNER_TEMP/notes.txt"
-          python3 -I scripts/update-source.py \
+          python3 -I scripts/update-source.py --file apps.json \
             --tag "$TAG" --ipa "$IPA" --sha256 "$SHA256" --size "$SIZE" \
             --from-url "$URL" --date "$PUBLISHED" --repo "$REPO" \
             --notes-file "$RUNNER_TEMP/notes.txt"
-          python3 -I scripts/update-source.py --validate --require-versions
+          python3 -I scripts/update-source.py --file apps.json --validate --require-versions
 
       - name: Any change?
         id: change
@@ -237,13 +186,13 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git switch --create "$branch"
           git add apps.json
-          git commit --message "$title" --message "Made by .github/workflows/release.yml from the release $TAG after its IPA passed the verifier(s) and the no-spawn check (size and sha256 as downloaded and verified, version and build from the IPA's Info.plist)."
+          git commit --message "$title" --message "Made by .github/workflows/release.yml from the release $TAG after its IPA passed scripts/verify-ipa.sh and the no-spawn check (size and sha256 as downloaded and verified, version and build from the IPA's Info.plist)."
           git push --force origin "$branch"
           body="$(cat <<EOF
           Lists the IPA of the release [$TAG](https://github.com/$REPO/releases/tag/$TAG) in \`apps.json\`, the SideStore / AltStore source (docs/BUILDING.md).
 
           * \`$IPA\`, $SIZE bytes, sha256 \`$SHA256\` (equal to \`$IPA.sha256\`, to the file the workflow downloaded and to the digest GitHub computed for the asset)
-          * verified on macOS by \`app/verify_ipa.sh\` of the tag (and the verifier shipped with the IPA, when the release has one) and by \`scripts/check-no-spawn.sh\` on the bundle
+          * verified on macOS by \`scripts/verify-ipa.sh\` of the tag and by \`scripts/check-no-spawn.sh\` on the bundle
           * date $PUBLISHED; version, build and minimum iOS read from the Info.plist of the IPA by \`scripts/update-source.py\`
 
           Merging publishes the update to everybody who added the source.

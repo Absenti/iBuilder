@@ -50,11 +50,11 @@ flamegraph*.svg
 *.app
 *.nxgame
 *.patched.bin
-# leftovers of `patch` (scripts/check-patches-apply.sh and scripts/build-app.sh apply app/patches and engine-patches)
+# leftovers of `patch` (scripts/build-host.sh applies engine-patches)
 *.orig
 *.rej
 
-# .NET (the iOS app of app/ is built by `dotnet publish`; Rust's `src/bin/` is NOT touched: the rules are anchored)
+# .NET (the shader bridge, shader-bridge/, is built by `dotnet publish`; Rust's `src/bin/` is NOT touched: the rules are anchored)
 /app/**/bin/
 /app/**/obj/
 /bin/
@@ -209,6 +209,8 @@ extract/
 *.match.tsv
 *.dmsb
 *.spv
+# ... except the SPIR-V the AIR emitter's tessellation lowering compiles from its own GLSL (crates/ibuilder-air/src/tess/*.comp|tesc|tese)
+!crates/ibuilder-air/src/tess/*.spv
 *.metallib
 shadercache/
 /shaders/
@@ -224,6 +226,8 @@ shadercache/
 *.ttc
 *.woff
 *.woff2
+!/ios-app/HyperCore/Fonts/Outfit.ttf
+!/ios-app/HyperCore/Fonts/DMSans.ttf
 
 
 # -----------------------------------------------------------------------------
@@ -238,3 +242,20 @@ shadercache/
 !/crates/*/tests/data/**/*.nro
 # a future fixture that mimics a dump folder
 !/crates/*/tests/**/ExeFS/
+shader-bridge/generated/
+shader-bridge/bin/
+shader-bridge/obj/
+shader-bridge/build-*.log
+dist/frameworks/
+# iBuilderNX build products
+/build/
+/device/
+# personal notes at the root
+/plan*.md
+/NOTES*.md
+ios-app/Frameworks
+ios-app/HyperCore.xcodeproj/
+dist/*.ipa
+dist/*.ipa.sha256
+dist/iBuilderNX-simulator.app/
+dist/verify-*.txt

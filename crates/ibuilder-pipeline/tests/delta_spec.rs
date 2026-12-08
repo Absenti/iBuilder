@@ -609,7 +609,7 @@ fn the_nvn_sheet_has_one_metalfx_row_and_dm_metalfx_becomes_two_engine_switches(
         offered.to_string(),
     );
     for (choice, scale) in [
-        ("quality", Some("0.75")),
+        ("quality", Some("0.67")),
         ("performance", Some("0.5")),
         ("off", None),
     ] {

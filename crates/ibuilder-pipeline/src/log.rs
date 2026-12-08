@@ -61,8 +61,9 @@ impl Log for MemLog {
 /// survives). Opening banners the run. The line and its newline go out in ONE `write(2)`, from a buffer kept with the file (`writeln!` on an unbuffered `File` made two, one for the text and
 /// one for the newline, and the `flush` after it did nothing: review r4 §6.3).
 pub struct FileLog {
-    file: Mutex<(File, Vec<u8>)>,
+    file: Mutex<(File, Vec<u8>, u64)>,
     path: PathBuf,
+    reinstall_signal_logger: bool,
 }
 
 impl FileLog {
@@ -71,12 +72,14 @@ impl FileLog {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        let trim_gen = crate::logwindow::trim_generation();
         let mut f = OpenOptions::new().create(true).append(true).open(path)?;
         writeln!(f, "==== {banner} ====")?;
         f.flush()?;
         Ok(FileLog {
-            file: Mutex::new((f, Vec::new())),
+            file: Mutex::new((f, Vec::new(), trim_gen)),
             path: path.to_path_buf(),
+            reinstall_signal_logger: false,
         })
     }
     /// Open for append without a banner (the shim's chain log gets its banner from the caller).
@@ -84,11 +87,18 @@ impl FileLog {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        let trim_gen = crate::logwindow::trim_generation();
         let f = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(FileLog {
-            file: Mutex::new((f, Vec::new())),
+            file: Mutex::new((f, Vec::new(), trim_gen)),
             path: path.to_path_buf(),
+            reinstall_signal_logger: false,
         })
+    }
+    /// Reinstall the fatal-signal logger fd whenever `FileLog` reopens after log rotation.
+    pub fn with_signal_logger(mut self) -> Self {
+        self.reinstall_signal_logger = true;
+        self
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -103,7 +113,23 @@ impl FileLog {
 impl Log for FileLog {
     fn line(&self, s: &str) {
         if let Ok(mut g) = self.file.lock() {
-            let (f, buf) = &mut *g;
+            let (f, buf, seen_gen) = &mut *g;
+            let trim_gen = crate::logwindow::trim_generation();
+            if trim_gen != *seen_gen {
+                if let Ok(nf) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)
+                {
+                    *f = nf;
+                    #[cfg(unix)]
+                    if self.reinstall_signal_logger {
+                        use std::os::fd::AsRawFd;
+                        crate::sys::signals::install_signal_logger(f.as_raw_fd());
+                    }
+                }
+                *seen_gen = trim_gen;
+            }
             buf.clear();
             buf.extend_from_slice(s.as_bytes());
             buf.push(b'\n');

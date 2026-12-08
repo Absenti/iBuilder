@@ -1,0 +1,21 @@
+[package]
+name = "ibuilder-sftp"
+description = "A NAS over SFTP for Réglages > Sources: pinned host key, password or key login, one-level listing, resumable download. Pure Rust (russh + russh-sftp, the ring backend): no system SSH library, builds for aarch64-apple-ios and the simulator."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+# russh: Apache-2.0, pure Rust; `ring` instead of the default aws-lc-rs (which needs cmake and a C++ toolchain); `flate2` and `rsa` are what its README asks to keep when the default features are off.
+russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
+# russh-sftp: Apache-2.0, pure Rust
+russh-sftp = "4"
+# a current-thread runtime per call: the app calls this from a worker thread and gets a blocking function
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util"] }
+# the password and the key's passphrase are wiped when dropped
+zeroize = "1"
+
+[dev-dependencies]
+ibuilder-testkit = { path = "../ibuilder-testkit" }
+rand = "0.10"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "io-util", "macros", "sync"] }

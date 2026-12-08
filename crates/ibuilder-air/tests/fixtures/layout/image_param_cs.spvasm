@@ -1,0 +1,86 @@
+; A storage image passed to a function by pointer, as naga emits texture arguments: the callee loads the image from the
+; parameter, queries its size and reads a texel. The image and out[] are both at binding 0 ([[texture(0)]] and
+; [[buffer(0)]] in direct mode); thread t writes out[4t .. 4t+3]: the 2D image's width, its height, the red word of texel (t mod width, 0), and 7.
+               OpCapability Shader
+               OpCapability StorageImageReadWithoutFormat
+               OpCapability ImageQuery
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 64 1 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %rta ArrayStride 4
+               OpMemberDecorate %Buf 0 Offset 0
+               OpDecorate %Buf Block
+               OpDecorate %img DescriptorSet 0
+               OpDecorate %img Binding 0
+               OpDecorate %img NonWritable
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 0
+       %void = OpTypeVoid
+     %fnvoid = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+     %v2int = OpTypeVector %int 2
+     %v3uint = OpTypeVector %uint 3
+     %v4uint = OpTypeVector %uint 4
+      %image = OpTypeImage %uint 2D 0 0 0 2 Unknown
+  %ptr_image = OpTypePointer UniformConstant %image
+     %fnread = OpTypeFunction %v4uint %ptr_image %uint
+        %rta = OpTypeRuntimeArray %uint
+        %Buf = OpTypeStruct %rta
+    %ptr_Buf = OpTypePointer StorageBuffer %Buf
+ %ptr_sbuint = OpTypePointer StorageBuffer %uint
+  %ptr_in_v3 = OpTypePointer Input %v3uint
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+     %uint_2 = OpConstant %uint 2
+     %uint_3 = OpConstant %uint 3
+     %uint_4 = OpConstant %uint 4
+     %uint_7 = OpConstant %uint 7
+      %int_0 = OpConstant %int 0
+        %img = OpVariable %ptr_image UniformConstant
+        %out = OpVariable %ptr_Buf StorageBuffer
+        %gid = OpVariable %ptr_in_v3 Input
+
+       %read = OpFunction %v4uint None %fnread
+          %p = OpFunctionParameter %ptr_image
+          %t = OpFunctionParameter %uint
+         %r0 = OpLabel
+          %i = OpLoad %image %p
+         %sz = OpImageQuerySize %v2int %i
+         %wi = OpCompositeExtract %int %sz 0
+         %hi = OpCompositeExtract %int %sz 1
+          %w = OpBitcast %uint %wi
+          %h = OpBitcast %uint %hi
+         %tx = OpUMod %uint %t %w
+        %txi = OpBitcast %int %tx
+         %co = OpCompositeConstruct %v2int %txi %int_0
+         %tx4 = OpImageRead %v4uint %i %co
+         %red = OpCompositeExtract %uint %tx4 0
+        %res = OpCompositeConstruct %v4uint %w %h %red %uint_7
+               OpReturnValue %res
+               OpFunctionEnd
+
+       %main = OpFunction %void None %fnvoid
+         %m0 = OpLabel
+         %g3 = OpLoad %v3uint %gid
+         %tt = OpCompositeExtract %uint %g3 0
+          %r = OpFunctionCall %v4uint %read %img %tt
+         %o0 = OpIMul %uint %tt %uint_4
+         %ra = OpCompositeExtract %uint %r 0
+         %rb = OpCompositeExtract %uint %r 1
+         %rc = OpCompositeExtract %uint %r 2
+         %rd = OpCompositeExtract %uint %r 3
+         %o1 = OpIAdd %uint %o0 %uint_1
+         %o2 = OpIAdd %uint %o0 %uint_2
+         %o3 = OpIAdd %uint %o0 %uint_3
+         %q0 = OpAccessChain %ptr_sbuint %out %uint_0 %o0
+               OpStore %q0 %ra
+         %q1 = OpAccessChain %ptr_sbuint %out %uint_0 %o1
+               OpStore %q1 %rb
+         %q2 = OpAccessChain %ptr_sbuint %out %uint_0 %o2
+               OpStore %q2 %rc
+         %q3 = OpAccessChain %ptr_sbuint %out %uint_0 %o3
+               OpStore %q3 %rd
+               OpReturn
+               OpFunctionEnd

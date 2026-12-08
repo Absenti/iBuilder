@@ -21,8 +21,9 @@ mod signer;
 mod source;
 
 pub use adhoc::{
-    CodeDirectoryView, Plan, SignInfo, SignOptions, VerifyInfo, plan, plan_with, sign_bytes,
-    sign_bytes_with, sign_file, sign_file_with, verify_bytes, verify_file, verify_source,
+    Binding, CodeDirectoryView, Plan, SignInfo, SignOptions, VerifyInfo, plan, plan_bound,
+    plan_with, sign_bytes, sign_bytes_with, sign_file, sign_file_bound, sign_file_with,
+    verify_bytes, verify_file, verify_source,
 };
 pub use error::Error;
 pub use signer::{AdhocSigner, CallbackSigner, CodeSigner, SignReport, SignTarget};
@@ -35,6 +36,11 @@ pub const CS_ADHOC: u32 = 0x2;
 pub const HASH_TYPE_SHA256: u8 = 2;
 pub const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xFADE_0CC0;
 pub const CSMAGIC_CODEDIRECTORY: u32 = 0xFADE_0C02;
+/// The entitlements blob (an XML property list) of a SuperBlob, slot [`CSSLOT_ENTITLEMENTS`].
+pub const CSMAGIC_EMBEDDED_ENTITLEMENTS: u32 = 0xFADE_7171;
+pub const CSSLOT_ENTITLEMENTS: u32 = 5;
+/// CodeDirectory `execSegFlags` of an executable's main binary (`CS_EXECSEG_MAIN_BINARY`).
+pub const CS_EXECSEG_MAIN_BINARY: u64 = 0x1;
 /// CodeDirectory version written (supports scatter, team, codeLimit64 and the exec segment fields).
 pub const CD_VERSION: u32 = 0x20400;
 /// Size of the fixed part of the v0x20400 CodeDirectory.

@@ -1,0 +1,229 @@
+name: Engine bump
+
+# NOT ACTIVE until the maintainer turns it on: every job is guarded by the repository variable ENGINE_BUMP_ENABLED == 'true' (Settings > Secrets and variables > Actions > Variables),
+# and never runs in a fork (repository variables are not copied to forks; the check job also refuses github.event.repository.fork).
+# SECURITY: the `engine` job runs on a SELF-HOSTED runner (the maintainer's Mac). On a public repository keep ENGINE_BUMP_ENABLED unset unless that runner is dedicated and trusted:
+# a self-hosted runner executes the workflow code of this repository with the access of the machine it runs on. This workflow only starts from schedule / workflow_dispatch (never from
+# a pull request), and the runner should be restricted to this repository (Settings > Actions > Runners). docs/RELEASE-PIPELINE.md says the same.
+# Full description, inputs and limits: docs/RELEASE-PIPELINE.md (French). Its local twin, without GitHub: scripts/release-local.sh.
+#
+# What it does, on a schedule and on manual dispatch:
+#   check   (Linux)   reads LNPANDY/NX2Apple (latest release -> commit) and seedds/nxnative (latest release, else the default branch's head) and compares them with sidestore/engine-pin.env.
+#                     Nothing new and no `force`: stops. A new nxnative alone is reported only: engine.py sync follows the pin NX2Apple carries.
+#   engine  (macOS self-hosted, with the engine inputs of scripts/local.env)
+#                     scripts/make-next-base.sh at the new NX2Apple commit (the patch series of NX2Apple + engine-patches-next/base), then:
+#                       * the shader chain id of that base is compared with SHIPPED_CHAIN. MOVED: nothing is built or published; an issue is opened (or updated) that says an app update with a
+#                         new Rust shader port is needed (every game's shader library changes);
+#                       * same chain: cargo test --release --workspace --exclude ibuilder-glvk, scripts/gate-all.sh, scripts/build-host-next.sh device with HOST_TESTS=1 (engine-patches-next
+#                         is applied there), scripts/package-ipa.sh device, scripts/verify-ipa.sh;
+#                       * ALL green: a GitHub release with the IPA and its .sha256, apps.json (scripts/make-source.sh) and sidestore/engine-pin.env updated on a branch and a pull
+#                         request (main is protected: merging the PR is what publishes the update to the phones). Any red step: an issue with the failing step, no release.
+#
+# A release made with the job's GITHUB_TOKEN does not trigger release.yml (GitHub's rule against recursive runs): this workflow lists it in apps.json itself.
+# Actions are pinned by commit SHA as in ci.yml; no other third-party action is used (gh and git are on the runner).
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"   # Mondays 05:17 UTC
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if neither NX2Apple nor nxnative moved (re-check the pinned base)"
+        required: false
+        default: false
+        type: boolean
+      nx2apple_ref:
+        description: "NX2Apple commit or tag to try (default: its latest release)"
+        required: false
+        type: string
+
+concurrency:
+  group: engine-bump
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: new upstream?
+    if: vars.ENGINE_BUMP_ENABLED == 'true' && !github.event.repository.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      go: ${{ steps.cmp.outputs.go }}
+      nx2apple_ref: ${{ steps.cmp.outputs.nx2apple_ref }}
+      nx2apple_tag: ${{ steps.cmp.outputs.nx2apple_tag }}
+      nxnative_ref: ${{ steps.cmp.outputs.nxnative_ref }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FORCE: ${{ inputs.force }}
+      REF_INPUT: ${{ inputs.nx2apple_ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the upstreams with sidestore/engine-pin.env
+        id: cmp
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          . sidestore/engine-pin.env
+          if [ -n "${REF_INPUT:-}" ]; then
+            [[ "$REF_INPUT" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$ ]] || { echo "::error::nx2apple_ref '$REF_INPUT' is not acceptable"; exit 1; }
+            tag="$REF_INPUT"
+          else
+            tag="$(gh api repos/LNPANDY/NX2Apple/releases/latest --jq .tag_name)"
+          fi
+          nx2apple="$(gh api "repos/LNPANDY/NX2Apple/commits/$tag" --jq .sha)"
+          [[ "$nx2apple" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::cannot resolve NX2Apple $tag"; exit 1; }
+          if nn_tag="$(gh api repos/seedds/nxnative/releases/latest --jq .tag_name 2>/dev/null)"; then
+            nxnative="$(gh api "repos/seedds/nxnative/commits/$nn_tag" --jq .sha)"
+          else
+            nxnative="$(gh api repos/seedds/nxnative --jq .default_branch | xargs -I{} gh api repos/seedds/nxnative/commits/{} --jq .sha)"
+          fi
+          go=false; why=""
+          if [ "$nx2apple" != "$NX2APPLE_REF" ]; then go=true; why="NX2Apple moved: $NX2APPLE_REF -> $nx2apple ($tag)"; fi
+          if [ "$FORCE" = true ]; then go=true; why="${why:-forced}"; fi
+          case "$nxnative" in "$NXNATIVE_REF"*) ;; *) why="$why; nxnative is now $nxnative (pinned $NXNATIVE_REF; the NX2Apple pin decides what is built)";; esac
+          { echo "go=$go"; echo "nx2apple_ref=$nx2apple"; echo "nx2apple_tag=$tag"; echo "nxnative_ref=$nxnative"; } >> "$GITHUB_OUTPUT"
+          echo "go=$go: ${why:-nothing new}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  engine:
+    name: rebuild, gate, publish
+    needs: check
+    if: needs.check.outputs.go == 'true'
+    # A macOS runner that HAS the engine inputs (docs/RELEASE-PIPELINE.md): GitHub-hosted runners do not.
+    runs-on: [self-hosted, macOS, ARM64, ibuildernx-engine]
+    timeout-minutes: 240
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      BASE: ${{ github.event.repository.default_branch }}
+      NX2APPLE_REF: ${{ needs.check.outputs.nx2apple_ref }}
+      NX2APPLE_TAG: ${{ needs.check.outputs.nx2apple_tag }}
+      NXNATIVE_SEEN: ${{ needs.check.outputs.nxnative_ref }}
+      SOURCE_REPO: ${{ github.repository }}
+      # where the engine inputs live on the runner, and what goes into scripts/local.env (the secret wins when it is set)
+      LOCAL_ENV_PATH: ${{ vars.ENGINE_LOCAL_ENV_PATH }}
+      LOCAL_ENV_SECRET: ${{ secrets.ENGINE_LOCAL_ENV }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: true # the branch push below; this job is the only one with write access
+
+      - name: The engine inputs (scripts/local.env)
+        run: |
+          set -euo pipefail
+          if [ -n "${LOCAL_ENV_SECRET:-}" ]; then printf '%s\n' "$LOCAL_ENV_SECRET" > scripts/local.env
+          elif [ -n "${LOCAL_ENV_PATH:-}" ] && [ -f "$LOCAL_ENV_PATH" ]; then cp "$LOCAL_ENV_PATH" scripts/local.env
+          else echo "::error::no engine inputs: set the secret ENGINE_LOCAL_ENV (the text of scripts/local.env) or the variable ENGINE_LOCAL_ENV_PATH (a file on the runner); see docs/RELEASE-PIPELINE.md"; exit 1; fi
+          chmod 600 scripts/local.env
+          # shellcheck disable=SC1091
+          . sidestore/engine-pin.env
+          { echo "SHIPPED_CHAIN=$SHIPPED_CHAIN"; } >> "$GITHUB_ENV"
+
+      - name: Next engine base (make-next-base.sh) and shader chain id
+        id: base
+        run: |
+          set -euo pipefail
+          base="$(scripts/make-next-base.sh | tail -n 1)"
+          chain="$(grep -o 'DMSH_CHAIN "[0-9a-f]*"' "$base/dm/gfx/nvn/dmsh_chain.h" | cut -d'"' -f2)"
+          nxnative="$(cat target/engine-sync/nx2apple/.upstream-ref)"
+          { echo "base=$base"; echo "chain=$chain"; echo "nxnative=$nxnative"; } >> "$GITHUB_OUTPUT"
+          echo "NXPOCKET_ENGINE_BASE=$base" >> "$GITHUB_ENV"
+          if [ "$chain" = "$SHIPPED_CHAIN" ]; then echo "moved=false" >> "$GITHUB_OUTPUT"; else echo "moved=true" >> "$GITHUB_OUTPUT"; fi
+          echo "NX2Apple $NX2APPLE_TAG ($NX2APPLE_REF), nxnative $nxnative, chain $chain (shipped $SHIPPED_CHAIN)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Chain id moved - open an issue, publish nothing
+        if: steps.base.outputs.moved == 'true'
+        run: |
+          set -euo pipefail
+          title="Engine bump: the shader chain id moved ($SHIPPED_CHAIN -> ${{ steps.base.outputs.chain }}) at NX2Apple $NX2APPLE_TAG"
+          body="$(cat <<EOF
+          NX2Apple \`$NX2APPLE_TAG\` (\`$NX2APPLE_REF\`) pins nxnative \`${{ steps.base.outputs.nxnative }}\`. The engine base builds, but its shader chain id is \`${{ steps.base.outputs.chain }}\`, the shipped host has \`$SHIPPED_CHAIN\`.
+
+          Every game's shader library would have to be rebuilt and the Rust stage-3 port (crates/) brought to the new chain. **Nothing was built or published.** An app update with a new Rust shader port is needed first (docs/ENGINE-UPSTREAM-SYNC.md); then set SHIPPED_CHAIN in sidestore/engine-pin.env.
+
+          Run: $GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID
+          EOF
+          )"
+          existing="$(gh issue list --repo "$REPO" --state open --search "Engine bump: the shader chain id moved in:title" --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then gh issue comment "$existing" --repo "$REPO" --body "$body"; else gh issue create --repo "$REPO" --title "$title" --body "$body"; fi
+          echo "chain moved: issue opened or updated, no release." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: cargo test --release
+        id: cargo
+        if: steps.base.outputs.moved == 'false'
+        run: cargo test --release --workspace --exclude ibuilder-glvk   # ibuilder-glvk: the one known exclusion (scripts/gate-all.sh)
+
+      - name: scripts/gate-all.sh
+        id: gates
+        if: steps.base.outputs.moved == 'false'
+        run: scripts/gate-all.sh
+
+      - name: Engine host (build-host-next.sh device, HOST_TESTS=1)
+        id: host
+        if: steps.base.outputs.moved == 'false'
+        env:
+          HOST_TESTS: "1"
+          EXPECT_CHAIN: ${{ env.SHIPPED_CHAIN }}
+        run: scripts/build-host-next.sh device
+
+      - name: IPA (package-ipa.sh device) and verify-ipa.sh
+        id: ipa
+        if: steps.base.outputs.moved == 'false'
+        run: |
+          set -euo pipefail
+          scripts/package-ipa.sh device
+          # shellcheck disable=SC2012
+          ipa="$(ls -t dist/iBuilderNX-[0-9]*.ipa | head -n 1)"
+          scripts/verify-ipa.sh "$PWD/$ipa" device
+          mkdir -p dist/release; cp -f "$ipa" dist/release/
+          ( cd dist/release && shasum -a 256 "$(basename "$ipa")" > "$(basename "$ipa").sha256" )
+          echo "ipa=dist/release/$(basename "$ipa")" >> "$GITHUB_OUTPUT"
+
+      - name: Release, apps.json, pull request
+        id: publish
+        if: steps.base.outputs.moved == 'false' && steps.ipa.outcome == 'success'
+        run: |
+          set -euo pipefail
+          ipa="${{ steps.ipa.outputs.ipa }}"
+          version="$(unzip -p "$ipa" 'Payload/*.app/Info.plist' | plutil -extract CFBundleShortVersionString raw -)"
+          build="$(unzip -p "$ipa" 'Payload/*.app/Info.plist' | plutil -extract CFBundleVersion raw -)"
+          tag="v$version-$build"
+          branch="release/engine-bump-$tag"
+          notes="Moteur mis à jour : NX2Apple $NX2APPLE_TAG, nxnative ${{ steps.base.outputs.nxnative }}, chaîne de shaders inchangée ($SHIPPED_CHAIN). Tests, portes et vérification de l'IPA passés."
+          gh release create "$tag" "$ipa" "$ipa.sha256" --repo "$REPO" --target "$BASE" --title "iBuilderNX $version ($build)" --notes "$notes"
+          git switch --create "$branch"
+          scripts/make-source.sh "$ipa" --repo "$REPO" --tag "$tag" --notes "$notes"
+          scripts/make-source.sh --validate
+          sed -i '' -e "s/^NX2APPLE_REF=.*/NX2APPLE_REF=$NX2APPLE_REF/" -e "s/^NXNATIVE_REF=.*/NXNATIVE_REF=${{ steps.base.outputs.nxnative }}/" sidestore/engine-pin.env
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add apps.json sidestore/engine-pin.env
+          title="chore(release): list $tag in apps.json"
+          git commit --message "$title" --message "Made by .github/workflows/engine-bump.yml: engine NX2Apple $NX2APPLE_TAG, all gates green, same shader chain id."
+          git push --force origin "$branch"
+          gh pr create --repo "$REPO" --base "$BASE" --head "$branch" --title "$title" \
+            --body "Lists the release [$tag]($GITHUB_SERVER_URL/$REPO/releases/tag/$tag) in apps.json and moves the engine pin. Merging publishes the update. CI does not start by itself on a PR opened with the job token (see release.yml)." \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: A step was red - open an issue, no release
+        if: failure() && steps.base.outputs.moved != 'true'
+        run: |
+          set -euo pipefail
+          gh issue create --repo "$REPO" --title "Engine bump failed at NX2Apple $NX2APPLE_TAG" \
+            --body "A step of the engine bump failed (cargo test, gate-all, build-host-next, package-ipa / verify-ipa, or the publication). No update was listed in apps.json. Run: $GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID"

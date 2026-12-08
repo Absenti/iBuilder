@@ -25,6 +25,7 @@ pub mod stubs_games;
 // generated file, kept exactly as tools/gen_patch_tables.py writes it (rustfmt would reflow it, so a regeneration would not reproduce the committed text)
 #[rustfmt::skip]
 pub mod tables;
+pub mod turbo;
 pub mod windows;
 
 use std::fmt;

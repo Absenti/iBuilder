@@ -39,19 +39,39 @@ pub struct Reader {
 /// nxnative 033793f0 sync: bahs, mtarc, nxcx, rage-wad, redengine, sharc, telltale, vbf (new); ipk 2 (version 5 archives), ue3 2 (zero padding after the last chunk), zip 2 (Star Fox's
 /// chained-LZ4 members, refused before). The zstd reader now decodes every frame of a file (6aaf73ba): a file of several frames was cut after the first; it has no family of its own, and a
 /// game whose RomFS has such a file is split again only through another reason.
+/// nxnative 34a7b06 sync (SPLIT_REV 4, so every library is split again anyway: the pair tables changed for every game): dbx, forge, nsgz, shadercache-nx, vfs2, zxnb (new);
+/// cpk 2 (Unity files in its entries), cra 2 (member bounds), ue3 3 (wide chunks, control-first records, shared buffers), unity 2 (the 2017.2 layout), unreal-pak 3 (v8 paks).
+/// nxnative 2b67b381 sync (SPLIT_REV 5: main's generic scan changed for every game, Tomodachi Life's 0x28-byte records in raw_shaders, and the pixel cover reads an NVN2 SPH at its own place):
+/// bethesda, bl, datnx, pak2, ppkg, renderdragon, spelunky, vc (new); apf 2 (the 2b67b381 entry checks); bahs 2 (agl's .sharcfb skipped, big-endian SARC), redengine 2 (REDengine 4's NVN2 caches, any `.cache`), ue3 4 (compact
+/// records without a control section), unity 3 (four more known trees, other renderers' compute variants left out, Unity 5.5 kernel names), unreal-pak 4 (UTF-16 directory markers, a
+/// directory without any supplies neither source, standalone GLSLC outputs).
 pub const READERS: &[Reader] = &[
     Reader {
         name: "apf",
-        rev: 1,
+        rev: 2, // 2: entries may lie after the directory, a span read once, empty entries skipped only when both lengths are 0 (2b67b381)
         claims: &["#46505556"],
         tags: &[],
     },
     // agl BAHS files (5df3dbe8: a validated binary array drops stray descriptors); they ship in SARC / Yaz0 / zstd packs, whose kinds it claims
     Reader {
         name: "bahs",
-        rev: 1,
+        rev: 2, // 2: agl's .sharcfb (no control section) left out, big-endian SARC archives (2b67b381)
         claims: &["#42414853", "#53415243", "#59617a30", "#28b52ffd"],
         tags: &["#BAHS@"],
+    },
+    // Tactics Ogre: Reborn's scrambled Data/Shaders/Shader.dat, read with main's XOR tables (2b67b381)
+    Reader {
+        name: "bl",
+        rev: 1,
+        claims: &[],
+        tags: &["Shaders/Shader.dat#"],
+    },
+    // Jade Engine BPAK shader archives (100a5f2)
+    Reader {
+        name: "bpak",
+        rev: 1,
+        claims: &["#4250414b"],
+        tags: &["#BPAK@"],
     },
     Reader {
         name: "casc",
@@ -59,16 +79,23 @@ pub const READERS: &[Reader] = &[
         claims: &[".psv"],
         tags: &[],
     },
+    // Bethesda's Creation Engine BSA v105 archives: their .fxp shader packs (2b67b381)
+    Reader {
+        name: "bethesda",
+        rev: 1,
+        claims: &["#42534100"],
+        tags: &["#FXP@"],
+    },
     // CRI CPK archives (cpk.py), new in this port's nxnative sync
     Reader {
         name: "cpk",
-        rev: 1,
+        rev: 2, // 2: Unity bundles and serialized files in its entries (ca4ffed4)
         claims: &["#43504b20"],
         tags: &[],
     },
     Reader {
         name: "cra",
-        rev: 1,
+        rev: 2, // 2: member sizes and bounds checked before decoding (715a9403)
         claims: &["#4352412e", "#4e415243"],
         tags: &[],
     },
@@ -79,10 +106,31 @@ pub const READERS: &[Reader] = &[
         claims: &["#d4c3b2a1"],
         tags: &["#D3@"],
     },
+    // TT Games / Double Eleven .DATNX archives (datnx.py, 2b67b381): raw & LZHAM members
+    Reader {
+        name: "datnx",
+        rev: 2, // 2: LZHAM members decoded via ibuilder-lzham
+        claims: &[".datnx"],
+        tags: &[],
+    },
+    // DrinkBox's SHADERS containers (shaders.dat.nx, df20cc25)
+    Reader {
+        name: "dbx",
+        rev: 1,
+        claims: &["#53484144"],
+        tags: &["#SHDR#"],
+    },
+    // Bandai Namco DRP v4 archives (100a5f2)
+    Reader {
+        name: "drp",
+        rev: 1,
+        claims: &[".drp"],
+        tags: &[],
+    },
     // EA's BIG4 / EASF / chunk containers / NXSHADER (easf.rs, nxnative cb6eb28b): BIG4, EASF, NXSH(ADER), chun(kzip/zstd/lzma/kref)
     Reader {
         name: "ea",
-        rev: 1,
+        rev: 2, // 2: RefPack (2) and LZMA (5) blocks
         claims: &["#42494734", "#45415346", "#4e585348", "#6368756e"],
         tags: &["#NXSHADER"],
     },
@@ -92,10 +140,17 @@ pub const READERS: &[Reader] = &[
         claims: &[".pkg", ".pka", "#0dcff77f"],
         tags: &[],
     },
+    // Ubisoft's Anvil / Scimitar forges (forge.rs: 48781edc, c22289c0, 5e907fb8) and Anvil's loose ShaderDataNVN.bin
+    Reader {
+        name: "forge",
+        rev: 2, // 2: Oodle blocks
+        claims: &["#7363696d", ".forge", "#47505543"],
+        tags: &["#GPUCODEONLY@", "#SCIMITAR:"],
+    },
     // Frostbite's superbundle tables: every .toc starts with the toc magic (the .cas files they name are taken with them)
     Reader {
         name: "frostbite",
-        rev: 1,
+        rev: 2, // 2: Oodle Leviathan blocks (0x19)
         claims: &["#00d1ce01"],
         tags: &[],
     },
@@ -104,6 +159,48 @@ pub const READERS: &[Reader] = &[
         name: "generic",
         rev: 1,
         claims: &[],
+        tags: &[],
+    },
+    // Monster Boy .glslcobj paired graphics stages (100a5f2)
+    Reader {
+        name: "glslcobj",
+        rev: 1,
+        claims: &[".glslcobj"],
+        tags: &[],
+    },
+    // Halley asset packs (Wargroove, 100a5f2)
+    Reader {
+        name: "halley",
+        rev: 1,
+        claims: &["#48414c4c"],
+        tags: &[],
+    },
+    // Level-5 HBH1 / NXGL single-stage files (100a5f2)
+    Reader {
+        name: "hbh1",
+        rev: 1,
+        claims: &["#48424831"],
+        tags: &["#HBH1@"],
+    },
+    // Godot Switch HVP6 archives (.zfx LZO1X effects, 100a5f2)
+    Reader {
+        name: "hvp",
+        rev: 1,
+        claims: &[".hvp"],
+        tags: &["#HVP@"],
+    },
+    // id Tech 6/7 IDCL v12 archives (100a5f2)
+    Reader {
+        name: "idcl",
+        rev: 1,
+        claims: &["#4944434c"],
+        tags: &[],
+    },
+    // Alchemy IGA v13 archives (100a5f2)
+    Reader {
+        name: "iga",
+        rev: 1,
+        claims: &["#4947411a"],
         tags: &[],
     },
     Reader {
@@ -124,6 +221,20 @@ pub const READERS: &[Reader] = &[
         claims: &["#4b504b41"],
         tags: &[],
     },
+    // Team Ninja databin / patchbin tdpack streams (100a5f2)
+    Reader {
+        name: "ktgl-databin",
+        rev: 1,
+        claims: &[],
+        tags: &[],
+    },
+    // Liquid Engine (Frostpunk) .idx/.str/.dat archives (100a5f2)
+    Reader {
+        name: "liquid",
+        rev: 1,
+        claims: &[".idx"],
+        tags: &["#LIQUID@"],
+    },
     Reader {
         name: "lspk",
         rev: 1,
@@ -139,9 +250,23 @@ pub const READERS: &[Reader] = &[
     },
     Reader {
         name: "mvgl",
-        rev: 1,
+        rev: 2, // 2: <stem>_vp.shad / <stem>_fp.shad pairing and Media.Vision NXSH header kind (100a5f2)
         claims: &["#4d444231", ".mvgl", ".shad"],
         tags: &["#NXSH@"],
+    },
+    // Next Level Games .dict + .data / .patch archives (Luigi's Mansion 3, Mario Strikers: Battle League)
+    Reader {
+        name: "nlg",
+        rev: 1,
+        claims: &["#5824f3a9", ".dict"],
+        tags: &["#NLG"],
+    },
+    // Sega Fenrir's HSPK packages and NSGZ records (f90ba1de); the records are found in main too
+    Reader {
+        name: "nsgz",
+        rev: 1,
+        claims: &["#4853504b"],
+        tags: &["#NSGZ@"],
     },
     // NXCX texture archives searched in chunks (0ec204f5)
     Reader {
@@ -156,6 +281,20 @@ pub const READERS: &[Reader] = &[
         claims: &["#4e585344"],
         tags: &["#NXSD@"],
     },
+    // Super Evil Megacorp's PAK2 v1.1 archives: RSC0 resources holding whole GLSLC outputs (2b67b381)
+    Reader {
+        name: "pak2",
+        rev: 1,
+        claims: &["#50414b32"],
+        tags: &["#RSC0@"],
+    },
+    // Ryu Ga Gotoku PARC v2 archives and embedded SLLZ streams (100a5f2)
+    Reader {
+        name: "parc",
+        rev: 1,
+        claims: &["#50415243"],
+        tags: &["#SLLZ@"],
+    },
     Reader {
         name: "pdat",
         rev: 1,
@@ -164,9 +303,16 @@ pub const READERS: &[Reader] = &[
     },
     Reader {
         name: "phyre",
-        rev: 2,
-        claims: &["#52594850", ".phyre"],
+        rev: 3, // 3: MGS4 VPAK\x03\x00\x01\x00 routed to phyre_shaders (100a5f2)
+        claims: &["#52594850", "#5650414b", ".phyre"],
         tags: &["#PHYRE@"],
+    },
+    // Kylotonn's PPKG v2 packages: their .PFX effects (2b67b381)
+    Reader {
+        name: "ppkg",
+        rev: 1,
+        claims: &["#504b5047"],
+        tags: &["#PFX@"],
     },
     // RAGE WAD v1 out.wad.nx, VFP GLSLC arrays (19c5379d)
     Reader {
@@ -178,15 +324,36 @@ pub const READERS: &[Reader] = &[
     // REDengine 3 RDHS material caches and FZLC static caches (a4c82979)
     Reader {
         name: "redengine",
-        rev: 1,
+        rev: 3, // 2: REDengine 4 NVN2 caches (2b67b381); 3: REDengine 3 Switch 2 RDHS v5 caches + HCXT/POTATO70/CC3W/CS3W/CSPW skips (100a5f2)
         claims: &["#465a4c43", ".cache"],
+        tags: &["#RDHS5@"],
+    },
+    // RenderDragon's bgfx v5 material files with NVN payloads (2b67b381)
+    Reader {
+        name: "renderdragon",
+        rev: 1,
+        claims: &["#1ada110a"],
         tags: &[],
     },
     Reader {
         name: "rpf6",
-        rev: 1,
+        rev: 2, // 2: Ounce Switch 2 key_from_immediates + NVN2 rgxd (100a5f2)
         claims: &["#52504636"],
         tags: &[],
+    },
+    // Saber Interactive Switch shader caches inside ZIPs (100a5f2)
+    Reader {
+        name: "saber",
+        rev: 1,
+        claims: &[],
+        tags: &["#SDC@"],
+    },
+    // Blind Squirrel's shadercache.nx (BioShock Remastered, BioShock 2 Remastered; bd3fc779): no magic, zlib blocks
+    Reader {
+        name: "shadercache-nx",
+        rev: 1,
+        claims: &[".nx"],
+        tags: &["#NXBLK@"],
     },
     // GIANTS SHARC v11, raw LZMA1 members (f3950c50)
     Reader {
@@ -204,9 +371,16 @@ pub const READERS: &[Reader] = &[
     },
     Reader {
         name: "snowdrop",
-        rev: 2,
+        rev: 3, // 3: SDF v23 BERG\x17 raw LZ4 cache blocks (100a5f2)
         claims: &["#42455247"],
         tags: &["#SNOWDROP@"],
+    },
+    // Spelunky 2's ChaCha-hashed archive embedded in main (spelunky_assets.py, 2b67b381)
+    Reader {
+        name: "spelunky",
+        rev: 1,
+        claims: &[],
+        tags: &["#spel2:/Data/ShadersNX/"],
     },
     // Telltale .ttarch2 ZCTT / NCTT archives (c714bb92)
     Reader {
@@ -215,10 +389,17 @@ pub const READERS: &[Reader] = &[
         claims: &["#5a435454", "#4e435454"],
         tags: &["#TTFX@"],
     },
+    // Foundation Engine Tiger archives (.000.tiger, 100a5f2)
+    Reader {
+        name: "tiger",
+        rev: 1,
+        claims: &[".tiger"],
+        tags: &["#TIGER@"],
+    },
     // Game Freak's Trinity packs (trinity.rs): data.trpfs ('ONEPACK') and its descriptor data.trpfd
     Reader {
         name: "trinity",
-        rev: 1,
+        rev: 2, // 2: Oodle Mermaid entries
         claims: &["#4f4e4550", ".trpfs", ".trpfd"],
         tags: &[".trpfs#"],
     },
@@ -226,25 +407,25 @@ pub const READERS: &[Reader] = &[
     // every library with any unknown .dat again)
     Reader {
         name: "ttdat",
-        rev: 1,
+        rev: 3, // 2: OODL chunks; 3: layout -11 and RFPK compression (100a5f2)
         claims: &[],
         tags: &[],
     },
     Reader {
         name: "ue3",
-        rev: 2,
+        rev: 6, // 3..5: wide/compact/Oodle; 6: wrapped .xxx/.upk, compact v2, 727/78 LZ4 + DNBC (100a5f2)
         claims: &["#424d5347", "#c1832a9e"],
         tags: &["#UE3@"],
     },
     Reader {
         name: "unity",
-        rev: 1,
+        rev: 3, // 2: the Unity 2017.2 Shader layout (de4ca24d); 3: 2020.1 / 5.5 compute / 5.6 trees, compute variants of other renderers left out (2b67b381)
         claims: &["#556e6974"],
         tags: &[],
     },
     Reader {
         name: "unreal-pak",
-        rev: 2,
+        rev: 6, // 5: Oodle / LZ5; 6: v5/v6 + compact v6, deleted entries, encrypted IoStore key_guid, Oodle {u64,u32} framing (100a5f2)
         claims: &[".pak", ".ushaderbytecode", ".utoc", ".ucas"],
         tags: &["#UE"],
     },
@@ -255,10 +436,38 @@ pub const READERS: &[Reader] = &[
         claims: &["#5352594b"],
         tags: &[],
     },
+    // Visual Concepts' numbered ZIP stores beside a `0A` index, and the same entries in main (visual_concepts.py, 2b67b381)
+    Reader {
+        name: "vc",
+        rev: 2, // 2: Oodle legacy LZNA (method 27)
+        claims: &["#bfb300aa"],
+        tags: &["#VC@"],
+    },
+    // Cornfox & Bros.' VFS2 archives (ba82ccb9)
+    Reader {
+        name: "vfs2",
+        rev: 1,
+        claims: &["#56465332"],
+        tags: &[],
+    },
+    // Level-5 VFS3 archives (100a5f2)
+    Reader {
+        name: "vfs3",
+        rev: 1,
+        claims: &["#56465333"],
+        tags: &[],
+    },
     Reader {
         name: "zip",
-        rev: 2,
+        rev: 4, // 3: ZIP64, BZip2 (12), LZMA (14); 4: Saber padded stored members & .sdc caches (100a5f2)
         claims: &["#504b0304", "#565a4950"],
+        tags: &[],
+    },
+    // Tribute Games' raw-DEFLATE XNB (.zxnb) effects with MonoGame MGFX version 10 (3bcf8213, 551228c9)
+    Reader {
+        name: "zxnb",
+        rev: 2, // 2: XNB LZX (ContentCompressedLzx)
+        claims: &[".zxnb"],
         tags: &[],
     },
 ];
@@ -418,8 +627,55 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
         out.push("smash-arc");
     } else if h(0, 8) == crate::trinity::MAGIC.as_slice() || lower.ends_with(".trpfd") {
         out.push("trinity");
+    } else if lower.ends_with(".drp") {
+        out.push("drp");
+    } else if lower.ends_with(".glslcobj") {
+        out.push("glslcobj");
+    } else if lower.ends_with(".tiger") {
+        out.push("tiger");
+    } else if h(0, 8) == crate::iga::MAGIC {
+        out.push("iga");
+    } else if h4 == b"PARC" && crate::parc::archive_endian(h(0, 12)).is_some() {
+        out.push("parc");
+    } else if h(0, 16) == crate::bpak::BPAK_SHADER {
+        out.push("bpak");
+    } else if h(0, 8) == crate::halley_pack::MAGIC {
+        out.push("halley");
+    } else if h(0, 8) == crate::idcl::MAGIC {
+        out.push("idcl");
+    } else if lower.ends_with(".idx") && h(0, 3) == crate::liquid::MAGIC {
+        out.push("liquid");
+    } else if lower.ends_with(".hvp") && h(0, 8) == crate::hvp::HVP6 {
+        out.push("hvp");
+    } else if h(0, 12) == crate::vfs3::HEADER {
+        out.push("vfs3");
+    } else if h4 == crate::nvn::HBH1 {
+        out.push("hbh1");
+    } else if h(0, 16) == crate::ktgl::KTGL_DATABIN
+        && matches!(lower.rsplit('/').next(), Some("databin" | "patchbin"))
+    {
+        out.push("ktgl-databin");
     } else if h4 == crate::nxsd::MAGIC {
         out.push("nxsd");
+    } else if h4 == crate::nlg::NLG_MAGIC {
+        out.push("nlg");
+    } else if h(0, 9) == crate::forge::MAGIC || h(0, 12) == crate::forge::ANVIL_CODE {
+        out.push("forge");
+    } else if h4 == crate::vfs2::MAGIC {
+        out.push("vfs2");
+    } else if h(0, 8) == crate::dbx::MAGIC {
+        out.push("dbx");
+    } else if h4 == b"HSPK" {
+        out.push("nsgz");
+    } else if lower.ends_with(".zxnb") {
+        out.push("zxnb");
+    } else if lower.ends_with(".nx")
+        && crate::archive::shadercache_nx_framing_by(len, &mut |o, n| {
+            src.read(o, n).unwrap_or_default()
+        })
+        .is_some()
+    {
+        out.push("shadercache-nx");
     } else if h4 == [0x50, 0xec, 0x12, 0xba] {
         out.push("ipk");
     } else if h4 == crate::apf::MAGIC {
@@ -429,13 +685,28 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
     } else if h4 == crate::sharc::MAGIC {
         out.push("sharc");
     } else if h4 == crate::redengine::FZLC
-        || (len >= 16
-            && (h(8, 9) == [1] || lower.ends_with("shadernx.cache"))
-            && src
-                .read(len - 8, 4)
-                .is_ok_and(|t| t == crate::redengine::RDHS))
+        || !matches!(
+            crate::redengine::cache_kind(src, h(0, 16), rel),
+            Ok(crate::redengine::CacheKind::No)
+        )
+        || (lower.ends_with(".archive") && h(0, 8) == b"RDAR\x0c\0\0\0")
+        || (lower.ends_with(".bundle") && h(0, 8) == b"POTATO70")
+        || (lower.ends_with(".cache") && matches!(h4, b"CC3W" | b"CS3W"))
+        || (lower.ends_with(".w3speech") && h4 == b"CSPW")
     {
         out.push("redengine");
+    } else if h(0, 8) == crate::bethesda::BSA105 {
+        out.push("bethesda");
+    } else if h(0, 8) == crate::ppkg::PPKG2 {
+        out.push("ppkg");
+    } else if h4 == crate::pak2::PAK2 {
+        out.push("pak2");
+    } else if h(0, 8) == crate::renderdragon::RENDERDRAGON_MATERIAL {
+        out.push("renderdragon");
+    } else if lower.rsplit('/').next() == Some("0a") && h4 == crate::vc::INDEX {
+        out.push("vc");
+    } else if lower.ends_with("data/shaders/shader.dat") {
+        out.push("bl");
     } else if h4 == crate::rage_wad::MAGIC
         && lower.rsplit('/').next() == Some(crate::rage_wad::NAME)
     {
@@ -484,7 +755,10 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
         out.push("phyre"); // Unravel TWO's KIT shards hold Phyre effects
     } else if h4 == b"PK\x03\x04" || h4 == b"VZIP" {
         out.push("zip");
-    } else if h4 == b"RYHP" || h(8, 12) == crate::ctl::GFX_MAGIC.as_slice() {
+    } else if h4 == b"RYHP"
+        || h(0, 8) == b"VPAK\x03\x00\x01\x00"
+        || h(8, 12) == crate::ctl::GFX_MAGIC.as_slice()
+    {
         out.push("phyre");
     } else if h(0, 8) == b"UnityFS\0"
         || (h(8, 11) == [0, 0, 0] && crate::unity::is_serialized(h(0, 48), len))
@@ -499,6 +773,9 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
     // a TT Games DAT is found by the index its first word points at (`ttdat.index_header`: one it recognises and cannot read is still taken by its reader)
     if lower.ends_with(".dat") && !matches!(crate::ttdat::index_header(src), Ok(None)) {
         out.push("ttdat");
+    }
+    if lower.ends_with(".datnx") && !matches!(crate::datnx::entries(rel, src), Ok(None)) {
+        out.push("datnx");
     }
     if out.is_empty() {
         Err((ext_of(rel), hex(h4)))
@@ -605,7 +882,7 @@ mod tests {
         r.add_unknown("", "00000000");
         assert_eq!(r.unknown_text(), "#00000000 .bin#*");
         assert!(r.text().starts_with(
-            "revs\tapf=1 bahs=1 casc=1 cpk=1 cra=1 d3cpk=1 ea=1 falcom=1 frostbite=1 generic=1 ipk=2 kit=1 kpka=1 lspk=1 mtarc=1 mvgl=1 nxcx=1 nxsd=1 pdat=1 phyre=2 rage-wad=1 redengine=1 rpf6=1 sharc=1 smash-arc=1 snowdrop=2 telltale=1 trinity=1 ttdat=1 ue3=2 unity=1 unreal-pak=2 vbf=1 zip=2"
+            "revs\tapf=2 bahs=2 bethesda=1 bl=1 bpak=1 casc=1 cpk=2 cra=2 d3cpk=1 datnx=2 dbx=1 drp=1 ea=2 falcom=1 forge=2 frostbite=2 generic=1 glslcobj=1 halley=1 hbh1=1 hvp=1 idcl=1 iga=1 ipk=2 kit=1 kpka=1 ktgl-databin=1 liquid=1 lspk=1 mtarc=1 mvgl=2 nlg=1 nsgz=1 nxcx=1 nxsd=1 pak2=1 parc=1 pdat=1 phyre=3 ppkg=1 rage-wad=1 redengine=3 renderdragon=1 rpf6=2 saber=1 shadercache-nx=1 sharc=1 smash-arc=1 snowdrop=3 spelunky=1 telltale=1 tiger=1 trinity=2 ttdat=3 ue3=6 unity=3 unreal-pak=6 vbf=1 vc=2 vfs2=1 vfs3=1 zip=4 zxnb=2"
         ));
         assert_eq!(ext_of("Data/x.Fx.PHYRE"), ".phyre");
         assert_eq!(ext_of("Data/.hidden"), "");

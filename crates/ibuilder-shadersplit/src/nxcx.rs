@@ -29,15 +29,20 @@ pub fn nxcx_shaders(src: &dyn Source, label: &str) -> Res<Option<Vec<Shader>>> {
     m5.push(5);
     let mut m8 = MGFX.to_vec();
     m8.push(8);
+    // MGFX version 10 (3bcf8213) and Fenrir's NSGZ records (f90ba1de) send the file to the loose-file reader too
+    let mut m10 = MGFX.to_vec();
+    m10.push(10);
     let sumo = sumo_nx();
-    let other: [&[u8]; 7] = [
+    let other: [&[u8]; 9] = [
         b"BNSH\0\0\0\0",
         b"SLCT\x03\x10\0\0",
         &m5,
         &m8,
+        &m10,
         NEEDLE,
         &sumo,
         NVNSH,
+        crate::nsgz::NSGZ,
     ];
     let finders: Vec<memchr::memmem::Finder<'_>> =
         other.iter().map(memchr::memmem::Finder::new).collect();

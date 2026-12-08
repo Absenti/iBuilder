@@ -216,19 +216,20 @@ fn plt_stubs(img: &[u8], text_end: i64, name: &str) -> BTreeSet<i64> {
     inner(img, text_end, name).unwrap_or_default()
 }
 
-/// (gate site, size register, the instruction to make `mov x1, xS` or None, reason)
-pub type Region = (Option<i64>, Option<u32>, Option<i64>, String);
+/// (gate site, size register, the instruction to make `mov x1, xS` or None, reservation bl offset, reason)
+pub type Region = (Option<i64>, Option<u32>, Option<i64>, Option<i64>, String);
 
 /// One candidate: (gate site, size register, store, a count, a size).
 type RegionHit = (i64, i64, i64, u32, Option<i64>);
 
 pub fn find_region(img: &[u8], text_end: i64, ro_off: i64, data_off: i64) -> Region {
     if find(img, OPTION, ro_off, data_off).is_none() {
-        return (None, None, None, "no engine region option".into());
+        return (None, None, None, None, "no engine region option".into());
     }
     let syms = defined(img);
     let Some(&sym) = syms.get("nninitStartup") else {
         return (
+            None,
             None,
             None,
             None,
@@ -238,6 +239,7 @@ pub fn find_region(img: &[u8], text_end: i64, ro_off: i64, data_off: i64) -> Reg
     let stubs = plt_stubs(img, text_end, ALLOCATE);
     if stubs.is_empty() {
         return (
+            None,
             None,
             None,
             None,
@@ -306,6 +308,7 @@ pub fn find_region(img: &[u8], text_end: i64, ro_off: i64, data_off: i64) -> Reg
             None,
             None,
             None,
+            None,
             format!(
                 "[RED] Unreal's engine region: {} reservations in nninitStartup ({}){extra}",
                 found.len(),
@@ -320,5 +323,5 @@ pub fn find_region(img: &[u8], text_end: i64, ro_off: i64, data_off: i64) -> Reg
     if let Some(x) = x1_mov {
         msg.push_str(&format!(", x1 set from it at {x:#x}"));
     }
-    (Some(off), Some(s), x1_mov, msg)
+    (Some(off), Some(s), x1_mov, Some(call), msg)
 }

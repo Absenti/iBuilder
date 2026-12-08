@@ -1,0 +1,674 @@
+# engine-patches-next only: host/ldn + host/lan: resolve LocalCommunicationId from control.nacp (+0x30B0) and pair discovery peers sharing an LCID (backport of nxnative 64e919d5 + f0c66cb1).
+#
+# Upstream: seedds/nxnative 64e919d5 (#3807) + f0c66cb1 (#3815), MIT.
+#
+# WHY: Cross-version Horizon titles (e.g. Pokemon Scarlet and Violet) have different title_id/program_id values but share
+# LocalCommunicationId[0] in control.nacp (+0x30B0). Without this backport, nn::ldn AutoLocalCommunicationId fell back directly
+# to each game's own program_id, and Bonjour HTTP discovery (lan_discovery.m) paired only identical nxtitle values — blocking
+# cross-version LAN/LDN discovery on iOS (where unentitled SO_BROADCAST is refused).
+# TITLE_ID vs PROGRAM_ID (settled):
+#   - Bonjour nxtitle & HTTP JSON "title" stay title_id (dm_profile()->id, fallback DM_GAME_ID, from 0576): identifies the app.
+#   - nn::ldn AutoLocalCommunicationId (hle_ldn.c) and Bonjour nxlcid[0] fallback (lan_discovery.m) read control.nacp +0x30B0
+#     (LocalCommunicationId[0..7]), falling back to program_id (dm_profile()->program_id, fallback DM_GAME_PROGRAM_ID, from 0579)
+#     when control.nacp is absent, short, or entry [0] is 0 / UINT64_MAX.
+#   - session_stop() also clears cached g_instance / g_title / g_lcid so a second game in the same iOS process reloads its own identity.
+# WHAT IT CHANGES: dm/host/dm_lan_peers.h, dm/host/hle_ldn.c, dm/host/lan_discovery.m, dm/host/tests/Makefile,
+# dm/host/tests/t_ldn.c, dm/host/tests/t_lan_discovery.m. Chain identity unchanged.
+#
+diff --git a/dm/host/dm_lan_peers.h b/dm/host/dm_lan_peers.h
+index fc06a37..8bcc8b4 100644
+--- a/dm/host/dm_lan_peers.h
++++ b/dm/host/dm_lan_peers.h
+@@ -15,13 +15,17 @@
+ //   HTTP discovery on Wi-Fi (lan_discovery.m). Every game process with LAN on serves GET DM_LAN_HTTP_PATH, which
+ //   answers this protocol's capabilities as JSON, and advertises it as DM_LAN_SERVICE (_http._tcp, local.) with TXT
+ //   nxproto, nxver, nxid (a random 16-hex-digit ID for the process), nxtitle (the title ID the host was built for,
+-//   DM_GAME_ID, which the app's DMTitleID repeats; so a bare dmhost on the Mac has it too) and path. Without a title
+-//   ID the game neither advertises nor browses. It browses the same type. A service is contacted only when its TXT
+-//   names this protocol and version, exactly this title, an ID its service name carries, and not this process.
++//   DM_GAME_ID, which the app's DMTitleID repeats; so a bare dmhost on the Mac has it too), nxlcid (the
++//   LocalCommunicationIds nn::ldn can use: those of the game's control data but 0 and -1, each once, the first replaced
++//   by the program ID when it is 0 or there is no control data, as hle_ldn.c resolves AutoLocalCommunicationId; 16
++//   uppercase hex digits each, comma separated) and path. Without a title ID the game neither advertises nor browses. It browses the same type. A service is
++//   contacted only when its TXT names this protocol and version, this title or another whose nxlcid lists an ID this
++//   game's control data lists (on Horizon two games meet over nn::ldn only on a LocalCommunicationId both list), an
++//   ID its service name carries, and not this process.
+ //   DNS-SD then resolves the service on the Wi-Fi interface, checks its current TXT again, and looks up its IPv4
+ //   address there; only an address on the Wi-Fi subnet that is not this device's goes on to TCP, as that numeric
+ //   endpoint on that interface. Its address enters the list only after its HTTP/1.1 answer (200, JSON, Content-Length
+-//   or close) repeats the protocol, version, ID and title. The listener, the browser and every HTTP connection are
++//   or close) repeats the protocol, version, ID and the TXT's title. The listener, the browser and every HTTP connection are
+ //   bound to the Wi-Fi interface (no Ethernet, no peer-to-peer links, no USB networking). A peer leaves the list when
+ //   its service's last registration goes away, or after LAN_FAILS rechecks in a row fail (its record is then
+ //   reconfirmed, which flushes a game that left without a goodbye). At most 2 * DM_LAN_PEER_CAP matching services
+@@ -48,7 +52,7 @@
+ //
+ // Log lines (stderr), each once per change: "lan: discovery http" (the game process starts discovery);
+ // "lan: explicit peers N[: a.b.c.d ...]"; "lan: on-link IFACE A.B.C.D/PREFIX wifi" (the interface discovery uses);
+-// "lan: http peer A.B.C.D instance=ID iface=IFACE" (after a validated answer); "lan: http removed A.B.C.D reason=R"
++// "lan: http peer A.B.C.D instance=ID title=TITLE iface=IFACE" (after a validated answer); "lan: http removed A.B.C.D reason=R"
+ // (gone: last registration lost; txt: its TXT stopped matching; resolve / off-subnet / unreachable / timeout / invalid /
+ // oversized / access: rechecks failed; interface: Wi-Fi changed); "lan: http discovery refused (not authorized)";
+ // "lan: local network access allowed" (the probe saw the grant).
+diff --git a/dm/host/hle_ldn.c b/dm/host/hle_ldn.c
+index 784f211..914f800 100644
+--- a/dm/host/hle_ldn.c
++++ b/dm/host/hle_ldn.c
+@@ -239,9 +239,18 @@ static int ldn_peer_allowed(const ldn_ctx *ctx, uint32_t ip_n) {
+     return dm_net_lan_peer_interface(ip_n) != 0;
+ }
+ 
++// ApplicationControlProperty::LocalCommunicationId[0] (control.nacp +0x30B0, little-endian u64):
++// Horizon resolves nn::ldn AutoLocalCommunicationId (-1) to this entry so cross-version titles
++// advertise and filter on their shared ID; falls back to the runtime profile's program_id (0579),
++// then DM_GAME_PROGRAM_ID when absent, zero, or -1.
++enum { NACP_LOCAL_COMM_ID = 0x30b0 };
++
+ static uint64_t ldn_resolve_lcid(const ldn_ctx *ctx, uint64_t lcid) {
+     if (lcid != UINT64_MAX) return lcid;
+     if (ctx->test_default_lcid) return ctx->test_default_lcid;
++    uint64_t nacp_lcid = 0;
++    if (dm_control_read(NACP_LOCAL_COMM_ID, &nacp_lcid, sizeof nacp_lcid, NULL, 0) == 0 && nacp_lcid && nacp_lcid != UINT64_MAX)
++        return nacp_lcid;
+     uint64_t pid = dm_profile()->program_id;
+     return pid ? pid : DM_GAME_PROGRAM_ID;
+ }
+diff --git a/dm/host/lan_discovery.m b/dm/host/lan_discovery.m
+index 47efce2..3436242 100644
+--- a/dm/host/lan_discovery.m
++++ b/dm/host/lan_discovery.m
+@@ -8,7 +8,8 @@
+ #include "dm_lan_peers.h"
+ #if __has_include("game_profile.h")
+ #include "game_profile.h"   // the game host has a profile (DM_GAME_ID); the separate Mac launcher does not
+-#include "hle_profile.h"    // and links hle_profile.c: the runtime profile's title ID (ensure_instance)
++#include "hle_profile.h"    // and links hle_profile.c: the runtime profile's title ID and program ID (ensure_instance)
++#include "hle.h"            // dm_control_read: the game's control data
+ #endif
+ #include <stdio.h>
+ #include <arpa/inet.h>
+@@ -32,6 +33,8 @@
+     LAN_RETRY_MS = 5000,                 // a failed validation waits this long times its failures in a row (at most 6)
+     LAN_RECHECK_MS = 15000,              // a validated peer is asked again after this long; replays are this far apart
+     LAN_FAILS = 2,                       // rechecks in a row that fail before a validated peer leaves the roster
++    LAN_LCID_MAX = 8,                    // nn::ns::ApplicationControlProperty's u64 LocalCommunicationId[8]
++    LAN_NACP_LCID = 0x30b0,              // ... at this offset of control.nacp
+ };
+ 
+ typedef struct { uint32_t index, addr, mask; int wifi; } lan_if;
+@@ -44,6 +47,7 @@
+ typedef struct {
+     char name[64];      // Bonjour service name, the key; empty when unused
+     char id[17];        // TXT nxid, which the resolve and the HTTP answer must repeat
++    char title[17];     // TXT nxtitle, which they must repeat too: this game's, or another's that shares a LocalCommunicationId
+     uint32_t addr;      // validated address in network order; 0 until the service answered
+     uint16_t port;      // resolved port in network order
+     int busy, fails, reconfirmed;
+@@ -57,6 +61,9 @@
+ static const void *g_queue_key = &g_queue_key;
+ static int g_running, g_advertise;
+ static char g_instance[64], g_id[24], g_title[24];
++static uint64_t g_lcid[LAN_LCID_MAX];           // this game's LocalCommunicationIds, each once
++static int g_nlcid;
++static char g_lcid_text[LAN_LCID_MAX * 17];     // TXT nxlcid: the same, 16 uppercase hex digits each, comma separated
+ // The socket path reads this snapshot without dispatching onto the discovery queue for each packet.
+ static pthread_mutex_t g_route_lock = PTHREAD_MUTEX_INITIALIZER;
+ static lan_routes g_routes;
+@@ -171,21 +178,43 @@ static void republish(void) {
+     }
+ }
+ 
+-// The instance name and TXT: a random ID for this process, and the title ID of the game that runs: the runtime profile's
+-// (dm_profile()->id, which DM_PROFILE sets; a generic host built for every game, as the iOS app's, is compiled with
+-// DM_GAME_ID 0000000000000000 and would otherwise put every game in one room, or none), else the one the host was built
+-// for (DM_GAME_ID, the base game's, which the app's DMTitleID repeats; a bare dmhost on the Mac has no bundle). An ID of
+-// zeros is no title. Peers of another game, or another protocol version, are not this room. The Mac launcher has no
+-// profile: it only asks for access.
++// The LocalCommunicationIds of the game's control data that name a network, each once, in their order: not 0 (an unused
++// entry) and not -1 (AutoLocalCommunicationId, which stands for the first entry).
++static void lcid_set(const uint64_t *ids, int n) {
++    g_nlcid = 0;
++    g_lcid_text[0] = 0;
++    for (int i = 0; i < n && g_nlcid < LAN_LCID_MAX; i++) {
++        int seen = !ids[i] || ids[i] == UINT64_MAX;
++        for (int j = 0; j < g_nlcid && !seen; j++) seen = g_lcid[j] == ids[i];
++        if (seen) continue;
++        size_t len = strlen(g_lcid_text);
++        snprintf(g_lcid_text + len, sizeof g_lcid_text - len, "%s%016llX", g_nlcid ? "," : "", (unsigned long long)ids[i]);
++        g_lcid[g_nlcid++] = ids[i];
++    }
++}
++
++// The instance name and TXT: a random ID for this process, the title ID of the game that runs (dm_profile()->id, else
++// DM_GAME_ID; an all-zero title is no title), and the LocalCommunicationIds this game's nn::ldn can use: those of its
++// control data (+0x30B0), the first replaced by the running program ID (dm_profile()->program_id, else DM_GAME_PROGRAM_ID)
++// when it is 0, -1, or there is no control data, matching hle_ldn.c's AutoLocalCommunicationId resolution. Peers of another
++// protocol version are not this room, nor those of another game unless the two share a LocalCommunicationId (lcid_shared).
++// The Mac launcher has no profile: it only asks for access.
+ static void ensure_instance(void) {
+     if (g_instance[0]) return;
+     snprintf(g_id, sizeof g_id, "%08x%08x", arc4random(), arc4random());
+     snprintf(g_instance, sizeof g_instance, "nxnative-%s", g_id);
++    uint64_t ids[LAN_LCID_MAX] = { 0 };
+ #ifdef DM_GAME_ID
+     snprintf(g_title, sizeof g_title, "%s", DM_GAME_ID);
+-    const char *pid = dm_profile()->id;
+-    if (pid[0] && strspn(pid, "0") != strlen(pid)) snprintf(g_title, sizeof g_title, "%s", pid);
++    const char *tid = dm_profile()->id;
++    if (tid[0] && strspn(tid, "0") != strlen(tid)) snprintf(g_title, sizeof g_title, "%s", tid);
++    if (dm_control_read(LAN_NACP_LCID, ids, sizeof ids, NULL, 0)) memset(ids, 0, sizeof ids);
++    if (!ids[0] || ids[0] == UINT64_MAX) {
++        uint64_t pid = dm_profile()->program_id;
++        ids[0] = pid ? pid : DM_GAME_PROGRAM_ID;
++    }
+ #endif
++    lcid_set(ids, LAN_LCID_MAX);
+     if (strspn(g_title, "0") == strlen(g_title)) g_title[0] = 0;
+     if (strlen(g_title) != 16 || strspn(g_title, "0123456789abcdefABCDEF") != 16) g_title[0] = 0;
+     for (char *p = g_title; *p; p++) if (*p >= 'a' && *p <= 'f') *p -= 'a' - 'A';
+@@ -228,8 +257,8 @@ static void svc_publish(lan_svc *k, uint32_t addr, const char *why) {
+     if (k->addr == addr) return;
+     char ip[INET_ADDRSTRLEN];
+     if (addr) {
+-        fprintf(stderr, "lan: http peer %s instance=%s iface=%s%s\n", ip_text(addr, ip),
+-                k->id, g_wifi_name, k->addr ? " (address changed)" : "");
++        fprintf(stderr, "lan: http peer %s instance=%s title=%s iface=%s%s\n", ip_text(addr, ip),
++                k->id, k->title, g_wifi_name, k->addr ? " (address changed)" : "");
+     } else if (why) {
+         fprintf(stderr, "lan: http removed %s reason=%s\n", ip_text(k->addr, ip), why);
+     }
+@@ -383,8 +412,9 @@ static void serve(nw_connection_t c) {
+ }
+ 
+ // ---------------------------------------------------------------- HTTP: validating a discovered service
+-// TXT before any connection: only this protocol and version, this game, a well-formed ID that the service name
+-// carries, and not this process. Anything else on _http._tcp (printers, cameras, other apps) is never contacted.
++// TXT before any connection: only this protocol and version, this game or one that shares a LocalCommunicationId with it,
++// a well-formed ID that the service name carries, and not this process. Anything else on _http._tcp (printers, cameras,
++// other apps) is never contacted.
+ static int txt_value(nw_txt_record_t txt, const char *key, char *out, size_t n) {
+     __block int found = 0;
+     out[0] = 0;
+@@ -399,13 +429,30 @@ static int txt_value(nw_txt_record_t txt, const char *key, char *out, size_t n)
+     });
+     return found;
+ }
+-static int txt_match(nw_txt_record_t txt, const char *name, char *id_out) {
++// On Horizon a game's nn::ldn networks and scans name a LocalCommunicationId of its control data
++// (AutoLocalCommunicationId the first, hle_ldn.c), so two games meet only on an ID both list, as Pokemon Scarlet and
++// Violet are reported to (#3807). A peer's nxlcid that is not 1 to LAN_LCID_MAX IDs of 16 uppercase hex digits shares
++// nothing.
++static int lcid_shared(nw_txt_record_t txt) {
++    char list[LAN_LCID_MAX * 17];
++    if (!g_nlcid || !txt_value(txt, "nxlcid", list, sizeof list)) return 0;
++    int shared = 0;
++    for (const char *p = list;; p += 17) {
++        if (strspn(p, "0123456789ABCDEF") != 16 || (p[16] && p[16] != ',')) return 0;
++        uint64_t v = strtoull(p, NULL, 16);
++        for (int j = 0; j < g_nlcid; j++) shared |= g_lcid[j] == v;
++        if (!p[16]) return shared;
++    }
++}
++static int txt_match(nw_txt_record_t txt, const char *name, char *id_out, char *title_out) {
+     char proto[32], ver[8], want_ver[8], id[17], title[24], path[64];
+     if (!txt || !txt_value(txt, "nxproto", proto, sizeof proto) || strcmp(proto, DM_LAN_PROTO)) return 0;
+     snprintf(want_ver, sizeof want_ver, "%d", DM_LAN_VERSION);
+     if (!txt_value(txt, "nxver", ver, sizeof ver) || strcmp(ver, want_ver)) return 0;
+     if (!txt_value(txt, "nxid", id, sizeof id) || strlen(id) != 16 || strspn(id, "0123456789abcdef") != 16) return 0;
+-    if (!g_title[0] || !txt_value(txt, "nxtitle", title, sizeof title) || strcmp(title, g_title) || !strcmp(id, g_id)) return 0;
++    if (!g_title[0] || !txt_value(txt, "nxtitle", title, sizeof title) || strlen(title) != 16 ||
++        strspn(title, "0123456789ABCDEF") != 16 || !strcmp(id, g_id)) return 0;
++    if (strcmp(title, g_title) && !lcid_shared(txt)) return 0;
+     if (!txt_value(txt, "path", path, sizeof path) || strcmp(path, DM_LAN_HTTP_PATH)) return 0;
+     char expect[32];
+     snprintf(expect, sizeof expect, "nxnative-%s", id);
+@@ -418,9 +465,22 @@ static int txt_match(nw_txt_record_t txt, const char *name, char *id_out) {
+         if (!n || strcmp(suffix + 2 + n, ")")) return 0;
+     }
+     memcpy(id_out, id, sizeof id);
++    memcpy(title_out, title, 17);
+     return 1;
+ }
+ 
++// A browsed service takes a slot under its name, with the ID and title its TXT gave.
++static void svc_admit(lan_svc *k, const char *name, const char *id, const char *title) {
++    snprintf(k->name, sizeof k->name, "%s", name);
++    memcpy(k->id, id, sizeof k->id);
++    memcpy(k->title, title, sizeof k->title);
++}
++// A later TXT of the service (its resolve) must still match and name the same ID and title.
++static int svc_txt_same(const lan_svc *k, nw_txt_record_t txt) {
++    char id[17], title[17];
++    return txt_match(txt, k->name, id, title) && !strcmp(id, k->id) && !strcmp(title, k->title);
++}
++
+ static void svc_release(lan_svc *k) {
+     if (k->resolve) { DNSServiceRefDeallocate(k->resolve); k->resolve = NULL; }
+     if (k->conn) { nw_connection_cancel(k->conn); k->conn = nil; }
+@@ -503,7 +563,7 @@ static int http_whole(NSData *acc, int closed, NSData **body) {
+     return 1;
+ }
+ 
+-// The answer must be this protocol's JSON naming the same instance as the TXT record and the same title.
++// The answer must be this protocol's JSON naming the same instance and title as the TXT record.
+ static int answer_ok(NSData *body, const lan_svc *k) {
+     id obj = body ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : nil;
+     if (![obj isKindOfClass:NSDictionary.class]) return 0;
+@@ -513,7 +573,7 @@ static int answer_ok(NSData *body, const lan_svc *k) {
+         && [version isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)version) != CFBooleanGetTypeID()
+         && [version isEqualToNumber:@(DM_LAN_VERSION)]
+         && [instance isKindOfClass:NSString.class] && [instance isEqualToString:@(k->id)]
+-        && [title isKindOfClass:NSString.class] && [title isEqualToString:@(g_title)];
++        && [title isKindOfClass:NSString.class] && [title isEqualToString:@(k->title)];
+ }
+ 
+ static void svc_read(lan_svc *k, nw_connection_t c, uint32_t addr, NSMutableData *acc) {
+@@ -597,11 +657,10 @@ static void svc_service(DNSServiceRef ref, DNSServiceFlags flags, uint32_t index
+     (void)flags; (void)fullname;
+     lan_svc *k = context;
+     if (k->resolve != ref) return;
+-    char id[17];
+     size_t host_len = !error && host ? strlen(host) : 0;
+     nw_txt_record_t txt = !error && len && bytes ? nw_txt_record_create_with_bytes(bytes, len) : nil;
+     if (error || index != g_wifi_index || host_len <= 7 || strcasecmp(host + host_len - 7, ".local.") ||
+-        !port || !txt_match(txt, k->name, id) || strcmp(id, k->id)) {
++        !port || !svc_txt_same(k, txt)) {
+         svc_done(k, 0, error ? dns_why(error) : "resolve");
+         svc_kick();
+         return;
+@@ -683,9 +742,9 @@ static void svc_update(nw_browse_result_t old_r, nw_browse_result_t new_r) {
+         wifi = nw_interface_get_index(iface) == g_wifi_index;
+         return !wifi;
+     });
+-    char id[17];
++    char id[17], title[17];
+     nw_txt_record_t txt = wifi ? nw_browse_result_copy_txt_record_object(new_r) : nil;
+-    int eligible = txt_match(txt, name, id);
++    int eligible = txt_match(txt, name, id, title);
+     for (int i = 0; i < LAN_SVC_MAX; i++) {
+         lan_svc *k = &g_svc[i];
+         if (strcmp(k->name, name)) continue;
+@@ -702,8 +761,7 @@ static void svc_update(nw_browse_result_t old_r, nw_browse_result_t new_r) {
+         if (!k) return;
+         svc_clear(k, NULL);
+     }
+-    snprintf(k->name, sizeof k->name, "%s", name);
+-    memcpy(k->id, id, sizeof k->id);
++    svc_admit(k, name, id, title);
+ }
+ 
+ // ---------------------------------------------------------------- HTTP: start and stop on the Wi-Fi interface
+@@ -750,6 +808,18 @@ static nw_browser_t browse_start(void) {
+     return browser;
+ }
+ 
++// The TXT this game advertises; nxlcid only when its control data lists an ID.
++static nw_txt_record_t advert_txt(void) {
++    nw_txt_record_t txt = nw_txt_record_create_dictionary();
++    char ver[8];
++    snprintf(ver, sizeof ver, "%d", DM_LAN_VERSION);
++    const char *keys[][2] = { { "txtvers", "1" }, { "nxproto", DM_LAN_PROTO }, { "nxver", ver }, { "nxid", g_id }, { "nxtitle", g_title },
++                              { "path", DM_LAN_HTTP_PATH }, { "nxlcid", g_lcid_text } };
++    for (size_t k = 0; txt && k < sizeof keys / sizeof keys[0]; k++)
++        if (keys[k][1][0]) nw_txt_record_set_key(txt, keys[k][0], (const uint8_t *)keys[k][1], strlen(keys[k][1]));
++    return txt;
++}
++
+ static void http_start(void) {
+     if (!g_running || !g_advertise || !g_wifi || g_http_refused || g_listener || g_http_due) return;
+     ensure_instance();
+@@ -762,11 +832,7 @@ static void http_start(void) {
+     nw_parameters_t lp = http_params();
+     nw_listener_t listener = lp ? nw_listener_create(lp) : nil;
+     nw_advertise_descriptor_t ad = nw_advertise_descriptor_create_bonjour_service(g_instance, DM_LAN_SERVICE, "local.");
+-    nw_txt_record_t txt = nw_txt_record_create_dictionary();
+-    char ver[8];
+-    snprintf(ver, sizeof ver, "%d", DM_LAN_VERSION);
+-    const char *keys[][2] = { { "txtvers", "1" }, { "nxproto", DM_LAN_PROTO }, { "nxver", ver }, { "nxid", g_id }, { "nxtitle", g_title }, { "path", DM_LAN_HTTP_PATH } };
+-    for (size_t k = 0; txt && k < sizeof keys / sizeof keys[0]; k++) nw_txt_record_set_key(txt, keys[k][0], (const uint8_t *)keys[k][1], strlen(keys[k][1]));
++    nw_txt_record_t txt = advert_txt();
+     if (!listener || !ad || !txt) { http_error(nil, 1); return; }
+     nw_advertise_descriptor_set_txt_record_object(ad, txt);
+     nw_listener_set_advertise_descriptor(listener, ad);
+@@ -1022,6 +1088,9 @@ static void apply_path(nw_path_t path) {
+ 
+ // ---------------------------------------------------------------- session
+ static void session_stop(void) {
++    g_instance[0] = g_id[0] = g_title[0] = 0;
++    g_nlcid = 0;
++    g_lcid_text[0] = 0;
+     if (!g_running && !g_monitor && !g_probe) return;
+     g_running = 0;
+     g_advertise = 0;
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+index 3d4e30c..54d1845 100644
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -60,6 +60,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
+ 	$(B)/t_net --online
+ 	$(B)/t_net_resolve
+ 	$(B)/t_ldn
++	$(B)/t_lan_discovery
+ 	$(B)/t_sf
+ 	$(B)/t_audren_sv
+ 	$(B)/t_time
+@@ -361,6 +362,10 @@ ssl: $(B)/t_ssl
+ 	$(PYTHON) test_ssl_transport.py $(B)/t_ssl $(QUIET)
+ $(B)/t_ssl: t_ssl.m ../hle_ssl.c ../hle_ssl_apple.m ../ssl_backend.h test_ssl_transport.py $(NET_SRC) | $(B)
+ 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ssl.m ../hle_net_backend.c ../hle_net_resolve.c ../hle_ssl_apple.m -framework Foundation -framework Security
++# HTTP discovery's TXT rule for DM_NETWORK=lan: the same title, or a LocalCommunicationId both games' control data list
++run: $(B)/t_lan_discovery
++$(B)/t_lan_discovery: t_lan_discovery.m ../lan_discovery.m ../dm_lan_peers.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) ../hle_profile.c ../hle_profile.h | $(B)
++	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_lan_discovery.m ../hle_profile.c -framework Foundation -framework Network
+ run: $(B)/t_ldn
+ $(B)/t_ldn: t_ldn.c ../hle_ldn.c ../net_socket.h ../hle.h ../dm.h $(GAME_H) ../hle_profile.c ../hle_profile.h | $(B)
+ 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ldn.c ../hle_profile.c
+diff --git a/dm/host/tests/t_lan_discovery.m b/dm/host/tests/t_lan_discovery.m
+new file mode 100644
+index 0000000..f715c0e
+--- /dev/null
++++ b/dm/host/tests/t_lan_discovery.m
+@@ -0,0 +1,212 @@
++// HTTP discovery's TXT rule (lan_discovery.m): which advertised services this game contacts and accepts as peers.
++// The same title, or another title whose control data lists a LocalCommunicationId this game's lists (Pokemon Scarlet
++// and Violet, #3807); never another protocol version, a malformed record or this process. No network: the records are
++// built in memory, and the control data is a file named by DM_CONTROL_NACP.
++#include "../lan_discovery.m"
++#include <stdlib.h>
++
++static int g_checks, g_fails;
++#define CHECK(c) do { g_checks++; if (!(c)) { g_fails++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
++
++#define SCARLET "0100A3D008C5C000"
++#define VIOLET "01008F6008C5E000"
++static const uint64_t SHARED = 0x0100a3d008c5c000ull, OTHER = 0x0100000000001234ull;
++
++static nw_txt_record_t make_txt(const char *ver, const char *id, const char *title, const char *lcid) {
++    nw_txt_record_t t = nw_txt_record_create_dictionary();
++    const char *kv[][2] = { { "txtvers", "1" }, { "nxproto", DM_LAN_PROTO }, { "nxver", ver }, { "nxid", id }, { "nxtitle", title },
++                            { "path", DM_LAN_HTTP_PATH }, { "nxlcid", lcid } };
++    for (size_t i = 0; i < sizeof kv / sizeof kv[0]; i++)
++        if (kv[i][1]) nw_txt_record_set_key(t, kv[i][0], (const uint8_t *)kv[i][1], strlen(kv[i][1]));
++    return t;
++}
++// This process plays the game `title`, whose control data lists `ids`
++static void become(const char *id, const char *title, const uint64_t *ids, int n) {
++    snprintf(g_id, sizeof g_id, "%s", id);
++    snprintf(g_title, sizeof g_title, "%s", title);
++    lcid_set(ids, n);
++}
++static int matches(nw_txt_record_t txt, const char *name, const char *want_id, const char *want_title) {
++    char id[17] = "", title[17] = "";
++    int r = txt_match(txt, name, id, title);
++    if (r && (strcmp(id, want_id) || strcmp(title, want_title))) return -1;
++    return r;
++}
++static int answers(const char *json, const char *id, const char *title) {
++    lan_svc k = { 0 };
++    snprintf(k.id, sizeof k.id, "%s", id);
++    snprintf(k.title, sizeof k.title, "%s", title);
++    return answer_ok([NSData dataWithBytes:json length:strlen(json)], &k);
++}
++
++static void check_control_data(void) {
++    char dir[] = "/tmp/t_lan_discovery.XXXXXX", path[256];
++    CHECK(mkdtemp(dir) != NULL);
++    snprintf(path, sizeof path, "%s/control.nacp", dir);
++    static uint8_t nacp[0x4000];
++    const uint64_t ids[LAN_LCID_MAX] = { SHARED, 0, UINT64_MAX, SHARED, OTHER, 0, 0, 0 };
++    memcpy(nacp + LAN_NACP_LCID, ids, sizeof ids);
++    FILE *f = fopen(path, "wb");
++    CHECK(f && fwrite(nacp, 1, sizeof nacp, f) == sizeof nacp);
++    if (f) fclose(f);
++    setenv("DM_CONTROL_NACP", path, 1);
++    g_instance[0] = 0;
++    ensure_instance();
++    char want[24] = "";
++    snprintf(want, sizeof want, "%s", DM_GAME_ID);
++    for (char *p = want; *p; p++) if (*p >= 'a' && *p <= 'f') *p -= 'a' - 'A';
++    CHECK(!strcmp(g_title, want));
++    // unused (0) and AutoLocalCommunicationId (-1) entries are no network; each ID once, in order
++    CHECK(g_nlcid == 2 && g_lcid[0] == SHARED && g_lcid[1] == OTHER);
++    CHECK(!strcmp(g_lcid_text, "0100A3D008C5C000,0100000000001234"));
++    // advertised as nxlcid beside the title
++    char v[LAN_LCID_MAX * 17];
++    nw_txt_record_t ad = advert_txt();
++    CHECK(txt_value(ad, "nxlcid", v, sizeof v) && !strcmp(v, g_lcid_text));
++    CHECK(txt_value(ad, "nxtitle", v, sizeof v) && !strcmp(v, g_title));
++    // an unused first entry stands for the program ID, as hle_ldn.c resolves AutoLocalCommunicationId
++    uint64_t want_pid = dm_profile()->program_id ? dm_profile()->program_id : DM_GAME_PROGRAM_ID;
++    char pid[17];
++    snprintf(pid, sizeof pid, "%016llX", (unsigned long long)want_pid);
++    const uint64_t later[LAN_LCID_MAX] = { 0, OTHER };
++    memcpy(nacp + LAN_NACP_LCID, later, sizeof later);
++    f = fopen(path, "wb");
++    CHECK(f && fwrite(nacp, 1, sizeof nacp, f) == sizeof nacp);
++    if (f) fclose(f);
++    g_instance[0] = 0;
++    ensure_instance();
++    char want_list[40];
++    snprintf(want_list, sizeof want_list, "%s,0100000000001234", pid);
++    CHECK(g_nlcid == (want_pid == OTHER ? 1 : 2) && g_lcid[0] == want_pid);
++    CHECK(want_pid == OTHER || !strcmp(g_lcid_text, want_list));
++    // a short file is no control data: the program ID alone
++    f = fopen(path, "wb");
++    CHECK(f && fwrite(nacp, 1, LAN_NACP_LCID + 8, f) == LAN_NACP_LCID + 8);
++    if (f) fclose(f);
++    g_instance[0] = 0;
++    ensure_instance();
++    CHECK(g_nlcid == 1 && g_lcid[0] == want_pid && !strcmp(g_lcid_text, pid));
++    ad = advert_txt();
++    CHECK(txt_value(ad, "nxlcid", v, sizeof v) && !strcmp(v, pid));
++    // with no control data at all, the same
++    unlink(path);
++    g_instance[0] = 0;
++    ensure_instance();
++    CHECK(g_nlcid == 1 && g_lcid[0] == want_pid);
++    // session_stop clears cached identity so a second game in the same process reloads profile + control.nacp
++    session_stop();
++    CHECK(!g_instance[0] && !g_title[0] && g_nlcid == 0 && !g_lcid_text[0]);
++    rmdir(dir);
++    unsetenv("DM_CONTROL_NACP");
++}
++
++static void check_lcid_set(void) {
++    const uint64_t eight[LAN_LCID_MAX] = { 1, 2, 3, 4, 5, 6, 7, 0xFEDCBA9876543210ull };
++    lcid_set(eight, LAN_LCID_MAX);
++    CHECK(g_nlcid == 8 && strlen(g_lcid_text) == 8 * 16 + 7);
++    CHECK(!strcmp(g_lcid_text + 7 * 17, "FEDCBA9876543210"));
++    lcid_set(NULL, 0);
++    CHECK(g_nlcid == 0 && !g_lcid_text[0]);
++}
++
++static void check_match(void) {
++    const uint64_t shared[] = { SHARED }, other[] = { OTHER }, both[] = { OTHER, SHARED };
++    char ver[8];
++    snprintf(ver, sizeof ver, "%d", DM_LAN_VERSION);
++    const char *violet_id = "1111111111111111", *name = "nxnative-1111111111111111";
++
++    // Violet advertises; Scarlet browses
++    become(violet_id, VIOLET, shared, 1);
++    nw_txt_record_t violet = advert_txt();
++    become("2222222222222222", SCARLET, shared, 1);
++    CHECK(matches(violet, name, violet_id, VIOLET) == 1);              // one ID both list
++    CHECK(matches(violet, "nxnative-1111111111111111 (2)", violet_id, VIOLET) == 1);
++    become("2222222222222222", SCARLET, both, 2);
++    CHECK(matches(violet, name, violet_id, VIOLET) == 1);              // any entry of either list
++    become("2222222222222222", SCARLET, other, 1);
++    CHECK(matches(violet, name, violet_id, VIOLET) == 0);              // no ID in common
++    become("2222222222222222", SCARLET, NULL, 0);
++    CHECK(matches(violet, name, violet_id, VIOLET) == 0);              // this game lists no ID
++    become(violet_id, VIOLET, shared, 1);
++    CHECK(matches(violet, name, violet_id, VIOLET) == 0);              // this process
++    become("3333333333333333", VIOLET, NULL, 0);
++    CHECK(matches(violet, name, violet_id, VIOLET) == 1);              // the same title needs no ID
++
++    // Violet listing no ID advertises no nxlcid: only Violet meets it
++    become(violet_id, VIOLET, NULL, 0);
++    nw_txt_record_t bare = advert_txt();
++    become("2222222222222222", SCARLET, shared, 1);
++    CHECK(matches(bare, name, violet_id, VIOLET) == 0);
++    become("3333333333333333", VIOLET, shared, 1);
++    CHECK(matches(bare, name, violet_id, VIOLET) == 1);
++
++    // Records that share nothing, seen by Scarlet
++    become("2222222222222222", SCARLET, shared, 1);
++    const char nine[] = "0000000000000001,0000000000000002,0000000000000003,0000000000000004,0000000000000005,"
++                        "0000000000000006,0000000000000007,0000000000000008,0100A3D008C5C000";   // one more ID than LAN_LCID_MAX
++    const char *bad[] = { "0100a3d008c5c000", "0100A3D008C5C00", "0100A3D008C5C0000", "0100A3D008C5C000,", ",0100A3D008C5C000",
++                          "0100A3D008C5C000,XYZ", "0100A3D008C5C000;0100000000001234", "0100A3D008C5C000 ", "", nine };
++    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
++        int r = matches(make_txt(ver, violet_id, VIOLET, bad[i]), name, violet_id, VIOLET);
++        if (r) fprintf(stderr, "FAIL nxlcid \"%s\" matched\n", bad[i]);
++        CHECK(r == 0);
++    }
++    CHECK(matches(make_txt(ver, violet_id, VIOLET,
++                           "0000000000000001,0000000000000002,0000000000000003,0000000000000004,0000000000000005,"
++                           "0000000000000006,0000000000000007,0100A3D008C5C000"), name, violet_id, VIOLET) == 1);   // eight IDs
++    CHECK(matches(make_txt(ver, violet_id, "01008f6008c5e000", "0100A3D008C5C000"), name, violet_id, VIOLET) == 0);    // title not uppercase hex
++    CHECK(matches(make_txt(ver, violet_id, "VIOLET", "0100A3D008C5C000"), name, violet_id, VIOLET) == 0);
++    CHECK(matches(make_txt("2", violet_id, VIOLET, "0100A3D008C5C000"), name, violet_id, VIOLET) == 0);               // another version
++    CHECK(matches(make_txt(ver, violet_id, VIOLET, "0100A3D008C5C000"), "nxnative-4444444444444444", violet_id, VIOLET) == 0);   // name without the ID
++}
++
++// The slot a browsed service takes, then its resolve and its HTTP answer, as the discovery path runs them
++static void check_slot(void) {
++    const uint64_t shared[] = { SHARED };
++    char ver[8], id[17], title[17];
++    snprintf(ver, sizeof ver, "%d", DM_LAN_VERSION);
++    become("2222222222222222", SCARLET, shared, 1);
++    const char *name = "nxnative-1111111111111111";
++    nw_txt_record_t violet = make_txt(ver, "1111111111111111", VIOLET, "0100A3D008C5C000");
++    CHECK(txt_match(violet, name, id, title) == 1);
++    lan_svc k = { 0 };
++    svc_admit(&k, name, id, title);
++    CHECK(!strcmp(k.name, name) && !strcmp(k.id, "1111111111111111") && !strcmp(k.title, VIOLET));
++    CHECK(svc_txt_same(&k, violet) == 1);
++    CHECK(svc_txt_same(&k, make_txt(ver, "1111111111111111", "0100000000005678", "0100A3D008C5C000")) == 0);   // another title now
++    CHECK(svc_txt_same(&k, make_txt(ver, "1111111111111111", VIOLET, "0100000000001234")) == 0);   // no longer shares
++    char json[256];
++    snprintf(json, sizeof json, "{\"proto\":\"%s\",\"version\":%d,\"instance\":\"1111111111111111\",\"title\":\"%s\"}", DM_LAN_PROTO, DM_LAN_VERSION, VIOLET);
++    CHECK(answer_ok([NSData dataWithBytes:json length:strlen(json)], &k) == 1);
++    // the same title, as before
++    become("3333333333333333", VIOLET, NULL, 0);
++    nw_txt_record_t same = make_txt(ver, "1111111111111111", VIOLET, NULL);
++    lan_svc s = { 0 };
++    CHECK(txt_match(same, name, id, title) == 1);
++    svc_admit(&s, name, id, title);
++    CHECK(svc_txt_same(&s, same) == 1);
++    CHECK(answer_ok([NSData dataWithBytes:json length:strlen(json)], &s) == 1);
++}
++
++static void check_answer(void) {
++    become("2222222222222222", SCARLET, NULL, 0);
++    char json[256];
++    snprintf(json, sizeof json, "{\"proto\":\"%s\",\"version\":%d,\"instance\":\"1111111111111111\",\"title\":\"%s\"}", DM_LAN_PROTO, DM_LAN_VERSION, VIOLET);
++    CHECK(answers(json, "1111111111111111", VIOLET) == 1);      // repeats the TXT's title, another game's
++    CHECK(answers(json, "1111111111111111", SCARLET) == 0);     // a title the TXT did not name
++    CHECK(answers(json, "5555555555555555", VIOLET) == 0);
++    snprintf(json, sizeof json, "{\"proto\":\"%s\",\"version\":%d,\"instance\":\"1111111111111111\",\"title\":\"%s\"}", DM_LAN_PROTO, DM_LAN_VERSION, SCARLET);
++    CHECK(answers(json, "1111111111111111", VIOLET) == 0);
++}
++
++int main(void) {
++    @autoreleasepool {
++        check_control_data();
++        check_lcid_set();
++        check_match();
++        check_slot();
++        check_answer();
++    }
++    printf("t_lan_discovery: %d/%d checks passed\n", g_checks - g_fails, g_checks);
++    return g_fails != 0;
++}
+diff --git a/dm/host/tests/t_ldn.c b/dm/host/tests/t_ldn.c
+index f4e7930..f849488 100644
+--- a/dm/host/tests/t_ldn.c
++++ b/dm/host/tests/t_ldn.c
+@@ -397,11 +397,86 @@ static void check_profile_lcid(void) {
+     CHECK(ldn_resolve_lcid(&ctx, 0x0100123456780000ull) == 0x0100123456780000ull, "ldn_resolve_lcid preserves explicit lcid");
+ }
+ 
++static void check_nacp_lcid(void) {
++    char nacp_path[128];
++    snprintf(nacp_path, sizeof nacp_path, "/tmp/t_ldn_nacp_%d.nacp", (int)getpid());
++    const uint64_t fallback = dm_profile()->program_id ? dm_profile()->program_id : DM_GAME_PROGRAM_ID;
++    const uint64_t shared_lcid = (fallback ^ 0x0000123400002000ull) | 0x0100000000000000ull;
++
++    // 1. Valid control.nacp with non-zero LocalCommunicationId[0] at +0x30B0 overrides program_id fallback
++    uint8_t nacp[0x4000];
++    memset(nacp, 0, sizeof nacp);
++    memcpy(nacp + NACP_LOCAL_COMM_ID, &shared_lcid, sizeof shared_lcid);
++    FILE *f = fopen(nacp_path, "wb");
++    CHECK(f != NULL && fwrite(nacp, 1, sizeof nacp, f) == sizeof nacp, "write synthetic control.nacp");
++    if (f) fclose(f);
++    setenv("DM_CONTROL_NACP", nacp_path, 1);
++
++    ldn_ctx ctx = {0};
++    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == shared_lcid, "AutoLocalCommunicationId resolves to control.nacp LocalCommunicationId[0]");
++    CHECK(ldn_resolve_lcid(&ctx, 0x0100deadbeef0000ull) == 0x0100deadbeef0000ull, "explicit LocalCommunicationId passes through unchanged");
++
++    // Loopback AP + Station both using AutoLocalCommunicationId resolve through control.nacp (shared cross-version ID)
++    ldn_ctx ap, sta;
++    init_loopback_ctx(&ap, 0, 0x7f000001u);
++    CHECK(ldn_init(&ap) == RES_OK && ldn_open_ap(&ap) == RES_OK, "NACP AP init");
++    ldn_netcfg cfg = {0};
++    cfg.intent.lcid = UINT64_MAX;
++    cfg.intent.scene_id = 4;
++    cfg.node_count_max = 2;
++    ldn_seccfg sec = {.security_mode = 1};
++    ldn_usercfg u = {.user_name = "Scarlet"};
++    CHECK(ldn_create_network(&ap, &cfg, &sec, NULL, &u) == RES_OK && ap.bound_port != 0, "NACP AP CreateNetwork succeeds");
++    ldn_netcfg got_cfg = {0};
++    CHECK(ldn_get_netcfg(&ap, &got_cfg) == RES_OK && got_cfg.intent.lcid == shared_lcid,
++          "NACP AP advertises control.nacp LocalCommunicationId[0]");
++
++    init_loopback_ctx(&sta, ap.bound_port, 0x7f000002u);
++    CHECK(ldn_init(&sta) == RES_OK && ldn_open_sta(&sta) == RES_OK, "NACP Station init");
++    ldn_filter flt = {0};
++    flt.id.intent.lcid = UINT64_MAX;
++    flt.id.intent.scene_id = 4;
++    flt.network_type = 2;
++    flt.flag = LDN_FILTER_LCID | LDN_FILTER_NETTYPE | LDN_FILTER_SCENE;
++    ldn_netinfo scanned[4];
++    int nscan = -1;
++    CHECK(ldn_scan(&sta, scanned, &nscan, 4, &flt, 0) == RES_OK && nscan == 1 && scanned[0].id.intent.lcid == shared_lcid,
++          "NACP Station Scan with AutoLocalCommunicationId matches shared LocalCommunicationId[0]");
++    destroy_ctx(&sta);
++    destroy_ctx(&ap);
++
++    // 2. Zero LocalCommunicationId[0] (even with non-zero [1]) falls back to program_id
++    memset(nacp, 0, sizeof nacp);
++    memcpy(nacp + NACP_LOCAL_COMM_ID + 8, &shared_lcid, sizeof shared_lcid);
++    f = fopen(nacp_path, "wb");
++    if (f) { fwrite(nacp, 1, sizeof nacp, f); fclose(f); }
++    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == fallback, "zero LocalCommunicationId[0] falls back to program_id");
++
++    // 3. Sentinel UINT64_MAX LocalCommunicationId[0] falls back to program_id
++    uint64_t auto_sentinel = UINT64_MAX;
++    memcpy(nacp + NACP_LOCAL_COMM_ID, &auto_sentinel, sizeof auto_sentinel);
++    f = fopen(nacp_path, "wb");
++    if (f) { fwrite(nacp, 1, sizeof nacp, f); fclose(f); }
++    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == fallback, "UINT64_MAX LocalCommunicationId[0] falls back to program_id");
++
++    // 4. Truncated control.nacp falls back to program_id
++    f = fopen(nacp_path, "wb");
++    if (f) { fwrite(nacp, 1, NACP_LOCAL_COMM_ID + 4, f); fclose(f); }
++    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == fallback, "short control.nacp falls back to program_id");
++
++    // 5. Missing control.nacp falls back to program_id
++    unlink(nacp_path);
++    setenv("DM_CONTROL_NACP", "/nonexistent/t_ldn/control.nacp", 1);
++    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == fallback, "missing control.nacp falls back to program_id");
++    unsetenv("DM_CONTROL_NACP");
++}
++
+ int main(void) {
+     check_profile_lcid();
+     check_offline_hooks();
+     check_wire_codec();
+     check_pktinfo_send();
++    check_nacp_lcid();
+     check_loopback_room();
+     printf("t_ldn: %d checks, %d failed\n", checks, fails);
+     return fails != 0;

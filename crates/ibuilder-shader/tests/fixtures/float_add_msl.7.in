@@ -1,0 +1,52 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+kernel void main0()
+{
+        bool _47;
+        do
+        {
+            bool _88 = x;
+            float _49 = as_type<float>(dmsh_sparse_storage_load(_88, spvDescriptorSet0.cp_sp, uint(_5), select(0u, (*spvDescriptorSet0.cp_s1)._m0[_88 ? int(_8) : 0], _88)));
+            float _62 = _49 + _5;
+            bool _48 = x;
+            uint _36 = as_type<uint>(_49);
+            uint _46 = as_type<uint>(_62);
+            uint _76;
+            if (_48)
+            {
+                uint _20;
+                do
+                {
+                    _20 = _36;
+                } while (!atomic_compare_exchange_weak_explicit((device atomic_uint*)&(*spvDescriptorSet0.cp_s1)._m0[_48 ? int(_8) : 0], &_20, _46, memory_order_relaxed, memory_order_relaxed) && _20 == _36);
+                _76 = _20;
+            }
+            else
+            {
+                ulong _82 = dmsh_sparse_storage_address(spvDescriptorSet0.cp_sp, uint(_5));
+                uint _63;
+                if (_82 != 0ul)
+                {
+                    uint _98;
+                    do
+                    {
+                        _98 = _36;
+                    } while (!atomic_compare_exchange_weak_explicit((device atomic_uint*)(reinterpret_cast<device uint*>(_82)), &_98, _46, memory_order_relaxed, memory_order_relaxed) && _98 == _36);
+                    _63 = _98;
+                }
+                else
+                {
+                    _63 = 0u;
+                }
+                _76 = _63;
+            }
+            uint _10 = _76;
+            _47 = int(_10) != as_type<int>(_49);
+        } while (_47);
+bool _58 = _18 != 0;
+}

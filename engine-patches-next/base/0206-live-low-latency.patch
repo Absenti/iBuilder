@@ -1,0 +1,27 @@
+# RE-CUT 2026-12-06 for engine-patches-next/: paches/engine (the shipped base tree); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
+# Re-cut note: RECUT: both insertions kept
+#
+# --- header of the shipped patch (0206-live-low-latency.patch), unchanged ---
+# GameApp (not upstream): Low latency flipped while the game runs (the in-game menu, load/front_pad.m). mtl_low_latency_set(on) stores
+# DM_PRESENT_DRAIN and DM_PRESENT_LATCH together; the display-link callback already reads both on every tick (nvn_mtl.m link_drain_on / link_latch_on).
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 59536bf..6ce1aaa 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -31102,6 +31102,15 @@ static double link_gpu_lead(uint64_t frame, double t_in, double cb, double wk_cb
+     if (t_in > end) end = t_in;
+     return end + pres_gpu - wk_cb;
+ }
++// GameApp (paches/engine/0206): the in-game menu's Low latency, while the game runs. Both switches at once, as the launcher's row sets them
++// (the latch needs the drain). The display-link callback reads them on every tick, so the next frame follows; stored atomically from the
++// main thread, read by the link's thread as before.
++void mtl_low_latency_set(int on) {
++    __atomic_store_n(&g_link_drain_on, on ? 1 : 0, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_link_latch_on, on ? 1 : 0, __ATOMIC_RELAXED);
++    MLOG("display link: low latency %s (in-game menu): DM_PRESENT_DRAIN and DM_PRESENT_LATCH %s", on ? "on" : "off", on ? "on" : "off");
++}
++int mtl_low_latency_on(void) { return link_drain_on() && link_latch_on(); }
+ // Once per frame the display-link callback takes (its thread): cb the callback's time, age how long the frame waited in the queue (both seconds), dropped whether older
+ // frames were merged away on this tick, lead, gpu_lead and room the frame's CPU present and GPU completion after the callback that woke its acquire and that callback's room
+ // (nvn_link_latch_spare; room 0 when the latch does not run for it, gpu_lead < 0 when GPU timing is unavailable). Asks the next acquire for the ticks the queued frames have

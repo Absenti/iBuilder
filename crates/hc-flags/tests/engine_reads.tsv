@@ -1,0 +1,77 @@
+# Every DM_* switch the app can send, and where the SHIPPED (next, patched) engine reads it.
+# `crates/hc-flags/tests/engine_env.rs` fails (1) on a switch the app can set (ibuilder_pipeline::settings::settable_switches + hc-flags ENGINE_ENV) that is not a row here,
+# (2) on a row whose switch the engine tree does not read, when the tree is reachable (`$IBUILDER_ENGINE_TREE`, else target/host-work-next/engine or target/engine-sync/base-next of this repository).
+# Not rows, on purpose: DM_NVN_TEX_MIP_LEVELS (read by no engine since NX2Apple 0055: DM_NVN_TEX_MIP_SKIP is 0|1|2|3 levels now).
+#
+# columns: switch TAB layer TAB where
+#   engine = NX2Apple's tree (docs/ENGINE-UPSTREAM-SYNC.md, pin 34a7b06); a string literal of that name in its dm/ sources
+#   patch  = added by engine-patches-next/<number>-*.patch (a `+` line of a non-test file; the patched tree has it in its sources)
+#   host   = the app's host layer (iOSBuilder load/), not the engine's dm/ tree: checked against `$IOSBUILDER/load` when that checkout is reachable
+DM_BC6H_RGB9E5	engine	dm/gfx/nvn/nvn_mtl.m
+DM_DYNAMIC_RESOLUTION	engine	dm/host/loader.c
+DM_FPS_HOLD	engine	dm/gfx/nvn/hle_nvn.c
+DM_FPS_PAYBACK	patch	0503 dm/gfx/nvn/hle_nvn.c
+DM_FPS_TARGET	engine	dm/host/loader.c
+DM_FRAMEGEN	engine	dm/gfx/nvn/nvn_framegen.inc
+DM_FRAMEGEN_SCALE	engine	dm/gfx/nvn/nvn_framegen.inc
+DM_FX_DYNIN	patch	0547 dm/gfx/nvn/nvn_mtl.m
+DM_GFX_SCALE	engine	dm/host/hle_oe.c
+DM_LIVE_SHADERS	host	load/front_pad.m
+DM_LOW_MEMORY	engine	dm/gfx/nvn/nvn_mtl.m
+DM_NETWORK	engine	dm/host/hle_net_backend.c
+DM_NVN_ANISO	engine	dm/gfx/nvn/nvn_mtl.m
+DM_NVN_ANISO_CAP	patch	0564 dm/gfx/nvn/nvn_mtl.m
+DM_NVN_BARRIER	engine	dm/gfx/nvn/nvn_mtl.m
+DM_NVN_LOD_BIAS	patch	0560 dm/gfx/nvn/nvn_mtl.m
+DM_NVN_MEMLESS	patch	0541-0547 dm/gfx/nvn/nvn_mtl.m
+DM_NVN_MFX_DIRECT	engine	dm/gfx/nvn/nvn_mtl.m
+DM_NVN_MS_FUSE	patch	0542 dm/gfx/nvn/nvn_mtl.m
+DM_NVN_NO_TRILINEAR	patch	0564 dm/gfx/nvn/nvn_mtl.m
+DM_NVN_PASS_SPLIT	engine	dm/gfx/nvn/nvn_mtl.m
+DM_NVN_POOL_SKIP_RETIRED	patch	0500 dm/gfx/nvn/nvn_mtl.m
+DM_NVN_PREFETCH	engine	dm/ios/Sources/player_env.h
+DM_NVN_RES_TRICKLE_MB	patch	0552 dm/gfx/nvn/nvn_mtl.m
+DM_NVN_SHADOW_RATE	patch	0564 dm/gfx/nvn/nvn_mtl.m
+DM_NVN_SKIP_BLOOM	patch	0564 dm/gfx/nvn/nvn_mtl.m
+DM_NVN_SKIP_CUBEMAP	patch	0564 dm/gfx/nvn/nvn_mtl.m
+DM_NVN_SKIP_GEO	patch	0564 dm/gfx/nvn/nvn_mtl.m
+DM_NVN_SKIP_SHADOWS	patch	0563 dm/gfx/nvn/nvn_mtl.m
+DM_NVN_SKIP_TESS	patch	0564 dm/gfx/nvn/nvn_mtl.m
+DM_NVN_TEX_MIP_SKIP	engine	dm/gfx/nvn/nvn_mip_skip.h
+DM_OPMODE	engine	dm/host/hle_oe.c
+DM_PHONE_HAPTICS	patch	0556 dm/host/haptics_apple.m
+DM_PICTURE_FIT	host	load/front_pad.m
+DM_PRESENT_DRAIN	engine	dm/gfx/nvn/nvn_mtl.m
+DM_PRESENT_LATCH	engine	dm/gfx/nvn/nvn_mtl.m
+DM_PRESENT_LATENCY	engine	dm/gfx/nvn/nvn_mtl.m
+DM_PRESENT_SHARP	patch	0555 dm/gfx/nvn/nvn_mtl.m
+DM_PRESENT_SNAP	engine	dm/gfx/nvn/nvn_mtl.m
+DM_PRESENT_UPSCALE	engine	dm/gfx/nvn/nvn_mtl.m
+DM_PSO_BINARY_ARCHIVE	patch	0414 dm/gfx/nvn/nvn_mtl.m
+DM_PSO_HYBRID	engine	dm/gfx/nvn/nvn_mtl.m
+DM_PSO_MTL4	engine	dm/gfx/nvn/nvn_mtl.m
+DM_PSO_NOWAIT	engine	dm/gfx/nvn/nvn_mtl.m
+DM_PSO_NOWAIT_MS	engine	dm/gfx/nvn/nvn_mtl.m
+DM_PSO_PREBUILD	engine	dm/gfx/nvn/nvn_mtl.m
+DM_PSO_PREPARE_PERCENT	patch	0412 dm/gfx/nvn/nvn_mtl.m
+DM_PSO_PREPARE_TAIL	patch	0412 dm/gfx/nvn/nvn_mtl.m
+DM_PSO_SEEN_FIRST	patch	0545 dm/gfx/nvn/nvn_mtl.m
+DM_PSO_TAIL_QOS	patch	0545 dm/gfx/nvn/nvn_mtl.m
+DM_PSO_TAIL_THREADS	patch	0545 dm/gfx/nvn/nvn_mtl.m
+DM_QOS_EDGES	engine	dm/host/hle_thread.c
+DM_QOS_MAP	engine	dm/host/hle_thread.c
+DM_RENDER_SCALE	engine	dm/host/loader.c
+DM_RT_COMP	engine	dm/gfx/nvn/hle_nvn.c
+DM_RT_FRAME	engine	dm/gfx/nvn/hle_nvn.c
+DM_RUMBLE_MIN	engine	dm/host/haptics_apple.m
+DM_SHOW_FPS	engine	dm/ios/Sources/GameMenu.swift
+DM_SPIN_POLL	engine	dm/host/hle_thread.c
+DM_THERMAL_CAP	engine	dm/gfx/nvn/hle_nvn.c
+DM_TOUCH_HAPTICS	engine	dm/ios/Sources/DmGamepad.m
+DM_UE_FOLIAGE_DISTANCE	patch	0561 dm/host/hle_uecvar.c
+DM_UE_LOD_BIAS	patch	0561 dm/host/hle_uecvar.c
+DM_UE_SHADOW_DISTANCE	patch	0561 dm/host/hle_uecvar.c
+DM_UE_TEXTURE_POOL	engine	dm/host/hle_uecvar.c
+DM_UE_VIEW_DISTANCE	patch	0561 dm/host/hle_uecvar.c
+DM_UPSCALER	engine	dm/gfx/nvn/nvn_mtl.m
+DM_YIELD_BACKOFF	engine	dm/host/hle_thread.c

@@ -7,11 +7,27 @@
 //! peak memory are measured (`meter`) and printed. The library half is also the adapter set the FFI crate uses for the app (`adapters::real_adapters`).
 
 pub mod adapters;
+pub mod air_census;
 pub mod meter;
+#[cfg(target_os = "macos")]
+pub mod oodle_mac;
 
 /// The big-block allocator (`ibuilder_alloc`), re-exported so that a host that links this crate (the FFI archive) can install it with one line and no new dependency:
 /// `#[global_allocator] static GLOBAL: ibuilder_cli::alloc::BigBlocks = ibuilder_cli::alloc::BigBlocks;` (docs/chain/MEMORY-RUST.md section 6).
 pub use ibuilder_alloc as alloc;
+
+/// The fingerprint of the AIR compiler stage 3 links (`ibuilder_air::COMPILER_FP`, the `air_emit_fp` row a pack's `pack.txt` records), or `None` in a build without stage 3
+/// (no `shaders` feature). The app's shader-pack sync names its NAS folders with it (`ibuilder_shader_pack_sync_key`), so a pack is never shared across two compilers.
+pub fn air_compiler_fp() -> Option<&'static str> {
+    #[cfg(feature = "shaders")]
+    {
+        Some(ibuilder_shaderbuild::AIR_COMPILER_FP)
+    }
+    #[cfg(not(feature = "shaders"))]
+    {
+        None
+    }
+}
 
 use ibuilder_pipeline::adapters::Adapters;
 use ibuilder_pipeline::chain::{ChainReport, banner, load_config, run_chain};
@@ -65,6 +81,23 @@ pub struct CliArgs {
     pub set: Vec<(String, String)>,
     /// a Switch 2 `.nup` container (read only) instead of `exefs`: the chain's stage 1 reads it (`ibuilder-nup`) into `<out>/extract` (ExeFS, RomFS.img, control data), then the rest runs
     pub nup: Option<PathBuf>,
+    /// a `.nsp` / `.xci` game (read only) instead of `exefs`: the chain's stage 1 reads it (`hc-vfs`: container detected, program ExeFS and RomFS by extents) into
+    /// `<out>/extract` -- the same layout a `.nup` read leaves -- then the rest of the chain runs
+    pub nsp: Option<PathBuf>,
+    /// the `prod.keys` a `.nsp` / `.xci` read needs (default: `IBUILDER_PROD_KEYS`, else `~/.switch/prod.keys`)
+    pub keys: Option<PathBuf>,
+    /// the update to superpose on `nsp` (another `.nsp`, or the same `.xci` for a SuperXCI): the config key `nsp_update`; the RomFS is the merged one, the ExeFS the update's
+    pub update: Option<PathBuf>,
+    /// the application to build in a container that holds several (`--title <id>`, a collection's "SuperNSP"): the config key `nsp_title`; its own update is
+    /// merged (from `update`, or from `nsp` itself), never another title's. Without it a container of several builds its largest application
+    /// (`hc_vfs::extract::default_application_id`)
+    pub title: Option<u64>,
+    /// the DLC to take (`--dlc`, repeatable): a `.nsp` of one DLC, or the SuperXCI that holds them all (the same file as `nsp` and `update`); the config key `nsp_dlc` (`|`-separated).
+    /// Each is paired with the game by title id and becomes `Documents/games/<title id>/aoc/<index>.img` (docs/DLC.md)
+    pub dlc: Vec<PathBuf>,
+    /// `--upstream-profiles [REF]`: a game no table knows is asked of the engine's repository at this ref (config `profile_upstream=1`,
+    /// `profile_upstream_ref`); the fetcher is the binary's (`run_with`). docs/UPSTREAM-PROFILES.md
+    pub upstream_ref: Option<String>,
 }
 
 /// The two native tools inside an engine folder: `<engine>/dm/gfx/tools/{dmsh_xlate_bin/dmsh_xlate, spirv_cross_bin/spirv-cross}`.
@@ -176,14 +209,20 @@ fn link(src: Option<&Path>, dst: &Path) -> std::io::Result<()> {
     }
 }
 
-/// the four entries of `<out>/extract` this module lays out
-const EXTRACT_ENTRIES: [&str; 4] = ["ExeFS", "RomFS.img", "control.nacp", "icon.jpg"];
+/// the entries of `<out>/extract` this module lays out (`RomFS.img.src`: the sidecar of a DirectArchive image given as `--romfs`)
+const EXTRACT_ENTRIES: [&str; 5] = [
+    "ExeFS",
+    "RomFS.img",
+    "RomFS.img.src",
+    "control.nacp",
+    "icon.jpg",
+];
 
 /// Lay the inputs out like the app's extraction (`<out>/extract/{ExeFS,RomFS.img,control.nacp,icon.jpg}`) with symlinks: nothing is copied and the inputs stay read only.
 pub fn prepare_extract(a: &CliArgs) -> std::io::Result<PathBuf> {
     let extract = a.out.join("extract");
     fs::create_dir_all(&extract)?;
-    if a.nup.is_some() {
+    if a.nup.is_some() || a.nsp.is_some() {
         // the chain's stage 1 reads the container into it: nothing to link. A link an earlier `--exefs` run left would make the extraction write THROUGH it into that run's input: removed
         // (only links: what is really there is overwritten by the extraction itself)
         for n in EXTRACT_ENTRIES {
@@ -216,6 +255,16 @@ pub fn prepare_extract(a: &CliArgs) -> std::io::Result<PathBuf> {
         .transpose()?;
     link(Some(&abs(&a.exefs)?), &extract.join("ExeFS"))?;
     link(romfs.as_deref(), &extract.join("RomFS.img"))?;
+    // a DirectArchive image (DMROMFS2) is read through its sidecar, found beside the image by name ("<image>.src", the host's rule too): linked with it
+    let sidecar = romfs
+        .as_ref()
+        .map(|r| {
+            let mut s = r.as_os_str().to_owned();
+            s.push(".src");
+            PathBuf::from(s)
+        })
+        .filter(|s| s.is_file());
+    link(sidecar.as_deref(), &extract.join("RomFS.img.src"))?;
     link(control.as_deref(), &extract.join("control.nacp"))?;
     let icon = Some(beside.join("icon.jpg"))
         .filter(|p| p.exists())
@@ -227,6 +276,13 @@ pub fn prepare_extract(a: &CliArgs) -> std::io::Result<PathBuf> {
 
 /// The config the chain reads, as the app's `ConfigText` writes it, for a CLI run.
 pub fn make_config(a: &CliArgs) -> Config {
+    make_config_with_env(a, |k| std::env::var_os(k))
+}
+
+fn make_config_with_env(
+    a: &CliArgs,
+    env_get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Config {
     let out = &a.out;
     let extract = out.join("extract");
     let mut c = Config::new();
@@ -284,6 +340,68 @@ pub fn make_config(a: &CliArgs) -> Config {
                 .unwrap_or_default(),
         );
     }
+    if let Some(nsp) = &a.nsp {
+        // stage 1 reads the container itself (the config keys `nsp` and `keys`; the container is detected, so a .xci is given the same way)
+        c.set(
+            "nsp",
+            fs::canonicalize(nsp)
+                .unwrap_or_else(|_| nsp.clone())
+                .to_string_lossy(),
+        );
+        let keys = a
+            .keys
+            .clone()
+            .or_else(|| {
+                env_get("IBUILDER_PROD_KEYS")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                let home = env_get("HOME").filter(|v| !v.is_empty())?;
+                let p = PathBuf::from(home).join(".switch").join("prod.keys");
+                p.is_file().then_some(p)
+            });
+        if let Some(t) = a.title {
+            c.set("nsp_title", format!("{t:016X}"));
+        }
+        if let Some(u) = &a.update {
+            c.set(
+                "nsp_update",
+                fs::canonicalize(u)
+                    .unwrap_or_else(|_| u.clone())
+                    .to_string_lossy(),
+            );
+        }
+        if !a.dlc.is_empty() {
+            c.set(
+                "nsp_dlc",
+                a.dlc
+                    .iter()
+                    .map(|d| {
+                        fs::canonicalize(d)
+                            .unwrap_or_else(|_| d.clone())
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(&ibuilder_pipeline::config::NSP_DLC_SEP.to_string()),
+            );
+        }
+        if let Some(k) = keys {
+            c.set(
+                "keys",
+                fs::canonicalize(&k)
+                    .unwrap_or_else(|_| k.clone())
+                    .to_string_lossy(),
+            );
+        }
+        c.set(
+            "game",
+            nsp.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
+    }
     if let Some(t) = a.threads {
         c.set("rewrite_jobs", t.to_string());
     }
@@ -294,6 +412,11 @@ pub fn make_config(a: &CliArgs) -> Config {
             c.set("shader_jobs", j.to_string());
         }
     }
+    if let Some(r) = &a.upstream_ref {
+        // the app's Réglages switch "Profils de jeu en ligne": the profile stage may ask the engine's repository (docs/UPSTREAM-PROFILES.md)
+        c.set("profile_upstream", "1");
+        c.set("profile_upstream_ref", r.clone());
+    }
     for (k, v) in &a.set {
         c.set(k.as_str(), v.clone());
     }
@@ -302,9 +425,59 @@ pub fn make_config(a: &CliArgs) -> Config {
 
 /// Run the chain for `a` and measure it.
 pub fn run(a: &CliArgs) -> Result<CliReport, String> {
+    run_with(a, None)
+}
+
+/// [`run`] with the way the profile stage fetches an upstream profile (`--upstream-profiles`): the binary passes its `curl` fetcher; the library itself
+/// never starts a process (the FFI links it into the app).
+#[allow(unused_variables)]
+pub fn run_with(
+    a: &CliArgs,
+    #[cfg(feature = "profile")] fetcher: Option<Arc<dyn ibuilder_profile::upstream::Fetcher>>,
+    #[cfg(not(feature = "profile"))] fetcher: Option<()>,
+) -> Result<CliReport, String> {
     check_shader_args(a)?;
     fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
-    if let Some(nup) = &a.nup {
+    if let Some(nsp) = &a.nsp {
+        if !a.exefs.as_os_str().is_empty() || a.nup.is_some() {
+            return Err("--nsp, --nup and --exefs are three ways to give the game: use one".into());
+        }
+        if !cfg!(feature = "nsp") && !a.mock {
+            return Err("--nsp needs a build with the nsp feature (on by default)".into());
+        }
+        if !nsp.is_file() {
+            return Err(format!("--nsp {} is not a file", nsp.display()));
+        }
+        if let Some(k) = &a.keys
+            && !k.is_file()
+        {
+            return Err(format!("--keys {} is not a file", k.display()));
+        }
+        if let Some(u) = &a.update
+            && !u.is_file()
+        {
+            return Err(format!("--update {} is not a file", u.display()));
+        }
+        for d in &a.dlc {
+            if !d.is_file() {
+                return Err(format!("--dlc {} is not a file", d.display()));
+            }
+            if d.to_string_lossy()
+                .contains(ibuilder_pipeline::config::NSP_DLC_SEP)
+            {
+                return Err(format!(
+                    "--dlc {}: the path holds a '|', which separates the config's nsp_dlc list",
+                    d.display()
+                ));
+            }
+        }
+    } else if a.update.is_some() {
+        return Err("--update needs --nsp (the base it superposes on)".into());
+    } else if a.title.is_some() {
+        return Err("--title needs --nsp (the container that holds the title)".into());
+    } else if !a.dlc.is_empty() {
+        return Err("--dlc needs --nsp (the game the DLC belongs to)".into());
+    } else if let Some(nup) = &a.nup {
         if !a.exefs.as_os_str().is_empty() {
             return Err("--nup and --exefs are two ways to give the game: use one".into());
         }
@@ -337,12 +510,22 @@ pub fn run(a: &CliArgs) -> Result<CliReport, String> {
     } else {
         adapters::real_adapters(&identifier)
     };
+    #[cfg(feature = "profile")]
+    if !a.mock && fetcher.is_some() {
+        adapters.profile = Arc::new(adapters::RustProfile::with_fetcher(fetcher));
+    }
     // stage 3's translator and SPIRV-Cross: the engine's own binaries as child processes (the app passes callbacks instead; this feature is never in the app)
     #[cfg(feature = "shader-host-tools")]
     if a.shaders && !a.mock {
         if let Some(engine) = &a.engine {
             let (xlate, spirv) = engine_tool_paths(engine);
             adapters.tools = Some(adapters::shaders::process_tools(&xlate, &spirv));
+            #[cfg(target_os = "macos")]
+            {
+                adapters.oodle = Some(Arc::new(oodle_mac::MacDmHostOodleProvider::new(Some(
+                    engine.clone(),
+                ))));
+            }
         }
     }
     let docs = ibuilder_pipeline::layout::Docs::new(&a.out);
@@ -482,4 +665,140 @@ pub fn report_tsv(r: &CliReport) -> String {
             .unwrap_or(0)
     ));
     s
+}
+
+/// The texts of a decisions journal's files (`.1` first), one after the other: a file whose last line has no `'\n'` (the journal is not fsynced, a
+/// crash can cut it) gets one, or that line would run into the next file's first line and replay as a decision it never was.
+pub fn join_journal_files(texts: &[String]) -> String {
+    let mut out = String::with_capacity(texts.iter().map(|t| t.len() + 1).sum());
+    for t in texts {
+        out.push_str(t);
+        if !t.is_empty() && !t.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// `ibuilder replay-decisions FILE...`: the launch lines of a device's decisions journal (`gameapp.decisions.tsv`, its `.1` first), each one decided
+/// again by this code from the facts it recorded.  The text to print, and the number of lines this code would decide otherwise (a regression, or a
+/// device on another version: the `app` field says which).
+pub fn replay_decisions_report(text: &str) -> (String, usize) {
+    let lines = ibuilder_pipeline::state::replay_journal(text);
+    let mut out = String::new();
+    let (mut same, mut differ, mut old) = (0usize, 0usize, 0usize);
+    for r in &lines {
+        let verdict = match r.matches() {
+            Some(true) => {
+                same += 1;
+                "same".to_string()
+            }
+            Some(false) => {
+                differ += 1;
+                format!("DIFFERS: now {}", r.replayed.unwrap_or("?"))
+            }
+            None => {
+                old += 1;
+                "not replayable (no facts recorded)".to_string()
+            }
+        };
+        let from = if r.app.is_empty() && r.device.is_empty() {
+            String::new()
+        } else {
+            format!("  [{} {}]", r.app, r.device)
+        };
+        out.push_str(&format!("{}  {:<13} {verdict}{from}\n", r.at, r.recorded));
+    }
+    out.push_str(&format!(
+        "{} launch line(s): {same} same, {differ} differ, {old} not replayable\n",
+        lines.len()
+    ));
+    (out, differ)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn make_config_falls_back_to_home_switch_prod_keys() {
+        // G-4.3: documented fallback --keys -> $IBUILDER_PROD_KEYS -> ~/.switch/prod.keys.
+        let root = std::env::temp_dir().join(format!(
+            "ibuilder_cli_home_keys_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let switch_dir = root.join(".switch");
+        fs::create_dir_all(&switch_dir).unwrap();
+        let nsp = root.join("game.nsp");
+        fs::write(&nsp, b"PFS0").unwrap();
+
+        let base_args = CliArgs {
+            nsp: Some(nsp.clone()),
+            out: root.join("out"),
+            ..Default::default()
+        };
+
+        // Missing ~/.switch/prod.keys -> keys is not set.
+        let c_missing = make_config_with_env(&base_args, |k| match k {
+            "HOME" => Some(root.as_os_str().to_os_string()),
+            _ => None,
+        });
+        assert_eq!(c_missing.get("keys"), None);
+
+        // Present ~/.switch/prod.keys -> picked up when --keys and IBUILDER_PROD_KEYS are absent or empty.
+        let home_keys = switch_dir.join("prod.keys");
+        fs::write(&home_keys, "# placeholder\n").unwrap();
+        let home_keys_canon = fs::canonicalize(&home_keys).unwrap();
+        let c_home = make_config_with_env(&base_args, |k| match k {
+            "HOME" => Some(root.as_os_str().to_os_string()),
+            _ => None,
+        });
+        assert_eq!(
+            c_home.get("keys"),
+            Some(home_keys_canon.to_string_lossy().as_ref())
+        );
+
+        let c_empty_env = make_config_with_env(&base_args, |k| match k {
+            "HOME" => Some(root.as_os_str().to_os_string()),
+            "IBUILDER_PROD_KEYS" => Some(OsString::from("")),
+            _ => None,
+        });
+        assert_eq!(
+            c_empty_env.get("keys"),
+            Some(home_keys_canon.to_string_lossy().as_ref())
+        );
+
+        // Precedence: IBUILDER_PROD_KEYS beats ~/.switch/prod.keys; --keys beats both.
+        let env_keys = root.join("env.keys");
+        fs::write(&env_keys, "# placeholder\n").unwrap();
+        let env_keys_canon = fs::canonicalize(&env_keys).unwrap();
+        let c_env = make_config_with_env(&base_args, |k| match k {
+            "HOME" => Some(root.as_os_str().to_os_string()),
+            "IBUILDER_PROD_KEYS" => Some(env_keys.as_os_str().to_os_string()),
+            _ => None,
+        });
+        assert_eq!(
+            c_env.get("keys"),
+            Some(env_keys_canon.to_string_lossy().as_ref())
+        );
+
+        let explicit_keys = root.join("explicit.keys");
+        fs::write(&explicit_keys, "# placeholder\n").unwrap();
+        let explicit_keys_canon = fs::canonicalize(&explicit_keys).unwrap();
+        let mut with_explicit = base_args;
+        with_explicit.keys = Some(explicit_keys);
+        let c_explicit = make_config_with_env(&with_explicit, |k| match k {
+            "HOME" => Some(root.as_os_str().to_os_string()),
+            "IBUILDER_PROD_KEYS" => Some(env_keys.as_os_str().to_os_string()),
+            _ => None,
+        });
+        assert_eq!(
+            c_explicit.get("keys"),
+            Some(explicit_keys_canon.to_string_lossy().as_ref())
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

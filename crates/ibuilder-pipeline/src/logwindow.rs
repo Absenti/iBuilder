@@ -9,8 +9,17 @@ use crate::util::list_names;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const WINDOW_SECS: i64 = 600;
+
+static TRIM_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter bumped whenever `trim_to_window` replaces a log file inode via `rename`.
+/// `FileLog` compares its cached generation against this to reopen on the new inode without extra syscalls on the hot path.
+pub(crate) fn trim_generation() -> u64 {
+    TRIM_GEN.load(Ordering::Acquire)
+}
 
 const NAMED: [&str; 5] = [UI_LOG, STAGES_LOG, CHAIN_LOG, STAGE_FILE, GUEST_LOG];
 
@@ -168,6 +177,7 @@ pub fn trim_to_window(docs: &Docs, name: &str, now: i64) -> bool {
             }
         }
         fs::rename(&tmp, &path)?;
+        TRIM_GEN.fetch_add(1, Ordering::Release);
         let moved: Vec<Mark> = marks
             .into_iter()
             .filter(|m| m.name != name || m.length >= start)
@@ -313,5 +323,43 @@ mod tests {
             b"12345",
             "no old mark: the whole file"
         );
+    }
+
+    #[test]
+    fn file_log_reopens_after_trim_to_window_replaces_inode() {
+        use crate::log::{FileLog, Log};
+        let d = TempDir::new("logtrim_reopen");
+        let docs = Docs::new(d.path());
+        let log_path = docs.stages_log();
+        let fl = FileLog::open(&log_path, "run 1").unwrap();
+        fl.line("before trim 1");
+        fl.line("before trim 2");
+        let now = 1_795_000_000;
+        let len_before = fs::metadata(&log_path).unwrap().len();
+        fl.line("inside window 1");
+        write(
+            docs.logmarks(),
+            format!(
+                "{}\n{}\n",
+                mark_line(&Mark {
+                    at: now - 660,
+                    name: STAGES_LOG.into(),
+                    length: len_before,
+                }),
+                mark_line(&Mark {
+                    at: now - 300,
+                    name: STAGES_LOG.into(),
+                    length: len_before + 5,
+                }),
+            ),
+        );
+        assert!(trim_to_window(&docs, STAGES_LOG, now));
+        fl.line("after trim 1");
+        fl.line("after trim 2");
+        let text = fs::read_to_string(&log_path).unwrap();
+        assert!(!text.contains("before trim 1"), "{text}");
+        assert!(text.contains("inside window 1"), "{text}");
+        assert!(text.contains("after trim 1"), "lost post-trim line: {text}");
+        assert!(text.contains("after trim 2"), "lost post-trim line: {text}");
     }
 }

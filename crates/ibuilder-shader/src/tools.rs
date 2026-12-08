@@ -34,10 +34,39 @@ impl ToolRun {
     }
 }
 
+/// One shader translated in memory by `xlate_mem`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemXlateItem {
+    pub spv: Vec<u8>,
+    pub reader_spv: Option<Vec<u8>>,
+    pub res_json: Vec<u8>,
+}
+
+/// Batch output of `xlate_mem`: succeeded items keyed by shader key, plus stderr and exit code.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemXlateResult {
+    pub items: std::collections::HashMap<String, MemXlateItem>,
+    pub stderr: String,
+    pub rc: i32,
+}
+
 /// The translator and SPIRV-Cross. Thread-safe: the build calls both from many threads at once.
 pub trait ShaderTools: Send + Sync {
     /// `dmsh_xlate <jobs.json> <out dir>`: `argv` = `[jobs.json, out dir]`.
     fn xlate(&self, argv: &[String]) -> ToolRun;
     /// `spirv-cross ...`: `argv` without the program name.
     fn spirv_cross(&self, argv: &[String]) -> ToolRun;
+
+    /// Zero-disk in-memory batch translation (`hc_ryujinx_translate_mem`). Returns `None` when not supported.
+    fn xlate_mem(&self, _jobs_json: &str, _codes: &[(&str, &[u8])]) -> Option<MemXlateResult> {
+        None
+    }
+    /// Zero-disk in-memory SPIRV-Cross (`gameapp_spirv_cross_mem`). Returns `None` when not supported.
+    fn spirv_cross_mem(&self, _spv: &[u8], _argv: &[String]) -> Option<ToolRun> {
+        None
+    }
+    /// Whether both in-memory entry points are wired.
+    fn supports_in_memory(&self) -> bool {
+        false
+    }
 }

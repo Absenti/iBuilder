@@ -176,6 +176,58 @@ fn strip_head(src: &str) -> String {
 }
 
 /// `dmsh_mesh.compose(vs_src, gs_src, reads)`
+/// `dmsh_mesh.guards`: the include-guard macros a source defines (`#ifndef X` directly followed by `#define X`), in order, each once
+pub fn guards(src: &str) -> Vec<String> {
+    // `re.findall(r'^\s*#ifndef (\w+)\s*\n\s*#define \1\b', src, re.M)` as a scanner: an `#ifndef NAME` with only whitespace before it back to a line start, then a run of whitespace
+    // holding a newline, then `#define NAME` ending at a word boundary (a match holds no other `#ifndef`, so the non-overlapping search finds every one)
+    use crate::text::{is_space, is_word};
+    let b = src.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut from = 0;
+    while let Some(p) = crate::text::find(src, "#ifndef ", from) {
+        from = p + 1;
+        let mut k = p;
+        while k > 0 && is_space(b[k - 1]) && b[k - 1] != b'\n' {
+            k -= 1;
+        }
+        // `^\s*`: back over whitespace (newlines too) to a line start or the text's start
+        let mut s = p;
+        while s > 0 && is_space(b[s - 1]) {
+            s -= 1;
+        }
+        if !(s == 0 || b[s - 1] == b'\n' || k == 0 || b[k - 1] == b'\n') {
+            continue;
+        }
+        let n0 = p + 8;
+        let mut n1 = n0;
+        while n1 < b.len() && is_word(b[n1]) {
+            n1 += 1;
+        }
+        if n1 == n0 {
+            continue;
+        }
+        let mut w = n1;
+        let mut nl = false;
+        while w < b.len() && is_space(b[w]) {
+            nl |= b[w] == b'\n';
+            w += 1;
+        }
+        let name = &src[n0..n1];
+        let d = w + 8; // after `#define `
+        if nl
+            && src[w..].starts_with("#define ")
+            && src[d..].starts_with(name)
+            && !(d + name.len() < b.len() && is_word(b[d + name.len()]))
+        {
+            if !out.iter().any(|m| m == name) {
+                out.push(name.to_string());
+            }
+            from = d + name.len();
+        }
+    }
+    out
+}
+
 pub fn compose(vs_src: &str, gs_src: &str, reads: &[i64]) -> Result<String, MeshErr> {
     if reads.contains(&2) || reads.is_empty() {
         return value("mesh: the kernel reads clip z or nothing");
@@ -329,13 +381,27 @@ pub fn compose(vs_src: &str, gs_src: &str, reads: &[i64]) -> Result<String, Mesh
         .map(|(i, w)| format!("dm_rec[dm_t * {n}u + {i}u] = as_type<float>({});", word(*w)))
         .collect::<Vec<_>>()
         .join(" ");
+    // nxnative 34a7b06 (610baa4d): each include guard the vertex part defines is undefined before the kernel's namespace, so each namespace has its own guarded helper
+    let undefs: Vec<String> = guards(&pulled)
+        .into_iter()
+        .map(|m| format!("#undef {m}"))
+        .collect();
     let mut out: Vec<String> = vec![
-        "#include <metal_stdlib>".into(), "#include <simd/simd.h>".into(), "#include <metal_atomic>".into(), "using namespace metal;".into(),
-        "namespace dm_v {".into(), strip_head(&pulled), "}".into(), "namespace dm_g {".into(), strip_head(&gfn), "}".into(), "using namespace dm_v;".into(),
+        "#include <metal_stdlib>".into(),
+        "#include <simd/simd.h>".into(),
+        "#include <metal_atomic>".into(),
+        "using namespace metal;".into(),
+        "namespace dm_v {".into(),
+        strip_head(&pulled),
+        "}".into(),
+    ];
+    out.extend(undefs);
+    out.extend::<Vec<String>>(vec![
+        "namespace dm_g {".into(), strip_head(&gfn), "}".into(), "using namespace dm_v;".into(),
         "struct dm_mesh_draw { device const uchar* ib; uint itype; uint first; uint count; int base_vertex; uint base_instance; };".into(),
         "struct dm_mesh_prim { bool culled [[primitive_culled]]; };".into(),
         format!("struct dm_mesh_rec {{ constant uchar* slot[{RUN_SLOTS}]; dm_mesh_draw d; uint group_end; uint n; }};"),
-    ];
+    ]);
     let Some(res) = res else {
         return value("mesh: no vertex entries");
     };

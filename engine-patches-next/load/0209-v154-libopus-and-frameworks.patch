@@ -1,0 +1,60 @@
+# engine-patches-next/load/: compile and link vendored dm/third_party/opus for nxnative 100a5f2 hle_codec.c (hwopus), and link -framework Security -framework Network for hle_ssl_apple.m and lan_discovery.m (eliminating 90 generated stand-ins).
+
+diff --git a/load/prebuild_loadable.sh b/load/prebuild_loadable.sh
+index f3e37cd..e0539c0 100755
+--- a/load/prebuild_loadable.sh
++++ b/load/prebuild_loadable.sh
+@@ -155,11 +155,12 @@ FW_FLAGS=(-framework Foundation -framework Metal -framework QuartzCore -framewor
+           -framework UIKit -framework CoreGraphics -framework CoreVideo -framework VideoToolbox -framework AudioToolbox
+           -framework CoreMedia -framework CoreFoundation -framework CoreHaptics -framework GameController -framework CoreBluetooth
+           -framework UserNotifications -framework CoreServices -framework WebKit -framework AVFoundation
+-          -framework CoreMotion -framework CoreText -framework Photos -framework ReplayKit)
++          -framework CoreMotion -framework CoreText -framework Photos -framework ReplayKit -framework Security -framework Network)
+ [ "$KIND" = device ] && FW_FLAGS+=(-framework MetalFX)
+ # The movie decoders (libvpx: VP8/VP9, dav1d: AV1) used to be empty `long f(void){return 0;}` stand-ins below, so
+ # cutscenes could not decode (and dav1d_open returned 0 with a NULL context). They are real libraries now.
+ VIDEO_LIBS=("$REPO/out-video/libvpx-$PLATFORM.a" "$REPO/out-video/libdav1d-$PLATFORM.a")
++[ -f "$OUT/libopus-$PLATFORM.a" ] && VIDEO_LIBS+=("$OUT/libopus-$PLATFORM.a")
+ if [ ! -f "${VIDEO_LIBS[0]}" ] || [ ! -f "${VIDEO_LIBS[1]}" ]; then
+     ENGINE="$ENGINE" bash "$REPO/tools/build_video_ios.sh" || { echo "build_video_ios.sh FAILED"; exit 1; }
+ fi
+diff --git a/tools/build_host_ios.sh b/tools/build_host_ios.sh
+index 848cadf..90430f8 100755
+--- a/tools/build_host_ios.sh
++++ b/tools/build_host_ios.sh
+@@ -137,7 +137,7 @@ say "== 3. compile ${#SRCS[@]} sources for $TRIPLE =="
+ 
+ INCS=(-I"$ENGINE/dm/gfx/nvn/include" -I"$INC" -I"$ENGINE/dm/third_party/vulkan-headers/include"
+       -I"$PROF" -I"$ENGINE/dm/third_party/libvpx" -I"$ENGINE/dm/third_party/dav1d/include"
+-      -I"$ENGINE/dm/third_party/stb_vorbis")
++      -I"$ENGINE/dm/third_party/stb_vorbis" -I"$ENGINE/dm/third_party/opus/include")
+ # gen_build.py also adds the directory of every source, so relative includes resolve as usual.
+ for d in "$ENGINE/dm/host" "$ENGINE/dm/gfx" "$ENGINE/dm/gfx/nvn" "$ENGINE/dm/gfx/tex" "$ENGINE/dm/gfx/vk" "$ENGINE/dm/gfx/gl"; do
+     INCS+=(-I"$d")
+@@ -199,4 +199,26 @@ if [ -n "$OBJS" ]; then
+     say "== 4. $OUT/libdmhost-$PLATFORM.a: $(ls -l "$OUT/libdmhost-$PLATFORM.a" | awk '{print $5}') bytes, $(echo "$OBJS" | wc -l | tr -d ' ') objects =="
+     file "$OUT/libdmhost-$PLATFORM.a" | tee -a "$LOG"
+ fi
++# 4b. vendored libopus (nxnative 100a5f2 hwopus service in hle_codec.c): compiled hidden so internal symbols never collide with guest modules
++if [ -d "$ENGINE/dm/third_party/opus" ]; then
++    OPUS="$ENGINE/dm/third_party/opus"
++    OPUS_OBJ="$OUT/opus-obj-$PLATFORM"; rm -rf "$OPUS_OBJ"; mkdir -p "$OPUS_OBJ"
++    OPUS_HELPER="$OPUS_OBJ/compile_opus.sh"
++    cat > "$OPUS_HELPER" <<OPUSEOF
++#!/usr/bin/env bash
++src="\$1"
++flat="\$(echo "\${src#$OPUS/}" | tr '/' '_').o"
++clang -O2 -g -fvisibility=hidden -target "$TRIPLE" -isysroot "$SDK" \
++    -DOPUS_BUILD -DUSE_ALLOCA -DHAVE_LRINTF -DHAVE_LRINT \
++    -DOPUS_ARM_MAY_HAVE_NEON_INTR -DOPUS_ARM_PRESUME_NEON_INTR -DOPUS_ARM_PRESUME_AARCH64_NEON_INTR \
++    -I"$OPUS" -I"$OPUS/include" -I"$OPUS/celt" -I"$OPUS/silk" -I"$OPUS/src" \
++    -c "\$src" -o "$OPUS_OBJ/\$flat" > "$OPUS_OBJ/\$flat.log" 2>&1
++OPUSEOF
++    chmod +x "$OPUS_HELPER"
++    find "$OPUS" -name '*.c' | sort | xargs -P "$JOBS" -I{} "$OPUS_HELPER" {} || { say "libopus compile FAILED"; exit 1; }
++    OPUS_OBJS=$(find "$OPUS_OBJ" -name '*.o' | sort)
++    rm -f "$OUT/libopus-$PLATFORM.a"
++    ar rcs "$OUT/libopus-$PLATFORM.a" $OPUS_OBJS
++    say "== 4b. $OUT/libopus-$PLATFORM.a: $(ls -l "$OUT/libopus-$PLATFORM.a" | awk '{print $5}') bytes, $(echo "$OPUS_OBJS" | wc -l | tr -d ' ') objects =="
++fi
+ say "log: $LOG   per-source logs: $OBJ/*.log"

@@ -1,4 +1,5 @@
-//! Where the bytes of a file come from: a range of a file on disk (a loose file, or a member of a `DMROMFS1` image) read with `pread`, or a slice in memory.
+//! Where the bytes of a file come from: a range of a file on disk (a loose file, or a member of a `DMROMFS1` image) read with `pread`, a range of a
+//! DirectArchive image whose data stays in the game's container (a [`ReadAt`] over the image's sidecar, `crate::image`), or a slice in memory.
 //!
 //! The Python reads every file whole (`f.read()`, 1.8 GB resident for Grizzy's 2.5 GB RomFS); a Rust reader asks for what it needs. A 380 MB `.resS` full of
 //! texture data is only *searched* (in 1 MiB chunks) and read whole only when a container magic is in it; a Unity serialized file is read through its metadata
@@ -56,42 +57,21 @@ impl Source for MemSource<'_> {
     }
 }
 
-/// A byte range of an open file (the whole file, or one member of an image)
-#[derive(Clone)]
-pub struct FileSource {
-    file: Arc<File>,
-    base: u64,
-    len: u64,
+/// `pread` over the bytes of an image: a file on disk, or the data of a DirectArchive image (`DMROMFS2`) served out of the game's container through its
+/// sidecar (`ibuilder-nup`'s `image_data`: a `pread` on a `.nup`'s raw extents for `DMSRC001`, the decoded RomFS of an NCA for `DMSRC002`).
+///
+/// Like `pread`, a read may be short; a read that would land in a range the implementation cannot serve is an error, never zeros (a DirectArchive image's data
+/// region is a hole: reading it as a file would give zeros for every byte of the game).
+pub trait ReadAt: Send + Sync {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize>;
 }
 
-impl FileSource {
-    pub fn new(file: Arc<File>, base: u64, len: u64) -> FileSource {
-        FileSource { file, base, len }
-    }
-    pub fn open(path: &std::path::Path) -> io::Result<FileSource> {
-        let f = File::open(path)?;
-        let len = f.metadata()?.len();
-        Ok(FileSource {
-            file: Arc::new(f),
-            base: 0,
-            len,
-        })
-    }
-}
-
-impl Source for FileSource {
-    fn len(&self) -> u64 {
-        self.len
-    }
+impl ReadAt for File {
     #[cfg(unix)]
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
         use std::os::unix::fs::FileExt;
-        if off >= self.len {
-            return Ok(0);
-        }
-        let n = buf.len().min((self.len - off) as usize);
         loop {
-            match self.file.read_at(&mut buf[..n], self.base + off) {
+            match FileExt::read_at(self, buf, off) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 r => return r,
             }
@@ -103,6 +83,50 @@ impl Source for FileSource {
             io::ErrorKind::Unsupported,
             "pread needs a unix target",
         ))
+    }
+}
+
+/// A byte range of an open file or of an image's data (the whole file, or one member of an image)
+#[derive(Clone)]
+pub struct FileSource {
+    data: Arc<dyn ReadAt>,
+    base: u64,
+    len: u64,
+}
+
+impl FileSource {
+    pub fn new(file: Arc<File>, base: u64, len: u64) -> FileSource {
+        FileSource {
+            data: file,
+            base,
+            len,
+        }
+    }
+    /// `[base, base + len)` of `data` (a member of an image whose bytes are not in its file)
+    pub fn over(data: Arc<dyn ReadAt>, base: u64, len: u64) -> FileSource {
+        FileSource { data, base, len }
+    }
+    pub fn open(path: &std::path::Path) -> io::Result<FileSource> {
+        let f = File::open(path)?;
+        let len = f.metadata()?.len();
+        Ok(FileSource {
+            data: Arc::new(f),
+            base: 0,
+            len,
+        })
+    }
+}
+
+impl Source for FileSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if off >= self.len {
+            return Ok(0);
+        }
+        let n = buf.len().min((self.len - off) as usize);
+        self.data.read_at(self.base + off, &mut buf[..n])
     }
 }
 

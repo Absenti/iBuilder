@@ -1,0 +1,358 @@
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 0fbd86e..f154de8 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -119,6 +119,9 @@ static inline uint64_t tex_slot_h(const uint64_t *tex, const uint64_t *img, unsi
+ static void shmap_load(void);
+ static int prepare_on(void);
+ static int g_warm_started;
++static _Atomic int g_warm_running;   // Background warm-up has not finished yet (the loading screen on entering a run waits a little longer based on this, see mtl_warm_wait)
++static _Atomic int g_warm_bg;   // the prewarm runs beside the game (no prepare step: no window, or DM_PSO_PREPARE=0), not before its first frame
++static _Atomic int g_warm_stop;   // the process is ending (mtl_warm_stop): the prewarm takes no more lines
+ static void warm_claim(void);
+ #ifndef guest_clock_freeze_for
+ void guest_clock_freeze_for(int reason, int on);
+@@ -215,6 +218,7 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+ static uint64_t g_dva_count_cap, g_dva_guard;   // DM_PSO_ARCHIVE_COUNT (pipelines), DM_PSO_ARCHIVE_GUARD_MB (bytes; 0: no guard)
+ static _Atomic uint64_t g_dva_count, g_dva_since_write;   // pipelines in the archive (the file's, from its .hdr, + those added in this run); added since the last good write
+ static _Atomic int g_dva_writing;   // dva_write holds or wants g_dva_rw: a lookup misses at once
++static _Atomic int g_dva_ending, g_dva_saving;
+ static _Atomic uint64_t g_dva_nofrag; static int dva_storable(int kind, id d);   // draft 0509: pipelines without a fragment stage left out of the archive
+ static _Atomic uint64_t g_dva_waited, g_dva_busy;   // lookups that waited for an add and then looked; lookups that missed because the archive was being written or the wait ran out
+ static NSMutableArray<NSArray *> *g_dva_since;   // the descriptors added since the last good write (g_dva_lk): back to the waiting list when a write fails (M3)
+@@ -353,6 +357,7 @@ static int dva_on(void) {
+                     g_dva_pend = [NSMutableArray array]; g_dva_since = [NSMutableArray array]; g_dva_saves = dispatch_group_create();
+                     g_dva_q = dispatch_queue_create("dm.nvn.pso-binary-archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+                     g_dva_size = dva_file_size(g_dva_path); g_dva_capped = g_dva_size >= g_dva_cap || atomic_load(&g_dva_count) >= g_dva_count_cap; g_dva_last_ser_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++                    atomic_store(&g_dva_ending, 0); atomic_store(&g_dva_saving, 0);
+                     DVA_ST_SET(1);
+                     MLOG("pipeline binary archive (engine-patches/0414): %s, %.1f MB of the %.0f MB cap, %llu of the %llu pipelines cap%s; written %llu s after the first pipeline added, then at most "
+                          "every size / 512 KB/s, and at every background or end; render, compute and mesh pipelines, none dropped for heat", name.UTF8String, g_dva_size / 1048576.0, g_dva_cap / 1048576.0,
+@@ -472,9 +477,17 @@ static void dva_cap_reached(void) {   // g_dva_lk held: nothing more is added, t
+ static void dva_tick(void) {
+     os_unfair_lock_lock(&g_dva_lk); g_dva_tick_set = 0; os_unfair_lock_unlock(&g_dva_lk);
+     if (DVA_ST() != 1) return;
++    if (atomic_load(&g_warm_stop) || atomic_load(&g_gfx_teardown) || atomic_load(&g_dva_ending)) return;
++    if (atomic_load(&g_warm_running) && !atomic_load(&g_warm_bg)) {
++        os_unfair_lock_lock(&g_dva_lk);
++        dva_schedule(DVA_TICK_MS);
++        os_unfair_lock_unlock(&g_dva_lk);
++        return;
++    }
+     int th = dva_thermal(); int low = dva_avail() < (400ull << 20);
+-    unsigned allow = th >= 3 || low ? 0 : th == 2 ? DVA_HOT_BATCH : UINT_MAX, done = 0;
++    unsigned allow = th >= 3 || low ? 0 : th == 2 ? DVA_HOT_BATCH : 24, done = 0;
+     for (;;) {
++        if (atomic_load(&g_warm_stop) || atomic_load(&g_gfx_teardown) || atomic_load(&g_dva_ending)) break;
+         os_unfair_lock_lock(&g_dva_lk);
+         NSArray *it = done < allow && g_dva_pend.count && !g_dva_capped ? g_dva_pend[0] : nil;
+         if (it) [g_dva_pend removeObjectAtIndex:0];
+@@ -483,6 +496,7 @@ static void dva_tick(void) {
+         if (done) usleep(DVA_ADD_GAP_US);   // M1: room for the lookups between two adds
+         dva_add(it); done++;
+     }
++    if (atomic_load(&g_warm_stop) || atomic_load(&g_gfx_teardown) || atomic_load(&g_dva_ending)) return;
+     os_unfair_lock_lock(&g_dva_lk);
+     unsigned left = g_dva_capped ? 0 : (unsigned)g_dva_pend.count;
+     if (left) { if (!allow) atomic_fetch_add(&g_dva_held, 1); dva_schedule(allow ? DVA_TICK_MS : 5 * DVA_TICK_MS); }
+@@ -492,6 +506,7 @@ static void dva_tick(void) {
+ // A pipeline from the archive, or nil (the caller then builds it as before and offers it with dva_offer). kind 0 render, 1 compute, 2 mesh (d: its descriptor)
+ static id dva_lookup(int kind, id d) {
+     if (!dva_on()) return nil;
++    if (atomic_load_explicit(&g_dva_count, memory_order_relaxed) == 0) { atomic_fetch_add(&g_dva_miss, 1); return nil; }
+     int got = !atomic_load(&g_dva_writing) && !pthread_rwlock_tryrdlock(&g_dva_rw);
+     if (!got && !atomic_load(&g_dva_writing)) {   // M1: an add holds the lock: wait for it (up to DVA_LOOKUP_WAIT_US), a compile costs far more; a write: miss at once
+         uint64_t w0 = bp_now();
+@@ -543,19 +558,27 @@ static void dva_offer(int kind, id d) {
+ // heat: an end is short), then the write, and the caller waits for it (the timer's ticks are not waited for)
+ static void dva_save(int wait_ms, int ending) {
+     if (DVA_ST() != 1) return;
++    if (ending) {
++        if (atomic_exchange(&g_dva_ending, 1)) return;
++    } else {
++        if (atomic_load(&g_dva_ending)) return;
++        if (wait_ms <= 0 && atomic_exchange(&g_dva_saving, 1)) return;
++    }
+     int bg = wait_ms <= 0;
+     uint64_t t0 = bp_now(), budget_ms = bg ? DVA_BG_FIRST_ADD_MS : (uint64_t)wait_ms / 2; int pend = 0;
+     os_unfair_lock_lock(&g_dva_lk); pend = (int)g_dva_pend.count; os_unfair_lock_unlock(&g_dva_lk);
+     NSUInteger task = bg ? dva_bg_begin() : 0;
+     dispatch_group_async(g_dva_saves, g_dva_q, ^{ @autoreleasepool {
+-        if (bg) dva_write(1);   // what is in the archive already, before anything else
++        if (bg && !atomic_load(&g_dva_ending)) dva_write(1);   // what is in the archive already, before anything else
+         for (;;) {   // adds are compiles, usually from the system's cache
++            if (!ending && atomic_load(&g_dva_ending)) break;
+             if ((bp_now() - t0) / 1000000ull >= budget_ms) break;
+             os_unfair_lock_lock(&g_dva_lk); NSArray *it = g_dva_pend.count && !g_dva_capped ? g_dva_pend[0] : nil; if (it) [g_dva_pend removeObjectAtIndex:0]; os_unfair_lock_unlock(&g_dva_lk);
+             if (!it) break;
+             dva_add(it);
+         }
+-        dva_write(1);
++        if (ending || !atomic_load(&g_dva_ending)) dva_write(1);
++        if (bg) atomic_store(&g_dva_saving, 0);
+         dva_bg_end(task);
+     } });
+     if (wait_ms <= 0) return;
+@@ -11489,9 +11512,6 @@ static void c1_store(NvShader *o) {
+ static os_unfair_lock g_warm_lock = OS_UNFAIR_LOCK_INIT;
+ static _Atomic int g_warm_ready;
+ static uint64_t g_warm_t0;
+-static _Atomic int g_warm_running;   // Background warm-up has not finished yet (the loading screen on entering a run waits a little longer based on this, see mtl_warm_wait)
+-static _Atomic int g_warm_bg;   // the prewarm runs beside the game (no prepare step: no window, or DM_PSO_PREPARE=0), not before its first frame
+-static _Atomic int g_warm_stop;   // the process is ending (mtl_warm_stop): the prewarm takes no more lines
+ static _Atomic uint64_t g_warm_shaders, g_warm_rps, g_warm_mps, g_warm_cps, g_warm_skip_fz, g_warm_skip_stale;   // the prewarm's workers count into them
+ static id<MTLRenderPipelineState> mtk_build(const pso_key *, NvShader *, NvShader *, NvShader *, NSError **, int *);
+ static _Atomic uint64_t g_mtk_arch, g_mtk_built, g_mtk_dev;   // native mesh pipelines (mtk_build, all threads): taken from the pipeline archive, built and captured for it (arch_harvest), built with no Metal 4 descriptor (not kept)
+@@ -19031,13 +19051,19 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long head, long lines) {
+         os_unfair_lock_unlock(&st->lock);
+     });
+     int shown = 0, detached = 0;
+-    long last_done = atomic_load(&g_warm_done);
+-    uint64_t last_progress = t0, stop_t0 = 0;
++    long last_done = atomic_load(&g_warm_done), last_log_done = last_done;
++    uint64_t last_progress = t0, stop_t0 = 0, last_log_t = t0;
+     while (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 50 * (int64_t)NSEC_PER_MSEC))) {
+-        // the screen shows past 0.5 s, unless the rate so far says the rest takes less than 0.3 s more (no screen that flashes up and goes)
++        // the screen shows past 0.5 s, unless the rate so far says the rest takes less than 0.3 s more (no screen that flashes up and goes), or past 1.5 s unconditionally
+         uint64_t now = bp_now(), el = now - t0; long done = atomic_load(&g_warm_done); double rest = done ? (double)el * (double)(lines - done) / (double)done : 1e18;
+         if (done != last_done) { last_done = done; last_progress = now; }
+-        if (!shown && el >= 500000000ull && rest >= 3e8) { shown = 1; MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, the progress screen shows", done, lines, el / 1e9); }
++        if (!shown && el >= 500000000ull && (rest >= 3e8 || el >= 1500000000ull)) {
++            shown = 1; last_log_t = now; last_log_done = done;
++            MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, the progress screen shows", done, lines, el / 1e9);
++        } else if (shown && done != last_log_done && now - last_log_t >= 1000000000ull) {
++            last_log_t = now; last_log_done = done;
++            MLOG("pipeline prepare: %ld of %ld lines done after %.1f s", done, lines, el / 1e9);
++        }
+         if (shown) front_progress("Preparing shaders", done, lines);
+         int stopping = atomic_load(&g_warm_stop) || atomic_load(&g_gfx_teardown);
+         if (stopping && !stop_t0) stop_t0 = now;
+@@ -19575,13 +19601,37 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+         }
+     } });
+ }
++static NSArray<WarmTask *> *warm_cap_tasks(NSArray<WarmTask *> *tasks, long max_lines, long *lines, long *skipped) {
++    if (max_lines <= 0) { atomic_store(&g_warm_capped, 0); if (skipped) *skipped = 0; return tasks; }
++    NSMutableArray<WarmTask *> *out = [NSMutableArray arrayWithCapacity:tasks.count];
++    long n = 0, drop = 0; int capped = 0;
++    for (WarmTask *t in tasks) {
++        long tl = warm_task_lines(t);
++        if (n >= max_lines) { capped = 1; drop += tl; continue; }
++        if (t->kind == 1 && n + tl > max_lines) {
++            long take = max_lines - n;
++            WarmTask *c = [WarmTask new];
++            c->kind = t->kind; c->vkey = t->vkey; c->fkey = t->fkey; c->tkey = t->tkey; c->key = t->key;
++            c->stage = t->stage; c->src = t->src; c->line = t->line;
++            c->rs = [[t->rs subarrayWithRange:NSMakeRange(0, (NSUInteger)take)] mutableCopy];
++            [out addObject:c];
++            n += take; drop += tl - take; capped = 1;
++            continue;
++        }
++        [out addObject:t]; n += tl;
++    }
++    atomic_store(&g_warm_capped, capped);
++    if (skipped) *skipped = drop;
++    *lines = n;
++    return out;
++}
+ static void warm_start(void) {
+     if (g_warm_started++) return;
+     const char *manifest_env = getenv("DM_PSO_MANIFEST");
+     NSArray<NSString *> *paths = warm_paths(manifest_env);
+     if (!paths) return;
+     {   // engine-patches/0415: which of the lists is the seed (the tail's speculative rows)
+-        const char *em = getenv("DM_PSO_MANIFEST"); NSString *sp = em && *em ? nil : [g_shmap_path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_manifest.tsv"];
++        const char *em = getenv("DM_PSO_MANIFEST"); NSString *sp = em && *em ? nil : pso_manifest_seed_path();
+         NSUInteger ix = sp ? [paths indexOfObject:sp] : NSNotFound; g_warm_seed_src = ix == NSNotFound ? -1 : (int)ix;
+         g_warm_seed_path = g_warm_seed_src >= 0 ? sp : nil;
+     }
+@@ -19602,7 +19652,7 @@ static void warm_start(void) {
+     warm_budget_begin(!g_pre_tool);
+     atomic_store(&g_warm_running, 1);
+     if (prepare_on()) {
+-        long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_seen_first(warm_parse_cap(paths, cap, &lines, &skipped), &lines);   // engine-patches/0545: shader_seen.tsv first
++        long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_cap_tasks(warm_seen_first(warm_parse(paths, &lines), &lines), cap, &lines, &skipped);   // engine-patches/0545: shader_seen.tsv first before cap
+         if (skipped_community) atomic_store(&g_warm_capped, 1);
+         if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
+             MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
+@@ -19629,7 +19679,7 @@ static void warm_start(void) {
+     dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-warm", attr);
+     atomic_store(&g_warm_bg, 1);
+     bg_async(q, ^{ @autoreleasepool {
+-        long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_seen_first(warm_parse_cap(paths, cap, &lines, &skipped), &lines);
++        long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_cap_tasks(warm_seen_first(warm_parse(paths, &lines), &lines), cap, &lines, &skipped);
+         if (skipped_community) atomic_store(&g_warm_capped, 1);
+         if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
+             MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index e9ee73f..1e8e74f 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -46,7 +46,7 @@ static void mtl_session_reset(void) {
+     if (g_pso_user_fd >= 0) close(g_pso_user_fd);
+     g_pso_user_fd = -1; g_pso_user_checked = 0; g_pso_user_seen = nil;
+     os_unfair_lock_unlock(&g_pso_user_lock);
+-    g_warm_seed_src = -1; g_warm_tail_skipped = 0;
++    g_warm_seed_src = -1; g_warm_tail_skipped = 0; g_warm_seed_path = nil; g_warm_seed_order = nil;
+ }
+ 
+ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -365,6 +365,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     atomic_store_explicit(&g_warm_ready, 0, memory_order_release);
+     os_unfair_lock_unlock(&g_warm_lock);
+     atomic_store(&g_warm_prepare_detached, 0);
++    atomic_store(&g_dva_ending, 0); atomic_store(&g_dva_saving, 0);
+     g_pso_user_seen = nil; g_progpf_seen = nil; g_hy_kick_set = nil;
+     g_pre_known = nil; g_pre_fails = nil; g_pre_nolib_file = nil; g_pre_nolib = 0;
+     g_arch_bundles = nil; g_arch_bundle_whole = 1; g_bundle_dir = nil; g_arch_dir = nil;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index f70ff82..1323a37 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1483,3 +1483,10 @@ t_pso_warm_stall: t_pso_warm_stall.m $(MTL_T_DEP)
+ .PHONY: check_t_pso_warm_stall
+ check_t_pso_warm_stall: t_pso_warm_stall
+ 	MTL_DEBUG_LAYER=1 ./t_pso_warm_stall
++
++# engine-patches-next/0559: .tsv.gz seed recognition, shader_seen.tsv priority before cap, dva_lookup fast-path
++t_pso_seed_gz: t_pso_seed_gz.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_seed_gz.m $(MTL_T_SRC) $(FW) -lz
++.PHONY: check_t_pso_seed_gz
++check_t_pso_seed_gz: t_pso_seed_gz
++	MTL_DEBUG_LAYER=1 ./t_pso_seed_gz
+diff --git a/dm/gfx/tests/t_pso_seed_gz.m b/dm/gfx/tests/t_pso_seed_gz.m
+new file mode 100644
+index 0000000..573131b
+--- /dev/null
++++ b/dm/gfx/tests/t_pso_seed_gz.m
+@@ -0,0 +1,130 @@
++// engine-patches-next/0559: .tsv.gz seed recognition, shader_seen.tsv priority before 6000-row cap, and dva_lookup fast-path on g_dva_count == 0.
++#include "../nvn/nvn_mtl.m"
++#include <zlib.h>
++
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++
++static int checks, failed;
++#define EXPECT(name, want, got) do { long long w_ = (long long)(want), g_ = (long long)(got); checks++; \
++    if (w_ != g_) { printf("FAIL %s: expected %lld, got %lld (line %d)\n", name, w_, g_, __LINE__); failed++; } } while (0)
++
++static int write_gz(NSString *path, NSString *text) {
++    gzFile f = gzopen(path.fileSystemRepresentation, "wb");
++    if (!f) return 0;
++    NSData *d = [text dataUsingEncoding:NSUTF8StringEncoding];
++    int n = gzwrite(f, d.bytes, (unsigned)d.length);
++    int rc = gzclose(f);
++    return n == (int)d.length && rc == Z_OK;
++}
++
++static int compile_fixture(NSString *dir, NSString *library) {
++    NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\nkernel void cs() {}\n";
++    NSString *metal = [dir stringByAppendingPathComponent:@"fixture.metal"];
++    if (![source writeToFile:metal atomically:YES encoding:NSUTF8StringEncoding error:nil]) return 0;
++    NSTask *c = [NSTask new]; c.executableURL = [NSURL fileURLWithPath:@"/usr/bin/xcrun"];
++    c.arguments = @[@"-sdk", @"macosx", @"metal", metal, @"-o", library];
++    NSError *err = nil;
++    if (![c launchAndReturnError:&err]) return 0;
++    [c waitUntilExit];
++    return c.terminationStatus == 0;
++}
++
++int main(void) {
++    @autoreleasepool {
++        NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"t_pso_seed_gz_%d", getpid()]];
++        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
++        NSString *library = [dir stringByAppendingPathComponent:@"fixture.metallib"];
++        if (!compile_fixture(dir, library)) { printf("FAIL compile_fixture\n"); return 1; }
++
++        // Build 6005 compute entries in shader_map and pso_manifest.tsv.gz; only the first 6 need .metallib/.json on disk for warm_start().
++        NSMutableDictionary *shmap = [NSMutableDictionary dictionaryWithCapacity:6005];
++        NSMutableString *manifest = [NSMutableString string];
++        NSFileManager *fm = NSFileManager.defaultManager;
++        for (int i = 0; i < 6005; i++) {
++            NSString *mk = [NSString stringWithFormat:@"%016x", i];
++            shmap[mk] = @"compute";
++            NSString *ck = [mk stringByAppendingString:@"_b"];
++            [manifest appendFormat:@"C\t%@\n", ck];
++            if (i < 5 || i == 6004) {
++                NSDictionary *refl = @{@"chain": @DMSH_CHAIN, @"route": @"B", @"entry": @"cs", @"entry_z": @"cs", @"bindings": @[], @"vertex_inputs": @[]};
++                NSData *json = [NSJSONSerialization dataWithJSONObject:refl options:0 error:nil];
++                [json writeToFile:[dir stringByAppendingPathComponent:[ck stringByAppendingString:@".json"]] atomically:YES];
++                [fm copyItemAtPath:library toPath:[dir stringByAppendingPathComponent:[ck stringByAppendingString:@".metallib"]] error:nil];
++            }
++        }
++        NSString *gz_path = [dir stringByAppendingPathComponent:@"pso_manifest.tsv.gz"];
++        EXPECT("write pso_manifest.tsv.gz", 1, write_gz(gz_path, manifest));
++
++        // Put the 6005th shader (index 6004, beyond DM_IOS_WARM_MAX_DEFAULT=6000) into shader_seen.tsv.
++        NSString *seen_key = [NSString stringWithFormat:@"%016x", 6004];
++        NSString *seen_path = [dir stringByAppendingPathComponent:@"shader_seen.tsv"];
++        EXPECT("write shader_seen.tsv", 1, [[seen_key stringByAppendingString:@"\n"] writeToFile:seen_path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
++
++        NSString *shmap_path = [dir stringByAppendingPathComponent:@"shader_map.tsv"];
++        [@"" writeToFile:shmap_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
++
++        // 1. Test .tsv.gz seed recognition + shader_seen.tsv priority before 6000-row cap
++        g_shmap = shmap;
++        g_shmap_path = shmap_path;
++        g_warm_seed_src = 0;
++        long lines = 0, skipped = 0;
++        NSArray<WarmTask *> *parsed = warm_parse(@[gz_path], &lines);
++        EXPECT("warm_parse reads all 6005 rows from .tsv.gz", 6005, lines);
++        NSArray<WarmTask *> *prioritized = warm_seen_first(parsed, &lines);
++        NSArray<WarmTask *> *capped = warm_cap_tasks(prioritized, 6000, &lines, &skipped);
++        EXPECT("warm_cap_tasks caps at 6000 rows", 6000, lines);
++        EXPECT("warm_cap_tasks skips 5 rows", 5, skipped);
++        EXPECT("warm_cap_tasks sets g_warm_capped", 1, atomic_load(&g_warm_capped));
++        EXPECT("seen row beyond line 6000 moved to index 0", 1, [capped[0]->key isEqualToString:[seen_key stringByAppendingString:@"_b"]]);
++        EXPECT("g_warm_seed_order set for seen-first", 1, g_warm_seed_order != nil);
++
++        // 2. Test warm_start() with .tsv.gz seed (no DM_PSO_MANIFEST override) + mtl_session_reset()
++        unsetenv("DM_PSO_MANIFEST");
++        setenv("DM_PSO_PREPARE", "1", 1);
++        setenv("DM_PSO_PREPARE_PERCENT", "100", 1);
++        setenv("DM_PSO_WARM_MAX", "2", 1);
++        setenv("DM_PSO_USER", [dir stringByAppendingPathComponent:@"pso_user.tsv"].UTF8String, 1);
++        setenv("DM_NVN_SHMAP", shmap_path.UTF8String, 1);
++        setenv("DM_MSL_DIR", dir.UTF8String, 1);
++        setenv("DM_PSO_BINARY_ARCHIVE", "1", 1);
++        setenv("DM_PSO_BINARY_DIR", [dir stringByAppendingPathComponent:@"dva"].UTF8String, 1);
++        [fm createDirectoryAtPath:[dir stringByAppendingPathComponent:@"dva"] withIntermediateDirectories:YES attributes:nil error:nil];
++        setenv("DM_PSO_MTL4", "0", 1);
++
++        mtl_init();
++        g_msl_dir = dir; g_shmap = shmap; g_shmap_path = shmap_path;
++        warm_start();
++        EXPECT("warm_start recognizes .tsv.gz seed (g_warm_seed_src >= 0)", 1, g_warm_seed_src >= 0);
++        EXPECT("g_warm_seed_path ends with pso_manifest.tsv.gz", 1, [g_warm_seed_path hasSuffix:@"pso_manifest.tsv.gz"]);
++        EXPECT("warm_start builds capped 2 lines", 2, atomic_load(&g_warm_done));
++        EXPECT("warm_start prioritized seen row (2 cps)", 2, g_warm_cps);
++
++        // 3. Test dva_lookup fast-path on g_dva_count == 0 (even with write lock held, does not block or bump g_dva_busy)
++        atomic_store(&g_dva_count, 0);
++        g_dva_hits = 0; g_dva_miss = 0; g_dva_busy = 0;
++        id<MTLLibrary> lib = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:library] error:nil];
++        id<MTLFunction> fn = [lib newFunctionWithName:@"cs"];
++        MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
++        cd.computeFunction = fn;
++        pthread_rwlock_wrlock(&g_dva_rw);
++        id ps = dva_lookup(1, cd);
++        pthread_rwlock_unlock(&g_dva_rw);
++        EXPECT("dva_lookup returns nil when g_dva_count == 0", 1, ps == nil);
++        EXPECT("dva_lookup fast-path skips lookup (hits == 0)", 0, g_dva_hits);
++        EXPECT("dva_lookup fast-path records miss (miss == 1)", 1, g_dva_miss);
++        EXPECT("dva_lookup fast-path skips rwlock (busy == 0)", 0, g_dva_busy);
++
++        dm_gfx_teardown();
++        EXPECT("mtl_session_reset clears g_warm_seed_src", -1, g_warm_seed_src);
++        EXPECT("mtl_session_reset clears g_warm_seed_path", 1, g_warm_seed_path == nil);
++        EXPECT("mtl_session_reset clears g_warm_seed_order", 1, g_warm_seed_order == nil);
++
++        [fm removeItemAtPath:dir error:nil];
++        printf("t_pso_seed_gz: %d checks, %d failed\n", checks, failed);
++        return failed ? 1 : 0;
++    }
++}

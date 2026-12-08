@@ -1,0 +1,26 @@
+[package]
+name = "ibuilder-air"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "On-device Apple AIR (.metallib) emitter and Metal GPU validation oracle for the nxnative shader ABI"
+
+[build-dependencies]
+cc = "1"
+# Reads the vendored SPIR-V grammar (spirv-grammar/) to generate the opcode / enumerant tables.
+serde_json = "1"
+
+[dev-dependencies]
+ibuilder-testkit = { path = "../ibuilder-testkit" }
+
+[[bin]]
+name = "air_oracle"
+path = "src/bin/air_oracle.rs"
+
+[[bin]]
+name = "air_corpus"
+path = "src/bin/air_corpus.rs"
+
+[[bin]]
+name = "air_fuzz"
+path = "src/bin/air_fuzz.rs"

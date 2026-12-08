@@ -2,8 +2,10 @@
 //! the pixel shaders' SPH input maps a mesh shader's `partner_reads` needs.
 //!
 //! `mesh_finish(pair)` takes the vertex shader's `<vk>_b.metal`, the geometry shader's lean kernel `<gk>_bl3.metal` and its `<gk>_bl3.json` (`geometry.capture_reads`), composes the
-//! mesh library and writes it under the library name `<vk>_<gk>_m3.metal` (iOS, source mode). A pair that lacks one of the three counts as `missing a library`, a pair
-//! `dmsh_mesh.compose` refuses as `not composed` (`[RED] mesh <vk> <gk>: <message>`); the others are `built`.
+//! mesh library and writes it under the library name `<vk>_<gk>_m3.metal` (iOS, source mode). nxnative 34a7b06 (610baa4d): the pairs are every variation pair of the split's
+//! `geo_pairs.tsv` too; a pair whose geometry shader has no lean kernel counts as `no lean geometry kernel`, one whose vertex library is missing as `missing a library`; a pair
+//! `dmsh_mesh.compose` refuses is `not composed` with a `[RED] mesh <vk> <gk>: <message>` line when the game drew it or the profile names it (`asked`), else
+//! `variation pairs not composed`, silently; the others are `built`.
 use crate::cache::Stored;
 use crate::jobs::{CTL_MAGIC, find, is_nvn2};
 use crate::library::Source;
@@ -60,6 +62,10 @@ pub struct MeshStats {
     pub built: usize,
     pub missing: usize,
     pub not_composed: usize,
+    /// nxnative 34a7b06: the geometry shader has no lean passthrough kernel (`_bl3`), or it was not built in this build
+    pub no_lean: usize,
+    /// a variation pair (geo_pairs.tsv only) that dmsh_mesh.compose refused: counted, no [RED] line, as the host still draws it the compute way
+    pub variation_not_composed: usize,
     /// an exception the Python does not catch (its build stops there): the pair gets no library
     pub crashed: usize,
     /// a library composed but not written to its file (a Rust-only outcome: the Python keeps it in memory): its own count, not `crashed`
@@ -76,6 +82,8 @@ impl MeshStats {
             "built" => self.built += 1,
             "missing a library" => self.missing += 1,
             "not composed" => self.not_composed += 1,
+            "no lean geometry kernel" => self.no_lean += 1,
+            "variation pairs not composed" => self.variation_not_composed += 1,
             "failed to write" => self.write_failed += 1,
             _ => self.crashed += 1,
         }
@@ -86,6 +94,8 @@ impl MeshStats {
             "built" => self.built,
             "missing a library" => self.missing,
             "not composed" => self.not_composed,
+            "no lean geometry kernel" => self.no_lean,
+            "variation pairs not composed" => self.variation_not_composed,
             "failed to write" => self.write_failed,
             _ => self.crashed,
         }
@@ -111,6 +121,7 @@ impl MeshStats {
 
 enum One {
     Built(String, Vec<u8>),
+    NoLean,
     Missing,
     NotComposed(String),
     Crash(String),
@@ -123,11 +134,15 @@ fn mesh_one(stored: &HashMap<String, Arc<Stored>>, vk: &str, gk: &str) -> One {
             .and_then(|s| s.read(&name))
             .and_then(|r| r.ok())
     };
-    let (Some(vs), Some(gs), Some(gj)) = (
-        read(vk, format!("{vk}_b.metal")),
+    let (vs, gs, gj) = (
+        read(vk, format!("{vk}_b.metal")).or_else(|| read(vk, format!("{vk}_b.meshsrc"))),
         read(gk, format!("{gk}_bl3.metal")),
         read(gk, format!("{gk}_bl3.json")),
-    ) else {
+    );
+    let (Some(gs), Some(gj)) = (gs, gj) else {
+        return One::NoLean; // not a lean passthrough (or not built in this build)
+    };
+    let Some(vs) = vs else {
         return One::Missing;
     };
     let (Ok(vs), Ok(gs)) = (String::from_utf8(vs), String::from_utf8(gs)) else {
@@ -145,13 +160,17 @@ fn mesh_one(stored: &HashMap<String, Arc<Stored>>, vk: &str, gk: &str) -> One {
         return One::Crash("KeyError: 'capture_reads'".into());
     };
     match compose(&vs, &gs, &reads) {
-        // the final mesh code: the raw lookup's search inline again, as a mesh stage keeps it (`dmsh_rewrite.raw_noinline(msl, 'ms')`)
-        Ok(msl) => One::Built(
-            format!("{vk}_{gk}_m3.metal"),
-            ibuilder_shader::steps::raw_noinline(&msl, "ms")
-                .into_owned()
-                .into_bytes(),
-        ),
+        // the final mesh code: the raw lookup's search and the sparse storage helpers inline again, as a mesh stage keeps them
+        // (`dmsh_rewrite.sparse_storage_inline(dmsh_rewrite.raw_noinline(msl, 'ms'), 'ms')`, nxnative 100a5f2)
+        Ok(msl) => {
+            let raw = ibuilder_shader::steps::raw_noinline(&msl, "ms");
+            One::Built(
+                format!("{vk}_{gk}_m3.metal"),
+                ibuilder_shader::steps::sparse_storage_inline(&raw, "ms")
+                    .into_owned()
+                    .into_bytes(),
+            )
+        }
         Err(MeshErr::Value(e)) => One::NotComposed(e),
         Err(MeshErr::Crash(e)) => One::Crash(e),
     }
@@ -161,6 +180,7 @@ fn mesh_one(stored: &HashMap<String, Arc<Stored>>, vk: &str, gk: &str) -> One {
 pub fn build_mesh_libs(
     stored: &HashMap<String, Arc<Stored>>,
     pairs: &BTreeSet<(String, String)>,
+    asked: &BTreeSet<(String, String)>,
     dir: &Path,
     pool: &rayon::ThreadPool,
     log: &(dyn Fn(&str) + Sync),
@@ -201,10 +221,16 @@ pub fn build_mesh_libs(
                     }
                 }
             }
+            One::NoLean => stats.bump("no lean geometry kernel"),
             One::Missing => stats.bump("missing a library"),
             One::NotComposed(e) => {
-                log(&format!("[RED] mesh {vk} {gk}: {e}"));
-                stats.bump("not composed");
+                // `mesh_failed`: a pair the game drew (G row) or the profile names (geo_mesh.tsv) is a red line; a variation pair no one has drawn is counted
+                if asked.contains(&((*vk).clone(), (*gk).clone())) {
+                    log(&format!("[RED] mesh {vk} {gk}: {e}"));
+                    stats.bump("not composed");
+                } else {
+                    stats.bump("variation pairs not composed");
+                }
             }
             One::Crash(e) => {
                 log(&format!(

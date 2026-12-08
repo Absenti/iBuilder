@@ -2,6 +2,7 @@
 
 use crate::ctl::{KeyRules, St, check, same_shader, skey};
 use crate::error::{Failure, Res};
+use crate::oodle::OodleDecoder;
 use crate::unity::Trees;
 use crate::zstd::Zstd;
 use std::cell::RefCell;
@@ -32,19 +33,44 @@ pub fn why(st: St, ctl: &[u8], code: &[u8]) -> Res<Option<&'static str>> {
     check(st, ctl, code)
 }
 
-/// A pair `(vertex or mesh key, pixel key)` and whether it is a program-variation pair (BAHS, legacy Unity covers: `pso_pairs.tsv`)
+/// The tag `var_pairs` gives a tuple (the Python's tuples): a variation pair `(vertex or mesh key, pixel key)` (`shader_pairs.tsv`), a BAHS program variation (`'prog'`,
+/// `pso_pairs.tsv`), a legacy Unity pass-input cover (`'cover'`: the `# cover:` section of `pso_pairs.tsv`, faf91a9d), a vertex / geometry pair (`'geo'`, `geo_pairs.tsv`, 610baa4d), or a
+/// task / mesh / pixel triple (`'mesh'`, `mesh_pairs.tsv`, 685d2aec)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PairKind {
+    Var,
+    Prog,
+    Cover,
+    Geo,
+    Mesh,
+}
+
+/// A pair of keys and its kind. A mesh triple is `(a: task key or '-', b: mesh key, c: pixel key or '-')`; `c` is empty for every other kind
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Pair {
     pub a: String,
     pub b: String,
-    pub prog: bool,
+    pub kind: PairKind,
+    pub c: String,
 }
 
-/// What `scan_file` returns beside the shaders: the Unity type trees this file carries, `'defer'`, or `('unreadable', why, count)`
+impl Pair {
+    pub fn new(a: impl Into<String>, b: impl Into<String>, kind: PairKind) -> Pair {
+        Pair {
+            a: a.into(),
+            b: b.into(),
+            kind,
+            c: String::new(),
+        }
+    }
+}
+
+/// What `scan_file` returns beside the shaders: the Unity type trees this file carries, a deferred Unity scan (`DeferredUnity`, 34a7b06: the trees the file gave before it met a
+/// serialized file without one, kept where `'defer'` dropped them; for a CPK job, the indices of its entries to scan again), or `('unreadable', why, count)`
 #[derive(Clone, Debug)]
 pub enum Extra {
     Trees(Trees),
-    Defer,
+    Defer(Trees, Option<Vec<usize>>),
     Unreadable { why: String, count: usize },
 }
 
@@ -80,6 +106,8 @@ pub struct Ctx<'a> {
     pub zdicts: &'a HashMap<u32, Vec<u8>>,
     pub log: &'a (dyn Fn(&str) + Sync),
     pub files: &'a crate::split::FileIndex,
+    /// Optional Oodle / LZ5 decoder (game's own decoder in-process or via `dmhost`).
+    pub oodle: Option<&'a dyn OodleDecoder>,
     /// `BAHS_VAR`: BAHS entry label to the program variation it belongs to
     pub bahs_var: RefCell<HashMap<String, String>>,
 }

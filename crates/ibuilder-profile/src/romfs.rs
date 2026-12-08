@@ -1,16 +1,21 @@
 //! The RomFS file listing `profile_guess.romfs_files` reads: `(path, size, first 32 bytes)` of every file, from
 //! * nx_extract's `romfs_manifest.tsv` (`path<TAB>size<TAB>hex of the first 32 bytes`),
-//! * a `DMROMFS1` image (`dm/tools/romfs.py`: read in place, validated like the Python), or
+//! * a `DMROMFS1` image (`dm/tools/romfs.py`: read in place, validated like the Python),
+//! * a DirectArchive image (`DMROMFS2`: the same index, the data in the game's container): its files' first bytes are read through the data the chain
+//!   registered for it (`ibuilder_shadersplit::image::register_image_data`, the one reader every stage shares); an image nobody registered is refused, or
 //! * a RomFS folder (entries sorted by name; the Python's `os.walk` order is the file system's).
 //!
 //! `.listing` (a dump tool's file, `romfs_image.ARTIFACTS`) is not a game file and is left out.
 use crate::error::{Error, Result, fmt_err};
 use crate::pyutil::py_splitlines;
+use ibuilder_shadersplit::source::ReadAt;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"DMROMFS1";
+const MAGIC_SOURCE: &[u8; 8] = ibuilder_shadersplit::image::MAGIC_SOURCE;
 const MSL_MAGIC: &[u8; 8] = b"DMMSLTR1";
 const MSL_ALIGN: u64 = 16384;
 const MSL_FOOTER_ALIGN: u64 = 8;
@@ -19,13 +24,13 @@ const ENT: usize = 24;
 const FOOTER: usize = 64;
 const ARTIFACTS: [&str; 1] = [".listing"];
 
-/// `is_image(path)`: the file starts with `DMROMFS1`.
+/// `is_image(path)`: the file starts with `DMROMFS1`, or `DMROMFS2` (a DirectArchive image: an image too, never a text manifest).
 pub fn is_image(path: &Path) -> bool {
     let mut b = [0u8; 8];
     File::open(path)
         .and_then(|f| f.read_exact_at(&mut b, 0))
         .is_ok()
-        && &b == MAGIC
+        && (&b == MAGIC || &b == MAGIC_SOURCE)
 }
 
 /// Call `f(path, size, head)` for every file in listing order.
@@ -103,7 +108,8 @@ fn walk_dir(root: &Path, dir: &Path, f: &mut dyn FnMut(&str, u64, &[u8])) -> Res
 }
 
 struct Image {
-    file: File,
+    /// where the files' bytes are: the image file (`DMROMFS1`) or the registered data of a DirectArchive image (`DMROMFS2`)
+    data: Arc<dyn ReadAt>,
     index: Vec<u8>,
     count: usize,
     pool: usize,
@@ -139,7 +145,8 @@ impl Image {
             return Err(bad("invalid RomFS image header"));
         }
         let (off, size, count) = (le64(&head, 8), le64(&head, 16), le64(&head, 24));
-        if &head[..8] != MAGIC || count == 0 || count > 0xffff_ffff {
+        let source = &head[..8] == MAGIC_SOURCE;
+        if (&head[..8] != MAGIC && !source) || count == 0 || count > 0xffff_ffff {
             return Err(bad("invalid RomFS image header"));
         }
         // _check_bounds_and_trailer
@@ -195,8 +202,15 @@ impl Image {
         file.read_exact_at(&mut index, off)
             .map_err(|_| bad("incomplete RomFS image"))?;
         let count = count as usize;
+        let data: Arc<dyn ReadAt> = if source {
+            // the hole is never read: the chain registered the sidecar's reader for this very file, or the image is refused
+            ibuilder_shadersplit::image::image_data(path)
+                .ok_or_else(|| Error::Format(ibuilder_shadersplit::image::unregistered(path)))?
+        } else {
+            Arc::new(file)
+        };
         let img = Image {
-            file,
+            data,
             index,
             count,
             pool: count * ENT,
@@ -260,7 +274,19 @@ impl Image {
                 continue;
             }
             let mut head = vec![0u8; fb.min(32) as usize];
-            self.file.read_exact_at(&mut head, fa)?;
+            let mut got = 0;
+            while got < head.len() {
+                match self.data.read_at(fa + got as u64, &mut head[got..])? {
+                    0 => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "failed to fill whole buffer",
+                        )
+                        .into());
+                    }
+                    k => got += k,
+                }
+            }
             f(&format!("{prefix}/{name}"), fb, &head);
         }
         for (j, name) in dirs {

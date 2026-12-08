@@ -43,13 +43,19 @@ fn local(args: &Value) -> Option<Vec<i64>> {
 #[rustfmt::skip]
 pub const STEPS: &[&str] = &[
     "check_msl", "precise", "bit0_mask", "select_guards", "tg_fence", "border_emu", "uniform_tests", "blend_zero", "max_threads",
-    "vs_init", "vs_layer", "vs_depth", "vs_discard", "vs_layer_entry", "capture", "fs_uint", "fs_dual", "shared_body",
+    "vs_init", "vs_layer", "vs_depth", "vs_discard", "vs_layer_entry", "capture", "fs_uint", "shared_body",
     "vs_base_instance", "drop_point_size", "first_store", "tg_spill", "vs_tf", "tf_layout",
     "chain", "hmma_msl", "frag_z_snap", "pool_arrays", "wide_loads", "mul_extended", "float_add_msl", "gather_offsets", "shared_store_msl", "per_vertex", "wide_atomics",
     // the steps of upstream 033793f0's chain that the 2026-11-16 engine did not have, and `rewrites` (its finish() order over the steps of this crate)
     "constant_reads", "compute_loops", "raw_noinline", "mesh_subgroup_noinline", "rewrites",
     // round 3 (tessellation, task / mesh shaders, passthrough geometry): `tools/tessmesh/`
     "tess_hull", "tess_domain", "tess_mode", "mesh_info", "mesh_to_stage", "mesh_pixel_reads", "mesh_compose", "geo_lean", "mesh_out_bytes", "mesh_prims_for",
+    // nxnative 34a7b06: dmsh_metalwa.apply (its stats in the meta), dmsh_mesh.guards (include_guards), dmsh_reflect.pool_fallback / pool_image (over the lines of the input)
+    "metalwa", "include_guards", "pool_names",
+    // nxnative 2b67b381: blend::discard_outputs (the returns cleaned in the meta), pool::pool_early_variant, fold's screen_uv_vars (over main0's body as given)
+    "discard_outputs", "pool_early_variant", "screen_uv",
+    // nxnative 100a5f2: blend::discard_unify (the discards unified in the meta), steps::sparse_storage_inline (args `stage`)
+    "discard_unify", "sparse_storage_inline",
 ];
 
 /// `crc32` as zlib computes it (the analysis text's checksum in the chain's meta)
@@ -94,7 +100,7 @@ fn mode(args: &Value) -> &str {
     args.get("mode").and_then(|v| v.as_str()).unwrap_or("fp")
 }
 
-/// The MSL rewrites of upstream 033793f0's `finish()` in its order, from check_msl to the stage tails this crate owns (dmsh_build.py l.880-937): the order post.rs takes.
+/// The MSL rewrites of upstream 2b67b381's `finish()` in its order, from check_msl to the stage tails this crate owns (dmsh_build.py l.880-937): the order post.rs takes.
 /// args `{stage, local, read_only, mode, mesh_kind}`: `mesh_kind` (`ts` / `ms`) for a task / mesh shader, whose `dmsh_meshstage.to_stage` (between the chain and raw_noinline)
 /// is not part of this step; meta `{blend0, first, spill, loop_sites}`.
 fn rewrites(msl: &str, args: &Value) -> Option<Outcome> {
@@ -121,7 +127,7 @@ fn rewrites(msl: &str, args: &Value) -> Option<Outcome> {
         step!(bit0::bit0_mask(&cur));
         step!(guards::select_guards(&cur)?);
         step!(ampere::mul_extended(&cur));
-        step!(ampere::float_add_msl(&cur));
+        step!(ampere::float_add_msl(&cur)?);
         step!(ampere::gather_offsets(&cur)?);
         step!(hmma::hmma_msl(&cur)?);
         step!(ampere::shared_store_msl(&cur)?);
@@ -139,13 +145,21 @@ fn rewrites(msl: &str, args: &Value) -> Option<Outcome> {
             let (n, k) = blend::blend_zero(&cur)?;
             blend0 = k;
             step!(n);
+            // 2b67b381: `if j['stage'] == 'ps': src = dmsh_rewrite.discard_outputs(src)[0]`, after blend_zero (dmsh_build.py l.940)
+            step!(blend::discard_outputs(&cur).0);
+            // 100a5f2: `src = dmsh_rewrite.discard_unify(src)[0]`, after discard_outputs
+            step!(blend::discard_unify(&cur).0);
+        }
+        // the Metal compiler workarounds for every stage but a vertex or domain shader (dmsh_build.py finish, after blend_zero and a hull shader's tessellation)
+        if stage != "vs" && stage != "ds" {
+            step!(crate::post::metalwa_step(&cur)?);
         }
         let mut text = cur.into_owned();
-        let (mut first, mut spill, mut sites) = (Vec::new(), 0, Vec::new());
+        // 100a5f2 (bb260083): first_store is the translator's, the chain's meta keeps an empty `first`
+        let first: Vec<(String, i64, i64)> = Vec::new();
+        let (mut spill, mut sites) = (0, Vec::new());
         if mesh_kind.is_none() && stage == "cs" {
-            let (s, f) = cs::first_store(&text, lc.as_deref());
-            first = f;
-            let (s, n) = cs::tg_spill(&s)?;
+            let (s, n) = cs::tg_spill(&text)?;
             spill = n;
             let (s, l) = cs::compute_loops(&s)?;
             sites = l;
@@ -153,6 +167,9 @@ fn rewrites(msl: &str, args: &Value) -> Option<Outcome> {
         }
         if text.contains("dmsh_raw_find") {
             text = steps::raw_noinline(&text, mesh_kind.unwrap_or(stage)).into_owned();
+        }
+        if text.contains("dmsh_sparse_storage_") {
+            text = steps::sparse_storage_inline(&text, mesh_kind.unwrap_or(stage)).into_owned();
         }
         if mesh_kind == Some("ms") {
             text = steps::mesh_subgroup_noinline(&text).into_owned();
@@ -169,7 +186,7 @@ fn rewrites(msl: &str, args: &Value) -> Option<Outcome> {
     }
 }
 
-/// the whole chain (`post_rewrites`) as one step: args `{stage, local, tf, dual_want, partner: [locations] | null, res: path of the answer json}`
+/// the whole chain (`post_rewrites`) as one step: args `{stage, local, tf, partner: [locations] | null, res: path of the answer json}`
 fn chain(msl: &str, args: &Value) -> Option<Outcome> {
     use crate::post::{Job, Stage, post_rewrites};
     let res: Value = args
@@ -197,18 +214,14 @@ fn chain(msl: &str, args: &Value) -> Option<Outcome> {
         local: local(args),
         has_tf,
         tf,
-        dual_want: args
-            .get("dual_want")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
         partner_locs: partner.as_ref(),
         res: Some(&res),
         mesh: false,
     };
     match post_rewrites(msl, &job) {
         Ok(o) => {
-            let meta = json!({"blend0": o.blend_zero, "fu": o.fs_uint, "fd": o.fs_dual, "shared": o.shared_body, "pad": o.vs_pad, "discard": o.entry_discard,
-                "lay": o.layer_from.map(|(l, c)| json!({"loc": l, "comp": c.to_string()})), "first": o.first_store.iter().map(|(n, w, v)| json!([n, w, v])).collect::<Vec<_>>(), "spill": o.tg_spill,
+            let meta = json!({"blend0": o.blend_zero, "fu": o.fs_uint, "dual": o.typed.dual, "depth": o.typed.depth, "early": o.early, "shared": o.shared_body, "pad": o.vs_pad, "discard": o.entry_discard,
+                "lay": o.layer_from.map(|(l, c)| json!({"loc": l, "comp": c.to_string()})), "first": Vec::<Value>::new(), "spill": o.tg_spill,
                 "analysis_crc": o.analysis.as_ref().map(|a| crc32(a.as_bytes())), "plain_len": o.plain_len,
                 "loop_sites": o.loop_sites.iter().map(|s| s.to_json()).collect::<Vec<_>>(), "viewport_mask": o.viewport_mask});
             ok(o.out, meta)
@@ -298,7 +311,7 @@ fn tessmesh(step: &str, msl: &str, args: &Value) -> Option<Outcome> {
                         .collect()
                 });
             match meshstage::to_stage(msl, &mut i, reads.as_ref()) {
-                Ok(t) => ok(t, json!({"spill": i.spill})),
+                Ok(t) => ok(t, json!({"prim": i.prim, "spill": i.spill})),
                 Err(e) => msg(e),
             }
         }
@@ -407,10 +420,6 @@ pub fn run(step: &str, msl: &str, args: &Value) -> Option<Outcome> {
             let r = fsuint::fs_uint(msl);
             ok(r.clone().unwrap_or_default(), json!({"none": r.is_none()}))
         }
-        "fs_dual" => {
-            let r = fsuint::fs_dual(msl);
-            ok(r.clone().unwrap_or_default(), json!({"none": r.is_none()}))
-        }
         "shared_body" => {
             let r = side::shared_body(msl);
             ok(r.clone().unwrap_or_default(), json!({"none": r.is_none()}))
@@ -465,7 +474,69 @@ pub fn run(step: &str, msl: &str, args: &Value) -> Option<Outcome> {
         },
         "wide_loads" => ok(wide::wide_loads(msl).into_owned(), json!({})),
         "mul_extended" => ok(ampere::mul_extended(msl).into_owned(), json!({})),
-        "float_add_msl" => ok(ampere::float_add_msl(msl).into_owned(), json!({})),
+        "float_add_msl" => match ampere::float_add_msl(msl) {
+            Ok(t) => ok(t.into_owned(), json!({})),
+            Err(e) => err(e),
+        },
+        "metalwa" => match crate::metalwa::apply(msl) {
+            Ok((t, st)) => ok(
+                t.unwrap_or_else(|| msl.to_string()),
+                json!({"stats": {"3": st.kk3, "9": st.kk9}}),
+            ),
+            Err(e) => err(crate::failed("metalwa", e)),
+        },
+        "include_guards" => ok("", json!({"guards": crate::finish::mesh::guards(msl)})),
+        "discard_outputs" => {
+            let (t, n) = crate::blend::discard_outputs(msl);
+            ok(t.into_owned(), json!({"n": n}))
+        }
+        "discard_unify" => {
+            let (t, n) = crate::blend::discard_unify(msl);
+            ok(t.into_owned(), json!({"n": n}))
+        }
+        "sparse_storage_inline" => ok(
+            steps::sparse_storage_inline(
+                msl,
+                args.get("stage").and_then(|v| v.as_str()).unwrap_or("cs"),
+            )
+            .into_owned(),
+            json!({}),
+        ),
+        // `arrays`: over pool_arrays' output (the variant needs the exact POOL_MARK template, which only pool_arrays writes)
+        "pool_early_variant" => {
+            let t = if args
+                .get("arrays")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                match pool::pool_arrays(msl) {
+                    Ok(t) => t,
+                    Err(e) => return err(e),
+                }
+            } else {
+                std::borrow::Cow::Borrowed(msl)
+            };
+            ok("", json!({"variant": crate::pool::pool_early_variant(&t)}))
+        }
+        "screen_uv" => ok(
+            "",
+            json!({"vars": crate::finish::fetch::screen_uv_vars(msl)}),
+        ),
+        "pool_names" => {
+            let names: Vec<serde_json::Value> = msl
+                .split('\n')
+                .filter(|l| !l.is_empty())
+                .map(|l| {
+                    json!([
+                        l,
+                        crate::pool::pool_fallback(l),
+                        crate::pool::pool_image(l),
+                        crate::pool::pool_row_fetch(l)
+                    ])
+                })
+                .collect();
+            ok("", json!({"names": names}))
+        }
         "gather_offsets" => match ampere::gather_offsets(msl) {
             Ok(t) => ok(t.into_owned(), json!({})),
             Err(e) => err(e),

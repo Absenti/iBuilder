@@ -6,6 +6,7 @@
 //!                   [--engine <engine dir> | --xlate <bin> --spirv-cross <bin>] [--finisher mock|replay:<library image>|rust]
 //!                   [--tool-memo 0|1] [--finisher-salt <text>] [--xlate-group N]
 //! ```
+//! `--cache-keep 1` (with `--tool-memo 1`): the cache is kept packed, and bounded to `--cache-gib N` (default 4) after the build by the least recently used (what the pipeline's `shader_cache_keep=1` does).
 //! `--tool-memo 1`: the second cache level (`toolmemo`, the tools' answers); `--finisher-salt`: a text added to the finisher's fingerprint, which is what a change of the finishing code does to
 //! every shader's digest (measuring only: a build after a "finishing change" without changing the code).
 //! ```text
@@ -42,6 +43,18 @@ fn peak_rss_bytes() -> u64 {
         getrusage(0, ru.as_mut_ptr());
         ru.assume_init().ru_maxrss as u64
     }
+}
+
+/// `(user s, system s)` of this process (`who` = 0) or of the children it waited for (`who` = -1)
+fn cpu_seconds(who: i32) -> (f64, f64) {
+    let mut ru = std::mem::MaybeUninit::<libc_rusage>::zeroed();
+    // SAFETY: as in peak_rss_bytes
+    let r = unsafe {
+        getrusage(who, ru.as_mut_ptr());
+        ru.assume_init()
+    };
+    let t = |v: &Timeval| v.s as f64 + v.us as f64 / 1e6;
+    (t(&r.utime), t(&r.stime))
 }
 
 #[repr(C)]
@@ -178,6 +191,7 @@ fn main() {
             o.pulling = arg(&args, "--pulling").map(|s| s != "0").unwrap_or(false);
             o.keep_work = args.iter().any(|a| a == "--keep-work");
             o.tool_memo = arg(&args, "--tool-memo").is_some_and(|s| s != "0");
+            o.cache_keep = arg(&args, "--cache-keep").is_some_and(|s| s != "0");
             if let Some(g) = arg(&args, "--xlate-group").and_then(|s| s.parse().ok()) {
                 o.xlate_group = g;
             }
@@ -206,8 +220,25 @@ fn main() {
             let t = std::time::Instant::now();
             match build(&o, &env) {
                 Ok(r) => {
+                    if o.cache_keep {
+                        let gib: f64 = arg(&args, "--cache-gib")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(4.0);
+                        let dir = cas.join(format!("cas-{chain}.dmsb"));
+                        let st = ibuilder_pipeline::shaderpack::prune_lru(
+                            &dir,
+                            (gib * (1u64 << 30) as f64) as u64,
+                        );
+                        eprintln!(
+                            "CACHE kept: {} files, {:.2} GiB on the drive after the build; removed {} files ({:.2} GiB) over the {gib} GiB limit",
+                            st.files - st.removed_files,
+                            (st.bytes - st.removed_bytes) as f64 / 1073741824.0,
+                            st.removed_files,
+                            st.removed_bytes as f64 / 1073741824.0
+                        );
+                    }
                     eprintln!(
-                        "REPORT wall {:.2} s (digests {:.2} s, library {:.2} s); shaders {} ok {} failed {:?}; cache hit {} miss {}; files {} bytes {}; c1 unproven {} cb shaders {}; xlate {} calls {:.1} s, spirv-cross {} calls {:.1} s (summed over threads); tool memo: translator jobs hit {} run {}, spirv-cross calls hit {} run {}; mesh libraries built {}, missing {}, not composed {}; peak RSS {:.0} MiB; image {}",
+                        "REPORT wall {:.2} s (digests {:.2} s, library {:.2} s); shaders {} ok {} failed {:?}; cache hit {} miss {}; files {} bytes {}; c1 unproven {} cb shaders {}; xlate {} calls {:.1} s, spirv-cross {} calls {:.1} s (summed over threads); tool memo: translator jobs hit {} run {}, spirv-cross calls hit {} run {}; mesh libraries built {}, missing {}, not composed {}; cpu: this process {:.0} s user + {:.0} s system, the tools {:.0} s user + {:.0} s system; peak RSS {:.0} MiB; image {}",
                         t.elapsed().as_secs_f64(),
                         r.digest_s,
                         r.library_s,
@@ -231,6 +262,10 @@ fn main() {
                         r.mesh_built,
                         r.mesh_missing,
                         r.mesh_not_composed,
+                        cpu_seconds(0).0,
+                        cpu_seconds(0).1,
+                        cpu_seconds(-1).0,
+                        cpu_seconds(-1).1,
                         peak_rss_bytes() as f64 / 1048576.0,
                         r.image.display()
                     );
@@ -304,6 +339,13 @@ fn main() {
                 &make,
                 &log,
                 cas.as_deref(),
+                // as the library the translations join was built: its pack.txt row when it has one (a pipeline pack); a library this tool's
+                // `build` made has no pack.txt, and was built with `default_air_emit()`
+                if PathBuf::from(&pack).join("pack.txt").is_file() {
+                    ibuilder_pipeline::shaders::pack_air_emit(&PathBuf::from(&pack))
+                } else {
+                    ibuilder_shaderbuild::default_air_emit()
+                },
             ) {
                 Ok(r) => eprintln!(
                     "LIVE {:.2} s: ok {:?} bad {:?} files {}",

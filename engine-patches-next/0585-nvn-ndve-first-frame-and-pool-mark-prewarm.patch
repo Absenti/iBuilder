@@ -1,0 +1,193 @@
+# engine-patches-next only: gfx/nvn: no compute pipeline the first movie frame needs is compiled on the submit thread (Ocarina of Time: ~50 s of black screen).
+#
+# WHY (Gemini's diagnosis of the logs logs-1796602465, Ocarina of Time 0400486024DEC000, iPhone): the game showed a black screen for about 50 s at launch, frame 88,
+# the first picture of its intro movie. The submit thread (nq_worker, under g_sub_mu) compiled compute pipelines from source one after the other, in the order of
+# nn::ndve's network (k_ndve_keys), while the main thread waited on the lock. Two causes:
+# (1) ndve_build (the host's network, nvn_ndve.inc) starts at the colour conversion (dispatch 0) and is ready a moment later, but dispatch 1 came first: with
+#     g_nd.state 1 the whole first frame ran the game's eleven HMMA.16816.F16 convolutions, `.metal` fallbacks that take seconds each to compile on an iPhone;
+# (2) the prewarm built every compute pipeline as the common one (off FN_OFF_BORDER), while dispatch_pso asks for FN_OFF_BORDER | FN_OFF_POOL_MARK for a kernel
+#     that reads the global pool on every frame but the pool marking's probes (pool_mark_off, DM_NVN_POOL_MARK_SKIP on by default): the prewarmed pipeline was never
+#     found, and each such kernel was compiled again on the submit thread at its first dispatch.
+# WHAT IT CHANGES: dm/gfx/nvn/nvn_ndve.inc: dispatch 1 waits for the host's network while it builds, bounded by DM_NDVE_BUILD_WAIT_MS (default 3000, 0: no wait),
+# logged once; ndve_prewarm_skip: the prewarm leaves out the network's convolutions (k_ndve_keys 1..12) while the host runs them (not under DM_NDVE_ENGINE=0 or check),
+# so they no longer take the compiler's slots. dm/gfx/nvn/nvn_mtl.m: warm_task_c builds, for a kernel that reads the pool while the pool-mark skip is on, both
+# pipelines dispatch_pso looks up (off 1 and off 5), a WarmCpsItem (a WarmItem with its off) carries each, warm_claim keys g_cps by it. dm/gfx/tests/t_pso_warm.m:
+# compute_pool_variants_case. Chain identity unchanged.
+#
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index fe0e8ee..4d21cae 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -18993,6 +18993,11 @@ static void warm_enqueue(WarmItem *item) {
+ static NSArray<WarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) {
+     return warm_parse_cap(paths, 0, lines, NULL);
+ }
++static int pool_mark_skip_mode(void);
++static int ndve_prewarm_skip(const char *key);   // engine-patches-next/0585 (nvn_ndve.inc)
++// engine-patches-next/0585: a compute pipeline built by the prewarm, with the variant (off) g_cps keys it by
++@interface WarmCpsItem : WarmItem { @public int off; } @end
++@implementation WarmCpsItem @end
+ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+     @autoreleasepool {
+         if (warm_task_abort(st)) return;
+@@ -19004,12 +19009,23 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+             g_warm_done++; return;
+         }
+         if (t->kind == 2) {
++            // engine-patches-next/0585: the NDVE network's eleven convolutions are run by the host's kernels (nvn_ndve.inc): their HMMA sources take tens of
++            // seconds to compile on an iPhone and only took the compiler's slots from the dispatches that need them
++            if (ndve_prewarm_skip(t->key.UTF8String)) { g_warm_done++; return; }
+             NvShader *cs = warm_shader_z(t->key, 5, zero, gen);
+             if (warm_task_abort_mid(st)) return;
+-            NSError *e = nil; id ps = cs ? cps_new_b(cs->fn, 1, &e) : nil;   // the common pipeline (g_cps)
+-            if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
+-            if (ps && g_pre_tool) g_warm_cps++;   // the prebuild tool: captured for the archive, nothing kept
+-            else if (ps && !warm_task_abort_mid(st)) { WarmItem *item = [WarmItem new]; item->kind = 2; item->key = t->key; item->shader = cs; item->object = ps; warm_enqueue(item); g_warm_cps++; }
++            // engine-patches-next/0585: the pipelines dispatch_pso looks up. A kernel that reads the global pool is dispatched without the pool marking (FN_OFF_POOL_MARK)
++            // on every frame but the marking's probes (pool_mark_off): the prewarm built only the common one (off 1), so the first dispatch of such a kernel compiled
++            // on the submit thread under the submission lock (Ocarina of Time: ~50 s of black screen on the first movie frame). Both are built, the probes' first.
++            const int offs[2] = {FN_OFF_BORDER, FN_OFF_BORDER | FN_OFF_POOL_MARK};
++            const int n = cs && cs->rf.pool && sw_on(pool_mark_skip_mode()) ? 2 : 1;
++            for (int v = 0; v < n; v++) {
++                NSError *e = nil; id ps = cs ? cps_new_b(cs->fn, offs[v], &e) : nil;   // the pipeline g_cps keys by (shader, off)
++                if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
++                if (ps && g_pre_tool) g_warm_cps++;   // the prebuild tool: captured for the archive, nothing kept
++                else if (ps && !warm_task_abort_mid(st)) { WarmCpsItem *item = [WarmCpsItem new]; item->kind = 2; item->off = offs[v]; item->key = t->key; item->shader = cs; item->object = ps; warm_enqueue(item); g_warm_cps++; }
++                if (!ps || warm_task_abort_mid(st)) break;
++            }
+             g_warm_done++; return;
+         }
+         pso_skey sk; [t->rs[0] getBytes:&sk length:sizeof sk];
+@@ -28665,7 +28681,7 @@ static void warm_claim(void) {
+         } else {
+             NvShader *cs = g_shcache[item->key];
+             if (!cs) { cs = item->shader; if (!g_shcache) g_shcache = [NSMutableDictionary dictionary]; g_shcache[item->key] = cs; g_warm_claim_shaders++; }
+-            cps_key key = {(__bridge const void *)cs, 1};   // warm_task built the common function, without the border corrections
++            cps_key key = {(__bridge const void *)cs, (uintptr_t)([item isKindOfClass:WarmCpsItem.class] ? ((WarmCpsItem *)item)->off : FN_OFF_BORDER)};   // the variant warm_task built (0585: with or without the pool marking)
+             if (!hm_get_id(&g_cps, &key)) { hm_put_id(&g_cps, &key, item->object); g_warm_claim_cps++; }
+         }
+     }
+diff --git a/dm/gfx/nvn/nvn_ndve.inc b/dm/gfx/nvn/nvn_ndve.inc
+index 859a6ca..f86bec6 100644
+--- a/dm/gfx/nvn/nvn_ndve.inc
++++ b/dm/gfx/nvn/nvn_ndve.inc
+@@ -208,6 +208,30 @@ static int ndve_dispatch_index(NvShader *cs) {
+     if ((!ndve_mode() && !chk) || g_nd.off) return -1;
+     return ndve_index(cs, 0);
+ }
++// engine-patches-next/0585: the first movie frame's network waits for the host's pipelines. ndve_build starts at the colour conversion (dispatch 0) and is ready a
++// moment later, but dispatch 1 came first: the whole first frame then ran the game's eleven HMMA convolutions, compiled from source on the submit thread (Ocarina of Time:
++// ~50 s of black screen before the movie's first picture). Dispatch 1 waits for the build, bounded by DM_NDVE_BUILD_WAIT_MS (default 3000; 0: no wait).
++static int ndve_build_wait_ms(void) {
++    static int ms = -1;
++    if (ms < 0) {
++        const char *e = getenv("DM_NDVE_BUILD_WAIT_MS"); char *end = NULL; long v = e && *e ? strtol(e, &end, 10) : 3000;
++        ms = e && *e && (end == e || *end || v < 0 || v > 60000) ? 3000 : (int)v;
++    }
++    return ms;
++}
++static void ndve_wait_ready(void) {
++    const int ms = ndve_build_wait_ms(); if (!ms) return;
++    const uint64_t t0 = bp_now();
++    while (g_nd.state == 1 && bp_now() - t0 < (uint64_t)ms * 1000000ull) usleep(500);
++    static int once; if (!once++) MLOG("NDVE engine: the first movie frame waited %.0f ms for the host's network (%s)", (bp_now() - t0) / 1e6,
++                                      g_nd.state == 2 ? "ready" : g_nd.state == 1 ? "still building: the game's network runs this frame" : "failed");
++}
++// engine-patches-next/0585: the prewarm does not build the network's convolutions (k_ndve_keys 1..12) while the host runs them; under DM_NDVE_ENGINE=check or 0 it does
++static int ndve_prewarm_skip(const char *key) {
++    if (!key || ndve_check() || !sw_on(ndve_mode())) return 0;
++    for (int i = 1; i < NDVE_N - 1; i++) if (!strncmp(key, k_ndve_keys[i], 16)) return 1;
++    return 0;
++}
+ // 1 when the dispatch was taken (skipped or replaced by the engine), 0 to run it
+ static int ndve_engine_dispatch(NvShader *cs, int i) {
+     const int chk = ndve_check();
+@@ -230,7 +254,7 @@ static int ndve_engine_dispatch(NvShader *cs, int i) {
+         return !chk;
+     }
+     // dispatch i of the sequence: the keys repeat (a8b4, e6be, 0a56 twice), so position decides
+-    if (g_nd.pos == 0) { if (i != 1) return 0; if (g_nd.state != 2) return 0; }
++    if (g_nd.pos == 0) { if (i != 1) return 0; if (g_nd.state == 1) ndve_wait_ready(); if (g_nd.state != 2) return 0; }
+     else if (ndve_index(cs, g_nd.pos) != g_nd.pos) return ndve_fail(cs, "a dispatch out of the network's order");
+     const int p = g_nd.pos ? g_nd.pos : 1;
+     const p_bind_buf *w = &S.ssbo[5][2], *b = &S.ssbo[5][3];
+diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
+index 77abbd9..59a6400 100644
+--- a/dm/gfx/tests/t_pso_warm.m
++++ b/dm/gfx/tests/t_pso_warm.m
+@@ -461,6 +461,67 @@ static void tail_floor_case(void) {
+     unsetenv("DM_PSO_TAIL_FLOOR_MB"); g_warm_avail_fn = NULL; warm_load_begin();
+ }
+ 
++// engine-patches-next/0585: a compute kernel that reads the global pool is dispatched with the pool marking off (FN_OFF_POOL_MARK) on every frame but the marking's
++// probes; the prewarm builds both pipelines dispatch_pso looks up, so neither is compiled on the submit thread. The NDVE network's convolutions are not prewarmed
++// while the host runs them, and the first movie frame waits (bounded) for the host's network.
++static void compute_pool_variants_case(NSString *dir) {
++    NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\nstruct Args { device uint *out [[id(0)]]; };\nkernel void cs(constant Args &a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a.out[i] = i; }\n";
++    NSString *metal = [dir stringByAppendingPathComponent:@"cs.metal"], *library = [dir stringByAppendingPathComponent:@"warm-cs.metallib"];
++    EXPECT("compute fixture written", 1, [source writeToFile:metal atomically:YES encoding:NSUTF8StringEncoding error:nil]);
++    NSTask *compiler = [NSTask new]; compiler.executableURL = [NSURL fileURLWithPath:@"/usr/bin/xcrun"];
++    compiler.arguments = @[@"-sdk", @"macosx", @"metal", metal, @"-o", library];
++    EXPECT("compute fixture compiler starts", 1, [compiler launchAndReturnError:nil]); [compiler waitUntilExit];
++    EXPECT("compute fixture compiles", 0, compiler.terminationStatus);
++    EXPECT("pool fixture library copied", 1, [NSFileManager.defaultManager copyItemAtPath:library toPath:[dir stringByAppendingPathComponent:@"warm-csp.metallib"] error:nil]);
++    for (NSString *name in @[@"warm-cs", @"warm-csp"]) {
++        NSMutableDictionary *r = [@{@"chain": @DMSH_CHAIN, @"route": @"B", @"entry": @"cs", @"entry_z": @"cs", @"bindings": @[], @"vertex_inputs": @[]} mutableCopy];
++        if ([name isEqualToString:@"warm-csp"]) r[@"bindings"] = @[@{@"kind": @DMSH_KIND_SAMP_POOL, @"name": @"pool"}];
++        NSData *json = [NSJSONSerialization dataWithJSONObject:r options:0 error:nil];
++        EXPECT("compute reflection written", 1, [json writeToFile:[dir stringByAppendingPathComponent:[name stringByAppendingString:@".json"]] atomically:YES]);
++        g_shmap[name] = @"compute";
++    }
++    nvn_hm_clear(&g_cps, hm_rel); g_shcache = nil; g_warm_items = [NSMutableArray array];
++    warm_load_begin();
++    g_warm_cps = g_warm_claim_cps = 0; atomic_store(&g_warm_ready, 0);
++    NSString *manifest = [dir stringByAppendingPathComponent:@"compute.tsv"];
++    EXPECT("compute manifest written", 1, [@"C\twarm-cs\nC\twarm-csp\nC\tba079f68ae288dba\n" writeToFile:manifest atomically:YES encoding:NSUTF8StringEncoding error:nil]);
++    g_shmap[@"ba079f68ae288dba"] = @"compute";   // an NDVE convolution: not built, the host runs it
++    long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(@[manifest], &lines);
++    EXPECT("three compute rows parsed", 3, tasks.count);
++    g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
++    for (WarmTask *t in tasks) warm_task(t);
++    warm_finish();
++    EXPECT("plain kernel: 1 pipeline, pool kernel: 2, NDVE convolution: none", 3, g_warm_cps);
++    warm_claim();
++    EXPECT("three compute pipelines claimed", 3, g_warm_claim_cps);
++    NvShader *plain = g_shcache[@"warm-cs"], *pool = g_shcache[@"warm-csp"];
++    EXPECT("both kernels cached", 1, plain && pool && !plain->rf.pool && pool->rf.pool);
++    if (plain && pool) {
++        cps_key k = {(__bridge const void *)plain, FN_OFF_BORDER};
++        EXPECT("plain kernel: the common pipeline", 1, hm_get_id(&g_cps, &k) != nil);
++        k.off = FN_OFF_BORDER | FN_OFF_POOL_MARK; EXPECT("plain kernel: no pool-mark variant", 1, hm_get_id(&g_cps, &k) == nil);
++        k.cs = (__bridge const void *)pool; k.off = FN_OFF_BORDER; EXPECT("pool kernel: the probes' pipeline", 1, hm_get_id(&g_cps, &k) != nil);
++        k.off = FN_OFF_BORDER | FN_OFF_POOL_MARK; EXPECT("pool kernel: the pipeline dispatch_pso asks for with the marking off", 1, hm_get_id(&g_cps, &k) != nil);
++    }
++    EXPECT("no NDVE convolution cached", 1, g_shcache[@"ba079f68ae288dba"] == nil);
++    EXPECT("NDVE: colour conversion still prewarmed", 0, ndve_prewarm_skip("49dff010b9832251"));
++    EXPECT("NDVE: resampler still prewarmed", 0, ndve_prewarm_skip("4f41ccf24f163e0d"));
++    EXPECT("NDVE: last convolution skipped", 1, ndve_prewarm_skip("5a7d69b067a7f011"));
++    // the first movie frame's wait: bounded, and over as soon as the host's network is ready
++    setenv("DM_NDVE_BUILD_WAIT_MS", "300", 1);
++    EXPECT("DM_NDVE_BUILD_WAIT_MS read", 300, ndve_build_wait_ms());
++    g_nd.state = 1; uint64_t t0 = bp_now(); ndve_wait_ready();
++    uint64_t waited = (bp_now() - t0) / 1000000;
++    EXPECT("a build that never ends: the wait stops at its bound", 1, waited >= 290 && waited < 2000);
++    g_nd.state = 1; t0 = bp_now();
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ g_nd.state = 2; });
++    ndve_wait_ready(); waited = (bp_now() - t0) / 1000000;
++    EXPECT("the wait ends when the network is ready", 1, g_nd.state == 2 && waited >= 40 && waited < 290);
++    g_nd.state = 0; unsetenv("DM_NDVE_BUILD_WAIT_MS");
++    for (NSString *name in @[@"warm-cs", @"warm-csp", @"ba079f68ae288dba"]) [g_shmap removeObjectForKey:name];
++    g_shcache = nil; nvn_hm_clear(&g_cps, hm_rel);
++}
++
+ int main(void) { @autoreleasepool {
+     alarm(60);   // A regression in owner/waiter progress must fail rather than hang the suite.
+     setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_NVN_PREDICT", "0", 1);
+@@ -476,6 +537,7 @@ int main(void) { @autoreleasepool {
+     geometry_reader(@(dir));
+     budget_stop_case(@(dir));
+     tail_floor_case();
++    compute_pool_variants_case(@(dir));
+     const char *mode = getenv("DM_PSO_MTL4");
+     if (mode) EXPECT("requested compiler path selected", strcmp(mode, "0") != 0, g_comp4 != nil);
+     [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];

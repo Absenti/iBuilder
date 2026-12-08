@@ -1,0 +1,40 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+};
+
+struct spvDescriptorSetBuffer0
+{
+    array<texture2d<float>, 1048576> fp_t_cb0_40000000 [[id(0)]];
+};
+
+struct main0_out
+{
+   
