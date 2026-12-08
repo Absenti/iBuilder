@@ -192,6 +192,19 @@ jobs:
       - name: scripts/test-lib-spawn.sh (universal binaries, symlinks, $-suffixed imports)
         run: scripts/test-lib-spawn.sh
 
+  # `patches` is a required check of main (the repository ruleset). It used to apply the C# patches of app/patches/, which are gone; it now checks the engine
+  # patch series: engine-patches-next/ still matches the shipped engine-patches/ it was cut from, and PORTING.tsv accounts for every shipped patch (no engine tree needed).
+  patches:
+    name: patches
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: scripts/check-next-series.sh
+        run: scripts/check-next-series.sh
+
   scripts:
     name: scripts
     runs-on: ubuntu-latest
