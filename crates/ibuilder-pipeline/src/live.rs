@@ -7,8 +7,15 @@
 //! A "GameAppLiveShader" notification (busy 1, then 0) lets the game view say so: `set_notify`.
 
 use crate::env::Env;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// Atomic live-shader mode override values (`LiveQueue::mode_override`).
+pub const LIVE_MODE_OFF: u8 = 0;
+pub const LIVE_MODE_SKIP: u8 = 1;
+pub const LIVE_MODE_PAUSE: u8 = 2;
+pub const LIVE_MODE_ENV: u8 = 0xFF;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
@@ -42,6 +49,7 @@ type ReadyFn = Arc<dyn Fn() + Send + Sync>;
 
 pub struct LiveQueue {
     env: Arc<dyn Env>,
+    mode_override: AtomicU8,
     inner: Mutex<Inner>,
     work: Condvar,
     answer: Condvar,
@@ -63,12 +71,33 @@ impl LiveQueue {
     pub fn new(env: Arc<dyn Env>) -> Arc<LiveQueue> {
         Arc::new(LiveQueue {
             env,
+            mode_override: AtomicU8::new(LIVE_MODE_ENV),
             inner: Mutex::new(Inner::default()),
             work: Condvar::new(),
             answer: Condvar::new(),
             notify: Mutex::new(None),
             ready: Mutex::new(None),
         })
+    }
+
+    /// Override `DM_LIVE_SHADERS` at runtime without mutating the process environment (`setenv` is UB with concurrent readers).
+    /// `Some(0)` = off, `Some(1)` = skip, `Some(2)` = pause, `None` = follow `env.get("DM_LIVE_SHADERS")`.
+    pub fn set_mode_override(&self, mode: Option<u8>) {
+        let raw = match mode {
+            Some(m) if m <= LIVE_MODE_PAUSE => m,
+            _ => LIVE_MODE_ENV,
+        };
+        self.mode_override.store(raw, Ordering::SeqCst);
+    }
+
+    /// Effective mode (0 off, 1 skip, 2 pause): atomic runtime override wins over `env`.
+    pub fn effective_mode(&self) -> u8 {
+        let ov = self.mode_override.load(Ordering::SeqCst);
+        if ov <= LIVE_MODE_PAUSE {
+            ov
+        } else {
+            live_mode(&*self.env)
+        }
     }
 
     /// Called with `true` when the first submit thread starts waiting, `false` when the last one stops.
@@ -83,6 +112,7 @@ impl LiveQueue {
 
     /// Forget everything and accept shaders again (a second boot in the same process).
     pub fn reset(&self) {
+        self.mode_override.store(LIVE_MODE_ENV, Ordering::SeqCst);
         *self.inner.lock().unwrap() = Inner::default();
     }
 
@@ -104,7 +134,7 @@ impl LiveQueue {
         let mut first = false;
         let mut mode = 0u8;
         if idx.is_none() {
-            mode = live_mode(&*self.env); // read once per new shader, not on every ask
+            mode = self.effective_mode(); // atomic override if set, else env once per new shader
             if mode == 0 || g.stop {
                 return (-1, None);
             }
@@ -384,5 +414,27 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(q.handler(K, b"c", b"d").0, 0);
         assert!(t0.elapsed() >= Duration::from_millis(40));
+    }
+
+    #[test]
+    fn atomic_mode_override_wins_without_mutating_env_and_resets() {
+        let env = Arc::new(MapEnv::with(&[("DM_LIVE_SHADERS", "skip")]));
+        let q = LiveQueue::new(env);
+        assert_eq!(q.effective_mode(), LIVE_MODE_SKIP);
+
+        // Switching to off refuses new shaders immediately without touching env.
+        q.set_mode_override(Some(LIVE_MODE_OFF));
+        assert_eq!(q.effective_mode(), LIVE_MODE_OFF);
+        assert_eq!(q.handler(K, b"c", b"d").0, -1);
+
+        // Switching back to skip accepts new shaders again.
+        q.set_mode_override(Some(LIVE_MODE_SKIP));
+        assert_eq!(q.handler(K, b"c", b"d").0, 0);
+
+        // Reset clears the override back to env.
+        q.set_mode_override(Some(LIVE_MODE_PAUSE));
+        assert_eq!(q.effective_mode(), LIVE_MODE_PAUSE);
+        q.reset();
+        assert_eq!(q.effective_mode(), LIVE_MODE_SKIP);
     }
 }

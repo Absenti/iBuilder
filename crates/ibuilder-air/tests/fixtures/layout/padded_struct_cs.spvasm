@@ -1,0 +1,106 @@
+; A struct with explicit member offsets (padding between members) used as a value and in Function storage, as naga
+; emits it: built with OpCompositeConstruct and OpConstantComposite, read back with OpCompositeExtract and through a
+; pointer parameter. in[] at binding 0, out[] at binding 1; thread t writes out[4t .. 4t+3]:
+;   x + 10 (x+1) + 100 (x+3)   the constructed struct read through the pointer parameter
+;   x + 1                      member 1 of the constructed struct
+;   865                        the constant struct {5, 6, {7, 8}} read through the pointer parameter
+;   8                          member 2 lane 1 of the constant
+; with x = in[t].
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 64 1 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %rta ArrayStride 4
+               OpMemberDecorate %Buf 0 Offset 0
+               OpDecorate %Buf Block
+               OpDecorate %in DescriptorSet 0
+               OpDecorate %in Binding 0
+               OpDecorate %in NonWritable
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 1
+               OpMemberDecorate %S 0 Offset 0
+               OpMemberDecorate %S 1 Offset 8
+               OpMemberDecorate %S 2 Offset 16
+       %void = OpTypeVoid
+     %fnvoid = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+     %v2uint = OpTypeVector %uint 2
+     %v3uint = OpTypeVector %uint 3
+          %S = OpTypeStruct %uint %uint %v2uint
+      %ptr_S = OpTypePointer Function %S
+   %ptr_uint = OpTypePointer Function %uint
+ %ptr_v2uint = OpTypePointer Function %v2uint
+     %fnread = OpTypeFunction %uint %ptr_S
+        %rta = OpTypeRuntimeArray %uint
+        %Buf = OpTypeStruct %rta
+    %ptr_Buf = OpTypePointer StorageBuffer %Buf
+ %ptr_sbuint = OpTypePointer StorageBuffer %uint
+  %ptr_in_v3 = OpTypePointer Input %v3uint
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+     %uint_2 = OpConstant %uint 2
+     %uint_3 = OpConstant %uint 3
+     %uint_4 = OpConstant %uint 4
+     %uint_5 = OpConstant %uint 5
+     %uint_6 = OpConstant %uint 6
+     %uint_7 = OpConstant %uint 7
+     %uint_8 = OpConstant %uint 8
+    %uint_10 = OpConstant %uint 10
+   %uint_100 = OpConstant %uint 100
+       %v2_78 = OpConstantComposite %v2uint %uint_7 %uint_8
+          %K = OpConstantComposite %S %uint_5 %uint_6 %v2_78
+         %in = OpVariable %ptr_Buf StorageBuffer
+        %out = OpVariable %ptr_Buf StorageBuffer
+        %gid = OpVariable %ptr_in_v3 Input
+
+       %read = OpFunction %uint None %fnread
+          %p = OpFunctionParameter %ptr_S
+         %r0 = OpLabel
+         %pa = OpAccessChain %ptr_uint %p %uint_0
+          %a = OpLoad %uint %pa
+         %pb = OpAccessChain %ptr_uint %p %uint_1
+          %b = OpLoad %uint %pb
+         %pc = OpAccessChain %ptr_v2uint %p %uint_2
+          %c = OpLoad %v2uint %pc
+         %cy = OpCompositeExtract %uint %c 1
+        %b10 = OpIMul %uint %b %uint_10
+       %c100 = OpIMul %uint %cy %uint_100
+        %ab = OpIAdd %uint %a %b10
+        %abc = OpIAdd %uint %ab %c100
+               OpReturnValue %abc
+               OpFunctionEnd
+
+       %main = OpFunction %void None %fnvoid
+         %m0 = OpLabel
+          %v = OpVariable %ptr_S Function
+          %w = OpVariable %ptr_S Function
+         %g3 = OpLoad %v3uint %gid
+          %t = OpCompositeExtract %uint %g3 0
+        %pin = OpAccessChain %ptr_sbuint %in %uint_0 %t
+          %x = OpLoad %uint %pin
+         %x1 = OpIAdd %uint %x %uint_1
+         %x2 = OpIAdd %uint %x %uint_2
+         %x3 = OpIAdd %uint %x %uint_3
+        %x23 = OpCompositeConstruct %v2uint %x2 %x3
+         %s1 = OpCompositeConstruct %S %x %x1 %x23
+               OpStore %v %s1
+         %r1 = OpFunctionCall %uint %read %v
+          %e = OpCompositeExtract %uint %s1 1
+               OpStore %w %K
+         %r2 = OpFunctionCall %uint %read %w
+         %k8 = OpCompositeExtract %uint %K 2 1
+         %o0 = OpIMul %uint %t %uint_4
+         %o1 = OpIAdd %uint %o0 %uint_1
+         %o2 = OpIAdd %uint %o0 %uint_2
+         %o3 = OpIAdd %uint %o0 %uint_3
+         %q0 = OpAccessChain %ptr_sbuint %out %uint_0 %o0
+               OpStore %q0 %r1
+         %q1 = OpAccessChain %ptr_sbuint %out %uint_0 %o1
+               OpStore %q1 %e
+         %q2 = OpAccessChain %ptr_sbuint %out %uint_0 %o2
+               OpStore %q2 %r2
+         %q3 = OpAccessChain %ptr_sbuint %out %uint_0 %o3
+               OpStore %q3 %k8
+               OpReturn
+               OpFunctionEnd

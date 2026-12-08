@@ -1,0 +1,155 @@
+# engine-patches-next only (0512 reduced): the headroom watermark of engine-patches/0512 on upstream's own memory-pressure trim; DM_MEM_PRESSURE=0 turns it off, DM_MEM_HEADROOM=<MB> is its test switch. Applies after 0546.
+#
+# WHY ONLY THIS PART OF 0512: the next base trims on memory pressure twice already (seedds/nxnative d08d7da6: the system source -> mem_pressure_event -> mem_trim at the next submission, with idle spares,
+# idle uploaded textures, geometry scratch, staging blocks and deferred releases; NX2Apple 0055: rh_mem_pressure_request) and has an app-callable trim (dm_gfx_memtrim, DM_CTL memtrim). What it has not is
+# what 0512 added beside the system source: a watermark on os_proc_available_memory(), for the case iOS ends the app without a pressure event first. 0512's other parts are not carried:
+#   - its trim body: upstream's mem_trim does a superset (0512 emptied the view cache, trimmed the render-target heaps, waited for the GPU and dropped the staging blocks);
+#   - mtl_mem_pressure_request(tier, reason), exported for the app: nothing in the app, the Rust crates or ios-app calls it (grep, 2026-11-29); dm_gfx_memtrim is the upstream equivalent;
+#   - DM_MEM_TRIM=<frame>:<tier> (a test switch): the new t_mem_headroom drives the same code without it.
+# WHAT IT CHANGES (dm/gfx/nvn/nvn_mtl.m; test t_mem_headroom, new): mw_tick(frame), called by mtl_set_frame, every 30 frames: under 300 MB left asks for a "warn" trim, under 150 MB for a "critical" one, the
+#   way the system source does on iOS (g_mp_want for mem_trim, and rh_mem_pressure_request) and under the same level switch (DM_NVN_MEM_PRESSURE), again at most every 300 frames unless the tier rises, forgotten
+#   once the room is over 600 MB (0512's numbers). It does not set g_rh_pressure (the source clears it with its "normal" event; a watermark has none). The stale "0512" comment 0541-0544's re-cut left on
+#   mtl_set_frame is replaced. On a Mac nothing is read (no os_proc_available_memory), so nothing changes there.
+# Default: on, as 0512 was. NOT run on an iPhone: a real watermark crossing is not verified; the Mac test drives it with DM_MEM_HEADROOM.
+# Tests (M1 Pro): t_mem_headroom 18 checks x 3 (on, DM_MEM_PRESSURE=0, DM_NVN_MEM_PRESSURE=0), 0 failed; in HOST_TESTS_EXTRA of the switch (scripts/lib-engine-next.sh).
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index feb0cb7..3dda175 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -1365,6 +1365,43 @@ static void mem_pressure_start(void) {
+     } });
+     dispatch_resume(src);
+ }
++// ---- the headroom watermark (engine-patches-next/0549): the part of engine-patches/0512 that upstream's system-pressure trim above does not have ----
++// iOS ends an app at its footprint limit, and the memory-pressure source does not always speak before it does (0512 came from a fork that measured about 3 GB on a 6 GB iPhone 15). So every 30 game
++// frames (mtl_set_frame) the room the system says is left (os_proc_available_memory) is read: under 300 MB asks for the trim a system "warn" asks for, under 150 MB the one "critical" asks for,
++// again at most every 300 frames unless the tier rises, forgotten once the room is back over 600 MB. It asks the same way the source does on iOS (g_mp_want: mem_trim at the next submission's start,
++// and rh_mem_pressure_request) and under the same switch (DM_NVN_MEM_PRESSURE: 0 logs only, 1 trims at warn, 2 at critical), but it leaves g_rh_pressure alone: the source clears that one with its
++// "back to normal" event and a watermark has none. DM_MEM_PRESSURE=0 (0512's switch) turns it off. DM_MEM_HEADROOM=<MB> stands in for os_proc_available_memory (a Mac has none: nothing is read).
++static long g_mw_fake = -2; static uint64_t g_mw_last_frame; static int g_mw_last_tier; static _Atomic uint64_t g_mw_n;
++static int mw_on(void) {
++    static int v = -1;
++    if (v < 0) { const char *e = getenv("DM_MEM_PRESSURE"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_MEM_PRESSURE=0: the headroom watermark is off (the system's memory-pressure trim is DM_NVN_MEM_PRESSURE)"); }
++    return v;
++}
++static long mw_headroom_mb(void) {   // -1: unknown
++    if (g_mw_fake == -2) { const char *e = getenv("DM_MEM_HEADROOM"); g_mw_fake = e && *e ? atol(e) : -1; }
++    if (g_mw_fake >= 0) return g_mw_fake;
++#if TARGET_OS_IPHONE
++    return (long)(os_proc_available_memory() >> 20);
++#else
++    return -1;
++#endif
++}
++static void mw_tick(uint64_t frame) {   // each game frame (mtl_set_frame)
++    if (frame % 30 || !mw_on()) return;
++    long h = mw_headroom_mb();
++    if (h < 0) return;
++    int tier = h < 150 ? 2 : h < 300 ? 1 : 0;
++    if (!tier) { if (h >= 600) g_mw_last_tier = 0; return; }
++    if (tier <= g_mw_last_tier && frame - g_mw_last_frame < 300) return;
++    g_mw_last_tier = tier; g_mw_last_frame = frame; atomic_fetch_add(&g_mw_n, 1);
++    int act = mp_act_level() && tier >= mp_act_level();
++    MLOG("[mem] headroom watermark: %ld MB left at frame %llu, %s; %s", h, (unsigned long long)frame, tier == 2 ? "tier 2 (critical)" : "tier 1 (warn)", act ? "trimming at the next submission" : "no trim at this level here");
++    if (!act) return;
++    int cur = atomic_load(&g_mp_want); while (tier > cur && !atomic_compare_exchange_weak(&g_mp_want, &cur, tier)) {}
++#if TARGET_OS_IPHONE
++    rh_mem_pressure_request(tier);
++#endif
++}
+ // The R32 storage under a 32-bit colour texture that takes image atomics (tex_upgrade): resident as long as the colour view over it lives, which is what the game's names hold
+ @interface NvAtomicRaw : NSObject { @public id<MTLTexture> raw; } @end
+ @implementation NvAtomicRaw
+@@ -4884,7 +4921,7 @@ static void mla_frame(uint64_t f) {
+              (unsigned long long)g_mla.resolve, (unsigned long long)g_mla.resolve_later, (unsigned long long)g_mla.resolve_same,
+              (unsigned long long)g_mla.load_undef, (unsigned long long)g_mla.alias, (unsigned long long)g_mla.alias_same, (unsigned long long)g_mla.clean);
+ }
+-void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); if (ab_len()) ab_frame(f); gpu_capture_frame(f); mla_frame(f); if (g_mlz_mode > 0) mlz_frame(f); if (g_mab_n != -1) mab_frame(f); }   // 0512: the headroom watermark
++void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); if (ab_len()) ab_frame(f); gpu_capture_frame(f); mla_frame(f); if (g_mlz_mode > 0) mlz_frame(f); if (g_mab_n != -1) mab_frame(f); mw_tick(f); }   // 0549: the headroom watermark
+ // GPU timing registration: gpu_tag_begin(frame) before commit, gpu_tag_done(frame, GPU start, GPU end) on completion (seconds on the CACurrentMediaTime base).
+ // g_gpu[k].frame stores frame + 1 (0 = empty slot, distinct from frame 0). When a new frame claims slot k, frame is cleared to 0 while fields reset and published with pending = 1
+ // last (release), so readers never observe a newly claimed slot with pending = 0.
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index 166e2fb..a36b0ae 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -543,7 +543,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     atomic_store(&g_mp_cur, 0);
+     for (int i = 0; i < 3; i++) atomic_store(&g_mp_n[i], 0);
+     atomic_store(&g_mp_trims, 0); atomic_store(&g_mp_freed, 0);
+-    g_mp_act_lv = -1;
++    g_mp_act_lv = -1; g_mw_last_frame = 0; g_mw_last_tier = 0; atomic_store(&g_mw_n, 0);
+     ks_reset();
+     g_ks_seq_cur = 0; g_ks_frame = 0; g_ks_pass = 0;
+     memset(g_ks_samp, 0, sizeof g_ks_samp);
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index fc125dc..4b7a344 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -859,6 +859,12 @@ check_t_ms_fuse: t_ms_fuse
+ 	    DM_PSO_MTL4=$$compiler DM_NVN_ENC_THREAD=$$enc DM_NVN_BARRIER=$$barrier MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1 ./t_ms_fuse || exit $$?; \
+ 	done; done; done
+ # engine-patches/0543: DM_NVN_MEMLESS, both pipeline compilers and both encoding modes, under the validation layer with shader validation (it refuses a load or a store of a memoryless attachment)
++# engine-patches-next/0549: the headroom watermark of engine-patches/0512 on upstream's memory-pressure trim, and its switches (DM_MEM_PRESSURE=0, DM_NVN_MEM_PRESSURE=0)
++t_mem_headroom: t_mem_headroom.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_mem_headroom.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_mem_headroom
++check_t_mem_headroom: t_mem_headroom
++	MTL_DEBUG_LAYER=1 ./t_mem_headroom && MTL_DEBUG_LAYER=1 ./t_mem_headroom off && MTL_DEBUG_LAYER=1 ./t_mem_headroom log
+ t_memless: t_memless.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_memless.m $(MTL_T_SRC) $(FW)
+ .PHONY: check_t_memless
+diff --git a/dm/gfx/tests/t_mem_headroom.m b/dm/gfx/tests/t_mem_headroom.m
+new file mode 100644
+index 0000000..c2facb9
+--- /dev/null
++++ b/dm/gfx/tests/t_mem_headroom.m
+@@ -0,0 +1,47 @@
++// The headroom watermark (engine-patches-next/0549): the part of engine-patches/0512 that upstream's memory-pressure trim (mem_pressure_event, mem_trim) does not have. DM_MEM_HEADROOM=100 stands in
++// for os_proc_available_memory() (a Mac has none), mw_tick(frame) is what mtl_set_frame calls each game frame, and the trim runs where upstream's does: at the next submission's start (mtl_sub_begin).
++//   t_mem_headroom        DM_NVN_MEM_PRESSURE=1 (the iOS default: act at warn and critical): nothing before frame 30; at frame 30 a tier-2 request (100 MB left), one trim at the next submission; not asked
++//                         again before frame 330 (every 300 frames); room back over 600 MB forgets the tier; 250 MB asks tier 1, a worse figure asks tier 2 at once (the tier rose)
++//   t_mem_headroom off    DM_MEM_PRESSURE=0 (0512's switch): no request, no trim
++//   t_mem_headroom log    DM_NVN_MEM_PRESSURE=0 (upstream's switch: log only): the watermark is counted and logged, nothing is asked
++// make GAME=<id> check_t_mem_headroom runs the three
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, ...) do { checks++; if (!(c)) { failed++; printf("  FAIL (line %d): ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
++static void sub(void) { mtl_sub_begin(); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completes"); }
++int main(int argc, char **argv) { @autoreleasepool {
++    const char *mode = argc > 1 ? argv[1] : "on";
++    int off = !strcmp(mode, "off"), log = !strcmp(mode, "log");
++    setenv("DM_MEM_HEADROOM", "100", 1);
++    setenv("DM_NVN_MEM_PRESSURE", log ? "0" : "1", 1);
++    if (off) setenv("DM_MEM_PRESSURE", "0", 1);
++    mtl_init();
++    int ask = !off && !log;   // requests are made at all
++    for (uint64_t f = 1; f < 30; f++) mw_tick(f);
++    sub(); CHECK(atomic_load(&g_mp_trims) == 0 && atomic_load(&g_mw_n) == 0, "nothing before frame 30 (trims %llu, watermarks %llu)", (unsigned long long)atomic_load(&g_mp_trims), (unsigned long long)atomic_load(&g_mw_n));
++    mw_tick(30);
++    CHECK(atomic_load(&g_mp_want) == (ask ? 2 : 0), "frame 30, 100 MB left: tier 2 asked (%d)", atomic_load(&g_mp_want));
++    CHECK(atomic_load(&g_mw_n) == (off ? 0 : 1), "the watermark is counted (%llu)", (unsigned long long)atomic_load(&g_mw_n));
++    sub(); CHECK(atomic_load(&g_mp_trims) == (ask ? 1 : 0), "one trim at the next submission (%llu)", (unsigned long long)atomic_load(&g_mp_trims));
++    for (uint64_t f = 31; f < 330; f++) mw_tick(f);
++    CHECK(atomic_load(&g_mp_want) == 0, "not asked again before frame 330 (%d)", atomic_load(&g_mp_want));
++    mw_tick(330);
++    CHECK(atomic_load(&g_mp_want) == (ask ? 2 : 0), "asked again at frame 330 (%d)", atomic_load(&g_mp_want));
++    sub(); CHECK(atomic_load(&g_mp_trims) == (ask ? 2 : 0), "second trim (%llu)", (unsigned long long)atomic_load(&g_mp_trims));
++    g_mw_fake = 700; mw_tick(360); CHECK(atomic_load(&g_mp_want) == 0 && (off || g_mw_last_tier == 0), "over 600 MB: nothing asked, the tier is forgotten (%d)", g_mw_last_tier);
++    g_mw_fake = 250; mw_tick(390);
++    CHECK(atomic_load(&g_mp_want) == (ask ? 1 : 0), "250 MB left: tier 1 asked at once, the tier was forgotten (%d)", atomic_load(&g_mp_want));
++    sub(); CHECK(atomic_load(&g_mp_trims) == (ask ? 3 : 0), "third trim (%llu)", (unsigned long long)atomic_load(&g_mp_trims));
++    mw_tick(420); CHECK(atomic_load(&g_mp_want) == 0, "same tier within 300 frames: not asked (%d)", atomic_load(&g_mp_want));
++    g_mw_fake = 100; mw_tick(450);
++    CHECK(atomic_load(&g_mp_want) == (ask ? 2 : 0), "the tier rose to 2: asked at once (%d)", atomic_load(&g_mp_want));
++    sub();
++    g_mw_fake = -1; mw_tick(480); CHECK(atomic_load(&g_mp_want) == 0, "room unknown: nothing asked");
++    printf("t_mem_headroom %s: %d checks, %d failed\n", mode, checks, failed);
++    return failed ? 1 : 0;
++} }

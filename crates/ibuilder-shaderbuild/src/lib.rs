@@ -20,6 +20,9 @@ pub mod jobs;
 pub mod key;
 pub mod library;
 pub mod live;
+pub mod order;
+pub mod packcas;
+pub mod pcomp;
 pub mod pyjson;
 pub mod records;
 pub mod rt_build;
@@ -31,7 +34,10 @@ pub mod util;
 #[cfg(feature = "f2-finish")]
 pub mod finish_adapter;
 
-pub use build::{BuildEnv, BuildOptions, BuildReport, ShaderResult, build};
+pub use build::{BuildEnv, BuildOptions, BuildReport, ShaderResult, build, default_air_emit};
 pub use finish::{Finished, Finisher};
+/// The shader chain this stage 3 implements and stamps (`ibuilder_shader::CHAIN`): a build or a live translation for another chain is refused by name
+pub use ibuilder_air::COMPILER_FP as AIR_COMPILER_FP;
+pub use ibuilder_shader::CHAIN as SHADER_CHAIN;
 pub use tools::{CountingTools, FnTools};
 pub mod mesh;

@@ -1,0 +1,25 @@
+# engine-patches-next/load/: load/prebuild_loadable.sh applies the host-level patches after 0013 that change nvn_mtl.m (engine-patches-next/host/0014 ...) to the same copy of nvn_mtl.m as
+# paches/0007-0009, after 0009, in name order (each must change nvn_mtl.m only; one that names another file stops the build). build-host.sh checks the recipe's log says each was applied.
+
+diff --git a/load/prebuild_loadable.sh b/load/prebuild_loadable.sh
+index e0539c0..51e9876 100755
+--- a/load/prebuild_loadable.sh
++++ b/load/prebuild_loadable.sh
+@@ -73,6 +73,17 @@ elif [ -f "$PATCH07" ]; then
+         ( cd "$P7" && patch -p1 --forward --silent < "$PATCH09" ) || { echo "paches/0009 did not apply on top of 0008"; exit 1; }
+         echo "-- paches/0009 applied: pipelines are kept in a bounded per-game binary archive"
+     fi
++    # iBuilderNX engine-patches-next/load/0210: the host-level patches after 0013 that change nvn_mtl.m (engine-patches-next/host/0014 ...), on the same copy, after 0009, in name
++    # order. Each may change nvn_mtl.m only (the copy holds no other file): one that names another file stops the build
++    for PATCHNN in "$REPO"/paches/00[1-9][0-9]-*.patch; do
++        [ -f "$PATCHNN" ] || continue
++        NN="$(basename "$PATCHNN")"; [ "${NN%%-*}" -ge 14 ] || continue
++        grep -q '^+++ b/dm/gfx/nvn/nvn_mtl.m' "$PATCHNN" || continue
++        OTHER="$(grep '^+++ ' "$PATCHNN" | grep -v '^+++ b/dm/gfx/nvn/nvn_mtl.m' || true)"
++        [ -z "$OTHER" ] || { echo "paches/$NN changes another file than nvn_mtl.m ($OTHER): it cannot be applied to the copy"; exit 1; }
++        ( cd "$P7" && patch -p1 --forward --silent < "$PATCHNN" ) || { echo "paches/$NN did not apply on top of 0009"; exit 1; }
++        echo "-- paches/$NN applied to the copy of nvn_mtl.m"
++    done
+     GEN="$OUT/host-gen"
+     P7INCS=(-I"$ENGINE/dm/gfx/nvn/include" -I"$GEN/inc" -I"$ENGINE/dm/third_party/vulkan-headers/include"
+             -I"$GEN/profile/0000000000000000" -I"$ENGINE/dm/third_party/libvpx" -I"$ENGINE/dm/third_party/dav1d/include"

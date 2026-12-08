@@ -22,7 +22,7 @@ struct Fix {
 }
 
 fn fixture(name: &str) -> Option<Fix> {
-    let img = old("shader/runs/s300-j1/b-6c53446391cc.img");
+    let img = old("shader/runs/s300-j1/b-ce42b3f44d72.img");
     if !have(&img) || !have(&pkg()) || !have(&profile()) {
         return None;
     }

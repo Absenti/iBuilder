@@ -49,10 +49,17 @@ fn typed_entry_and_side_libraries_of_real_shaders() {
         let fu = fsuint::fs_uint(&src);
         let mut miss = [false; 6];
         miss[0] = fu.as_deref().map(h).as_deref() != x["fu"].as_str();
-        let ops = fu.as_deref().map(fsuint::typed_ops);
-        let want_ops = x["ops"]
-            .as_object()
-            .map(|o| (o["alpha"].as_bool().unwrap(), o["logic"].as_bool().unwrap()));
+        let ops = fu
+            .as_deref()
+            .map(fsuint::typed_ops)
+            .map(|o| (o.alpha, o.logic, o.dual));
+        let want_ops = x["ops"].as_object().map(|o| {
+            (
+                o["alpha"].as_bool().unwrap(),
+                o["logic"].as_bool().unwrap(),
+                o.get("dual").and_then(|d| d.as_bool()).unwrap_or(false),
+            )
+        });
         miss[1] = ops != want_ops;
         let full = match fu.as_deref().and_then(|_| side::shared_body(&src)) {
             Some(sh) => sh + fu.as_deref().unwrap(),

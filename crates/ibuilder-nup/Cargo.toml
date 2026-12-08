@@ -15,6 +15,12 @@ sha2 = { workspace = true }
 rayon = { workspace = true }
 libc = { workspace = true }
 serde_json = "1"
+# DirectArchive for .nsp/.xci (src/romfs_nca.rs): the logical RomFS stream of a programme NCA, read in place
+hc-core = { path = "../hc-core" }
+hc-vfs = { path = "../hc-vfs" }
+hc-keys = { path = "../hc-keys" }
+# image_data: the `ReadAt` a DirectArchive image's data is registered as, in the one image reader every stage shares (`ibuilder_shadersplit::image`)
+ibuilder-shadersplit = { path = "../ibuilder-shadersplit" }
 # pure-Rust zstd decoder, already in the lock through ibuilder-shadersplit: the fallback backend (no C), and the oracle of the C one in the tests
 ruzstd = { version = "0.8", default-features = false, features = ["std", "hash"] }
 zstd = { version = "0.13", optional = true, default-features = false }
@@ -26,3 +32,7 @@ zstd = { version = "0.13", default-features = false }
 [[bin]]
 name = "ibuilder-nup"
 path = "src/bin/ibuilder-nup.rs"
+
+[[bin]]
+name = "romfs-direct"
+path = "src/bin/romfs-direct.rs"

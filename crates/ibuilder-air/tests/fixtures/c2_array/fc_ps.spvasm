@@ -1,0 +1,107 @@
+; EA SPORTS FC 27's lights (pixel shader dc446d7f52c14ea6, docs/reference/shaders.md "Arrays of c2 handles cover the
+; whole table"): handle type 1, texture words from c2 byte 0 and one separate sampler word at c2 byte 0x570 ORed into
+; every element (fp_t2d_cb196610_10570000, slots 0x30002), 301 elements. The loop reads separate texture slot i's handle
+; word at c2 byte 0x168 + 8i itself (a computed c2 index) and samples element 45 + i when it is not 0.
+               OpCapability Shader
+               OpCapability ShaderNonUniform
+               OpCapability SampledImageArrayNonUniformIndexing
+               OpExtension "SPV_EXT_descriptor_indexing"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %in_attr0 %out_color0
+               OpExecutionMode %main OriginUpperLeft
+               OpName %main "main"
+               OpName %c2_t "fp_c2_t"
+               OpMemberName %c2_t 0 "_m0"
+               OpName %fp_c2 "fp_c2"
+               OpName %tex "fp_t2d_cb196610_10570000"
+               OpName %in_attr0 "in_attr0"
+               OpName %out_color0 "out_color0"
+               OpDecorate %arr_c2 ArrayStride 16
+               OpMemberDecorate %c2_t 0 Offset 0
+               OpDecorate %c2_t Block
+               OpDecorate %fp_c2 DescriptorSet 0
+               OpDecorate %fp_c2 Binding 0
+               OpDecorate %tex DescriptorSet 0
+               OpDecorate %tex Binding 1
+               OpDecorate %in_attr0 Location 0
+               OpDecorate %out_color0 Location 0
+               OpDecorate %pe NonUniform
+               OpDecorate %si NonUniform
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %bool = OpTypeBool
+      %float = OpTypeFloat 32
+        %int = OpTypeInt 32 1
+       %uint = OpTypeInt 32 0
+        %v2f = OpTypeVector %float 2
+        %v4f = OpTypeVector %float 4
+    %u_4096 = OpConstant %uint 4096
+     %arr_c2 = OpTypeArray %v4f %u_4096
+       %c2_t = OpTypeStruct %arr_c2
+   %ptr_c2_t = OpTypePointer Uniform %c2_t
+      %fp_c2 = OpVariable %ptr_c2_t Uniform
+  %ptr_u_v4f = OpTypePointer Uniform %v4f
+        %img = OpTypeImage %float 2D 0 0 0 1 Unknown
+       %simg = OpTypeSampledImage %img
+     %u_301 = OpConstant %uint 301
+   %arr_simg = OpTypeArray %simg %u_301
+ %ptr_arr_si = OpTypePointer UniformConstant %arr_simg
+        %tex = OpVariable %ptr_arr_si UniformConstant
+     %ptr_si = OpTypePointer UniformConstant %simg
+  %ptr_in_v4 = OpTypePointer Input %v4f
+   %in_attr0 = OpVariable %ptr_in_v4 Input
+ %ptr_out_v4 = OpTypePointer Output %v4f
+ %out_color0 = OpVariable %ptr_out_v4 Output
+         %i0 = OpConstant %int 0
+         %i1 = OpConstant %int 1
+         %i2 = OpConstant %int 2
+         %i3 = OpConstant %int 3
+         %i4 = OpConstant %int 4
+        %i8 = OpConstant %int 8
+       %i45 = OpConstant %int 45
+     %i0x168 = OpConstant %int 360
+         %f0 = OpConstant %float 0
+        %v4z = OpConstantComposite %v4f %f0 %f0 %f0 %f0
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+         %a0 = OpLoad %v4f %in_attr0
+         %ax = OpCompositeExtract %float %a0 0
+         %ay = OpCompositeExtract %float %a0 1
+         %uv = OpCompositeConstruct %v2f %ax %ay
+               OpBranch %head
+       %head = OpLabel
+          %i = OpPhi %int %i1 %entry %inext %cont
+        %acc = OpPhi %v4f %v4z %entry %acc2 %cont
+         %lt = OpSLessThan %bool %i %i4
+               OpLoopMerge %exit %cont None
+               OpBranchConditional %lt %body %exit
+       %body = OpLabel
+        %off = OpIMul %int %i %i8
+       %boff = OpIAdd %int %off %i0x168
+       %word = OpShiftRightArithmetic %int %boff %i2
+        %vec = OpShiftRightArithmetic %int %word %i2
+       %comp = OpBitwiseAnd %int %word %i3
+         %pw = OpAccessChain %ptr_u_v4f %fp_c2 %i0 %vec
+         %wv = OpLoad %v4f %pw
+         %wf = OpVectorExtractDynamic %float %wv %comp
+         %wi = OpBitcast %int %wf
+         %nz = OpINotEqual %bool %wi %i0
+               OpSelectionMerge %join None
+               OpBranchConditional %nz %samp %join
+       %samp = OpLabel
+        %idx = OpIAdd %int %i %i45
+         %pe = OpAccessChain %ptr_si %tex %idx
+         %si = OpLoad %simg %pe
+          %s = OpImageSampleImplicitLod %v4f %si %uv
+        %sum = OpFAdd %v4f %acc %s
+               OpBranch %join
+       %join = OpLabel
+       %acc2 = OpPhi %v4f %acc %body %sum %samp
+               OpBranch %cont
+       %cont = OpLabel
+      %inext = OpIAdd %int %i %i1
+               OpBranch %head
+       %exit = OpLabel
+               OpStore %out_color0 %acc
+               OpReturn
+               OpFunctionEnd

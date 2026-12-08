@@ -1,0 +1,112 @@
+# engine-patches-next only: an add-on content (DLC) image the host cannot read is a DLC the player does not have, not the end of the process (docs/DLC.md).
+#
+# WHY: a DLC the app builds from a .nsp / .xci is a DirectArchive image (aoc/<index>.img, a DMROMFS2 whose aoc/<index>.img.src names the container, 0550): its data stays in the
+# player's file. MountAddOnContent mounted it with mount_releasable -> mount_impl, whose read-only branch ends the process (die: "the game files ... are not a complete RomFS
+# image") when img_open fails. For the game's own RomFS that is right (there is no game without it). For a DLC it is a crash at the moment the game mounts it, which many games do
+# at boot, caused by a file the player may delete at any time (the DLC .nsp), or by prod.keys removed, or a truncated copy. Found by scripts/test-aoc-direct.sh (contracts/tests/
+# aoc_direct_test.c, which drives the host's own aoc and fs services over a DirectArchive DLC): with the seam unregistered, and with the sidecar moved away, the process aborted.
+#
+# WHAT IT CHANGES (dm/host/hle_fs.c; test t_fs): mount_impl takes a soft_img argument. Set (only by the new mount_aoc, which h_fs_MountAoc now calls), an image file that cannot be
+# opened logs a [RED] line and answers RES_TARGET_NOT_FOUND (fs 2-1002, what MountAddOnContent already answers for an index the host has no image of): nothing is mounted, the table
+# entry being filled is not counted, the game goes on without that add-on. Every other mount keeps the stop. RES_TARGET_NOT_FOUND moves to the top of the file (mount_impl uses it).
+# The list (nn::aoc::ListAddOnContent) is unchanged: it still reports an index by the name of its image (t_pctl checks that, with 1250 stand-in images), so the game may list a
+# DLC it then cannot mount; the answer to that mount is the one a console without the DLC gives.
+# t_fs (new checks): a junk <index>.img and a DMROMFS2 image with no sidecar answer target not found and mount nothing, QueryMountAddOnContentCacheSize says 0x1000, and the
+# readable add-ons still mount.
+# Default: on (there is no switch: the old behaviour is a crash).
+#
+
+diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
+index 6c840f5..5cdcc8f 100644
+--- a/dm/host/hle_fs.c
++++ b/dm/host/hle_fs.c
+@@ -29,6 +29,7 @@
+ #define RES_PATH_EXISTS    0x402u      // fs module 2, description 2
+ #define RES_MOUNT_NAME_EXISTS 0x7802u  // fs module 2, description 60: ResultMountNameAlreadyExists
+ #define RES_TARGET_LOCKED  0xE02u      // fs module 2, description 7: ResultTargetLocked
++#define RES_TARGET_NOT_FOUND 0x7D402u   // fs module 2, description 1002: no such title, no such add-on content (aoc_dir, mount_impl's soft_img)
+ #define RES_RENAME_OTHER_FS 0x2F2402u  // fs module 2, description 6034: ResultRenameToOtherFileSystem
+ #define RES_INVALID_SIZE      0x2F5C02u // fs module 2, description 6062: ResultInvalidSize
+ #define RES_EXT_SIZE_TOO_LARGE 0x2F6402u // fs module 2, description 6066: ResultExtensionSizeTooLarge
+@@ -238,7 +239,9 @@ static int img_path(const char *p, int *mi, int64_t *k) {
+ }
+ static void save_old_names(const char *from, const char *to);
+ static void vf_invalidate_mount(int mi);
+-static Result mount_impl(const char *name, const char *dir, int ro, int txn, int releasable, int immutable, const char *overlay, int sync_user) {
++// soft_img: a read-only image file that cannot be opened (a DirectArchive add-on content whose container or keys are gone, a damaged copy) is answered "target not found", as for an add-on
++// the player does not have, instead of stopping the process: the game loses that add-on, not its session. Every other mount (the game's own RomFS above all) keeps the stop
++static Result mount_impl_ex(const char *name, const char *dir, int ro, int txn, int releasable, int immutable, const char *overlay, int sync_user, int soft_img) {
+     const char *ov = overlay && *overlay ? overlay : "";
+     pthread_once(&g_txn_lock_once, txn_locks_init);
+     PATH_LOCK(); pthread_mutex_lock(&g_lock);
+@@ -314,7 +317,14 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
+         // first failed read (Echoes of Wisdom crashed 0.3 s after nnMain, GitHub issue #615). Add-on content and system data check their own paths before they mount
+         if (stat(dir, &ist) || !(S_ISDIR(ist.st_mode) || S_ISREG(ist.st_mode)))
+             die("the game files %s (%s:) are missing: neither a folder nor a RomFS image (the rom mount is DM_ROMFS, or $DM_ROOT/romfs when DM_ROMFS is unset)", dir, name);
+-        if (S_ISREG(ist.st_mode) && !(m->img = img_open(dir))) die("the game files %s are not a complete RomFS image", dir);
++        if (S_ISREG(ist.st_mode) && !(m->img = img_open(dir))) {
++            if (!soft_img) die("the game files %s are not a complete RomFS image", dir);
++            if (back < 0 && slot == g_nmnt - 1) g_nmnt--;
++            memset(m, 0, sizeof *m);
++            pthread_mutex_unlock(&g_lock);   // the slot being filled is not counted: nothing was mounted
++            LOG("[RED] fs mount %s: %s is not a readable RomFS image (an add-on content whose container, sidecar or keys are gone?): answered as an add-on the player does not have (fs 2-1002), the session goes on", name, dir);
++            return RES_TARGET_NOT_FOUND;
++        }
+     }
+     pthread_mutex_unlock(&g_lock);
+     if (txn_err) front_save_failed(txn_err);
+@@ -322,6 +332,7 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
+     LOG("fs mount %s: → %s%s%s", name, m->dir, ro || txn_err ? " (read-only)" : txn ? " (transactional save: work directory, swapped in atomically on Commit)" : "", m->overlay[0] ? " (overlay first)" : "");
+     return RES_OK;
+ }
++static Result mount_impl(const char *name, const char *dir, int ro, int txn, int releasable, int immutable, const char *overlay, int sync_user) { return mount_impl_ex(name, dir, ro, txn, releasable, immutable, overlay, sync_user, 0); }
+ static Result mount_save_ex(const char *name, const char *dir, int ro, int txn, int sync_user) { return mount_impl(name, dir, ro, txn, 1, 0, NULL, sync_user); }
+ static Result mount_ex(const char *name, const char *dir, int ro, int txn) { return mount_impl(name, dir, ro, txn, 1, 0, NULL, -1); }
+ static Result mount(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 0, ro, NULL, -1); }
+@@ -332,6 +343,7 @@ static Result mount(const char *name, const char *dir, int ro) { return mount_im
+ // marks a releasable entry released (host_unmount; it keeps its name for the log, and no name lookup matches it, mnt_is), and a later mount of the same target and mode takes that
+ // entry back under the same lock, so cycling indices does not grow the table. A different target under a name still in use is refused with RES_PATH_EXISTS, as on Horizon.
+ static Result mount_releasable(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 1, ro, NULL, -1); }
++static Result mount_aoc(const char *name, const char *dir, const char *overlay) { return mount_impl_ex(name, dir, 1, 0, 1, 1, overlay, -1, 1); }   // add-on content: releasable, read-only, soft_img
+ // Unmount of a host mount: returns 1 if the host owns the name (releasing it when releasable; the entry and any open image stay so handles left open still read),
+ // 0 when the name is not in the host's table (so h_fs_Unmount may release an SDK-owned mount with no host lock held)
+ static int host_unmount(const char *name) {
+@@ -652,7 +664,6 @@ HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory",
+ }
+ // Add-on content (DLC) RomFS: DM_AOC_DIR/<index>/, extracted from the player's DLC NSPs by the packing script; mounted read-only, using the directory index like rom.
+ // The owned index list is reported by the aoc calls in hle_misc.c from the same directory; the game only mounts indices it was given, and a missing directory answers "target not found" (fs 2-1002, as on hardware without that DLC)
+-#define RES_TARGET_NOT_FOUND 0x7D402u   // fs module 2, description 1002
+ // The cache a Query…CacheSize asks for is, on Horizon, the RomFS's file table as RomFsFileSystem::GetRequiredWorkingMemorySize sizes it: the directory and file hash tables (4 bytes a bucket)
+ // and entries (0x18 / 0x20 bytes plus the name, padded to 4). The host reads the files directly and needs no cache, but games take it from heaps sized for the real answer:
+ // Mario Kart 8 Deluxe mounts its add-on content (two files) with a cache from its 0x3130-byte AocHeap, and with a 4 KB answer the decryption buffer that follows came back null (main+0x87376c).
+@@ -712,7 +723,7 @@ HLE_FORCE("_ZN2nn2fs17MountAddOnContentEPKciPvm", "fsp-srv; add-on content → D
+         LOG("fs mount add-on content %s: index %d does not exist (DM_AOC_DIR=%s)", name, index, getenv("DM_AOC_DIR") ? getenv("DM_AOC_DIR") : "unset");
+         return RES_TARGET_NOT_FOUND;
+     }
+-    return mount_impl(name, dir, 1, 0, 1, 1, aoc_overlay_env(index), -1);
++    return mount_aoc(name, dir, aoc_overlay_env(index));
+ }
+ // System data archives are firmware content, which the host does not ship. A player can supply their own console's: <DM_SYSTEM_DIR>/sysdata/<id as 16 hex digits>/ holds an archive's
+ // RomFS files, mounted read-only. Without it, the two Mii model archives are the host's stand-in, one directory of files in their shared layout with every part blank (hle_mii.c
+diff --git a/dm/host/tests/t_fs.c b/dm/host/tests/t_fs.c
+index 6a2fa34..922b2f5 100644
+--- a/dm/host/tests/t_fs.c
++++ b/dm/host/tests/t_fs.c
+@@ -544,6 +544,17 @@ int main(void) {
+             h_fs_Unmount("aoc4");
+             unsetenv("DM_AOC_OVERLAY_4");
+         }
++        {   // an add-on image the host cannot read (a DirectArchive DLC whose container, sidecar or keys are gone, a truncated copy) is a DLC the player does not have, not the end of the process
++            snprintf(fn, sizeof fn, "%s/6.img", root); put(fn, "this is not a RomFS image");
++            int before = g_nmnt;
++            CHECK(h_fs_MountAoc("bad", 6, NULL, 0) == RES_TARGET_NOT_FOUND && !h_fs_IsMounted("bad") && g_nmnt == before, "an unreadable add-on image answers target not found (fs 2-1002) and mounts nothing");
++            CHECK(h_fs_QueryAocCache(&cache, 6) == RES_OK && cache == 0x1000, "its cache size is the earlier minimum");
++            uint8_t hole[sizeof img]; memcpy(hole, img, sizeof hole); memcpy(hole, "DMROMFS2", 8);   // a DirectArchive image: its data is in a container its sidecar names
++            snprintf(fn, sizeof fn, "%s/7.img", root); { FILE *hf = fopen(fn, "wb"); fwrite(hole, 1, sizeof hole, hf); fclose(hf); }
++            CHECK(h_fs_MountAoc("hole", 7, NULL, 0) == RES_TARGET_NOT_FOUND && !h_fs_IsMounted("hole") && g_nmnt == before, "a DirectArchive image with no sidecar is refused the same way, never read as zeros");
++            CHECK(h_fs_MountAoc("aoc", 2, NULL, 0) == RES_OK && read_fs("aoc:/data/a", got, sizeof got) && !strcmp(got, "hello"), "the add-ons that are readable still mount");
++            h_fs_Unmount("aoc");
++        }
+         unsetenv("DM_AOC_DIR"); g_nmnt = 0;
+         {   // a file written as read from a damaged NSP (nx_extract --allow-damaged) still reads, and the mount counts it and the first open names it once
+             romfs_img *clean = img_open(ip); CHECK(clean && !clean->damaged, "a clean image has no damaged files"); romfs_image_close(clean);

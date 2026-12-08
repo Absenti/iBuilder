@@ -1,0 +1,63 @@
+Verbatim coverage of the patches dropped as "already upstream": the share of each patch's added code lines (>= 30 characters, no comments, no tests, whitespace normalised)
+that is found, line for line, in the same file of the new base (nxnative 34a7b06 + the 41 patches of NX2Apple v1.5.2, nothing of ours applied). 100 % = the patch is in the base as it
+was. Less than that is not "missing": upstream re-wrote the code since (0401: the catch-up queue was removed by 67e67146; 0103: another implementation, 985ea6cf; 0402: a cast added;
+0458 and 0524: the code is there under other lines: `rescue` and `int sparse = lines >= 400` are in nvn_mtl.m). Computed by a script on 2026-11-29.
+
+patch                                                           lines found/added   share
+0103-issue-2971-lone-joycon.patch                                 13/89     14%
+0104-upstream-pr843-snowdrop-bare-zlib-shaders.patch              20/30     66%
+0401-audren-pace-burst-refills.patch                               4/31     12%
+0402-nvn-rt-recycle-slack-cap-4mib.patch                           0/2       0%
+0403-nvn-zero-fills-in-shared-buffer.patch                        11/11    100%
+0404-nvn-upload-trim-idle-staging-opt-in.patch                    38/40     95%
+0405-nvn-upload-bound-zero-copy-sources.patch                     16/20     80%
+0406-nvn-pso-lookahead-no-texture-resolution.patch                10/10    100%
+0407-hid-npad-style-under-bind-lock.patch                          2/2     100%
+0408-nvn-geometry-check-live-mesh-arguments.patch                  5/5     100%
+0409-rewriter-x18-conditional-select-no-stack-spill.patch         41/41    100%
+0451-nvn-residency-retire-staging-off-feedback.patch              54/57     94%
+0453-audren-render-thread-realtime-policy.patch                   11/15     73%
+0454-audio-stage-short-audioout-tails.patch                       40/47     85%
+0455-nvn-dispatch-skip-empty-grids.patch                           1/1     100%
+0456-nvn-compute-ndve-compile-retry.patch                         24/32     75%
+0457-nvn-sparse-descriptor-lifetime.patch                          5/6      83%
+0458-nvn-present-startup-link-rescue.patch                         0/4       0%
+0460-nvn-allocation-failure-hardening.patch                        5/5     100%
+0461-hid-stick-diagonals-within-switch-radius.patch                4/4     100%
+0513-friends-notification-queue-opens-offline.patch                4/4     100%
+0514-nvn-dirty-pg-none-writability.patch                           1/1     100%
+0515-nvn-gw-set-associative-sbw.patch                             61/64     95%
+0516-codec-registered-decoder-buffers.patch                       10/10    100%
+0517-host-gates-grow-dispatch-index.patch                         18/18    100%
+0518-offline-services-streamplay-prepo-friends.patch              27/27    100%
+0519-svc-release-unmapped-stack-pages.patch                        5/5     100%
+0520-geometry-mesh-deferred-update-order.patch                     3/3     100%
+0521-nvn-shader-code-pools-file-wire-late-30fps.patch             95/116    81%
+0522-nvn-gpu-only-pools-out-of-gmem-chunk-256mb.patch              9/10     90%
+0523-nvn-pkg-share-cpu-tex-by-pool.patch                          76/87     87%
+0524-nvn-memory-report-long-sessions.patch                         0/3       0%
+0525-nvn-memory-idle-spares-and-texture-eviction.patch           119/157    75%
+0526-nvn-linear-view-size-limit.patch                              4/5      80%
+0527-host-clock-freeze-prepare-archive-open.patch                 16/16    100%
+0528-nvn-fstep-stalls-and-named-pauses.patch                      33/40     82%
+0529-audren-explicit-cpu-manual-renderers.patch                   36/40     90%
+0530-nvn-vconv-index-ranges-by-page.patch                         59/60     98%
+0531-nvn-present-history-snapshots.patch                          30/31     96%
+0533-nvn-msaa-downsample-mismatched-size.patch                    15/20     75%
+0534-loader-data-own-16k-page.patch                                2/2     100%
+0536-shader-chain-upstream-033793f0.patch                       1573/1600   98%
+0537-nvn-shader-chain-host-side.patch                             43/53     81%
+
+--- v1.5.4 bump (nxnative 100a5f2fe9e5 + 47 patches of NX2Apple v1.5.4 e64ecbb, 2026-12-06) ---
+Verbatim coverage of the 9 patches dropped from engine-patches-next/ (non-test code lines >= 30 chars, whitespace normalized):
+
+patch                                                           lines found/added   share   fate
+0566-host-net-lan-online-modes-and-discovery.patch              1445/1458    99%   upstream 5b5877b0..ad3ce0bf + NX2Apple 0041 dm_net_backend_teardown
+0567-host-ldn-local-wireless.patch                               744/748     99%   upstream 2b42f47c..0587672c + NX2Apple 0041 dm_ldn_teardown
+0568-nvn-dirty-overlapping-ranges.patch                           82/82     100%   upstream e3f73525
+0569-nvn-indirect-caches-ordered-on-barriers.patch                22/22     100%   upstream 20498f7a
+0570-nvn-counter-reports-release-ordering.patch                    9/10      90%   upstream 6c97e16f (VIS_REPORT line simplified upstream)
+0571-host-fs-save-publication-failure-notified.patch              12/12     100%   upstream b26102cf
+0572-nvn-slowframe-zero-is-off.patch                               1/1      100%   upstream 3627cfe0
+0573-host-audioout-resignal-release-event.patch                    3/3      100%   NX2Apple v1.5.4 patches/0090
+0574-host-uemalloc-tiny-delayed-free-ring.patch                    5/5      100%   NX2Apple v1.5.4 patches/0091

@@ -1,11 +1,11 @@
 name: CI
 
 # What runs on every push to main and every pull request. The job names below are the status checks a branch protection rule can require; keep them stable:
-#   fmt  clippy  test  c-tests  no-spawn  patches  scripts  forbidden-files  secrets  ios-ffi  workflows
+#   fmt  clippy  test  c-tests  no-spawn  scripts  forbidden-files  secrets  ios-ffi  workflows
 #
 # Where each job runs, and why:
-#   * macos-latest : the jobs that COMPILE the workspace (clippy, test, ios-ffi), the C tests of app/c (clang + Apple's libc), the no-spawn gate (Mach-O imports), and the one that needs
-#                    BSD patch (patches). The crates are only known to build on macOS (aarch64); Linux is untested, so nothing here compiles the workspace on Linux.
+#   * macos-latest : the jobs that COMPILE the workspace (clippy, test, ios-ffi), the C tests of app/c (clang + Apple's libc), the no-spawn gate (Mach-O imports).
+#                    The crates are only known to build on macOS (aarch64); Linux is untested, so nothing here compiles the workspace on Linux.
 #   * ubuntu-latest: the jobs that do not compile the workspace (fmt only parses it, scripts, forbidden-files, secrets, workflows).
 #
 # Toolchain: Rust 1.100.0, pinned (RUST_TOOLCHAIN below), because the same compiler must give the same rustfmt and clippy answer here as on the maintainer's machine (new lints arrive
@@ -174,7 +174,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The real check needs the app (scripts/check-no-spawn.sh <GameApp.app>): the release workflow runs it on the published IPA. Here the gate itself is tested, so a change to
+      # The real check needs the app (scripts/check-no-spawn.sh <the .app>): the release workflow runs it on the published IPA. Here the gate itself is tested, so a change to
       # scripts/lib-spawn.sh or scripts/check-no-spawn.sh that stops it seeing a spawn (or makes it fail everything) is caught before a release: a program without a spawn must pass
       # (exit 0) and one that imports posix_spawn must fail (exit 1).
       - name: scripts/check-no-spawn.sh on two test programs
@@ -192,18 +192,6 @@ jobs:
       - name: scripts/test-lib-spawn.sh (universal binaries, symlinks, $-suffixed imports)
         run: scripts/test-lib-spawn.sh
 
-  patches:
-    name: patches
-    runs-on: macos-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # every app/patches/*.patch applies, in order, to a fresh copy of the C# snapshot (nothing is compiled)
-      - name: scripts/check-patches-apply.sh
-        run: scripts/check-patches-apply.sh
-
   scripts:
     name: scripts
     runs-on: ubuntu-latest
@@ -212,7 +200,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: bash -n and shellcheck (severity error) on scripts/ and app/
+      - name: bash -n and shellcheck (severity error) on scripts/ and app/c/test/
         run: |
           shellcheck --version
           status=0
@@ -222,11 +210,11 @@ jobs:
             esac
             bash -n "$f" || { echo "::error file=$f::bash -n found a syntax error"; status=1; }
             shellcheck -S error "$f" || status=1
-          done < <(git ls-files -z 'scripts/*.sh' 'app/*.sh')
+          done < <(git ls-files -z 'scripts/*.sh' 'app/c/test/*.sh')
           exit "$status"
       - name: apps.json is valid, and scripts/update-source.py passes its own tests
         run: |
-          python3 -I scripts/update-source.py --validate
+          python3 -I scripts/update-source.py --file apps.json --validate
           python3 -I scripts/update-source.py --self-test
 
   forbidden-files:

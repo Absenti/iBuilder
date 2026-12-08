@@ -4,61 +4,95 @@
 //! (`BTCDBTCD` records: key, control section, code area) and `tables/{shader_map,shader_facts,shader_pairs,pso_pairs}.tsv`, byte-identical to the Python's.
 //! See `docs/shaders/SHADERSPLIT-RUST.md` for the Python-to-Rust table, what is verified and the containers this port does not read ([`error::Failure::Unsupported`]).
 
-#![forbid(unsafe_code)]
+// No `unsafe` anywhere but `aes::hw` (the ARMv8 AES instructions behind one documented boundary, see `aes.rs`): `deny`, not `forbid`, so that one module can allow it.
+#![deny(unsafe_code)]
 
 pub mod aes;
 pub mod apf;
 pub mod archive;
+pub mod bethesda;
+pub mod bl;
+pub mod bpak;
 pub mod bytes;
+pub mod bzip2;
+pub mod carve;
 pub mod casc;
 pub mod cpk;
 pub mod cra;
 pub mod ctl;
+pub mod datnx;
+pub mod dbx;
+pub mod drp;
 pub mod easf;
 pub mod error;
 pub mod falcom;
+pub mod forge;
 pub mod frostbite;
 pub mod game;
 pub mod glslc;
+pub mod halley_pack;
+pub mod hvp;
+pub mod idcl;
+pub mod iga;
 pub mod image;
 pub mod inflate;
 pub mod jobs;
 pub mod kit;
+pub mod ktgl;
+pub mod liquid;
 pub mod live;
 pub mod lspk;
 pub mod lzma1;
+pub mod lzx;
 pub mod memo;
 pub mod mvgl;
+pub mod nlg;
+pub mod nsgz;
 pub mod nvn;
 pub mod nxcx;
 pub mod nxsd;
+pub mod oodle;
+pub mod pak2;
+pub mod parc;
 pub mod pdat;
+pub mod ppkg;
 pub mod pyjson;
 pub mod rage_wad;
 pub mod record;
 pub mod redengine;
+pub mod renderdragon;
 pub mod rpf6;
 pub mod rt;
+pub mod saber;
 pub mod scan;
 pub mod scan_types;
 pub mod sharc;
 pub mod smash_arc;
 pub mod source;
+pub mod spelunky;
 pub mod spill;
 pub mod split;
 pub mod telltale;
+pub mod tiger;
 pub mod trinity;
 pub mod ttdat;
 pub mod uepak;
 pub mod uestore;
 pub mod unity;
 pub mod vbf;
+pub mod vc;
+pub mod vfs2;
+pub mod vfs3;
 // generated file, kept exactly as tools/gen_known_trees.py writes it (rustfmt would reflow it, so a regeneration would not reproduce the committed text)
 #[rustfmt::skip]
 mod unity_trees;
 pub mod zlibx;
 pub mod zstd;
 
+pub use carve::CarveLimits;
 pub use error::{Failure, SplitError};
-pub use split::{JobGate, NoGate, SplitOptions, SplitStats, split, split_version};
+pub use oodle::{OodleDecoder, is_oodle_error};
+pub use split::{
+    CARVE_DEFAULT_ON, Carve, JobGate, NoGate, SplitOptions, SplitStats, split, split_version,
+};
 pub use zstd::{Ruzstd, Zstd};

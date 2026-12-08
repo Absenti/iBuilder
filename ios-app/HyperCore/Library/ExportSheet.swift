@@ -1,0 +1,879 @@
+import SwiftUI
+
+/// "Exporter en IPA" (Design 2 "Studio Inspecteur" + Design 1 full-width sticky bottom CTA).
+struct ExportSheet: View {
+    let game: GameEntry
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var chain: ChainRunner
+    @StateObject private var export = IPAExport()
+    @ObservedObject private var uploads = UploadStore.shared
+    @State private var signing = ExportSettings.signing
+    @State private var embed = false
+    /// « Sans les shaders »: leaves the shader library out (decided once from plan size in `reload`).
+    @State private var withoutShaders = false
+    /// « Sans RomFS.img »: leaves RomFS.img out of the IPA to dramatically reduce IPA size.
+    @State private var withoutRomfs = false
+    @State private var entitlements = ExportEntitlements()
+    @State private var identity = ExportSettings.identityPresent
+    @State private var confirmBig = false
+    @State private var didDefault = false
+    @State private var didDefaultShaders = false
+    @State private var didDefaultRomfs = false
+    @State private var fileSaveFeedback: (text: String, ok: Bool)?
+
+    private let embedDefaultLimit: Int64 = 4 << 30
+    private let sideloadLimit: Int64 = 4 << 30
+
+    var body: some View {
+        let palette = CoverPalette.forItem(name: game.name, iconData: game.icon)
+        ZStack(alignment: .bottom) {
+            Theme.ground.ignoresSafeArea()
+                .overlay(
+                    LinearGradient(colors: [palette.glow.opacity(0.22), .clear], startPoint: .top, endPoint: .center)
+                        .ignoresSafeArea()
+                )
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    header
+                    if chain.running {
+                        note(Text("Une construction est en cours : l'export attend qu'elle se termine (il lit le même dossier)."), Theme.warn)
+                    }
+                    if export.preparing {
+                        HStack(spacing: 8) {
+                            ProgressView().tint(palette.bright)
+                            note(Text("Préparation du jeu… (ses fichiers sont remis en place pour l'export)"), Theme.muted)
+                        }
+                    }
+                    if let plan = export.plan {
+                        gaugeCard(plan)
+                    } else if export.planError == nil {
+                        loadingCard
+                    }
+                    signatureAndEntitlementsCard
+                        .disabled(export.running)
+                        .opacity(export.running ? 0.65 : 1)
+                    if let plan = export.plan {
+                        packageOptionsCard(plan)
+                            .disabled(export.running)
+                            .opacity(export.running ? 0.65 : 1)
+                    }
+                    if let err = export.planError {
+                        note(Text(err), Theme.error)
+                    }
+                    if export.running || export.result != nil || export.failure != nil {
+                        progressCard
+                    }
+                    if let plan = export.plan, !plan.warnings.isEmpty {
+                        warningsCard(plan.warnings)
+                    }
+                }
+                .padding(.horizontal, Theme.inset)
+                .padding(.top, 12)
+                .padding(.bottom, 96)
+            }
+            .scrollIndicators(.hidden)
+
+            bottomCTA
+        }
+        .preferredColorScheme(.dark)
+        .environment(\.gameAccent, palette.bright)
+        .environment(\.gameOnAccent, palette.onAccent)
+        .task { await reload() }
+        .onChange(of: signing) { _, _ in
+            guard !export.running else { return }
+            Task { await reload() }
+        }
+        .confirmationDialog("Cet export est volumineux", isPresented: $confirmBig, titleVisibility: .visible) {
+            Button("Exporter (\(byteText(totals.total)))", role: .destructive) { go() }
+            Button("Annuler", role: .cancel) { }
+        } message: {
+            Text("L'IPA fera environ \(byteText(totals.total)) et l'export en écrit jusqu'à \(byteText(totals.needed)) en comptant les fichiers temporaires.")
+        }
+        .interactiveDismissDisabled(export.running)
+    }
+
+    // MARK: - Header
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            CoverView(name: game.name, icon: game.icon, radius: 12, initialsSize: 18)
+                .frame(width: 46, height: 46)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Exporter en IPA")
+                    .font(Theme.display(20, .bold))
+                    .foregroundStyle(Theme.text)
+                Text(game.name)
+                    .font(Theme.body(13, .medium))
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                if let host = IPAExport.activeHost() {
+                    Text("Hôte OTA : \(host.label) (\(host.sha.prefix(8)))")
+                        .font(Theme.body(11))
+                        .foregroundStyle(Theme.dim)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            Button { dismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(Theme.text)
+                    .frame(width: 34, height: 34)
+                    .background(Circle().fill(Theme.raised))
+            }
+            .buttonStyle(.plain)
+            .disabled(export.running)
+            .accessibilityLabel("Fermer")
+        }
+    }
+
+    // MARK: - Gauge Card (Design 2)
+
+    private var loadingCard: some View {
+        let palette = CoverPalette.forItem(name: game.name, iconData: game.icon)
+        return HStack(spacing: 10) {
+            ProgressView().tint(palette.bright)
+            Text("Calcul de la taille du paquet…")
+                .font(Theme.body(13))
+                .foregroundStyle(Theme.muted)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).fill(Theme.surface))
+    }
+
+    private func gaugeCard(_ plan: ExportPlanInfo) -> some View {
+        let palette = CoverPalette.forItem(name: game.name, iconData: game.icon)
+        let t = totals
+        let free = Engine.freeBytes
+        let short = free < t.needed + (64 << 20)
+        let overSideload = t.total > sideloadLimit
+
+        let appBytes = max(0, plan.app)
+        let romfsBytes = (withoutRomfs && plan.romfsKind == "full") ? 0 : (embed && plan.romfsKind == "descriptor2" ? plan.romfsImageLen : plan.romfs)
+        let gameBytes = max(0, plan.game + romfsBytes)
+        let shadersBytes = withoutShaders ? 0 : max(0, plan.shaders)
+        let sum = max(1, appBytes + gameBytes + shadersBytes)
+
+        let statusText: String
+        let statusTone: Color
+        if short {
+            statusText = String(localized: "Espace libre insuffisant")
+            statusTone = Theme.error
+        } else if overSideload {
+            statusText = String(localized: "Au-delà de 4 Go")
+            statusTone = Theme.warn
+        } else {
+            statusText = String(localized: "Compatible SideStore (< 4 Go)")
+            statusTone = Theme.ok
+        }
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 8) {
+                Text(byteText(t.total))
+                    .font(Theme.display(26, .bold))
+                    .foregroundStyle(Theme.text)
+                    .minimumScaleFactor(0.75)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(statusText)
+                    .font(Theme.display(11, .bold))
+                    .foregroundStyle(statusTone)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(statusTone.opacity(0.16)))
+            }
+
+            GeometryReader { geo in
+                let w = max(1, geo.size.width)
+                let appW = w * CGFloat(appBytes) / CGFloat(sum) * 0.72
+                let gameW = w * CGFloat(gameBytes) / CGFloat(sum) * 0.72
+                let shW = w * CGFloat(shadersBytes) / CGFloat(sum) * 0.72
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Theme.raised)
+                    HStack(spacing: 2) {
+                        if appBytes > 0 {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(palette.bright)
+                                .frame(width: max(6, appW))
+                        }
+                        if gameBytes > 0 {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color(hex: 0x3B82F6))
+                                .frame(width: max(6, gameW))
+                        }
+                        if shadersBytes > 0 {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color(hex: 0xA855F7))
+                                .frame(width: max(6, shW))
+                        }
+                    }
+                    .clipShape(Capsule())
+                }
+            }
+            .frame(height: 12)
+
+            HStack(spacing: 12) {
+                legendDot(color: palette.bright, label: "Lecteur", value: byteText(appBytes))
+                legendDot(color: Color(hex: 0x3B82F6), label: "Jeu", value: byteText(gameBytes))
+                if shadersBytes > 0 {
+                    legendDot(color: Color(hex: 0xA855F7), label: "Shaders", value: byteText(shadersBytes))
+                }
+                Spacer(minLength: 2)
+                Text("Libre : \(byteText(free))")
+                    .font(Theme.body(11, .semibold))
+                    .foregroundStyle(short ? Theme.error : Theme.muted)
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+        }
+        .padding(16)
+        .background(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .fill(Theme.surface)
+                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
+        )
+    }
+
+    private func legendDot(color: Color, label: LocalizedStringKey, value: String) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(label).font(Theme.body(11, .medium)).foregroundStyle(Theme.muted)
+        }
+        .accessibilityLabel(value)
+    }
+
+    // MARK: - Signature & Entitlements (Design 2)
+
+    private var signatureAndEntitlementsCard: some View {
+        let palette = CoverPalette.forItem(name: game.name, iconData: game.icon)
+        return VStack(alignment: .leading, spacing: 12) {
+            SectionLabel(title: "Signature & Entitlements")
+
+            HStack(spacing: 8) {
+                ForEach(ExportSettings.Signing.allCases) { mode in
+                    let selected = signing == mode
+                    let off = mode == .certificate && !identity
+                    Button {
+                        if !off { signing = mode }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(off ? Theme.dim : (selected ? palette.bright : Theme.muted))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(mode == .adhoc ? "Ad hoc" : "Certificat .p12")
+                                    .font(Theme.body(13, .semibold))
+                                    .foregroundStyle(off ? Theme.dim : Theme.text)
+                                Text(mode == .adhoc ? "LiveContainer / SideStore" : (identity ? "Signé avec ton .p12" : "Aucun .p12 importé"))
+                                    .font(Theme.body(10))
+                                    .foregroundStyle(Theme.dim)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(selected ? palette.bright.opacity(0.12) : Theme.raised)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(selected ? palette.bright.opacity(0.65) : Theme.line, lineWidth: 1)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("export-sheet-\(mode.rawValue)")
+                }
+            }
+
+            if signing == .adhoc {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("Entitlements mémoire inclus")
+                            .font(Theme.body(12, .semibold))
+                            .foregroundStyle(Theme.muted)
+                        InfoHintButton(
+                            title: "Entitlements de l'IPA",
+                            message: "Ces droits permettent à iOS d'allouer davantage de mémoire RAM au jeu (Increased Memory Limit, Extended Virtual Addressing, Debugging Memory Limit). En signature ad hoc, ils sont écrits dans l'exécutable ; LiveContainer ou un certificat développeur compatible peut ensuite les conserver."
+                        )
+                    }
+
+                    FlowLayout(spacing: 8) {
+                        entitlementChip(
+                            title: "Increased Memory",
+                            on: $entitlements.increasedMemory
+                        )
+                        entitlementChip(
+                            title: "Extended Virtual Addr",
+                            on: $entitlements.extendedVirtualAddressing
+                        )
+                        entitlementChip(
+                            title: "Debugging Memory",
+                            on: $entitlements.debuggingMemory
+                        )
+                    }
+                }
+
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Theme.warn)
+                        .padding(.top, 1)
+                    Text("Si ton certificat ou compte Apple (compte gratuit, SideStore, AltStore) n'est pas compatible avec ces entitlements, l'installation ou le lancement de l'IPA échouera. Désactive-les en cas de refus.")
+                        .font(Theme.body(11))
+                        .foregroundStyle(Theme.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Theme.warn.opacity(0.12))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.warn.opacity(0.32), lineWidth: 1))
+                )
+            } else {
+                Text("En signature .p12, les entitlements appliqués sont ceux de ton profil de provisionnement.")
+                    .font(Theme.body(11))
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(16)
+        .background(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .fill(Theme.surface)
+                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
+        )
+    }
+
+    private func entitlementChip(title: String, on: Binding<Bool>) -> some View {
+        let palette = CoverPalette.forItem(name: game.name, iconData: game.icon)
+        return Button {
+            withAnimation(.snappy(duration: 0.16)) { on.wrappedValue.toggle() }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: on.wrappedValue ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 12, weight: .bold))
+                Text(title)
+                    .font(Theme.body(12, .semibold))
+            }
+            .foregroundStyle(on.wrappedValue ? palette.bright : Theme.muted)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background(
+                Capsule().fill(on.wrappedValue ? palette.bright.opacity(0.16) : Theme.raised)
+                    .overlay(Capsule().strokeBorder(on.wrappedValue ? palette.bright.opacity(0.6) : Theme.line, lineWidth: 1))
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Package Options (Design 2)
+
+    private func packageOptionsCard(_ plan: ExportPlanInfo) -> some View {
+        let palette = CoverPalette.forItem(name: game.name, iconData: game.icon)
+        let with = plan.totals(embedding: embed, withoutShaders: false, withoutRomfs: withoutRomfs).total
+        let without = plan.totals(embedding: embed, withoutShaders: true, withoutRomfs: withoutRomfs).total
+        let romfsSaved = plan.romfs
+
+        return VStack(alignment: .leading, spacing: 12) {
+            SectionLabel(title: "Options du paquet")
+
+            if !(withoutRomfs && plan.romfsKind == "full") {
+                switch plan.romfsKind {
+                case "full":
+                    HStack(spacing: 8) {
+                        Text("Fichiers du jeu")
+                            .font(Theme.body(14, .medium))
+                            .foregroundStyle(Theme.text)
+                        Spacer()
+                        badge(byteText(plan.romfsImageLen), tint: palette.bright)
+                    }
+                case "descriptor2":
+                    Toggle(isOn: $embed) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("Fichiers du jeu")
+                                    .font(Theme.body(14, .medium))
+                                    .foregroundStyle(Theme.text)
+                                badge(embed ? byteText(plan.romfsImageLen) : "DirectArchive", tint: Theme.muted)
+                            }
+                            Text(embed
+                                 ? "Image complète autonome copiée dans l'IPA (sans prod.keys)."
+                                 : "Index léger seul : place le jeu et prod.keys dans l'app exportée.")
+                                .font(Theme.body(11))
+                                .foregroundStyle(Theme.dim)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .toggleStyle(SwitchToggleStyle(tint: palette.bright))
+                    .accessibilityIdentifier("export-embed-toggle")
+                case "descriptor1":
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text("Fichiers du jeu")
+                                .font(Theme.body(14, .medium))
+                                .foregroundStyle(Theme.text)
+                            Spacer()
+                            badge("DirectArchive · .nup", tint: Theme.muted)
+                        }
+                        Text("Place \(plan.containers.first ?? String(localized: "le .nup")) dans les Documents de l'app exportée.")
+                            .font(Theme.body(11))
+                            .foregroundStyle(Theme.dim)
+                    }
+                default:
+                    EmptyView()
+                }
+            }
+
+            if plan.romfsKind == "full" && plan.romfs > 0 {
+                if !withoutRomfs { Divider().overlay(Theme.line) }
+                Toggle(isOn: $withoutRomfs) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("Sans RomFS.img")
+                                .font(Theme.body(14, .medium))
+                                .foregroundStyle(Theme.text)
+                            InfoHintButton(
+                                title: "Exporter sans RomFS.img",
+                                message: "Exclut l'image RomFS.img de l'IPA pour réduire fortement sa taille (utile pour les gros jeux comme Fast Fusion). L'app exportée te proposera d'importer RomFS.img au premier lancement."
+                            )
+                            if romfsSaved > 0 {
+                                badge("−\(byteText(romfsSaved))", tint: Theme.ok)
+                            }
+                        }
+                        Text(withoutRomfs
+                             ? "RomFS.img exclu : importe-le dans l'app exportée avant de jouer."
+                             : "RomFS.img inclus dans l'IPA.")
+                            .font(Theme.body(11))
+                            .foregroundStyle(Theme.dim)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .toggleStyle(SwitchToggleStyle(tint: palette.bright))
+                .accessibilityIdentifier("export-no-romfs-toggle")
+            }
+
+            Divider().overlay(Theme.line)
+
+            Toggle(isOn: $withoutShaders) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("Sans les shaders")
+                            .font(Theme.body(14, .medium))
+                            .foregroundStyle(Theme.text)
+                        InfoHintButton(
+                            title: "Exporter sans les shaders",
+                            message: "Exclut la bibliothèque de shaders précompilés de l'IPA pour passer sous la limite des 4 Go. Il faudra importer le pack « \(game.id).shaders.tar » dans l'app exportée avant de jouer."
+                        )
+                        if plan.shadersSaved > 0 {
+                            badge("−\(byteText(plan.shadersSaved))", tint: Theme.ok)
+                        }
+                    }
+                    Text(withoutShaders
+                         ? "IPA allégé (\(byteText(without)) au lieu de \(byteText(with))) : importe le pack .shaders.tar dans l'app cible."
+                         : "Shaders inclus (\(byteText(plan.shadersSaved))) : le jeu se lance immédiatement.")
+                        .font(Theme.body(11))
+                        .foregroundStyle(Theme.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .toggleStyle(SwitchToggleStyle(tint: palette.bright))
+            .accessibilityIdentifier("export-no-shaders-toggle")
+
+            if withoutShaders, !ShaderPackTransfer.hasInstalledPack(titleID: game.id, flags: game.flags) {
+                Text("Aucun pack de shaders à exporter pour ce jeu : construis ou prépare les shaders d'abord.")
+                    .font(Theme.body(11))
+                    .foregroundStyle(Theme.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(16)
+        .background(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .fill(Theme.surface)
+                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
+        )
+    }
+
+    private func badge(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(Theme.display(10, .bold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(tint.opacity(0.14)))
+    }
+
+    // MARK: - Progress & Warnings
+
+    private var progressCard: some View {
+        let palette = CoverPalette.forItem(name: game.name, iconData: game.icon)
+        return VStack(alignment: .leading, spacing: 8) {
+            SectionHeader(title: export.result != nil ? "Terminé" : (export.failure != nil ? "Échec" : "Export"), caption: export.phase)
+            if export.running {
+                ProgressView(value: export.fraction).tint(palette.bright)
+            }
+            if let url = export.result {
+                InfoRow(label: "Fichier", value: url.lastPathComponent, mono: true)
+                InfoRow(label: "Taille", value: byteText(export.resultSize), mono: true, tint: Theme.ok)
+                ForEach(export.resultNotes, id: \.self) { n in
+                    Text(n).font(.hyper(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                }
+                let romfsURL = Engine.documents.appendingPathComponent("extract/RomFS.img")
+                if export.resultOmittedRomfs && FileManager.default.fileExists(atPath: romfsURL.path) {
+                    Button {
+                        ExportDocumentPresenter.shared.present(url: romfsURL) { ok, msg in
+                            if let msg { fileSaveFeedback = (msg, ok) }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "externaldrive.badge.plus").font(.system(size: 13, weight: .semibold))
+                            Text("Enregistrer RomFS.img").font(Theme.body(13, .semibold))
+                        }
+                        .foregroundStyle(palette.bright)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 40)
+                        .background(Capsule().fill(palette.bright.opacity(0.14)))
+                        .overlay(Capsule().strokeBorder(palette.bright.opacity(0.5)))
+                    }
+                    .buttonStyle(.plain)
+                }
+                if let fileSaveFeedback {
+                    Text(fileSaveFeedback.text)
+                        .font(Theme.body(12, .medium))
+                        .foregroundStyle(fileSaveFeedback.ok ? Theme.ok : Theme.error)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                let runningUploads = uploads.running(UploadStore.key(file: url, kind: .export))
+                if let job = runningUploads.first {
+                    HStack(spacing: 8) {
+                        ProgressView(value: job.state.fraction).tint(palette.bright)
+                        Text("\(Int((job.state.fraction * 100).rounded())) %")
+                            .font(Theme.body(11, .semibold))
+                            .foregroundStyle(palette.bright)
+                            .monospacedDigit()
+                    }
+                    .padding(.top, 2)
+                } else if let res = uploads.last,
+                          res.key == UploadStore.key(file: url, kind: .export),
+                          let completedAt = export.resultCompletedAt,
+                          res.date >= completedAt {
+                    Text(res.text)
+                        .font(Theme.body(12, .medium))
+                        .foregroundStyle(res.ok ? Theme.ok : Theme.error)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let f = export.failure {
+                Text(f).font(.hyper(12)).foregroundStyle(Theme.error).fixedSize(horizontal: false, vertical: true)
+            }
+            if !export.lines.isEmpty && export.result == nil {
+                LogPane(title: "Log", source: .text(export.lines.joined(separator: "\n")), maxLines: 8)
+            }
+        }
+        .padding(16)
+        .background(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .fill(Theme.surface)
+                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
+        )
+    }
+
+    private func warningsCard(_ warnings: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(warnings, id: \.self) { w in
+                Text(w)
+                    .font(Theme.body(11))
+                    .foregroundStyle(Theme.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.warn.opacity(0.10)))
+    }
+
+    // MARK: - Sticky Bottom CTA (Design 1)
+
+    private var bottomCTA: some View {
+        let palette = CoverPalette.forItem(name: game.name, iconData: game.icon)
+        return VStack(spacing: 0) {
+            if export.running {
+                CapsuleButton(title: "Annuler l'export", symbol: "xmark", kind: .destructive, height: 52, font: 15) {
+                    export.cancel()
+                }
+            } else if let url = export.result {
+                let isUploading = uploads.isRunning(file: url, kind: .export)
+                HStack(spacing: 8) {
+                    Button {
+                        ExportDocumentPresenter.shared.present(url: url) { ok, msg in
+                            if let msg { fileSaveFeedback = (msg, ok) }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder.badge.plus").font(.system(size: 13, weight: .semibold))
+                            Text("Enregistrer").font(Theme.body(13, .semibold)).lineLimit(1).minimumScaleFactor(0.75)
+                        }
+                        .foregroundStyle(palette.onAccent)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 50)
+                        .background(Capsule().fill(palette.bright))
+                    }
+                    .buttonStyle(.plain)
+
+                    if uploads.targets.count == 1, let target = uploads.targets.first {
+                        Button {
+                            uploads.upload(file: url, kind: .export, title: url.lastPathComponent, to: target.id)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "icloud.and.arrow.up").font(.system(size: 13, weight: .semibold))
+                                Text("NAS").font(Theme.body(13, .semibold)).lineLimit(1).minimumScaleFactor(0.75)
+                            }
+                            .foregroundStyle(Theme.text)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 50)
+                            .background(Capsule().fill(Theme.raised))
+                            .overlay(Capsule().strokeBorder(Theme.edge))
+                            .opacity(isUploading ? 0.5 : 1)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isUploading)
+                    } else if uploads.targets.count > 1 {
+                        Menu {
+                            ForEach(uploads.targets) { target in
+                                Button(target.name) {
+                                    uploads.upload(file: url, kind: .export, title: url.lastPathComponent, to: target.id)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "icloud.and.arrow.up").font(.system(size: 13, weight: .semibold))
+                                Text("NAS").font(Theme.body(13, .semibold)).lineLimit(1).minimumScaleFactor(0.75)
+                            }
+                            .foregroundStyle(Theme.text)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 50)
+                            .background(Capsule().fill(Theme.raised))
+                            .overlay(Capsule().strokeBorder(Theme.edge))
+                            .opacity(isUploading ? 0.5 : 1)
+                        }
+                        .disabled(isUploading)
+                    }
+
+                    Button {
+                        if totals.total > (2 << 30) { confirmBig = true } else { go() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .semibold))
+                            Text("Ré-exporter").font(Theme.body(13, .semibold)).lineLimit(1).minimumScaleFactor(0.75)
+                        }
+                        .foregroundStyle(Theme.text)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 50)
+                        .background(Capsule().fill(Theme.raised))
+                        .overlay(Capsule().strokeBorder(Theme.edge))
+                        .opacity(canExport ? 1 : 0.45)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canExport)
+                }
+            } else {
+                let label = export.plan == nil
+                    ? String(localized: "Exporter l'IPA")
+                    : String(localized: "Exporter l'IPA (\(byteText(totals.total)))")
+                Button {
+                    if totals.total > (2 << 30) { confirmBig = true } else { go() }
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "square.and.arrow.down").font(.system(size: 14, weight: .semibold))
+                        Text(label).font(Theme.body(15, .semibold)).lineLimit(1).minimumScaleFactor(0.75)
+                    }
+                    .foregroundStyle(palette.onAccent)
+                    .padding(.horizontal, 18)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 52)
+                    .background(Capsule().fill(palette.bright))
+                    .opacity(canExport ? 1 : 0.45)
+                }
+                .buttonStyle(.plain)
+                .disabled(!canExport)
+                .accessibilityIdentifier("export-go")
+            }
+        }
+        .padding(.horizontal, Theme.inset)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+    }
+
+    // MARK: - Logic
+
+    private var totals: (total: Int64, needed: Int64) {
+        export.plan?.totals(embedding: embed, withoutShaders: withoutShaders, withoutRomfs: withoutRomfs) ?? (0, 0)
+    }
+
+    private var canExport: Bool {
+        export.plan != nil && !export.running && !export.preparing && !chain.running
+            && (signing == .adhoc || identity)
+            && Engine.freeBytes >= totals.needed + (64 << 20)
+    }
+
+    private func go() {
+        fileSaveFeedback = nil
+        export.start(
+            game: game,
+            signing: signing,
+            embed: embed,
+            withoutShaders: withoutShaders,
+            withoutRomfs: (export.plan?.romfsKind == "full") && withoutRomfs,
+            entitlements: entitlements
+        )
+    }
+
+    private func reload() async {
+        identity = ExportSettings.identityPresent
+        if signing == .certificate && !identity { signing = .adhoc }
+        await export.loadPlan(game: game, signing: signing)
+        if export.plan?.romfsKind != "full" {
+            withoutRomfs = false
+        }
+        if let p = export.plan, p.romfsKind == "descriptor2", !embed, p.romfsImageLen <= embedDefaultLimit, !didDefault {
+            embed = p.romfsImageLen <= embedDefaultLimit && Engine.keysPresent
+        }
+        didDefault = true
+        if let p = export.plan, !didDefaultShaders {
+            didDefaultShaders = true
+            withoutShaders = p.totals(embedding: embed, withoutShaders: false, withoutRomfs: false).total > sideloadLimit
+        }
+        if let p = export.plan, !didDefaultRomfs {
+            didDefaultRomfs = true
+            if p.romfsKind == "full" && p.totals(embedding: embed, withoutShaders: withoutShaders, withoutRomfs: false).total > sideloadLimit {
+                withoutRomfs = true
+            }
+        }
+    }
+
+    private func note(_ text: Text, _ tint: Color) -> some View {
+        text.font(.hyper(12)).foregroundStyle(tint).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func pill(_ title: LocalizedStringKey, _ symbol: String) -> some View {
+        Label(title, systemImage: symbol)
+            .font(.hyper(12, .semibold))
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(Capsule().fill(Theme.panel))
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.09)))
+            .foregroundStyle(Theme.text)
+    }
+}
+
+/// Simple wrapping horizontal layout for entitlement chips.
+private struct FlowLayout: Layout {
+    var spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxW = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowH: CGFloat = 0
+        for s in subviews {
+            let sz = s.sizeThatFits(.unspecified)
+            if x > 0 && x + sz.width > maxW {
+                x = 0
+                y += rowH + spacing
+                rowH = 0
+            }
+            x += sz.width + spacing
+            rowH = max(rowH, sz.height)
+        }
+        return CGSize(width: maxW.isFinite ? maxW : x, height: y + rowH)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowH: CGFloat = 0
+        for s in subviews {
+            let sz = s.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + sz.width > bounds.maxX {
+                x = bounds.minX
+                y += rowH + spacing
+                rowH = 0
+            }
+            s.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(sz))
+            x += sz.width + spacing
+            rowH = max(rowH, sz.height)
+        }
+    }
+}
+
+/// Presents `UIDocumentPickerViewController(forExporting:asCopy:)` directly from the top UIViewController
+/// (embedding a document picker inside a SwiftUI `.sheet` prevents `viewDidAppear` on real devices).
+@MainActor
+private final class ExportDocumentPresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+    static let shared = ExportDocumentPresenter()
+    private var completion: ((Bool, String?) -> Void)?
+    private weak var presented: UIDocumentPickerViewController?
+
+    func present(url: URL, completion: @escaping (Bool, String?) -> Void) {
+        if let p = presented, p.presentingViewController == nil {
+            self.completion = nil
+            self.presented = nil
+        }
+        guard presented == nil else { return }
+        guard let host = Self.topViewController(), !host.isBeingDismissed else {   // the top of the stack: it presents nothing
+            completion(false, String(localized: "Impossible d'ouvrir le sélecteur Fichiers."))
+            return
+        }
+        let picker = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
+        picker.delegate = self
+        picker.presentationController?.delegate = self
+        self.completion = completion
+        self.presented = picker
+        host.present(picker, animated: true)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        let cb = completion
+        completion = nil
+        presented = nil
+        cb?(true, String(localized: "Fichier enregistré dans Fichiers."))
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        completion = nil
+        presented = nil
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        completion = nil
+        presented = nil
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+        var vc = scene?.windows.first { $0.isKeyWindow }?.rootViewController
+        while let p = vc?.presentedViewController { vc = p }
+        return vc
+    }
+}
+
+/// The small export button laid over a built game's card (Library).
+struct ExportBadge: View {
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "square.and.arrow.up.circle.fill")
+                .font(.system(size: 26))
+                .foregroundStyle(.white, Theme.tint)
+                .padding(6)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Exporter en IPA")
+        .accessibilityIdentifier("export-badge")
+    }
+}

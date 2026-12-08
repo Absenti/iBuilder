@@ -59,6 +59,9 @@ pub struct Options {
     pub say: Option<SayFn>,
     /// free bytes on the volume of a path (default: `statvfs`); the host may know better (the app's own `free_bytes`)
     pub free_bytes: Option<FreeBytesFn>,
+    /// DirectArchive: write a DMROMFS2 image whose data region is a hole, plus the `<image>.src`
+    /// sidecar pointing at the container (only when every file is stored raw). `IBUILDER_ROMFS_SOURCE=1`.
+    pub romfs_source: bool,
 }
 
 /// A log-line callback (`Options::say`).
@@ -75,6 +78,7 @@ impl Default for Options {
             progress_ms: 250,
             say: None,
             free_bytes: None,
+            romfs_source: std::env::var_os("IBUILDER_ROMFS_SOURCE").is_some(),
         }
     }
 }
@@ -277,7 +281,10 @@ pub fn exefs(n: &Nup, k: &Package, dst: &Path, opts: &Options) -> Result<()> {
     let tmp = tmp_beside(dst, ".partial");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
-    let total: u64 = files.iter().map(|(_, i)| n.file_size(*i)).sum();
+    let total: u64 = files
+        .iter()
+        .try_fold(0u64, |acc, (_, i)| acc.checked_add(n.file_size(*i)))
+        .ok_or_else(|| Error::Msg("ExeFS total size overflows u64".into()))?;
     let meter = Meter::new("ExeFS", opts, total, files.len() as u64);
     for (nm, i) in &files {
         let mut f = std::fs::File::create(tmp.join(std::ffi::OsStr::from_bytes(nm)))?;
@@ -496,19 +503,19 @@ fn reusable(dst: &Path, digest: &str) -> bool {
     let Ok(id) = sys::file_identity(dst) else {
         return false;
     };
-    v.get("source").and_then(|s| s.as_str()) == Some(digest)
-        && v.get("image") == Some(&serde_json::json!(id))
+    if v.get("source").and_then(|s| s.as_str()) != Some(digest)
+        || v.get("image") != Some(&serde_json::json!(id))
+    {
+        return false;
+    }
+    // A DirectArchive image (`DMROMFS2`) leaves its data region as a hole and cannot be read without its `<dst>.src` sidecar; if the sidecar is missing or damaged, force a repack.
+    crate::image_data::sidecar_of(dst).is_ok()
 }
 
 fn stamp(dst: &Path, digest: &str, image: [u64; 4]) -> Result<()> {
     let sp = stamp_path(dst);
-    let part = tmp_beside(&sp, ".part");
-    std::fs::write(
-        &part,
-        serde_json::json!({"source": digest, "image": image}).to_string(),
-    )?;
-    std::fs::rename(&part, &sp)?;
-    Ok(())
+    let body = serde_json::json!({"source": digest, "image": image}).to_string();
+    hc_core::util::write_atomic(&sp, body.as_bytes()).map_err(|e| Error::Msg(e.to_string()))
 }
 
 /// The identity of the tree this crate would pack: the TOC's hash covers every name and file hash. (The Python hashes its own scripts too;
@@ -532,7 +539,7 @@ pub fn verify_image(
 ) -> Result<Option<[u64; 4]>> {
     use rayon::prelude::*;
     let mut ents: Vec<Entry> = ents.to_vec();
-    let end = romfs::assign_offsets(n, &mut ents);
+    let end = romfs::assign_offsets(n, &mut ents)?;
     let (head, idx) = romfs::layout(&ents, end)?;
     let before = match sys::file_identity(dst) {
         Ok(b) => b,
@@ -557,7 +564,10 @@ pub fn verify_image(
         .filter(|e| !e.is_dir)
         .map(|e| (e.node, e.a, e.b))
         .collect();
-    let total: u64 = files.iter().map(|x| x.2).sum();
+    let total: u64 = files
+        .iter()
+        .try_fold(0u64, |acc, x| acc.checked_add(x.2))
+        .ok_or_else(|| Error::Msg("RomFS total size overflows u64".into()))?;
     let meter = Meter::new(step, opts, total, files.len() as u64);
     let bad = AtomicBool::new(false);
     let pool = rayon::ThreadPoolBuilder::new()
@@ -625,15 +635,87 @@ fn finish_parallel(r: Result<()>, first: Mutex<Option<Error>>, opts: &Options) -
 
 /// `romfs_image.write(ents, dst, copy)` with several threads: the image's data section is laid out from the container's sizes, so every file
 /// goes to its own offset (positioned writes) whichever thread gets it; the index and the header are written last.
+/// `src_out`: where a DirectArchive image's sidecar is written (beside the `.part`, renamed with the image by [`pack`]: the live
+/// `<img>.src` is never touched before the new image replaces the old one).
 fn write_image(
     n: &Nup,
     ents: &mut [Entry],
     part: &Path,
+    src_out: &Path,
     opts: &Options,
     step: &str,
 ) -> Result<u64> {
     use rayon::prelude::*;
-    let end = romfs::assign_offsets(n, ents);
+    let end = romfs::assign_offsets(n, ents)?;
+    let (mut head, idx) = romfs::layout(ents, end)?;
+    // DirectArchive (IBUILDER_ROMFS_SOURCE=1): the data stays in the container.  Only possible when
+    // every file is one raw extent -- a zstd frame has no offset a guest read could land in, so such
+    // an image is refused and the full pack runs instead (the log says which).
+    let all_raw = ents
+        .iter()
+        .filter(|e| !e.is_dir)
+        .all(|e| n.files[e.node as usize].codec == 0);
+    // The sidecar names its container **relative to Documents** (never an absolute
+    // `/var/mobile/Containers/...` path).  A container outside that root cannot be named that way,
+    // so the data is packed into the image instead — with the reason in the log.
+    let direct = opts.romfs_source
+        && all_raw
+        && match crate::romfs_src::documents_root()
+            .and_then(|root| crate::romfs_src::relative_to(&root, &n.path))
+        {
+            Ok(_) => true,
+            Err(e) => {
+                if let Some(say) = &opts.say {
+                    say(&format!(
+                        "DirectArchive: {e}; packing the data into the image instead"
+                    ));
+                }
+                false
+            }
+        };
+    if direct {
+        let segs: Vec<crate::romfs_src::Segment> = ents
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| crate::romfs_src::Segment {
+                img_off: e.a,
+                len: e.b,
+                src_off: n.files[e.node as usize].eoff,
+            })
+            .collect();
+        let total: u64 = segs.iter().map(|s| s.len).sum();
+        head[..8].copy_from_slice(crate::romfs_src::IMG_MAGIC_SOURCE);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(part)?;
+        // A sparse file: the header and the index are the only bytes written, the data region is a
+        // hole the patched host never reads (it translates the offset into the container).
+        file.set_len(end + idx.len() as u64)?;
+        let src = src_out.to_path_buf();
+        crate::romfs_src::write_sidecar(&src, &n.path, &segs)?;
+        file.write_all_at(&idx, end)?;
+        file.write_all_at(&head, 0)?;
+        file.sync_all().ok();
+        if let Some(say) = &opts.say {
+            say(&format!(
+                "DirectArchive: image without data ({} files, {:.2} GB stay in {}), sidecar {}",
+                segs.len(),
+                total as f64 / 1e9,
+                n.path.display(),
+                src.display()
+            ));
+        }
+        return Ok(end + idx.len() as u64);
+    }
+    if opts.romfs_source
+        && let Some(say) = &opts.say
+    {
+        say(
+            "DirectArchive: a file is stored compressed in the container; packing the data as before",
+        );
+    }
     let (head, idx) = romfs::layout(ents, end)?;
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -648,8 +730,10 @@ fn write_image(
         .collect();
     let total: u64 = files
         .iter()
-        .map(|&(node, _)| n.file_size(node as usize))
-        .sum();
+        .try_fold(0u64, |acc, &(node, _)| {
+            acc.checked_add(n.file_size(node as usize))
+        })
+        .ok_or_else(|| Error::Msg("RomFS total size overflows u64".into()))?;
     let meter = Meter::new(step, opts, total, files.len() as u64);
     let halt = AtomicBool::new(false);
     let first_err: Mutex<Option<Error>> = Mutex::new(None);
@@ -724,14 +808,29 @@ pub fn pack(n: &Nup, d: u32, img: &Path, opts: &Options) -> Result<How> {
         img.display()
     ));
     let part = tmp_beside(img, ".part");
-    let size = match write_image(n, &mut ents, &part, opts, "unpacking") {
+    // the DirectArchive sidecar too is written beside the `.part` and goes live with the image: written over `<img>.src` first, a failed pack
+    // left the old image paired with the new container's sidecar (a guest read lands in the wrong bytes)
+    let src_part = tmp_beside(img, ".src.part");
+    let _ = std::fs::remove_file(&src_part);
+    let size = match write_image(n, &mut ents, &part, &src_part, opts, "unpacking") {
         Ok(s) => s,
         Err(e) => {
             let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(&src_part);
             return Err(e);
         }
     };
-    std::fs::rename(&part, img)?;
+    if let Err(e) = std::fs::rename(&part, img) {
+        let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(&src_part);
+        return Err(e.into());
+    }
+    if src_part.is_file() {
+        std::fs::rename(&src_part, crate::romfs_nca::sidecar_path(img))?;
+    } else {
+        // a full pack replacing an earlier DirectArchive image leaves no stale `.src` sidecar beside it
+        let _ = std::fs::remove_file(crate::romfs_nca::sidecar_path(img));
+    }
     stamp(img, &digest, sys::file_identity(img)?)?;
     opts.say(&format!(
         "  {} entries, {:.2} GB",
@@ -744,9 +843,10 @@ pub fn pack(n: &Nup, d: u32, img: &Path, opts: &Options) -> Result<How> {
 /// the number of bytes the image of folder `d` will have
 fn image_size(n: &Nup, d: u32) -> Result<u64> {
     let mut ents = romfs::entries(n, d);
-    let end = romfs::assign_offsets(n, &mut ents);
+    let end = romfs::assign_offsets(n, &mut ents)?;
     let (_, idx) = romfs::layout(&ents, end)?;
-    Ok(end + idx.len() as u64)
+    end.checked_add(idx.len() as u64)
+        .ok_or_else(|| Error::Msg("the image is larger than a u64 can count".into()))
 }
 
 /// `pack_version`: one version (the base package, or an update package) into `out/ExeFS`, `out/RomFS.img` and its control data, and
@@ -872,8 +972,11 @@ pub fn pack_dlc(n: &Nup, sc: &Scan, aoc: &Path, opts: &Options) -> Result<()> {
         for e in std::fs::read_dir(aoc)? {
             let e = e?;
             let nm = e.file_name().to_string_lossy().into_owned();
-            let stem = nm.strip_suffix(".inputs.json").unwrap_or(&nm).to_string();
-            if !want.iter().any(|(w, _)| *w == stem) {
+            // an image and the files beside it (its stamp, its DirectArchive `.src` sidecar)
+            if !want
+                .iter()
+                .any(|(w, _)| nm == *w || nm.starts_with(&format!("{w}.")))
+            {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -999,11 +1102,11 @@ pub fn extract_application(
         opts.say(NO_BASE);
     }
     check_space(&n, &sc, k, base, extract, opts)?;
-    // what an earlier game left that this one may not carry: its control data and its other programs
+    // what an earlier game left that this one may not carry: its control data (its other programs' images are pruned by `pack_version`, which keeps
+    // this game's own: `check_space` counted on them being kept, and deleting them here unpacked them again, with the space it had not found)
     for leaf in ["control.nacp", "icon.jpg", "RomFS.img.id"] {
         let _ = std::fs::remove_file(extract.join(leaf));
     }
-    let _ = std::fs::remove_dir_all(extract.join(PROGRAMS));
     opts.say(&format!(
         "nup: {:016X} version {ver} ({}){}, {} DLC",
         sc.program_id,

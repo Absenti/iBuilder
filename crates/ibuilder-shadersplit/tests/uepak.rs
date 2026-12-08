@@ -59,11 +59,11 @@ fn outcome(b: &[u8]) -> Value {
     out.insert("pak".into(), json!({"ok": [pk.mount, pk.names()]}));
     let mut files = Vec::new();
     for name in pk.names() {
-        match pk.read(&name, &Ruzstd, true) {
+        match pk.read(&name, &Ruzstd, None, true) {
             Err(e) => files.push(json!([name, {"err": text(&e)}])),
             Ok(d) => {
                 let mut found = Vec::new();
-                let sh = match uepak::inline_shaders(&d, &format!("/x#{name}"), &mut found) {
+                let sh = match uepak::inline_shaders(&d, &format!("/x#{name}"), &mut found, None) {
                     Ok(()) => json!({"ok": found
                         .iter()
                         .map(|s| json!([s.label, s.st.short(), sha16(&[s.ctl.clone(), s.code.clone()].concat())]))
@@ -180,6 +180,20 @@ fn sizes_from_a_damaged_file_are_refused_before_anything_is_allocated() {
 }
 
 #[test]
+fn a_gzip_block_is_inflated_not_sent_to_the_oodle_decoder() {
+    use std::io::Write;
+    let raw = b"a shader map, gzip-compressed (legacy flag 2)".repeat(4);
+    let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(&raw).unwrap();
+    let gz = z.finish().unwrap();
+    assert_eq!(uepak::gzip_block(&gz, raw.len() as i128).unwrap(), raw);
+    // a block that says fewer raw bytes than it holds, or a size past the cap: refused, nothing that large is asked for
+    assert!(uepak::gzip_block(&gz, 3).is_err());
+    assert!(uepak::gzip_block(&gz, 1 << 62).is_err());
+    assert!(uepak::gzip_block(b"not gzip", 8).is_err());
+}
+
+#[test]
 fn records_and_paths() {
     assert_eq!(
         uepak::normpath("../../../AT/./Content//x/../y.uexp"),
@@ -213,7 +227,9 @@ fn copy_dir(from: &Path, to: &Path) {
 
 /// An encrypted index whose key main does not hold: the pak is left out with the Python's red line (`ue_legacy_jobs`: "the pak cannot be read"), the split goes on
 #[test]
-fn an_encrypted_index_with_no_key_in_main_costs_its_pak() {
+fn an_encrypted_index_with_no_key_in_main_is_refused() {
+    // d58f8a79: an ordinary version 8 pak supplies both sources, as a short one and a version 9 pak: with its index encrypted and no key in main it goes to the archive extraction
+    // (which reports the missing key upstream, uepak.py job), and this port refuses it by name (docs/reference/shader-split.md, Unreal Engine paks). Before, its inline scan cost the pak alone.
     let g = data().join("games/ue-v8-kakarot");
     let w = std::env::temp_dir().join(format!("ibuilder-uepak-enc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&w);
@@ -227,19 +243,12 @@ fn an_encrypted_index_with_no_key_in_main_costs_its_pak() {
     let (romfs, main, prof) = (w.join("RomFS"), w.join("main"), w.join("profile"));
     let (pkg, tables) = (w.join("out/pkg"), w.join("out/tables"));
     let o = SplitOptions::single(&romfs, &main, &pkg, &tables, &prof, "0100TESTTEST0000");
-    let lines = std::sync::Mutex::new(Vec::<String>::new());
-    split(&o, &Ruzstd, &NoGate, &|l| {
-        lines.lock().unwrap().push(l.to_string())
-    })
-    .expect("split");
-    let want = format!(
-        "[RED] /AT/Content/Paks/pakchunk1-Switch.pak: the pak cannot be read ({}/AT/Content/Paks/pakchunk1-Switch.pak: the index is encrypted and no key in main (a 32-byte window or two 16-byte literals its code stores together) decrypts it); its shaders are left out",
-        romfs.display()
-    );
+    let e = split(&o, &Ruzstd, &NoGate, &|_| {}).expect_err("an encrypted pak without its key");
     assert!(
-        lines.lock().unwrap().contains(&want),
-        "{:?}",
-        lines.lock().unwrap()
+        e.to_string()
+            .contains("encrypted index whose AES key is not in main")
+            && e.to_string().contains("pakchunk1-Switch.pak"),
+        "{e}"
     );
     let _ = std::fs::remove_dir_all(&w);
 }
@@ -262,7 +271,7 @@ fn an_archive_with_oodle_shaders_is_refused() {
     a.extend(0u32.to_le_bytes()); // preload entries
     a.extend(0u32.to_le_bytes()); // shader indices
     a.extend(code);
-    match uepak::decoded_shaders(&a, "P: X.ushaderbytecode") {
+    match uepak::decoded_shaders(&a, "P: X.ushaderbytecode", None) {
         Err(ibuilder_shadersplit::Failure::Unsupported(m)) => assert!(
             m.starts_with("Unreal Engine shader code archive with Oodle-compressed shaders (P: X.ushaderbytecode: shader 0"),
             "{m}"

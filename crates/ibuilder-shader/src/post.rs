@@ -1,11 +1,12 @@
 //! The post-rewrite chain (`tools/shader_post.py post_rewrites` = `dmsh_build.py finish()` between spirv-cross and the compile), for ps / vs / cs.
 //!
-//! Order and conditions are those of `finish()` (dmsh_build.py l.762-868). Every step of the Python for these stages is ported except `hmma_msl`, which returns `Unported`
-//! for a shader that defines the HMMA helper (see `hmma.rs`).
-use crate::fsuint::{fs_dual, fs_uint};
+//! Order and conditions are those of `finish()` (nxnative 2b67b381, dmsh_build.py l.885-1050: since 34a7b06, `discard_outputs` after `blend_zero` and the `main0_early` entry point). Every step of the Python for these stages is ported except `hmma_msl`, which
+//! returns `Unported` for a shader that defines the HMMA helper (see `hmma.rs`). The Metal compiler workarounds (`dmsh_metalwa.apply`) run for ps and cs (task / mesh shaders
+//! included) after `blend_zero`; a hull shader takes them after its tessellation rewrite (`finish::mod`), a vertex or domain shader never.
+use crate::fsuint::fs_uint;
 use crate::{
-    PostError, ampere, bit0, blend, border, cs, guards, hmma, pervertex, pool, side, steps, utest,
-    vs, wide, zsnap,
+    PostError, ampere, bit0, blend, border, cs, guards, hmma, metalwa, pervertex, pool, side,
+    steps, utest, vs, wide, zsnap,
 };
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -42,13 +43,11 @@ pub struct Job<'a> {
     pub has_tf: bool,
     /// `j['tf']`: the four feedback streams, as `dmsh_build.tf_layout` returns them (`tf::tf_layout`)
     pub tf: Option<&'a serde_json::Value>,
-    /// the key is in the profile's dual_want.tsv
-    pub dual_want: bool,
     /// `PAIRS.get(key)` non-empty: the `user(locnN)` numbers the paired pixel shaders' MSL reads (None: the vertex shader has no pairs)
     pub partner_locs: Option<&'a BTreeSet<u32>>,
     /// the translator's answer json (`<key>.res.json`), read by the vertex shaders' reflection (`rw` of storage buffers)
     pub res: Option<&'a serde_json::Value>,
-    /// a task or mesh shader (a job with `mesh_stage`; its stage is `cs`): the compute tail of `finish()` (`first_store`, `tg_spill`, `max_threads`) does not run, `dmsh_meshstage.to_stage` replaces it
+    /// a task or mesh shader (a job with `mesh_stage`; its stage is `cs`): the compute tail of `finish()` (`tg_spill`, `max_threads`) does not run, `dmsh_meshstage.to_stage` replaces it
     pub mesh: bool,
 }
 
@@ -63,7 +62,6 @@ pub struct PostOut {
     pub plain_len: Option<usize>,
     pub blend_zero: u32,
     pub fs_uint: bool,
-    pub fs_dual: bool,
     pub shared_body: bool,
     pub vs_pad: Vec<u32>,
     pub entry_discard: bool,
@@ -72,11 +70,12 @@ pub struct PostOut {
     pub layer_from: Option<(u32, char)>,
     /// vertex shader: `vs_viewport_mask` lowered a draw-uniform viewport mask (the reflection's `viewport_mask`)
     pub viewport_mask: bool,
-    /// pixel shader: the typed-output entry point holds the alpha test / the logic operation (`dmsh_entry.typed_ops`: the reflection's `entry_u_alpha` / `entry_u_logic`)
-    pub typed_alpha: bool,
-    pub typed_logic: bool,
-    /// compute: first_store's `[(storage binding's MSL name, word, value)]` (the reflection's `first_store`, with the binding's `reg` looked up there)
-    pub first_store: Vec<(String, i64, i64)>,
+    /// pixel shader: the typed-output entry point holds the alpha test / the logic operation / dual-source blending (`dmsh_entry.typed_ops`: the reflection's
+    /// `entry_u_alpha` / `entry_u_logic` / `entry_u_dual` / `entry_u_depth`)
+    pub typed: crate::fsuint::TypedOps,
+    /// pixel shader: the `[[early_fragment_tests]]` entry point `main0_early` was added (nxnative 2b67b381, `dmsh_reflect.pool_early_variant`): `Some("standard")` or
+    /// `Some("read_only")` (the reflection's `entry_early`, and `early_read_only` for the second)
+    pub early: Option<&'static str>,
     /// compute: tg_spill's bytes per workgroup (0: unchanged)
     pub tg_spill: u64,
     /// compute: compute_loops' contained loops (the reflection's `loop_sites`)
@@ -94,6 +93,8 @@ impl PostError {
                 "vs_viewport_mask" => "vertex viewport mask failed",
                 "per_vertex" => "per-vertex input rewrite failed",
                 "select_guards" => "uniform bounds rewrite failed",
+                "float_add_msl" => "float atomic add rewrite failed",
+                "metalwa" => "metal workaround rewrite failed",
                 "gather_offsets" => "gather offsets rewrite failed",
                 "hmma_msl" => "HMMA rewrite failed",
                 "shared_store_msl" => "shared store rewrite failed",
@@ -119,6 +120,15 @@ macro_rules! step {
     }};
 }
 
+/// `dmsh_metalwa.apply(src)[0]` as a step: the Python's ValueError is the build's `metal workaround rewrite failed`
+pub fn metalwa_step(src: &str) -> Result<Cow<'_, str>, PostError> {
+    match metalwa::apply(src) {
+        Ok((Some(t), _)) => Ok(Cow::Owned(t)),
+        Ok((None, _)) => Ok(Cow::Borrowed(src)),
+        Err(e) => Err(crate::failed("metalwa", e)),
+    }
+}
+
 /// `dmsh_chain.storage_constant_mode()`: DMSH_SCONST, default `fp`; another value gives another chain id, which the host does not load
 pub const STORAGE_CONSTANT_MODE: &str = "fp";
 
@@ -136,7 +146,7 @@ pub fn post_rewrites(src: &str, job: &Job) -> Result<PostOut, PostError> {
     step!(cur, bit0::bit0_mask(&cur));
     step!(cur, guards::select_guards(&cur)?);
     step!(cur, ampere::mul_extended(&cur));
-    step!(cur, ampere::float_add_msl(&cur));
+    step!(cur, ampere::float_add_msl(&cur)?);
     step!(cur, ampere::gather_offsets(&cur)?);
     step!(cur, hmma::hmma_msl(&cur)?);
     step!(cur, ampere::shared_store_msl(&cur)?);
@@ -177,19 +187,28 @@ pub fn post_rewrites(src: &str, job: &Job) -> Result<PostOut, PostError> {
         let (n, k) = blend::blend_zero(&cur)?;
         blend0 = k;
         step!(cur, n);
+        let (n, _) = blend::discard_outputs(&cur);
+        step!(cur, n);
+        // 100a5f2 (abc92036): several top-level conditional discards as one branch, after discard_outputs (see blend::discard_unify)
+        let (n, _) = blend::discard_unify(&cur);
+        step!(cur, n);
     }
     let mut res = PostOut {
         blend_zero: blend0,
         ..Default::default()
     };
+    // Metal GPU compiler workarounds (KK3 ballots behind DMSH_MWA_FC, KK9 loop breaks), before mesh wrapping, compute_loops and shared_body; a hull shader's after its
+    // tessellation rewrite (finish::mod), never a vertex or domain shader's
+    if matches!(job.stage, Stage::Ps | Stage::Cs) {
+        step!(cur, metalwa_step(&cur)?);
+    }
     match job.stage {
         Stage::Cs if job.mesh => res.out = cur.into_owned(),
         Stage::Hs | Stage::Ds => res.out = cur.into_owned(),
         Stage::Cs => {
             let local = job.local.as_deref();
-            let (s, first) = cs::first_store(&cur, local);
-            res.first_store = first;
-            let (s, spill) = cs::tg_spill(&s)?;
+            // 100a5f2 (bb260083): the first invocation's stores are the translator's (`res['first_store']`, finish::mod), no longer a rewrite of the MSL
+            let (s, spill) = cs::tg_spill(&cur)?;
             res.tg_spill = spill;
             let (s, sites) = cs::compute_loops(&s)?;
             res.loop_sites = sites;
@@ -200,10 +219,15 @@ pub fn post_rewrites(src: &str, job: &Job) -> Result<PostOut, PostError> {
             if let Cow::Owned(o) = steps::raw_noinline(&text, "cs") {
                 text = o;
             }
+            // nxnative fed17fe7 (100a5f2): the sparse storage helpers plain `static` after raw_noinline (see sparse_storage_inline)
+            if let Cow::Owned(o) = steps::sparse_storage_inline(&text, "cs") {
+                text = o;
+            }
             res.out = text;
         }
         Stage::Vs => {
             step!(cur, steps::raw_noinline(&cur, "vs"));
+            step!(cur, steps::sparse_storage_inline(&cur, "vs"));
             let mut s = vs::vs_init(&cur);
             s = vs::vs_layer(s)?;
             s = vs::vs_base_instance(&s);
@@ -228,29 +252,49 @@ pub fn post_rewrites(src: &str, job: &Job) -> Result<PostOut, PostError> {
         }
         Stage::Ps => {
             step!(cur, steps::raw_noinline(&cur, "ps"));
+            step!(cur, steps::sparse_storage_inline(&cur, "ps"));
             let fu = fs_uint(&cur);
-            let fd = if job.dual_want { fs_dual(&cur) } else { None };
-            let shared = if fu.is_some() || fd.is_some() {
+            // nxnative 2b67b381 (dmsh_build.py finish): a fragment shader whose only store is the host's pool read mark (or whose writable device array accessor is the
+            // template's own) gets a `[[early_fragment_tests]]` twin of main0, `main0_early`, calling the shared body; one that discards gets it as `read_only` (the host takes it
+            // only with a read-only depth). `early = j['stage'] == 'ps' and dmsh_reflect.pool_early_variant(src)`
+            let early = pool::pool_early_variant(&cur);
+            let shared = if fu.is_some() || early.is_some() {
                 side::shared_body(&cur)
             } else {
                 None
             };
-            res.fs_uint = fu.is_some() && shared.is_some();
-            if res.fs_uint
-                && let Some(u) = fu.as_deref()
-            {
-                (res.typed_alpha, res.typed_logic) = crate::fsuint::typed_ops(u);
-            }
-            res.fs_dual = fd.is_some() && shared.is_some();
+            // `if shared and early: e = dmsh_side.entry(src, 'main0'); if e and not e['attr']: early_src = dmsh_side.calling({**e, 'attr': '[[early_fragment_tests]] '},
+            // 'main0_early', e['ret'], 'return out;')` (entry cannot fail here: shared_body read main0 already)
+            let early_src = match (&shared, early) {
+                (Some(_), Some(_)) => match side::entry(&cur, "main0") {
+                    Ok(Some(e)) if e.attr.is_empty() => {
+                        let at = side::Entry {
+                            attr: "[[early_fragment_tests]] ".into(),
+                            ..e.clone()
+                        };
+                        side::calling(&at, "main0_early", &e.ret, "return out;")
+                    }
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            };
+            // `if shared and (fu or early_src): plain = src; write(shared + (fu or '') + early_src)`, else fu = None
             match shared {
-                Some(mut sh) => {
+                Some(mut sh) if fu.is_some() || !early_src.is_empty() => {
+                    if let Some(u) = &fu {
+                        res.fs_uint = true;
+                        res.typed = crate::fsuint::typed_ops(u);
+                        sh.push_str(u);
+                    }
+                    if !early_src.is_empty() {
+                        res.early = early;
+                        sh.push_str(&early_src);
+                    }
                     res.shared_body = true;
-                    sh.push_str(fu.as_deref().unwrap_or(""));
-                    sh.push_str(fd.as_deref().unwrap_or(""));
                     res.analysis = Some(cur.into_owned());
                     res.out = sh;
                 }
-                None => res.out = cur.into_owned(),
+                _ => res.out = cur.into_owned(),
             }
         }
         Stage::Other(_) => unreachable!(),

@@ -110,9 +110,10 @@ pub fn cb_lines(all: impl Iterator<Item = Option<(String, String)>>) -> Vec<Stri
     rows.into_iter().map(|(k, t)| format!("{k}\t{t}")).collect()
 }
 
-/// `shader_lib.table_head(lib)` + the stamp the tools write: `# chain b-<chain> inputs <digest> <iso time>`
-pub fn table_head(chain: &str, inputs: &str, iso: &str) -> String {
-    format!("# chain b-{chain} inputs {inputs} {iso}\n")
+/// `shader_lib.table_head(lib)`: `# chain b-<chain> inputs <digest>` (nxnative 410f0c9e, PR #3172: c1_guard.py / cb_extent.py write no clock stamp after it any more, so two builds of
+/// the same inputs write the same tables)
+pub fn table_head(chain: &str, inputs: &str) -> String {
+    format!("# chain b-{chain} inputs {inputs}\n")
 }
 
 pub const CB_COMMENT: &str = "# shader key, then reg:bytes for each uniform slot whose reads stay inside its first bytes, and s<reg> for each storage slot it never writes (cb_extent.py)\n";

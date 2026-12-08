@@ -103,15 +103,28 @@ fn bytes_repr(b: &[u8]) -> String {
     s
 }
 
-/// `name_hash(name)`: FNV-1a 64 of the name with `/` as `\`, no leading `\`, upper case
-pub fn name_hash(name: &str) -> u64 {
+/// `name_hash(name, kind=-13)`: 32-bit hash for layout `-11`, FNV-1a 64 for `-13`
+pub fn name_hash_kind(name: &str, kind: i32) -> u64 {
     let n = name.replace('/', "\\");
     let n = n.trim_start_matches('\\').to_uppercase();
-    let mut v: u64 = 0xcbf29ce484222325;
-    for b in n.bytes() {
-        v = (v ^ b as u64).wrapping_mul(1099511628211);
+    if kind == -11 {
+        let mut v: u32 = 0x811c9dc5;
+        for b in n.bytes() {
+            v = (v ^ b as u32).wrapping_mul(0x199933);
+        }
+        v as u64
+    } else {
+        let mut v: u64 = 0xcbf29ce484222325;
+        for b in n.bytes() {
+            v = (v ^ b as u64).wrapping_mul(1099511628211);
+        }
+        v
     }
-    v
+}
+
+/// `name_hash(name)`: FNV-1a 64 of the name with `/` as `\`, no leading `\`, upper case
+pub fn name_hash(name: &str) -> u64 {
+    name_hash_kind(name, -13)
 }
 
 /// `index_header(f)`: (index offset, length, its 32-byte header), `Ok(None)` for a file of another format, `Err` (the `ValueError`'s text) for a CC4 index this reader cannot read
@@ -158,7 +171,7 @@ pub fn entries(path: &str, src: &dyn Source) -> Result<Option<Vec<Entry>>, Strin
         be(&h, 24) as u64,
         be(&h, 28) as u64,
     );
-    if version != 2 || kind != -13 {
+    if version != 2 || (kind != -11 && kind != -13) {
         return Err(format!(
             "{path}: unsupported CC4 version {version}, layout {kind}"
         ));
@@ -168,12 +181,14 @@ pub fn entries(path: &str, src: &dyn Source) -> Result<Option<Vec<Entry>>, Strin
             "{path}: CC4 index length disagrees with its header"
         ));
     }
+    let hash_size: u64 = if kind == -11 { 4 } else { 8 };
     let names_at = 32 + strings + 4;
     let files_at = names_at + 12 * names + 8;
     let hashes_at = files_at + 16 * count;
+    let hashes_size = hash_size * count;
     range(32, strings, length, "CC4 name strings")?;
     range(names_at, 12 * names + 8, length, "CC4 name records")?;
-    range(files_at, 24 * count, length, "CC4 files and hashes")?;
+    range(files_at, 16 * count + hashes_size, length, "CC4 files and hashes")?;
     let data = src
         .read(offset, length as usize)
         .map_err(|e| format!("OSError: {e}"))?;
@@ -186,7 +201,11 @@ pub fn entries(path: &str, src: &dyn Source) -> Result<Option<Vec<Entry>>, Strin
     }
     let mut hashes: HashMap<u64, usize> = HashMap::new();
     for i in 0..count as usize {
-        let key = u64::from_be_bytes(data[ha + 8 * i..ha + 8 * i + 8].try_into().unwrap());
+        let key = if kind == -11 {
+            be(&data, ha + 4 * i) as u64
+        } else {
+            u64::from_be_bytes(data[ha + 8 * i..ha + 8 * i + 8].try_into().unwrap())
+        };
         if hashes.insert(key, i).is_some() {
             return Err(format!("{path}: duplicate CC4 file hash"));
         }
@@ -225,14 +244,18 @@ pub fn entries(path: &str, src: &dyn Source) -> Result<Option<Vec<Entry>>, Strin
         if !full.to_lowercase().ends_with(".nnx_shaders") {
             continue;
         }
-        let Some(&k) = hashes.get(&name_hash(&full)) else {
+        let Some(&k) = hashes.get(&name_hash_kind(&full, kind)) else {
             return Err(format!("{path}/{full}: no matching CC4 file hash"));
         };
         let f = fa + 16 * k;
         let encoded = u64::from_be_bytes(data[f..f + 8].try_into().unwrap());
         let stored = be(&data, f + 8) as u64;
         let raw = (be(&data, f + 12) & 0x7fff_ffff) as u64;
-        let at = encoded & 0x00ff_ffff_ffff_ffff; // the top byte carries the packing flags, not the file address
+        let at = if kind == -11 {
+            encoded
+        } else {
+            encoded & 0x00ff_ffff_ffff_ffff
+        };
         range(at, stored, offset, &format!("{path}/{full}"))?;
         if !(0 < raw && raw <= MAX_MEMBER) {
             return Err(format!("{path}/{full}: invalid shader member length {raw}"));
@@ -281,12 +304,85 @@ fn inflate_dflt(data: &[u8], size: usize, name: &str) -> Res<Vec<u8>> {
     }
 }
 
+/// `_inflate_rfpk(data, size, name)`: TT Games' headerless RFPK bytecode within the enclosing chunk lengths.
+fn inflate_rfpk(data: &[u8], size: usize, name: &str) -> Res<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(size.min(crate::inflate::MAX_DECODED));
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let op = data[pos];
+        pos += 1;
+        let (literal, distance, match_len): (usize, usize, usize);
+        if op < 0x80 {
+            if pos >= data.len() {
+                return Err(value(format!("{name}: truncated RFPK command")));
+            }
+            literal = ((op >> 2) & 3) as usize;
+            match_len = ((op >> 4) as usize) + 3;
+            distance = (((op & 3) as usize) << 8) + (data[pos] as usize) + 1;
+            pos += 1;
+        } else if op < 0xc0 {
+            if pos + 2 > data.len() {
+                return Err(value(format!("{name}: truncated RFPK command")));
+            }
+            let (hi, lo) = (data[pos] as usize, data[pos + 1] as usize);
+            literal = hi >> 6;
+            match_len = ((op & 63) as usize) + 4;
+            distance = ((hi & 63) << 8) + lo + 1;
+            pos += 2;
+        } else if op < 0xe0 {
+            if pos + 3 > data.len() {
+                return Err(value(format!("{name}: truncated RFPK command")));
+            }
+            let (hi, lo, extra) = (data[pos] as usize, data[pos + 1] as usize, data[pos + 2] as usize);
+            literal = ((op >> 3) & 3) as usize;
+            match_len = (((op & 7) as usize) << 7) + extra + 5;
+            distance = (hi << 8) + lo + 1;
+            pos += 3;
+        } else if op < 0xfc {
+            literal = 4 * ((op - 0xdf) as usize);
+            distance = 0;
+            match_len = 0;
+        } else {
+            literal = (op & 3) as usize;
+            distance = 0;
+            match_len = 0;
+        }
+
+        if pos + literal > data.len() {
+            return Err(value(format!("{name}: truncated RFPK literals")));
+        }
+        if out.len() + literal + match_len > size {
+            return Err(value(format!("{name}: RFPK output exceeds chunk length")));
+        }
+        out.extend_from_slice(&data[pos..pos + literal]);
+        pos += literal;
+        if match_len > 0 {
+            if distance > out.len() {
+                return Err(value(format!("{name}: invalid RFPK backreference")));
+            }
+            let start = out.len() - distance;
+            for i in 0..match_len {
+                let b = out[start + (i % distance)];
+                out.push(b);
+            }
+        }
+    }
+    if out.len() != size {
+        return Err(value(format!("{name}: RFPK output disagrees with chunk length")));
+    }
+    Ok(out)
+}
+
 /// `ttdat.read(f, entry, decode)`: a member's bytes. An Oodle chunk (`OODL`, packed shorter than raw) needs the game's decoder: unsupported here
-pub fn read(src: &dyn Source, e: &Entry) -> Res<Vec<u8>> {
+pub fn read(
+    src: &dyn Source,
+    e: &Entry,
+    oodle: Option<&dyn crate::oodle::OodleDecoder>,
+) -> Res<Vec<u8>> {
     let (name, offset, stored, size) = (e.0.as_str(), e.1, e.2, e.3);
     let io = |x: std::io::Error| Failure::Red(format!("OSError: {x}"));
     let tag = src.read(offset, 4).map_err(io)?;
-    if tag != b"OODL" && tag != b"DFLT" {
+    if tag != b"OODL" && tag != b"DFLT" && tag != b"RFPK" {
         if stored != size {
             return Err(value(format!(
                 "{name}: unsupported TT Games compression {}",
@@ -329,6 +425,11 @@ pub fn read(src: &dyn Source, e: &Entry) -> Res<Vec<u8>> {
             data
         } else if tag == b"DFLT" {
             inflate_dflt(&data, raw as usize, name)?
+        } else if tag == b"RFPK" {
+            inflate_rfpk(&data, raw as usize, name)?
+        } else if let Some(dec) = oodle {
+            dec.decode(&data, raw as usize, false)
+                .map_err(|e| value(format!("{name}: Oodle: {e}")))?
         } else {
             unsupported!(
                 "Oodle-compressed TT Games DAT member ({name}: the game's own decoder in the Mac host)"
@@ -351,6 +452,16 @@ pub fn read(src: &dyn Source, e: &Entry) -> Res<Vec<u8>> {
 /// `ttdat_programs(data, label)`: the GLSLC outputs of a member, then every control section outside them with its code area: adjacent ([`adjacent_shader`], bounded by the outputs and the next
 /// control section), or else exactly one headed code area of its length after the control section and before the next one (older programs put reflection data between them)
 pub fn programs(data: &[u8], label: &str) -> Res<Vec<Shader>> {
+    programs_strict(data, label, true)
+}
+
+/// `ttdat_programs(data, label, strict)` (2b67b381): with `strict` false (unnamed archive members such as .DATNX's), a member with neither a GLSLC output nor a control section is
+/// skipped, and a control section that is cut short or has no unique code area is passed over instead of failing (stray control magic in assets that are no shaders); every headerless
+/// compute neighbour then needs an EXIT
+pub fn programs_strict(data: &[u8], label: &str, strict: bool) -> Res<Vec<Shader>> {
+    if !strict && !crate::bytes::contains(data, &crate::ctl::GLSLC_MAGIC) && !crate::bytes::contains(data, &CTL_MAGIC) {
+        return Ok(vec![]);
+    }
     let mut glslc_ranges: Vec<(usize, usize)> = Vec::new();
     let mut found = glslc_shaders_ranges(data, label, false, &[], Some(&mut glslc_ranges))?;
     let n = data.len();
@@ -367,7 +478,10 @@ pub fn programs(data: &[u8], label: &str) -> Res<Vec<Shader>> {
             continue; // already read as GLSLC, by location; another program can reuse its control bytes
         }
         if c + 0x760 > n {
-            red!("{label}: truncated control section @{c:#x}");
+            if strict {
+                red!("{label}: truncated control section @{c:#x}");
+            }
+            continue;
         }
         let (cn, kn) = (
             u32le(data, c + 0x20)? as usize,
@@ -375,7 +489,7 @@ pub fn programs(data: &[u8], label: &str) -> Res<Vec<Shader>> {
         );
         let ctl = crate::bytes::at(data, c, cn);
         let end = start.min(controls.get(i + 1).copied().unwrap_or(n));
-        let mut candidate = adjacent_shader(data, c, previous_stop, Some(end))?;
+        let mut candidate = adjacent_shader(data, c, previous_stop, Some(end), !strict)?;
         if candidate.is_none() && cn >= 0x760 && c + cn <= n && kn >= 0x80 {
             let mut cands = Vec::new();
             let from = c + cn;
@@ -400,7 +514,10 @@ pub fn programs(data: &[u8], label: &str) -> Res<Vec<Shader>> {
             }
         }
         let Some((_, st, ctl, code)) = candidate else {
-            red!("{label} control section @{c:#x}: no unique code area in its program");
+            if strict {
+                red!("{label} control section @{c:#x}: no unique code area in its program");
+            }
+            continue;
         };
         found.push(Shader::new(format!("{label}#RAW@{c:#x}"), st, ctl, code));
     }
@@ -509,7 +626,7 @@ fn run(cx: &Ctx<'_>, job: &TtJob) -> Res<FileResult> {
     let mut found = Vec::new();
     for e in &job.entries {
         let label = format!("/{}/{}", job.file.rel, e.0);
-        let d = read(&src, e)?;
+        let d = read(&src, e, cx.oodle)?;
         found.extend(programs(&d, &label)?);
     }
     finish(cx, &job.file.rel, found, std::iter::empty(), Trees::new())

@@ -55,8 +55,25 @@ pub fn apf_decompress(raw: Vec<u8>, usz: usize, comp: u16, wh: &str) -> Res<Opti
             }
             return Ok(Some(raw));
         }
-        1 => inflate::zlib_decompress(&raw)
-            .map_err(|e| Failure::Red(format!("{wh}: invalid zlib stream ({e})")))?,
+        1 => {
+            // 2b67b381: RFC 1951's most expansion is 1032 to 1 (258 bytes per 2-bit match): an inflated-size bomb is refused before decoding; one decompressobj call of
+            // at most usz + 1 bytes, which must end the stream exactly at its stored bytes' end
+            if usz as u128 > 1032 * raw.len() as u128 {
+                red!(
+                    "{wh}: {usz:#x} bytes from {:#x} stored is more than a zlib stream can hold (1032 to 1)",
+                    raw.len()
+                );
+            }
+            let r = inflate::run_as_zlib(&raw, inflate::Wrap::Zlib, Some(usz.saturating_add(1)))
+                .map_err(|e| Failure::Red(format!("{wh}: invalid zlib stream ({e})")))?;
+            if !r.eof || r.used != raw.len() || r.out.len() != usz {
+                red!(
+                    "{wh}: {:#x} bytes decoded, the entry says {usz:#x}",
+                    r.out.len()
+                );
+            }
+            return Ok(Some(r.out));
+        }
         5 => {
             if usz as u128 > 255 * raw.len() as u128 {
                 red!(
@@ -138,9 +155,13 @@ pub fn apf_entries(src: &dyn Source, label: &str) -> Res<Vec<Entry>> {
             u32le(&t, e + 9)? as u64,
             u16le(&t, e + 19)?,
         );
-        if off < HEADER as u64 || off > at || csz > at - off {
+        // 2b67b381: a non-empty entry lies in [header, size) without overlapping the directory [at, at + dlen)
+        let dend = at + dlen;
+        if csz != 0
+            && (off < HEADER as u64 || off > size || csz > size - off || (off < dend && at < off + csz))
+        {
             red!(
-                "{label}/{name}: its {csz:#x} stored bytes at {off:#x} lie outside the APF data ({HEADER:#x}..{at:#x})"
+                "{label}/{name}: its {csz:#x} stored bytes at {off:#x} lie outside the APF data ({HEADER:#x}..{size:#x}, directory {at:#x}..{dend:#x})"
             );
         }
         es.push(Entry {
@@ -166,12 +187,26 @@ pub fn apf_shaders(cx: &Ctx<'_>, src: &dyn Source, rel: &str, out: &mut Vec<Shad
     let io = |e: std::io::Error| Failure::Red(format!("OSError: {e}"));
     let label = format!("/{rel}");
     let mut other: BTreeMap<u16, usize> = BTreeMap::new();
+    // 2b67b381 (apf_shaders_f): an entry with neither length is skipped, a compression this reader does not know is counted before anything is read, and a span (offset, length,
+    // stored length, compression) already read is not read again
+    let mut seen: std::collections::HashSet<(u64, usize, usize, u16)> = std::collections::HashSet::new();
     for e in apf_entries(src, &label)? {
-        if e.size == 0 {
+        if e.size == 0 && e.stored == 0 {
+            continue;
+        }
+        if !matches!(e.compression, 0 | 1 | 5) {
+            *other.entry(e.compression).or_default() += 1;
+            continue;
+        }
+        if !seen.insert((e.offset, e.size, e.stored, e.compression)) {
             continue;
         }
         let wh = format!("{label}/{}", e.name);
-        let raw = src.read(e.offset, e.stored).map_err(io)?;
+        let raw = if e.stored != 0 {
+            src.read(e.offset, e.stored).map_err(io)?
+        } else {
+            Vec::new()
+        };
         if raw.len() != e.stored {
             red!(
                 "{wh}: short read ({:#x} of {:#x} bytes)",

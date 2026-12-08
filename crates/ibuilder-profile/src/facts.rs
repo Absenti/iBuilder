@@ -198,6 +198,15 @@ pub fn kind(comps: &BTreeSet<String>, exports: &BTreeSet<String>) -> String {
         .map_or("?".into(), |a| a.0)
 }
 
+/// `pg.aarch64(path)`: `main.npdm`'s Is64BitInstruction flag (META +0x0C bit 0); true without the file or when it is not a META header.
+/// A clear flag is a 32-bit ARM program, whose NSO modules have 8-byte dynamic entries (no AArch64 symbol table to read).
+pub fn aarch64(path: &Path) -> bool {
+    match std::fs::read(path) {
+        Ok(d) if d.len() > 0x0C && &d[..4] == b"META" => d[0x0C] & 1 != 0,
+        _ => true,
+    }
+}
+
 /// `npdm(path)`: (system resource size, program ID) from `main.npdm`; `(0, None)` without the file.
 pub fn npdm(path: &Path) -> Result<(u64, Option<u64>)> {
     if !path.exists() {

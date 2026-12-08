@@ -271,7 +271,7 @@ fn fragment_units_and_readable_tile_versions() {
         te.check(i, &x["entries"], ej);
     }
     let mut bad = tu.done() + tf.done() + ts.done() + te.done();
-    // the typed-output entry point main0_u (fs_uint, typed_ops), the source the chain writes with it (shared body + main0_u + main0_d), its unit and readable-tile
+    // the typed-output entry point main0_u (fs_uint, typed_ops: alpha, logic, dual, depth since nxnative 2b67b381), the source the chain writes with it (shared body + main0_u), its unit and readable-tile
     // version, and ps_libraries as shader_device runs it (source mode)
     let (mut tfu, mut tops, mut tfull, mut tu, mut tf, mut tp) = (
         Tally::new("typed fs_uint"),
@@ -290,11 +290,6 @@ fn fragment_units_and_readable_tile_versions() {
     {
         let msl = s(x, "msl");
         let fu = fsuint::fs_uint(&msl);
-        let fd = if x["dual"].as_bool().unwrap() {
-            fsuint::fs_dual(&msl)
-        } else {
-            None
-        };
         tfu.exact(
             i,
             &s(x, "fu"),
@@ -305,20 +300,24 @@ fn fragment_units_and_readable_tile_versions() {
             &s(x, "ops"),
             fu.as_deref()
                 .map(|f| {
-                    let (a, l) = fsuint::typed_ops(f);
-                    J::obj().with("alpha", a).with("logic", l)
+                    let o = fsuint::typed_ops(f);
+                    J::obj()
+                        .with("alpha", o.alpha)
+                        .with("logic", o.logic)
+                        .with("dual", o.dual)
+                        .with("depth", o.depth)
                 })
                 .unwrap_or(J::Null)
                 .dumps_compact(),
         );
-        let shared = if fu.is_some() || fd.is_some() {
+        let shared = if fu.is_some() {
             side::shared_body(&msl)
         } else {
             None
         };
-        let full = match shared {
-            Some(sh) => sh + fu.as_deref().unwrap_or("") + fd.as_deref().unwrap_or(""),
-            None => msl.clone(),
+        let full = match (shared, fu.as_deref()) {
+            (Some(sh), Some(u)) => sh + u,
+            _ => msl.clone(),
         };
         tfull.exact(i, &s(x, "full"), J::Str(full.clone()).dumps_compact());
         let (u, info) = unit::unit(&full);

@@ -51,6 +51,8 @@ pub enum Special {
     Rpf(crate::rpf6::RpfJob),
     /// a range of a Larian package's BSHD members (Divinity: Original Sin 2, lspk.rs)
     Lspk(crate::lspk::LspkJob),
+    /// a range of a Ubisoft Anvil / Scimitar forge's entries (`forge_jobs`, forge.rs)
+    Forge(crate::forge::ForgeJob),
 }
 
 impl Special {
@@ -72,6 +74,7 @@ impl Special {
             Special::Pdat(j) => &j.file,
             Special::Rpf(j) => &j.file,
             Special::Lspk(j) => &j.file,
+            Special::Forge(j) => &j.file,
         }
     }
 
@@ -121,6 +124,7 @@ impl Special {
             Special::Pdat(j) => j.identity(),
             Special::Rpf(j) => j.identity(),
             Special::Lspk(j) => j.identity(),
+            Special::Forge(j) => j.identity(),
         }
     }
 }
@@ -215,20 +219,61 @@ pub fn zip_entries(src: &dyn Source) -> Result<Vec<ZipEntry>, String> {
     if e.len() < 22 {
         return Err("Truncated central directory".into());
     }
-    let (total, size_cd, offset_cd) = (
+    let (total, mut size_cd, mut offset_cd) = (
         u16::from_le_bytes([e[10], e[11]]) as u64,
         u32::from_le_bytes(e[12..16].try_into().unwrap()) as u64,
         u32::from_le_bytes(e[16..20].try_into().unwrap()) as u64,
     );
-    if size_cd == 0xffff_ffff || offset_cd == 0xffff_ffff || total == 0xffff {
-        return Err("zip64 archives are not read here".into());
-    }
     let ecd_at = len - tail_n as u64 + pos as u64;
-    let concat = ecd_at
-        .checked_sub(size_cd + offset_cd)
+    let concat = if size_cd == 0xffff_ffff || offset_cd == 0xffff_ffff || total == 0xffff {
+        if ecd_at < 20 {
+            return Err("Truncated ZIP64 central directory locator".into());
+        }
+        let loc = src
+            .read(ecd_at - 20, 20)
+            .map_err(|err| err.to_string())?;
+        if loc.len() < 20 || &loc[..4] != b"PK\x06\x07" {
+            return Err("Missing ZIP64 end of central directory locator".into());
+        }
+        let eocd64_off = u64::from_le_bytes(loc[8..16].try_into().unwrap());
+        let mut concat64 = 0u64;
+        let mut eocd64 = src.read(eocd64_off, 56).unwrap_or_default();
+        if eocd64.len() < 56 || &eocd64[..4] != b"PK\x06\x06" {
+            let scan_start = (ecd_at - 20).saturating_sub(4096);
+            let buf = src
+                .read(scan_start, (ecd_at - 20 - scan_start) as usize)
+                .map_err(|err| err.to_string())?;
+            let rel = buf
+                .windows(4)
+                .rposition(|w| w == b"PK\x06\x06")
+                .ok_or("Missing ZIP64 end of central directory")?;
+            let actual = scan_start + rel as u64;
+            concat64 = actual
+                .checked_sub(eocd64_off)
+                .ok_or("Bad offset for ZIP64 central directory")?;
+            eocd64 = src
+                .read(actual, 56)
+                .map_err(|err| err.to_string())?;
+        }
+        if eocd64.len() < 56 || &eocd64[..4] != b"PK\x06\x06" {
+            return Err("Bad magic number for ZIP64 end of central directory".into());
+        }
+        size_cd = u64::from_le_bytes(eocd64[40..48].try_into().unwrap());
+        offset_cd = u64::from_le_bytes(eocd64[48..56].try_into().unwrap());
+        concat64
+    } else {
+        ecd_at
+            .checked_sub(size_cd + offset_cd)
+            .ok_or("Bad offset for central directory")?
+    };
+    if size_cd > crate::inflate::MAX_DECODED as u64 {
+        return Err("Central directory too large".into());
+    }
+    let cd_off = concat
+        .checked_add(offset_cd)
         .ok_or("Bad offset for central directory")?;
     let cd = src
-        .read(concat + offset_cd, size_cd as usize)
+        .read(cd_off, size_cd as usize)
         .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     let mut p = 0usize;
@@ -238,7 +283,7 @@ pub fn zip_entries(src: &dyn Source) -> Result<Vec<ZipEntry>, String> {
         }
         let u16at = |o: usize| u16::from_le_bytes([cd[p + o], cd[p + o + 1]]);
         let u32at = |o: usize| u32::from_le_bytes(cd[p + o..p + o + 4].try_into().unwrap());
-        let (flags, method, crc, csize, size) = (
+        let (flags, method, crc, mut csize, mut size) = (
             u16at(8),
             u16at(10),
             u32at(16),
@@ -246,9 +291,41 @@ pub fn zip_entries(src: &dyn Source) -> Result<Vec<ZipEntry>, String> {
             u32at(24) as u64,
         );
         let (nl, xl, cl) = (u16at(28) as usize, u16at(30) as usize, u16at(32) as usize);
-        let off = u32at(42) as u64;
-        if csize == 0xffff_ffff || size == 0xffff_ffff || off == 0xffff_ffff {
-            return Err("zip64 members are not read here".into());
+        let mut off = u32at(42) as u64;
+        if (csize == 0xffff_ffff || size == 0xffff_ffff || off == 0xffff_ffff)
+            && let Some(extra) = cd.get(p + 46 + nl..p + 46 + nl + xl)
+        {
+            let mut ep = 0usize;
+            while ep + 4 <= extra.len() {
+                let tag = u16::from_le_bytes([extra[ep], extra[ep + 1]]);
+                let esz = u16::from_le_bytes([extra[ep + 2], extra[ep + 3]]) as usize;
+                let ed = extra.get(ep + 4..ep + 4 + esz).unwrap_or(&[]);
+                if tag == 0x0001 {
+                    let mut fp = 0usize;
+                    let mut next64 = || -> Option<u64> {
+                        let v = ed.get(fp..fp + 8)?;
+                        fp += 8;
+                        Some(u64::from_le_bytes(v.try_into().unwrap()))
+                    };
+                    if size == 0xffff_ffff
+                        && let Some(v) = next64()
+                    {
+                        size = v;
+                    }
+                    if csize == 0xffff_ffff
+                        && let Some(v) = next64()
+                    {
+                        csize = v;
+                    }
+                    if off == 0xffff_ffff
+                        && let Some(v) = next64()
+                    {
+                        off = v;
+                    }
+                    break;
+                }
+                ep += 4 + esz;
+            }
         }
         let nb = cd
             .get(p + 46..p + 46 + nl)
@@ -265,20 +342,28 @@ pub fn zip_entries(src: &dyn Source) -> Result<Vec<ZipEntry>, String> {
             crc,
             csize,
             size,
-            header_offset: off + concat,
+            header_offset: off
+                .checked_add(concat)
+                .ok_or("Bad offset for local header")?,
         });
         p += 46 + nl + xl + cl;
     }
     Ok(out)
 }
 
-/// `zip_member(z, name)`: the data of the last entry of this name (`getinfo`), checked against its CRC
-pub fn zip_member(src: &dyn Source, entries: &[ZipEntry], name: &str) -> Res<Vec<u8>> {
+/// `zip_member(z, name, viper=False)`: the data of the last entry of this name (`getinfo`), checked against its CRC.
+/// For `ZIP_STORED` (method 0) when `!viper`, reads `e.size` bytes (matching Python `zipfile.read`, including Saber's alignment-padded stored members).
+pub fn zip_member_viper(
+    src: &dyn Source,
+    entries: &[ZipEntry],
+    name: &str,
+    viper: bool,
+) -> Res<Vec<u8>> {
     let e = match entries.iter().rev().find(|e| e.name == name) {
         Some(e) => e,
         None => red!("KeyError: \"There is no item named '{name}' in the archive\""),
     };
-    if e.method == 0 && e.csize != e.size {
+    if viper && e.method == 0 && e.csize != e.size {
         return viper_zip_member(src, e);
     }
     if e.flags & 1 != 0 {
@@ -308,8 +393,9 @@ pub fn zip_member(src: &dyn Source, entries: &[ZipEntry], name: &str) -> Res<Vec
             e.name
         );
     }
+    let read_len = if e.method == 0 { e.size } else { e.csize } as usize;
     let raw = src
-        .read(e.header_offset + 30 + nl + xl, e.csize as usize)
+        .read(e.header_offset + 30 + nl + xl, read_len)
         .map_err(|x| Failure::Red(format!("OSError: {x}")))?;
     let data = match e.method {
         0 => raw,
@@ -321,12 +407,35 @@ pub fn zip_member(src: &dyn Source, entries: &[ZipEntry], name: &str) -> Res<Vec
             }
             z.out
         }
+        12 => crate::bzip2::decompress(&raw)
+            .map_err(|x| Failure::Red(format!("BZip2Error: {x}")))?,
+        14 => {
+            if raw.len() < 4 {
+                red!("LZMAError: truncated zip LZMA header ({name})");
+            }
+            let psz = u16::from_le_bytes([raw[2], raw[3]]) as usize;
+            if raw.len() < 4 + psz {
+                red!("LZMAError: truncated zip LZMA properties ({name})");
+            }
+            let dec = crate::lzma1::decompress_props(
+                &raw[4..4 + psz],
+                &raw[4 + psz..],
+                e.size as usize,
+            )
+            .map_err(|x| Failure::Red(format!("LZMAError: {x}")))?;
+            dec.out
+        }
         m => unsupported!("zip member compressed with method {m} ({name})"),
     };
     if data.len() as u64 != e.size || crc32fast::hash(&data) != e.crc {
         red!("BadZipFile: Bad CRC-32 for file '{name}'");
     }
     Ok(data)
+}
+
+/// `zip_member(z, name)` with `viper = false` (compat wrapper for tests).
+pub fn zip_member(src: &dyn Source, entries: &[ZipEntry], name: &str) -> Res<Vec<u8>> {
+    zip_member_viper(src, entries, name, false)
 }
 
 /// `viper_zip_member(z, info)`: a member of Star Fox's data.zip the central directory calls stored at another size than its file size: a chain of 64 KB chunks, each a u32 length and an
@@ -955,8 +1064,11 @@ pub fn plan_env(
 
     // kpka_jobs: the game reads its PAKs as one view: a path in a later patch PAK replaces the same path hash in earlier ones
     let mut paks: Vec<(&FileRef, Vec<KEntry>)> = Vec::new();
-    for f in files {
-        if f.rel.ends_with(".pak") {
+    // 2b67b381 (kpka.jobs): the PAKs are read once, in rel order (a stable sort, as `sorted`), so the first damaged one in that order is the one that ends the split
+    let mut by_rel: Vec<&FileRef> = files.iter().filter(|f| f.rel.ends_with(".pak")).collect();
+    by_rel.sort_by(|a, b| a.rel.cmp(&b.rel));
+    for f in by_rel {
+        {
             let src = f.loc.open().map_err(io)?;
             if let Some(e) =
                 kpka_entries(&src).map_err(|m| SplitError::Red(format!("{}: {m}", f.rel)))?
@@ -1225,9 +1337,12 @@ pub fn plan_env(
         taken.insert(key(ard));
     }
 
-    // frostbite_jobs go here (split.rs); then pdat_jobs, rpf_jobs, lspk_jobs; kit_jobs, ttdat_jobs and falcom_pka_jobs follow in split.rs
+    // frostbite_jobs go here (split.rs); then forge_jobs (48781edc, c22289c0), pdat_jobs, rpf_jobs, lspk_jobs; kit_jobs, ttdat_jobs and falcom_pka_jobs follow in split.rs
     let fb_at = jobs.len();
     {
+        let (fj, ft) = crate::forge::plan(files);
+        jobs.extend(fj.into_iter().map(Special::Forge));
+        taken.extend(ft);
         let (pj, pt) = crate::pdat::plan(files);
         jobs.extend(pj.into_iter().map(Special::Pdat));
         taken.extend(pt);
@@ -1289,8 +1404,15 @@ pub fn run(cx: &Ctx<'_>, job: &Special) -> Result<FileResult, Failure> {
         return Ok(r);
     }
     if let Special::Cpk(j) = job {
-        let out = crate::cpk::cpk_shaders(cx, j)?;
-        return finish(cx, &j.file.rel, out, std::iter::empty(), Trees::new());
+        // ca4ffed4: the Unity files' pass-input covers, the trees the bundles carry, and the entries that wait for a borrowed tree (`DeferredUnity`)
+        let f = crate::cpk::cpk_shaders(cx, j)?;
+        let mut r = finish(cx, &j.file.rel, f.shaders, f.covers, Trees::new())?;
+        r.extra = if f.deferred.is_empty() {
+            crate::scan_types::Extra::Trees(f.trees)
+        } else {
+            crate::scan_types::Extra::Defer(f.trees, Some(f.deferred))
+        };
+        return Ok(r);
     }
     if let Special::D3(j) = job {
         let out = crate::cpk::d3cpk_shaders(cx, j)?;
@@ -1302,15 +1424,33 @@ pub fn run(cx: &Ctx<'_>, job: &Special) -> Result<FileResult, Failure> {
                 .loc
                 .open()
                 .map_err(|e| Failure::Red(format!("OSError: {e}")))?;
+            let viper = src.read(0, 4).ok().as_deref() == Some(b"VZIP");
             let entries =
                 zip_entries(&src).map_err(|e| Failure::Red(format!("BadZipFile: {e}")))?;
             let mut out = Vec::new();
             for nm in names {
-                let d = zip_member(&src, &entries, nm)?;
+                let d = zip_member_viper(&src, &entries, nm, viper)?;
+                let label = format!("/{}/{nm}", f.rel);
+                let base = nm
+                    .replace('\\', "/")
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(nm)
+                    .to_ascii_lowercase();
+                if base == "shadercachenx.sdc"
+                    || (base.starts_with("common_nx64_") && base.ends_with(".sdc"))
+                {
+                    out.extend(crate::saber::saber_sdc_shaders(
+                        &d,
+                        &label,
+                        base == "shadercachenx.sdc",
+                    )?);
+                    continue;
+                }
                 let n = out.len();
-                scan_blob(cx, &d, &format!("/{}/{nm}", f.rel), &mut out, 0, None)?;
+                scan_blob(cx, &d, &label, &mut out, 0, None)?;
                 if out.len() == n && !starts(&d, b"MSHD") && contains(&d, &GLSLC_MAGIC) {
-                    out.extend(glslc_shaders(&d, &format!("/{}/{nm}", f.rel), false, &[])?);
+                    out.extend(glslc_shaders(&d, &label, false, &[])?);
                 }
             }
             (f, out)
@@ -1380,10 +1520,15 @@ pub fn run(cx: &Ctx<'_>, job: &Special) -> Result<FileResult, Failure> {
                     .map_err(|e| Failure::Red(format!("OSError: {e}")))?;
                 let d: Vec<u8> = match comp.as_str() {
                     "None" => c,
-                    "OodleKraken" => unsupported!(
-                        "Oodle Kraken (PKZ entry /{}/{name}: the game's own decoder in the Mac host)",
-                        f.rel
-                    ),
+                    "OodleKraken" => match cx.oodle {
+                        Some(dec) => dec
+                            .decode(&c, *usz as usize, false)
+                            .map_err(|e| Failure::Red(format!("/{}/{name} Oodle: {e}", f.rel)))?,
+                        None => unsupported!(
+                            "Oodle Kraken (PKZ entry /{}/{name}: the game's own decoder in the Mac host)",
+                            f.rel
+                        ),
+                    },
                     "ZStandard" => cx
                         .zstd
                         .decompress(&c, None, None)
@@ -1443,6 +1588,7 @@ pub fn run(cx: &Ctx<'_>, job: &Special) -> Result<FileResult, Failure> {
         Special::Pdat(j) => (&j.file, crate::pdat::shaders(cx, j)?),
         Special::Rpf(j) => (&j.file, crate::rpf6::shaders(cx, j)?),
         Special::Lspk(j) => (&j.file, crate::lspk::shaders(cx, j)?),
+        Special::Forge(j) => (&j.file, crate::forge::shaders(cx, j)?),
         Special::Ue(_) | Special::Cpk(_) | Special::D3(_) => {
             red!("an Unreal pak or CPK job reached the archive readers") // handled above
         }

@@ -540,6 +540,7 @@ impl Finisher for Fin {
             ],
             ps_locs: BTreeSet::new(),
             log: Vec::new(),
+            final_spv: None,
         }
     }
 }

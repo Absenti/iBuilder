@@ -647,7 +647,13 @@ impl<'a> FbRoot<'a> {
 // ---- items, VNVN records -------------------------------------------------------------------------------------------------------------
 
 /// `read(d, off, stored, size, decode)`: an item's blocks at `off` decoded (stored ones only: an Oodle block is unsupported here)
-pub fn read(src: &dyn Source, off: u64, stored: u64, size: u64) -> Res<Vec<u8>> {
+pub fn read(
+    src: &dyn Source,
+    off: u64,
+    stored: u64,
+    size: u64,
+    oodle: Option<&dyn crate::oodle::OodleDecoder>,
+) -> Res<Vec<u8>> {
     let n = src.len();
     let io = |e: std::io::Error| Failure::Red(format!("OSError: {e}"));
     let (mut o, end) = (off, off + stored);
@@ -672,9 +678,19 @@ pub fn read(src: &dyn Source, off: u64, stored: u64, size: u64) -> Res<Vec<u8>> 
         }
         match codec {
             0 => out.extend_from_slice(&src.read(o + 8, c as usize).map_err(io)?),
-            0x19 => unsupported!(
-                "Oodle Leviathan block in a Frostbite cas file (item at {off:#x}, block at {o:#x}: the game's own decoder in the Mac host)"
-            ),
+            0x19 => match oodle {
+                Some(dec) => {
+                    let uncomp_n = (u32::from_be_bytes([h[0], h[1], h[2], h[3]]) & 0x00ff_ffff) as usize;
+                    let blk = src.read(o + 8, c as usize).map_err(io)?;
+                    let decoded = dec
+                        .decode(&blk, uncomp_n, false)
+                        .map_err(|e| Failure::Red(format!("Frostbite Oodle at {o:#x}: {e}")))?;
+                    out.extend_from_slice(&decoded);
+                }
+                None => unsupported!(
+                    "Oodle Leviathan block in a Frostbite cas file (item at {off:#x}, block at {o:#x}: the game's own decoder in the Mac host)"
+                ),
+            },
             _ => {
                 return Err(value(format!(
                     "block at {o:#x}: codec {codec:#x} is not known"
@@ -844,7 +860,7 @@ fn run(cx: &Ctx<'_>, job: &FbJob) -> Res<FileResult> {
     let mut found: Vec<Shader> = Vec::new();
     for (off, stored, size, name) in &job.entries {
         let label = format!("/{}#{name}", job.file.rel);
-        let b = read(&src, *off, *stored, *size)?;
+        let b = read(&src, *off, *stored, *size, cx.oodle)?;
         let Some((code, ctl)) = nvn_shader(&b)? else {
             cx.print(&format!(
                 "[RED] {label}: a CompiledBytecode resource without a VNVN record; left out"

@@ -21,6 +21,15 @@ pub trait NupReader: Send + Sync {
     fn extract_nup(&self, v: &View<'_>) -> Result<String>;
 }
 
+/// `extract_nsp`: the game's own container -- a `.nsp` (PFS0 of NCAs) or a `.xci` (a HEAD header and a root HFS0) -- into the same layout a `.nup` read leaves
+/// (`extract/ExeFS`, `extract/RomFS.img`, `control.nacp`, `icon.jpg`). The adapter reads `v.cfg`'s `nsp` (the file, whatever its extension: the container is detected, not
+/// taken from the name) and `keys` (a `prod.keys`), `v.docs` for the fallback extraction folder, and logs through `v.log`. Returns the title id as 16 upper-case hex digits.
+///
+/// This is the seam `hc-vfs` plugs into (its `extract::extract_to`), so this crate keeps depending on no stage crate and `hc-vfs` depends on none of the pipeline.
+pub trait NspReader: Send + Sync {
+    fn extract_nsp(&self, v: &View<'_>) -> Result<String>;
+}
+
 // ---- stage 0/1: the profile ----------------------------------------------------------------------------------------------
 
 pub trait ProfileDeriver: Send + Sync {
@@ -40,6 +49,8 @@ pub struct RewriteRequest<'a> {
     pub module: &'a str,
     /// DM_REWRITE_JOBS: threads for the big module's scans; the output is identical for any count
     pub jobs: usize,
+    /// Optional widescreen aspect ratio target (e.g. `"16:10"`, `"19.5:9"`, `"21:9"`).
+    pub target_aspect: Option<&'a str>,
 }
 
 pub trait Rewriter: Send + Sync {
@@ -126,6 +137,23 @@ pub struct ToolOutput {
 }
 pub type ToolFn = Arc<dyn Fn(&[String]) -> ToolOutput + Send + Sync>;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemXlateItem {
+    pub spv: Vec<u8>,
+    pub reader_spv: Option<Vec<u8>>,
+    pub res_json: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemXlateOutput {
+    pub items: BTreeMap<String, MemXlateItem>,
+    pub stderr: String,
+    pub rc: i32,
+}
+
+pub type XlateMemFn = Arc<dyn Fn(&str, &[(&str, &[u8])]) -> Option<MemXlateOutput> + Send + Sync>;
+pub type SpvcMemFn = Arc<dyn Fn(&[u8], &[String]) -> Option<ToolOutput> + Send + Sync>;
+
 /// The tools the shader chain calls (all third-party and staying so: the engine's `dmsh_xlate` over Ryujinx.Graphics.Shader, C#, SPIRV-Cross, C, and for OpenGL games
 /// glslang, C++: `glslangValidator`'s command line, in the app `gameapp_glslang` of `app/c/glslang_cli.cpp`). `glslang: None`: an OpenGL game's GLSL cannot be compiled
 /// (`ibuilder_glvk::tools::NO_GLSLANG` per shader), every other game is unaffected.
@@ -134,6 +162,8 @@ pub struct ShaderTools {
     pub xlate: ToolFn,
     pub spirv_cross: ToolFn,
     pub glslang: Option<ToolFn>,
+    pub xlate_mem: Option<XlateMemFn>,
+    pub spirv_cross_mem: Option<SpvcMemFn>,
 }
 
 impl ShaderTools {
@@ -144,10 +174,23 @@ impl ShaderTools {
             let gate = gate.clone();
             Arc::new(move |argv: &[String]| gate.run(|| f(argv)))
         };
+        let xlate_mem = self.xlate_mem.as_ref().map(|f| {
+            let f = f.clone();
+            let gate = gate.clone();
+            Arc::new(move |jobs: &str, codes: &[(&str, &[u8])]| gate.run(|| f(jobs, codes)))
+                as XlateMemFn
+        });
+        let spirv_cross_mem = self.spirv_cross_mem.as_ref().map(|f| {
+            let f = f.clone();
+            let gate = gate.clone();
+            Arc::new(move |spv: &[u8], argv: &[String]| gate.run(|| f(spv, argv))) as SpvcMemFn
+        });
         ShaderTools {
             xlate: wrap(&self.xlate),
             spirv_cross: wrap(&self.spirv_cross),
             glslang: self.glslang.as_ref().map(wrap),
+            xlate_mem,
+            spirv_cross_mem,
         }
     }
 }
@@ -174,6 +217,27 @@ pub struct SplitRevisions {
     pub legacy: BTreeMap<String, u32>,
 }
 
+/// Callback decoding one Oodle / LZ5 compressed block into `raw_len` bytes.
+pub type OodleDecodeFn =
+    Arc<dyn Fn(&[u8], usize, bool) -> std::result::Result<Vec<u8>, String> + Send + Sync>;
+
+/// An active Oodle decoder session (closed on drop).
+pub trait OodleSession: Send + Sync {
+    fn decode_fn(&self) -> OodleDecodeFn;
+}
+
+/// Provides an Oodle decoder session during stage 3 (in-process on iOS, `dmhost` pool on macOS).
+pub trait OodleProvider: Send + Sync {
+    fn needs_framework(&self) -> bool;
+    fn open(
+        &self,
+        framework_or_flat: &Path,
+        flat_dir: &Path,
+        modules: &str,
+        log: &dyn Log,
+    ) -> Result<Box<dyn OodleSession>>;
+}
+
 pub struct SplitRequest<'a> {
     pub romfs: &'a Path,
     pub main_nso: &'a Path,
@@ -189,6 +253,8 @@ pub struct SplitRequest<'a> {
     pub memo_dir: &'a Path,
     /// every job the split submits goes through the gate
     pub gate: &'a Arc<ShaderMemoryGate>,
+    /// optional Oodle / LZ5 decoder callback when the game's containers use Oodle
+    pub oodle: Option<OodleDecodeFn>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -212,6 +278,8 @@ pub struct BuildRequest<'a> {
     /// the translation cache folder (shared `Documents/shadercache`, or the work folder's `cas`)
     pub cas: &'a Path,
     pub tools: &'a ShaderTools,
+    /// emit AIR (`.metallib`, `.metal` fallback) rather than `.metal` only: stage 3's `shaderpack::air_emit_wanted`, which pack.txt records as its `air_emit` row
+    pub air_emit: bool,
 }
 
 pub struct LiveEntry {
@@ -229,6 +297,9 @@ pub struct LiveRequest<'a> {
     pub chain: &'a str,
     pub tools: &'a ShaderTools,
     pub cas: Option<&'a Path>,
+    /// emit AIR as the library this translation joins was built (its pack.txt `air_emit` row, `shaders::pack_air_emit`), whatever the settings say by now:
+    /// the translation-cache key includes it, so a live translation made otherwise would neither match the pack nor share its cache entries
+    pub air_emit: bool,
 }
 
 #[derive(Default)]
@@ -245,6 +316,10 @@ pub trait ShaderBackend: Send + Sync {
     /// The shader split this build runs, as a short digest ("-" when unknown): a split that finds more shaders is not a chain change, so the
     /// library's chain alone cannot say it is out of date (`split_version`).
     fn split_version(&self) -> String;
+    /// The shader chain this backend builds libraries for (and stamps them with); None: it does not say. Stage 3 stops by name when it is not the host's (`shader_chain`).
+    fn shader_chain(&self) -> Option<String> {
+        None
+    }
     /// The split's per-reader revisions (None: only `split_version` says whether a library is current). With them, a library is split again only when a reader its game needs changed.
     fn split_revisions(&self) -> Option<SplitRevisions> {
         None
@@ -258,6 +333,17 @@ pub trait ShaderBackend: Send + Sync {
         _shader_map: Option<&Path>,
     ) -> Option<String> {
         None
+    }
+    /// Fingerprint of the on-device AIR compiler (`ibuilder_air::COMPILER_FP`), when present.
+    fn air_compiler_fp(&self) -> Option<String> {
+        None
+    }
+    /// Makes the game's RomFS (`romfs`, the config's `romfs`) readable by this backend's readers before stage 3 reads it: a DirectArchive image
+    /// (`DMROMFS2`, its data in the game's container) gets its sidecar opened with the run's keys and registered, so the split, the probe and the
+    /// GL / Vulkan layer read the game's bytes and never the image's hole. `Ok(Some(line))`: done now, `line` for the log; `Ok(None)`: nothing to do;
+    /// `Err`: the image cannot be read (its sidecar missing or refused), by name. Default: nothing to do.
+    fn prepare_romfs(&self, _romfs: &Path, _v: &View<'_>) -> Result<Option<String>> {
+        Ok(None)
     }
     fn split(&self, req: &SplitRequest<'_>, log: &dyn Log) -> Result<SplitResult>;
     /// Translate and write the library image; returns its path (`b-<chain>.img`).
@@ -401,6 +487,8 @@ pub trait LauncherBase: Send + Sync {
 #[derive(Clone)]
 pub struct Adapters {
     pub nup: Option<Arc<dyn NupReader>>,
+    /// `.nsp` / `.xci` (cfg `nsp`); `None`: no container reader in this build
+    pub nsp: Option<Arc<dyn NspReader>>,
     pub profile: Arc<dyn ProfileDeriver>,
     pub rewriter: Arc<dyn Rewriter>,
     pub shaders: Option<Arc<dyn ShaderBackend>>,
@@ -411,6 +499,8 @@ pub struct Adapters {
     pub launcher: Option<Arc<dyn LauncherBase>>,
     /// `gameapp/mods.py`; `None`: no mods support in this build
     pub mods: Option<Arc<dyn ModsHost>>,
+    /// Oodle / LZ5 decoder provider for stage 3 (in-process on iOS, `dmhost` pool on macOS).
+    pub oodle: Option<Arc<dyn OodleProvider>>,
 }
 
 impl Adapters {
@@ -418,6 +508,7 @@ impl Adapters {
     pub fn unwired() -> Adapters {
         Adapters {
             nup: None,
+            nsp: None,
             profile: Arc::new(Unwired("ibuilder-profile")),
             rewriter: Arc::new(Unwired("ibuilder-rewrite")),
             shaders: None,
@@ -427,6 +518,7 @@ impl Adapters {
             boot: None,
             launcher: None,
             mods: None,
+            oodle: None,
         }
     }
 }

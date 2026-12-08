@@ -193,6 +193,9 @@ impl Meter {
 
 #[cfg(test)]
 mod tests {
+    /// The stage hook a `Meter` installs is one per process: two tests that start a meter at once take each other's steps, and the first `finish` (which
+    /// removes the hook) leaves the other deaf. They take turns.
+    static ONE_METER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use super::*;
 
     fn state(max_resident: u64, peak_at_start: u64) -> State {
@@ -239,6 +242,7 @@ mod tests {
     /// what was sampled.
     #[test]
     fn a_step_that_raised_the_footprint_high_water_mark_has_it_as_its_footprint_peak() {
+        let _one_meter = ONE_METER.lock().unwrap_or_else(|e| e.into_inner());
         let seg = state(500, 1200).close(400, 1200, 6, 900);
         assert_eq!(
             seg.peak_footprint, 900,
@@ -290,6 +294,7 @@ mod tests {
     /// The sampler is woken by `finish`: a run is not held up a whole period, and a step's peak is never below what was read at its end.
     #[test]
     fn finish_does_not_wait_for_the_sampling_period() {
+        let _one_meter = ONE_METER.lock().unwrap_or_else(|e| e.into_inner());
         let m = Meter::start();
         std::thread::sleep(Duration::from_millis(5));
         let t = Instant::now();

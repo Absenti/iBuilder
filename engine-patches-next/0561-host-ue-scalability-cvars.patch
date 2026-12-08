@@ -1,0 +1,145 @@
+# host/ue: expose r.ViewDistanceScale, foliage.LODDistanceScale, r.Shadow.DistanceScale, and r.MipMapLODBias via DM_UE_VIEW_DISTANCE / DM_UE_FOLIAGE_DISTANCE / DM_UE_SHADOW_DISTANCE / DM_UE_LOD_BIAS
+
+diff --git a/dm/host/hle_uecvar.c b/dm/host/hle_uecvar.c
+index cffd142..8a2a396 100644
+--- a/dm/host/hle_uecvar.c
++++ b/dm/host/hle_uecvar.c
+@@ -4,6 +4,8 @@
+ #include "hle.h"
+ #include <mach/mach.h>
+ #include <TargetConditionals.h>
++#include <math.h>
++#include <stdlib.h>
+ 
+ static int rd(uint64_t a, void *out, size_t n) { vm_size_t got = 0; return a >= 0x1000 && vm_read_overwrite(mach_task_self(), (vm_address_t)a, n, (vm_address_t)out, &got) == KERN_SUCCESS && got == n; }
+ 
+@@ -18,8 +20,83 @@ uint64_t dm_ue_cvar(const char *name) {
+ // device profile sets it (DRAGON QUEST VII Reimagined: 200 on the Switch, 1000 on Windows) and the streaming manager reads it again whenever it changes. The host raises a smaller
+ // value the game sets to the target, whenever the game sets it back; a larger one, or -1 (no pool size: the engine sizes its pool otherwise), stays. The profile key applies on the
+ // Mac; on iOS only DM_UE_TEXTURE_POOL turns it on (Documents/env.txt), until an iPhone run shows the memory fits. DM_UE_TEXTURE_POOL=0 leaves the game's value
++
++
++typedef struct {
++    const char *env;
++    const char *cvar;
++    int is_float;
++    float lo, hi;
++    int init;
++    float target_f;
++    int32_t target_i;
++    uint64_t off;
++    int nlog;
++} ue_scale_cvar_t;
++
++static void ue_scale_tick(uint8_t *base) {
++    static ue_scale_cvar_t tab[4] = {
++        { "DM_UE_VIEW_DISTANCE",    "r.ViewDistanceScale",      1, 0.2f, 1.0f, -1, 0, 0, 0, 0 },
++        { "DM_UE_FOLIAGE_DISTANCE", "foliage.LODDistanceScale", 1, 0.2f, 1.0f, -1, 0, 0, 0, 0 },
++        { "DM_UE_SHADOW_DISTANCE",  "r.Shadow.DistanceScale",   1, 0.2f, 1.0f, -1, 0, 0, 0, 0 },
++        { "DM_UE_LOD_BIAS",         "r.MipMapLODBias",          0, 1.0f, 4.0f, -1, 0, 0, 0, 0 },
++    };
++    static int any_active = -1;
++    if (any_active == 0) return;
++    if (any_active < 0) {
++        any_active = 0;
++        for (int k = 0; k < 4; k++) {
++            tab[k].init = 0;
++            const char *e = getenv(tab[k].env);
++            if (!e || !*e) continue;
++            char *end = NULL;
++            if (tab[k].is_float) {
++                float v = strtof(e, &end);
++                if (!end || *end != '\0' || !isfinite(v) || v < tab[k].lo || v > tab[k].hi) continue;
++                tab[k].target_f = v;
++            } else {
++                long v = strtol(e, &end, 10);
++                if (!end || *end != '\0' || v < (long)tab[k].lo || v > (long)tab[k].hi) continue;
++                tab[k].target_i = (int32_t)v;
++            }
++            tab[k].off = dm_ue_cvar(tab[k].cvar);
++            if (!tab[k].off) continue;
++            tab[k].init = 1;
++            any_active = 1;
++            if (tab[k].is_float) LOG("main: Unreal %s at main+%#llx, capped at %.2f (%s)", tab[k].cvar, (unsigned long long)tab[k].off, tab[k].target_f, tab[k].env);
++            else LOG("main: Unreal %s at main+%#llx, raised to %d (%s)", tab[k].cvar, (unsigned long long)tab[k].off, tab[k].target_i, tab[k].env);
++        }
++        if (!any_active) return;
++    }
++    if (!base) return;
++    for (int k = 0; k < 4; k++) {
++        if (!tab[k].init) continue;
++        uint64_t val = 0;
++        if (!rd((uint64_t)(uintptr_t)(base + tab[k].off + 0x10), &val, sizeof val) || !val) continue;
++        for (int c = 0; c < 2; c++) {
++            if (tab[k].is_float) {
++                float cur = 0.0f, *p = (float *)(uintptr_t)(val + 4 * (uint64_t)c);
++                if (!rd((uint64_t)(uintptr_t)p, &cur, sizeof cur) || !isfinite(cur) || cur <= tab[k].target_f) continue;
++                dm_guest_write_prepare(p, sizeof *p);
++                uint32_t bits; memcpy(&bits, &tab[k].target_f, 4);
++                __atomic_store_n((uint32_t *)p, bits, __ATOMIC_RELAXED);
++                if (tab[k].nlog < 8) { tab[k].nlog++; LOG("main: Unreal %s (%s thread) %.2f → %.2f (%s)", tab[k].cvar, c ? "render" : "game", cur, tab[k].target_f, tab[k].env); }
++            } else {
++                int32_t cur = 0, *p = (int32_t *)(uintptr_t)(val + 4 * (uint64_t)c);
++                if (!rd((uint64_t)(uintptr_t)p, &cur, sizeof cur) || cur >= tab[k].target_i) continue;
++                dm_guest_write_prepare(p, sizeof *p);
++                __atomic_store_n(p, tab[k].target_i, __ATOMIC_RELAXED);
++                if (tab[k].nlog < 8) { tab[k].nlog++; LOG("main: Unreal %s (%s thread) %d → %d (%s)", tab[k].cvar, c ? "render" : "game", cur, tab[k].target_i, tab[k].env); }
++            }
++        }
++    }
++}
++
+ void dm_ue_cvar_tick(void) {
+     static int state = -1, target, nlog; static uint64_t obj_off; static const char *src;
++    uint8_t *main_base = NULL;
++    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) main_base = g_mod[i].base;
++    ue_scale_tick(main_base);
+     if (!state) return;
+     if (state < 0) {
+         state = 0;
+diff --git a/dm/host/tests/t_uecvar.c b/dm/host/tests/t_uecvar.c
+index 81e14bd..1448efd 100644
+--- a/dm/host/tests/t_uecvar.c
++++ b/dm/host/tests/t_uecvar.c
+@@ -37,9 +37,26 @@ static void check(int which) {
+ 
+ int main(void) {
+     // Each process starts the one-time lookup with fresh state
+-    for (int i = 0; i < 3; i++) {
++    for (int i = 0; i < 4; i++) {
+         pid_t p = fork(); assert(p >= 0);
+-        if (!p) { check(i); _exit(0); }
++        if (!p) {
++            if (i < 3) { check(i); _exit(0); }
++            uint8_t *base = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); assert(base != MAP_FAILED);
++            g_nmod = 1; strcpy(g_mod[0].name, "main"); g_mod[0].base = base; g_mod[0].size = SIZE;
++            cvar("r.ViewDistanceScale", 0x20600);
++            cvar("r.MipMapLODBias", 0x20620);
++            float vd[2] = {1.0f, 0.4f};
++            int32_t lb[2] = {0, 3};
++            *(uintptr_t *)(base + 0x20600 + 0x10) = (uintptr_t)vd;
++            *(uintptr_t *)(base + 0x20620 + 0x10) = (uintptr_t)lb;
++            setenv("DM_UE_VIEW_DISTANCE", "0.6", 1);
++            setenv("DM_UE_LOD_BIAS", "2", 1);
++            dm_ue_cvar_tick();
++            assert(fabsf(vd[0] - 0.6f) < 1e-5f && fabsf(vd[1] - 0.4f) < 1e-5f);
++            assert(lb[0] == 2 && lb[1] == 3);
++            munmap(base, SIZE);
++            _exit(0);
++        }
+         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+     }
+     puts("Unreal console variables: named by the rewriter, the texture pool raised, kept and left as set, a missing variable left alone");
+diff --git a/dm/tools/ue_cvar.py b/dm/tools/ue_cvar.py
+index d3f1b70..6f44c96 100644
+--- a/dm/tools/ue_cvar.py
++++ b/dm/tools/ue_cvar.py
+@@ -12,7 +12,7 @@ import re, struct, sys, os
+ 
+ # The variables the host may write: the engine's frame limit, its present interval (rhi., or nvn. in the Switch RHI of UE 4.18), the texture streaming pool, and a game's own frame-limit
+ # variable a profile names with ue_fps_cvar (SHIN MEGAMI TENSEI V: Vengeance's Project.FrameRateLimit, which its settings apply to t.MaxFPS). A name a profile names must be listed here
+-NAMES = ('t.MaxFPS', 'rhi.SyncInterval', 'nvn.SyncInterval', 'r.Streaming.PoolSize', 'Project.FrameRateLimit')
++NAMES = ('t.MaxFPS', 'rhi.SyncInterval', 'nvn.SyncInterval', 'r.Streaming.PoolSize', 'Project.FrameRateLimit', 'r.ViewDistanceScale', 'foliage.LODDistanceScale', 'r.Shadow.DistanceScale', 'r.MipMapLODBias')
+ RET = 0xD65F03C0
+ 
+ def adrp_page(w, pc):

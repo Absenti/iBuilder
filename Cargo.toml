@@ -23,3 +23,17 @@ panic = "abort"
 
 [profile.bench]
 inherits = "release"
+
+# The app's arithmetic, for the gate only (scripts/gate-release-tests.sh): release semantics -- no overflow checks, so a sum
+# that wraps past 2^64 is silently wrong instead of a panic, the way the shipped app behaves -- without the link-time cost
+# of `lto`/`codegen-units = 1`. A test that only passes because the dev profile panics on overflow fails here. Never used
+# to build what ships.
+[profile.release-check]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = false # smaller target dir: the incremental cache would double it
+
+[profile.test-fast]
+inherits = "dev"
+opt-level = 2

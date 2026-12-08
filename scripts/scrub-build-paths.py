@@ -5,7 +5,7 @@ Compilers write absolute source paths into the code they produce (`__FILE__`, pa
 them away with --remap-path-prefix (scripts/build-ios-ffi.sh), but a static library built earlier by another project (zsign) or the host's object files still carry the path of the machine
 that built them. A binary that is shared (a published IPA) must not tell who built it: every `/Users/<this user>` followed by a path separator (or the end of the string) becomes
 `/Users/xxxx` of the same length (the user name is replaced by as many `x` as it has BYTES), so no offset, size or layout changes. Code signatures are NOT valid afterwards: the caller signs
-again (scripts/build-app.sh does, after this runs; `--changed-list` names the files that were modified).
+again (scripts/package-ipa.sh runs it on the bundle at step 4e, then signs again every Mach-O that `--changed-list` names).
 
 What is touched (review r5 M1, M2):
   * only `/Users/<name>` for the user's name (USER, getpass) and for $HOME when it is itself `/Users/<name>`; a $HOME outside /Users/ (/usr, /var/root, /) is refused with a warning, never
@@ -38,7 +38,7 @@ def candidates():
         if m and len(m.group(1)) >= 1:
             good.add(b)
         else:
-            warn.append(f"scrub-build-paths: {h!r} is not /Users/<name>: not blanked (a short or system path would damage other strings); verify_ipa.sh still looks for it")
+            warn.append(f"scrub-build-paths: {h!r} is not /Users/<name>: not blanked (a short or system path would damage other strings); look for it with strings before publishing")
     return sorted(good, key=len, reverse=True), warn
 
 

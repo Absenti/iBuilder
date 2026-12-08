@@ -1,0 +1,31 @@
+; Dual-source blending: two outputs at Location 0, Index 0 and Index 1 (Metal [[color(0), index(0)]] and
+; [[color(0), index(1)]]). Metal checks the outputs when it specializes the function, hence a spec constant.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %c0 %c1
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %c0 Location 0
+               OpDecorate %c0 Index 0
+               OpDecorate %c1 Location 0
+               OpDecorate %c1 Index 1
+               OpDecorate %k SpecId 0
+       %void = OpTypeVoid
+     %fnvoid = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+    %ptr_out = OpTypePointer Output %v4float
+    %float_0 = OpConstant %float 0
+    %float_1 = OpConstant %float 1
+          %k = OpSpecConstant %float 1
+        %red = OpConstantComposite %v4float %float_1 %float_0 %float_0 %float_1
+       %half = OpConstant %float 0.5
+      %alpha = OpConstantComposite %v4float %half %half %half %half
+         %c0 = OpVariable %ptr_out Output
+         %c1 = OpVariable %ptr_out Output
+       %main = OpFunction %void None %fnvoid
+         %m0 = OpLabel
+               OpStore %c0 %red
+          %a2 = OpVectorTimesScalar %v4float %alpha %k
+               OpStore %c1 %a2
+               OpReturn
+               OpFunctionEnd

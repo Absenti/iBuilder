@@ -1,0 +1,55 @@
+# engine-patches-next only: tests: restore t_ldn check_shell_teardown (from dropped 0567) and t_pso_warm warn-level pressure check under DM_NVN_MEM_PRESSURE=1 (from 0583).
+#
+# WHAT IT CHANGES: dm/host/tests/t_ldn.c (+6 checks in check_shell_teardown), dm/gfx/tests/t_pso_warm.m (+2 checks for g_mp_n[1] under DM_NVN_MEM_PRESSURE=1). Chain identity unchanged.
+#
+diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
+index b7601c2..1674aae 100644
+--- a/dm/gfx/tests/t_pso_warm.m
++++ b/dm/gfx/tests/t_pso_warm.m
+@@ -455,6 +455,14 @@ static void tail_floor_case(void) {
+     warm_tail_floor_begin();
+     EXPECT("DM_PSO_TAIL_FLOOR_MB=2048 sets the tail floor", 2048, (long)(atomic_load(&g_warm_avail_floor) >> 20));
+     EXPECT("a pressure stop is not lifted by the tail", 1, atomic_load(&g_warm_budget_stop));
++    // iOS warning-level pressure (DM_NVN_MEM_PRESSURE=1) stops on g_mp_n[1] and is never lifted by the tail
++    warm_load_begin(); setenv("DM_NVN_MEM_PRESSURE", "1", 1);
++    g_fake_avail = 6000ull << 20; warm_budget_begin(1);
++    atomic_fetch_add(&g_mp_n[1], 1);
++    EXPECT("warn pressure stops the head under DM_NVN_MEM_PRESSURE=1", 1, warm_budget_exceeded());
++    warm_tail_floor_begin();
++    EXPECT("a warn pressure stop is not lifted by the tail", 1, atomic_load(&g_warm_budget_stop));
++    unsetenv("DM_NVN_MEM_PRESSURE");
+     // an unbounded prewarm keeps no floor
+     warm_load_begin(); warm_budget_begin(0); warm_tail_floor_begin();
+     EXPECT("unbounded prewarm: no tail floor", 0, (long)atomic_load(&g_warm_avail_floor));
+diff --git a/dm/host/tests/t_ldn.c b/dm/host/tests/t_ldn.c
+index f849488..ef72a93 100644
+--- a/dm/host/tests/t_ldn.c
++++ b/dm/host/tests/t_ldn.c
+@@ -471,6 +471,19 @@ static void check_nacp_lcid(void) {
+     unsetenv("DM_CONTROL_NACP");
+ }
+ 
++static void check_shell_teardown(void) {
++    init_loopback_ctx(&g_ldn, 0, 0x7f000001u);
++    CHECK(h_ldn_Init() == RES_OK && h_ldn_OpenAp() == RES_OK && h_ldn_State() == LDN_AP, "teardown: the global access point opens (loopback)");
++    dm_ldn_teardown();
++    CHECK(h_ldn_State() == LDN_NONE, "teardown: dm_ldn_teardown closes the access point (state none)");
++    CHECK(h_ldn_Init() == RES_OK && h_ldn_State() == LDN_INIT, "teardown: the next game's Initialize works");
++    CHECK(h_ldn_OpenSta() == RES_OK && h_ldn_State() == LDN_STA, "teardown: the station opens after it");
++    dm_ldn_teardown();
++    CHECK(h_ldn_State() == LDN_NONE, "teardown: dm_ldn_teardown closes the station too");
++    dm_ldn_teardown();
++    CHECK(h_ldn_State() == LDN_NONE, "teardown: a second teardown with nothing open is harmless");
++}
++
+ int main(void) {
+     check_profile_lcid();
+     check_offline_hooks();
+@@ -478,6 +491,7 @@ int main(void) {
+     check_pktinfo_send();
+     check_nacp_lcid();
+     check_loopback_room();
++    check_shell_teardown();
+     printf("t_ldn: %d checks, %d failed\n", checks, fails);
+     return fails != 0;
+ }

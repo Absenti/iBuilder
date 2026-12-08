@@ -1,0 +1,50 @@
+; A push-constant block next to a uniform buffer at binding 1 and nothing at binding 0 (ANGLE's fragment shaders). In
+; direct mode buffers sit at [[buffer(binding)]], so the push constants (which follow the resources) must not land on
+; buffer 1 as well: Metal refuses the pipeline ("buffer argument ... has invalid location (<1,1>)").
+; Metal checks the locations when it specializes the function, hence a spec constant. color0 = (ubo.a + pc.b + pc.c) * k.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %c0
+               OpExecutionMode %main OriginUpperLeft
+               OpName %ubo "_"
+               OpDecorate %c0 Location 0
+               OpDecorate %k SpecId 0
+               OpMemberDecorate %U 0 Offset 0
+               OpDecorate %U Block
+               OpDecorate %ubo DescriptorSet 0
+               OpDecorate %ubo Binding 1
+               OpMemberDecorate %PC 0 Offset 0
+               OpMemberDecorate %PC 1 Offset 16
+               OpDecorate %PC Block
+       %void = OpTypeVoid
+     %fnvoid = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+       %uint = OpTypeInt 32 0
+          %U = OpTypeStruct %v4float
+      %ptr_U = OpTypePointer Uniform %U
+    %ptr_Uv4 = OpTypePointer Uniform %v4float
+         %PC = OpTypeStruct %v4float %v4float
+     %ptr_PC = OpTypePointer PushConstant %PC
+   %ptr_PCv4 = OpTypePointer PushConstant %v4float
+    %ptr_out = OpTypePointer Output %v4float
+     %uint_0 = OpConstant %uint 0
+          %k = OpSpecConstant %float 1
+     %uint_1 = OpConstant %uint 1
+        %ubo = OpVariable %ptr_U Uniform
+         %pc = OpVariable %ptr_PC PushConstant
+         %c0 = OpVariable %ptr_out Output
+       %main = OpFunction %void None %fnvoid
+         %m0 = OpLabel
+         %pa = OpAccessChain %ptr_Uv4 %ubo %uint_0
+          %a = OpLoad %v4float %pa
+         %pb = OpAccessChain %ptr_PCv4 %pc %uint_0
+          %b = OpLoad %v4float %pb
+         %pc1 = OpAccessChain %ptr_PCv4 %pc %uint_1
+          %c = OpLoad %v4float %pc1
+         %ab = OpFAdd %v4float %a %b
+         %abc = OpFAdd %v4float %ab %c
+          %s = OpVectorTimesScalar %v4float %abc %k
+               OpStore %c0 %s
+               OpReturn
+               OpFunctionEnd

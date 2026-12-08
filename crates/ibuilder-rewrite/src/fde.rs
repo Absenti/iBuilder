@@ -67,7 +67,15 @@ fn read_enc(img: &[u8], o: i64, enc: u8, ehs: i64) -> Result<(i64, i64), String>
             let (v, end) = uleb(img, ou)?;
             (v as i64, (end - ou) as i64)
         }
+        0x2 => (
+            u16::from_le_bytes(bytes_at(img, ou, 2)?.try_into().unwrap()) as i64,
+            2,
+        ),
         0x3 => (u32_at(img, ou)?, 4),
+        0xA => (
+            i16::from_le_bytes(bytes_at(img, ou, 2)?.try_into().unwrap()) as i64,
+            2,
+        ),
         0xB => (i32_at(img, ou)?, 4),
         0x0 | 0x4 => (u64_at(img, ou)?, 8),
         0xC => (i64_at(img, ou)?, 8),
@@ -96,25 +104,120 @@ fn uleb(img: &[u8], mut o: usize) -> Result<(u64, usize), String> {
     }
 }
 
-/// [(function start, FDE offset)] from the eh_frame_hdr binary search table; empty when the module has no valid
-/// eh_frame_hdr
+/// (FDE pointer encoding, LSDA encoding, augmented with a personality) of a CIE
+type CieInfo = (u8, Option<u8>, bool);
+
+/// `nso_code._cie_encodings`: (FDE pointer encoding, LSDA encoding or None, augmented with a personality) of the CIE at `cie`
+fn cie_encodings(img: &[u8], cie: i64, ehs: i64) -> Result<CieInfo, String> {
+    let mut p = pos(cie)?.checked_add(8).ok_or_else(short)?;
+    let ver = u8_at(img, p)?;
+    p += 1;
+    let z = img
+        .get(p..)
+        .ok_or_else(short)?
+        .iter()
+        .position(|&c| c == 0)
+        .ok_or("no NUL in augmentation")?;
+    let aug = &img[p..p + z];
+    p += aug.len() + 1;
+    if ver >= 4 {
+        p += 2; // address size and segment selector size
+    }
+    p = uleb(img, p)?.1; // code alignment
+    while u8_at(img, p)? & 0x80 != 0 {
+        p += 1; // data alignment (sleb)
+    }
+    p += 1;
+    p = if ver == 1 { p + 1 } else { uleb(img, p)?.1 }; // return address register
+    let (mut enc, mut lenc) = (0u8, None);
+    if aug.first() == Some(&b'z') {
+        p = uleb(img, p)?.1;
+        for &ch in &aug[1..] {
+            match ch {
+                b'R' => {
+                    enc = u8_at(img, p)?;
+                    p += 1;
+                }
+                b'P' => {
+                    let pe = u8_at(img, p)?;
+                    p += 1;
+                    p = p
+                        .checked_add(read_enc(img, p as i64, pe, ehs)?.1 as usize)
+                        .ok_or_else(short)?;
+                }
+                b'L' => {
+                    lenc = Some(u8_at(img, p)?);
+                    p += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok((enc, lenc, aug.first() == Some(&b'z') && aug.contains(&b'P')))
+}
+
+/// `nso_code._frame_entries`: [(function start, FDE offset)] from the CIE and FDE records of `.eh_frame` at `o`, up to
+/// its zero terminator
+fn frame_entries(img: &[u8], mut o: i64, ehs: i64) -> Result<Vec<(i64, i64)>, String> {
+    let mut cies: BTreeMap<i64, u8> = BTreeMap::new();
+    let mut out = Vec::new();
+    let entry_has_code = img.iter().take(4).any(|&b| b != 0);
+    let len = img.len() as i64;
+    while o + 8 <= len {
+        let (length, cid) = (u32_at(img, pos(o)?)?, u32_at(img, pos(o + 4)?)?);
+        let end = o + 4 + length;
+        if length < 4 || length == 0xFFFFFFFF || end > len {
+            break;
+        }
+        if cid == 0 {
+            let e = cie_encodings(img, o, ehs)?.0;
+            cies.insert(o, e);
+        } else if let Some(&enc) = cies.get(&(o + 4 - cid))
+            && enc != 0xFF
+        {
+            let field = o + 8;
+            let (pc, size) = read_enc(img, field, enc, ehs)?;
+            let (span, _) = read_enc(img, field + size, enc & 0xF, ehs)?;
+            // A discarded FDE can resolve to the field itself, to an unused module entry, or to an empty range.
+            if span > 0 && 0 <= pc && pc < len && pc != field && (pc != 0 || entry_has_code) {
+                out.push((pc, o));
+            }
+        }
+        o = end;
+    }
+    Ok(out)
+}
+
+/// [(function start, FDE offset)] from the eh_frame_hdr binary search table, or from the raw `.eh_frame` records when
+/// the header omits the table or (devkitA64) MOD0 points both of its fields at `.eh_frame`; empty when the module has
+/// no valid eh_frame_hdr
 pub fn fde_table(img: &[u8]) -> Result<Vec<(i64, i64)>, String> {
     let (ehs, ehe) = eh_frame_hdr(img)?;
-    if ehe - ehs < 12 {
+    if ehs == ehe && ehs != u32_at(img, 4)? {
+        // devkitA64 points both MOD0 fields directly at .eh_frame
+        return frame_entries(img, ehs, ehs);
+    }
+    if ehe - ehs < 4 || u8_at(img, pos(ehs)?)? != 1 {
         return Ok(vec![]);
     }
     let hdr = bytes_at(img, pos(ehs)?, 4)?;
-    if hdr[0] != 1 || hdr[3] == 0xFF || hdr[3] == 0 {
-        return Ok(vec![]);
-    }
     let (penc, cenc, tenc) = (hdr[1], hdr[2], hdr[3]);
     let mut o = ehs + 4;
-    let (_, s) = read_enc(img, o, penc, ehs)?;
-    o += s;
+    if cenc == 0xFF || tenc == 0xFF || tenc == 0 {
+        // the search table may be omitted while the .eh_frame pointer is still present
+        if penc == 0xFF {
+            return Ok(vec![]);
+        }
+        return frame_entries(img, read_enc(img, o, penc, ehs)?.0, ehs);
+    }
+    if penc != 0xFF {
+        let (_, s) = read_enc(img, o, penc, ehs)?;
+        o += s;
+    }
     let (n, s) = read_enc(img, o, cenc, ehs)?;
     o += s;
-    // an entry is two encoded values of at least 4 bytes each: a count the rest of the image cannot hold is a damaged table (and never a reservation of that many entries)
-    let room = img.len().saturating_sub(pos(o)?) / 8;
+    // an entry is two encoded values of at least 2 bytes each: a count the rest of the image cannot hold is a damaged table (and never a reservation of that many entries)
+    let room = img.len().saturating_sub(pos(o)?) / 4;
     if n > 0 && n as u64 > room as u64 {
         return Err(format!(
             "the FDE table claims {n} entries, more than the {room} the image holds after {o:#x}"
@@ -139,42 +242,7 @@ pub fn fde_ranges(img: &[u8]) -> Result<Vec<(i64, i64)>, String> {
         if let Some(e) = cies.get(&cie) {
             return Ok(*e);
         }
-        let mut p = pos(cie)?.checked_add(8).ok_or_else(short)?;
-        let ver = u8_at(img, p)?;
-        p += 1;
-        let z = img
-            .get(p..)
-            .ok_or_else(short)?
-            .iter()
-            .position(|&c| c == 0)
-            .ok_or("no NUL in augmentation")?;
-        let aug = &img[p..p + z];
-        p += aug.len() + 1;
-        p = uleb(img, p)?.1; // code alignment
-        while u8_at(img, p)? & 0x80 != 0 {
-            p += 1; // data alignment (sleb)
-        }
-        p += 1;
-        p = if ver == 1 { p + 1 } else { uleb(img, p)?.1 }; // return address register
-        let mut enc = 0u8;
-        if aug.first() == Some(&b'z') {
-            p = uleb(img, p)?.1;
-            for &ch in &aug[1..] {
-                match ch {
-                    b'R' => {
-                        enc = u8_at(img, p)?;
-                        p += 1;
-                    }
-                    b'P' => {
-                        let pe = u8_at(img, p)?;
-                        p += 1;
-                        p += read_enc(img, p as i64, pe, ehs)?.1 as usize;
-                    }
-                    b'L' => p += 1,
-                    _ => {}
-                }
-            }
-        }
+        let enc = cie_encodings(img, cie, ehs)?.0;
         cies.insert(cie, enc);
         Ok(enc)
     };
@@ -194,8 +262,6 @@ pub fn fde_ranges(img: &[u8]) -> Result<Vec<(i64, i64)>, String> {
 /// as (pad, (call start, call end)) rows sorted by pad, a pad's ranges in the order the tables list them (the Python's
 /// dict of lists, flat: 24 bytes a row)
 pub type LandingPads = Vec<(i64, (i64, i64))>;
-/// (FDE pointer encoding, LSDA encoding, augmented with a personality) of a CIE
-type CieInfo = (u8, Option<u8>, bool);
 /// (landing pad, (call start, call end)) of one LSDA
 type PadRows = Vec<(i64, (i64, i64))>;
 
@@ -212,48 +278,7 @@ pub fn landing_pads(img: &[u8]) -> Result<LandingPads, String> {
         if let Some(e) = cies.get(&c) {
             return Ok(*e);
         }
-        let mut p = pos(c)?.checked_add(8).ok_or_else(short)?;
-        let ver = u8_at(img, p)?;
-        p += 1;
-        let z = img
-            .get(p..)
-            .ok_or_else(short)?
-            .iter()
-            .position(|&c| c == 0)
-            .ok_or("no NUL in augmentation")?;
-        let aug = &img[p..p + z];
-        p += aug.len() + 1;
-        p = uleb(img, p)?.1;
-        while u8_at(img, p)? & 0x80 != 0 {
-            p += 1;
-        }
-        p += 1;
-        p = if ver == 1 { p + 1 } else { uleb(img, p)?.1 };
-        let (mut enc, mut lenc) = (0u8, None);
-        if aug.first() == Some(&b'z') {
-            p = uleb(img, p)?.1;
-            for &ch in &aug[1..] {
-                match ch {
-                    b'R' => {
-                        enc = u8_at(img, p)?;
-                        p += 1;
-                    }
-                    b'P' => {
-                        let pe = u8_at(img, p)?;
-                        p += 1;
-                        p = p
-                            .checked_add(read_enc(img, p as i64, pe, ehs)?.1 as usize)
-                            .ok_or_else(short)?;
-                    }
-                    b'L' => {
-                        lenc = Some(u8_at(img, p)?);
-                        p += 1;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let e = (enc, lenc, aug.first() == Some(&b'z') && aug.contains(&b'P'));
+        let e = cie_encodings(img, c, ehs)?;
         cies.insert(c, e);
         Ok(e)
     };

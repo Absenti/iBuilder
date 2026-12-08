@@ -928,15 +928,29 @@ pub fn cpk_jobs(
     Ok((jobs, taken))
 }
 
-/// `cpk_shaders(path, rel, entries, found)`: each entry decoded (CRILAYLA or stored) and scanned like a loose file; one that does not decode is named and left out
-pub fn cpk_shaders(cx: &Ctx<'_>, job: &CpkJob) -> Res<Vec<Shader>> {
+/// What a CPK job found: the shaders, the legacy Unity pass-input covers, the indices of the entries whose Unity files need a borrowed type tree, and the type trees its bundles carry
+pub struct CpkFound {
+    pub shaders: Vec<Shader>,
+    pub covers: std::collections::BTreeSet<(String, String)>,
+    pub deferred: Vec<usize>,
+    pub trees: crate::unity::Trees,
+}
+
+/// `cpk_shaders(path, rel, entries, found, trees)`: each entry decoded (CRILAYLA or stored) and scanned like a loose file, a Unity bundle or serialized file read for its shaders
+/// (ca4ffed4: Unity games keep their asset bundles in CPKs); one that does not decode is named and left out; a Unity file without a type tree waits for the second pass
+pub fn cpk_shaders(cx: &Ctx<'_>, job: &CpkJob) -> Res<CpkFound> {
     let src = job
         .file
         .loc
         .open()
         .map_err(|e| Failure::Red(format!("OSError: {e}")))?;
-    let mut out = Vec::new();
-    for e in &job.entries {
+    let mut found = CpkFound {
+        shaders: Vec::new(),
+        covers: Default::default(),
+        deferred: Vec::new(),
+        trees: crate::unity::Trees::new(),
+    };
+    for (i, e) in job.entries.iter().enumerate() {
         let d = match read(&job.path, &src, e) {
             Ok(d) => d,
             Err(x) if x.skips_entry() => {
@@ -948,16 +962,43 @@ pub fn cpk_shaders(cx: &Ctx<'_>, job: &CpkJob) -> Res<Vec<Shader>> {
             }
             Err(x) => return Err(Failure::Red(x.text())),
         };
-        scan_blob(
+        let wh = format!("/{}/{}", job.file.rel, e.name);
+        let ufs_payload = crate::unity::bundle_payload(&d);
+        let bundle = ufs_payload.is_some();
+        let unity_asset = bundle
+            || (d.get(8..11) == Some(&[0, 0, 0][..])
+                && crate::unity::is_serialized(crate::bytes::sl(&d, 0, 48), d.len() as u64));
+        if cx.common.is_none() || !unity_asset {
+            scan_blob(cx, &d, &wh, &mut found.shaders, 0, None)?;
+            continue;
+        }
+        let mut member = Vec::new();
+        let mut t = if cx.borrowed.is_empty() {
+            std::mem::take(&mut found.trees)
+        } else {
+            cx.borrowed.clone()
+        };
+        let r = crate::scan::unity_shaders(
             cx,
-            &d,
-            &format!("/{}/{}", job.file.rel, e.name),
-            &mut out,
-            0,
-            None,
-        )?;
+            &crate::source::MemSource(ufs_payload.unwrap_or(&d)),
+            bundle,
+            &wh,
+            &mut member,
+            &mut t,
+        );
+        if cx.borrowed.is_empty() {
+            found.trees = t;
+        }
+        match r {
+            Ok(p) => {
+                found.covers.extend(p);
+                found.shaders.extend(member);
+            }
+            Err(Failure::NoTree(_)) => found.deferred.push(i),
+            Err(e) => return Err(e),
+        }
     }
-    Ok(out)
+    Ok(found)
 }
 
 // ---- Diablo III packages -------------------------------------------------------------------------------------------------------------

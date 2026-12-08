@@ -1,0 +1,228 @@
+# engine-patches-next only: 5-tap RCAS present sharpening in present.metal (DM_PRESENT_SHARP=0..1, compatible with MetalFX); test t_present_rcas.
+
+diff --git a/dm/gfx/msl/present.metal b/dm/gfx/msl/present.metal
+index 2adef02..27e7ff2 100644
+--- a/dm/gfx/msl/present.metal
++++ b/dm/gfx/msl/present.metal
+@@ -10,7 +10,7 @@ using namespace metal;
+ struct V { float4 p [[position]]; float2 uv; };
+ vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = uv; return o; }
+ // 16 floats (nvn_mtl.m present_uniforms): the crop's rectangle and its clamped edges in texture coordinates; BT.2446's terms for the peak L_HDR in nits (mtld3d hdr_uniforms:
+-// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); x: the paper white W in nits, which both HDR routes divide by, then spare
++// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); pq.x: paper white W in nits, pq.y: RCAS sharpening strength 0..1 (DM_PRESENT_SHARP), pq.zw spare
+ struct Crop { float4 rect; float4 edge; float4 itm; float4 pq; };
+ // Minification: texels per pixel the filter widens to at most (smaller pictures alias a little again). A radius-1 tent
+ // spans at most 2 * 3 = 6 texels an axis (3 bilinear fetches, 9 in 2D; at most 4 in 2D up to 2:1).
+@@ -55,11 +55,32 @@ static float4 sample_row(texture2d<float> t, sampler s, float3 px, float3 wx, fl
+ // the crop (edge: its first and last texel centres in uv). Output alpha is forced to 1.0: Switch scan-out ignores swapchain
+ // alpha, and a non-opaque CAMetalLayer (DM_MAC_COMPOSITED / mirrored fullscreen) composites against the window backing.
+ // Every route samples through it, so the HDR routes filter the window's stored values (sRGB or PQ codes) as fs does
++// 5-tap Robust Contrast-Adaptive Sharpening (MIT, FSR1 RCAS formulation) when DM_PRESENT_SHARP > 0
++static float rcas_luma(float3 c) { return 0.5f * c.g + 0.25f * (c.r + c.b); }
++static float3 rcas_sample(texture2d<float> t, sampler s, float2 uv, float2 inv_size, float4 edge, float sharp) {
++    float3 e = t.sample(s, clamp(uv, edge.xy, edge.zw)).rgb;
++    float3 b = t.sample(s, clamp(uv + float2(0.0f, -inv_size.y), edge.xy, edge.zw)).rgb;
++    float3 d = t.sample(s, clamp(uv + float2(-inv_size.x, 0.0f), edge.xy, edge.zw)).rgb;
++    float3 f = t.sample(s, clamp(uv + float2(inv_size.x, 0.0f), edge.xy, edge.zw)).rgb;
++    float3 h = t.sample(s, clamp(uv + float2(0.0f, inv_size.y), edge.xy, edge.zw)).rgb;
++    float lb = rcas_luma(b), ld = rcas_luma(d), le = rcas_luma(e), lf = rcas_luma(f), lh = rcas_luma(h);
++    float minL = min(le, min(min(lb, ld), min(lf, lh)));
++    float maxL = max(le, max(max(lb, ld), max(lf, lh)));
++    float hitMin = -minL / max(4.0f * maxL, 1e-5f);
++    float hitMax = -(1.0f - maxL) / max(4.0f * (1.0f - minL), 1e-5f);
++    float w = clamp(max(hitMin, hitMax), -0.1875f, 0.0f) * saturate(sharp);
++    float3 out = (e + w * (b + d + f + h)) / (1.0f + 4.0f * w);
++    return max(out, 0.0f);
++}
++
+ static float4 src_sample(V in, texture2d<float> t, sampler s, constant Crop& c) {
+     float2 uv = in.uv * c.rect.zw + c.rect.xy;
+     float2 size = float2(t.get_width(), t.get_height());
+     float2 step = abs(float2(dfdx(uv.x), dfdy(uv.y))) * size;   // texels per pixel: uv is linear over the triangle, so the derivatives are exact
+-    if (step.x < 1.001 && step.y < 1.001) return float4(t.sample(s, clamp(uv, c.edge.xy, c.edge.zw)).rgb, 1.0);
++    if (step.x < 1.001 && step.y < 1.001) {
++        if (c.pq.y > 1e-4f) return float4(rcas_sample(t, s, uv, 1.0f / size, c.edge, c.pq.y), 1.0f);
++        return float4(t.sample(s, clamp(uv, c.edge.xy, c.edge.zw)).rgb, 1.0);
++    }
+     float2 inv_size = 1.0 / size, p = uv * size;
+     float2 lo = min(c.edge.xy, c.edge.zw) * size, hi = max(c.edge.xy, c.edge.zw) * size;   // first and last texel centres of the crop, texel units
+     float3 px, wx, py, wy;
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index c5254cf..04c72c0 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -32202,8 +32202,40 @@ static double hdr_itm_lhdr(void) {
+     if (!(h > 0)) { pthread_mutex_lock(&g_hdr_mu); h = hdr_headroom_locked(now_ns()); pthread_mutex_unlock(&g_hdr_mu); }
+     return fmin(HDR_ITM_MAX, fmax(h, 1.0) * MTL_HDR_PAPER_WHITE);
+ }
++static _Atomic int g_present_sharp_milli = -1;
++static void present_sharp_set_test(float v) {
++    if (!(v >= 0.0f)) v = 0.0f;
++    if (v > 1.0f) v = 1.0f;
++    atomic_store_explicit(&g_present_sharp_milli, (int)(v * 1000.0f + 0.5f), memory_order_release);
++}
++static int present_sharp_milli_val(void) {
++    int m = atomic_load_explicit(&g_present_sharp_milli, memory_order_acquire);
++    if (m < 0) {
++        const char *e = getenv("DM_PRESENT_SHARP");
++        float v = e && *e ? strtof(e, NULL) : 0.0f;
++        if (!(v >= 0.0f)) v = 0.0f;
++        if (v > 1.0f) v = 1.0f;
++        m = (int)(v * 1000.0f + 0.5f);
++        int expected = -1;
++        if (atomic_compare_exchange_strong_explicit(&g_present_sharp_milli, &expected, m, memory_order_acq_rel, memory_order_acquire)) {
++            if (m > 0) MLOG("present RCAS sharpening enabled (DM_PRESENT_SHARP=%.2f)", m / 1000.0f);
++        } else {
++            m = expected;
++        }
++    }
++    return m;
++}
++static float present_sharp_val(void) { return present_sharp_milli_val() / 1000.0f; }
++void mtl_present_sharp_milli_set(int milli) {
++    if (milli < 0) milli = 0;
++    if (milli > 1000) milli = 1000;
++    atomic_store_explicit(&g_present_sharp_milli, milli, memory_order_release);
++}
++int mtl_present_sharp_milli_get(void) { return present_sharp_milli_val(); }
++void mtl_present_sharp_set(float v) { present_sharp_set_test(v); }
++float mtl_present_sharp_get(void) { return present_sharp_val(); }
+ // The present pass's 16 constants (present.metal Crop): the crop rectangle of tex and its edges clamped to texel centres (r: x, y, w, h), flipped for the lower-left origin; for
+-// ROUTE_ITM the BT.2446 terms of L_HDR (mtld3d hdr_uniforms: L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); the paper white
++// ROUTE_ITM the BT.2446 terms of L_HDR (mtld3d hdr_uniforms: L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); the paper white; pq.y = RCAS sharp (0..1)
+ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, const NSUInteger r[4], int flipped, int route) {
+     NSUInteger tw = tex.width, th = tex.height, cx = r[0], cy = r[1], cw = r[2], ch = r[3];
+     memset(u, 0, sizeof(float) * PRESENT_UNIFORMS);
+@@ -32220,6 +32252,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
+         u[8] = (float)l; u[9] = (float)p; u[10] = (float)log2(p); u[11] = (float)(1 / (p - 1));
+     }
+     u[12] = MTL_HDR_PAPER_WHITE;
++    u[13] = present_sharp_val();
+ }
+ // The layer the present wants (front_layer_hdr): HDR with DM_HDR=1 or 2 on a screen with EDR headroom, one layer for both HDR routes
+ static int hdr_layer_want(void) { return !hdr_mode() || !hdr_capable() ? HDR_LAYER_SDR : HDR_LAYER_HDR; }
+@@ -32778,11 +32811,11 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
+     // The picture fills dst unflipped: MetalFX may write dst itself, as the pass would only copy its output 1:1 (fx_encode). Not on another route: MetalFX scales the window's
+     // own (perceptual) values, which the route's pass then decodes, from a scaler output of half floats (an 8-bit one would band the PQ values)
+     MTLPixelFormat fx_pf = route == ROUTE_COPY ? dst.pixelFormat : MTLPixelFormatRGBA16Float;
+-    id<MTLTexture> tex = present_raw_src(src), up = fx ? fx_encode(fx, cb, tex, r, vp, fx_pf, fx == &g_fx_present, direct_ok && full && !flipped && route == ROUTE_COPY ? dst : nil, &wrote) : nil;
++    id<MTLTexture> tex = present_raw_src(src), up = fx ? fx_encode(fx, cb, tex, r, vp, fx_pf, fx == &g_fx_present, direct_ok && full && !flipped && route == ROUTE_COPY && present_sharp_val() <= 1e-4f ? dst : nil, &wrote) : nil;
+     if (wrote) return PRESENT_METALFX;
+     if (up && fx == &g_fx_present) { static int once; if (!once++)
+         MLOG("present upscaling: the present pass draws MetalFX's output into the drawable: %s (drawable %lux%lu format %lu usage %#lx, picture %lux%lu)",
+-             !direct_ok ? "DM_FX_DIRECT=0" : route != ROUTE_COPY ? "the HDR route converts it" : !full ? "the picture does not fill it" : flipped ? "the lower-left origin flips it" : "the scaler cannot write it",
++             !direct_ok ? "DM_FX_DIRECT=0" : present_sharp_val() > 1e-4f ? "DM_PRESENT_SHARP sharpens it" : route != ROUTE_COPY ? "the HDR route converts it" : !full ? "the picture does not fill it" : flipped ? "the lower-left origin flips it" : "the scaler cannot write it",
+              (unsigned long)dst.width, (unsigned long)dst.height, (unsigned long)dst.pixelFormat, (unsigned long)dst.usage, (unsigned long)up.width, (unsigned long)up.height); }
+     if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
+     MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index 23499b5..fae6643 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -570,6 +570,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     dm_frame_wg_teardown();
+     g_pso_skip_safe_m = -1; atomic_store(&g_nw_unsafe_waits, 0);
+     atomic_store_explicit(&g_nw_budget_milli, -1, memory_order_release);
++    atomic_store_explicit(&g_present_sharp_milli, -1, memory_order_release);
+     g_present_link_env = 0;
+     atomic_store(&g_fstep_fine, 0);
+     g_link_applied = 0; g_link_vrr_was = 0; g_link_gvrr_was = 0; g_link_hz_was = 0; g_link_waited = 0;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 1bdc3fb..2e34754 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -115,6 +115,12 @@ t_pso_skip_safe: t_pso_skip_safe.m $(MTL_T_DEP)
+ .PHONY: check_t_pso_skip_safe
+ check_t_pso_skip_safe: t_pso_skip_safe
+ 	MTL_DEBUG_LAYER=1 ./t_pso_skip_safe && DM_PSO_SKIP_SAFE=0 MTL_DEBUG_LAYER=1 ./t_pso_skip_safe off
++# engine-patches-next/0555: RCAS present sharpening (DM_PRESENT_SHARP)
++t_present_rcas: t_present_rcas.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_present_rcas.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_present_rcas
++check_t_present_rcas: t_present_rcas
++	MTL_DEBUG_LAYER=1 ./t_present_rcas
+ t_gfx_suspend: t_gfx_suspend.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_gfx_suspend.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
+ t_mtl_init: t_mtl_init.m $(MTL_T_DEP)
+diff --git a/dm/gfx/tests/t_present_rcas.m b/dm/gfx/tests/t_present_rcas.m
+new file mode 100644
+index 0000000..d52518f
+--- /dev/null
++++ b/dm/gfx/tests/t_present_rcas.m
+@@ -0,0 +1,76 @@
++// engine-patches-next/0555: RCAS 5-tap sharpening in present.metal (DM_PRESENT_SHARP=0..1).
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, ...) do { checks++; if (!(c)) { failed++; printf("  FAIL (line %d): ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
++
++enum { TW = 32, TH = 18 };
++static void render_sharp(id<MTLTexture> src, float sharp, uint8_t out_rgba[TW * TH * 4]) {
++    present_sharp_set_test(sharp);
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:TW height:TH mipmapped:NO];
++    d.storageMode = MTLStorageModePrivate;
++    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++    id<MTLTexture> out = [g_dev newTextureWithDescriptor:d];
++    int kind = present_offscreen_wait(src, NULL, out);
++    CHECK(kind != PRESENT_FAILED, "present_offscreen_wait succeeded (sharp=%.2f)", sharp);
++    id<MTLBuffer> rb = [g_dev newBufferWithLength:TW * TH * 4 options:MTLResourceStorageModeShared];
++    id<MTLCommandBuffer> cb = [g_q commandBuffer];
++    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++    [bl copyFromTexture:out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(TW, TH, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:TW * 4 destinationBytesPerImage:TW * TH * 4];
++    [bl endEncoding];
++    [cb commit];
++    [cb waitUntilCompleted];
++    memcpy(out_rgba, rb.contents, TW * TH * 4);
++}
++
++int main(void) { @autoreleasepool {
++    mtl_init();
++    // 32x18 (exact 16:9): top-left flat gray (128), vertical edge at x=15..16 (64 -> 192)
++    uint8_t px[TW * TH * 4];
++    for (int y = 0; y < TH; y++) {
++        for (int x = 0; x < TW; x++) {
++            uint8_t v = (y < 6 && x < 6) ? 128 : (x < 16 ? 64 : 192);
++            size_t i = (size_t)(y * TW + x) * 4;
++            px[i + 0] = v; px[i + 1] = v; px[i + 2] = v; px[i + 3] = 255;
++        }
++    }
++    MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:TW height:TH mipmapped:NO];
++    sd.storageMode = MTLStorageModeShared;
++    sd.usage = MTLTextureUsageShaderRead;
++    id<MTLTexture> src = [g_dev newTextureWithDescriptor:sd];
++    [src replaceRegion:MTLRegionMake2D(0, 0, TW, TH) mipmapLevel:0 withBytes:px bytesPerRow:TW * 4];
++    res_add(src); res_commit();
++
++    uint8_t out0[TW * TH * 4], out5[TW * TH * 4], out1[TW * TH * 4];
++    render_sharp(src, 0.0f, out0);
++    render_sharp(src, 0.5f, out5);
++    render_sharp(src, 1.0f, out1);
++
++    // Flat region (2, 2) must remain unchanged across all strengths
++    size_t flat_i = (2 * TW + 2) * 4;
++    CHECK(out0[flat_i] == 128 && out5[flat_i] == 128 && out1[flat_i] == 128,
++          "flat region unchanged (0=%u 0.5=%u 1.0=%u)", out0[flat_i], out5[flat_i], out1[flat_i]);
++    // Edge bright side (x=16, y=10) and dark side (x=15, y=10)
++    size_t bright_i = (10 * TW + 16) * 4;
++    size_t dark_i = (10 * TW + 15) * 4;
++    CHECK(out0[bright_i] == 192 && out0[dark_i] == 64, "sharp=0 preserves edge (%u/%u)", out0[dark_i], out0[bright_i]);
++    CHECK(out1[bright_i] > out0[bright_i] && out1[dark_i] < out0[dark_i],
++          "sharp=1.0 increases edge contrast (dark %u->%u, bright %u->%u)",
++          out0[dark_i], out1[dark_i], out0[bright_i], out1[bright_i]);
++    CHECK(out5[bright_i] >= out0[bright_i] && out5[bright_i] <= out1[bright_i],
++          "sharp=0.5 is monotonic between 0 and 1.0 (%u <= %u <= %u)", out0[bright_i], out5[bright_i], out1[bright_i]);
++    mtl_present_sharp_set(0.35f);
++    CHECK(fabsf(mtl_present_sharp_get() - 0.35f) < 0.002f, "mtl_present_sharp_set/get round-trips 0.35");
++    mtl_present_sharp_milli_set(750);
++    CHECK(mtl_present_sharp_milli_get() == 750, "mtl_present_sharp_milli_set/get round-trips 750");
++    mtl_present_sharp_milli_set(-50);
++    CHECK(mtl_present_sharp_milli_get() == 0, "mtl_present_sharp_milli_set clamps negative to 0");
++    mtl_present_sharp_milli_set(2500);
++    CHECK(mtl_present_sharp_milli_get() == 1000, "mtl_present_sharp_milli_set clamps >1000 to 1000");
++    printf("t_present_rcas: %d checks, %d failed\n", checks, failed);
++    return failed ? 1 : 0;
++} }

@@ -1,0 +1,50 @@
+# engine-patches-next only: host/lan: the LAN room is the running game's title ID (the runtime profile's), not the generic host's DM_GAME_ID of zeros (ours, from the release review).
+#
+# Upstream: none (iBuilderNX; a Mac game host is built per game, its DM_GAME_ID is right). Follows 0566 (lan_discovery.m).
+#
+# WHY: the iOS app runs every game on one generic host, built against a synthetic game_profile.h whose DM_GAME_ID is 0000000000000000. 0566's ensure_instance
+# took that as the title: every game advertised and browsed for the room "0000000000000000", so two iPhones in different games saw each other as peers.
+# The runtime profile (DM_PROFILE, hle_profile.c title_id) names the game that runs.
+#
+# WHAT IT CHANGES: dm/host/lan_discovery.m (ensure_instance): dm_profile()->id when it is set and not zeros, else DM_GAME_ID; an all-zero title is no title
+# (the session then only asks for access, as the Mac launcher does). hle_profile.h is included with game_profile.h: every host build links hle_profile.c,
+# the Mac launcher (no game_profile.h) is unchanged. Default: on. Chain identity unchanged (no shader-chain file is touched).
+#
+diff --git a/dm/host/lan_discovery.m b/dm/host/lan_discovery.m
+index f26be935..47efce2d 100644
+--- a/dm/host/lan_discovery.m
++++ b/dm/host/lan_discovery.m
+@@ -8,6 +8,7 @@
+ #include "dm_lan_peers.h"
+ #if __has_include("game_profile.h")
+ #include "game_profile.h"   // the game host has a profile (DM_GAME_ID); the separate Mac launcher does not
++#include "hle_profile.h"    // and links hle_profile.c: the runtime profile's title ID (ensure_instance)
+ #endif
+ #include <stdio.h>
+ #include <arpa/inet.h>
+@@ -170,16 +171,22 @@ static void republish(void) {
+     }
+ }
+ 
+-// The instance name and TXT: a random ID for this process, and the title ID the host was built for (DM_GAME_ID, the
+-// base game's, which the app's DMTitleID repeats; a bare dmhost on the Mac has no bundle). Peers of another game, or
+-// another protocol version, are not this room. The Mac launcher has no profile: it only asks for access.
++// The instance name and TXT: a random ID for this process, and the title ID of the game that runs: the runtime profile's
++// (dm_profile()->id, which DM_PROFILE sets; a generic host built for every game, as the iOS app's, is compiled with
++// DM_GAME_ID 0000000000000000 and would otherwise put every game in one room, or none), else the one the host was built
++// for (DM_GAME_ID, the base game's, which the app's DMTitleID repeats; a bare dmhost on the Mac has no bundle). An ID of
++// zeros is no title. Peers of another game, or another protocol version, are not this room. The Mac launcher has no
++// profile: it only asks for access.
+ static void ensure_instance(void) {
+     if (g_instance[0]) return;
+     snprintf(g_id, sizeof g_id, "%08x%08x", arc4random(), arc4random());
+     snprintf(g_instance, sizeof g_instance, "nxnative-%s", g_id);
+ #ifdef DM_GAME_ID
+     snprintf(g_title, sizeof g_title, "%s", DM_GAME_ID);
++    const char *pid = dm_profile()->id;
++    if (pid[0] && strspn(pid, "0") != strlen(pid)) snprintf(g_title, sizeof g_title, "%s", pid);
+ #endif
++    if (strspn(g_title, "0") == strlen(g_title)) g_title[0] = 0;
+     if (strlen(g_title) != 16 || strspn(g_title, "0123456789abcdefABCDEF") != 16) g_title[0] = 0;
+     for (char *p = g_title; *p; p++) if (*p >= 'a' && *p <= 'f') *p -= 'a' - 'A';
+ }

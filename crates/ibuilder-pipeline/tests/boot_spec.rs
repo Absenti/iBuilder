@@ -12,7 +12,9 @@ use ibuilder_pipeline::ctx::Ctx;
 use ibuilder_pipeline::env::{Env, ProcessEnv};
 use ibuilder_pipeline::log::MemLog;
 use ibuilder_pipeline::mock::{MockShaders, mock_tools};
-use ibuilder_pipeline::sys::boot::{DlopenBoot, set_game_layer};
+use ibuilder_pipeline::sys::boot::{
+    DlopenBoot, boot_refused_reload, game_in_process, host_spent, host_torn_down, set_game_layer,
+};
 use ibuilder_pipeline::testutil::{TempDir, write};
 use std::process::Command;
 use std::sync::Arc;
@@ -31,6 +33,8 @@ static char g_prof_at_layer[512];
 void dm_front_set_layer(void *l) { g_layer = l; const char *p = getenv("DM_PROFILE"); snprintf(g_prof_at_layer, sizeof g_prof_at_layer, "%s", p ? p : "(unset)"); }
 void nvn_live_set(live_handler_t h) { g_handler = h; }
 void nvn_live_ready(void) { __atomic_fetch_add(&g_ready, 1, __ATOMIC_SEQ_CST); }
+/* local multiplayer's discovery (0566): stopped once the boot is over */
+void dm_lan_discovery_stop(void) { printf("[dm] lan discovery stopped\n"); fflush(stdout); }
 int dm_host_probe_boot(const char *patched, const char *modules, const char *profile) {
     printf("[dm] >>> nnMain patched=%s modules=%s profile=%s\n", patched, modules, profile);
     printf("[dm] env PROBE_MODE=%s DM_PROFILE=%s DM_ROMFS=%s DM_SAVE=%s\n", getenv("PROBE_MODE"), getenv("DM_PROFILE"), getenv("DM_ROMFS"), getenv("DM_SAVE"));
@@ -97,6 +101,7 @@ fn dlopen_boot_runs_the_guest_in_this_process() {
     );
     write(docs.join("gameapp.running"), "marker");
 
+    let probe_mode_before = std::env::var("PROBE_MODE").ok();
     let env = Arc::new(ProcessEnv::new());
     let log = MemLog::new();
     let chain_log = MemLog::new();
@@ -139,12 +144,19 @@ fn dlopen_boot_runs_the_guest_in_this_process() {
     ] {
         assert!(c.contains(want), "chain log lacks {want:?}:\n{c}");
     }
+    // the entry point returned an error (7): the marker the next launch judges the engine host by does not read as a clean end (G-1.13)
+    let marker = std::fs::read_to_string(docs.join("engine/boot.marker")).unwrap();
+    assert!(
+        marker.trim_end().ends_with("ended=returned-error"),
+        "{marker}"
+    );
     // the guest's fd 1/2 went to Documents/gameapp.guest.log, not the console
     let guest = std::fs::read_to_string(docs.join("gameapp.guest.log")).unwrap();
     assert!(
         guest.contains("==== guest output, pid ")
             && guest.contains("[dm] >>> nnMain patched=")
-            && guest.trim_end().ends_with("[dm] graceful exit done"),
+            && guest.contains("[dm] graceful exit done")
+            && guest.trim_end().ends_with("[dm] lan discovery stopped"),
         "{guest}"
     );
     // what the host read from the environment
@@ -214,7 +226,29 @@ fn dlopen_boot_runs_the_guest_in_this_process() {
             .iter()
             .any(|l| l.contains("sending SIGTERM"))
     );
-    // the real process environment was touched only by the commit
-    assert_eq!(std::env::var("PROBE_MODE").as_deref(), Ok("boot"));
+    // G-1.14: the entry point returned, so the host is spent in this process (dyld keeps its image and its state): no game runs any more (the shader preparation and the OTA
+    // store are not blocked), the boot's variables are back to what they were, local multiplayer's discovery was stopped (above), and it is not the player's quit
+    assert!(host_spent() && !game_in_process() && !host_torn_down());
+    assert_eq!(std::env::var("PROBE_MODE").ok(), probe_mode_before);
+    assert!(
+        c.contains("the host's boot is over in this process (its entry point returned)"),
+        "{c}"
+    );
+    // a second boot in this process is refused, and the app is told to close and reopen it
+    write(docs.join("gameapp.running"), "marker");
+    assert!(std::env::var_os("DM_BOOT_SPEC_REFUSED").is_none());
+    env.set("DM_BOOT_SPEC_REFUSED", "1"); // a variable the refused boot's chain commits to the process
+    assert_ne!(boot_only(&mut ctx), 0);
+    assert!(boot_refused_reload());
+    assert!(
+        chain_log
+            .lines()
+            .iter()
+            .any(|l| l.contains("stage 5 boot REFUSED") && l.contains("spent")),
+        "{:?}",
+        chain_log.lines()
+    );
+    // the refused boot's own variables are put back too
+    assert!(std::env::var_os("DM_BOOT_SPEC_REFUSED").is_none());
     env.remove("DM_SAVE");
 }

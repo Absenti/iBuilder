@@ -544,8 +544,8 @@ fn the_boot_sequence_sets_it_after_env_txt_and_the_shader_pack() {
         "{:?}",
         fx.log.lines()
     );
-    // the boot also applies the settings' Profile: Ocarina of Time starts at Memory saver, which turns the background pass off (settings::PRESET_MEMORY_VALUES)
-    assert_eq!(fx.env.get("DM_PSO_PREPARE_TAIL").as_deref(), Some("0"));
+    // the boot also applies the settings' Profile: Ocarina of Time starts at Memory saver, whose background pass is the gentle one of `prewarm=low` (settings::PRESET_MEMORY_VALUES)
+    assert_eq!(fx.env.get("DM_PSO_PREPARE_TAIL").as_deref(), Some("1"));
     let fx = build(Some(
         "DM_PSO_PREPARE_PERCENT=100\nDM_PSO_PREPARE_THREADS=12\n",
     ));

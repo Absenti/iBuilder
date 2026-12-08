@@ -24,27 +24,42 @@ pub struct Obs {
     pub why: &'static str,
 }
 
+/// `called_by` of a rule (`nso_match.Image.locate_rule`): a short, ambiguous function found through the direct call at `call` (function-relative) in the one
+/// function of `size` bytes with one of the `fingerprints`; the callee must then have the rule's own size and one of its fingerprints.
+#[derive(Debug, Clone, Copy)]
+pub struct CalledBy {
+    pub size: usize,
+    pub fingerprints: &'static [&'static str],
+    pub call: i64,
+}
+
 /// One function of a function-matched rule: its size, the fingerprints of the builds it is known on and the cuts
-/// relative to its start (`delta` in `Cut::off`).
+/// relative to its start (`delta` in `Cut::off`); found directly or through `called_by`, and checked by `check(module, start)` (the name and the
+/// source digest of the Python function, ported in `matching::CHECKS`) before its cuts.
 #[derive(Debug, Clone, Copy)]
 pub struct FnRule {
     pub size: usize,
     pub fingerprints: &'static [&'static str],
     pub cuts: &'static [Cut],
+    pub called_by: Option<CalledBy>,
+    pub check: Option<(&'static str, &'static str)>,
 }
 
-/// A rule of `nso_match`: one function (`multi == false`, `functions.len() == 1`) or several that must change together.
+/// A rule of `nso_match`: one function (`multi == false`, `functions.len() == 1`) or several that must change together. `alias_only`: its cuts exist only to
+/// fit an iPhone's small alias region (fixups ALIAS_CUT rows, which the Mac loader undoes under a Switch-sized alias region).
 #[derive(Debug, Clone, Copy)]
 pub struct Rule {
     pub name: &'static str,
     pub multi: bool,
     pub functions: &'static [FnRule],
+    pub alias_only: bool,
 }
 
 /// A rule of MATCH_FRAME_STEP / MATCH_STUBS (`nso_match.locate_stub`): the data around its stub function (`stubs_games`
 /// has the function, at the rule's position in its module's list). Fingerprinted: the one function of `size` bytes with one
-/// of the `fingerprints`, and `others`, more functions `(label, size, fingerprints)` found the same way. Anchored (`calls`
-/// is set, size and fingerprints are empty): the one function that calls that imported symbol, checked by the port's `find`.
+/// of the `fingerprints` (directly, or through `called_by`), and `others`, more functions `(label, size, fingerprints)` found the same way. Anchored (`calls`
+/// is set, size and fingerprints are empty): the one function that calls that imported symbol, checked by the port's `find`; its `others` are then the
+/// labels (size 0, no fingerprints) of the functions that `find` locates itself, all or nothing.
 #[derive(Debug, Clone, Copy)]
 pub struct MatchRule {
     pub name: &'static str,
@@ -54,6 +69,7 @@ pub struct MatchRule {
     pub others: &'static [(&'static str, usize, &'static [&'static str])],
     /// MATCH_STUBS: `fps_required`, native engine frame targets stay off unless the stub sets `ctx.fps_ready`
     pub fps_required: bool,
+    pub called_by: Option<CalledBy>,
 }
 
 /// the profile whose patch file registers FRAME_STEP for this build ID
@@ -79,6 +95,24 @@ pub fn match_frame_step_rules(profile: &str, module: &str) -> &'static [MatchRul
         .find(|(p, m, _)| *p == profile && *m == module)
         .map(|(_, _, r)| *r)
         .unwrap_or(&[])
+}
+
+/// ALIAS_CUTS of a build ID: the offsets of its CUTS that exist only to fit an iPhone's small alias region (empty: none)
+pub fn alias_cuts_for(build_id: &str) -> &'static [i64] {
+    tables::ALIAS_CUTS
+        .iter()
+        .find(|(b, _)| *b == build_id)
+        .map(|(_, o)| *o)
+        .unwrap_or(&[])
+}
+
+/// SDK-wide and engine-wide MATCH_STUBS (sdk_patches.py / engine_patches.py, `SDK_MATCH_STUBS` of `patch_nso.py`) of a module name, in file order: (file, rules)
+pub fn shared_match_stub_rules(module: &str) -> Vec<(&'static str, &'static [MatchRule])> {
+    tables::MATCH_STUBS
+        .iter()
+        .filter(|(p, m, _)| (*p == "sdk_patches.py" || *p == "engine_patches.py") && *m == module)
+        .map(|(p, _, r)| (*p, *r))
+        .collect()
 }
 
 /// MATCH_STUBS rules of a game profile's module, in the file's order (empty: none)

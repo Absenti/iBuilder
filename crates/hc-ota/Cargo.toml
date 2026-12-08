@@ -1,0 +1,32 @@
+[package]
+name = "hc-ota"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Packs OTA signés Ed25519: profils de jeu (IBOTA001) et moteur hôte (IBHOST02: clé de l'éditeur portée par le pack, éditeurs de confiance choisis par l'utilisateur, emplacements A/B, historique, retour arrière). Vérification hors-ligne, installation atomique."
+
+[dependencies]
+# le CRC-32 IEEE, la même somme que `zlib.crc32` et que le CRC de `seed.ibseed`
+hc-core = { path = "../hc-core" }
+sha2 = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Ed25519 pur Rust, sans `unsafe` dans ce crate (voir `src/ed25519.rs`);
+# `verify_strict` refuse les points d'ordre faible et la malléabilité.
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+
+[[bin]]
+name = "hc-ota-pack"
+path = "src/bin/hc-ota-pack.rs"
+
+[[bin]]
+name = "hc-ota-verify"
+path = "src/bin/hc-ota-verify.rs"
+
+[[bin]]
+name = "hc-ota-host"
+path = "src/bin/hc-ota-host.rs"
+
+[dev-dependencies]
+# the end-to-end host test signs the real host dylib in place, ad hoc (a stand-in for the app's zsign signer)
+ibuilder-sign = { path = "../ibuilder-sign" }

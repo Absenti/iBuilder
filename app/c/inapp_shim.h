@@ -45,10 +45,21 @@ extern "C" {
  *
  * Returns 0 on success, non-zero on failure.
  */
+#define NXPOCKET_SIGN_CANCELLED 2
+
+/* Optional cancellation probe: return non-zero to abort hashing/signing promptly. */
+typedef int (*nxpocket_cancel_fn)(void *user);
+
 int nxpocket_zsign_sign(const char *p12Path, const char *passphrase,
                         const char *provisionPath, const char *entitlementsPath,
                         const char *frameworkPath, const char *executableName, const char *identifier,
                         char *error, int errorLength);
+
+int nxpocket_zsign_sign_cancellable(const char *p12Path, const char *passphrase,
+                                    const char *provisionPath, const char *entitlementsPath,
+                                    const char *frameworkPath, const char *executableName, const char *identifier,
+                                    nxpocket_cancel_fn isCancelled, void *cancelUser,
+                                    char *error, int errorLength);
 
 /* Signs one framework binary in place with the app's own certificate, handed in as bytes rather than as files: the
  * .p12 and its password never have to be materialised on disk. The device path reads iPorterNX's Keychain item
@@ -70,6 +81,13 @@ int nxpocket_zsign_sign_memory(const unsigned char *p12, int p12Length, const ch
                                const unsigned char *entitlements, int entitlementsLength,
                                const char *frameworkPath, const char *executableName, const char *identifier,
                                char *error, int errorLength);
+
+int nxpocket_zsign_sign_memory_cancellable(const unsigned char *p12, int p12Length, const char *passphrase,
+                                           const unsigned char *provision, int provisionLength,
+                                           const unsigned char *entitlements, int entitlementsLength,
+                                           const char *frameworkPath, const char *executableName, const char *identifier,
+                                           nxpocket_cancel_fn isCancelled, void *cancelUser,
+                                           char *error, int errorLength);
 
 /* The certificate inside a .p12, read the way the signer will read it when it signs: OpenSSL, with its legacy
  * provider loaded as zsign does. iOS's own SecPKCS12Import refused a SideStore export that zsign signs with
@@ -109,6 +127,10 @@ int nxpocket_p12_certificate(const unsigned char *p12, int p12Length, const char
  */
 int nxpocket_sign_adhoc(const char *frameworkPath, const char *executableName, const char *identifier,
                         char *error, int errorLength);
+
+int nxpocket_sign_adhoc_cancellable(const char *frameworkPath, const char *executableName, const char *identifier,
+                                    nxpocket_cancel_fn isCancelled, void *cancelUser,
+                                    char *error, int errorLength);
 
 #ifdef __cplusplus
 }

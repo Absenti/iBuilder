@@ -263,8 +263,16 @@ pub fn capture_input(src: &str) -> Result<String, String> {
 }
 
 // ------------------------------------------------------------------------------------------ the chain's steps over a geometry kernel
-/// `uniform_tests(select_guards(bit0_mask(precise(check_msl(text)))))` and `pool_arrays` (the chain's own functions)
+/// `sparse_storage_inline(dmsh_metalwa.apply(uniform_tests(select_guards(bit0_mask(precise(check_msl(text))))))[0], 'gs')` (nxnative 34a7b06, fed17fe7) and `pool_arrays`
+/// (the chain's own functions)
 fn selected(text: &str) -> Result<String, PostError> {
+    let e = selected_reader(text)?;
+    let f = crate::post::metalwa_step(&e)?;
+    Ok(crate::steps::sparse_storage_inline(&f, "gs").into_owned())
+}
+
+/// the same without the Metal compiler workarounds: the geometry reader's (`_bgv`) chain, which nxnative 34a7b06 left as it was
+fn selected_reader(text: &str) -> Result<String, PostError> {
     let a = crate::steps::check_msl(text)?;
     let b = crate::steps::precise(&a);
     let c = crate::bit0::bit0_mask(&b);
@@ -505,7 +513,7 @@ pub fn finish_gs(
                 Ok(t) => t,
                 Err(e) => return Err(Finished::fail("geometry reader failed", e)),
             };
-            let sel = match selected(&text) {
+            let sel = match selected_reader(&text) {
                 Ok(s) => s,
                 Err(PostError::Unported(w)) => {
                     return Err(Finished::unported(format!(

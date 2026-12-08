@@ -7,7 +7,9 @@
 //! SHIPPED engine's `patch_nso.py` (revision and stamp digest in the `#! shipped-engine` header) on every fixture. Every
 //! case is a parity case: the Rust output must equal the shipped Python's, file for file and stdout, or, where the
 //! shipped Python stops (an `error` row: `jump table N: the index reaches 0xffffffffffffffff`, the jump solver's refusal
-//! of a 32-bit guard on a 64-bit index), the Rust must stop with the same message.
+//! of a 32-bit guard on a 64-bit index), the Rust must stop with the same message. The `main` cases (the per-game stub
+//! builds) have the NEXT engine as their oracle (rows `next`, `#! next-engine` header): the one `src/tables.rs` is
+//! generated from, whose per-game patch files and `main`-only output (MAIN_RX_END, the shared MATCH_STUBS) the rewriter follows.
 
 use ibuilder_rewrite::{Options, rewrite};
 use ibuilder_testkit::sha256_hex;
@@ -18,6 +20,8 @@ use std::path::{Path, PathBuf};
 #[derive(Default)]
 struct Case {
     module: String,
+    /// "shipped" or "next": the engine whose Python the rows are of
+    oracle: String,
     /// {file kind: sha256} of the shipped Python's output; or {"error": its message}
     rows: BTreeMap<String, String>,
 }
@@ -25,6 +29,8 @@ struct Case {
 struct Manifest {
     /// (source revision, sha256 of the engine's stamp.txt)
     shipped: (String, String),
+    /// the same of the next engine (the oracle of the `main` cases)
+    next: Option<(String, String)>,
     cases: BTreeMap<String, Case>,
 }
 
@@ -35,11 +41,13 @@ fn dir() -> PathBuf {
 fn manifest() -> Manifest {
     let text = fs::read_to_string(dir().join("manifest.tsv")).unwrap();
     let mut shipped = None;
+    let mut next = None;
     let mut cases: BTreeMap<String, Case> = BTreeMap::new();
     for l in text.lines().filter(|l| !l.is_empty()) {
         let c: Vec<&str> = l.split('\t').collect();
         match c[0] {
             "#! shipped-engine" => shipped = Some((c[1].to_string(), c[2].to_string())),
+            "#! next-engine" => next = Some((c[1].to_string(), c[2].to_string())),
             s if s.starts_with('#') => {}
             _ => {
                 assert_eq!(
@@ -47,12 +55,14 @@ fn manifest() -> Manifest {
                     5,
                     "{l}: want case, module, file, sha256 or message, oracle"
                 );
+                let want = if c[1] == "main" { "next" } else { "shipped" };
                 assert_eq!(
-                    c[4], "shipped",
-                    "{l}: the only oracle is the shipped engine"
+                    c[4], want,
+                    "{l}: the oracle of a `main` case is the next engine, of the others the shipped one"
                 );
                 let e = cases.entry(c[0].to_string()).or_default();
                 e.module = c[1].to_string();
+                e.oracle = c[4].to_string();
                 e.rows.insert(c[2].to_string(), c[3].to_string());
             }
         }
@@ -65,6 +75,7 @@ fn manifest() -> Manifest {
     }
     Manifest {
         shipped: shipped.expect("manifest.tsv has no `#! shipped-engine` header"),
+        next,
         cases,
     }
 }
@@ -139,10 +150,17 @@ fn synthetic_modules_match_the_python_oracle() {
     let (mut rewrites, mut stops) = (0, 0);
     for (case, c) in &m.cases {
         let got = rust_output(case, &c.module);
+        let engine = if c.oracle == "next" {
+            m.next
+                .as_ref()
+                .expect("manifest.tsv has `next` rows and no `#! next-engine` header")
+        } else {
+            &m.shipped
+        };
         assert_eq!(
             &got, &c.rows,
-            "{case}: the Rust differs from the shipped Python oracle (engine {})",
-            m.shipped.0
+            "{case}: the Rust differs from the {} Python oracle (engine {})",
+            c.oracle, engine.0
         );
         if c.rows.contains_key("error") {
             stops += 1;
@@ -151,9 +169,10 @@ fn synthetic_modules_match_the_python_oracle() {
         }
     }
     eprintln!(
-        "{} synthetic cases identical to the shipped Python oracle (engine {}): {rewrites} rewritten file for file, {stops} stopped with its message",
+        "{} synthetic cases identical to the Python oracle (shipped engine {}, next engine {} for `main`): {rewrites} rewritten file for file, {stops} stopped with its message",
         rewrites + stops,
-        m.shipped.0
+        m.shipped.0,
+        m.next.as_ref().map_or("-", |n| n.0.as_str())
     );
 }
 

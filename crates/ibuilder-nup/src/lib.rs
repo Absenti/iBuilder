@@ -25,12 +25,16 @@
 
 #![deny(unsafe_code)]
 
+pub mod dlc;
 mod error;
 pub mod extract;
 mod icon;
+pub mod image_data;
 mod io;
 mod nup;
 pub mod romfs;
+pub mod romfs_nca;
+pub mod romfs_src;
 mod scan;
 mod sys;
 mod zstd;

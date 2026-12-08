@@ -1,0 +1,583 @@
+diff --git a/dm/games/0400A3A01EE4C000/patches.py b/dm/games/0400A3A01EE4C000/patches.py
+index 656ecf8..1f2100c 100644
+--- a/dm/games/0400A3A01EE4C000/patches.py
++++ b/dm/games/0400A3A01EE4C000/patches.py
+@@ -25,7 +25,7 @@ def render_scale(ctx):
+         0x34000231,                       # cbz w17,keep            unset
+         0x52a7f010,                       # mov w16,#0x3f800000     1.0
+         0x6b10023f,                       # cmp w17,w16
+-        0x540001c2,                       # b.hs keep               1.0 or over: the game's own index
++        0x54000202,                       # b.hs keep               1.0 or over: the game's own index
+         0x1e270230,                       # fmov s16,w17
+         0x1e302a10,                       # fadd s16,s16,s16        2 x scale
+         0x1e2e1011,                       # fmov s17,#1.0
+@@ -33,6 +33,8 @@ def render_scale(ctx):
+         0x1e27d011,                       # fmov s17,#30.0
+         0x1e310a10,                       # fmul s16,s16,s17        x 30
+         0x1e200211,                       # fcvtns w17,s16          to the nearest step
++        0x7100023f,                       # cmp w17,#0
++        0x1a91b3f1,                       # csel w17,wzr,w17,lt     clamp < 0.5 scales (0.33 / 0.4) to 0 instead of wrapping unsigned lo to 30
+         0x528003d0,                       # mov w16,#30
+         0x6b10023f,                       # cmp w17,w16
+         0x1a903231,                       # csel w17,w17,w16,lo     at most 30 (1920x1080)
+diff --git a/dm/gfx/nvn/nvn_gfx_exp.h b/dm/gfx/nvn/nvn_gfx_exp.h
+index 2b9c0be..a2fb636 100644
+--- a/dm/gfx/nvn/nvn_gfx_exp.h
++++ b/dm/gfx/nvn/nvn_gfx_exp.h
+@@ -11,6 +11,13 @@ enum {
+     NVN_FEAT_CUBEMAP   = 1u << 4,
+     NVN_FEAT_TRILINEAR = 1u << 5,
+     NVN_FEAT_ANISO     = 1u << 6,
++    NVN_FEAT_3D        = 1u << 7,
++};
++
++enum {
++    RT_EXP_SHADOW = 1u << 0,
++    RT_EXP_CUBE   = 1u << 1,
++    RT_EXP_BLOOM  = 1u << 2,
+ };
+ 
+ static inline size_t nvn_gfx_features_format(uint32_t mask, char *buf, size_t cap) {
+@@ -23,6 +30,7 @@ static inline size_t nvn_gfx_features_format(uint32_t mask, char *buf, size_t ca
+         { NVN_FEAT_CUBEMAP,   "cubemap" },
+         { NVN_FEAT_TRILINEAR, "trilinear" },
+         { NVN_FEAT_ANISO,     "aniso" },
++        { NVN_FEAT_3D,        "3d" },
+     };
+     size_t pos = 0;
+     buf[0] = '\0';
+@@ -48,6 +56,7 @@ static inline uint32_t nvn_gfx_features_parse(const char *s) {
+         { NVN_FEAT_CUBEMAP,   "cubemap" },
+         { NVN_FEAT_TRILINEAR, "trilinear" },
+         { NVN_FEAT_ANISO,     "aniso" },
++        { NVN_FEAT_3D,        "3d" },
+     };
+     uint32_t mask = 0u;
+     const char *p = s;
+@@ -83,25 +92,61 @@ static inline int nvn_shadow_frame_skip(uint64_t frame, int rate) {
+     return rate >= 2 && (frame % (uint64_t)rate) != 0ull;
+ }
+ 
++static inline void nvn_bloom_max_dims(float render_scale, uint32_t *mw, uint32_t *mh) {
++    if (render_scale > 0.0f && render_scale <= 0.55f) {
++        if (mw) *mw = 320u;
++        if (mh) *mh = 180u;
++    } else {
++        if (mw) *mw = 512u;
++        if (mh) *mh = 288u;
++    }
++}
++
+ typedef struct {
+     uint32_t width;
+     uint32_t height;
++    uint32_t max_w;
++    uint32_t max_h;
+     int n_color;
+     int has_depth;
+     int is_hdr_float;
++    int is_2d_single_sample;
+     int vis_counting;
+     int rast_discard;
+     int has_sw_or_img;
+ } nvn_skip_bloom_desc;
+ 
+-// Skip low-resolution single-target HDR float bloom/glow/DOF passes (>= 32x18 and <= 640x360)
+-// while protecting 1x1/8x8 auto-exposure targets, depth passes, MRTs, and SSBO/image writes.
++// Skip low-resolution single-target 2D non-MSAA HDR float bloom/glow passes
++// while protecting square LUTs, small auto-exposure mip tails (< 64x36),
++// scaled main 3D scene passes (via max_w/max_h), depth passes, MRTs, and SSBO/image writes.
+ static inline int nvn_should_skip_bloom_draw(const nvn_skip_bloom_desc *d) {
+-    if (!d || d->n_color != 1 || d->has_depth || !d->is_hdr_float) return 0;
++    if (!d || d->n_color != 1 || d->has_depth || !d->is_hdr_float || !d->is_2d_single_sample) return 0;
+     if (d->vis_counting || d->rast_discard || d->has_sw_or_img) return 0;
+-    return d->width >= 32u && d->height >= 18u && d->width <= 640u && d->height <= 360u;
++    if (d->width == d->height) return 0;
++    uint32_t mw = d->max_w ? d->max_w : 512u;
++    uint32_t mh = d->max_h ? d->max_h : 288u;
++    return d->width >= 64u && d->height >= 36u && d->width <= mw && d->height <= mh;
+ }
+ 
+ static inline int nvn_should_skip_cubemap_draw(int is_cube_target, int has_color, int vis_counting, int rast_discard, int has_sw_or_img) {
+     return is_cube_target && has_color && !vis_counting && !rast_discard && !has_sw_or_img;
+ }
++
++typedef struct {
++    uint64_t serials[16];
++    uint8_t pos;
++} nvn_serial_ring;
++
++static inline int nvn_serial_ring_has(const nvn_serial_ring *r, uint64_t serial) {
++    if (!r || !serial) return 0;
++    for (size_t i = 0; i < sizeof r->serials / sizeof r->serials[0]; i++) {
++        if (r->serials[i] == serial) return 1;
++    }
++    return 0;
++}
++
++static inline void nvn_serial_ring_add(nvn_serial_ring *r, uint64_t serial) {
++    if (!r || !serial || nvn_serial_ring_has(r, serial)) return;
++    r->serials[r->pos] = serial;
++    r->pos = (uint8_t)((r->pos + 1u) % (sizeof r->serials / sizeof r->serials[0]));
++}
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index b5d262e..6dd4225 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -9952,6 +9952,7 @@ int mtl_tex_release(tex_t *t) {
+ // ---------- Render passes: SetRenderTargets opens a new pass; clears before the first command in the pass are folded into the load action ----------
+ static struct {
+     p_set_rt rt; int has_rt;
++    uint8_t rt_exp_mask;
+     uint8_t clear_c[8]; MTLClearColor cc[8]; uint64_t clear_c_bar[8];   // clear_c_bar[i]: g_fb_bar + 1 when OP_CLEAR_COLOR ran (0 = unset -> current g_fb_bar)
+     uint8_t clear_d, clear_s; double cd; uint32_t cs;
+     p_scissor sc; int has_sc;
+@@ -13789,12 +13790,10 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
+ static __attribute__((noinline, cold)) void gfx_feat_note_slow(uint32_t bit) {
+     os_unfair_lock_lock(&g_gfx_feat_lock);
+     NSString *path = gfx_features_path();
+-    if (!g_gfx_feat_loaded) {
++    if (!g_gfx_feat_loaded && path) {
+         g_gfx_feat_loaded = 1;
+-        if (path) {
+-            NSString *existing = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+-            if (existing) atomic_fetch_or_explicit(&g_gfx_feat_mask, nvn_gfx_features_parse(existing.UTF8String), memory_order_relaxed);
+-        }
++        NSString *existing = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
++        if (existing) atomic_fetch_or_explicit(&g_gfx_feat_mask, nvn_gfx_features_parse(existing.UTF8String), memory_order_relaxed);
+     }
+     uint32_t prev = atomic_fetch_or_explicit(&g_gfx_feat_mask, bit, memory_order_relaxed);
+     if ((prev & bit) == 0 && path) {
+@@ -13824,6 +13823,9 @@ static inline void gfx_feat_note(uint32_t bit) {
+ static int g_aniso_floor = -1;
+ static int g_aniso_cap = -1;
+ static int g_no_trilinear = -1;
++static float g_lod_bias_extra = -1.0f;
++static float g_exp_render_scale = -1.0f;
++static nvn_serial_ring g_shadow_init_ring, g_cube_init_ring;
+ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
+     if (sid == SAMP_POOL_ZERO) return samp_pool_zero();
+     if (g_spool_n && sid >= g_spool_n) { if (!g_stat_samp_oob++) MLOG("sampler ID %d outside the pool (capacity %d) treated as an empty slot", sid, g_spool_n); return nil; }
+@@ -13837,7 +13839,6 @@ static inline void gfx_feat_note(uint32_t bit) {
+     d.sAddressMode = wrapm(p.ws); d.tAddressMode = wrapm(p.wt); d.rAddressMode = wrapm(p.wr);
+     float lod_min, lod_max; samp_lod_clamp(p.lod_min, p.lod_max, &lod_min, &lod_max);
+     d.lodMinClamp = lod_min; d.lodMaxClamp = lod_max;
+-    static float g_lod_bias_extra = -1.0f;
+     if (g_lod_bias_extra < 0.0f) {
+         g_lod_bias_extra = nvn_lod_bias_env(getenv("DM_NVN_LOD_BIAS"));
+         if (g_lod_bias_extra > 0.0f) MLOG("DM_NVN_LOD_BIAS: surface samplers add +%.2f mip LOD bias", g_lod_bias_extra);
+@@ -26523,6 +26524,51 @@ static inline int rt_has_color(void) {
+     for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i]) return 1;
+     return 0;
+ }
++static inline uint8_t rt_compute_exp_mask(const p_set_rt *rt) {
++    uint8_t m = 0;
++    int n_color = 0, c0_i = -1, is_cube = 0;
++    for (int i = 0; i < rt->n && i < 8; i++) {
++        const tex_t *c = rt->color[i];
++        if (!c) continue;
++        if (c0_i < 0) c0_i = i;
++        n_color++;
++        int bt = c->d.target;
++        int vt = rt->has_cview[i] && rt->cview[i].set_target ? rt->cview[i].target : bt;
++        if (bt == 8 || bt == 9 || vt == 8 || vt == 9) is_cube = 1;
++    }
++    if (is_cube) m |= RT_EXP_CUBE;
++    if (rt->depth && n_color == 0) {
++        uint64_t s_; int lv = 0, sl = 0; rt_sub(rt, 8, &s_, &lv, &sl);
++        uint32_t w = MAX(rt->depth->d.width >> lv, 1u), h = MAX(rt->depth->d.height >> lv, 1u);
++        if (w >= 512u && w == h) m |= RT_EXP_SHADOW;
++    } else if (!rt->depth && n_color == 1 && c0_i >= 0) {
++        const tex_t *c0 = rt->color[c0_i];
++        if (c0->d.target == 1 && c0->d.samples <= 1) {
++            uint64_t s_; int lv = 0, sl = 0; rt_sub(rt, c0_i, &s_, &lv, &sl);
++            int fmt = rt->has_cview[c0_i] && rt->cview[c0_i].set_format ? rt->cview[c0_i].format : c0->d.format;
++            uint32_t pf = 0;
++            if (nvn_fmt_to_mtl(fmt, &pf, NULL)) {
++                if (g_exp_render_scale < 0.0f) {
++                    const char *rs = getenv("DM_RENDER_SCALE");
++                    float v = rs && *rs ? strtof(rs, NULL) : 1.0f;
++                    g_exp_render_scale = (v > 0.0f && isfinite(v)) ? v : 1.0f;
++                }
++                uint32_t mw = 512u, mh = 288u;
++                nvn_bloom_max_dims(g_exp_render_scale, &mw, &mh);
++                nvn_skip_bloom_desc bd = {
++                    .width = MAX(c0->d.width >> lv, 1u),
++                    .height = MAX(c0->d.height >> lv, 1u),
++                    .max_w = mw, .max_h = mh,
++                    .n_color = 1, .has_depth = 0,
++                    .is_hdr_float = (pf == MTLPixelFormatRG11B10Float || pf == MTLPixelFormatRGBA16Float),
++                    .is_2d_single_sample = 1,
++                };
++                if (nvn_should_skip_bloom_draw(&bd)) m |= RT_EXP_BLOOM;
++            }
++        }
++    }
++    return m;
++}
+ static __attribute__((noinline, cold)) int skip_fs_draw_slow(__unsafe_unretained NvProg *pr);
+ static inline int skip_fs_draw(__unsafe_unretained NvProg *pr) {   // DM_NVN_SKIP_FS (diagnostic), also for task / mesh draws
+     if (__builtin_expect(g_skip_fs_n == 0 && g_ub_n == 0, 1)) return 0;
+@@ -28136,30 +28182,56 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+     static long indlog = -1; if (__builtin_expect(indlog < 0, 0)) { const char *v = getenv("DM_NVN_INDLOG"); indlog = v ? atol(v) : 0; }
+     uint64_t ia = dw ? dw->ind : di->ind;
+     if (__builtin_expect(ia && (passdump() || indlog > 0), 0)) { if (indlog > 0) indlog--; draw_indlog_cold(ia, di); }
++    if (S.ds.dt && S.ds.dw) gfx_feat_note(NVN_FEAT_3D);
+     __unsafe_unretained NvProg *bound_pr = nil;
+     if (!g_geo_program && S.prog) {
+         bound_pr = PROG_GET(S.prog);
++        if (__builtin_expect(R.rt_exp_mask != 0, 0) && bound_pr && !g_vis_counting && !S.rast_discard && !S.tf_on && prog_swrites(bound_pr) == 0 && bound_pr->c_img <= 1) {
++            if ((R.rt_exp_mask & RT_EXP_SHADOW) && R.rt.depth) {
++                gfx_feat_note(NVN_FEAT_SHADOWS);
++                if (skip_shadow_draw_enabled()) { drop_note(DR_DIAG, "DM_NVN_SKIP_SHADOWS"); return; }
++                if (shadow_rate() >= 2) {
++                    if (nvn_serial_ring_has(&g_shadow_init_ring, R.rt.depth->serial) && nvn_shadow_frame_skip(atomic_load(&g_cur_frame), shadow_rate())) {
++                        drop_note(DR_DIAG, "DM_NVN_SHADOW_RATE"); return;
++                    }
++                    nvn_serial_ring_add(&g_shadow_init_ring, R.rt.depth->serial);
++                }
++            }
++            if (R.rt_exp_mask & RT_EXP_CUBE) {
++                gfx_feat_note(NVN_FEAT_CUBEMAP);
++                if (skip_cubemap_enabled()) {
++                    uint64_t cser = 0;
++                    for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i]) { cser = R.rt.color[i]->serial; break; }
++                    if (nvn_serial_ring_has(&g_cube_init_ring, cser)) { drop_note(DR_DIAG, "DM_NVN_SKIP_CUBEMAP"); return; }
++                    nvn_serial_ring_add(&g_cube_init_ring, cser);
++                }
++            }
++            if (R.rt_exp_mask & RT_EXP_BLOOM) {
++                gfx_feat_note(NVN_FEAT_BLOOM);
++                if (skip_bloom_enabled()) { drop_note(DR_DIAG, "DM_NVN_SKIP_BLOOM"); return; }
++            }
++        }
+         if (!g_wl.on && wl_wanted(bound_pr, dw, di) && wl_draw(bound_pr, dw, di)) return;   // lines wider than a pixel (nvn_wline.inc)
+         if (bound_pr && (dw ? dw->prim : di->prim) == 14 && bound_pr->sh[3] && bound_pr->sh[4]) {   // patches, with or without a geometry shader after the domain: nvn_tess.inc
+             if ((dw && dw->mdi_cnt && !mdi_live(dw->mdi_cnt, dw->mdi_i)) || (di && di->mdi_cnt && !mdi_live(di->mdi_cnt, di->mdi_i))) return;
+             if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(bound_pr, di);
+             gfx_feat_note(NVN_FEAT_TESS);
+-            ua_prepare_prog(bound_pr, 0x1f);
+-            image_prepare(bound_pr, 0x1f);
+-            if (__builtin_expect(skip_tess_enabled(), 0) && !g_vis_counting && !S.rast_discard && prog_swrites(bound_pr) == 0 && bound_pr->c_img <= 1) {
++            if (__builtin_expect(skip_tess_enabled(), 0) && !g_vis_counting && !S.rast_discard && !S.tf_on && prog_swrites(bound_pr) == 0 && bound_pr->c_img <= 1) {
+                 drop_note(DR_DIAG, "DM_NVN_SKIP_TESS"); return;
+             }
++            ua_prepare_prog(bound_pr, 0x1f);
++            image_prepare(bound_pr, 0x1f);
+             tess_draw(bound_pr, dw, di); return;
+         }
+         if (bound_pr && bound_pr->sh[2] && bound_pr->sh[2]->geo_vertices) {
+             if ((dw && dw->mdi_cnt && !mdi_live(dw->mdi_cnt, dw->mdi_i)) || (di && di->mdi_cnt && !mdi_live(di->mdi_cnt, di->mdi_i))) return;
+             if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(bound_pr, di);
+             gfx_feat_note(NVN_FEAT_GEO);
+-            ua_prepare_prog(bound_pr, 0x1f);
+-            image_prepare(bound_pr, (1u << 0) | (1u << 2));
+-            if (__builtin_expect(skip_geo_enabled(), 0) && !g_vis_counting && !S.rast_discard && prog_swrites(bound_pr) == 0 && bound_pr->c_img <= 1) {
++            if (__builtin_expect(skip_geo_enabled(), 0) && !g_vis_counting && !S.rast_discard && !S.tf_on && !g_geo_nrun && !g_mrun.n && prog_swrites(bound_pr) == 0 && bound_pr->c_img <= 1) {
+                 drop_note(DR_DIAG, "DM_NVN_SKIP_GEO"); return;
+             }
++            ua_prepare_prog(bound_pr, 0x1f);
++            image_prepare(bound_pr, (1u << 0) | (1u << 2));
+             geo_draw(bound_pr, dw, di, 0); return;
+         }
+     }
+@@ -28185,65 +28257,6 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+     if (S.rast_discard && (!pr->sh[0] || !pr->sh[0]->discard_fn)) { PD("Z %llu draw skipped: rasterizer discard with no vertex storage or image writes vs=%s", g_stat_pass + !g_enc, pr->sh[0] ? pr->sh[0]->key : "-"); drop_note(DR_RASTDISC, NULL); return; }
+     if (g_nubd && (g_enc || ubd_lazy()) && ubd_conflict(pr, dw, di)) { g_ubd_conflicts++; rp_end(); ubd_land(); }   // land the deferred inline updates before this draw (see ubd_conflict)
+     if (__builtin_expect(g_vsdump_on != 0, 0)) vertex_dump(pr->sh[0], dw, di);
+-    if (R.rt.depth && (skip_shadow_draw_enabled() || shadow_rate() >= 2 || !(atomic_load_explicit(&g_gfx_feat_mask, memory_order_relaxed) & NVN_FEAT_SHADOWS))) {
+-        int has_color = rt_has_color();
+-        uint64_t s_; int lv = 0, sl = 0; rt_sub(&R.rt, 8, &s_, &lv, &sl);
+-        const tex_t *dt = R.rt.depth;
+-        nvn_skip_shadow_desc sd = {
+-            .width = MAX(dt->d.width >> lv, 1u),
+-            .height = MAX(dt->d.height >> lv, 1u),
+-            .has_depth = 1,
+-            .has_color = has_color,
+-            .vis_counting = g_vis_counting != 0,
+-            .rast_discard = S.rast_discard != 0,
+-            .has_sw_or_img = !pr || prog_swrites(pr) != 0 || pr->c_img > 1,
+-        };
+-        if (nvn_should_skip_shadow_draw(&sd)) {
+-            gfx_feat_note(NVN_FEAT_SHADOWS);
+-            if (skip_shadow_draw_enabled()) { drop_note(DR_DIAG, "DM_NVN_SKIP_SHADOWS"); return; }
+-            if (nvn_shadow_frame_skip(atomic_load(&g_cur_frame), shadow_rate())) { drop_note(DR_DIAG, "DM_NVN_SHADOW_RATE"); return; }
+-        }
+-    }
+-    if (R.rt.n > 0 && (skip_cubemap_enabled() || !(atomic_load_explicit(&g_gfx_feat_mask, memory_order_relaxed) & NVN_FEAT_CUBEMAP))) {
+-        int is_cube = 0;
+-        for (int i = 0; i < R.rt.n && i < 8 && !is_cube; i++) {
+-            if (!R.rt.color[i]) continue;
+-            int tgt = R.rt.has_cview[i] && R.rt.cview[i].set_target ? R.rt.cview[i].target : R.rt.color[i]->d.target;
+-            if (tgt == 8 || tgt == 9) is_cube = 1;
+-        }
+-        if (is_cube) {
+-            gfx_feat_note(NVN_FEAT_CUBEMAP);
+-            if (skip_cubemap_enabled() && nvn_should_skip_cubemap_draw(1, 1, g_vis_counting != 0, S.rast_discard != 0, !pr || prog_swrites(pr) != 0 || pr->c_img > 1)) {
+-                drop_note(DR_DIAG, "DM_NVN_SKIP_CUBEMAP"); return;
+-            }
+-        }
+-    }
+-    if (!R.rt.depth && R.rt.n > 0 && (skip_bloom_enabled() || !(atomic_load_explicit(&g_gfx_feat_mask, memory_order_relaxed) & NVN_FEAT_BLOOM))) {
+-        int n_color = 0, c0_i = -1;
+-        for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i]) { if (c0_i < 0) c0_i = i; n_color++; }
+-        if (n_color == 1 && c0_i >= 0) {
+-            const tex_t *c0 = R.rt.color[c0_i];
+-            uint64_t s_; int lv = 0, sl = 0; rt_sub(&R.rt, c0_i, &s_, &lv, &sl);
+-            int fmt = R.rt.has_cview[c0_i] && R.rt.cview[c0_i].set_format ? R.rt.cview[c0_i].format : c0->d.format;
+-            MTLPixelFormat pf = 0; uint8_t swz[4];
+-            if (nvn_fmt_to_mtl(fmt, &pf, swz)) {
+-                nvn_skip_bloom_desc bd = {
+-                    .width = MAX(c0->d.width >> lv, 1u),
+-                    .height = MAX(c0->d.height >> lv, 1u),
+-                    .n_color = 1,
+-                    .has_depth = 0,
+-                    .is_hdr_float = (pf == MTLPixelFormatRG11B10Float || pf == MTLPixelFormatRGBA16Float),
+-                    .vis_counting = g_vis_counting != 0,
+-                    .rast_discard = S.rast_discard != 0,
+-                    .has_sw_or_img = !pr || prog_swrites(pr) != 0 || pr->c_img > 1,
+-                };
+-                if (nvn_should_skip_bloom_draw(&bd)) {
+-                    gfx_feat_note(NVN_FEAT_BLOOM);
+-                    if (skip_bloom_enabled()) { drop_note(DR_DIAG, "DM_NVN_SKIP_BLOOM"); return; }
+-                }
+-            }
+-        }
+-    }
+     if (__builtin_expect(g_nlc != 0, 0)) {
+         uint64_t l0 = g_lc_landed;
+         if (!g_enc) lc_take(pr);   // waiting clears: this pass's load actions, or landed before it when conflicting (see lc_take)
+@@ -31817,7 +31830,7 @@ void mtl_exec(const uint8_t *p) {
+                               td_note_layer(tex_mtl_replay(r->color[k]), r->color[k]->serial, r->cview[k].set_levels ? r->cview[k].base_level : 0, (NSUInteger)sl); }
+                         PD("M %llu slice-merged pass goes on in layer %d", g_stat_pass, sl); break; } }
+                 if (pend && !g_enc && g_cb && lc_on()) lc_push(); else rp_flush();   // clears with no draw wait for the next pass that attaches their targets (lc_push)
+-                g_fb_tiled_bar = 0; sub_cut(); R.rt = *r; R.has_rt = 1; R.dup_prefer = 0; break;
++                g_fb_tiled_bar = 0; sub_cut(); R.rt = *r; R.has_rt = 1; R.dup_prefer = 0; R.rt_exp_mask = rt_compute_exp_mask(r); break;
+             }
+             case OP_CLEAR_COLOR: {
+                 const p_clear_color *c = a;
+@@ -31840,12 +31853,12 @@ void mtl_exec(const uint8_t *p) {
+             case OP_CLEAR_DS: {
+                 const p_clear_ds *c = a;
+                 if (g_rc_skip) { PD("c %llu depth-stencil clear skipped by conditional rendering", g_stat_pass); break; }
+-                if (__builtin_expect(shadow_rate() >= 2, 0) && R.rt.depth && c->depth_mask && !rt_has_color()) {
+-                    uint64_t s_; int lv = 0, sl = 0; rt_sub(&R.rt, 8, &s_, &lv, &sl);
+-                    uint32_t w = MAX(R.rt.depth->d.width >> lv, 1u), h = MAX(R.rt.depth->d.height >> lv, 1u);
+-                    if (w >= 512u && w == h && nvn_shadow_frame_skip(atomic_load(&g_cur_frame), shadow_rate())) {
+-                        PD("c %llu shadow clear skipped (DM_NVN_SHADOW_RATE)", g_stat_pass); break;
+-                    }
++                if (__builtin_expect((R.rt_exp_mask & RT_EXP_SHADOW) && !skip_shadow_draw_enabled() && shadow_rate() >= 2, 0) &&
++                    R.rt.depth && c->depth_mask && !c->stencil_mask && !g_vis_counting && !S.rast_discard &&
++                    nvn_serial_ring_has(&g_shadow_init_ring, R.rt.depth->serial) &&
++                    nvn_shadow_frame_skip(atomic_load(&g_cur_frame), shadow_rate())) {
++                    R.clear_d = 0;
++                    PD("c %llu shadow clear skipped (DM_NVN_SHADOW_RATE)", g_stat_pass); break;
+                 }
+                 g_fb_tiled_bar = 0;
+                 if (g_rt_merged || g_sm_pass || g_fsp_pass) rp_end();
+@@ -32851,7 +32864,9 @@ static void fx_edge(id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteg
+         MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
+         d.colorTextureFormat = raw.pixelFormat; d.outputTextureFormat = out_pf; d.inputWidth = iw; d.inputHeight = ih; d.outputWidth = ow; d.outputHeight = oh;
+         d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+-        sc = g_fx_comp ? [d newSpatialScalerWithDevice:g_dev compiler:g_fx_comp] : nil;
++        @try {
++            sc = g_fx_comp ? [d newSpatialScalerWithDevice:g_dev compiler:g_fx_comp] : nil;
++        } @catch (NSException *x) { (void)x; sc = nil; }
+         fx->made_at = g_present_n; fx->made++;
+         if (!sc) { memcpy(fx->refused, key, sizeof key);
+             MLOG("present upscaling: MetalFX makes no spatial scaler for %lux%lu format %lu → %lux%lu format %lu%s; this size is scaled bilinearly", (unsigned long)iw, (unsigned long)ih, (unsigned long)raw.pixelFormat,
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index 1e8e74f..d22f393 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -47,6 +47,14 @@ static void mtl_session_reset(void) {
+     g_pso_user_fd = -1; g_pso_user_checked = 0; g_pso_user_seen = nil;
+     os_unfair_lock_unlock(&g_pso_user_lock);
+     g_warm_seed_src = -1; g_warm_tail_skipped = 0; g_warm_seed_path = nil; g_warm_seed_order = nil;
++    os_unfair_lock_lock(&g_gfx_feat_lock);
++    atomic_store_explicit(&g_gfx_feat_mask, 0u, memory_order_relaxed);
++    g_gfx_feat_loaded = 0;
++    os_unfair_lock_unlock(&g_gfx_feat_lock);
++    g_aniso_cap = -1; g_no_trilinear = -1; g_lod_bias_extra = -1.0f; g_exp_render_scale = -1.0f;
++    g_skip_shadows = -1; g_shadow_rate = -1; g_skip_tess = -1; g_skip_geo = -1; g_skip_bloom = -1; g_skip_cubemap = -1;
++    memset(&g_shadow_init_ring, 0, sizeof g_shadow_init_ring);
++    memset(&g_cube_init_ring, 0, sizeof g_cube_init_ring);
+ }
+ 
+ void dm_gfx_teardown(void) { @autoreleasepool {
+diff --git a/dm/gfx/tests/t_perf_tuning.m b/dm/gfx/tests/t_perf_tuning.m
+index 26a537f..9b86450 100644
+--- a/dm/gfx/tests/t_perf_tuning.m
++++ b/dm/gfx/tests/t_perf_tuning.m
+@@ -98,32 +98,51 @@ int main(void) {
+     assert(nvn_shadow_frame_skip(2, 3) == 1);
+     assert(nvn_shadow_frame_skip(3, 3) == 0);
+ 
+-    // 7. DM_NVN_SKIP_BLOOM & DM_NVN_SKIP_CUBEMAP
+-    nvn_skip_bloom_desc b_ok = { .width = 320, .height = 180, .n_color = 1, .is_hdr_float = 1 };
++    // 7. DM_NVN_SKIP_BLOOM & DM_NVN_SKIP_CUBEMAP (scale-aware + square LUT + auto-exposure guard)
++    uint32_t mw = 0, mh = 0;
++    nvn_bloom_max_dims(1.0f, &mw, &mh);
++    assert(mw == 512u && mh == 288u);
++    nvn_bloom_max_dims(0.5f, &mw, &mh);
++    assert(mw == 320u && mh == 180u);
++    nvn_bloom_max_dims(0.33f, &mw, &mh);
++    assert(mw == 320u && mh == 180u);
++
++    nvn_skip_bloom_desc b_ok = { .width = 320, .height = 180, .max_w = 512, .max_h = 288, .n_color = 1, .is_hdr_float = 1, .is_2d_single_sample = 1 };
+     assert(nvn_should_skip_bloom_draw(&b_ok) == 1);
+-    nvn_skip_bloom_desc b_tiny = { .width = 8, .height = 8, .n_color = 1, .is_hdr_float = 1 };
++    nvn_skip_bloom_desc b_scene033 = { .width = 424, .height = 236, .max_w = 320, .max_h = 180, .n_color = 1, .is_hdr_float = 1, .is_2d_single_sample = 1 };
++    assert(nvn_should_skip_bloom_draw(&b_scene033) == 0);   // 0.33x scene protected
++    nvn_skip_bloom_desc b_lut = { .width = 128, .height = 128, .max_w = 512, .max_h = 288, .n_color = 1, .is_hdr_float = 1, .is_2d_single_sample = 1 };
++    assert(nvn_should_skip_bloom_draw(&b_lut) == 0);   // square LUT protected
++    nvn_skip_bloom_desc b_tiny = { .width = 8, .height = 8, .max_w = 512, .max_h = 288, .n_color = 1, .is_hdr_float = 1, .is_2d_single_sample = 1 };
+     assert(nvn_should_skip_bloom_draw(&b_tiny) == 0);   // auto-exposure protected
+-    nvn_skip_bloom_desc b_big = { .width = 1280, .height = 720, .n_color = 1, .is_hdr_float = 1 };
++    nvn_skip_bloom_desc b_big = { .width = 1280, .height = 720, .max_w = 512, .max_h = 288, .n_color = 1, .is_hdr_float = 1, .is_2d_single_sample = 1 };
+     assert(nvn_should_skip_bloom_draw(&b_big) == 0);
+-    nvn_skip_bloom_desc b_ldr = { .width = 320, .height = 180, .n_color = 1, .is_hdr_float = 0 };
++    nvn_skip_bloom_desc b_ldr = { .width = 320, .height = 180, .max_w = 512, .max_h = 288, .n_color = 1, .is_hdr_float = 0, .is_2d_single_sample = 1 };
+     assert(nvn_should_skip_bloom_draw(&b_ldr) == 0);
+-    nvn_skip_bloom_desc b_depth = { .width = 320, .height = 180, .n_color = 1, .has_depth = 1, .is_hdr_float = 1 };
++    nvn_skip_bloom_desc b_depth = { .width = 320, .height = 180, .max_w = 512, .max_h = 288, .n_color = 1, .has_depth = 1, .is_hdr_float = 1, .is_2d_single_sample = 1 };
+     assert(nvn_should_skip_bloom_draw(&b_depth) == 0);
+-    nvn_skip_bloom_desc b_mrt = { .width = 320, .height = 180, .n_color = 2, .is_hdr_float = 1 };
++    nvn_skip_bloom_desc b_mrt = { .width = 320, .height = 180, .max_w = 512, .max_h = 288, .n_color = 2, .is_hdr_float = 1, .is_2d_single_sample = 1 };
+     assert(nvn_should_skip_bloom_draw(&b_mrt) == 0);
+-    nvn_skip_bloom_desc b_sw = { .width = 320, .height = 180, .n_color = 1, .is_hdr_float = 1, .has_sw_or_img = 1 };
++    nvn_skip_bloom_desc b_sw = { .width = 320, .height = 180, .max_w = 512, .max_h = 288, .n_color = 1, .is_hdr_float = 1, .is_2d_single_sample = 1, .has_sw_or_img = 1 };
+     assert(nvn_should_skip_bloom_draw(&b_sw) == 0);
++    nvn_skip_bloom_desc b_msaa = { .width = 320, .height = 180, .max_w = 512, .max_h = 288, .n_color = 1, .is_hdr_float = 1, .is_2d_single_sample = 0 };
++    assert(nvn_should_skip_bloom_draw(&b_msaa) == 0);
+ 
+     assert(nvn_should_skip_cubemap_draw(1, 1, 0, 0, 0) == 1);
+     assert(nvn_should_skip_cubemap_draw(0, 1, 0, 0, 0) == 0);
+     assert(nvn_should_skip_cubemap_draw(1, 1, 0, 0, 1) == 0);
+ 
++    nvn_serial_ring sring = {0};
++    assert(nvn_serial_ring_has(&sring, 42ull) == 0);
++    nvn_serial_ring_add(&sring, 42ull);
++    assert(nvn_serial_ring_has(&sring, 42ull) == 1);
++
+     // 8. gfx_features.txt format/parse round-trip
+-    uint32_t all_feats = NVN_FEAT_SHADOWS | NVN_FEAT_TESS | NVN_FEAT_GEO | NVN_FEAT_BLOOM | NVN_FEAT_CUBEMAP | NVN_FEAT_TRILINEAR | NVN_FEAT_ANISO;
++    uint32_t all_feats = NVN_FEAT_SHADOWS | NVN_FEAT_TESS | NVN_FEAT_GEO | NVN_FEAT_BLOOM | NVN_FEAT_CUBEMAP | NVN_FEAT_TRILINEAR | NVN_FEAT_ANISO | NVN_FEAT_3D;
+     char fbuf[128];
+     assert(nvn_gfx_features_format(all_feats, fbuf, sizeof fbuf) > 0);
+     assert(nvn_gfx_features_parse(fbuf) == all_feats);
+-    assert(nvn_gfx_features_parse("shadows\nbloom\nunknown\n") == (NVN_FEAT_SHADOWS | NVN_FEAT_BLOOM));
++    assert(nvn_gfx_features_parse("shadows\nbloom\n3d\nunknown\n") == (NVN_FEAT_SHADOWS | NVN_FEAT_BLOOM | NVN_FEAT_3D));
+ 
+     puts("t_perf_tuning: PASS");
+     return 0;
+diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
+index d6bc8c1..c1cf46c 100644
+--- a/dm/host/hle_thread.c
++++ b/dm/host/hle_thread.c
+@@ -1092,12 +1092,17 @@ static uint64_t yield_sig(const uint64_t *regs) {
+     return sig;
+ }
+ static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict);
++static inline void yrun_reset(thr_t *me, uint64_t now) {
++    me->yrun_t0 = now;
++    me->yrun_len = 0;
++    me->yrun_pos = 0;
++}
++
+ static inline int yrun_step(thr_t *me, int same, uint64_t sig, uint64_t now, uint8_t win) {
+     uint8_t cap = (uint8_t)(sizeof me->yrun_sigs / sizeof me->yrun_sigs[0]);
+     int seen = 0;
+     if (!same) {
+-        me->yrun_len = 0;
+-        me->yrun_pos = 0;
++        yrun_reset(me, now);
+     } else {
+         uint8_t n = me->yrun_len < win ? me->yrun_len : win;
+         for (uint8_t k = 1; k <= n; k++) {
+@@ -1106,7 +1111,7 @@ static inline int yrun_step(thr_t *me, int same, uint64_t sig, uint64_t now, uin
+         }
+     }
+     int moved = same && !seen;
+-    if (!same || moved) me->yrun_t0 = now;
++    if (moved) me->yrun_t0 = now;
+     me->yrun_sigs[me->yrun_pos] = sig;
+     me->yrun_pos = (uint8_t)((me->yrun_pos + 1) % cap);
+     if (me->yrun_len < cap) me->yrun_len++;
+@@ -1116,7 +1121,7 @@ static inline int yrun_step(thr_t *me, int same, uint64_t sig, uint64_t now, uin
+ static void thr_yield(thr_t *me, const uint64_t *regs) {
+     if (!me) { sched_yield(); return; }
+     uint64_t y0 = now_ns(), sig = yield_sig(regs);
+-    int same = me->yrun_svc + 1 == me->nsvc;   // no other SVC since the thread's last step
++    int same = me->yrun_svc && me->yrun_svc + 1 == me->nsvc;   // no other SVC since the thread's last step
+     int moved = yrun_step(me, same, sig, y0, 8);   // the loop moved on beyond its last 8 steps
+     int clock = g_yield_clock && me->yrun_yield && me->yrun_yield == me->nsvc && !moved && dm_clock_reads != me->yrun_clk;   // consecutive yields whose pass read the clock
+     me->nyield++; me->yrun_svc = me->nsvc; me->yrun_yield = me->nsvc + 1; me->yrun_clk = dm_clock_reads;
+@@ -1168,10 +1173,10 @@ static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict) {
+                 me->cw_pred = 1; me->cw_wake = now_ns(); return;
+             }
+         }
+-    } else if (me->cw_pred) {   // polling after the predicted sleep
++    } else if (me->cw_pred && sig == me->cw_sig) {   // polling after the predicted sleep
+         me->cw_after++;
+         uint64_t past = now > me->cw_wake ? now - me->cw_wake : 0;
+-        if (past < 2 * CW_MARGIN) sched_yield(); else yield_for(me, past - 2 * CW_MARGIN, 1);
++        if (past < 2 * CW_MARGIN) { dm_spin_pause_ns(500); sched_yield(); } else yield_for(me, past - 2 * CW_MARGIN, 1);
+         return;
+     }
+     yield_for(me, now - me->yrun_t0, 1);
+@@ -1207,7 +1212,7 @@ static int64_t poll_wait_begin(int64_t ns) {
+     if (ns <= 0 || ns >= 20000) return ns;
+     thr_t *me = pthread_getspecific(g_keythr); if (!me) return ns;
+     uint64_t now = now_ns();
+-    if (me->yrun_svc + 1 != me->nsvc || now - me->poll_ret > SPIN_GAP_NS) me->yrun_t0 = now;   // a new run
++    if (!me->yrun_svc || me->yrun_svc + 1 != me->nsvc || now < me->poll_ret || now - me->poll_ret > SPIN_GAP_NS) yrun_reset(me, now);   // a new run
+     me->yrun_svc = me->nsvc;
+     uint64_t bo = yield_backoff_ns(now - me->yrun_t0, 0);
+     if (bo <= (uint64_t)ns) return ns;
+@@ -1249,7 +1254,7 @@ static void poll_wait_end(int64_t ns, int64_t r, const uint64_t *regs, uint64_t
+ void dm_guest_sleep_ns(int64_t ns);
+ static void poll_sleep(thr_t *me, int64_t ns) {
+     uint64_t now = now_ns();
+-    if (me->yrun_svc + 1 != me->nsvc || now - me->poll_ret > SPIN_GAP_NS) me->yrun_t0 = now;   // a new run
++    if (!me->yrun_svc || me->yrun_svc + 1 != me->nsvc || now < me->poll_ret || now - me->poll_ret > SPIN_GAP_NS) yrun_reset(me, now);   // a new run
+     me->yrun_svc = me->nsvc;
+     uint64_t bo = yield_backoff_ns(now - me->yrun_t0, 0);
+     if (bo > (uint64_t)ns) { me->nyield++; backoff_sleep(me, bo); }
+@@ -1559,7 +1564,19 @@ static int svc_thread_impl(int num, uint64_t *regs) {
+ 
+     case 0x34: {  // WaitForAddress(x0 address, w1 type, x2 value, x3 timeout): 0 wait if less than, 1 decrement if less than then wait, 2 wait if equal, 3 wait if the 64-bit value is equal
+         // (Horizon 18; SDK 19's nn::os::WaitForAddress(const long*, long) uses it, which before fell into the 32-bit less-than test)
+-        thr_t *t = cur(); uint64_t addr = regs[0]; int type = (int)regs[1]; int32_t val = (int32_t)regs[2];
++        uint64_t addr = regs[0]; int type = (int)regs[1]; int32_t val = (int32_t)regs[2];
++        if (!regs[3] && type != 1) {
++            int ok = type == 3
++                ? __atomic_load_n((const uint64_t *)(uintptr_t)addr, __ATOMIC_ACQUIRE) == regs[2]
++                : type == 2
++                    ? (int32_t)__atomic_load_n((const uint32_t *)(uintptr_t)addr, __ATOMIC_ACQUIRE) == val
++                    : (int32_t)__atomic_load_n((const uint32_t *)(uintptr_t)addr, __ATOMIC_ACQUIRE) < val;
++            if (!ok) { regs[0] = (uint64_t)R_BAD_STATE; return 1; }
++            uint64_t wsig = fnv_mix(fnv_mix(fnv_mix(fnv_mix(0x34, addr), (uint64_t)type), regs[2]), regs[30]);
++            poll_wait_end(0, R_TIMEOUT, regs, wsig);
++            regs[0] = (uint64_t)R_TIMEOUT; return 1;
++        }
++        thr_t *t = cur();
+         g_lock();
+         int64_t r; uint32_t v = ld32(addr);
+         int ok = type == 3 ? ld64(addr) == regs[2] : type == 2 ? (int32_t)v == val : (int32_t)v < val;
+diff --git a/dm/host/tests/t_clockwait.c b/dm/host/tests/t_clockwait.c
+index e058bc8..7baec29 100644
+--- a/dm/host/tests/t_clockwait.c
++++ b/dm/host/tests/t_clockwait.c
+@@ -83,6 +83,11 @@ int main(void) {
+     other_svc(); b0 = self()->nbackoff;
+     for (int i = 0; i < 6000; i++) yield_poll_sig(0, 0x10000ull + (uint64_t)i);
+     assert(self()->nbackoff == b0);
++    // poll_wait_begin resets ring state on a new run so stale signatures never leak
++    self()->yrun_svc = self()->nsvc;
++    self()->poll_ret = test_now_ns() - 100000;
++    poll_wait_begin(500);
++    assert(self()->yrun_len == 0 && self()->yrun_pos == 0);
+     puts("PASS: cyclic 4/8-sig yield loops back off while linear progressing walks stay unthrottled");
+     return 0;
+ }

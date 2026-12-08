@@ -2,11 +2,12 @@
 //! by the app's UI during a build: ProcessInfo's thermal state 0 nominal, 1 fair, 2 serious, 3 critical, and the user's "Low performance"
 //! mode), read at most every `poll` seconds by the one `ThermalGate` of a build.
 
+use crate::env::Env;
 use crate::log::Log;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Time and sleep, replaceable so tests can run the gates on a fake clock.
@@ -14,6 +15,10 @@ pub trait Clock: Send + Sync {
     /// monotonic seconds
     fn now(&self) -> f64;
     fn sleep(&self, secs: f64);
+    /// Whether this clock uses real wall-clock time (allows `Condvar::wait_timeout` instead of polling `sleep`).
+    fn is_real(&self) -> bool {
+        false
+    }
 }
 
 pub struct RealClock {
@@ -34,6 +39,9 @@ impl Clock for RealClock {
     }
     fn sleep(&self, secs: f64) {
         std::thread::sleep(Duration::from_secs_f64(secs.max(0.0)));
+    }
+    fn is_real(&self) -> bool {
+        true
     }
 }
 
@@ -68,9 +76,10 @@ struct State {
     paused_s: f64,
 }
 
-/// The gate: Low performance mode caps parallel jobs at 2 (`parallel_cap`); thermal state serious or worse starts no new job until it is
-/// back to fair or nominal (`wait`: one "cooling down" line per pause and one saying how long it lasted); the rewrite waits between
-/// modules only at critical (`wait(3, ..)`). A job already running is never stopped.
+/// The gate: Low performance mode caps parallel jobs at 2 (`parallel_cap`); a CRITICAL thermal state starts no new job (stage 3) and
+/// no new module (the rewrite) until the phone is back below it (`wait(3, ..)`: one "cooling down" line per pause and one saying how
+/// long it lasted). Below critical, the build runs at full speed unless the governor (`IBUILDER_ADAPTIVE_THERMAL`) is on: it then caps
+/// the workers and paces the jobs from « fair » (`adaptive_parallel_cap`, `adaptive_pacing_s`). A job already running is never stopped.
 pub struct ThermalGate {
     path: PathBuf,
     clock: Arc<dyn Clock>,
@@ -78,6 +87,8 @@ pub struct ThermalGate {
     poll: Mutex<f64>,
     st: Mutex<State>,
     reads: AtomicUsize,
+    /// the build's environment (`Ctx::env`), where `IBUILDER_ADAPTIVE_THERMAL` is looked up: not the process's (a second chain in the process, a test, has its own)
+    env: OnceLock<Arc<dyn Env>>,
 }
 
 impl ThermalGate {
@@ -97,7 +108,13 @@ impl ThermalGate {
                 paused_s: 0.0,
             }),
             reads: AtomicUsize::new(0),
+            env: OnceLock::new(),
         }
+    }
+
+    /// The environment the adaptive switch is read from (set once, by `Ctx`)
+    pub fn set_env(&self, env: Arc<dyn Env>) {
+        let _ = self.env.set(env);
     }
 
     pub fn set_log(&self, log: Arc<dyn Log>) {
@@ -136,6 +153,7 @@ impl ThermalGate {
         if st.at.is_none() || now - st.at.unwrap() >= poll {
             st.at = Some(now);
             st.value = read_thermal(&self.path);
+            crate::sys::qos::set_thermal_state(st.value.0);
             self.reads.fetch_add(1, Ordering::SeqCst);
         }
         st.value
@@ -144,6 +162,72 @@ impl ThermalGate {
     /// 2 in Low performance mode, else `None` (no cap beyond the build's own thread count).
     pub fn parallel_cap(&self) -> Option<usize> {
         if self.read().1 { Some(2) } else { None }
+    }
+
+    /// True when `IBUILDER_ADAPTIVE_THERMAL` is enabled (`1`/`true`/`on`/`yes`) in the build's environment (`set_env`; off without one).
+    pub fn adaptive(&self) -> bool {
+        self.env_flag("IBUILDER_ADAPTIVE_THERMAL")
+    }
+
+    /// True when `IBUILDER_BUILD_GENTLE` is enabled (`1`/`true`/`on`/`yes`) in the build's environment,
+    /// or live gentle mode is enabled in `sys::qos` when `IBUILDER_BUILD_GENTLE_LIVE` is active.
+    pub fn gentle(&self) -> bool {
+        self.env_flag("IBUILDER_BUILD_GENTLE")
+            || (self.env_flag("IBUILDER_BUILD_GENTLE_LIVE") && crate::sys::qos::gentle_build())
+    }
+
+    fn env_flag(&self, key: &str) -> bool {
+        self.env
+            .get()
+            .and_then(|e| e.get(key))
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                )
+            })
+    }
+
+    /// Progressive worker cap when adaptive thermal throttling is enabled, or 1 in gentle mode:
+    /// nominal = uncapped (or 2 in low-perf), fair = 3 (or 2), serious/critical = 1.
+    pub fn adaptive_parallel_cap(&self) -> Option<usize> {
+        if self.gentle() {
+            return Some(1);
+        }
+        if !self.adaptive() {
+            return self.parallel_cap();
+        }
+        let (state, low) = self.read();
+        match state {
+            0 => {
+                if low {
+                    Some(2)
+                } else {
+                    None
+                }
+            }
+            1 => Some(if low { 2 } else { 3 }),
+            _ => Some(1),
+        }
+    }
+
+    /// Progressive inter-job pacing delay (seconds) under adaptive thermal throttling or gentle mode.
+    pub fn adaptive_pacing_s(&self) -> f64 {
+        if self.gentle() {
+            return match self.read().0 {
+                0 => 0.05,
+                1 => 0.15,
+                _ => 0.40,
+            };
+        }
+        if !self.adaptive() {
+            return 0.0;
+        }
+        match self.read().0 {
+            0 => 0.0,
+            1 => 0.05,
+            _ => 0.25,
+        }
     }
 
     /// Blocks while the thermal state is `level` or worse; returns the seconds it waited.
@@ -208,5 +292,66 @@ impl ThermalGate {
     fn say(&self, text: &str) {
         let log = self.log.lock().unwrap().clone();
         log.line(text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::MapEnv;
+    use crate::gate::ShaderMemoryGate;
+    use crate::log::NullLog;
+    use crate::memory::FakeMem;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct FakeClock {
+        t: AtomicU64,
+        thermal_path: PathBuf,
+    }
+
+    impl Clock for FakeClock {
+        fn now(&self) -> f64 {
+            f64::from_bits(self.t.load(Ordering::SeqCst))
+        }
+        fn sleep(&self, secs: f64) {
+            let next = self.now() + secs.max(0.01);
+            self.t.store(next.to_bits(), Ordering::SeqCst);
+            // Cool down after first wait so wait(2, ...) terminates cleanly in tests.
+            let _ = fs::write(&self.thermal_path, "1 0\n");
+        }
+    }
+
+    #[test]
+    fn gentle_mode_caps_workers_paces_and_pauses_at_serious_heat() {
+        let dir = std::env::temp_dir().join(format!(
+            "ibuilder-gentle-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let thermal_path = dir.join("gameapp.thermal");
+        fs::write(&thermal_path, "2 0\n").unwrap();
+        let clock = Arc::new(FakeClock {
+            t: AtomicU64::new(0.0f64.to_bits()),
+            thermal_path: thermal_path.clone(),
+        });
+        let gate_thermal = Arc::new(ThermalGate::new(&thermal_path, Arc::new(NullLog), clock.clone()));
+        gate_thermal.set_poll(0.0);
+        gate_thermal.set_env(Arc::new(MapEnv::with(&[("IBUILDER_BUILD_GENTLE", "1")])));
+
+        assert!(gate_thermal.gentle());
+        assert_eq!(gate_thermal.adaptive_parallel_cap(), Some(1));
+        assert!((gate_thermal.adaptive_pacing_s() - 0.40).abs() < 1e-6);
+
+        let mem_gate = ShaderMemoryGate::new(
+            Arc::new(FakeMem::new(4096 * 1024 * 1024)),
+            Arc::new(NullLog),
+            Some(gate_thermal.clone()),
+            clock.clone(),
+        );
+        let ran = mem_gate.run(|| 42);
+        assert_eq!(ran, 42);
+        assert_eq!(gate_thermal.pauses(), 1);
+        assert_eq!(gate_thermal.read().0, 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

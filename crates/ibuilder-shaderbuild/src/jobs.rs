@@ -68,8 +68,6 @@ pub const CTL_MAGIC: [u8; 4] = [0x34, 0x12, 0x76, 0x98];
 const GFX_MAGIC: [u8; 4] = [0x78, 0x56, 0x34, 0x12];
 const CS_MAGIC: [u8; 4] = [0x79, 0x56, 0x34, 0x12];
 const NVN2_VERSION: u32 = 0xc9;
-/// `dmsh_abi.NVN2_STAGE_BANK` (`DMSH_NVN2_STAGE_BANK` in `dmsh_abi.h`)
-const NVN2_STAGE_BANK: i64 = 25;
 
 fn short(what: &str) -> JobError {
     JobError::Red(format!(
@@ -109,6 +107,32 @@ pub fn is_nvn2(ctl: &[u8]) -> bool {
     ctl.len() >= 0x48
         && u32::from_le_bytes(ctl[..4].try_into().unwrap()) == 0x98761234
         && u32::from_le_bytes(ctl[4..8].try_into().unwrap()) == NVN2_VERSION
+}
+
+/// `dmsh_build.unity_acescc_lut` (nxnative 34a7b06, 3736ce6a, Outer Wilds): the Unity Post Processing v1 LUT generator lost the two half-subnormal constants of
+/// ACES_to_ACEScc when compiled for Maxwell. Only that shader's exact bytes (4,304 bytes, sha256 4beffc02...) are patched: `RRO.EX2 R5, R5`'s slot loads 2^-16 into R254, and each
+/// low branch computes x * 0.5 + 2^-16 and tests x < 2^-15 before selecting its logarithm. Offsets are from the SPH (the code after its 0x30 header)
+pub fn unity_acescc_lut(code: &mut [u8]) {
+    use sha2::{Digest, Sha256};
+    const WANT: &str = "4beffc02e07565c3d9ee6e3b33d6f456f4eae4d16fbe2986417b5d9986a00b00";
+    if code.len() != 4304 {
+        return;
+    }
+    let d = Sha256::digest(&*code);
+    if d.iter().map(|b| format!("{b:02x}")).collect::<String>() != WANT {
+        return;
+    }
+    for (off, word) in [
+        (0x148usize, 0x010378000007F0FEu64), // MOV32I R254, 2^-16
+        (0x248, 0x32807F3F00070402),         // FFMA R2, R4, 0.5, R254
+        (0x260, 0x36B103B800070407),         // FSETP.LT.AND P0, PT, R4, 2^-15, PT
+        (0x278, 0x32807F3F00070503),         // FFMA R3, R5, 0.5, R254
+        (0x280, 0x36B103B80007050F),         // FSETP.LT.AND P1, PT, R5, 2^-15, PT
+        (0x2F8, 0x32807F3F00070503),         // FFMA R3, R5, 0.5, R254
+        (0x348, 0x36B103B800070507),         // FSETP.LT.AND P0, PT, R5, 2^-15, PT
+    ] {
+        code[off..off + 8].copy_from_slice(&word.to_le_bytes());
+    }
 }
 
 /// `dmsh_ampere.early_fragment_tests`: control byte +0x5b
@@ -306,17 +330,6 @@ fn tess_control_mode(ctl: &[u8]) -> Option<Value> {
     Some(json!({"mode": m, "spacing": s, "winding": w}))
 }
 
-fn nvn2_stage_index(stage: &str) -> Option<i64> {
-    match stage {
-        "vs" => Some(0),
-        "hs" | "ms" => Some(1),
-        "ds" => Some(2),
-        "gs" => Some(3),
-        "ps" => Some(4),
-        _ => None,
-    }
-}
-
 /// `dmsh_build.job_for(key, name, rec, w)` without the file write: `name` is the package file name (`ps_main.bin`: its first two letters are the stage), `rec` the whole record,
 /// `code_path` what the job's `code` field says (`<work>/<key>.bin`), `facts` the answer-table object of the key (None: `no_facts`).
 pub fn job_for(
@@ -355,21 +368,23 @@ pub fn job_for(
         let inst = rd32(ctl, 0x38, "nvn2 inst_len")? as usize;
         code.truncate(inst);
         extra.push(("arch".into(), json!("sm86")));
+        // Compute lays out c[0] per shader. nxnative 2b67b381: the control section counts the words of all eight push blocks (+0xa9..+0xb0), then the entries in the uniform,
+        // storage and texture tables (+0xb1..+0xb6); AMapC0 maps them to c[24] and the fixed driver tables:
+        // `[*rec[ci+0xb1:ci+0xb4], u16 at +0xba, push[0], *rec[ci+0xb4:ci+0xb6], *push[1:]]`, push = 4 * the words of each block (was blocks 0 and 1 only). The graphics stages'
+        // own bank (`stage_bank`, DMSH_NVN2_STAGE_BANK) is gone: every stage reads block b as c[DMSH_PUSH_BANK + b] (InstEmitAmpere.cs APushBlock)
         if stage == "cs" {
-            let v = json!([
-                rdb(ctl, 0xb1, "nvn2_cs")?,
-                rdb(ctl, 0xb2, "nvn2_cs")?,
-                rdb(ctl, 0xb3, "nvn2_cs")?,
-                rd16(ctl, 0xba, "nvn2_cs")?,
-                rdb(ctl, 0xa9, "nvn2_cs")? as u32 * 4,
-                rdb(ctl, 0xb4, "nvn2_cs")?,
-                rdb(ctl, 0xb5, "nvn2_cs")?,
-                rdb(ctl, 0xaa, "nvn2_cs")? as u32 * 4
-            ]);
-            extra.push(("nvn2_cs".into(), v));
-        }
-        if let Some(i) = nvn2_stage_index(&stage) {
-            extra.push(("stage_bank".into(), json!(NVN2_STAGE_BANK + i)));
+            let size = rd16(ctl, 0xba, "nvn2_cs")?; // struct.unpack_from: the only read that can fail (a short record), every slice before it is then whole
+            let push: Vec<u32> = (0xa9..0xb1).map(|o| ctl[o] as u32 * 4).collect();
+            let mut v: Vec<u32> = vec![
+                ctl[0xb1] as u32,
+                ctl[0xb2] as u32,
+                ctl[0xb3] as u32,
+                size as u32,
+                push[0],
+            ];
+            v.extend([ctl[0xb4] as u32, ctl[0xb5] as u32]);
+            v.extend(&push[1..]);
+            extra.push(("nvn2_cs".into(), json!(v)));
         }
         if stage == "ts" || stage == "ms" {
             // A task or mesh shader: translated as compute, its SPH taken off and its stage memory in shared memory, then wrapped as the Metal stage function (dmsh_meshstage.py).
@@ -427,6 +442,9 @@ pub fn job_for(
                 )));
             }
             code = slice(&code, 0x100, usize::MAX).to_vec();
+        }
+        if stage == "ps" {
+            unity_acescc_lut(&mut code);
         }
         if (stage == "vs" || stage == "gs")
             && let Some(tf) = tf_layout(key, ctl, &mut notes)?

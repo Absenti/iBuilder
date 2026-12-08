@@ -1,0 +1,104 @@
+; A combined image sampler passed to helper functions, once by pointer (the variable) and once by value (its OpLoad): each callee
+; takes the image out of it (OpImage) and reads texel (t mod width, 0). The texture, its sampler and out[] are at binding 0
+; ([[texture(0)]], [[sampler(0)]], [[buffer(0)]] in direct mode); thread t writes out[4t .. 4t+3]: the width, the height, the red
+; word read through the pointer, and the one read through the value.
+               OpCapability Shader
+               OpCapability ImageQuery
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 64 1 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %rta ArrayStride 4
+               OpMemberDecorate %Buf 0 Offset 0
+               OpDecorate %Buf Block
+               OpDecorate %cis DescriptorSet 0
+               OpDecorate %cis Binding 0
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 0
+       %void = OpTypeVoid
+     %fnvoid = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+      %v2int = OpTypeVector %int 2
+     %v3uint = OpTypeVector %uint 3
+     %v4uint = OpTypeVector %uint 4
+      %image = OpTypeImage %uint 2D 0 0 0 1 Unknown
+        %sit = OpTypeSampledImage %image
+    %ptr_sit = OpTypePointer UniformConstant %sit
+    %fnreadp = OpTypeFunction %uint %ptr_sit %uint
+    %fnreadv = OpTypeFunction %uint %sit %uint
+     %fnsize = OpTypeFunction %v2int %sit
+        %rta = OpTypeRuntimeArray %uint
+        %Buf = OpTypeStruct %rta
+    %ptr_Buf = OpTypePointer StorageBuffer %Buf
+ %ptr_sbuint = OpTypePointer StorageBuffer %uint
+  %ptr_in_v3 = OpTypePointer Input %v3uint
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+     %uint_2 = OpConstant %uint 2
+     %uint_3 = OpConstant %uint 3
+     %uint_4 = OpConstant %uint 4
+      %int_0 = OpConstant %int 0
+        %cis = OpVariable %ptr_sit UniformConstant
+        %out = OpVariable %ptr_Buf StorageBuffer
+        %gid = OpVariable %ptr_in_v3 Input
+
+       %size = OpFunction %v2int None %fnsize
+         %sv = OpFunctionParameter %sit
+         %s0 = OpLabel
+         %si = OpImage %image %sv
+         %sz = OpImageQuerySizeLod %v2int %si %int_0
+               OpReturnValue %sz
+               OpFunctionEnd
+
+       %fetch = OpFunction %uint None %fnreadv
+         %fv = OpFunctionParameter %sit
+         %ft = OpFunctionParameter %uint
+         %f0 = OpLabel
+        %fsz = OpFunctionCall %v2int %size %fv
+        %fwi = OpCompositeExtract %int %fsz 0
+         %fw = OpBitcast %uint %fwi
+        %ftx = OpUMod %uint %ft %fw
+       %ftxi = OpBitcast %int %ftx
+        %fco = OpCompositeConstruct %v2int %ftxi %int_0
+         %fi = OpImage %image %fv
+        %ft4 = OpImageFetch %v4uint %fi %fco Lod %int_0
+       %fred = OpCompositeExtract %uint %ft4 0
+               OpReturnValue %fred
+               OpFunctionEnd
+
+      %readp = OpFunction %uint None %fnreadp
+          %p = OpFunctionParameter %ptr_sit
+          %t = OpFunctionParameter %uint
+         %r0 = OpLabel
+         %pl = OpLoad %sit %p
+        %red = OpFunctionCall %uint %fetch %pl %t
+               OpReturnValue %red
+               OpFunctionEnd
+
+       %main = OpFunction %void None %fnvoid
+         %m0 = OpLabel
+         %g3 = OpLoad %v3uint %gid
+         %tt = OpCompositeExtract %uint %g3 0
+        %rdp = OpFunctionCall %uint %readp %cis %tt
+         %cv = OpLoad %sit %cis
+        %rdv = OpFunctionCall %uint %fetch %cv %tt
+        %msz = OpFunctionCall %v2int %size %cv
+        %mwi = OpCompositeExtract %int %msz 0
+        %mhi = OpCompositeExtract %int %msz 1
+         %mw = OpBitcast %uint %mwi
+         %mh = OpBitcast %uint %mhi
+         %o0 = OpIMul %uint %tt %uint_4
+         %o1 = OpIAdd %uint %o0 %uint_1
+         %o2 = OpIAdd %uint %o0 %uint_2
+         %o3 = OpIAdd %uint %o0 %uint_3
+         %q0 = OpAccessChain %ptr_sbuint %out %uint_0 %o0
+               OpStore %q0 %mw
+         %q1 = OpAccessChain %ptr_sbuint %out %uint_0 %o1
+               OpStore %q1 %mh
+         %q2 = OpAccessChain %ptr_sbuint %out %uint_0 %o2
+               OpStore %q2 %rdp
+         %q3 = OpAccessChain %ptr_sbuint %out %uint_0 %o3
+               OpStore %q3 %rdv
+               OpReturn
+               OpFunctionEnd

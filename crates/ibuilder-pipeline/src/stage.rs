@@ -10,7 +10,7 @@ use crate::error::Result;
 use crate::layout::Docs;
 use crate::log::Log;
 
-/// The chain's stages, with the `k/5` numbering the pipeline prints (the NUP read and the profile are both "1", assembly and signing are both "4").
+/// The chain's stages, with the `k/5` numbering the pipeline prints (the container read -- `.nup`, `.nsp` or `.xci` -- and the profile are both "1", assembly and signing are both "4").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum StageId {
     Nup,
@@ -58,7 +58,7 @@ pub fn set_stage_hook(h: Option<StageHook>) {
 /// review r2 N7) and log it when `log` is given. A failure to write is not an error of the chain (as in Python): it is said in the log when there is one. Returns the line.
 pub fn write_stage(docs: &Docs, k: u32, n: u32, text: &str, log: Option<&dyn Log>) -> String {
     let line = format!("stage {k}/{n}: {text}");
-    if let Err(e) = crate::util::write_atomic(&docs.stage_file(), format!("{line}\n").as_bytes())
+    if let Err(e) = crate::util::write_replace(&docs.stage_file(), format!("{line}\n").as_bytes())
         && let Some(l) = log
     {
         l.line(&format!(

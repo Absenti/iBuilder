@@ -141,6 +141,30 @@ pub fn available_bytes() -> u64 {
     0
 }
 
+/// Triggers an optional aggressive GC + LOH compaction on the loaded NativeAOT shader bridge (`hc_ryujinx_gc_collect`).
+/// Looked up with `dlsym(RTLD_DEFAULT, ...)` so builds without the bridge or an older bridge stay a no-op.
+pub fn collect_shader_bridge_gc() {
+    #[cfg(unix)]
+    {
+        use std::sync::OnceLock;
+        static F: OnceLock<Option<unsafe extern "C" fn()>> = OnceLock::new();
+        let f = F.get_or_init(|| {
+            let name = c"hc_ryujinx_gc_collect";
+            // SAFETY: dlsym with RTLD_DEFAULT and a NUL-terminated name; when present, `hc_ryujinx_gc_collect` takes no args and returns void.
+            let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+            if p.is_null() {
+                None
+            } else {
+                Some(unsafe { std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn()>(p) })
+            }
+        });
+        if let Some(f) = f {
+            // SAFETY: see above.
+            unsafe { f() };
+        }
+    }
+}
+
 /// `malloc_zone_pressure_relief(NULL, 0)`: ask every malloc zone to give its free pages back; bytes relieved.
 pub fn trim() -> u64 {
     #[cfg(target_vendor = "apple")]
@@ -163,9 +187,8 @@ impl SystemMem {
     pub fn memline(&self) -> String {
         let m = self.mem();
         format!(
-            "resident {:.0} MiB, peak {:.0} MiB, footprint {:.0} MiB, available {:.0} MiB | free {:.2} GiB",
-            m.resident as f64 / MIB as f64,
-            m.peak as f64 / MIB as f64,
+            // Used = the physical footprint, what iOS counts against the app's memory limit (and Xcode's gauge shows)
+            "Used {:.0} MB, Available {:.0} MB | free {:.2} GiB",
             m.footprint as f64 / MIB as f64,
             m.available as f64 / MIB as f64,
             m.free as f64 / (1u64 << 30) as f64
@@ -225,7 +248,7 @@ mod tests {
         assert!(b.free > 0);
         #[cfg(target_vendor = "apple")]
         assert!(b.footprint > 0, "phys_footprint from TASK_VM_INFO: {b:?}");
-        assert!(m.memline().contains("footprint"));
+        assert!(m.memline().starts_with("Used "));
         // a Mac has no jetsam ceiling
         #[cfg(target_os = "macos")]
         assert_eq!(b.available, 0);

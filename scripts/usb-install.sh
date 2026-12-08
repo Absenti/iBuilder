@@ -1,19 +1,19 @@
 #!/bin/bash
-# scripts/usb-install.sh -- put a built GameApp.app on a phone that is plugged in by cable, signed by Xcode with the Mac's own development account. A TEST AID, never the deliverable.
+# scripts/usb-install.sh -- put a built app (HyperCore.app, from the device IPA) on a phone that is plugged in by cable, signed by Xcode with the Mac's own development account. A TEST AID, never the deliverable.
 #
-# The deliverable (dist/GameApp-rust-*.ipa) is ad hoc signed and re-signed by SideStore / FlareStore on the phone. A phone on the cable cannot take that: it wants a development signature and a
+# The deliverable (dist/iBuilderNX-*.ipa, scripts/package-ipa.sh device) is ad hoc signed and re-signed by SideStore / FlareStore on the phone. A phone on the cable cannot take that: it wants a development signature and a
 # provisioning profile. This script does what Xcode does for an app, without a project of ours: it wraps a COPY of the built bundle in an .xcarchive and lets `xcodebuild -exportArchive
 # -allowProvisioningUpdates` sign it (the entitlements are the ones already in the executable's signature: increased-memory-limit). Xcode makes, finds and embeds the profile itself: this
 # script never reads, copies or prints a provisioning profile or a certificate's private key.
 #
-#   scripts/usb-install.sh <GameApp.app> [--device <udid>] [--bundle-id <id>] [--team <TEAMID>] [--no-launch]
+#   scripts/usb-install.sh <HyperCore.app> [--device <udid>] [--bundle-id <id>] [--team <TEAMID>] [--no-launch]
 #
 # The copy gets the bundle id dev.ibuilder.app.usb by default: its own data container beside the one SideStore made, and an App ID the Apple account already holds (a free account is
 # limited to ten new App IDs a week). The .app given is not changed. Requirements: Xcode signed in with an Apple ID (the team's development certificate is in the login keychain), the phone
 # trusted and in developer mode, `xcrun devicectl list devices` showing it "connected".
 set -uo pipefail
 APP="${1:-}"; shift || true
-[ -d "$APP" ] || { echo "usage: $0 <GameApp.app> [--device <udid>] [--bundle-id <id>] [--team <TEAMID>] [--no-launch]" >&2; exit 2; }
+[ -d "$APP" ] || { echo "usage: $0 <HyperCore.app> [--device <udid>] [--bundle-id <id>] [--team <TEAMID>] [--no-launch]" >&2; exit 2; }
 DEVICE=""; BUNDLE_ID="dev.ibuilder.app.usb"; TEAM=""; LAUNCH=1
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -41,10 +41,22 @@ ARCH="$W/$NAME.xcarchive"
 mkdir -p "$ARCH/Products/Applications"
 ditto --norsrc --noextattr --noacl "$APP" "$ARCH/Products/Applications/$NAME.app" || die "could not copy the bundle"
 COPY="$ARCH/Products/Applications/$NAME.app"
+ORIG_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$COPY/Info.plist" 2>/dev/null)"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$COPY/Info.plist" || die "could not set the bundle id"
-# The background task identifier the app asks for is "<runtime bundle id>.build.<n>" (GameAppBackground.cs) and Info.plist must permit it: this copy runs under another bundle id than the one the build
-# knew, so its own wildcard is added to the permitted list (BGTaskSchedulerPermittedIdentifiers).
-/usr/libexec/PlistBuddy -c "Add :BGTaskSchedulerPermittedIdentifiers: string $BUNDLE_ID.build.*" "$COPY/Info.plist" >/dev/null 2>&1 || true
+# The background task identifiers the app asks for come from BGTaskSchedulerPermittedIdentifiers (BackgroundTaskIDs.swift: the entries whose prefix is the running bundle id first, then the
+# first declared). This copy runs under another bundle id than the one the build knew, so every entry made from the old one (.build.*, .prepare.*, .transfer.*, .shaderprep) gets its twin
+# under the new id; the old entries stay.
+if [ -n "$ORIG_ID" ] && [ "$ORIG_ID" != "$BUNDLE_ID" ]; then
+  TWINS=()
+  i=0
+  while ENTRY="$(/usr/libexec/PlistBuddy -c "Print :BGTaskSchedulerPermittedIdentifiers:$i" "$COPY/Info.plist" 2>/dev/null)"; do
+    case "$ENTRY" in "$ORIG_ID".*) TWINS+=("$BUNDLE_ID${ENTRY#"$ORIG_ID"}") ;; esac
+    i=$((i + 1))
+  done
+  for t in ${TWINS[@]+"${TWINS[@]}"}; do
+    /usr/libexec/PlistBuddy -c "Add :BGTaskSchedulerPermittedIdentifiers: string $t" "$COPY/Info.plist" >/dev/null 2>&1 || true
+  done
+fi
 # The executable's own (ad hoc) signature carries the entitlements and the OLD identifier; Xcode keeps both when it signs again, and an identifier that is not the bundle id is refused at install
 # (0xe8008016). So the copy's executable is signed ad hoc once more, with the new identifier and the same entitlements; Xcode then signs everything with the team's certificate.
 EXE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$COPY/Info.plist" 2>/dev/null || echo "$NAME")"

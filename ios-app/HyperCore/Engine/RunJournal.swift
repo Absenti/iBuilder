@@ -1,0 +1,297 @@
+import Foundation
+import UIKit
+
+/// The run journal: the marker a run writes before it starts, the verdict on the previous one, and
+/// the heartbeat that makes a truncation readable.
+///
+/// The chain dies in ways that leave no line of its own — the kernel kills the process (Jetsam), the
+/// app is suspended and torn down, the OS watchdog fires.  The reference app answered that with
+/// `gameapp.running` plus `ibuilder_classify_previous_run_exit`; this is the same, in Swift, so the
+/// next launch can say *why* the log stops.
+enum RunJournal {
+    static let fm = FileManager.default
+    static var docs: URL { Engine.documents }
+    static var marker: URL { docs.appendingPathComponent("gameapp.running") }
+    static var stageFile: URL { docs.appendingPathComponent("gameapp.stage") }
+    static var chainLog: URL { docs.appendingPathComponent("gameapp.chain.log") }
+    static var guestLog: URL { docs.appendingPathComponent("gameapp.guest.log") }
+
+    static var running: Bool { fm.fileExists(atPath: marker.path) }
+
+    // MARK: - Around a run
+
+    /// `bootOnly`: a game's boot (Play), not a build: the marker says `bootonly=1`, so a kill during play is judged as the game's end (the
+    /// flag doctor, the engine host on trial) and never offered as a build to resume.
+    static func begin(game: String?, bootOnly: Bool = false) {
+        let rc = ibuilder_begin_run(docs.path, game ?? "", bootOnly ? 1 : 0)
+        if rc != 0 { app("le marqueur de run n'a pas pu être écrit (code \(rc))") }
+        app("run commencé (pid \(ProcessInfo.processInfo.processIdentifier))")
+    }
+
+    static func finish() {
+        ibuilder_finish_run(docs.path)
+        app("run terminé proprement")
+    }
+
+    /// One line the app itself adds to the chain log: the only trace a later launch can trust when
+    /// the library had no chance to write its own.  Called from many queues (and the library writes the same file): `O_APPEND` makes
+    /// each write land at the end as one piece, where a seek then a write from two writers put both lines at the same offset.
+    static func app(_ text: String) {
+        let line = "[app] \(text)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        let fd = open(chainLog.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o644)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        data.withUnsafeBytes { buf in
+            guard var p = buf.baseAddress else { return }
+            var left = buf.count
+            while left > 0 {
+                let n = write(fd, p, left)
+                if n < 0 { if errno == EINTR { continue }; return }
+                p += n
+                left -= n
+            }
+        }
+    }
+
+    private static let isoFormatter = ISO8601DateFormatter()
+
+    static func beat(_ extra: String) {
+        let mem = Engine.memoryLine
+        app("vivant \(isoFormatter.string(from: Date())) · \(mem) · chaleur \(thermalWord(ProcessInfo.processInfo.thermalState)) · \(extra)")
+    }
+
+    /// The thermal state in the heartbeat: a build that slows down mid-way (« 300 shaders a second, then 110 ») says whether iOS throttled it.
+    static func thermalWord(_ s: ProcessInfo.ThermalState) -> String {
+        switch s {
+        case .nominal: return "normale"
+        case .fair: return "tiède"
+        case .serious: return "élevée (ralenti)"
+        case .critical: return "critique (ralenti)"
+        @unknown default: return "inconnue"
+        }
+    }
+
+    static func rotateLogs() {
+        let now = Int64(Date().timeIntervalSince1970)
+        _ = docs.path.withCString { d in
+            _ = ibuilder_logs_mark(d, now)
+            _ = "pipeline.stages.log".withCString { ibuilder_log_trim(d, $0, now) }
+            _ = "gameapp.chain.log".withCString { ibuilder_log_trim(d, $0, now) }
+        }
+    }
+
+    // MARK: - The verdict on the run that did not finish
+
+    /// The guest log's last `[dm] received <cause>: graceful exit` line (empty when it holds none):
+    /// what tells a game that ended itself (`svcExitProcess`) from a kill. The library reads the log
+    /// from its end (`state::last_exit_cause_of`), so both sides apply one rule.
+    static func lastExitCause() -> String {
+        var buf = [CChar](repeating: 0, count: 512)
+        let rc = guestLog.path.withCString { p in
+            ibuilder_last_exit_cause(p, &buf, Int32(buf.count))
+        }
+        return rc == 1 ? String(cString: buf) : ""
+    }
+
+    struct Verdict {
+        /// the container file the killed run was building (`game=` of its marker), empty for a run that named none
+        var game = ""
+        let code: Int32
+        let kind: String
+        let stage: String
+        let summary: String
+        let detail: String
+
+        /// `kind` for the screen: `kind` itself stays French, it is what the journal and `.diag` carry.
+        var kindText: String {
+            switch kind {
+            case "fin conçue": String(localized: "fin conçue")
+            case "fin joueur": String(localized: "fin joueur")
+            case "fin sans sortie propre": String(localized: "fin sans sortie propre")
+            case "faute dans l'invité": String(localized: "faute dans l'invité")
+            case "sortie du jeu": String(localized: "sortie du jeu")
+            case "tué ou inconnu": String(localized: "tué ou inconnu")
+            default: kind
+            }
+        }
+    }
+
+    /// Reads `gameapp.running` (written by `begin`), classifies the run that left it, then keeps the
+    /// marker as `gameapp.running.last` so the verdict is shown once and the evidence stays.
+    ///
+    /// Once per process: a later call (a library shown again, a sheet's state) would read the marker of this process's own build or game and
+    /// judge it killed.  A marker this process wrote is never judged either.
+    static func previousRun() -> Verdict? {
+        guard !launchChecked else { return nil }
+        launchChecked = true
+        guard running,
+              FlagDoctorLogic.markerPID((try? String(contentsOf: marker, encoding: .utf8)) ?? "") != ProcessInfo.processInfo.processIdentifier else {
+            HostStore.reconcileAtLaunch(code: -1) // no run left a marker: a boot that returned still says so in boot.marker
+            return nil
+        }
+        let stageLine = tail(stageFile)
+        let chainLast = tail(chainLog)
+        let guestLast = tail(guestLog)
+        // the cause the guest itself logged: without it, a game that ended itself and then let the
+        // host write more lines is read as a kill, and the OTA host on trial is counted an
+        // abnormal start for it (`Store::reconcile`)
+        let cause = lastExitCause()
+        let code = ibuilder_classify_previous_run_exit(
+            stageLine.isEmpty ? nil : stageLine,
+            chainLast.isEmpty ? nil : chainLast,
+            guestLast.isEmpty ? nil : guestLast,
+            cause.isEmpty ? nil : cause)
+        // the engine host's own verdict (OTA): the boot marker + this classification confirm the host on trial or count a failed start
+        HostStore.reconcileAtLaunch(code: code)
+
+        var parsed = ibuilder_stage()
+        let valid = stageLine.isEmpty ? 0 : ibuilder_parse_stage(stageLine, &parsed)
+        var stageText = "étape inconnue"
+        if valid != 0 {
+            let text: String = withUnsafePointer(to: &parsed.text) { p in
+                p.withMemoryRebound(to: CChar.self, capacity: 256) { String(cString: $0) }
+            }
+            stageText = "étape \(parsed.step)/\(parsed.of) · \(text)"
+        }
+
+        let (kind, summary): (String, String)
+        switch code {
+        case 0: (kind, summary) = ("fin conçue", String(localized: "Le run précédent s'est arrêté comme prévu (arrêt demandé)."))
+        case 1: (kind, summary) = ("fin joueur", String(localized: "Le run précédent s'est terminé par une sortie de jeu."))
+        case 2: (kind, summary) = ("fin sans sortie propre", String(localized: "Le run précédent s'est arrêté sans sortie propre : il a probablement été tué pendant l'arrêt."))
+        case 3: (kind, summary) = ("faute dans l'invité", String(localized: "Le run précédent a planté dans le code du jeu (voir le log invité)."))
+        case 5: (kind, summary) = ("sortie du jeu", String(localized: "Le jeu a terminé de lui-même (svcExitProcess)."))
+        default: (kind, summary) = ("tué ou inconnu", String(localized: "Le run précédent a été tué par le système ou s'est arrêté sans rien écrire : mémoire (Jetsam), suspension, ou chien de garde iOS."))
+        }
+
+        let markerText = (try? String(contentsOf: marker, encoding: .utf8)) ?? ""
+        let game = markerText.split(separator: "\n").compactMap { l -> String? in
+            guard l.hasPrefix("game=") else { return nil }
+            return String(l.dropFirst("game=".count)).trimmingCharacters(in: .whitespaces)
+        }.first ?? ""
+
+        let detail = [
+            "verdict : \(kind) (code \(code))",
+            stageText,
+            "dernière ligne de la chaîne : \(chainLast.isEmpty ? "aucune" : chainLast)",
+            "dernière ligne invitée : \(guestLast.isEmpty ? "aucune" : guestLast)",
+        ].joined(separator: "\n")
+
+        // A BUILD that did not finish (not a boot, not a clean end): the note the Library's « Reprendre » reads (System/ResumeBuild.swift).
+        if code != 0, code != 1, code != 5 {
+            ResumeBuild.record(markerText: (try? String(contentsOf: marker, encoding: .utf8)) ?? "", stageLine: stageLine)
+        }
+
+        // Keep the evidence, drop the marker so the verdict is not repeated forever.
+        let kept = docs.appendingPathComponent("gameapp.running.last")
+        try? fm.removeItem(at: kept)
+        try? fm.moveItem(at: marker, to: kept)
+        app("run précédent : \(kind) (code \(code)) — marqueur gardé dans gameapp.running.last")
+        let verdict = Verdict(game: game, code: code, kind: kind, stage: stageText, summary: summary, detail: detail)
+        lastVerdict = verdict
+        return verdict
+    }
+
+    private nonisolated(unsafe) static var launchChecked = false
+
+    /// The verdict of this launch's `previousRun()`, kept for the Crash Doctor (the marker itself is consumed once).
+    private(set) nonisolated(unsafe) static var lastVerdict: Verdict?
+
+    /// The last `bytes` bytes of a file as text (the logs are megabytes), with the partial first line dropped.
+    nonisolated static func tailText(_ url: URL, bytes: Int = 64 * 1024) -> String {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return "" }
+        defer { try? h.close() }
+        let size = (try? h.seekToEnd()) ?? 0
+        let from = size > UInt64(bytes) ? size - UInt64(bytes) : 0
+        try? h.seek(toOffset: from)
+        let data = (try? h.readToEnd()) ?? Data()
+        var text = String(decoding: data, as: UTF8.self)
+        if from > 0, let nl = text.firstIndex(of: "\n") { text = String(text[text.index(after: nl)...]) }
+        return text
+    }
+
+    /// The last non-empty line of a file, reading its tail only (the logs are megabytes).
+    static func tail(_ url: URL, bytes: Int = 16 * 1024) -> String {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return "" }
+        defer { try? h.close() }
+        let size = (try? h.seekToEnd()) ?? 0
+        let from = size > UInt64(bytes) ? size - UInt64(bytes) : 0
+        try? h.seek(toOffset: from)
+        let data = (try? h.readToEnd()) ?? Data()
+        let text = String(decoding: data, as: UTF8.self)
+        return text.split(separator: "\n").last.map(String.init) ?? ""
+    }
+}
+
+/// Keeps the screen on and an assertion alive while a build runs, and records why it ended if iOS
+/// takes the time back: a build that is suspended and then killed leaves *that* line.
+@MainActor
+final class BuildSession {
+    private var assertion: UIBackgroundTaskIdentifier = .invalid
+    private var holding = false
+    private var activeObserver: NSObjectProtocol?
+
+    func hold(_ why: String) {
+        holding = true
+        ScreenAwake.hold("build")
+        if activeObserver == nil {
+            activeObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.reacquireIfNeeded() }
+            }
+        }
+        RunJournal.app("écran maintenu allumé ; assertion d'arrière-plan demandée (\(why))")
+        acquireAssertion()
+    }
+
+    private func reacquireIfNeeded() {
+        guard holding, assertion == .invalid else { return }
+        acquireAssertion()
+    }
+
+    private func acquireAssertion() {
+        endAssertion()
+        assertion = UIApplication.shared.beginBackgroundTask(withName: "ibuildernx.build") { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if BackgroundBuild.shared.isActive {
+                    RunJournal.app("l'assertion d'arrière-plan a expiré ; la tâche iOS 26 continue le build")
+                    self.endAssertion()
+                } else {
+                    let paused = BackgroundBuild.shared.noteBackgroundAssertionExpired()
+                    let inForeground = UIApplication.shared.applicationState == .active
+                    if BackgroundBuildState.fallbackPauseOnAssertionExpiry(pausedByState: paused, inForeground: inForeground,
+                                                                           stopAlreadyRequested: ibuilder_stop_requested() != Int32(IBUILDER_STOP_NONE)) {
+                        _ = ibuilder_request_stop(Int32(IBUILDER_STOP_PAUSE))
+                    }
+                    RunJournal.app(paused || !inForeground
+                                   ? "l'assertion d'arrière-plan a expiré : pause demandée, iOS va suspendre l'app"
+                                   : "l'assertion d'arrière-plan a expiré alors que l'app est au premier plan : le build continue")
+                    self.endAssertion()
+                    // still in the foreground: a fresh assertion covers the next trip to the background (didBecomeActive will not come)
+                    if !paused, inForeground { DispatchQueue.main.async { [weak self] in self?.reacquireIfNeeded() } }
+                }
+            }
+        }
+    }
+
+    private func endAssertion() {
+        guard assertion != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(assertion)
+        assertion = .invalid
+    }
+
+    func release() {
+        holding = false
+        if let activeObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
+            self.activeObserver = nil
+        }
+        ScreenAwake.release("build")
+        endAssertion()
+    }
+}

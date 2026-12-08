@@ -10,7 +10,7 @@ use ibuilder_a64::asm::{self, addi, b, ldrx};
 
 pub static PORT: GamePort = GamePort {
     profile: "01007EF00011E000",
-    digest: "0522f0b52514c8ba",
+    digest: "84db6bcd8e3bc198",
     frame_step: &[("cd57b23fa4bbad65803d9788c01821ee", frame_step)],
     stubs: &[],
     match_frame_step: &[],
@@ -478,6 +478,28 @@ fn taller(ctx: &mut StubCtx, site: i64, orig: &str, load: u32, apply: u32, why: 
     put_b(ctx, site, start, why)
 }
 
+/// `aspect_stub(site, orig, body, why, orig_first)`: the site's original instruction first (or not), then `adrp x16, state` and the body
+fn aspect_stub(
+    ctx: &mut StubCtx,
+    site: i64,
+    orig: &str,
+    body: &[u32],
+    why: &str,
+    orig_first: bool,
+) -> Res<()> {
+    ctx.site(site, orig)?;
+    let start = ctx.here();
+    if orig_first {
+        ctx.emit(orig_word(orig));
+    }
+    adrp_state(ctx, 16)?;
+    for &w in body {
+        ctx.emit(w);
+    }
+    emit_b(ctx, site + 4)?;
+    put_b(ctx, site, start, why)
+}
+
 /// `taller_bit(site, orig, bit, load, apply, why)`: the same behind the test of one bit of the sites mask (+0x54)
 fn taller_bit(
     ctx: &mut StubCtx,
@@ -652,35 +674,109 @@ fn frame_step(ctx: &mut StubCtx) -> Res<()> {
         start,
         "scale apply block taken every frame when the host render scale is not 1.0",
     )?;
-    const OUT: u32 = 0xb9404a10;
+    // OUT (ldr w16, [x16, #0x48]) of the Python is no longer used: the narrow-aware stubs above load the output height themselves
     const LAY: u32 = 0xb9404e10;
     const LAYF: u32 = 0xb9405210;
     const HI9: u32 = 0xb3607e09;
     const HI8: u32 = 0xb3607e08;
     const W4: u32 = 0x2a1003e4;
     const W9: u32 = 0x2a1003e9;
-    for (site, orig, load, apply, why) in [
+    // Narrow-aware 1920x1080 -> (1280, lh) when ow == 1280 (state +0x44) else (1920, oh). On wide taller screens the widths stay 1920/1600 (docked) and 1280/1280 (handheld)
+    // while the heights become oh (+0x48) / lh (+0x4c); on narrow portrait phone windows the output width drops to 1280 x lh, docked 3D renders at 1280 wide (1280.0 / 1280.0)
+    // and handheld 3D scales to 1024 wide (1024.0 / 1280.0 = 0.80, the stock 1280/1600 handheld-to-docked ratio). x16 / x17 are free at every site
+    const NARROW_PAIR_X9: &[u32] = &[
+        0xb9404a11, 0x34000131, 0xb9404611, 0x7114023f, 0x54000081, 0x2a1103e9, 0xb9404e11,
+        0x14000002, 0xb9404a11, 0xb3607e29,
+    ];
+    const NARROW_PAIR_X8: &[u32] = &[
+        0xb9404a11, 0x34000131, 0xb9404611, 0x7114023f, 0x54000081, 0x2a1103e8, 0xb9404e11,
+        0x14000002, 0xb9404a11, 0xb3607e28,
+    ];
+    const NARROW_H_W4: &[u32] = &[
+        0xb9404a11, 0x34000111, 0xb9404611, 0x7114023f, 0x54000061, 0xb9404e11, 0x14000002,
+        0xb9404a11, 0x2a1103e4,
+    ];
+    const NARROW_W_W3: &[u32] = &[
+        0xb9404a11, 0x340000b1, 0xb9404611, 0x7114023f, 0x54000041, 0x2a1103e3,
+    ];
+    const DOCKED_FLOATS_1280: &[u32] = &[
+        0xb9404a11, 0x340000d1, 0xb9404611, 0x7114023f, 0x54000061, 0xd2a89408, 0xf2e89408,
+        0xf9090a68,
+    ];
+    const HANDHELD_FLOATS_1024: &[u32] = &[
+        0xb9404a11, 0x340000b1, 0xb9404611, 0x7114023f, 0x54000041, 0xf2e89008, 0xf9090a68,
+    ];
+    const HANDHELD_SCALED_BASE_1024: &[u32] = &[
+        0xb9404a11, 0x340000b1, 0xb9404611, 0x7114023f, 0x54000041, 0x52a89008, 0xb9121668,
+    ];
+    for (site, orig, body, orig_first, why) in [
         (
             0xc61ef4i64,
             "0987c0f2",
-            OUT,
-            HI9,
-            "output size static, nnMain: 1920x1080 \u{2192} the host's height",
+            NARROW_PAIR_X9,
+            true,
+            "output size static, nnMain: 1920x1080 \u{2192} (ow, lh) in narrow portrait else (1920, oh)",
         ),
         (
             0xc61f28,
             "0987c0f2",
-            OUT,
-            HI9,
+            NARROW_PAIR_X9,
+            true,
             "output size static, nnMain (second path)",
         ),
         (
             0x12618c4,
             "0987c0f2",
-            OUT,
-            HI9,
+            NARROW_PAIR_X9,
+            true,
             "output size static, its getter",
         ),
+        (
+            0x12660cc,
+            "680a09f9",
+            DOCKED_FLOATS_1280,
+            false,
+            "docked 3D output/base widths (1920.0, 1600.0) \u{2192} (1280.0, 1280.0) in narrow portrait",
+        ),
+        (
+            0x12660d4,
+            "0887c0f2",
+            NARROW_PAIR_X8,
+            true,
+            "docked display size 1920x1080 \u{2192} (ow, lh) in narrow portrait else (1920, oh)",
+        ),
+        (
+            0x12660f0,
+            "04878052",
+            NARROW_H_W4,
+            true,
+            "docked viewport height 1080 \u{2192} lh in narrow portrait else oh",
+        ),
+        (
+            0x1266104,
+            "03f08052",
+            NARROW_W_W3,
+            true,
+            "docked viewport width 1920 \u{2192} ow in narrow portrait",
+        ),
+        (
+            0x126611c,
+            "680a09f9",
+            HANDHELD_FLOATS_1024,
+            false,
+            "handheld 3D base width 1280.0 \u{2192} 1024.0 in narrow portrait (preserving 0.80 docked ratio)",
+        ),
+        (
+            0x1266148,
+            "681612b9",
+            HANDHELD_SCALED_BASE_1024,
+            false,
+            "handheld scaled 3D base width 1280.0 \u{2192} 1024.0 in narrow portrait",
+        ),
+    ] {
+        aspect_stub(ctx, site, orig, body, why, orig_first)?;
+    }
+    for (site, orig, load, apply, why) in [
         (
             0xc61f5c,
             "085ac0f2",
@@ -694,20 +790,6 @@ fn frame_step(ctx: &mut StubCtx) -> Res<()> {
             LAY,
             HI9,
             "layout size static, its getter",
-        ),
-        (
-            0x12660d4,
-            "0887c0f2",
-            OUT,
-            HI8,
-            "docked display size 1920x1080",
-        ),
-        (
-            0x12660f0,
-            "04878052",
-            OUT,
-            W4,
-            "docked viewport height 1080",
         ),
         (
             0x1266124,
@@ -942,5 +1024,6 @@ fn frame_step(ctx: &mut StubCtx) -> Res<()> {
     emit_b(ctx, 0xed81f4)?;
     let w = b(0xf75ba4, start)? | 0x80000000;
     ctx.put(0xf75ba4, &[w], "screen copy into a 16:9 picture (camera photo): the screen's middle 16:9 band, not the whole taller screen squashed into it");
+    ctx.add_capability("SCREEN_ASPECT");
     Ok(())
 }

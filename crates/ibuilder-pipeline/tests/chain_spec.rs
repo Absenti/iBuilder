@@ -45,6 +45,7 @@ fn chain_fixture(extra_cfg: &str) -> Chain {
     });
     fx.ctx.adapters = Adapters {
         nup: None,
+        nsp: None,
         profile: Arc::new(MockProfile::new(TID, "main subsdk0 sdk")),
         rewriter: rw.clone(),
         shaders: Some(shaders.clone()),
@@ -54,6 +55,7 @@ fn chain_fixture(extra_cfg: &str) -> Chain {
         boot: Some(boot.clone()),
         launcher: Some(Arc::new(MockLauncher)),
         mods: None,
+        oodle: None,
     };
     fx.ctx.boot_enabled = true;
     let p = fx.p("gameapp.config");
@@ -83,6 +85,11 @@ fn a_full_chain_writes_every_stages_output_and_records_the_build() {
     assert_eq!(
         fs::read_to_string(docs.join(format!("games/{TID}/icon.jpg"))).unwrap(),
         "JPEG"
+    );
+    // the end of a successful build: the library finds the game by its source file name
+    assert_eq!(
+        fs::read_to_string(docs.join(format!("games/{TID}/source.txt"))).unwrap(),
+        "Grizzy.nsp"
     );
     // stage 2: the three modules, in order, main on threads from the memory/thermal decision
     let calls = c.rw.calls.lock().unwrap().clone();
@@ -412,6 +419,37 @@ fn a_failed_shader_stage_does_not_stop_the_chain_but_is_reported_as_a_failure() 
 }
 
 #[test]
+fn a_backend_of_another_chain_than_the_hosts_builds_nothing_and_says_so() {
+    // the backend stamps its libraries with the chain it implements: for a host of another chain stage 3 stops by name, before the split (a library of the one chain stamped
+    // with the other would be accepted by the host and read wrong)
+    let mut c = chain_fixture("");
+    let shaders = Arc::new(MockShaders {
+        shaders: 5,
+        chain: Some("ce42b3f44d72".into()),
+        ..Default::default()
+    });
+    c.fx.ctx.adapters.shaders = Some(shaders.clone());
+    let host = c.fx.ctx.cfg.get_or("shader_chain", "").to_string();
+    assert!(
+        !host.is_empty() && host != "ce42b3f44d72",
+        "the fixture's host chain: {host}"
+    );
+    let rep = run_chain(&mut c.fx.ctx);
+    assert_eq!(rep.rc, RC_NO_SHADER_LIBRARY);
+    assert!(
+        rep.status["shaders"].contains("builds shader chain ce42b3f44d72, the host expects"),
+        "{:?}",
+        rep.status
+    );
+    assert_eq!(
+        shaders.splits.load(Ordering::SeqCst),
+        0,
+        "stopped before the split"
+    );
+    assert_eq!(shaders.builds.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn too_little_free_space_for_the_shaders_is_a_failure_not_none() {
     // review r3 §3.1: one of the five real failures of stage 3 (disk, no backend, split, translation, pack install)
     let mut c = chain_fixture("shader_free_gib=1000000\n");
@@ -666,6 +704,11 @@ fn an_empty_nup_with_its_extraction_on_disk_is_built_without_reading_it() {
     let mut c = chain_fixture("");
     let nup = c.fx.p("Ocarina [0400486024DEC000][v131072].nup");
     write(&nup, "");
+    // the extraction is this game's (nx_extract's RomFS.img.id)
+    write(
+        c.fx.p("extract/RomFS.img.id"),
+        r#"{"title": "0400486024DEC000"}"#,
+    );
     c.fx.set_cfg("nup", &nup.to_string_lossy());
     let reader = Arc::new(CountingNup::default());
     c.fx.ctx.adapters.nup = Some(reader.clone());
@@ -703,10 +746,75 @@ fn an_empty_nup_with_its_extraction_on_disk_is_built_without_reading_it() {
     assert_eq!(reader.calls.load(Ordering::SeqCst), 1);
 }
 
+/// C-1.4: an emptied file of game A whose `extract/` holds game B (a build of B stopped before it dropped ExeFS) is not built from it: B would be built and recorded under A's
+/// file. A file whose name says nothing is matched through the `source.txt` its own build left; a missing file is an error, not a placeholder.
 #[test]
-fn a_placeholder_is_an_empty_or_missing_file() {
+fn an_empty_nup_is_built_from_the_extraction_only_when_it_is_that_games() {
+    // extract/ holds another game
+    let mut c = chain_fixture("");
+    let nup = c.fx.p("Ocarina [0400486024DEC000][v131072].nup");
+    write(&nup, "");
+    write(
+        c.fx.p("extract/RomFS.img.id"),
+        r#"{"title": "0100DFA027504000"}"#,
+    );
+    c.fx.set_cfg("nup", &nup.to_string_lossy());
+    let reader = Arc::new(CountingNup::default());
+    c.fx.ctx.adapters.nup = Some(reader.clone());
+    let rep = run_chain(&mut c.fx.ctx);
+    assert_eq!(rep.rc, RC_FAILED, "{:?}", c.fx.log.lines());
+    assert_eq!(reader.calls.load(Ordering::SeqCst), 0);
+    assert!(
+        c.fx.log.any(|l| l.contains("stage 1 nup FAILED")
+            && l.contains("0100DFA027504000")
+            && l.contains("not the one of")),
+        "{:?}",
+        c.fx.log.lines()
+    );
+    assert!(
+        !c.fx.p(&format!("games/{TID}/source.txt")).exists(),
+        "nothing is recorded under the wrong game"
+    );
+    // no title in the name: the game whose build read this file says so (games/<id>/source.txt); another file's name does not match
+    for (source, ok) in [("My Game.nup", true), ("Other.nup", false)] {
+        let mut c = chain_fixture("");
+        let nup = c.fx.p("My Game.nup");
+        write(&nup, "");
+        write(
+            c.fx.p("extract/RomFS.img.id"),
+            r#"{"title": "0x0400486024DEC000"}"#,
+        );
+        write(c.fx.p("games/0400486024DEC000/source.txt"), source);
+        c.fx.set_cfg("nup", &nup.to_string_lossy());
+        c.fx.ctx.adapters.nup = Some(Arc::new(CountingNup::default()));
+        let rep = run_chain(&mut c.fx.ctx);
+        assert_eq!(rep.rc == RC_OK, ok, "{source}: {:?}", c.fx.log.lines());
+    }
+    // a missing file with an extraction on disk: an error, the reader is not asked and nothing is built
+    let mut c = chain_fixture("");
+    write(
+        c.fx.p("extract/RomFS.img.id"),
+        r#"{"title": "0400486024DEC000"}"#,
+    );
+    let gone = c.fx.p("Ocarina [0400486024DEC000][v131072].nup");
+    c.fx.set_cfg("nup", &gone.to_string_lossy());
+    let reader = Arc::new(CountingNup::default());
+    c.fx.ctx.adapters.nup = Some(reader.clone());
+    let rep = run_chain(&mut c.fx.ctx);
+    assert_eq!(rep.rc, RC_FAILED, "{:?}", c.fx.log.lines());
+    assert_eq!(reader.calls.load(Ordering::SeqCst), 0);
+    assert!(
+        c.fx.log
+            .any(|l| l.contains("stage 1 nup FAILED") && l.contains("is not there")),
+        "{:?}",
+        c.fx.log.lines()
+    );
+}
+
+#[test]
+fn a_placeholder_is_an_empty_file_not_a_missing_one() {
     let fx = Fx::new();
-    assert!(nup_is_placeholder(&fx.p("none.nup")));
+    assert!(!nup_is_placeholder(&fx.p("none.nup")));
     write(fx.p("empty.nup"), "");
     assert!(nup_is_placeholder(&fx.p("empty.nup")));
     write(fx.p("full.nup"), "x");
@@ -1036,7 +1144,8 @@ fn a_broken_certificate_still_fails_and_an_identity_signs_as_before() {
             .contains("the ad hoc signature (export only) failed too")
     );
     assert!(!c.fx.p("gameapp.framework").exists());
-    // with an identity: the ad hoc mode is never called and the stamp has its four lines, as before
+    // with an identity: the ad hoc mode is never called and the stamp has its four lines, as before, then the engine's lines (`previous_engine`: `shader_chain=` when the
+    // config names one, `hyper_abi=`)
     let mut c = chain_fixture("");
     let signer = Arc::new(MockAdhocSigner::default());
     c.fx.ctx.adapters.signer = signer.clone();
@@ -1044,7 +1153,9 @@ fn a_broken_certificate_still_fails_and_an_identity_signs_as_before() {
     assert_eq!(rep.rc, RC_OK);
     assert_eq!(signer.adhoc_calls.load(Ordering::SeqCst), 0);
     let stamp = fs::read_to_string(c.fx.p("gameapp.framework")).unwrap();
-    assert_eq!(stamp.lines().count(), 4, "{stamp}");
+    let engine_line = |l: &str| l.starts_with("shader_chain=") || l.starts_with("hyper_abi=");
+    assert_eq!(stamp.lines().filter(|l| !engine_line(l)).count(), 4, "{stamp}");
+    assert!(stamp.ends_with(&format!("hyper_abi={}\n", ibuilder_pipeline::previous_engine::HYPER_ABI_VERSION)), "{stamp}");
     assert!(!stamp.contains("signature="));
     assert!(!c.fx.log.contains("sign ad hoc"));
     assert_eq!(

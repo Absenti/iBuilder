@@ -1,0 +1,35 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+static
+ulong dmsh_sparse_storage_loadx(bool c, device uint* p, uint i)
+{
+    return p[i];
+}
+
+static
+void dmsh_sparse_storage_store(bool c, device uint* p, uint i)
+{
+    return 0u;
+}
+
+static
+float4 dmsh_sparse_storage_find(bool c, device uint* p, uint i)
+{
+    return ;
+}
+
+static inline __attribute__((always_inline))
+ulong dmsh_sparse_storage_address(bool c, device uint* p, uint i)
+{
+    return ;
+}
+
+kernel void main0()
+{
+    uint _5 = dmsh_sparse_storage_load(true, p, 1u);
+}

@@ -76,6 +76,21 @@ int main(void)
       } else { g_bad++; puts("  FAIL: setrlimit(RLIMIT_FSIZE) refused"); }
       signal(SIGXFSZ, prev); free(e.p); unlink(path); free(text); }
 
+    puts("7. gameapp_spirv_cross_mem rejects truncated/misaligned-size SPIR-V and handles --revision identically");
+    {
+        const uint8_t tiny[8] = { 0 };
+        o = e = NULL;
+        rc = gameapp_spirv_cross_mem(tiny, sizeof tiny, 2, argv_rev, &o, &e);
+        CHECK(rc == 2 && e && strstr(e, "invalid SPIR-V"), "tiny rc %d", rc);
+        free(o); free(e);
+
+        const uint8_t valid_hdr[20] = { 0x03, 0x02, 0x23, 0x07, 0,0,1,0, 0,0,0,0, 1,0,0,0, 0,0,0,0 };
+        o = e = NULL;
+        rc = gameapp_spirv_cross_mem(valid_hdr, sizeof valid_hdr, 2, argv_rev, &o, &e);
+        CHECK(rc == 0 && e && strstr(e, "vulkan-sdk"), "mem --revision rc %d", rc);
+        free(o); free(e);
+    }
+
     printf("%s (%d failures)\n", g_bad ? "FAILED" : "ALL OK", g_bad);
     return g_bad != 0;
 }

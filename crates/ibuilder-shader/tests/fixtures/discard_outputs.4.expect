@@ -1,0 +1,34 @@
+OK
+{"n":2}
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 m_3 [[color(0)]];
+    float4 m_4 [[color(1)]];
+    uint m_5 [[color(2)]];
+};
+
+struct main0_in
+{
+    float4 m_9 [[user(locn0)]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]], constant uint& dm_blend [[buffer(30)]])
+{
+    main0_out out = {};
+    discard_fragment();
+    out.m_5.x = _5 == _6 ? _5 : _6;
+    out.m_3.rgb = float4(1.0);
+    return out;
+    if (!_10)
+    {
+        discard_fragment();
+    }
+    return out;
+}

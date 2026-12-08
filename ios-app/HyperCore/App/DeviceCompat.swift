@@ -1,0 +1,181 @@
+import SwiftUI
+import UIKit
+import Metal
+
+/// Can this device run the games the app builds?
+///
+/// The engine host is linked for iOS 26 (`minos 26.0`) and draws with Metal 4 (`MTLGPUFamilyMetal4`: A14 and
+/// newer), while the app itself installs from iOS 17 (the deployment target is not changed on purpose: an older
+/// iPhone can still list games, import keys and look at the settings).  So the check is made at launch, once:
+///
+///   * `cannotRun`  : iOS older than 26, or a GPU without the Metal 4 family.  « Build » and « Jouer » are refused
+///                    with the reason (`Shelf`, the buttons), the Library shows a red banner.
+///   * notes        : the device runs games, with a caveat.  No BC textures (A14 to A16: the host decodes them on
+///                    the CPU, a slower texture path) and less than 6 GB of memory (heavy games are at the limit).
+///
+/// `-simulateCompat old|nometal4|nobc|lowram` (a launch argument) forces a verdict, for the simulator screenshots.
+enum DeviceCompat {
+    struct Report {
+        var osVersion: String
+        var osMajor: Int
+        /// nil: unknown (iOS older than 26 does not have the family at all)
+        var metal4: Bool?
+        /// nil: unknown (no Metal device)
+        var bcTextures: Bool?
+        var memoryBytes: UInt64
+        var gpuName: String
+        var model: String
+    }
+
+    static let requiredOS = 26
+    /// below this many bytes of RAM a heavy game is at the limit (a « 6 Go » iPhone reports about 5.7 GB, a « 4 Go » one 3.9 GB)
+    static let lowMemoryBytes: UInt64 = 5_000_000_000
+
+    /// « iPhone » or « iPad »: the product name in on-screen text (`String(localized: "Libre sur cet \(deviceWord)")`). Not translated:
+    /// French « cet / l' / Sur mon », English « this / On My », Spanish « este / En mi » and Chinese « 我的 » fit both names.
+    static var deviceWord: String { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }
+    /// The SF Symbol of this device (`iphone` / `ipad`), beside `deviceWord`.
+    static var deviceSymbol: String { UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone" }
+
+    static let report: Report = {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        var r = Report(osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+                       osMajor: v.majorVersion, metal4: nil, bcTextures: nil,
+                       memoryBytes: ProcessInfo.processInfo.physicalMemory, gpuName: "inconnu", model: hardwareModel())
+        if let device = MTLCreateSystemDefaultDevice() {
+            r.gpuName = device.name
+            r.bcTextures = device.supportsBCTextureCompression
+            // MTLGPUFamilyMetal4 = 5002 (the Swift overlay of this SDK does not name it)
+            if #available(iOS 26.0, *), let metal4 = MTLGPUFamily(rawValue: 5002) { r.metal4 = device.supportsFamily(metal4) }
+        }
+        if let s = simulated {
+            // a made-up device that is fine, then the one defect asked for
+            r.osMajor = 26; r.metal4 = true; r.bcTextures = true; r.memoryBytes = 8_000_000_000
+            switch s {
+            case "old": r.osMajor = 18; r.osVersion = "18.5 (simulé)"; r.metal4 = nil
+            case "nometal4": r.metal4 = false
+            case "nobc": r.bcTextures = false
+            case "lowram": r.memoryBytes = 4_000_000_000
+            default: break   // "ok"
+            }
+        }
+        return r
+    }()
+
+    static let isSimulator: Bool = {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        return false
+        #endif
+    }()
+
+    private static var simulated: String? {
+        let args = ProcessInfo.processInfo.arguments
+        guard let i = args.firstIndex(of: "-simulateCompat"), i + 1 < args.count else { return nil }
+        return args[i + 1]
+    }
+
+    /// `hw.machine` (« iPhone16,2 »): what a report names the device by.
+    static func hardwareModel() -> String {
+        var size = 0
+        sysctlbyname("hw.machine", nil, &size, nil, 0)
+        var buf = [CChar](repeating: 0, count: max(size, 1))
+        sysctlbyname("hw.machine", &buf, &size, nil, 0)
+        return String(cString: buf)
+    }
+
+    // MARK: Verdict
+
+    /// Why games cannot run here, or nil.  The first line of the Library's red banner, and what `Shelf` says when a button is pressed anyway.
+    static var blockReason: String? {
+        // The iOS Simulator's GPU reports no Metal 4 and no BC textures whatever the Mac is, and the project's simulator checks
+        // (builds, selftests) need Build and Jouer: the simulator is never blocked; the log still says what the GPU answered.
+        // `-simulateCompat ...` forces a verdict there for the screenshots.
+        if isSimulator && simulated == nil { return nil }
+        let r = report
+        if r.osMajor < requiredOS {
+            return String(localized: "Cet \(deviceWord) ne peut pas lancer les jeux : il faut iOS \(requiredOS) ou plus récent (iOS \(r.osMajor) installé).")
+        }
+        if r.metal4 == false {
+            return String(localized: "Cet \(deviceWord) ne peut pas lancer les jeux : il faut une puce A14 ou plus récente (le GPU n'a pas Metal 4).")
+        }
+        return nil
+    }
+
+    static var canRun: Bool { blockReason == nil }
+
+    /// The softer notes for a device that can run games.
+    static var notes: [String] {
+        if isSimulator && simulated == nil { return [] }
+        let r = report
+        var out: [String] = []
+        if r.bcTextures == false {
+            out.append(String(localized: "Cet \(deviceWord) n'a pas les textures BC (puces A14 à A16) : le moteur les décode avec le processeur, le chargement des textures est plus lent et prend plus de mémoire."))
+        }
+        if r.memoryBytes < lowMemoryBytes {
+            let gb = Int((Double(r.memoryBytes) / 1e9).rounded())
+            out.append(String(localized: "\(gb) Go de mémoire : les jeux lourds sont à la limite et iOS peut les fermer."))
+        }
+        return out
+    }
+
+    // MARK: Diagnostics
+
+    static var reportText: String {
+        let r = report
+        func yn(_ b: Bool?) -> String { b.map { $0 ? "oui" : "non" } ?? "inconnu" }
+        var lines = [
+            "appareil : \(r.model) · iOS \(r.osVersion)",
+            "GPU : \(r.gpuName) · Metal 4 : \(yn(r.metal4)) · textures BC : \(yn(r.bcTextures))",
+            String(format: "mémoire : %.1f Go", Double(r.memoryBytes) / 1e9),
+        ]
+        if let why = blockReason { lines.append("VERDICT : les jeux ne peuvent PAS tourner — \(why)") }
+        else { lines.append("verdict : les jeux peuvent tourner" + (notes.isEmpty ? "" : " (avec réserves)")) }
+        lines.append(contentsOf: notes.map { "note : \($0)" })
+        if let s = simulated { lines.append("(verdict simulé : -simulateCompat \(s))") }
+        else if isSimulator { lines.append("(simulateur : le GPU du simulateur ne compte pas, ni Build ni Jouer ne sont bloqués)") }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Once at launch: the NSLog line, the run journal (Réglages › Journaux) and `Documents/.diag/device.txt` (Diagnostics).
+    static func logOnce() {
+        let text = reportText
+        for line in text.split(separator: "\n") {
+            NSLog("[compat] %@", String(line))
+            RunJournal.app("compatibilité — \(line)")
+        }
+        let dir = Engine.documents.appendingPathComponent(".diag", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? (text + "\n").write(to: dir.appendingPathComponent("device.txt"), atomically: true, encoding: .utf8)
+    }
+}
+
+/// The Library's banner: red when games cannot run on this device, amber (softer) for the notes.  Not a button: nothing to open.
+struct CompatBanner: View {
+    var body: some View {
+        if let why = DeviceCompat.blockReason {
+            line(why, tone: Theme.error, symbol: "xmark.octagon.fill", id: "compat-blocked",
+                 detail: "Tu peux ajouter des jeux, importer tes clés et régler l'app ; « Build » et « Jouer » sont désactivés.")
+        } else {
+            ForEach(DeviceCompat.notes, id: \.self) { line($0, tone: Theme.warn, symbol: "exclamationmark.triangle.fill", id: "compat-note", detail: nil) }
+        }
+    }
+
+    /// `text` is final text (built with `String(localized:)` in `DeviceCompat`); `detail` is a literal, so a key.
+    private func line(_ text: String, tone: Color, symbol: String, id: String, detail: LocalizedStringKey?) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: symbol).font(.system(size: 13, weight: .bold)).foregroundStyle(tone).padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(text).font(Theme.body(13, .medium)).foregroundStyle(tone)
+                if let detail { Text(detail).font(Theme.body(12)).foregroundStyle(Theme.muted) }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(tone.opacity(0.15)))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier(id)
+    }
+}

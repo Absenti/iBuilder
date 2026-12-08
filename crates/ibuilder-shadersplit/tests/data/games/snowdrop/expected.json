@@ -12,10 +12,12 @@
   "pkg/vs_data.bin": "ce47e79a1b1f9945f8d658cf3d800976a4c5c2dc5d6b55accc8ff70c13bb6345",
   "pkg/vs_main.bin": "9eab4c8c27e72dadeb6926277729d2a6a7c82067da7959d9f26d008d6dc34005",
   "pkg/vs_pack.bin": "5a364354b9948f8a76946e9c36cd295822d24697bd16b507e94e57fac879bf2e",
+  "tables/geo_pairs.tsv": "b4989992f12bee31a87641cb7a67c9b8797eac2416099e04537fed339ccdb5ff",
+  "tables/mesh_pairs.tsv": "83289a9d391fc2b28868ab508dd2a0349a3a4a3243df99d9f4c522d4b4159598",
   "tables/pso_pairs.tsv": "f7ff7877621c87f2aad2cfbdd8d307f55c6b02161dd3e80adb19a3eb2f668d57",
   "tables/shader_facts.tsv": "62f8952834d0d9d94599c0b5e0ff2e3847f70598af418b9c4d8be5ae6f8cb022",
   "tables/shader_map.tsv": "70f5e6171def4b76669ac76aee964988d3e16ce787875b75a7fbbe7a80de98f6",
-  "tables/shader_pairs.tsv": "195a6c72a09e2e8498ef2e6217d7fd47510c76093823cfae86086179e7c88014"
+  "tables/shader_pairs.tsv": "7ae47d8f59e28f3f9a1a0067ea3a6e30f8f05f54d7d481b484ce2855007c5ffa"
  },
  "log": [
   "[RED] /Pack/cut_after_first_block.slice Snowdrop zlib record @0x38: block @0x116 did not finish at 35220 raw bytes (its shaders are left out)",
@@ -28,7 +30,7 @@
   "[RED] /Pack/head_shorter_than_stream.slice Snowdrop zlib record @0x38: block @0x38 did not finish at 276 raw bytes (its shaders are left out)",
   "[RED] 8 file(s) could not be read, their shaders are left out (first: /Pack/cut_after_first_block.slice Snowdrop zlib record @0x38: block @0x116 did not finish at 35220 raw bytes)",
   "single-stage programs: 1 vertex shaders are paired with a cover of 1 pixel shader(s) (c060aabb3a7a3298)",
-  "shaders: 24 (compute 3, domain 1, geometry 1, hull 1, pixel 7, vertex 11); sources data 16, pack 6, main 2; compute shader answers 3 rows; variation pairs 2"
+  "shaders: 24 (compute 3, domain 1, geometry 1, hull 1, pixel 7, vertex 11); sources data 16, pack 6, main 2; compute shader answers 3 rows; variation pairs 1 (+ 1 cover)"
  ],
  "shaders": 24,
  "updates": []

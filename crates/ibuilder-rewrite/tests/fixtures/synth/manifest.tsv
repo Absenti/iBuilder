@@ -1,5 +1,7 @@
 #! shipped-engine	75c7336105c9d5b3674aa84e030ff69da3e35381	be6c194a9d2d969b6a02d5efcc0c093ff3263a08fde71ccb5ef6b0c4f52be8a8
+#! next-engine	2b67b381940b47a95b00a6630a0740304e8727f7	8ef6e086c46826677f295c159c7a159308d0b45f5649f8902658b44faf42c5f8
 # shipped-engine: the source revision of the engine the app ships (first line of out-stage/out-engine/stamp.txt) and the sha256 of that stamp.txt (the pin tests/synthetic.rs checks)
+# next-engine: the same for the engine src/tables.rs is generated from, the oracle of the `main` cases (rows `next`; see the docstring)
 # every case is a parity case: the Rust must write these files and print this stdout, or stop with the `error` row's message
 # written by tools/synth_manifest.py (also called by tools/export_fixtures.py); do not edit by hand
 # case	module name	file (stdout = what patch_nso.py printed; error = it stopped)	sha256 of the shipped Python's output, or its message	oracle
@@ -127,20 +129,20 @@ tmpl_23	m	gates.tsv	d62bcd6409306fb1a267febd4428537b02f993f8cbb788a291990abb7c59
 tmpl_23	m	obs.tsv	d144a3c6f546ca19a1418c74cd21f3b1086da1d17f527eae6b6f7c16442ecc4a	shipped
 tmpl_23	m	patched.bin	563b5cb60e0261b33a80b3761254b2691e72075796920243ff1fcdfe4980c055	shipped
 tmpl_23	m	sites.tsv	473dc13e192bcad4038ead8a8ce171cf7d6282d484eb8188eb6c45282c7cd208	shipped
-stub_ori	main	stdout	e004a74cf02cd0273237394bea38ebb9984fb473c61c6c4075a54cbaac82d4f6	shipped
-stub_ori	main	changed.tsv	0dfca347973f9a9d60353af1cdd211d43416422c1604b6bbe48ec59f0dd1cdcb	shipped
-stub_ori	main	cuts.tsv	7f3c93dd80851ab3a7e71b3e209762ede304c864284c124461200cad3382ce14	shipped
-stub_ori	main	fixups.tsv	efeb94d6ee6f3f9d5d2bbce7af68c95a80e8d03d3c3c448ba716816280faf848	shipped
-stub_ori	main	gates.tsv	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	shipped
-stub_ori	main	match.tsv	cf4d9c5a04e11f8fa6cfd19e102e0e1c61875441879e9ec2dcbe76d97aa4cb18	shipped
-stub_ori	main	obs.tsv	4c0a5c87e88d975be3b1441122dd6649c3c3afc5d1cc5b1c833ac6f990761ab5	shipped
-stub_ori	main	patched.bin	1f26d0f7461f39516ebf64317f7fb4b596f23eedb1166337728850fa2dbf7737	shipped
-stub_ori	main	sites.tsv	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	shipped
-stub_ttyd	main	stdout	05ce90450d591bbd281219da42560555f55d283bb81e596bbd371347da60b08a	shipped
-stub_ttyd	main	changed.tsv	1cb25593e5af53e28f26d52b01454dc11841ec2b36cccbb44ecf754febce31af	shipped
-stub_ttyd	main	cuts.tsv	6c9800af0e797bc150d2dfb21c33aace1b8cd4d02764ed26b5924928d20cf0bb	shipped
-stub_ttyd	main	fixups.tsv	e97c2ff1eb794a3863659c2424b9503bb4f9d55a40e100e73562ff725c458e35	shipped
-stub_ttyd	main	gates.tsv	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	shipped
-stub_ttyd	main	obs.tsv	38f43cad002c52cf0edcc4a5b2ff1fe7ea10001cf1ea628eb33422f65422fe53	shipped
-stub_ttyd	main	patched.bin	1398660892bf84d78d652981b0a577d229e98ac93164aa65815e739958973b39	shipped
-stub_ttyd	main	sites.tsv	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	shipped
+stub_ori	main	stdout	4d2da2d2c5a852823a51a5a3e725978fa65fc8e315ddf9be74bcb6f062904538	next
+stub_ori	main	changed.tsv	0dfca347973f9a9d60353af1cdd211d43416422c1604b6bbe48ec59f0dd1cdcb	next
+stub_ori	main	cuts.tsv	7f3c93dd80851ab3a7e71b3e209762ede304c864284c124461200cad3382ce14	next
+stub_ori	main	fixups.tsv	f434df89e31b1a81f7d28299334611c25dabb23cc202f46a92c396dc8cd8a729	next
+stub_ori	main	gates.tsv	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	next
+stub_ori	main	match.tsv	4bab61ab3af42491f000389828614f29d61d48e550d05375a9a4a4716593a661	next
+stub_ori	main	obs.tsv	4c0a5c87e88d975be3b1441122dd6649c3c3afc5d1cc5b1c833ac6f990761ab5	next
+stub_ori	main	patched.bin	1f26d0f7461f39516ebf64317f7fb4b596f23eedb1166337728850fa2dbf7737	next
+stub_ori	main	sites.tsv	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	next
+stub_ttyd	main	stdout	5c7f2e67c20a73fd6fe3990863b569871dfd55e1be9e827cb35c8ed7fd6f5914	next
+stub_ttyd	main	changed.tsv	1cb25593e5af53e28f26d52b01454dc11841ec2b36cccbb44ecf754febce31af	next
+stub_ttyd	main	cuts.tsv	6c9800af0e797bc150d2dfb21c33aace1b8cd4d02764ed26b5924928d20cf0bb	next
+stub_ttyd	main	fixups.tsv	2a6367dc3899f718bf1d77a90d88e53c39d187715ee37676388d4ceeb2c7aabe	next
+stub_ttyd	main	gates.tsv	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	next
+stub_ttyd	main	obs.tsv	38f43cad002c52cf0edcc4a5b2ff1fe7ea10001cf1ea628eb33422f65422fe53	next
+stub_ttyd	main	patched.bin	1398660892bf84d78d652981b0a577d229e98ac93164aa65815e739958973b39	next
+stub_ttyd	main	sites.tsv	e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855	next

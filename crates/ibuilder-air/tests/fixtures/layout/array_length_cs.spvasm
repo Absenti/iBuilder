@@ -1,0 +1,47 @@
+; OpArrayLength: the element count of the runtime array closing a storage buffer (416 compute, 8 fragment and 1 vertex
+; shaders of the LunarG corpus). Metal has no in-shader buffer length: SPIRV-Cross reads it from `spvBufferSizeConstants`,
+; a table the API side fills (here: an argument buffer member, plus [[buffer(25)]] in discrete mode), and the engine binds
+; no such table. The translator refuses the shader (spv_to_air.cpp, OpArrayLength).
+; in{uint hdr; uint data[];} at binding 0, out[] at binding 1; thread t writes out[t] = in.data.length() + t.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 64 1 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %rta ArrayStride 4
+               OpMemberDecorate %In 0 Offset 0
+               OpMemberDecorate %In 1 Offset 4
+               OpDecorate %In Block
+               OpMemberDecorate %Out 0 Offset 0
+               OpDecorate %Out Block
+               OpDecorate %in DescriptorSet 0
+               OpDecorate %in Binding 0
+               OpDecorate %in NonWritable
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 1
+       %void = OpTypeVoid
+     %fnvoid = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+        %rta = OpTypeRuntimeArray %uint
+         %In = OpTypeStruct %uint %rta
+        %Out = OpTypeStruct %rta
+     %ptr_In = OpTypePointer StorageBuffer %In
+    %ptr_Out = OpTypePointer StorageBuffer %Out
+ %ptr_sbuint = OpTypePointer StorageBuffer %uint
+  %ptr_in_v3 = OpTypePointer Input %v3uint
+     %uint_0 = OpConstant %uint 0
+         %in = OpVariable %ptr_In StorageBuffer
+        %out = OpVariable %ptr_Out StorageBuffer
+        %gid = OpVariable %ptr_in_v3 Input
+
+       %main = OpFunction %void None %fnvoid
+         %m0 = OpLabel
+         %g3 = OpLoad %v3uint %gid
+          %t = OpCompositeExtract %uint %g3 0
+          %n = OpArrayLength %uint %in 1
+          %r = OpIAdd %uint %n %t
+       %pout = OpAccessChain %ptr_sbuint %out %uint_0 %t
+               OpStore %pout %r
+               OpReturn
+               OpFunctionEnd

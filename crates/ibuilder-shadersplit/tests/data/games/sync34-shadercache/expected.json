@@ -1,0 +1,18 @@
+{
+ "dlc": [],
+ "files": {
+  "pkg/ps_data.bin": "c2366cdfbbefb998c83bd204abbfa44b46dc51be2a3606979dd6561ab6beab06",
+  "pkg/vs_data.bin": "24e03c4aad4bceac778e0759783b4da4a7c6cfcff976d00663cc41620f2831ad",
+  "tables/geo_pairs.tsv": "b4989992f12bee31a87641cb7a67c9b8797eac2416099e04537fed339ccdb5ff",
+  "tables/mesh_pairs.tsv": "83289a9d391fc2b28868ab508dd2a0349a3a4a3243df99d9f4c522d4b4159598",
+  "tables/pso_pairs.tsv": "f7ff7877621c87f2aad2cfbdd8d307f55c6b02161dd3e80adb19a3eb2f668d57",
+  "tables/shader_facts.tsv": "f2ba7b14c9b0912d59d94603955272d90ab8f1b5b538d5f541340e5c62f089cb",
+  "tables/shader_map.tsv": "4d55138752e29c7c9313a5e52f685b9e896cfbe5ac8d5469b29828247374f3e6",
+  "tables/shader_pairs.tsv": "5aa0373962553e0efbf27dc253b41c266a952c062b997b4f07f05d24b0e3e7a8"
+ },
+ "log": [
+  "shaders: 9 (pixel 5, vertex 4); sources data 9; compute shader answers 0 rows; variation pairs 0"
+ ],
+ "shaders": 9,
+ "updates": []
+}

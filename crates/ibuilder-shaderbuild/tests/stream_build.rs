@@ -197,6 +197,7 @@ impl Finisher for PairFin {
             ],
             ps_locs,
             log: Vec::new(),
+            final_spv: None,
         }
     }
 }

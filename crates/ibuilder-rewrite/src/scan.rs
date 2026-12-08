@@ -77,21 +77,34 @@ fn function_starts(img: &[u8], text_end: i64) -> Res<Vec<i64>> {
 /// stxp, any size (each with its fixed fields exact; not CAS or CASP). Setting bit 15 makes each the same instruction
 /// with ordering.
 fn exclusive_order_sites(img: &[u8], ranges: &[(i64, i64)]) -> Vec<i64> {
-    let mut out = Vec::new();
+    let mut pcs: Vec<(i64, i64)> = Vec::new();
     for &(s, e) in ranges {
-        let mut o = s;
-        while o + 4 <= e {
-            let w = rd32(img, o as usize);
-            if w & 0x3FFFFC00 == 0x085F7C00
-                || w & 0xBFFF8000 == 0x887F0000
-                || w & 0x3FE0FC00 == 0x08007C00
-                || w & 0xBFE08000 == 0x88200000
-            {
-                out.push(o);
-            }
-            o += 4;
+        let mut lo = s;
+        while lo < e {
+            pcs.push((lo, (lo + 0x100000).min(e)));
+            lo += 0x100000;
         }
     }
+    let mut out: Vec<i64> = pcs
+        .par_iter()
+        .flat_map(|&(s, e)| {
+            let mut v = Vec::new();
+            let mut o = s;
+            while o + 4 <= e {
+                let w = rd32(img, o as usize);
+                if w & 0x3FFFFC00 == 0x085F7C00
+                    || w & 0xBFFF8000 == 0x887F0000
+                    || w & 0x3FE0FC00 == 0x08007C00
+                    || w & 0xBFE08000 == 0x88200000
+                {
+                    v.push(o);
+                }
+                o += 4;
+            }
+            v
+        })
+        .collect();
+    out.sort_unstable();
     out
 }
 
@@ -643,28 +656,39 @@ impl Solver {
         }
     }
 
-    /// With several workers: solve ahead, in parallel, every range [`may_solve`] picks (each solve is a function of the
-    /// image, which the function loop does not write, and of the ranges). An error of the shared first step is left for
-    /// the loop to raise where the Python would.
-    fn presolve(&mut self, rw: &Rw) {
-        if rayon::current_num_threads() < 2 || self.prepare(rw).is_err() {
+    fn prepare_only(&mut self, rw: &Rw) {
+        if rayon::current_num_threads() >= 2 {
+            let _ = self.prepare(rw);
+        }
+    }
+
+    fn presolve_batch(&mut self, rw: &Rw, start_idx: usize, batch_funcs: &[(i64, i64)], batch_ins: &[Vec<Ins>]) {
+        if rayon::current_num_threads() < 2 {
             return;
         }
         let Some(Ok((entries, _))) = &self.init else {
             return;
         };
-        let mut cand: Vec<usize> = entries.keys().copied().collect();
-        cand.sort_unstable();
-        let cand: Vec<(i64, i64)> = cand.into_iter().map(|k| self.funcs[k]).collect();
+        let mut cand: Vec<(usize, (i64, i64))> = Vec::new();
+        for (bi, &ab) in batch_funcs.iter().enumerate() {
+            if entries.contains_key(&(start_idx + bi)) {
+                cand.push((bi, ab));
+            }
+        }
+        if cand.is_empty() {
+            return;
+        }
         let img = &rw.img.b[..];
-        let args: Vec<SolveArgs> = cand.iter().map(|&(fa, fb)| self.args(rw, fa, fb)).collect();
+        let args: Vec<SolveArgs> = cand.iter().map(|&(_, (fa, fb))| self.args(rw, fa, fb)).collect();
         let empty = PySet::new();
         let out: Vec<Result<Solved, String>> = cand
             .par_iter()
             .zip(args.par_iter())
-            .map(|(&(fa, fb), a)| solve_with(img, &disasm_fn(img, fa, fb), a, &empty))
+            .map(|(&(bi, _), a)| solve_with(img, &batch_ins[bi], a, &empty))
             .collect();
-        self.pre = cand.into_iter().zip(out).collect();
+        for ((_, ab), r) in cand.into_iter().zip(out) {
+            self.pre.insert(ab, r);
+        }
     }
 
     /// `solve_fn`: solve (fa, fb) with the targets `outside` of tables elsewhere, and keep the answer
@@ -758,6 +782,8 @@ pub fn run(rw: &mut Rw) -> Res<()> {
         rw.stats.push(("exclusive_ordered", ordered.len() as u64));
     }
     rw.ordered = ordered.into_iter().collect();
+    // opt-in: LL/SC loops (now all ordered) to LSE atomics, before anything reads the image
+    rw.apple_silicon_turbo();
     // stack frames of a size that is not a multiple of 16
     for (s, a, size) in odd_sp_frames(&rw.img.b, &rw.code_ranges) {
         let r = (size + 15) & !15;
@@ -852,7 +878,7 @@ pub fn run(rw: &mut Rw) -> Res<()> {
         init: None,
         late: HashMap::new(),
     };
-    solver.presolve(rw);
+    solver.prepare_only(rw);
     let mut newly_accepted: HashSet<i64> = HashSet::new();
     let mut rmid_all: HashSet<i64> = HashSet::new();
     // the unwind functions' ends, for the conditional selects with an x18 source that need a proof about the rest of their function (`function_ends`, engine patch 0409)
@@ -879,15 +905,16 @@ pub fn run(rw: &mut Rw) -> Res<()> {
                 end += 1;
             }
             let img = &rw.img.b[..];
-            decoded = if end - k == 1 {
-                std::iter::once(disasm_fn(img, fa, fb)).collect()
+            let batch_vec: Vec<Vec<Ins>> = if end - k == 1 {
+                vec![disasm_fn(img, fa, fb)]
             } else {
                 funcs[k..end]
                     .par_iter()
                     .map(|&(a, b)| disasm_fn(img, a, b))
-                    .collect::<Vec<_>>()
-                    .into()
+                    .collect()
             };
+            solver.presolve_batch(rw, k, &funcs[k..end], &batch_vec);
+            decoded = batch_vec.into();
         }
         let insl = decoded
             .pop_front()
@@ -1309,7 +1336,7 @@ fn emit_all(rw: &mut Rw, spin_cand: BTreeMap<i64, Vec<i64>>) -> Res<()> {
             )));
         }
         rw.use_area(o.off);
-        let st = crate::sites::site_obs(rw, o.off, o.number, w)?;
+        let st = crate::sites::site_obs(rw, o.off, o.number, w, None)?;
         rw.put_branch(o.off, st)?;
         rw.stat("obs");
     }
@@ -1363,7 +1390,12 @@ fn emit_all(rw: &mut Rw, spin_cand: BTreeMap<i64, Vec<i64>>) -> Res<()> {
     for o in &region_obs {
         rw.use_area(o.off);
         let w = u32::from_str_radix(&o.word, 16).unwrap();
-        let st = crate::sites::site_obs(rw, o.off, o.number, w)?;
+        let replay = if o.number == crate::rewriter::OBS_UE_MALLOC {
+            rw.ue_malloc.as_ref().and_then(|f| f.publish)
+        } else {
+            None
+        };
+        let st = crate::sites::site_obs(rw, o.off, o.number, w, replay)?;
         rw.put_branch(o.off, st)?;
         rw.stat("obs");
     }

@@ -1,0 +1,367 @@
+# engine-patches-next only: OOM allocation trim+retry (DM_MEMORY_OOM_TRIM), malloc_zone_pressure_relief on critical memory pressure (DM_MEMORY_RELIEF), and chunked residency commits (DM_NVN_RES_TRICKLE_MB); test t_oom_relief.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 3dda175..d85764b 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -1200,6 +1200,7 @@ static inline void fam_mark_valid(id<MTLTexture> t) {
+     uint64_t wh = 0; NvImageHeap *o = fam_owner(t, &wh);
+     if (o) fam_set_valid(o, wh);
+ }
++static int oom_trim_retry(const char *what);
+ // A waiting heap can cover a nearby dynamic-resolution size. For new heaps, cap the extra space so a single large target does not keep tens of MB resident for reuse (RH_SLACK in nvn_rt_recycle.h).
+ static id<MTLHeap> rh_heap(uint64_t size, MTLStorageMode sm, MTLCPUCacheMode cm, MTLHazardTrackingMode hm, int *reused) {
+     *reused = 0;
+@@ -1225,6 +1226,7 @@ static inline void fam_mark_valid(id<MTLTexture> t) {
+     MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.type = MTLHeapTypePlacement; hd.size = on ? rh_alloc_size(size, p.exact_alloc) : size;
+     hd.storageMode = sm; hd.cpuCacheMode = cm; hd.hazardTrackingMode = hm;
+     id<MTLHeap> h = [g_dev newHeapWithDescriptor:hd];
++    if (!h && oom_trim_retry("rh_heap")) h = [g_dev newHeapWithDescriptor:hd];
+     if (h && on) atomic_fetch_add(&g_rh_made, 1);
+     return h;
+ }
+@@ -1312,6 +1314,53 @@ static sys_mem_t sys_mem(void) {
+ static _Atomic int g_mp_want;   // the level a trim was asked at (1 warn, 2 critical), taken by mem_trim
+ static _Atomic int g_mp_cur;    // current OS memory pressure level (0 normal, 1 warn, 2 critical), for sustained pkg_sweep
+ static _Atomic uint64_t g_mp_n[3], g_mp_trims, g_mp_freed;   // events by level (0 back to normal), trims made, bytes they gave back
++static _Atomic uint64_t g_mp_relief_n, g_oom_retry_n;        // 0552: malloc_zone_pressure_relief calls and OOM trim+retry attempts
++static _Atomic int g_mem_relief_m = -1, g_oom_trim_m = -1;
++static uint64_t g_oom_phys_gb_test;
++static int is_high_ram_ios_device(void) {
++    if (g_oom_phys_gb_test) return g_oom_phys_gb_test >= 10;
++#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
++    uint64_t mem = 0; size_t sz = sizeof mem;
++    if (sysctlbyname("hw.memsize", &mem, &sz, NULL, 0) == 0 && mem >= (10ULL << 30)) return 1;
++#endif
++    return 0;
++}
++static int mem_relief_mode(void) {
++    int m = atomic_load_explicit(&g_mem_relief_m, memory_order_acquire);
++    if (m < 0) {
++        const char *e = getenv("DM_MEMORY_RELIEF");
++        m = e && *e ? atoi(e) : !is_high_ram_ios_device();
++        if (m < 0) m = 0;
++        atomic_store_explicit(&g_mem_relief_m, m, memory_order_release);
++    }
++    return m;
++}
++static int oom_trim_on(void) {
++    int m = atomic_load_explicit(&g_oom_trim_m, memory_order_acquire);
++    if (m < 0) {
++        const char *e = getenv("DM_MEMORY_OOM_TRIM");
++        m = (e && *e) ? (strcmp(e, "0") != 0) : 1;
++        atomic_store_explicit(&g_oom_trim_m, m, memory_order_release);
++    }
++    return m;
++}
++static _Atomic uint64_t g_res_trickle_bytes = UINT64_MAX;
++static uint64_t res_trickle_limit(void) {
++    uint64_t v = atomic_load_explicit(&g_res_trickle_bytes, memory_order_relaxed);
++    if (v == UINT64_MAX) {
++        const char *e = getenv("DM_NVN_RES_TRICKLE_MB");
++        double mb = e && *e ? atof(e) : 0.0;
++        if (isfinite(mb) && mb > 0.0) {
++            if (mb > 16384.0) mb = 16384.0;
++            v = (uint64_t)(mb * 1048576.0);
++        } else {
++            v = 0;
++        }
++        atomic_store_explicit(&g_res_trickle_bytes, v, memory_order_relaxed);
++    }
++    return v;
++}
++static int oom_trim_retry(const char *what);
+ static _Atomic uint64_t g_sweep_n, g_sweep_bytes;   // idle uploaded textures freed without memory pressure (pkg_sweep)
+ static uint32_t g_sweep_last;   // g_tu_now of the last pkg_evict_idle scan (mem_trim or pkg_sweep)
+ static int g_mp_act_lv = -1;
+@@ -1448,10 +1497,32 @@ static void res_commit_retiring(NSArray<id<MTLAllocation>> *staging) { @autorele
+     uint64_t dt = 0;
+     if (n) {
+         uint64_t t0 = commit_now();
+-        for (size_t i = 0; i < n; i++) { if (q[i].add) [g_res addAllocation:(__bridge id<MTLAllocation>)q[i].o]; else [g_res removeAllocation:(__bridge id<MTLAllocation>)q[i].o]; }
+-        [g_res commit];
+-        dt = commit_now() - t0;
+-        pthread_mutex_lock(&g_res_mu); g_rs_commits++; g_rs_commit_ns += dt; pthread_mutex_unlock(&g_res_mu);
++        uint64_t trickle = res_trickle_limit();
++        if (!trickle) {
++            for (size_t i = 0; i < n; i++) { if (q[i].add) [g_res addAllocation:(__bridge id<MTLAllocation>)q[i].o]; else [g_res removeAllocation:(__bridge id<MTLAllocation>)q[i].o]; }
++            [g_res commit];
++            dt = commit_now() - t0;
++            pthread_mutex_lock(&g_res_mu); g_rs_commits++; g_rs_commit_ns += dt; pthread_mutex_unlock(&g_res_mu);
++        } else {
++            // 0552: replay residency ops in strict FIFO order, committing additions in chunks bounded by DM_NVN_RES_TRICKLE_MB (always >= 1 allocation per chunk)
++            uint64_t commits = 0, chunk = 0; int dirty = 0;
++            for (size_t i = 0; i < n; i++) {
++                id<MTLAllocation> obj = (__bridge id<MTLAllocation>)q[i].o;
++                if (q[i].add) {
++                    uint64_t sz = obj.allocatedSize;
++                    if (dirty && chunk > 0 && chunk + sz > trickle) { [g_res commit]; commits++; chunk = 0; dirty = 0; }
++                    [g_res addAllocation:obj];
++                    chunk += sz; dirty = 1;
++                    if (chunk >= trickle) { [g_res commit]; commits++; chunk = 0; dirty = 0; }
++                } else {
++                    [g_res removeAllocation:obj];
++                    dirty = 1;
++                }
++            }
++            if (dirty) { [g_res commit]; commits++; }
++            dt = commit_now() - t0;
++            pthread_mutex_lock(&g_res_mu); g_rs_commits += commits; g_rs_commit_ns += dt; pthread_mutex_unlock(&g_res_mu);
++        }
+     }
+     file_unwire(fw, nfw);   // after the commit that made those buffers resident; under g_res_commit_mu, so a later commit cannot run before them
+     uint64_t slow = n && dt >= g_slow_commit_ns ? slow_commit_log_number(&g_slow_res_commits) : 0;
+@@ -3147,7 +3218,9 @@ void mtl_sub_begin(void) {
+     if (alloc_share) alloc_i = g_alloc_cur;
+     for (int i = 0; alloc_i < 0 && i < g_alloc_n; i++) if (g_alloc_fence[i] <= done) { alloc_i = i; break; }
+     if (alloc_i < 0 && g_alloc_n < alloc_cap()) { NSError *ae = nil; MTL4CommandAllocatorDescriptor *ad = [MTL4CommandAllocatorDescriptor new];
+-        g_alloc4[g_alloc_n] = [g_dev newCommandAllocatorWithDescriptor:ad error:&ae]; if (!g_alloc4[g_alloc_n]) MDIE("failed to create a new MTL4CommandAllocator: %s", ae.localizedDescription.UTF8String);
++        g_alloc4[g_alloc_n] = [g_dev newCommandAllocatorWithDescriptor:ad error:&ae];
++        if (!g_alloc4[g_alloc_n] && oom_trim_retry("mtl4_alloc")) { ae = nil; g_alloc4[g_alloc_n] = [g_dev newCommandAllocatorWithDescriptor:ad error:&ae]; }
++        if (!g_alloc4[g_alloc_n]) MDIE("failed to create a new MTL4CommandAllocator: %s", ae.localizedDescription.UTF8String);
+         alloc_i = g_alloc_n++; g_alloc_grown++; }
+     if (alloc_i < 0) { alloc_i = 0; for (int i = 1; i < g_alloc_n; i++) if (g_alloc_fence[i] < g_alloc_fence[alloc_i]) alloc_i = i; g_alloc_waits++; mtl_wait_at(g_alloc_fence[alloc_i], UINT64_MAX, WS_ALLOC); }
+     if (allocprof_level() == 2) {   // the GPU is done with this allocator (picked free, or waited for): what it holds is the last submission encoded with it
+@@ -6488,7 +6561,7 @@ static void up_diag(void) { @autoreleasepool {
+         size_t demand = up_reuse() ? MAX(need, g_up_slot_want[g_up_cur_slot]) : need;
+         size_t want = up_slot_block_size(demand);
+         if (*sb && (*sb).length < want) { defer_obj_release(*sb); *sb = nil; up_slot_held_sync(); }   // the slot's previous batch has finished (up_begin waited for it)
+-        if (!*sb) { *sb = [g_dev newBufferWithLength:want options:MTLResourceStorageModePrivate]; if (!*sb) MDIE("failed to create the swizzled-upload staging block %#zx", want); res_add(*sb); g_up_blocks_new++; up_slot_held_sync(); }
++        if (!*sb) { *sb = [g_dev newBufferWithLength:want options:MTLResourceStorageModePrivate]; if (!*sb && oom_trim_retry("upload_slot")) *sb = [g_dev newBufferWithLength:want options:MTLResourceStorageModePrivate]; if (!*sb) MDIE("failed to create the swizzled-upload staging block %#zx", want); res_add(*sb); g_up_blocks_new++; up_slot_held_sync(); }
+         g_up_block = *sb; g_up_block_size = (*sb).length; g_up_block_off = 0;
+         g_up_staging_bytes += (*sb).length;
+     }
+@@ -6500,12 +6573,13 @@ static void up_diag(void) { @autoreleasepool {
+             if (!up_retained(g_up_block, g_up_cur_slot)) { if (!g_up_keep) g_up_keep = [NSMutableArray array]; [g_up_keep addObject:g_up_block]; } }
+         if (up_reuse() && need <= UP_BLOCK_SIZE && !g_up_over_used) {
+             __strong id<MTLBuffer> *sb = &g_up_slot_over[g_up_cur_slot];
+-            if (!*sb) { *sb = [g_dev newBufferWithLength:UP_BLOCK_SIZE options:MTLResourceStorageModePrivate]; if (!*sb) MDIE("failed to create the overflow staging block"); res_add(*sb); g_up_blocks_new++; up_slot_held_sync(); }
++            if (!*sb) { *sb = [g_dev newBufferWithLength:UP_BLOCK_SIZE options:MTLResourceStorageModePrivate]; if (!*sb && oom_trim_retry("upload_overflow")) *sb = [g_dev newBufferWithLength:UP_BLOCK_SIZE options:MTLResourceStorageModePrivate]; if (!*sb) MDIE("failed to create the overflow staging block"); res_add(*sb); g_up_blocks_new++; up_slot_held_sync(); }
+             g_up_block = *sb; g_up_block_size = (*sb).length; g_up_over_used = 1;
+         } else {
+             g_up_block_size = n > UP_BLOCK_SIZE ? need : UP_BLOCK_SIZE;
+             g_up_block = [g_dev newBufferWithLength:g_up_block_size options:MTLResourceStorageModePrivate];
+-            res_add(g_up_block); g_up_blocks_new++;
++            if (!g_up_block && oom_trim_retry("upload_block")) g_up_block = [g_dev newBufferWithLength:g_up_block_size options:MTLResourceStorageModePrivate];
++            if (g_up_block) { res_add(g_up_block); g_up_blocks_new++; }
+         }
+         if (!g_up_block) MDIE("failed to create the swizzled-upload staging block %#zx", g_up_block_size);
+         g_up_staging_bytes += g_up_block_size;
+@@ -6547,6 +6621,8 @@ static void mem_trim(void) {
+     defer_drain();
+     pthread_mutex_lock(&g_deferred_mu); unsigned long d1 = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
+     res_commit();
++    int rel_m = mem_relief_mode();
++    if (rel_m >= 2 || (rel_m == 1 && lv >= 2)) { malloc_zone_pressure_relief(NULL, 0); atomic_fetch_add(&g_mp_relief_n, 1); }
+     atomic_fetch_add(&g_mp_trims, 1); atomic_fetch_add(&g_mp_freed, rb + sb + eb + gb + ub);
+     sys_mem_t m = sys_mem();
+     MLOG("[mem] memory pressure trim (%s): recycled render-target heaps %u, %llu MB; packaged textures' spares %u, %llu MB; uploaded textures idle 30 s %u, %llu MB (of %u packages: used lately %u, sparse / placed / a view %u, GPU-written %u, held %u); geometry scratch %u, %llu MB; upload staging blocks %u, %llu MB (freed when their submission completes); deferred releases drained %lu, still waiting for the GPU %lu; %.1f ms; system free %llu MB, wired %llu MB, residency set %llu MB",
+@@ -6554,6 +6630,43 @@ static void mem_trim(void) {
+          (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)(g_res ? g_res.allocatedSize >> 20 : 0));
+ }
+ 
++static __thread int t_oom_trim_scoped;
++static int oom_trim_retry(const char *what) {
++    if (!oom_trim_on()) return 0;
++    static __thread int t_in_oom_trim;
++    if (t_in_oom_trim || t_oom_trim_scoped == 2) return 0;
++    t_in_oom_trim = 1;
++    if (t_oom_trim_scoped == 1) t_oom_trim_scoped = 2;
++    uint64_t n = atomic_fetch_add(&g_oom_retry_n, 1) + 1;
++    if (n <= 8 || !(n & (n - 1))) MLOG("[mem] OOM allocation retry #%llu (%s)", (unsigned long long)n, what ? what : "metal");
++    int cur = atomic_load(&g_mp_want);
++    while (2 > cur && !atomic_compare_exchange_weak(&g_mp_want, &cur, 2)) {}
++    unsigned rn = 0, sn = 0, en = 0, gn = 0, un = 0;
++    rh_trim_n(1, &rn);
++    if (on_sub_thread()) {
++        spare_trim(1, &sn);
++        movie_trim(1);
++        pkg_evict_idle(&en);
++        geo_big_trim(0, &gn);
++        for (unsigned s = 0; s < 3; s++) {
++            if ((g_up_cb && s == g_up_cur_slot) || atomic_load(&g_up_alloc_busy[s])) continue;
++            __strong id<MTLBuffer> *bs[2] = {&g_up_slot_blk[s], &g_up_slot_over[s]};
++            int dropped = 0;
++            for (int k = 0; k < 2; k++) if (*bs[k] && *bs[k] != g_up_block) { un++; defer_obj_release(*bs[k]); *bs[k] = nil; dropped = 1; }
++            if (dropped) { g_up_slot_want[s] = 0; g_up_idle_slot[s] = (up_idle_slot){0}; }
++        }
++        if (un) up_slot_held_sync();
++    }
++    defer_drain();
++    res_commit();
++    if (mem_relief_mode() > 0) {
++        malloc_zone_pressure_relief(NULL, 0);
++        atomic_fetch_add(&g_mp_relief_n, 1);
++    }
++    t_in_oom_trim = 0;
++    return 1;
++}
++
+ // Deswizzle parameter blocks and sparse page tables: cut sequentially from a 64 KB (or larger) shared-storage block; a full block is replaced by a new one, and the old block is released lazily by fence
+ static id<MTLBuffer> g_up_pblock; static size_t g_up_pblock_off;
+ static id<MTLBuffer> up_shared_alloc(size_t n, size_t *off) {
+@@ -6562,6 +6675,7 @@ static void mem_trim(void) {
+         if (g_up_pblock) defer_obj_release(g_up_pblock);
+         size_t len = MAX(need, (size_t)(64 << 10));
+         g_up_pblock = [g_dev newBufferWithLength:len options:MTLResourceStorageModeShared];
++        if (!g_up_pblock && oom_trim_retry("up_pblock")) g_up_pblock = [g_dev newBufferWithLength:len options:MTLResourceStorageModeShared];
+         if (!g_up_pblock) MDIE("failed to create the deswizzle parameter block");
+         res_add(g_up_pblock); g_up_pblock_off = 0;
+     }
+@@ -9494,7 +9608,12 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
+         mt = pair_texture(t, d);   // (neither filled: their storage is shared)
+         if (!mt) mt = image_texture(t, d);
+         if (mt) tex_meta_set(mt, t, TEX_META_GPU_ONLY, 0);
+-        if (!mt) { mt = rh_texture(t, d); if (!mt) mt = [g_dev newTextureWithDescriptor:d];
++        if (!mt) {
++            int prev_scope = t_oom_trim_scoped;
++            t_oom_trim_scoped = 1;
++            mt = rh_texture(t, d); if (!mt) mt = [g_dev newTextureWithDescriptor:d];
++            if (!mt && oom_trim_retry("tex_mtl")) { mt = rh_texture(t, d); if (!mt) mt = [g_dev newTextureWithDescriptor:d]; }
++            t_oom_trim_scoped = prev_scope;
+             if (mt) { res_add(mt); int filled = 0; if (!bcp_up_fill(t, mt)) { filled = tex_init_fill(t, mt); if (!filled) { uint32_t apf; tex_zero_fill(mt, bc_astc(t, &apf)); } }
+                 tex_meta_set(mt, t, filled ? TEX_META_INIT_FILL : TEX_META_GPU_ONLY, 0); } }   // a side of a compressed-alias pair takes the other side's bytes (bcp_up_fill)
+         if (!mt) { RED_ONCE(2, "failed to create MTLTexture %ux%u format %#x target %d", t->d.width, t->d.height, t->d.format, t->d.target); return NULL; }
+@@ -11217,7 +11336,18 @@ @implementation WarmItem @end
+     if (!g_c1_banks) g_c1_banks = [NSMutableArray array];
+     if (!g_c1_banks.count || g_c1_bank_off + room > C1_BANK_SIZE) {
+         id<MTLBuffer> b = [g_dev newBufferWithLength:C1_BANK_SIZE options:MTLResourceStorageModeShared];
+-        if (!b) return nil;
++        if (!b) {
++            os_unfair_lock_unlock(&g_c1_lock);
++            int did_trim = oom_trim_retry("c1_bank");
++            os_unfair_lock_lock(&g_c1_lock);
++            if (!g_c1_banks) g_c1_banks = [NSMutableArray array];
++            if (!g_c1_banks.count || g_c1_bank_off + room > C1_BANK_SIZE) {
++                if (did_trim) b = [g_dev newBufferWithLength:C1_BANK_SIZE options:MTLResourceStorageModeShared];
++                if (!b) return nil;
++            } else {
++                return g_c1_banks.lastObject;
++            }
++        }
+         res_add(b);
+         memset(b.contents, 0, C1_BANK_SIZE);
+         [g_c1_banks addObject:b];
+@@ -32140,6 +32270,7 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
+     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO];
+     td.storageMode = MTLStorageModePrivate; td.usage = usage;
+     id<MTLTexture> t = [g_dev newTextureWithDescriptor:td];
++    if (!t && oom_trim_retry("fx_tex")) t = [g_dev newTextureWithDescriptor:td];
+     if (!t) { MLOG("[RED] present upscaling: cannot create the %s (%lux%lu format %lu)", label.UTF8String, (unsigned long)w, (unsigned long)h, (unsigned long)pf); return nil; }
+     t.label = label; res_add(t); res_commit();
+     return *slot = t;
+@@ -32648,7 +32779,9 @@ static void present_shot(id<MTLTexture> src, const char *path, const int crop[4]
+         g_pring[k].tex = g_pring[k].view = nil;
+         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width height:src.height mipmapped:NO];
+         d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead | (need_view ? MTLTextureUsagePixelFormatView : 0);
+-        if (!(t = [g_dev newTextureWithDescriptor:d])) { RED_ONCE(180, "present: no texture for the copy's ring slot %d (%lux%lu format %lu); presented on the game's queue", k, (unsigned long)src.width, (unsigned long)src.height, (unsigned long)src.pixelFormat); return nil; }
++        t = [g_dev newTextureWithDescriptor:d];
++        if (!t && oom_trim_retry("present_copy")) t = [g_dev newTextureWithDescriptor:d];
++        if (!t) { RED_ONCE(180, "present: no texture for the copy's ring slot %d (%lux%lu format %lu); presented on the game's queue", k, (unsigned long)src.width, (unsigned long)src.height, (unsigned long)src.pixelFormat); return nil; }
+         t.label = @"present copy"; res_add(t); res_commit(); g_pring[k].tex = t;
+         MLOG("present: copy ring slot %d %lux%lu format %lu", k, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat);
+     }
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index a36b0ae..47f0e8d 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -543,6 +543,9 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     atomic_store(&g_mp_cur, 0);
+     for (int i = 0; i < 3; i++) atomic_store(&g_mp_n[i], 0);
+     atomic_store(&g_mp_trims, 0); atomic_store(&g_mp_freed, 0);
++    atomic_store(&g_mp_relief_n, 0); atomic_store(&g_oom_retry_n, 0);
++    atomic_store_explicit(&g_mem_relief_m, -1, memory_order_release); atomic_store_explicit(&g_oom_trim_m, -1, memory_order_release); g_oom_phys_gb_test = 0;
++    atomic_store(&g_res_trickle_bytes, UINT64_MAX);
+     g_mp_act_lv = -1; g_mw_last_frame = 0; g_mw_last_tier = 0; atomic_store(&g_mw_n, 0);
+     ks_reset();
+     g_ks_seq_cur = 0; g_ks_frame = 0; g_ks_pass = 0;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 4b7a344..8b4049c 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -103,6 +103,12 @@ t_mtl_teardown: t_mtl_teardown.m $(MTL_T_DEP)
+ .PHONY: check_t_mtl_teardown
+ check_t_mtl_teardown: t_mtl_teardown
+ 	./t_mtl_teardown
++# engine-patches-next/0552: OOM trim+retry, malloc_zone_pressure_relief, and DM_NVN_RES_TRICKLE_MB
++t_oom_relief: t_oom_relief.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_oom_relief.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_oom_relief
++check_t_oom_relief: t_oom_relief
++	MTL_DEBUG_LAYER=1 ./t_oom_relief && MTL_DEBUG_LAYER=1 ./t_oom_relief off && MTL_DEBUG_LAYER=1 ./t_oom_relief trickle
+ t_gfx_suspend: t_gfx_suspend.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_gfx_suspend.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
+ t_mtl_init: t_mtl_init.m $(MTL_T_DEP)
+diff --git a/dm/gfx/tests/t_oom_relief.m b/dm/gfx/tests/t_oom_relief.m
+new file mode 100644
+index 0000000..8a65eb8
+--- /dev/null
++++ b/dm/gfx/tests/t_oom_relief.m
+@@ -0,0 +1,67 @@
++// engine-patches-next/0552: OOM allocation trim+retry, malloc_zone_pressure_relief in mem_trim, and DM_NVN_RES_TRICKLE_MB chunked residency commits.
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, ...) do { checks++; if (!(c)) { failed++; printf("  FAIL (line %d): ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
++int main(int argc, char **argv) { @autoreleasepool {
++    const char *mode = argc > 1 ? argv[1] : "on";
++    if (!strcmp(mode, "off")) {
++        setenv("DM_MEMORY_RELIEF", "0", 1);
++        setenv("DM_MEMORY_OOM_TRIM", "0", 1);
++        mtl_init();
++        atomic_store(&g_mp_want, 2);
++        mem_trim();
++        CHECK(atomic_load(&g_mp_relief_n) == 0, "DM_MEMORY_RELIEF=0 skips malloc_zone_pressure_relief");
++        CHECK(oom_trim_retry("test_off") == 0 && atomic_load(&g_oom_retry_n) == 0, "DM_MEMORY_OOM_TRIM=0 disables OOM retry");
++        setenv("DM_MEMORY_OOM_TRIM", "1", 1); atomic_store(&g_oom_trim_m, -1);
++        CHECK(oom_trim_retry("test_rel_off") == 1 && atomic_load(&g_mp_relief_n) == 0, "DM_MEMORY_RELIEF=0 skips malloc_zone_pressure_relief inside oom_trim_retry");
++    } else if (!strcmp(mode, "trickle")) {
++        setenv("DM_NVN_RES_TRICKLE_MB", "1", 1);
++        mtl_init();
++        res_commit();
++        pthread_mutex_lock(&g_res_mu); uint64_t c0 = g_rs_commits; pthread_mutex_unlock(&g_res_mu);
++        id<MTLBuffer> b0 = [g_dev newBufferWithLength:1024 * 1024 options:MTLResourceStorageModeShared];
++        id<MTLBuffer> b1 = [g_dev newBufferWithLength:1024 * 1024 options:MTLResourceStorageModeShared];
++        id<MTLBuffer> b2 = [g_dev newBufferWithLength:1024 * 1024 options:MTLResourceStorageModeShared];
++        CHECK(b0 && b1 && b2, "allocated 3 x 1MB buffers");
++        res_add(b0); res_add(b1); res_add(b2);
++        id<MTLBuffer> b_tmp = [g_dev newBufferWithLength:1024 * 1024 options:MTLResourceStorageModeShared];
++        res_add(b_tmp); res_remove(b_tmp);
++        res_commit();
++        pthread_mutex_lock(&g_res_mu);
++        uint64_t c1 = g_rs_commits;
++        BOOL has0 = [g_res_objects containsObject:b0], has1 = [g_res_objects containsObject:b1], has2 = [g_res_objects containsObject:b2];
++        BOOL has_tmp = [g_res_objects containsObject:b_tmp];
++        pthread_mutex_unlock(&g_res_mu);
++        CHECK(c1 - c0 >= 3, "trickle split 3 x 1MB buffers across >=3 commits (got %llu)", (unsigned long long)(c1 - c0));
++        CHECK(has0 && has1 && has2 && !has_tmp, "FIFO order: b0..b2 resident and add+remove b_tmp not leaked");
++    } else {
++        mtl_init();
++        atomic_store(&g_mp_want, 1);
++        mem_trim();
++        CHECK(atomic_load(&g_mp_relief_n) == 0, "default DM_MEMORY_RELIEF=1 does not relief on warn tier 1");
++        atomic_store(&g_mp_want, 2);
++        mem_trim();
++        CHECK(atomic_load(&g_mp_relief_n) == 1, "default DM_MEMORY_RELIEF=1 calls relief on critical tier 2");
++        CHECK(oom_trim_retry("test_on") == 1 && atomic_load(&g_oom_retry_n) == 1 && atomic_load(&g_mp_relief_n) == 2,
++              "oom_trim_retry triggers trim+relief and increments retry counter");
++        atomic_store(&g_oom_trim_m, -1); atomic_store(&g_mem_relief_m, -1); g_oom_phys_gb_test = 12;
++        CHECK(oom_trim_on() == 1, "12 GB iPhone keeps OOM trim enabled by default");
++        CHECK(mem_relief_mode() == 0, "12 GB iPhone disables proactive memory relief by default");
++        setenv("DM_MEMORY_RELIEF", "1", 1); atomic_store(&g_mem_relief_m, -1);
++        CHECK(mem_relief_mode() == 1, "explicit DM_MEMORY_RELIEF=1 overrides 12 GB guard");
++        unsetenv("DM_MEMORY_RELIEF"); atomic_store(&g_mem_relief_m, -1); g_oom_phys_gb_test = 8;
++        CHECK(mem_relief_mode() == 1 && oom_trim_on() == 1, "8 GB iPhone enables both memory relief and OOM trim by default");
++        setenv("DM_NVN_RES_TRICKLE_MB", "999999", 1); atomic_store(&g_res_trickle_bytes, UINT64_MAX);
++        CHECK(res_trickle_limit() == (uint64_t)(16384.0 * 1048576.0), "res_trickle_limit clamps huge MB to 16384 MB");
++        setenv("DM_NVN_RES_TRICKLE_MB", "inf", 1); atomic_store(&g_res_trickle_bytes, UINT64_MAX);
++        CHECK(res_trickle_limit() == 0, "res_trickle_limit rejects inf");
++        unsetenv("DM_NVN_RES_TRICKLE_MB"); atomic_store(&g_res_trickle_bytes, UINT64_MAX);
++    }
++    printf("t_oom_relief %s: %d checks, %d failed\n", mode, checks, failed);
++    return failed ? 1 : 0;
++} }

@@ -37,6 +37,13 @@ pub fn cached(pat: &str) -> Result<Rc<Regex>, regex::Error> {
     Ok(r)
 }
 
+/// The first occurrence of `lit` at or after byte `from` of `text`: `text[from..].find(lit)` (`from` is a character boundary), with `memchr`'s SIMD searcher instead of `str::find`'s
+/// two-way searcher, which was the build's biggest single cost on the Rust side (about a third of a worker's time, in `fetch::fold`'s scans of a pixel shader's whole body). The same
+/// answer: the leftmost occurrence, overlapping ones included, and the empty literal is found at `from`.
+pub fn find_from(text: &str, lit: &str, from: usize) -> Option<usize> {
+    memchr::memmem::find(text.as_bytes().get(from..)?, lit.as_bytes()).map(|i| i + from)
+}
+
 /// The leftmost match of the regex `regex::escape(lit) + tail` in `text`, as the captures of its tail (group 0 is the tail's match, groups 1.. are the pattern's). `None` also when
 /// `tail` is not a valid pattern (every caller's tail is a fixed text).
 pub fn lit_then<'t>(text: &'t str, lit: &str, tail: &str) -> Option<Captures<'t>> {
@@ -45,7 +52,7 @@ pub fn lit_then<'t>(text: &'t str, lit: &str, tail: &str) -> Option<Captures<'t>
     }
     let re = cached(&format!("^(?:{tail})")).ok()?;
     let mut from = 0;
-    while let Some(p) = text[from..].find(lit).map(|i| i + from) {
+    while let Some(p) = find_from(text, lit, from) {
         if let Some(c) = re.captures(&text[p + lit.len()..]) {
             return Some(c);
         }
@@ -85,7 +92,7 @@ pub fn find_lit_iter<'t>(
         if lit.is_empty() {
             return None;
         }
-        while let Some(p) = text.get(from..)?.find(lit).map(|i| i + from) {
+        while let Some(p) = find_from(text, lit, from) {
             let e = p + lit.len();
             if ok(p, e) {
                 from = e;

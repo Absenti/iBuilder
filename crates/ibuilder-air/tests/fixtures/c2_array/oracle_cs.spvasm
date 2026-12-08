@@ -1,0 +1,126 @@
+; Ryujinx's texture arrays from the driver table c2 (BindlessToArray over bank 2, Program.cs C2HandleWords = 301
+; elements), in a compute shader for the GPU oracle: thread t reads its c2 byte offset, layer and depth reference from
+; cp_c3._m0[t], indexes both arrays with (0x80 + offset) >> 3 (Luigi's Mansion 3's cascade index, element k = the
+; handle word at c2 byte 8k) and writes the float array's texel and the depth array's comparison to cp_s0.
+               OpCapability Shader
+               OpCapability ShaderNonUniform
+               OpCapability SampledImageArrayNonUniformIndexing
+               OpExtension "SPV_EXT_descriptor_indexing"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 64 1 1
+               OpName %main "main"
+               OpName %c3_t "cp_c3_t"
+               OpMemberName %c3_t 0 "_m0"
+               OpName %cp_c3 "cp_c3"
+               OpName %s0_t "cp_s0_t"
+               OpMemberName %s0_t 0 "_data"
+               OpName %cp_s0 "cp_s0"
+               OpName %texf "cp_t2da_cb2_0"
+               OpName %texd "cp_t2das_cb2_0"
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %arr_c3 ArrayStride 16
+               OpMemberDecorate %c3_t 0 Offset 0
+               OpDecorate %c3_t Block
+               OpDecorate %cp_c3 DescriptorSet 0
+               OpDecorate %cp_c3 Binding 0
+               OpDecorate %rt_u ArrayStride 4
+               OpMemberDecorate %s0_t 0 Offset 0
+               OpDecorate %s0_t Block
+               OpDecorate %cp_s0 DescriptorSet 0
+               OpDecorate %cp_s0 Binding 1
+               OpDecorate %texf DescriptorSet 0
+               OpDecorate %texf Binding 2
+               OpDecorate %texd DescriptorSet 0
+               OpDecorate %texd Binding 303
+               OpDecorate %pf NonUniform
+               OpDecorate %sif NonUniform
+               OpDecorate %pd NonUniform
+               OpDecorate %sid NonUniform
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+        %int = OpTypeInt 32 1
+       %uint = OpTypeInt 32 0
+        %v3u = OpTypeVector %uint 3
+        %v3f = OpTypeVector %float 3
+        %v4f = OpTypeVector %float 4
+        %v4u = OpTypeVector %uint 4
+      %u_64 = OpConstant %uint 64
+     %arr_c3 = OpTypeArray %v4f %u_64
+       %c3_t = OpTypeStruct %arr_c3
+   %ptr_c3_t = OpTypePointer Uniform %c3_t
+      %cp_c3 = OpVariable %ptr_c3_t Uniform
+  %ptr_u_v4f = OpTypePointer Uniform %v4f
+       %rt_u = OpTypeRuntimeArray %uint
+       %s0_t = OpTypeStruct %rt_u
+   %ptr_s0_t = OpTypePointer StorageBuffer %s0_t
+      %cp_s0 = OpVariable %ptr_s0_t StorageBuffer
+   %ptr_sb_u = OpTypePointer StorageBuffer %uint
+       %imgf = OpTypeImage %float 2D 0 1 0 1 Unknown
+      %simgf = OpTypeSampledImage %imgf
+       %imgd = OpTypeImage %float 2D 1 1 0 1 Unknown
+      %simgd = OpTypeSampledImage %imgd
+     %u_301 = OpConstant %uint 301
+     %arr_sf = OpTypeArray %simgf %u_301
+     %arr_sd = OpTypeArray %simgd %u_301
+   %ptr_a_sf = OpTypePointer UniformConstant %arr_sf
+   %ptr_a_sd = OpTypePointer UniformConstant %arr_sd
+       %texf = OpVariable %ptr_a_sf UniformConstant
+       %texd = OpVariable %ptr_a_sd UniformConstant
+     %ptr_sf = OpTypePointer UniformConstant %simgf
+     %ptr_sd = OpTypePointer UniformConstant %simgd
+   %ptr_in_3 = OpTypePointer Input %v3u
+        %gid = OpVariable %ptr_in_3 Input
+         %i0 = OpConstant %int 0
+         %i3 = OpConstant %int 3
+       %i128 = OpConstant %int 128
+         %u5 = OpConstant %uint 5
+         %u1 = OpConstant %uint 1
+         %u2 = OpConstant %uint 2
+         %u3 = OpConstant %uint 3
+         %u4 = OpConstant %uint 4
+         %f0 = OpConstant %float 0
+       %fhalf = OpConstant %float 0.5
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+          %g = OpLoad %v3u %gid
+          %t = OpCompositeExtract %uint %g 0
+         %pw = OpAccessChain %ptr_u_v4f %cp_c3 %i0 %t
+          %w = OpLoad %v4f %pw
+         %wx = OpCompositeExtract %float %w 0
+        %wxi = OpBitcast %int %wx
+        %sum = OpIAdd %int %wxi %i128
+        %idx = OpShiftRightArithmetic %int %sum %i3
+      %layer = OpCompositeExtract %float %w 1
+        %ref = OpCompositeExtract %float %w 2
+      %coord = OpCompositeConstruct %v3f %fhalf %fhalf %layer
+         %pf = OpAccessChain %ptr_sf %texf %idx
+        %sif = OpLoad %simgf %pf
+          %v = OpImageSampleExplicitLod %v4f %sif %coord Lod %f0
+         %pd = OpAccessChain %ptr_sd %texd %idx
+        %sid = OpLoad %simgd %pd
+          %c = OpImageSampleDrefExplicitLod %float %sid %coord %ref Lod %f0
+         %vu = OpBitcast %v4u %v
+         %cu = OpBitcast %uint %c
+       %base = OpIMul %uint %t %u5
+        %vu0 = OpCompositeExtract %uint %vu 0
+        %vu1 = OpCompositeExtract %uint %vu 1
+        %vu2 = OpCompositeExtract %uint %vu 2
+        %vu3 = OpCompositeExtract %uint %vu 3
+         %o0 = OpAccessChain %ptr_sb_u %cp_s0 %i0 %base
+               OpStore %o0 %vu0
+        %b1 = OpIAdd %uint %base %u1
+         %o1 = OpAccessChain %ptr_sb_u %cp_s0 %i0 %b1
+               OpStore %o1 %vu1
+        %b2 = OpIAdd %uint %base %u2
+         %o2 = OpAccessChain %ptr_sb_u %cp_s0 %i0 %b2
+               OpStore %o2 %vu2
+        %b3 = OpIAdd %uint %base %u3
+         %o3 = OpAccessChain %ptr_sb_u %cp_s0 %i0 %b3
+               OpStore %o3 %vu3
+        %b4 = OpIAdd %uint %base %u4
+         %o4 = OpAccessChain %ptr_sb_u %cp_s0 %i0 %b4
+               OpStore %o4 %cu
+               OpReturn
+               OpFunctionEnd

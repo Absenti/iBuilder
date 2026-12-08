@@ -222,6 +222,7 @@ fn run(file: &str, rules: KeyRules) {
                     zdicts: &dicts,
                     log: &log,
                     files: &files,
+                    oodle: None,
                     bahs_var: RefCell::new(HashMap::new()),
                 };
                 let mut found: Vec<Shader> = Vec::new();
@@ -251,10 +252,24 @@ fn run(file: &str, rules: KeyRules) {
                             .unwrap()
                             .iter()
                             .map(|p| {
-                                if p.prog {
-                                    vec![p.a.clone(), p.b.clone(), "prog".to_string()]
-                                } else {
-                                    vec![p.a.clone(), p.b.clone()]
+                                use ibuilder_shadersplit::scan_types::PairKind;
+                                match p.kind {
+                                    PairKind::Var => vec![p.a.clone(), p.b.clone()],
+                                    PairKind::Prog => {
+                                        vec![p.a.clone(), p.b.clone(), "prog".to_string()]
+                                    }
+                                    PairKind::Cover => {
+                                        vec![p.a.clone(), p.b.clone(), "cover".to_string()]
+                                    }
+                                    PairKind::Geo => {
+                                        vec![p.a.clone(), p.b.clone(), "geo".to_string()]
+                                    }
+                                    PairKind::Mesh => vec![
+                                        p.a.clone(),
+                                        p.b.clone(),
+                                        p.c.clone(),
+                                        "mesh".to_string(),
+                                    ],
                                 }
                             })
                             .collect();
@@ -327,11 +342,15 @@ fn run(file: &str, rules: KeyRules) {
             }
             "cover" => {
                 n_other += 1;
-                let ps: BTreeMap<String, Vec<u8>> = inp["ps"]
+                // 2b67b381: {pixel key: [control hex, code hex]} (pixel_reads needs nvn2_ctl(ctl))
+                let ps: BTreeMap<String, (Vec<u8>, Vec<u8>)> = inp["ps"]
                     .as_object()
                     .unwrap()
                     .iter()
-                    .map(|(k, v)| (k.clone(), unhex(v.as_str().unwrap())))
+                    .map(|(k, v)| {
+                        let v = v.as_array().unwrap();
+                        (k.clone(), (unhex(v[0].as_str().unwrap()), unhex(v[1].as_str().unwrap())))
+                    })
                     .collect();
                 same(
                     out,
@@ -380,6 +399,7 @@ fn run(file: &str, rules: KeyRules) {
                     zdicts: &dicts,
                     log: &plog,
                     files: &files,
+                    oodle: None,
                     bahs_var: RefCell::new(HashMap::new()),
                 };
                 let mut found: Vec<Shader> = Vec::new();

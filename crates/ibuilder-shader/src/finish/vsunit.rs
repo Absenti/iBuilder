@@ -4,6 +4,7 @@
 use crate::finish::pyjson::J;
 use crate::finish::texts;
 use crate::finish::vin;
+use memchr::memmem::Finder;
 use regex::{NoExpand, Regex};
 use std::sync::LazyLock;
 
@@ -24,6 +25,30 @@ re!(
 );
 re!(MAIN0_IN_V, r"(?s)\nstruct main0_in_v\n\{\n.*?\n\};");
 re!(LAYER_ENTRY, r"(?m)^vertex \S+ main0_l\(");
+
+/// `text.matches(needle).count()` with a searcher made for `needle` (the empty needle keeps `str`'s answer: a match at every character boundary)
+fn count_of(text: &str, f: &Finder, needle: &str) -> usize {
+    if needle.is_empty() {
+        return text.matches(needle).count();
+    }
+    f.find_iter(text.as_bytes()).count()
+}
+
+/// `text.replace(needle, to)` with a searcher made for `needle`: the non-overlapping occurrences from the left (a UTF-8 needle only matches whole characters of a UTF-8 text)
+fn replace_of(text: &str, f: &Finder, needle: &str, to: &str) -> String {
+    if needle.is_empty() {
+        return text.replace(needle, to);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for i in f.find_iter(text.as_bytes()) {
+        out.push_str(&text[last..i]);
+        out.push_str(to);
+        last = i + needle.len();
+    }
+    out.push_str(&text[last..]);
+    out
+}
 
 /// `VS_DEPTH`: the line `dmsh_entry.vs_depth` puts before every `return out;` of main0
 pub const VS_DEPTH: &str =
@@ -157,19 +182,28 @@ pub fn vs_unit(
     }
     let (decl, args) = (decl.join(", "), args.join(", "));
     // text with its copies of the body as calls of f; n_gl, n_z: how many copies of each form it must hold
+    // the two bodies are the needles of every call below, and each is a function's whole text (tens of KB): their searchers are made once per unit, not once per `matches` and
+    // `replace` (`str`'s two-way searcher preprocesses its whole needle each time, a tenth of a vertex shader's finishing). Same counts, same replaced text
+    let (gl_f, z_f) = (Finder::new(gl.as_bytes()), Finder::new(z.as_bytes()));
     let calling = |text: &str, f: &str, n_gl: usize, n_z: usize| -> Result<String, String> {
-        let (cg, cz) = (text.matches(gl).count(), text.matches(z).count());
+        let (cg, cz) = (count_of(text, &gl_f, gl), count_of(text, &z_f, z));
         if (cg, cz) != (n_gl, n_z) {
             return Err(format!(
                 "{cg} and {cz} copies of the body where {n_gl} and {n_z} belong"
             ));
         }
-        Ok(text
-            .replace(
-                gl,
-                &format!("    main0_out out = {f}({args});\n    {VS_DEPTH}\n    return out;\n}}\n"),
-            )
-            .replace(z, &format!("    return {f}({args});\n}}\n")))
+        let once = replace_of(
+            text,
+            &gl_f,
+            gl,
+            &format!("    main0_out out = {f}({args});\n    {VS_DEPTH}\n    return out;\n}}\n"),
+        );
+        Ok(replace_of(
+            &once,
+            &z_f,
+            z,
+            &format!("    return {f}({args});\n}}\n"),
+        ))
     };
     // a variant's main0 / main0_z under the unit's names: each keeps its prologue and calls the body
     let renamed = |variant: &str, names: &[(&str, &str)]| -> Result<(String, Names), String> {
@@ -370,9 +404,9 @@ pub fn vs_libraries(key: &str, full: &str, pulling: bool) -> VsLibraries {
             vv.as_deref()
         };
         let built = vs_unit(full, Some(&pv), vu).and_then(|whole| {
-            let rest = match vu {
-                Some(_) => Some(vs_unit(full, None, vu)?),
-                None => None,
+            let rest = match (pulling, vu) {
+                (false, Some(_)) => Some(vs_unit(full, None, vu)?),
+                _ => None,
             };
             Ok((whole, rest))
         });

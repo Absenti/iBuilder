@@ -1,0 +1,45 @@
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 8 8 1
+               OpName %tex "cp_t0"
+               OpName %img "cp_i0"
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %tex DescriptorSet 0
+               OpDecorate %tex Binding 2
+               OpDecorate %img DescriptorSet 0
+               OpDecorate %img Binding 1
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+      %v3u = OpTypeVector %uint 3
+      %v2i = OpTypeVector %int 2
+      %v4f = OpTypeVector %float 4
+     %pv3u = OpTypePointer Input %v3u
+        %gid = OpVariable %pv3u Input
+     %timg = OpTypeImage %float 2D 0 0 0 1 Unknown
+     %simg = OpTypeSampledImage %timg
+      %ptex = OpTypePointer UniformConstant %simg
+        %tex = OpVariable %ptex UniformConstant
+     %simg2 = OpTypeImage %float 2D 0 0 0 2 Rgba8
+      %pimg = OpTypePointer UniformConstant %simg2
+        %img = OpVariable %pimg UniformConstant
+       %c0 = OpConstant %int 0
+       %f0 = OpConstant %float 0
+       %main = OpFunction %void None %fn
+         %l = OpLabel
+         %g = OpLoad %v3u %gid
+        %gx = OpCompositeExtract %uint %g 0
+        %gy = OpCompositeExtract %uint %g 1
+        %xi = OpBitcast %int %gx
+        %yi = OpBitcast %int %gy
+        %c = OpCompositeConstruct %v2i %xi %yi
+        %t = OpLoad %simg %tex
+        %ti = OpImage %timg %t
+        %v = OpImageFetch %v4f %ti %c Lod %c0
+        %i = OpLoad %simg2 %img
+             OpImageWrite %i %c %v
+             OpReturn
+             OpFunctionEnd

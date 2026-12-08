@@ -23,8 +23,11 @@ pub enum Mode {
 
 /// The `# KEY<TAB>VALUE` header of a `<module>.fixups.tsv`.
 ///
-/// Python reads it as `dict(l[2:].split() for l in open(path))`: *every* line drops its first two characters
-/// and must then hold exactly two whitespace-separated tokens (else `ValueError`); a later key wins.
+/// Python (gen_embed.py `pieces`, current engine) reads it as
+/// `dict(line[2:].split(maxsplit=1) for line in fixups if line.startswith('# '))`: only `# ` lines count, each is a key and the
+/// REST of the line (a record such as `# ALIAS_CUT<TAB>off<TAB>old<TAB>new` has several fields after its key); a `# ` line with a
+/// key and nothing after it is a `ValueError`; a later key wins. The older reader wanted exactly two tokens on every line and
+/// failed stage 4 of every game whose rewrite wrote an `ALIAS_CUT` record (2026-12-07).
 #[derive(Clone, Debug, Default)]
 pub struct FixupsHeader {
     map: HashMap<String, String>,
@@ -34,16 +37,21 @@ impl FixupsHeader {
     pub fn parse(text: &str) -> Result<Self> {
         let mut map = HashMap::new();
         for (i, line) in text.lines().enumerate() {
-            let rest: String = line.chars().skip(2).collect();
-            let toks: Vec<&str> = rest.split_whitespace().collect();
-            if toks.len() != 2 {
+            let Some(rest) = line.strip_prefix("# ") else {
+                continue;
+            };
+            let rest = rest.trim();
+            let mut it = rest.splitn(2, char::is_whitespace);
+            let key = it.next().unwrap_or("");
+            let value = it.next().map(str::trim).unwrap_or("");
+            if key.is_empty() || value.is_empty() {
                 return Err(Error::invalid(format!(
                     "fixups header line {}: dictionary update sequence element has length {}; 2 is required",
                     i + 1,
-                    toks.len()
+                    usize::from(!key.is_empty())
                 )));
             }
-            map.insert(toks[0].to_string(), toks[1].to_string());
+            map.insert(key.to_string(), value.to_string());
         }
         Ok(FixupsHeader { map })
     }
@@ -289,7 +297,7 @@ pub fn gen_embed(dir: &Path, names: &[String], opts: &GenEmbedOptions) -> Result
             format!("__TEXT,__dm{tag}{n}x2"),
         ];
         for (sect, &(lo, hi)) in sects.iter().zip(m.parts.iter()) {
-            if sect.split(',').any(|x| x.chars().count() > 16) {
+            if sect.split(',').any(|x| x.len() > 16) {
                 return Err(Error::invalid(format!("section name too long: {sect}")));
             }
             asm.push(format!("    .section {sect}"));
@@ -342,10 +350,10 @@ pub fn gen_embed(dir: &Path, names: &[String], opts: &GenEmbedOptions) -> Result
         asm.push(format!("    .section __DATA,__dm{tag}_nro_tab"));
         asm.push("    .p2align 3".into());
         for (name, vals) in &rows {
-            let len = name.chars().count();
+            let len = name.len();
             if len >= 32 {
                 return Err(Error::invalid(format!(
-                    "NRO name {name} is 32 characters or longer"
+                    "NRO name {name} is 32 bytes or longer"
                 )));
             }
             asm_string_ok("the NRO name", name)?;
@@ -407,10 +415,18 @@ mod tests {
         assert_eq!(h.hex("TEXT_END").unwrap(), 0x10); // later key wins
         assert!(h.hex("NOPE").is_err());
         assert_eq!(h.hex_or("BACK_LEN", "0").unwrap(), 0);
-        // a line with 1 or 3 tokens, or an empty line, is a ValueError in Python
+        // a `# ` line with a key and no value is a ValueError in Python; other lines are not the header
         assert!(FixupsHeader::parse("# ONLY\n").is_err());
-        assert!(FixupsHeader::parse("# A\tB\tC\n").is_err());
-        assert!(FixupsHeader::parse("# A\t1\n\n").is_err());
+        let h = FixupsHeader::parse("# A\t1\n\nrow\t2\t3\n").unwrap();
+        assert_eq!(h.get("A"), Some("1"));
+        // a record with several fields after its key (gen_embed.py split(maxsplit=1)): stage 4 no longer fails on it
+        let h = FixupsHeader::parse(
+            "# TEXT_END\t0x7383be4\n# ALIAS_CUT\t0x100\t1f2003d5\t00000000\n# PATCH_OFF\t0x4000\n",
+        )
+        .unwrap();
+        assert_eq!(h.get("ALIAS_CUT"), Some("0x100\t1f2003d5\t00000000"));
+        assert_eq!(h.hex("PATCH_OFF").unwrap(), 0x4000);
+        assert_eq!(h.hex("TEXT_END").unwrap(), 0x7383be4);
     }
 
     #[test]
@@ -579,5 +595,40 @@ mod tests {
         assert_eq!(abspath(Path::new("/a/b/../c/./d")), PathBuf::from("/a/c/d"));
         assert_eq!(abspath(Path::new("/a//b")), PathBuf::from("/a/b"));
         assert_eq!(abspath(Path::new("/..")), PathBuf::from("/"));
+    }
+
+    #[test]
+    fn multibyte_utf8_nro_name_pads_and_bounds_by_bytes() {
+        let base = std::env::var("IBUILDER_TEST_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let d = base.join(format!("ibuilder-macho-utf8-nro-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let make_nro = |name: &str| {
+            fs::write(d.join(format!("{name}.patched.bin")), vec![0u8; 0xC000]).unwrap();
+            fs::write(
+                d.join(format!("{name}.fixups.tsv")),
+                "# TEXT_END\t0x4000\n# PATCH_OFF\t-0x4000\n# KEY_PAGE_OFF\t0x8000\n# KEY_PAGE_SIZE\t0x4000\n# FILE_IMAGE_LEN\t0x8000\n",
+            )
+            .unwrap();
+        };
+        // "café" = 4 chars, 5 UTF-8 bytes -> must pad by 32 - 5 = 27 bytes (not 28)
+        make_nro("café");
+        fs::write(d.join("nro.tsv"), "café\t1\n").unwrap();
+        let (text, _) = gen_embed(&d, &[], &GenEmbedOptions::default()).unwrap();
+        assert!(text.contains("    .ascii \"café\"\n    .space 27\n"), "{text}");
+
+        // 16 two-byte chars = 16 chars, 32 UTF-8 bytes -> must be rejected (>= 32 bytes)
+        let long_utf8 = "é".repeat(16);
+        assert_eq!(long_utf8.chars().count(), 16);
+        assert_eq!(long_utf8.len(), 32);
+        make_nro(&long_utf8);
+        fs::write(d.join("nro.tsv"), format!("{long_utf8}\t1\n")).unwrap();
+        let err = gen_embed(&d, &[], &GenEmbedOptions::default())
+            .expect_err("32-byte UTF-8 NRO name must be rejected");
+        assert!(err.to_string().contains("32 bytes or longer"), "{err}");
+
+        let _ = fs::remove_dir_all(&d);
     }
 }

@@ -372,7 +372,86 @@ fn block_kind(typ: u32) -> &'static str {
     }
 }
 
-/// One block's output: stored (its stored size is its output size), raw deflate or zstd; `want` bytes, or the first `max` of them
+/// EA RefPack (QFS) decompression: optional 4-byte flags/size prefix + control stream.
+fn refpack_decompress(data: &[u8], want: usize, limit: Option<usize>) -> Result<Vec<u8>, String> {
+    if want > crate::inflate::MAX_DECODED {
+        return Err(format!("RefPack: output size {want:#x} exceeds limit"));
+    }
+    let stop_at = limit.map_or(want, |m| m.min(want));
+    if data.len() < 2 {
+        return Err("RefPack: truncated stream".into());
+    }
+    let flags = data[0];
+    if data[1] != 0xFB {
+        return Err("RefPack: missing 0xFB magic".into());
+    }
+    let long_hdr = (flags & 0x80) != 0;
+    let size_bytes = if long_hdr { 4 } else { 3 };
+    let mut p = 2 + size_bytes + if (flags & 0x01) != 0 { size_bytes } else { 0 };
+    if p > data.len() {
+        return Err("RefPack: truncated header".into());
+    }
+    let mut out = Vec::with_capacity(stop_at.min(1 << 20));
+    while p < data.len() && out.len() < stop_at {
+        let b0 = data[p];
+        p += 1;
+        let (lit, copy, dist) = if (b0 & 0x80) == 0 {
+            let b1 = *data.get(p).ok_or("RefPack: truncated 2-byte cmd")?;
+            p += 1;
+            let lit = (b0 & 0x03) as usize;
+            let copy = (((b0 >> 2) & 0x07) + 3) as usize;
+            let dist = ((((b0 & 0x60) as usize) << 3) | (b1 as usize)) + 1;
+            (lit, copy, dist)
+        } else if (b0 & 0x40) == 0 {
+            let b1 = *data.get(p).ok_or("RefPack: truncated 3-byte cmd")?;
+            let b2 = *data.get(p + 1).ok_or("RefPack: truncated 3-byte cmd")?;
+            p += 2;
+            let lit = (b1 >> 6) as usize;
+            let copy = ((b0 & 0x3F) + 4) as usize;
+            let dist = ((((b1 & 0x3F) as usize) << 8) | (b2 as usize)) + 1;
+            (lit, copy, dist)
+        } else if (b0 & 0x20) == 0 {
+            let b1 = *data.get(p).ok_or("RefPack: truncated 4-byte cmd")?;
+            let b2 = *data.get(p + 1).ok_or("RefPack: truncated 4-byte cmd")?;
+            let b3 = *data.get(p + 2).ok_or("RefPack: truncated 4-byte cmd")?;
+            p += 3;
+            let lit = (b0 & 0x03) as usize;
+            let copy = ((((b0 & 0x0C) as usize) << 6) | (b3 as usize)) + 5;
+            let dist = ((((b0 & 0x10) as usize) << 12) | ((b1 as usize) << 8) | (b2 as usize)) + 1;
+            (lit, copy, dist)
+        } else if b0 < 0xFC {
+            let lit = (((b0 & 0x1F) + 1) * 4) as usize;
+            (lit, 0, 0)
+        } else {
+            let lit = (b0 & 0x03) as usize;
+            if p + lit > data.len() || out.len() + lit > want {
+                return Err("RefPack: literal overrun at stop".into());
+            }
+            let take = lit.min(stop_at.saturating_sub(out.len()));
+            out.extend_from_slice(&data[p..p + take]);
+            break;
+        };
+        if p + lit > data.len() || out.len() + lit > want {
+            return Err("RefPack: literal overrun".into());
+        }
+        let take_lit = lit.min(stop_at.saturating_sub(out.len()));
+        out.extend_from_slice(&data[p..p + take_lit]);
+        p += lit;
+        if copy > 0 && out.len() < stop_at {
+            if dist > out.len() || out.len() + copy > want {
+                return Err("RefPack: copy out of bounds".into());
+            }
+            let take_copy = copy.min(stop_at.saturating_sub(out.len()));
+            for _ in 0..take_copy {
+                let byte = out[out.len() - dist];
+                out.push(byte);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// One block's output: stored (its stored size is its output size), raw deflate, RefPack, LZMA or zstd; `want` bytes, or the first `max` of them
 fn block(
     data: &[u8],
     typ: u32,
@@ -392,13 +471,15 @@ fn block(
             }
             r.out
         }
-        6 => zstd.decompress(data, None, Some(n))?,
-        2 | 5 => {
-            return Err(format!(
-                "block type {typ} ({}) is not decoded by this port",
-                block_kind(typ)
-            ));
+        2 => refpack_decompress(data, want, max)?,
+        5 => {
+            if data.len() < 5 {
+                return Err("LZMA block truncated".into());
+            }
+            let r = crate::lzma1::decompress_props(&data[..5], &data[5..], n)?;
+            r.out
         }
+        6 => zstd.decompress(data, None, Some(n))?,
         t => return Err(format!("unknown block type {t}")),
     };
     if out.len() != n {

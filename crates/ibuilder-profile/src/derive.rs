@@ -3,14 +3,20 @@
 //! Two paths, exactly as the Python has them:
 //! * the game is one of the registered ones (`<bundle>/dm/games/<title ID>/game.tsv` exists): the engine's own
 //!   generator renders that table ([`crate::game::write_profile`]);
-//! * it is not: a **provisional** `game.tsv` is derived from the extraction (`facts_of` + `guess`, the port of
+//! * it is not, but the engine's repository has it ([`DeriveConfig::upstream`], docs/UPSTREAM-PROFILES.md): the folder
+//!   cached in `Documents/profiles-cache/<title ID>/` (fetched once, checked) is rendered by the same generator, as a
+//!   registered table is;
+//! * neither: a **provisional** `game.tsv` is derived from the extraction (`facts_of` + `guess`, the port of
 //!   `build_ipa_from_nsp.py write_profile`) and rendered by the same generator.
+//!
+//! The last line of the log names the path taken: `profile source: registered | upstream cache | upstream fetched | provisional`.
 use crate::error::{Error, Result};
 use crate::facts::{Facts, facts_of};
 use crate::game::{Game, find_dir, write_profile};
 use crate::guess::{Guess, guess};
 use crate::nacp;
 use crate::syms::HookSet;
+use crate::upstream::{self, Miss, Upstream};
 use std::path::{Path, PathBuf};
 
 /// `ipa_name(name, app)`: "The Legend of Zelda: Link's Awakening" -> TheLegendOfZeldaLinksAwakening.ipa
@@ -249,6 +255,9 @@ pub struct DeriveConfig {
     pub bundle: PathBuf,
     /// The HLE hook names; `None` reads them from `<bundle>/dm/host` + `dm/gfx`.
     pub hooks: Option<HookSet>,
+    /// Upstream game profiles: for a game the bundle does not register, the cached (or, with a fetcher, fetched)
+    /// folder of the engine's repository is rendered instead of a provisional guess. `None`: not looked at.
+    pub upstream: Option<Upstream>,
 }
 
 impl DeriveConfig {
@@ -262,6 +271,7 @@ impl DeriveConfig {
             version: "v0".into(),
             bundle: bundle.into(),
             hooks: None,
+            upstream: None,
         }
     }
 }
@@ -281,6 +291,26 @@ pub fn write_provisional_profile(
     display: &str,
     version: &str,
     hooks: &HookSet,
+    log: &mut dyn FnMut(&str),
+) -> Result<(Facts, Guess)> {
+    write_provisional(
+        pdir, app, exefs, romfs, name, display, version, hooks, false, log,
+    )
+}
+
+/// [`write_provisional_profile`]; `keep_tables`: a shader table already in `pdir` (filled by a shader split, or brought by an imported
+/// game) is kept instead of written empty, for a table derived again from another build of the game.
+#[allow(clippy::too_many_arguments)]
+fn write_provisional(
+    pdir: &Path,
+    app: u64,
+    exefs: &Path,
+    romfs: &Path,
+    name: &str,
+    display: &str,
+    version: &str,
+    hooks: &HookSet,
+    keep_tables: bool,
     log: &mut dyn FnMut(&str),
 ) -> Result<(Facts, Guess)> {
     let f = facts_of(exefs, romfs)?;
@@ -408,6 +438,9 @@ pub fn write_provisional_profile(
     l.push(format!("shader_note\t{name} shaders"));
     std::fs::write(pdir.join("game.tsv"), l.join("\n") + "\n")?;
     for (n, text) in EMPTY_TABLES {
+        if keep_tables && pdir.join(n).is_file() {
+            continue;
+        }
         std::fs::write(pdir.join(n), text)?;
     }
     log(&format!(
@@ -466,6 +499,13 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
         .clone()
         .unwrap_or_else(|| parent_of(extract).join("profile.tsv"));
     let app = title_id(extract, &exefs)?;
+    // upstream's check_aarch64 runs before derive_profile: a 32-bit ARM program has no AArch64 dynamic table, so say what it is instead of a `KeyError` from the first module
+    if !crate::facts::aarch64(&exefs.join("main.npdm")) {
+        return Err(Error::Format(format!(
+            "{app:016X} is a 32-bit ARM program (main.npdm: the 64-bit instruction flag is clear): Apple silicon cannot run 32-bit ARM code, and the host runs a game's own AArch64 code, so it cannot be ported \
+             (if the package also carries an update, import the update as a file of its own: a newer build may be 64-bit)"
+        )));
+    }
     let nacp_path = extract.join("control.nacp");
     let (mut name, mut display) = (None, None);
     match (nacp::name(&nacp_path), nacp::version(&nacp_path)) {
@@ -480,9 +520,36 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
 
     let games_dir = cfg.bundle.join("dm").join("games");
     let id = format!("{app:016X}");
+    let pdir = cfg
+        .profile_out
+        .clone()
+        .unwrap_or_else(|| parent_of(extract).join("profile-derived").join(&id));
     let table = games_dir.join(&id).join("game.tsv");
     if table.is_file() {
-        // the engine's own table ships in the bundle: the engine's generator renders it as it is
+        // a provisional table derived before this bundle registered the game would shadow the engine's own for the stages after this one
+        let cache_root = cfg
+            .upstream
+            .as_ref()
+            .map(|u| u.cache_root.clone())
+            .unwrap_or_else(|| parent_of(extract).join(upstream::CACHE_DIR));
+        set_aside_provisional(&pdir, &cache_root, &id, log);
+        // the engine's own table ships in the bundle; when this device persisted heap-check / first-boot-heap adjustments in profile-derived/<id>/game.tsv, that copy is
+        // made again from the bundle's table with the keys it adjusted (refresh_device_copy) and rendered
+        if has_device_derived(&pdir) {
+            log(&format!(
+                "profile: engine table {} with the device-adjusted keys of {}/game.tsv",
+                table.display(),
+                pdir.display()
+            ));
+            refresh_device_copy(&table, &pdir, log)?;
+            let extra = vec![parent_of(&pdir)];
+            let out = render(&id, &games_dir, &extra, true, &out_tsv, log)?;
+            log(&format!(
+                "profile source: registered+device ({}/game.tsv over dm/games/{id}/game.tsv)",
+                pdir.display()
+            ));
+            return Ok(out);
+        }
         log(&format!(
             "profile: engine table {} -- game.py profile renders it",
             table.display()
@@ -490,28 +557,90 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
         log(&format!(
             "  source: dm/games/{id}/game.tsv (registered, not derived)"
         ));
-        return render(&id, &games_dir, &[], false, &out_tsv, log);
+        let out = render(&id, &games_dir, &[], false, &out_tsv, log)?;
+        log(&format!(
+            "profile source: registered (dm/games/{id}/game.tsv in the bundle)"
+        ));
+        return Ok(out);
     }
 
-    // no table: the provisional derivation, into a folder the generator is pointed at
-    let pdir = cfg
-        .profile_out
-        .clone()
-        .unwrap_or_else(|| parent_of(extract).join("profile-derived").join(&id));
-    if pdir.join("game.tsv").is_file() {
+    // ... unless the engine's repository has the game's folder (cached, or fetched now)
+    let mut hint = None;
+    if let Some(up) = &cfg.upstream {
+        let known = upstream::known_keys(&games_dir);
+        match upstream::lookup(up, &id, &known, log) {
+            Ok(found) => {
+                let prov = found.provenance();
+                log(&format!(
+                    "profile: upstream {} -- game.py profile renders it",
+                    prov.summary()
+                ));
+                log(&format!(
+                    "  source: {}/game.tsv ({}, registered upstream, not derived)",
+                    found.dir().display(),
+                    found.how()
+                ));
+                set_aside_provisional(&pdir, &up.cache_root, &id, log);
+                let out = if has_device_derived(&pdir) {
+                    log(&format!(
+                        "  keeping the device-adjusted keys of {}/game.tsv over upstream table",
+                        pdir.display()
+                    ));
+                    refresh_device_copy(&up.cache_root.join(&id).join("game.tsv"), &pdir, log)?;
+                    let extra = vec![parent_of(&pdir)];
+                    render(&id, &up.cache_root, &extra, true, &out_tsv, log)?
+                } else {
+                    render(&id, &up.cache_root, &[], false, &out_tsv, log)?
+                };
+                log(&format!(
+                    "profile source: {} ({})",
+                    found.how(),
+                    prov.summary()
+                ));
+                return Ok(out);
+            }
+            Err(Miss::Off) => {
+                hint = Some(format!(
+                    "the engine's repository may know this game: upstream profiles are off (profile_upstream=0), so {} was not asked",
+                    upstream::REPO
+                ))
+            }
+            Err(m) => {
+                log(&format!("profile: upstream: {m}"));
+                hint = Some(format!("upstream: {m}"));
+            }
+        }
+    }
+
+    // a provisional table derived from another build of the game (an update: other modules, memory, RomFS) is derived again; its device notes are kept
+    let gtsv = pdir.join("game.tsv");
+    let mut stale = None;
+    if let (Ok(old), Some(bid)) = (std::fs::read_to_string(&gtsv), main_build_id(&exefs)) {
+        let builds = table_main_builds(&old);
+        if !builds.is_empty() && !builds.iter().any(|b| b.eq_ignore_ascii_case(&bid)) {
+            stale = Some((old, bid));
+        }
+    }
+    if gtsv.is_file() && stale.is_none() {
         log(&format!(
             "profile: reusing the provisional table already derived: {}/game.tsv",
             pdir.display()
         ));
     } else {
-        log(&format!(
-            "profile: no engine table for {id} -- deriving the provisional table"
-        ));
+        match &stale {
+            Some((_, bid)) => log(&format!(
+                "profile: the provisional table {} was derived from another build of the game (main {bid} is not in its build rows) -- deriving it again",
+                gtsv.display()
+            )),
+            None => log(&format!(
+                "profile: no engine table for {id} -- deriving the provisional table"
+            )),
+        }
         let hooks = match &cfg.hooks {
             Some(h) => h.clone(),
             None => HookSet::from_host_dir(&cfg.bundle.join("dm").join("host"), false)?,
         };
-        write_provisional_profile(
+        write_provisional(
             &pdir,
             app,
             &exefs,
@@ -520,11 +649,181 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
             &display,
             &cfg.version,
             &hooks,
+            stale.is_some(),
             log,
         )?;
+        if let Some((old, _)) = &stale {
+            let new = std::fs::read_to_string(&gtsv)?;
+            let (fresh, keys) = with_device_keys(&new, old);
+            if fresh != new {
+                std::fs::write(&gtsv, fresh)?;
+                log(&format!(
+                    "  this device's heap check carried over: {}",
+                    if keys.is_empty() {
+                        "its notes".to_string()
+                    } else {
+                        keys.join(", ")
+                    }
+                ));
+            }
+        }
     }
     let extra = vec![parent_of(&pdir)];
-    render(&id, &games_dir, &extra, true, &out_tsv, log)
+    let out = render(&id, &games_dir, &extra, true, &out_tsv, log)?;
+    log(&format!(
+        "profile source: provisional ({}/game.tsv, derived from the extraction{})",
+        pdir.display(),
+        hint.map(|h| format!("; {h}")).unwrap_or_default()
+    ));
+    Ok(out)
+}
+
+/// `main`'s build ID as the build rows name it (`nso.py`'s `build_id[:0x10].hex()`), from its NSO header alone; `None` when the ExeFS has
+/// no readable NSO `main`.
+fn main_build_id(exefs: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut head = [0u8; 0x50];
+    std::fs::File::open(exefs.join("main"))
+        .and_then(|mut f| f.read_exact(&mut head))
+        .ok()?;
+    (&head[..4] == b"NSO0").then(|| head[0x40..0x50].iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The `main=<build ID>` values of a table's `build` rows (none for a table whose rows do not read, or name no main).
+fn table_main_builds(text: &str) -> Vec<String> {
+    Game::from_text(PathBuf::new(), text)
+        .builds()
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|(_, mods)| mods)
+        .filter(|(m, bid)| m == "main" && !bid.is_empty())
+        .map(|(_, bid)| bid)
+        .collect()
+}
+
+/// True when `profile-derived/<id>/game.tsv` holds this device's persisted heap-check / first-boot-heap
+/// overrides over a registered or upstream table (never a provisional profile or an unedited orphan copy).
+fn has_device_derived(pdir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(pdir.join("game.tsv")) else {
+        return false;
+    };
+    !text.starts_with("# Provisional game profile")
+        && (text.contains("# heap check") || text.contains("# first boot heap"))
+}
+
+/// A note line this device writes in a game table above a key it adjusts (ibuilder-pipeline's `apply_heap_check` and `presize_heap`):
+/// `# heap check (this device): <key> <value>: <why>`, `# first boot heap (this device): <key> <value>: <why>`.
+fn is_device_note(line: &str) -> bool {
+    line.starts_with("# heap check") || line.starts_with("# first boot heap")
+}
+
+/// The key a device note names (`mem_alias` in `# heap check (this device): mem_alias 0x40000000: ...`).
+fn device_note_key(note: &str) -> Option<&str> {
+    note.split_once(": ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+}
+
+/// `base` (a registered, upstream or freshly derived table) with this device's adjustments taken from `device` (an earlier table this
+/// device adjusted): each key a device note names takes the device's value (its first row, as [`Game::get`] reads it) in place of the
+/// base's rows, or after its note when the base has none, and every device note follows the base, in its order. Every other row is the
+/// base's, so a later correction of the table reaches the profile while the memory layout this device measured stays. Returns the
+/// table and the keys carried over.
+fn with_device_keys(base: &str, device: &str) -> (String, Vec<String>) {
+    let dev = Game::from_text(PathBuf::new(), device);
+    let notes: Vec<&str> = device.lines().filter(|l| is_device_note(l)).collect();
+    let mut keys: Vec<(String, String)> = Vec::new();
+    for key in notes.iter().filter_map(|n| device_note_key(n)) {
+        if !keys.iter().any(|(k, _)| k == key)
+            && let Ok(v) = dev.get(key)
+        {
+            keys.push((key.to_string(), v));
+        }
+    }
+    let value = |k: &str| keys.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.as_str());
+    let mut done: Vec<&str> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    for line in base.lines().filter(|l| !is_device_note(l)) {
+        let k = line.split('\t').next().unwrap_or("").trim();
+        match value(k) {
+            Some(v) if !line.starts_with('#') => {
+                lines.push(format!("{k}\t{v}"));
+                done.push(k);
+            }
+            _ => lines.push(line.to_string()),
+        }
+    }
+    for note in notes {
+        lines.push(note.to_string());
+        if let Some(k) = device_note_key(note)
+            && let Some(v) = value(k)
+            && !done.contains(&k)
+        {
+            lines.push(format!("{k}\t{v}"));
+            done.push(k);
+        }
+    }
+    (
+        lines.join("\n") + "\n",
+        keys.into_iter().map(|(k, _)| k).collect(),
+    )
+}
+
+/// This device's copy `<pdir>/game.tsv` of a registered or upstream table, made again from `base` (that table as it is now) with the
+/// keys this device adjusted ([`with_device_keys`]): the copy is what the stages after this one read (`game_table_dir` looks in
+/// `profile-derived` first), so a row the table changed since the copy was made reaches them as it reaches profile.tsv.
+fn refresh_device_copy(base: &Path, pdir: &Path, log: &mut dyn FnMut(&str)) -> Result<()> {
+    let path = pdir.join("game.tsv");
+    let device = std::fs::read_to_string(&path)?;
+    let (fresh, keys) = with_device_keys(&std::fs::read_to_string(base)?, &device);
+    if fresh == device {
+        return Ok(());
+    }
+    let part = pdir.join(".game.tsv.part");
+    std::fs::write(&part, &fresh)?;
+    std::fs::rename(&part, &path)?;
+    log(&format!(
+        "  {} made again from {}, with this device's {}",
+        path.display(),
+        base.display(),
+        if keys.is_empty() {
+            "notes".to_string()
+        } else {
+            keys.join(", ")
+        }
+    ));
+    Ok(())
+}
+
+/// A provisional table this app derived before a registered or upstream one was there would shadow it for the stages after this
+/// one (they look in `profile-derived/<id>` first): it is moved to `<cache>/.replaced/<id>` (kept for diagnosis, out of
+/// every search path). A table there that is not provisional (the heap check's copy of a registered or upstream table,
+/// with this device's corrections) stays: it is the app's own correction, as for a registered game.
+fn set_aside_provisional(pdir: &Path, cache_root: &Path, id: &str, log: &mut dyn FnMut(&str)) {
+    let Ok(text) = std::fs::read_to_string(pdir.join("game.tsv")) else {
+        return;
+    };
+    if !text.starts_with("# Provisional game profile") {
+        return;
+    }
+    if !hc_core::path::single_normal_component(id) {
+        return; // an id that names another folder: neither moved nor removed
+    }
+    let replaced = cache_root.join(".replaced");
+    let dest = replaced.join(id);
+    let _ = hc_core::path::remove_dir_all_under(&replaced, &dest);
+    let moved = std::fs::create_dir_all(cache_root.join(".replaced"))
+        .and_then(|_| std::fs::rename(pdir, &dest));
+    match moved {
+        Ok(()) => log(&format!(
+            "  the provisional table derived before ({}) is replaced: kept in {}",
+            pdir.display(),
+            dest.display()
+        )),
+        Err(e) => log(&format!(
+            "  [RED] the provisional table {} could not be moved aside ({e}): the stages after this one would read it first",
+            pdir.display()
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -564,5 +863,27 @@ mod tests {
         );
         assert_eq!(json_top_level_string("{\"title\": 5}", "title"), None);
         assert_eq!(json_top_level_string("[1]", "title"), None);
+    }
+
+    #[test]
+    fn has_device_derived_recognizes_heap_check_and_ignores_provisional_or_orphan() {
+        let dir = std::env::temp_dir().join(format!("ibuilder-profile-dev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tsv = dir.join("game.tsv");
+
+        std::fs::write(&tsv, "# Provisional game profile\n# heap check (this device): mem_alias 0x40000000\n").unwrap();
+        assert!(!has_device_derived(&dir), "provisional table is handled by provisional path");
+
+        std::fs::write(&tsv, "# Game profile\nmem_alias\t0x10000000\n").unwrap();
+        assert!(!has_device_derived(&dir), "unedited orphan copy must not shadow registered table");
+
+        std::fs::write(&tsv, "# Game profile\nmem_alias\t0x40000000\n# heap check (this device): mem_alias 0x40000000\n").unwrap();
+        assert!(has_device_derived(&dir), "heap-check override must be preserved on rebuild");
+
+        std::fs::write(&tsv, "# Game profile\nmem_reserve\t0x200000000\n# first boot heap (this device): mem_reserve 0x200000000\n").unwrap();
+        assert!(has_device_derived(&dir), "first-boot-heap override must be preserved on rebuild");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

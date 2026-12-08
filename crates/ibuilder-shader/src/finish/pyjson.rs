@@ -83,6 +83,10 @@ impl J {
         self.set(k, v);
         self
     }
+    /// `**({k: v} if cond else {})`
+    pub fn with_if(self, cond: bool, k: &str, v: impl Into<J>) -> J {
+        if cond { self.with(k, v) } else { self }
+    }
     pub fn get(&self, k: &str) -> Option<&J> {
         if let J::Obj(m) = self {
             m.iter().find(|(n, _)| n == k).map(|(_, v)| v)

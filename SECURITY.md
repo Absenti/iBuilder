@@ -2,7 +2,8 @@
 
 ## Reporting a vulnerability
 
-Report it **privately**, through GitHub's private vulnerability reporting: open the repository's **Security** tab, then
+Report it **privately**, through GitHub's private vulnerability reporting: open the **Security** tab of
+<https://github.com/Absenti/iBuilder>, then
 **Report a vulnerability**. Do not open a public issue or pull request for a vulnerability, and do not post it in a
 discussion.
 
@@ -24,7 +25,8 @@ certificate, regenerate the keys) first: deleting a comment does not take it bac
 
 ## What is in scope
 
-* **The iBuilder app** built from this repository (`app/`, the C# snapshot, its patches and the C glue): handling of
+* **The iBuilderNX app** built from this repository (`ios-app/`, the C shim in `app/`, the shader bridge in
+  `shader-bridge/`): handling of
   imported keys and certificates, file import and export, signing, anything that could leak a secret or write outside
   the app's own storage.
 * **The Rust chain** (`crates/`): the parsers of untrusted input (NSP / XCI / NSZ / NUP containers, NSO modules, shader
@@ -36,7 +38,7 @@ certificate, regenerate the keys) first: deleting a comment does not take it bac
 
 ## What is out of scope
 
-* The third-party engine (nxnative, NX2Apple) and the libraries listed in [NOTICE.md](NOTICE.md) (LibHac, Ryujinx's
+* The third-party engine (nxnative, NX2Apple) and the libraries listed in [NOTICE.md](NOTICE.md) (Ryujinx's
   shader translator, zsign, OpenSSL, SPIRV-Cross, ...): report to their own projects. If a problem appears only in how
   this repository builds or patches them, it is in scope.
 * Apple's platform, iOS itself, and the installers (SideStore, AltStore, FlareStore): report to their authors.

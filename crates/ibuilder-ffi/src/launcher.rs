@@ -7,22 +7,28 @@
 //!
 //! Verified against the real `settings.py` (python 3.14, the patched engine's copy) on Grizzy and the Lemmings: `tests/launcher_oracle.rs` (the two documents are the same JSON value) -- see `docs/APP-RUST.md`.
 //! Every `sys.exit(message)` of the Python is an `Err(message)` here (a bad row of `settings.tsv` stops the settings, never the chain).
+//!
+//! Follows the next engine's `settings.py` (nxnative 2b67b381 + NX2Apple v1.5.3 + engine-patches-next): the `vi-hdr` / `vi-res` conditions (the game's own imports of
+//! `nn::vi`, read from the rewritten modules), `render_cap` in the render scale's `base`, and a choice left with one option on this platform is drawn (the shipped engine's
+//! copy dropped it; no row of the next catalogue comes to that on iOS).
 
 use ibuilder_pipeline::adapters::LauncherBase;
 use ibuilder_pipeline::ctx::View;
 use ibuilder_pipeline::error::{PipelineError, Result};
 use ibuilder_profile::game::{Game, find_dir, header_macros};
 use serde_json::{Map, Value, json};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct RustLauncher;
 
 const SECTIONS: [&str; 3] = ["Game", "Controls", "Performance"];
 const SCHEMA: i64 = 1;
 const UNKNOWN_LANGUAGES: &str = "This game's files do not list its languages, so some of these may not be in the game. It may then show another one.";
-/// `nacp.LANGUAGES`: Horizon's language order (one bit each of the NACP's SupportedLanguageFlag)
-const LANGUAGES: [(&str, &str); 16] = [
+/// `nacp.LANGUAGES`: Horizon's language order (one bit each of the NACP's SupportedLanguageFlag). Polish and Thai (bits 16 and 17 on either console, v1.5.3's
+/// `nacp.py`; the SDK's language enum numbers them 18 and 19)
+const LANGUAGES: [(&str, &str); 18] = [
     ("en-US", "American English"),
     ("en-GB", "British English"),
     ("ja", "Japanese"),
@@ -39,6 +45,8 @@ const LANGUAGES: [(&str, &str); 16] = [
     ("zh-Hant", "Traditional Chinese"),
     ("zh-Hans", "Simplified Chinese"),
     ("pt-BR", "Brazilian Portuguese"),
+    ("pl", "Polish"),
+    ("th", "Thai"),
 ];
 
 fn fail<T>(msg: impl Into<String>) -> Result<T> {
@@ -157,12 +165,8 @@ fn meta(text: &str, n: usize) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-/// `render_base`: "<w>x<h> <w>x<h>" (docked, then handheld) as {"docked": [w, h], "handheld": [w, h]}; None when the profile has none
-fn render_base(g: &Game) -> Result<Option<Value>> {
-    let v = g.get_or("render_base", "");
-    if v.is_empty() {
-        return Ok(None);
-    }
+/// `re.fullmatch(r'\s*(\d+)x(\d+)\s+(\d+)x(\d+)\s*', v)` as `((w, h), (w, h))`
+fn two_sizes(v: &str) -> Option<((u64, u64), (u64, u64))> {
     let parts: Vec<&str> = v.split_whitespace().collect();
     let dims = |s: &str| -> Option<(u64, u64)> {
         let (a, b) = s.split_once('x')?;
@@ -175,19 +179,37 @@ fn render_base(g: &Game) -> Result<Option<Value>> {
         }
         Some((a.parse().ok()?, b.parse().ok()?))
     };
-    match (parts.as_slice(), parts.len()) {
-        ([d, h], 2) => match (dims(d), dims(h)) {
-            (Some(d), Some(h)) => Ok(Some(json!({"docked": [d.0, d.1], "handheld": [h.0, h.1]}))),
-            _ => fail(format!(
-                "{}: render_base is \"<w>x<h> <w>x<h>\" (docked, then handheld): {v}",
-                g.id
-            )),
-        },
-        _ => fail(format!(
+    match parts.as_slice() {
+        [d, h] => Some((dims(d)?, dims(h)?)),
+        _ => None,
+    }
+}
+
+/// `render_base`: "<w>x<h> <w>x<h>" (docked, then handheld) as {"docked": [w, h], "handheld": [w, h]}, plus "cap" (the same shape) from `render_cap` when the profile has
+/// one (v1.5.3: the largest size the stub draws in each mode, when it only lowers the size the mode picks from a larger base: Pokemon Pokopia); None when the profile has no base
+fn render_base(g: &Game) -> Result<Option<Value>> {
+    let v = g.get_or("render_base", "");
+    if v.is_empty() {
+        return Ok(None);
+    }
+    let Some((d, h)) = two_sizes(&v) else {
+        return fail(format!(
             "{}: render_base is \"<w>x<h> <w>x<h>\" (docked, then handheld): {v}",
             g.id
-        )),
+        ));
+    };
+    let mut out = json!({"docked": [d.0, d.1], "handheld": [h.0, h.1]});
+    let c = g.get_or("render_cap", "");
+    if !c.is_empty() {
+        let Some((cd, ch)) = two_sizes(&c) else {
+            return fail(format!(
+                "{}: render_cap is \"<w>x<h> <w>x<h>\" (docked, then handheld): {c}",
+                g.id
+            ));
+        };
+        out["cap"] = json!({"docked": [cd.0, cd.1], "handheld": [ch.0, ch.1]});
     }
+    Ok(Some(out))
 }
 
 struct Row<'a> {
@@ -259,6 +281,107 @@ struct Ctx<'a> {
     keys: BTreeMap<String, String>,
     langs: Vec<(&'static str, &'static str)>,
     gfxapi: &'a str,
+    /// the rewritten modules' folder (`patched`)
+    patched: &'a Path,
+    /// `vi_hdr`, `vi_res`: read once, when a row asks (main is large)
+    vi_hdr: OnceCell<bool>,
+    vi_res: OnceCell<bool>,
+}
+
+/// `<folder>/<name>.patched.bin`, or, when `folder` is the rewrite's `<out>/main` (one folder per module, `<out>/<name>/<name>.patched.bin`: what the chain passes, where
+/// the boot passes the flat folder of all of them), the module's own folder beside it
+fn module_file(folder: &Path, name: &str) -> Option<PathBuf> {
+    let file = format!("{name}.patched.bin");
+    let p = folder.join(&file);
+    if p.is_file() {
+        return Some(p);
+    }
+    if folder.file_name().is_some_and(|n| n == "main") {
+        let q = folder.parent()?.join(name).join(&file);
+        if q.is_file() {
+            return Some(q);
+        }
+    }
+    None
+}
+
+/// `settings.py game_modules(folder)`: main and the NROs `nro.tsv` lists (first word of a row, not `#...`, not `refused`), the modules `loader.c dm_game_imports` reads
+fn game_modules(folder: &Path) -> Vec<PathBuf> {
+    let mut names = vec!["main".to_string()];
+    if let Ok(t) = std::fs::read_to_string(folder.join("nro.tsv")) {
+        for l in t.lines() {
+            if let Some(w) = l.split_whitespace().next()
+                && !w.starts_with('#')
+                && w != "refused"
+            {
+                names.push(w.to_string());
+            }
+        }
+    }
+    names
+        .iter()
+        .filter_map(|n| module_file(folder, n))
+        .collect()
+}
+
+/// `re.fullmatch(r'(?:sdk|subsdk\d+)', name)` as its sort key: sdk first, then subsdk<N> by N
+fn sdk_rank(name: &str) -> Option<(u8, u64)> {
+    if name == "sdk" {
+        return Some((0, 0));
+    }
+    let n = name.strip_prefix("subsdk")?;
+    (!n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+        .then(|| (1, n.parse().unwrap_or(u64::MAX)))
+}
+
+/// `settings.py sdk_modules(folder)`: sdk and subsdk<N> modules, as `loader.c dm_sdk_modules` reads them (sdk first, then by N)
+fn sdk_modules(folder: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<((u8, u64), PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(folder) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = name.strip_suffix(".patched.bin")
+                && let Some(r) = sdk_rank(stem)
+                && e.path().is_file()
+            {
+                found.push((r, e.path()));
+            }
+        }
+    }
+    // the rewrite's one-folder-per-module layout (see module_file)
+    if found.is_empty()
+        && folder.file_name().is_some_and(|n| n == "main")
+        && let Some(rd) = folder.parent().and_then(|p| std::fs::read_dir(p).ok())
+    {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let p = e.path().join(format!("{name}.patched.bin"));
+            if let Some(r) = sdk_rank(&name)
+                && p.is_file()
+            {
+                found.push((r, p));
+            }
+        }
+    }
+    found.sort();
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+/// `nso_syms.imports_prefix(modules, prefix)`: a module imports (an undefined dynamic symbol) a name starting with `prefix`; a module whose symbols cannot be read is passed over
+fn imports_prefix(modules: &[PathBuf], prefix: &str) -> bool {
+    modules.iter().any(|m| {
+        std::fs::read(m)
+            .ok()
+            .and_then(|b| ibuilder_profile::syms::dynsyms(&b).ok())
+            .is_some_and(|syms| {
+                syms.iter()
+                    .any(|s| !s.defined && s.name.starts_with(prefix))
+            })
+    })
+}
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
 }
 
 impl Ctx<'_> {
@@ -286,6 +409,26 @@ impl Ctx<'_> {
         }
         if cond == "mac-mic" {
             return Ok(false); // a Mac app whose modules import the polling InputStream API: never the iOS app
+        }
+        if cond == "vi-hdr" {
+            // main or an NRO imports nn::vi::QueryDisplayHdrStatus (the game can render HDR itself)
+            return Ok(*self.vi_hdr.get_or_init(|| {
+                imports_prefix(
+                    &game_modules(self.patched),
+                    "_ZN2nn2vi21QueryDisplayHdrStatus",
+                )
+            }));
+        }
+        if cond == "vi-res" {
+            // main or an NRO imports nn::vi::QueryDisplayBufferMaxResolution, or nn::vi::ListDisplays on a Switch 2 SDK (`spec: Ounce` in sdk / subsdk*)
+            return Ok(*self.vi_res.get_or_init(|| {
+                let mods = game_modules(self.patched);
+                imports_prefix(&mods, "_ZN2nn2vi31QueryDisplayBufferMaxResolution")
+                    || (imports_prefix(&mods, "_ZN2nn2vi12ListDisplays")
+                        && sdk_modules(self.patched).iter().any(|p| {
+                            std::fs::read(p).is_ok_and(|b| contains_bytes(&b, b"spec: Ounce"))
+                        }))
+            }));
         }
         if cond == "languages>1" {
             return Ok(self.langs.len() > 1);
@@ -392,6 +535,9 @@ pub fn build(
         keys,
         langs,
         gfxapi,
+        patched: main_dir,
+        vi_hdr: OnceCell::new(),
+        vi_res: OnceCell::new(),
     };
     let all = rows(settings_tsv)?;
     let table: BTreeMap<&str, Option<Vec<String>>> = all
@@ -479,9 +625,6 @@ pub fn build(
                     return fail(format!(
                         "settings.tsv:{n}: choice values are value=label,..."
                     ));
-                }
-                if opts.len() < 2 && values != "languages" {
-                    continue; // one option left on this platform: nothing to choose
                 }
                 if !opts.iter().any(|o| o[0] == dflt) {
                     dflt = opts.first().map(|o| o[0].clone()).unwrap_or_default();
@@ -701,8 +844,11 @@ mod tests {
         let without = build(&game(), tsv, &d, &d.join("missing"), "nvn", &|_| None).unwrap();
         assert_eq!(
             without["settings"][0]["options"].as_array().unwrap().len(),
-            16
+            18
         );
+        b[0x302E] = 0b0000_0011; // Polish and Thai: bits 16 and 17
+        std::fs::write(&p, &b).unwrap();
+        assert_eq!(nacp_languages(&p), vec!["en-US", "fr", "pl", "th"]);
         assert_eq!(without["settings"][0]["note"], UNKNOWN_LANGUAGES);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -716,6 +862,148 @@ mod tests {
         assert_eq!(upscaler_count(&m), 2);
         assert_eq!(upscaler_count(&d.join("missing")), 0);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A minimal NSO image `dynsyms` reads: MOD0 at 0x10, the dynamic table at 0x40 (DT_STRTAB, DT_SYMTAB), symbols at 0x100, names at 0x200.
+    /// `syms`: (name, defined)
+    fn nso(syms: &[(&str, bool)], extra: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 0x400];
+        b[4..8].copy_from_slice(&0x10u32.to_le_bytes());
+        b[0x10..0x14].copy_from_slice(b"MOD0");
+        b[0x14..0x18].copy_from_slice(&(0x30i32).to_le_bytes()); // dynamic at 0x40
+        let tags: [(i64, u64); 2] = [(5, 0x200), (6, 0x100)];
+        for (i, (t, v)) in tags.iter().enumerate() {
+            b[0x40 + i * 16..0x48 + i * 16].copy_from_slice(&t.to_le_bytes());
+            b[0x48 + i * 16..0x50 + i * 16].copy_from_slice(&v.to_le_bytes());
+        }
+        // no DT_HASH: n = (strtab - symtab) / 24 = 10; symbol 0 is skipped
+        let mut name_off = 1usize;
+        for (i, (name, defined)) in syms.iter().enumerate() {
+            let s = 0x100 + (i + 1) * 24;
+            b[s..s + 4].copy_from_slice(&(name_off as u32).to_le_bytes());
+            b[s + 6..s + 8].copy_from_slice(&(if *defined { 1u16 } else { 0 }).to_le_bytes());
+            b[0x200 + name_off..0x200 + name_off + name.len()].copy_from_slice(name.as_bytes());
+            name_off += name.len() + 1;
+        }
+        b.extend_from_slice(extra);
+        b
+    }
+
+    #[test]
+    fn vi_hdr_and_vi_res_read_the_games_own_imports() {
+        let d = std::env::temp_dir().join(format!("ibuilder-ffi-vi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let tsv = "DM_DISPLAY_RES\tchoice\tauto=Automatic,720=720p\tauto\tvi-res\tGame\tTV resolution\t\n\
+            DM_HDR\tchoice\t0=Off,1=BT.2446,2=Game's HDR?vi-hdr\t0\talways\tGame\tHDR\t\n";
+        let envs = |dir: &Path| -> Vec<(String, usize)> {
+            build(&game(), tsv, dir, Path::new("/n"), "nvn", &|_| None).unwrap()["settings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| {
+                    (
+                        s["env"].as_str().unwrap().to_string(),
+                        s["options"].as_array().map_or(0, Vec::len),
+                    )
+                })
+                .collect()
+        };
+        // none of the imports: no TV resolution row, HDR without the game's own
+        let flat = d.join("flat");
+        std::fs::create_dir_all(&flat).unwrap();
+        std::fs::write(
+            flat.join("main.patched.bin"),
+            nso(&[("_ZN2nn2os5Sleep", false)], b""),
+        )
+        .unwrap();
+        assert_eq!(envs(&flat), vec![("DM_HDR".to_string(), 2)]);
+        // main imports QueryDisplayHdrStatus and QueryDisplayBufferMaxResolution (a definition of the name is not an import)
+        std::fs::write(
+            flat.join("main.patched.bin"),
+            nso(
+                &[
+                    ("_ZN2nn2vi21QueryDisplayHdrStatusEPv", false),
+                    ("_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPv", false),
+                ],
+                b"",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            envs(&flat),
+            vec![("DM_DISPLAY_RES".to_string(), 2), ("DM_HDR".to_string(), 3)]
+        );
+        // ListDisplays counts only on a Switch 2 SDK (spec: Ounce in sdk / subsdk*), and an NRO nro.tsv lists is read like main
+        let nro = d.join("nro");
+        std::fs::create_dir_all(&nro).unwrap();
+        std::fs::write(
+            nro.join("main.patched.bin"),
+            nso(&[("_ZN2nn2vi21QueryDisplayHdrStatusEPv", true)], b""),
+        )
+        .unwrap();
+        std::fs::write(nro.join("nro.tsv"), "# name\nrefused\tx\ngame.nro\n").unwrap();
+        std::fs::write(
+            nro.join("game.nro.patched.bin"),
+            nso(&[("_ZN2nn2vi12ListDisplaysEPi", false)], b""),
+        )
+        .unwrap();
+        std::fs::write(
+            nro.join("sdk.patched.bin"),
+            nso(&[], b"SDK MW+Nintendo+NintendoSdk_nnSdk-1 spec: NX"),
+        )
+        .unwrap();
+        assert_eq!(envs(&nro), vec![("DM_HDR".to_string(), 2)]);
+        std::fs::write(nro.join("subsdk1.patched.bin"), nso(&[], b"spec: Ounce")).unwrap();
+        assert_eq!(
+            envs(&nro),
+            vec![("DM_DISPLAY_RES".to_string(), 2), ("DM_HDR".to_string(), 2)]
+        );
+        // the rewrite's layout (<out>/main, <out>/sdk): the chain passes <out>/main
+        let rw = d.join("rewrite");
+        std::fs::create_dir_all(rw.join("main")).unwrap();
+        std::fs::create_dir_all(rw.join("subsdk0")).unwrap();
+        std::fs::write(
+            rw.join("main/main.patched.bin"),
+            nso(&[("_ZN2nn2vi12ListDisplaysEPi", false)], b""),
+        )
+        .unwrap();
+        std::fs::write(
+            rw.join("subsdk0/subsdk0.patched.bin"),
+            nso(&[], b"spec: Ounce"),
+        )
+        .unwrap();
+        assert_eq!(
+            envs(&rw.join("main")),
+            vec![("DM_DISPLAY_RES".to_string(), 2), ("DM_HDR".to_string(), 2)]
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_render_scale_base_carries_render_cap() {
+        let tsv = "DM_RENDER_SCALE\trange\t0.5:1.0:0.05\t1.0\talways\tGame\tRender scale\t\n";
+        let with = |extra: &str| {
+            let g = Game::from_text(
+                std::path::PathBuf::from("/x/0100AAAAAAAAAAAA"),
+                &format!("{GAME}render_base\t1920x1080 1280x720\n{extra}"),
+            );
+            build(&g, tsv, Path::new("/n"), Path::new("/n"), "nvn", &|_| None)
+        };
+        let d = with("").unwrap();
+        assert_eq!(
+            serde_json::to_string(&d["settings"][0]["base"]).unwrap(),
+            r#"{"docked":[1920,1080],"handheld":[1280,720]}"#
+        );
+        let d = with("render_cap\t1600x900 1280x720\n").unwrap();
+        assert_eq!(
+            serde_json::to_string(&d["settings"][0]["base"]).unwrap(),
+            r#"{"docked":[1920,1080],"handheld":[1280,720],"cap":{"docked":[1600,900],"handheld":[1280,720]}}"#
+        );
+        let e = with("render_cap\t1600x900\n").unwrap_err().to_string();
+        assert!(
+            e.contains("0100AAAAAAAAAAAA: render_cap is \"<w>x<h> <w>x<h>\" (docked, then handheld): 1600x900"),
+            "{e}"
+        );
     }
 
     #[test]

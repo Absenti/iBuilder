@@ -257,6 +257,7 @@ fn zero_rewrite_threads_are_refused_as_paches_0301_does() {
         out_dir: &out,
         module: "main",
         jobs: 0,
+        target_aspect: None,
     };
     let err = ibuilder_cli::adapters::RustRewriter
         .rewrite(&req, &v)

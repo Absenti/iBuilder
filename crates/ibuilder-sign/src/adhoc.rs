@@ -2,11 +2,13 @@
 //! signature is computed) and then applied to a `Vec<u8>` or, in place, to a file.
 use crate::error::{Error, fmt_err};
 use crate::macho::{
-    self, LC_CODE_SIGNATURE, OFF_NCMDS, OFF_SIZEOFCMDS, SEG_LINKEDIT, rd_u32, wr_u32, wr_u64,
+    self, LC_CODE_SIGNATURE, MH_EXECUTE, OFF_NCMDS, OFF_SIZEOFCMDS, SEG_LINKEDIT, rd_u32, wr_u32,
+    wr_u64,
 };
 use crate::source::{FileSource, Source};
 use crate::{
-    CD_FIXED, CD_VERSION, CS_ADHOC, CSMAGIC_CODEDIRECTORY, CSMAGIC_EMBEDDED_SIGNATURE,
+    CD_FIXED, CD_VERSION, CS_ADHOC, CS_EXECSEG_MAIN_BINARY, CSMAGIC_CODEDIRECTORY,
+    CSMAGIC_EMBEDDED_ENTITLEMENTS, CSMAGIC_EMBEDDED_SIGNATURE, CSSLOT_ENTITLEMENTS,
     HASH_TYPE_SHA256, PAGE, PAGE_LOG2,
 };
 use rayon::prelude::*;
@@ -186,12 +188,43 @@ pub fn plan<S: Source + ?Sized>(
     plan_with(src, identifier, default_name, &SignOptions::default())
 }
 
+/// What an ad-hoc signature can bind besides the pages of the Mach-O, for a signature that has to look like the one
+/// `codesign -s -` writes on an app's main executable (the IPA exporter, `ibuilder-export`). Every field is optional and
+/// the default binds nothing: [`plan_with`] is `plan_bound` with `Binding::default()`, byte for byte.
+///
+/// The hashes go in the CodeDirectory's *special slots* (index counted back from the first code slot): -1 the bundle's
+/// `Info.plist`, -3 its `_CodeSignature/CodeResources`, -5 the entitlements blob (which is also embedded in the SuperBlob).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Binding<'a> {
+    /// The entitlements as an XML property list (what `ldid -S` / `codesign --entitlements` take). Embedded as a
+    /// `0xFADE7171` blob in slot 5 of the SuperBlob and hashed into special slot -5.
+    pub entitlements: Option<&'a [u8]>,
+    /// The exact bytes of the bundle's `Info.plist` (special slot -1).
+    pub info_plist: Option<&'a [u8]>,
+    /// The exact bytes of the bundle's `_CodeSignature/CodeResources` (special slot -3).
+    pub code_resources: Option<&'a [u8]>,
+    /// Write the executable-segment fields (`execSegBase`/`Limit` = `__TEXT`, flags `CS_EXECSEG_MAIN_BINARY`) as `ld` and
+    /// `codesign` do for an `MH_EXECUTE` main binary. Ignored for any other file type.
+    pub main_binary: bool,
+}
+
 /// [`plan`] with options.
 pub fn plan_with<S: Source + ?Sized>(
     src: &S,
     identifier: Option<&str>,
     default_name: &str,
     opts: &SignOptions,
+) -> Result<Plan, Error> {
+    plan_bound(src, identifier, default_name, opts, &Binding::default())
+}
+
+/// [`plan_with`] plus a [`Binding`]: entitlements, `Info.plist` / `CodeResources` hashes, main-binary segment fields.
+pub fn plan_bound<S: Source + ?Sized>(
+    src: &S,
+    identifier: Option<&str>,
+    default_name: &str,
+    opts: &SignOptions,
+    bind: &Binding<'_>,
 ) -> Result<Plan, Error> {
     let len = src.len();
     let mut header = read_header(src)?;
@@ -244,8 +277,31 @@ pub fn plan_with<S: Source + ?Sized>(
     // 2. Geometry. codeLimit is the 16-aligned end of the retained image; the SuperBlob follows it.
     let code_limit = align(base_len, 16);
     let n_code = code_limit.div_ceil(PAGE as u64) as usize;
-    let cd_len = CD_FIXED + name_b.len() + n_code * 32;
-    let super_inner = 20 + cd_len; // the SuperBlob's own length field (ld writes it unpadded)
+    // Special slots: the highest one used decides how many (they are laid out -n .. -1 before the code slots).
+    let ents_blob: Option<Vec<u8>> = bind.entitlements.map(|e| {
+        let mut b = Vec::with_capacity(8 + e.len());
+        b.extend_from_slice(&CSMAGIC_EMBEDDED_ENTITLEMENTS.to_be_bytes());
+        b.extend_from_slice(&((8 + e.len()) as u32).to_be_bytes());
+        b.extend_from_slice(e);
+        b
+    });
+    let n_special: usize = if ents_blob.is_some() {
+        5
+    } else if bind.code_resources.is_some() {
+        3
+    } else if bind.info_plist.is_some() {
+        1
+    } else {
+        0
+    };
+    let cd_len = CD_FIXED + name_b.len() + (n_special + n_code) * 32;
+    let n_entries = 1 + usize::from(ents_blob.is_some());
+    let cd_off = 12 + 8 * n_entries; // the index is one (type, offset) pair per blob
+    let ents_off = (cd_off + cd_len + 3) & !3;
+    let super_inner = match &ents_blob {
+        Some(b) => ents_off + b.len(),
+        None => cd_off + cd_len,
+    }; // the SuperBlob's own length field (ld writes it unpadded)
     let super_len = align(super_inner as u64, 8); // the LC datasize is 8-aligned
     let to_u32 = |v: u64, what: &str| -> Result<u32, Error> {
         u32::try_from(v).map_err(|_| {
@@ -291,9 +347,13 @@ pub fn plan_with<S: Source + ?Sized>(
     be32(&mut cd, 4, cd_len as u32);
     be32(&mut cd, 8, CD_VERSION);
     be32(&mut cd, 12, CS_ADHOC);
-    be32(&mut cd, 16, (CD_FIXED + name_b.len()) as u32); // hashOffset
+    be32(
+        &mut cd,
+        16,
+        (CD_FIXED + name_b.len() + n_special * 32) as u32,
+    ); // hashOffset: the first CODE slot
     be32(&mut cd, 20, CD_FIXED as u32); // identOffset
-    be32(&mut cd, 24, 0); // nSpecialSlots
+    be32(&mut cd, 24, n_special as u32); // nSpecialSlots
     be32(&mut cd, 28, n_code as u32); // nCodeSlots
     be32(&mut cd, 32, code_limit32); // codeLimit
     cd[36] = 32; // hashSize
@@ -302,19 +362,48 @@ pub fn plan_with<S: Source + ?Sized>(
     cd[39] = PAGE_LOG2;
     // spare2(40) scatterOffset(44) teamOffset(48) spare3(52) codeLimit64(56) execSegBase(64) execSegLimit(72)
     // execSegFlags(80): all zero, as `ld` writes them for a plain ad-hoc dylib.
+    if bind.main_binary && macho::filetype(&header)? == MH_EXECUTE {
+        let text = info
+            .segments
+            .get("__TEXT")
+            .ok_or_else(|| Error::Format("an executable with no __TEXT segment".into()))?;
+        cd[64..72].copy_from_slice(&text.fileoff.to_be_bytes());
+        cd[72..80].copy_from_slice(&text.filesize.to_be_bytes());
+        cd[80..88].copy_from_slice(&CS_EXECSEG_MAIN_BINARY.to_be_bytes());
+    }
     cd[CD_FIXED..CD_FIXED + name_b.len()].copy_from_slice(&name_b);
-    let hash_off = CD_FIXED + name_b.len();
+    // special slots, index -n .. -1: slot k (1-based, counted back from the code slots) sits at `n_special - k`
+    let special_at = |k: usize| CD_FIXED + name_b.len() + (n_special - k) * 32;
+    let mut put_special = |k: usize, data: &[u8]| {
+        let at = special_at(k);
+        cd[at..at + 32].copy_from_slice(&Sha256::digest(data));
+    };
+    if let Some(p) = bind.info_plist {
+        put_special(1, p);
+    }
+    if let Some(r) = bind.code_resources {
+        put_special(3, r);
+    }
+    if let Some(b) = &ents_blob {
+        put_special(5, b);
+    }
+    let hash_off = CD_FIXED + name_b.len() + n_special * 32;
     let hashes = hash_pages(src, &header, base_len, code_limit, n_code)?;
     cd[hash_off..hash_off + hashes.len()].copy_from_slice(&hashes);
 
-    // 6. Wrap it in the SuperBlob (count 1, one CodeDirectory at offset 20).
+    // 6. Wrap it in the SuperBlob (the CodeDirectory is slot 0; the entitlements, when bound, slot 5).
     let mut blob = vec![0u8; super_len as usize];
     blob[0..4].copy_from_slice(&CSMAGIC_EMBEDDED_SIGNATURE.to_be_bytes());
     blob[4..8].copy_from_slice(&(super_inner as u32).to_be_bytes());
-    blob[8..12].copy_from_slice(&1u32.to_be_bytes());
+    blob[8..12].copy_from_slice(&(n_entries as u32).to_be_bytes());
     blob[12..16].copy_from_slice(&0u32.to_be_bytes()); // blob type: CodeDirectory slot 0
-    blob[16..20].copy_from_slice(&20u32.to_be_bytes());
-    blob[20..20 + cd_len].copy_from_slice(&cd);
+    blob[16..20].copy_from_slice(&(cd_off as u32).to_be_bytes());
+    if let Some(b) = &ents_blob {
+        blob[20..24].copy_from_slice(&CSSLOT_ENTITLEMENTS.to_be_bytes());
+        blob[24..28].copy_from_slice(&(ents_off as u32).to_be_bytes());
+        blob[ents_off..ents_off + b.len()].copy_from_slice(b);
+    }
+    blob[cd_off..cd_off + cd_len].copy_from_slice(&cd);
 
     let filelen = code_limit + super_len;
     Ok(Plan {
@@ -376,6 +465,25 @@ pub fn sign_file_with(
     Ok(p.info.clone())
 }
 
+/// [`sign_file_with`] plus a [`Binding`] (entitlements, bundle hashes, main-binary fields).
+pub fn sign_file_bound(
+    path: &Path,
+    identifier: Option<&str>,
+    opts: &SignOptions,
+    bind: &Binding<'_>,
+) -> Result<SignInfo, Error> {
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let len = file.metadata()?.len();
+    let src = FileSource { file, len };
+    let default_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let p = plan_bound(&src, identifier, &default_name, opts, bind)?;
+    p.apply_to_file(&src.file)?;
+    Ok(p.info.clone())
+}
+
 /// Parsed fixed fields of a CodeDirectory (what `verify()` unpacks).
 #[derive(Clone, Debug)]
 pub struct CodeDirectoryView {
@@ -409,13 +517,19 @@ pub fn verify_source<S: Source + ?Sized>(src: &S) -> Result<VerifyInfo, Error> {
     }
     let be = |d: &[u8], o: usize| u32::from_be_bytes(d[o..o + 4].try_into().unwrap());
     let (smagic, _slen, count) = (be(&blob, 0), be(&blob, 4), be(&blob, 8));
-    if smagic != CSMAGIC_EMBEDDED_SIGNATURE || count != 1 {
+    if smagic != CSMAGIC_EMBEDDED_SIGNATURE || count == 0 || count > 16 {
         return fmt_err("bad SuperBlob");
     }
-    if blob.len() < 20 {
+    if blob.len() < 12 + 8 * count as usize {
         return fmt_err("bad SuperBlob (no index entry)");
     }
-    let o = be(&blob, 16) as usize;
+    // the CodeDirectory is the entry of type 0 (an entitlements blob, type 5, may follow it)
+    let Some(o) = (0..count as usize)
+        .find(|i| be(&blob, 12 + 8 * i) == 0)
+        .map(|i| be(&blob, 16 + 8 * i) as usize)
+    else {
+        return fmt_err("bad SuperBlob (no CodeDirectory)");
+    };
     let cd = blob.get(o..).unwrap_or(&[]);
     if cd.len() < 40 {
         return fmt_err("CodeDirectory is shorter than its fixed header");

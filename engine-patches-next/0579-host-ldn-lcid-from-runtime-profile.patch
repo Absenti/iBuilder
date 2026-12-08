@@ -1,0 +1,54 @@
+# engine-patches-next only: host/ldn: resolve default LCID from runtime profile (G-1.30a).
+#
+# WHY: In the generic iOS host, DM_GAME_PROGRAM_ID is 0, so ldn_resolve_lcid returned 0 for every game when lcid == UINT64_MAX, breaking room isolation and Switch interoperability.
+# WHAT IT CHANGES: dm/host/hle_ldn.c, dm/host/tests/Makefile, dm/host/tests/t_ldn.c: prefer dm_profile()->program_id when non-zero before falling back to DM_GAME_PROGRAM_ID. Chain identity unchanged.
+#
+diff --git a/dm/host/hle_ldn.c b/dm/host/hle_ldn.c
+index 396e119..784f211 100644
+--- a/dm/host/hle_ldn.c
++++ b/dm/host/hle_ldn.c
+@@ -242,7 +242,8 @@ static int ldn_peer_allowed(const ldn_ctx *ctx, uint32_t ip_n) {
+ static uint64_t ldn_resolve_lcid(const ldn_ctx *ctx, uint64_t lcid) {
+     if (lcid != UINT64_MAX) return lcid;
+     if (ctx->test_default_lcid) return ctx->test_default_lcid;
+-    return DM_GAME_PROGRAM_ID;
++    uint64_t pid = dm_profile()->program_id;
++    return pid ? pid : DM_GAME_PROGRAM_ID;
+ }
+ 
+ static const char *ldn_ip_str(uint32_t ip_n, char buf[INET_ADDRSTRLEN]) {
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+index 0cef2f3..3d4e30c 100644
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -362,8 +362,8 @@ ssl: $(B)/t_ssl
+ $(B)/t_ssl: t_ssl.m ../hle_ssl.c ../hle_ssl_apple.m ../ssl_backend.h test_ssl_transport.py $(NET_SRC) | $(B)
+ 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ssl.m ../hle_net_backend.c ../hle_net_resolve.c ../hle_ssl_apple.m -framework Foundation -framework Security
+ run: $(B)/t_ldn
+-$(B)/t_ldn: t_ldn.c ../hle_ldn.c ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
+-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ldn.c
++$(B)/t_ldn: t_ldn.c ../hle_ldn.c ../net_socket.h ../hle.h ../dm.h $(GAME_H) ../hle_profile.c ../hle_profile.h | $(B)
++	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ldn.c ../hle_profile.c
+ 
+ $(B)/t_pctl: t_pctl.c ../hle_misc.c ../hle.h ../dm.h $(GAME_H) | $(B)
+ 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pctl.c
+diff --git a/dm/host/tests/t_ldn.c b/dm/host/tests/t_ldn.c
+index 0cf876d..f4e7930 100644
+--- a/dm/host/tests/t_ldn.c
++++ b/dm/host/tests/t_ldn.c
+@@ -390,7 +390,15 @@ static void check_pktinfo_send(void) {
+     close(tx);
+ }
+ 
++static void check_profile_lcid(void) {
++    ldn_ctx ctx = {0};
++    uint64_t want = dm_profile()->program_id ? dm_profile()->program_id : DM_GAME_PROGRAM_ID;
++    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == want, "ldn_resolve_lcid(UINT64_MAX) uses dm_profile()->program_id");
++    CHECK(ldn_resolve_lcid(&ctx, 0x0100123456780000ull) == 0x0100123456780000ull, "ldn_resolve_lcid preserves explicit lcid");
++}
++
+ int main(void) {
++    check_profile_lcid();
+     check_offline_hooks();
+     check_wire_codec();
+     check_pktinfo_send();

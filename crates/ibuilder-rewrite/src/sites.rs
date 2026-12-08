@@ -52,8 +52,12 @@ pub fn site_plain(rw: &mut Rw, ins: &Ins) -> Res<i64> {
     let st = pick(&regs_in(ins), 2)?;
     let (s, t) = (st[0], st[1]);
     let dlt = sp_delta(ins)?; // instructions that modify sp write below sp, so the scratch save is placed deep in the reserved area
+    if dlt > 16 && dlt % 8 == 0 && dlt <= 4095 {
+        // a pop past 16 would leave the save below the 128-byte red zone: access without writeback, then move sp
+        return site_plain_pop(rw, ins, s, t, dlt);
+    }
     let save: i64 = if dlt == 0 { -16 } else { -112 };
-    if !(dlt == 0 || dlt >= -96) {
+    if dlt % 8 != 0 || !(-96..=16).contains(&dlt) {
         return Err(Fail::new(format!("sp delta {dlt} at {:x}", ins.address)));
     }
     let start = rw.here();
@@ -67,6 +71,44 @@ pub fn site_plain(rw: &mut Rw, ins: &Ins) -> Res<i64> {
     rw.emit(asm::ldp(s, t, 31, save - dlt));
     rw.emit_bx(ins.address + 4)?;
     Ok(start)
+}
+
+/// `site_plain` for an sp-based access that raises sp by more than 16 (`ldp x18, x19, [sp], #0x20`): the access is
+/// emitted without writeback, so the scratch save stays just below an unchanged sp, and `add sp, sp, #dlt` follows.
+fn site_plain_pop(rw: &mut Rw, ins: &Ins, s: u32, t: u32, dlt: i64) -> Res<i64> {
+    let w = subst(ins, s)?;
+    let nw = without_writeback(w)
+        .and_then(|nw| dis(nw, ins.address).ok())
+        .filter(|d| d.op_str.contains("[sp") && sp_delta(d).ok() == Some(0))
+        .map(|d| d.word)
+        .ok_or_else(|| Fail::new(format!("sp delta {dlt} at {:x}", ins.address)))?;
+    let start = rw.here();
+    rw.emit(asm::stp(s, t, 31, -16));
+    rw.emit(asm::mrs_tpidrro(t));
+    rw.emit_slot_addr(t, s, KEY_K18)?;
+    rw.emit(asm::ldrx(s, t, 0));
+    rw.emit(nw);
+    rw.emit(asm::strx(s, t, 0)); // always write back, as site_plain
+    rw.emit(asm::ldp(s, t, 31, -16));
+    rw.emit(asm::addi(31, 31, dlt as u32, 0)); // add sp, sp, #dlt (in add immediate, 31 is sp)
+    rw.emit_bx(ins.address + 4)?;
+    Ok(start)
+}
+
+/// The same load/store as `w` without base writeback: post-indexed `[xn], #imm` becomes `[xn]`, pre-indexed
+/// `[xn, #imm]!` becomes `[xn, #imm]`. Covers the single register (imm9) and pair (imm7) classes, `None` otherwise.
+fn without_writeback(w: u32) -> Option<u32> {
+    if w & 0x3B20_0000 == 0x3800_0000 && w & 0x400 != 0 {
+        // ldr/str (imm9), bits 11:10 = 01 post or 11 pre -> 00 (ldur/stur); a post-indexed access is at offset 0
+        let imm9 = if w & 0x800 != 0 { w & 0x001F_F000 } else { 0 };
+        return Some((w & !0x001F_FC00) | imm9);
+    }
+    if w & 0x3A00_0000 == 0x2800_0000 && w & 0x0080_0000 != 0 {
+        // ldp/stp/ldpsw, bits 24:23 = 01 post or 11 pre -> 10 (signed offset)
+        let imm7 = if w & 0x0100_0000 != 0 { w & 0x003F_8000 } else { 0 };
+        return Some((w & !0x01BF_8000) | 0x0100_0000 | imm7);
+    }
+    None
 }
 
 /// Destination is sp and a source is x18 (Engage's alloca: mov x18, sp; sub x18, x18, x0; mov sp, x18).
@@ -429,7 +471,15 @@ pub fn site_gate(rw: &mut Rw, ins: &Ins, kind: &'static str, arg: i64) -> Res<i6
 
 /// Observation gate: original entry instruction -> enter the host gate (arg = observation number) -> restore x29/x30 ->
 /// execute the original instruction -> jump back to off+4.
-pub fn site_obs(rw: &mut Rw, off: i64, oid: i64, word: u32) -> Res<i64> {
+/// `site_obs(off, oid, word, replay)`: `publish` is `emit_ue_malloc_publication`'s (allocator, GOT slot), replayed in
+/// place of the original instruction (a cut constructor call)
+pub fn site_obs(
+    rw: &mut Rw,
+    off: i64,
+    oid: i64,
+    word: u32,
+    publish: Option<(i64, i64)>,
+) -> Res<i64> {
     let ins = dis(word, off)?;
     let m = ins.mn();
     if matches!(
@@ -450,7 +500,20 @@ pub fn site_obs(rw: &mut Rw, off: i64, oid: i64, word: u32) -> Res<i64> {
     rw.emit(asm::blr(30));
     let ret = rw.here();
     rw.emit(asm::ldp_post(29, 30, 31, 16));
-    rw.emit(word);
+    match publish {
+        None => rw.emit(word),
+        Some((allocator, got)) => {
+            // The skipped BL may clobber x16/x17. Publish the host-initialized object in x0, then the address of its slot through the guest's relocated GOT entry.
+            let w = asm::adrp(16, rw.here(), allocator)?;
+            rw.emit(w);
+            rw.emit(asm::strx(0, 16, ((allocator & 0xfff) / 8) as u32));
+            rw.emit(asm::addi(16, 16, (allocator & 0xfff) as u32, 0));
+            let w = asm::adrp(17, rw.here(), got)?;
+            rw.emit(w);
+            rw.emit(asm::ldrx(17, 17, ((got & 0xfff) / 8) as u32));
+            rw.emit(asm::strx(16, 17, 0));
+        }
+    }
     rw.emit_bx(off + 4)?;
     rw.gates.push(Gate {
         ret,
@@ -547,4 +610,163 @@ pub fn stdalloc_gates(rw: &mut Rw) -> Vec<ObsRow> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detect::unity_fps::UnityFps;
+    use crate::rewriter::{Img, Options, OrdMap};
+    use std::collections::{HashMap, HashSet};
+
+    fn minimal_rw<'o>(opts: &'o Options) -> Rw<'o> {
+        Rw {
+            opts,
+            name: "test".into(),
+            build_id: String::new(),
+            text_end: 0x4000,
+            ro_off: 0x4000,
+            data_off: 0x8000,
+            bss: 0,
+            data_end: 0xC000,
+            img: Img::new(vec![0u8; 0xC000], 0x4000),
+            far: false,
+            front: 0,
+            big_text: false,
+            two: false,
+            back_min: 0,
+            gap: false,
+            split: None,
+            key_page_off: 0xC000,
+            image_size: 0,
+            patch_off: 0x10000,
+            back_off: 0,
+            file_image_len: 0,
+            cuts: Vec::new(),
+            obs: Vec::new(),
+            patch_front: Vec::new(),
+            patch_back: Vec::new(),
+            in_back: false,
+            fix: 0,
+            gates: Vec::new(),
+            stats: Vec::new(),
+            log: Vec::new(),
+            holes: None,
+            hops: Vec::new(),
+            starts: Vec::new(),
+            data_blocks: Vec::new(),
+            code_ranges: Vec::new(),
+            kinds: Vec::new(),
+            done: HashSet::new(),
+            windows: Vec::new(),
+            retries: Vec::new(),
+            jumps: OrdMap::default(),
+            tabjumps: OrdMap::default(),
+            tailcalls: HashSet::new(),
+            selects: HashMap::new(),
+            ordered: HashSet::new(),
+            ue_cvars: Vec::new(),
+            fps_target: None,
+            fps_target_f32: false,
+            monolith_interval: None,
+            ue_fixed: None,
+            unity: UnityFps::default(),
+            ue_malloc: None,
+            ue_region: None,
+            ue_region_call: None,
+            fs_state_off: 0,
+            step_max: 0,
+            no_step: false,
+            render_scale: 0,
+            fs_capabilities: Vec::new(),
+            fs_match: None,
+            stub_match: None,
+            shared_stub_matches: Vec::new(),
+            native_fps_blocked: false,
+            match_tsv: None,
+            alias_applied: Vec::new(),
+            spin_sites: Vec::new(),
+            spin_words: Vec::new(),
+        }
+    }
+
+    /// What `site_plain` emits for `word`, one disassembled line per word (the final branch included).
+    fn plain_text(opts: &Options, word: u32) -> Res<Vec<String>> {
+        let mut rw = minimal_rw(opts);
+        let start = site_plain(&mut rw, &dis(word, 0x100)?)?;
+        let code = rw.patch_front.clone();
+        Ok(code
+            .chunks(4)
+            .enumerate()
+            .map(|(i, c)| {
+                let w = u32::from_le_bytes(c.try_into().unwrap());
+                let d = dis(w, start + 4 * i as i64).unwrap();
+                format!("{} {}", d.mnemonic, d.op_str)
+            })
+            .collect())
+    }
+
+    #[test]
+    fn site_plain_rejects_out_of_range_and_unaligned_sp_delta() {
+        let opts = Options::default();
+        let dis1 = |word: u32| dis(word, 0x100).unwrap();
+
+        // ldr w18, [sp], #4 -> dlt = 4 (not 8-byte aligned for ldp/stp)
+        let ldr_4 = dis1(0xB840_0400 | (4 << 12) | (31 << 5) | 18);
+        let mut rw = minimal_rw(&opts);
+        let err = site_plain(&mut rw, &ldr_4).unwrap_err();
+        assert!(err.msg.contains("sp delta 4"), "unexpected error: {}", err.msg);
+
+        // stp x18, x19, [sp, #-104]! -> dlt = -104 (< -96)
+        let stp_m104 = dis1(0xA980_0000 | (((-13i32) as u32 & 0x7f) << 15) | (19 << 10) | (31 << 5) | 18);
+        let mut rw = minimal_rw(&opts);
+        let err = site_plain(&mut rw, &stp_m104).unwrap_err();
+        assert!(
+            err.msg.contains("sp delta -104"),
+            "unexpected error: {}",
+            err.msg
+        );
+
+        // Boundary valid cases: dlt = 16 and dlt = -16 keep the save at -112 (the pop's restore is at sp - 128)
+        let ldp_16 = plain_text(&opts, 0xA8C0_0000 | (2 << 15) | (19 << 10) | (31 << 5) | 18).unwrap();
+        assert_eq!(ldp_16[0], "stp x0, x1, [sp, #-0x70]");
+        assert!(ldp_16.contains(&"ldp x0, x19, [sp], #0x10".to_string()), "{ldp_16:?}");
+        assert_eq!(ldp_16[ldp_16.len() - 2], "ldp x0, x1, [sp, #-0x80]");
+
+        let stp_m16 = dis1(0xA980_0000 | (((-2i32) as u32 & 0x7f) << 15) | (19 << 10) | (31 << 5) | 18);
+        let mut rw = minimal_rw(&opts);
+        assert!(site_plain(&mut rw, &stp_m16).is_ok());
+    }
+
+    /// C-4.1: a pop past 16 (`ldp x18, x19, [sp], #0x20`) is accepted again: the access runs without writeback with
+    /// the save just below an unchanged sp, then `add sp, sp, #dlt`.
+    #[test]
+    fn site_plain_pops_past_16_without_writeback_then_adds_sp() {
+        let opts = Options::default();
+        let cases: [(u32, &str, &str); 6] = [
+            // ldp x18, x19, [sp], #24
+            (0xA8C0_0000 | (3 << 15) | (19 << 10) | (31 << 5) | 18, "ldp x0, x19, [sp]", "#0x18"),
+            // ldp x18, x19, [sp], #32
+            (0xA8C0_0000 | (4 << 15) | (19 << 10) | (31 << 5) | 18, "ldp x0, x19, [sp]", "#0x20"),
+            // ldp x18, x19, [sp], #408 (past what the old restore's imm7 could reach)
+            (0xA8C0_0000 | (51 << 15) | (19 << 10) | (31 << 5) | 18, "ldp x0, x19, [sp]", "#0x198"),
+            // ldr x18, [sp], #32
+            (0xF840_0400 | (32 << 12) | (31 << 5) | 18, "ldur x0, [sp]", "#0x20"),
+            // ldr x18, [sp, #32]!
+            (0xF840_0C00 | (32 << 12) | (31 << 5) | 18, "ldur x0, [sp, #0x20]", "#0x20"),
+            // ldp x18, x19, [sp, #32]!
+            (0xA9C0_0000 | (4 << 15) | (19 << 10) | (31 << 5) | 18, "ldp x0, x19, [sp, #0x20]", "#0x20"),
+        ];
+        for (word, access, imm) in cases {
+            let text = plain_text(&opts, word).unwrap();
+            let n = text.len();
+            assert_eq!(text[0], "stp x0, x1, [sp, #-0x10]", "{text:?}");
+            assert!(text.contains(&access.to_string()), "{text:?}");
+            assert_eq!(text[n - 3], "ldp x0, x1, [sp, #-0x10]", "{text:?}");
+            assert_eq!(text[n - 2], format!("add sp, sp, {imm}"), "{text:?}");
+            assert!(text[n - 1].starts_with("b "), "{text:?}");
+            // only the final add moves sp
+            assert!(text.iter().all(|l| !l.contains('!') && !l.contains("], #")), "{text:?}");
+        }
+    }
 }

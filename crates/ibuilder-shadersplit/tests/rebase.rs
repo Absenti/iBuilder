@@ -113,6 +113,7 @@ fn run_cx<T>(f: impl FnOnce(&Ctx<'_>) -> T) -> T {
         zdicts: &dicts,
         log: &log,
         files: &files,
+        oodle: None,
         bahs_var: RefCell::new(HashMap::new()),
     };
     f(&cx)

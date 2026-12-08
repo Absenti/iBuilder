@@ -159,23 +159,62 @@ pub fn last_guest_run(guest_log: &Path, tid: &str) -> String {
 }
 
 /// `game_table_dir`: the folder holding this game's profile table (`game.tsv`): the one this app derived for a game the engine does not
-/// know (`Documents/profile-derived/<id>/`), else the engine's own table shipped in the bundle (`dm/games/<id>/`). `None` if neither exists.
+/// know (`Documents/profile-derived/<id>/`), else the engine's own table shipped in the bundle (`dm/games/<id>/`), else the engine
+/// repository's folder the profile stage cached for it (`Documents/profiles-cache/<id>/`, docs/UPSTREAM-PROFILES.md: the cache is the
+/// sibling of `derived_root`). `None` if none exists.
 pub fn game_table_dir(derived_root: &Path, bundle: &Path, tid: &str) -> Option<PathBuf> {
     if tid.is_empty() {
         return None;
     }
-    [
+    game_table_sources(derived_root, bundle, tid)
+        .into_iter()
+        .find(|d| is_file(&d.join("game.tsv")))
+}
+
+/// The folders a game's tables are looked for in, in [`game_table_dir`]'s order: derived, bundle, upstream cache.
+pub fn game_table_sources(derived_root: &Path, bundle: &Path, tid: &str) -> Vec<PathBuf> {
+    vec![
         derived_root.join(tid),
         bundle.join("dm").join("games").join(tid),
+        crate::layout::profiles_cache_beside(derived_root).join(tid),
     ]
-    .into_iter()
-    .find(|d| is_file(&d.join("game.tsv")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testutil::{TempDir, write};
+
+    /// docs/UPSTREAM-PROFILES.md: the upstream cache is the third place a game's tables are looked for, after this device's derived table and the bundle's.
+    #[test]
+    fn the_upstream_cache_is_found_after_the_derived_and_the_bundled_tables() {
+        let t = TempDir::new("table-dir-upstream");
+        let (docs, bundle) = (t.join("Documents"), t.join("app"));
+        let derived = docs.join("profile-derived");
+        let tid = "0100C07018CA6000";
+        assert_eq!(game_table_dir(&derived, &bundle, tid), None);
+        write(
+            docs.join("profiles-cache").join(tid).join("game.tsv"),
+            "name\tu\n",
+        );
+        assert_eq!(
+            game_table_dir(&derived, &bundle, tid),
+            Some(docs.join("profiles-cache").join(tid))
+        );
+        write(
+            bundle.join("dm/games").join(tid).join("game.tsv"),
+            "name\tb\n",
+        );
+        assert_eq!(
+            game_table_dir(&derived, &bundle, tid),
+            Some(bundle.join("dm/games").join(tid))
+        );
+        write(derived.join(tid).join("game.tsv"), "name\td\n");
+        assert_eq!(
+            game_table_dir(&derived, &bundle, tid),
+            Some(derived.join(tid))
+        );
+    }
 
     /// Review r4 §6.3: read from the end, `last_guest_run` gives what the whole read gave (several games' boots over many blocks, the game's last boot deep in the file or in a line that
     /// is longer than a block, a damaged byte before the match, no boot of the game at all).

@@ -28,10 +28,30 @@ ibuilder-cli = { path = "../ibuilder-cli", optional = true }
 ibuilder-profile = { path = "../ibuilder-profile", optional = true }
 # ibuilder_nup_icon: the cover of a Switch 2 `.nup`, read from the head of the file (default features: the zstd backend the real build has, which gets this crate through ibuilder-cli's `nup` feature as well)
 ibuilder-nup = { path = "../ibuilder-nup" }
+# HyperExperimentalFlags: the per-game switches, persisted beside the game
+hc-flags = { path = "../hc-flags" }
+# DirectArchive for .nsp/.xci (src/direct.rs): the keys the mounts decrypt with, and the decoder's configuration
+hc-keys = { path = "../hc-keys" }
+hc-vfs = { path = "../hc-vfs" }
+# Réglages › Sources › Réseau local: the HyperForge LAN client (ibuilder_lan_list / ibuilder_lan_download), no discovery
+hc-forge-lan = { path = "../hc-forge-lan" }
+# ibuilder_export_*: a built game as an IPA (the app's Export action)
+ibuilder-export = { path = "../ibuilder-export" }
+# Réglages > Sources > NAS (SFTP): ibuilder_sftp_hostkey / _list / _download (russh, pure Rust, the ring backend)
+ibuilder-sftp = { path = "../ibuilder-sftp" }
+# Mods and cheats on the game sheet (src/mods.rs): list, switch, delete, import
+ibuilder-mods = { path = "../ibuilder-mods" }
+# ibuilder_host_*: the engine host's over-the-air update (signed .ibhost packs, A/B slots, history, automatic rollback)
+hc-ota = { path = "../hc-ota" }
 libc = { workspace = true }
 serde_json = { version = "1", features = ["preserve_order"] }
+tar = { version = "0.4", default-features = false }
 
 [dev-dependencies]
 ibuilder-testkit = { path = "../ibuilder-testkit" }
 # tests/nup_icon.rs writes a small synthetic `.nup` (a SHA-256 of its table of contents and of each file)
 sha2 = { workspace = true }
+# tests/export_abi.rs reads the IPA it makes (a small zip reader) and verifies the signatures it wrote
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+crc32fast = "1"
+ibuilder-sign = { path = "../ibuilder-sign" }

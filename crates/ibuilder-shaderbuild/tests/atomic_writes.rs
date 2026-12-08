@@ -213,7 +213,17 @@ fn live_translate_writes_the_merged_tables_as_before() {
     let log = |_: &str| {};
     let t: &dyn ShaderTools = &tools;
     let r = live_translate(
-        &entries, &tables, &tables, "G", &work, "c0ffee", t, &make, &log, None,
+        &entries,
+        &tables,
+        &tables,
+        "G",
+        &work,
+        ibuilder_shader::CHAIN,
+        t,
+        &make,
+        &log,
+        None,
+        ibuilder_shaderbuild::default_air_emit(),
     );
     assert_eq!(r.err().as_deref(), Some("stop here"));
     let g = work.join("profile/G");
@@ -281,7 +291,7 @@ fn run_empty_build(root: &Path) -> Result<ibuilder_shaderbuild::BuildReport, Str
         &root.join("profile"),
         "G",
         &root.join("out"),
-        "c0ffee",
+        ibuilder_shader::CHAIN,
         &root.join("cas"),
     );
     let tools = FnTools::new(
@@ -323,7 +333,7 @@ fn the_build_writes_its_tables_whole_and_they_are_the_ones_in_the_image() {
         assert!(
             String::from_utf8(on_disk)
                 .unwrap()
-                .starts_with("# chain b-c0ffee inputs "),
+                .starts_with(&format!("# chain b-{} inputs ", ibuilder_shader::CHAIN)),
             "{name}"
         );
     }

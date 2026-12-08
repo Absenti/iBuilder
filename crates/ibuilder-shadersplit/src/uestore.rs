@@ -50,6 +50,7 @@ pub struct Toc {
     flags: u8,
     block_size: u64,
     pub encrypted: bool,
+    pub key_guid: [u8; 16],
     parts: u32,
     part_size: u128,
     pub ids: Vec<[u8; 12]>,
@@ -100,10 +101,21 @@ impl Toc {
         if bsz != 12 {
             return val(format!("{path}: compression block entries of {bsz} bytes"));
         }
+        const MAX_PARTS: u32 = 1024;
+        if nparts > MAX_PARTS {
+            return val(format!("{path}: implausible partition count {nparts}"));
+        }
         let flags = b[80];
+        let key_guid: [u8; 16] = b[64..80].try_into().unwrap();
         let nseeds = if version >= 4 { u32at(b, 84) } else { 0 } as usize;
         let part_size: u128 = if version >= 3 && nparts > 1 {
-            u64::from_le_bytes(b[88..96].try_into().unwrap()) as u128
+            let ps = u64::from_le_bytes(b[88..96].try_into().unwrap()) as u128;
+            if ps == 0 {
+                return val(format!(
+                    "{path}: zero partition size for multi-partition TOC ({nparts} parts)"
+                ));
+            }
+            ps
         } else {
             1u128 << 64
         };
@@ -118,17 +130,27 @@ impl Toc {
                 .ok_or_else(short)
         };
         let mut o = hsz as usize;
-        let ids: Vec<[u8; 12]> = take(o, 12 * n)?
+        let id_bytes = n.checked_mul(12).ok_or_else(short)?;
+        let ids: Vec<[u8; 12]> = take(o, id_bytes)?
             .chunks(12)
             .map(|c| c.try_into().unwrap())
             .collect();
-        o += 12 * n;
-        let ranges: Vec<(u64, u64)> = take(o, 10 * n)?
+        o += id_bytes;
+        let range_bytes = n.checked_mul(10).ok_or_else(short)?;
+        let ranges: Vec<(u64, u64)> = take(o, range_bytes)?
             .chunks(10)
             .map(|c| (be(&c[..5]), be(&c[5..])))
             .collect();
-        o += 10 * n + 4 * nseeds + 4 * nover;
-        let blocks: Vec<(u64, u32, u32, u8)> = take(o, 12 * nblk)?
+        let skip = nseeds
+            .checked_mul(4)
+            .and_then(|a| nover.checked_mul(4).and_then(|c| a.checked_add(c)))
+            .ok_or_else(short)?;
+        o = o
+            .checked_add(range_bytes)
+            .and_then(|v| v.checked_add(skip))
+            .ok_or_else(short)?;
+        let blk_bytes = nblk.checked_mul(12).ok_or_else(short)?;
+        let blocks: Vec<(u64, u32, u32, u8)> = take(o, blk_bytes)?
             .chunks(12)
             .map(|e| {
                 (
@@ -139,16 +161,18 @@ impl Toc {
                 )
             })
             .collect();
-        o += 12 * nblk;
+        o += blk_bytes;
         let (nmeth, mlen) = (nmeth as usize, mlen as usize);
+        let meth_bytes = nmeth.checked_mul(mlen).ok_or_else(short)?;
+        let meth_raw = take(o, meth_bytes)?;
         let methods: Vec<String> = (0..nmeth)
             .map(|i| {
-                let s = crate::bytes::sl(b, o + mlen * i, o + mlen * (i + 1));
+                let s = &meth_raw[mlen * i..mlen * (i + 1)];
                 let end = s.iter().rposition(|&c| c != 0).map(|p| p + 1).unwrap_or(0);
                 s[..end].iter().map(|&c| c as char).collect()
             })
             .collect();
-        o = o.saturating_add(mlen * nmeth);
+        o += meth_bytes;
         let encrypted = (flags >> 1) & 1 != 0;
         let d = if flags & 8 != 0 && flags & 4 == 0 {
             crate::bytes::sl(b, o, o.saturating_add(dsz as usize)).to_vec()
@@ -176,6 +200,7 @@ impl Toc {
             flags,
             block_size: block_size as u64,
             encrypted,
+            key_guid,
             parts: nparts,
             part_size,
             ids,
@@ -295,8 +320,13 @@ impl Toc {
         Ok(out)
     }
 
-    /// `read(i, decode)`: chunk i's bytes. `oodle()` is what an Oodle block costs (there is no decoder here)
-    pub fn read(&self, i: usize, oodle: &dyn Fn() -> UeErr) -> UeRes<Vec<u8>> {
+    /// `read(i, decode)`: chunk i's bytes. `oodle()` is what an Oodle block costs when no decoder is provided.
+    pub fn read(
+        &self,
+        i: usize,
+        oodle: &dyn Fn() -> UeErr,
+        dec: Option<&dyn crate::oodle::OodleDecoder>,
+    ) -> UeRes<Vec<u8>> {
         if self.encrypted && self.key.is_none() {
             return val(format!(
                 "{}: the container is encrypted and no key was given",
@@ -361,7 +391,12 @@ impl Toc {
                     d.truncate(raw as usize);
                     d
                 }
-                "Oodle" => return Err(oodle()),
+                "Oodle" => match dec {
+                    Some(dec) => dec
+                        .decode(&d, raw as usize, false)
+                        .map_err(|e| UeErr::Red(format!("{}: chunk {i} Oodle: {e}", self.path)))?,
+                    None => return Err(oodle()),
+                },
                 "Zlib" => zlib_whole(&d).map_err(|e| UeErr::Other(format!("error: {e}")))?,
                 "LZ4" => crate::uepak::lz4_block(&d, raw as usize)
                     .map_err(|e| UeErr::Other(format!("LZ4BlockError: {e}")))?,
@@ -388,6 +423,14 @@ impl Toc {
     /// The TOC flags (1 compressed, 2 encrypted, 4 signed, 8 indexed)
     pub fn flags(&self) -> u8 {
         self.flags
+    }
+
+    pub fn has_key(&self) -> bool {
+        self.key.is_some()
+    }
+
+    pub fn set_key(&mut self, key: [u8; 32]) {
+        self.key = Some(key);
     }
 }
 
@@ -612,11 +655,14 @@ pub fn io_archive(
     i: usize,
     chunk: &GroupOwner<'_>,
     oodle: &dyn Fn(&str) -> UeErr,
+    dec: Option<&dyn crate::oodle::OodleDecoder>,
 ) -> UeRes<Vec<(u8, Vec<u8>)>> {
     let toc = &tocs[t];
-    let lib = toc.read(i, &|| {
-        oodle(&format!("{}: shader library chunk {i}", toc.path))
-    })?;
+    let lib = toc.read(
+        i,
+        &|| oodle(&format!("{}: shader library chunk {i}", toc.path)),
+        dec,
+    )?;
     let what = format!("{}: shader library chunk {i}", toc.path);
     let mut r = crate::uepak::R::new(&lib, 0, what.clone());
     if r.u32()? != 1 {
@@ -644,9 +690,11 @@ pub fn io_archive(
             ));
         };
         let owner = &tocs[ot];
-        let d = owner.read(oi, &|| {
-            oodle(&format!("{}: chunk {oi} (shader group {g})", owner.path))
-        })?;
+        let mut d = owner.read(
+            oi,
+            &|| oodle(&format!("{}: chunk {oi} (shader group {g})", owner.path)),
+            dec,
+        )?;
         if d.len() as u64 != stored as u64 {
             return val(format!(
                 "{}: shader group {g} is {} bytes, its entry says {stored}",
@@ -655,10 +703,19 @@ pub fn io_archive(
             ));
         }
         if stored < raw {
-            return Err(oodle(&format!(
-                "{}: shader group {g} ({stored} bytes Oodle-compressed to {raw})",
-                toc.path
-            )));
+            match dec {
+                Some(dec) => {
+                    d = dec.decode(&d, raw as usize, false).map_err(|e| {
+                        UeErr::Red(format!("{}: shader group {g} Oodle: {e}", toc.path))
+                    })?;
+                }
+                None => {
+                    return Err(oodle(&format!(
+                        "{}: shader group {g} ({stored} bytes Oodle-compressed to {raw})",
+                        toc.path
+                    )));
+                }
+            }
         }
         let lo = (first as usize).min(idx.len());
         let hi = (first as usize).saturating_add(cnt as usize).min(idx.len());
@@ -799,5 +856,24 @@ mod tests {
             archive_names(&[m]),
             ["ShaderArchive-A-B", "ShaderArchive-Global-SF_GLSL_SWITCH"]
         );
+    }
+
+    #[test]
+    fn parse_rejects_zero_part_size_and_unbounded_counts() {
+        let make = |nparts: u32, part_size: u64, nmeth: u32, mlen: u32| {
+            let mut b = vec![0u8; 144];
+            b[..16].copy_from_slice(TOC_MAGIC);
+            b[16] = 3; // version
+            b[20..24].copy_from_slice(&144u32.to_le_bytes()); // hsz
+            b[32..36].copy_from_slice(&12u32.to_le_bytes()); // bsz
+            b[36..40].copy_from_slice(&nmeth.to_le_bytes());
+            b[40..44].copy_from_slice(&mlen.to_le_bytes());
+            b[52..56].copy_from_slice(&nparts.to_le_bytes());
+            b[88..96].copy_from_slice(&part_size.to_le_bytes());
+            b
+        };
+        assert!(Toc::parse("t.utoc", "t.utoc", &make(2, 0, 0, 0), None, &|_| None).is_err());
+        assert!(Toc::parse("t.utoc", "t.utoc", &make(u32::MAX, 4096, 0, 0), None, &|_| None).is_err());
+        assert!(Toc::parse("t.utoc", "t.utoc", &make(1, 4096, 1_000_000, 32), None, &|_| None).is_err());
     }
 }

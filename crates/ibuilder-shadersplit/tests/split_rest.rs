@@ -212,6 +212,7 @@ fn damaged_rest_readers_read_as_the_python_reads_them() {
         zdicts: &dicts,
         log: &|_| {},
         files: &files,
+        oodle: None,
         bahs_var: Default::default(),
     };
     let base: std::collections::HashMap<&str, Vec<Vec<u8>>> = FILES

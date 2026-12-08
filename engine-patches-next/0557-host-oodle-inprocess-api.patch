@@ -1,0 +1,280 @@
+diff --git a/dm/host/hle_oodle.c b/dm/host/hle_oodle.c
+index 0ee3100..47e9ff5 100644
+--- a/dm/host/hle_oodle.c
++++ b/dm/host/hle_oodle.c
+@@ -11,37 +11,59 @@
+ // Job file: "DMOJ", u32 count, then per record u32 compressed length, u32 raw length and the compressed bytes. Output: "DMOR", u32 count, then per record u32 decoded length
+ // (0 = failed) and the decoded bytes.
+ #include "hle.h"
++#include <pthread.h>
+ #include <unistd.h>
+ 
++void guest_thread_init(void);
++void dm_modules_teardown(void);
++
+ // OodleLZ_Decompress is found in main by the name its profiler scope passes: the one function whose code takes the address of the NUL-terminated string "OodleLZ_Decompress" (adrp + add),
+ // with its start from the module's .eh_frame_hdr. The string belongs to the Oodle library itself, so the rule holds whatever the engine: Octopath Traveler 0 1.0.5 (Unreal) main+0x4f77e10,
+ // Pokemon Legends: Z-A 2.0.2 main+0x1a9c9e0, each the only function referencing it (twice)
+-static uint64_t eh_read(const uint8_t *b, uint64_t *o, int enc, uint64_t ehs) {   // one .eh_frame_hdr value (formats udata4 / sdata4 / udata8, relative to itself or to the table)
++static int eh_read_try(const uint8_t *b, uint64_t *o, int enc, uint64_t ehs, uint64_t *out, char *err, size_t err_cap) {   // one .eh_frame_hdr value (formats udata4 / sdata4 / udata8, relative to itself or to the table)
+     uint64_t v; int fmt = enc & 0xF, app = enc & 0x70, at = (int)*o;
+     if (fmt == 0x3) { uint32_t x; memcpy(&x, b + at, 4); v = x; *o += 4; }
+     else if (fmt == 0xB) { int32_t x; memcpy(&x, b + at, 4); v = (uint64_t)(int64_t)x; *o += 4; }
+     else if (fmt == 0x4) { memcpy(&v, b + at, 8); *o += 8; }
+-    else die("DM_OODLE_JOB: .eh_frame_hdr encoding %#x not handled", enc);
+-    return app == 0x10 ? v + (uint64_t)at : app == 0x30 ? v + ehs : v;
++    else { if (err && err_cap) snprintf(err, err_cap, ".eh_frame_hdr encoding %#x not handled", enc); return -1; }
++    *out = app == 0x10 ? v + (uint64_t)at : app == 0x30 ? v + ehs : v;
++    return 0;
++}
++static uint64_t eh_read(const uint8_t *b, uint64_t *o, int enc, uint64_t ehs) {
++    uint64_t v = 0; char err[128] = "";
++    if (eh_read_try(b, o, enc, ehs, &v, err, sizeof err) < 0) die("DM_OODLE_JOB: %s", err);
++    return v;
+ }
+-static uint64_t func_start(const module_t *m, uint64_t off) {   // start of the function holding off (the table is sorted by start)
++static int func_start_try(const module_t *m, uint64_t off, uint64_t *out, char *err, size_t err_cap) {   // start of the function holding off (the table is sorted by start)
+     const uint8_t *b = m->base; uint32_t m0; int32_t eh; memcpy(&m0, b + 4, 4); memcpy(&eh, b + m0 + 16, 4);
+-    if (memcmp(b + m0, "MOD0", 4)) die("DM_OODLE_JOB: main has no MOD0");
++    if (memcmp(b + m0, "MOD0", 4)) { if (err && err_cap) snprintf(err, err_cap, "main has no MOD0"); return -1; }
+     uint64_t ehs = m0 + (int64_t)eh, o = ehs + 4; int penc = b[ehs + 1], cenc = b[ehs + 2], tenc = b[ehs + 3];
+-    eh_read(b, &o, penc, ehs); uint64_t n = eh_read(b, &o, cenc, ehs), best = 0;
+-    for (uint64_t i = 0; i < n; i++) { uint64_t s = eh_read(b, &o, tenc, ehs); eh_read(b, &o, tenc, ehs); if (s <= off && s > best) best = s; }
+-    return best;
++    uint64_t tmp = 0, n = 0, best = 0;
++    if (eh_read_try(b, &o, penc, ehs, &tmp, err, err_cap) < 0 || eh_read_try(b, &o, cenc, ehs, &n, err, err_cap) < 0) return -1;
++    for (uint64_t i = 0; i < n; i++) {
++        uint64_t s = 0;
++        if (eh_read_try(b, &o, tenc, ehs, &s, err, err_cap) < 0 || eh_read_try(b, &o, tenc, ehs, &tmp, err, err_cap) < 0) return -1;
++        if (s <= off && s > best) best = s;
++    }
++    *out = best;
++    return 0;
+ }
+-static uint64_t func_next(const module_t *m, uint64_t off) {   // start of the function after the one holding off (the text end when there is none)
++static int func_next_try(const module_t *m, uint64_t off, uint64_t *out, char *err, size_t err_cap) {   // start of the function after the one holding off (the text end when there is none)
+     const uint8_t *b = m->base; uint32_t m0; int32_t eh; memcpy(&m0, b + 4, 4); memcpy(&eh, b + m0 + 16, 4);
+     uint64_t ehs = m0 + (int64_t)eh, o = ehs + 4, best = m->text_end; int penc = b[ehs + 1], cenc = b[ehs + 2], tenc = b[ehs + 3];
+-    eh_read(b, &o, penc, ehs); uint64_t n = eh_read(b, &o, cenc, ehs);
+-    for (uint64_t i = 0; i < n; i++) { uint64_t s = eh_read(b, &o, tenc, ehs); eh_read(b, &o, tenc, ehs); if (s > off && s < best) best = s; }
+-    return best;
++    uint64_t tmp = 0, n = 0;
++    if (eh_read_try(b, &o, penc, ehs, &tmp, err, err_cap) < 0 || eh_read_try(b, &o, cenc, ehs, &n, err, err_cap) < 0) return -1;
++    for (uint64_t i = 0; i < n; i++) {
++        uint64_t s = 0;
++        if (eh_read_try(b, &o, tenc, ehs, &s, err, err_cap) < 0 || eh_read_try(b, &o, tenc, ehs, &tmp, err, err_cap) < 0) return -1;
++        if (s > off && s < best) best = s;
++    }
++    *out = best;
++    return 0;
+ }
+ // The functions whose code takes the address of a NUL-terminated string of main's read-only data (adrp + add) that holds needle: with whole, the string is needle; else the needle is anywhere
+ // in it, and the address taken is the string's start. Up to max distinct functions into fns, in address order; returns how many
+-static int str_fns(const module_t *m, const char *needle, int whole, uint64_t *fns, int max) {
++static int str_fns_try(const module_t *m, const char *needle, int whole, uint64_t *fns, int max, int *nf_out, char *err, size_t err_cap) {
+     const uint8_t *b = m->base, *ro = b + m->ro_off, *re = b + m->data_off; size_t len = strlen(needle);
+     uint64_t strs[16]; int ns = 0, nf = 0;
+     for (const uint8_t *p = ro; ns < 16 && (p = memmem(p, (size_t)(re - p), needle, len)); p += len) {
+@@ -58,7 +80,9 @@ static int str_fns(const module_t *m, const char *needle, int whole, uint64_t *f
+             if ((w2 & 0xFF800000) != 0x91000000 || ((w2 >> 5) & 31) != (w & 31)) continue;   // add xd, xn = xd of the adrp, #imm
+             uint64_t a = page + ((w2 >> 10) & 0xFFF);
+             for (int s = 0; s < ns; s++) if (a == strs[s]) {
+-                uint64_t f = func_start(m, pc + 4 * k); int seen = 0;
++                uint64_t f = 0;
++                if (func_start_try(m, pc + 4 * k, &f, err, err_cap) < 0) return -1;
++                int seen = 0;
+                 for (int i = 0; i < nf; i++) seen |= fns[i] == f;
+                 if (!seen && nf < max) fns[nf++] = f;
+             }
+@@ -66,12 +90,15 @@ static int str_fns(const module_t *m, const char *needle, int whole, uint64_t *f
+         }
+     }
+     for (int i = 1; i < nf; i++) for (int j = i; j > 0 && fns[j - 1] > fns[j]; j--) { uint64_t t = fns[j]; fns[j] = fns[j - 1]; fns[j - 1] = t; }
+-    return nf;
++    *nf_out = nf;
++    return 0;
+ }
+-static uint64_t oodle_find(const module_t *m) {   // 0: main has no "OodleLZ_Decompress" name string
+-    uint64_t fns[4]; int nfn = str_fns(m, "OodleLZ_Decompress", 1, fns, 4);
+-    if (nfn > 1) die("DM_OODLE_JOB: %d functions reference \"OodleLZ_Decompress\" in main (expected exactly 1)", nfn);
+-    return nfn ? fns[0] : 0;
++static int oodle_find_try(const module_t *m, uint64_t *out, char *err, size_t err_cap) {   // 0: main has no "OodleLZ_Decompress" name string
++    uint64_t fns[4]; int nfn = 0;
++    if (str_fns_try(m, "OodleLZ_Decompress", 1, fns, 4, &nfn, err, err_cap) < 0) return -1;
++    if (nfn > 1) { if (err && err_cap) snprintf(err, err_cap, "%d functions reference \"OodleLZ_Decompress\" in main (expected exactly 1)", nfn); return -1; }
++    *out = nfn ? fns[0] : 0;
++    return 0;
+ }
+ 
+ // Oodle's streaming decoder, for a main that has no "OodleLZ_Decompress" name (Bayonetta 3 1.2.0, PlatinumGames: it reads its PKZ archives only through the streaming API, main+0xcbc698 /
+@@ -86,15 +113,28 @@ typedef void (*lzd_destroy_fn)(void *dec);
+ // here so the Apple and AAPCS64 stack layouts agree; out = {s32 decoded, s32 compressed bytes used, s32 current quantum's raw length, s32 its compressed length}
+ typedef int32_t (*lzd_some_fn)(void *dec, int32_t *out, void *buf, int64_t pos, int64_t size, int64_t avail, const void *comp, int64_t comp_avail, int64_t fuzz, int64_t crc, int64_t verb, int64_t phase);
+ static struct { lzd_size_fn size; lzd_create_fn create; lzd_destroy_fn destroy; lzd_some_fn some; } g_lzd;
+-static uint64_t lzd_find(const module_t *m) {
+-    uint64_t src[4], leg[4]; int ns = str_fns(m, "oodlelzcompressors.cpp", 0, src, 4), nl = str_fns(m, "OODLE ERROR : OodleLZ_Decompress: asked to decode Legacy compressor", 0, leg, 4);
+-    if (ns != 2 || nl != 1 || leg[0] != src[0])
+-        die("DM_OODLE_JOB: main has no \"OodleLZ_Decompress\" name and no streaming decoder to find (%d functions reference oodlelzcompressors.cpp, %d the legacy compressor message)", ns, nl);
+-    uint64_t create = func_next(m, src[0]), destroy = func_next(m, create);
+-    if (func_next(m, destroy) != src[1]) die("DM_OODLE_JOB: Oodle's streaming decoder at main+%#llx / +%#llx: not two functions between them", (unsigned long long)src[0], (unsigned long long)src[1]);
++static int lzd_find_try(const module_t *m, uint64_t *out, char *err, size_t err_cap) {
++    uint64_t src[4], leg[4]; int ns = 0, nl = 0;
++    if (str_fns_try(m, "oodlelzcompressors.cpp", 0, src, 4, &ns, err, err_cap) < 0 ||
++        str_fns_try(m, "OODLE ERROR : OodleLZ_Decompress: asked to decode Legacy compressor", 0, leg, 4, &nl, err, err_cap) < 0)
++        return -1;
++    if (ns != 2 || nl != 1 || leg[0] != src[0]) {
++        if (err && err_cap) snprintf(err, err_cap, "main has no \"OodleLZ_Decompress\" name and no streaming decoder to find (%d functions reference oodlelzcompressors.cpp, %d the legacy compressor message)", ns, nl);
++        return -1;
++    }
++    uint64_t create = 0, destroy = 0, next2 = 0;
++    if (func_next_try(m, src[0], &create, err, err_cap) < 0 ||
++        func_next_try(m, create, &destroy, err, err_cap) < 0 ||
++        func_next_try(m, destroy, &next2, err, err_cap) < 0)
++        return -1;
++    if (next2 != src[1]) {
++        if (err && err_cap) snprintf(err, err_cap, "Oodle's streaming decoder at main+%#llx / +%#llx: not two functions between them", (unsigned long long)src[0], (unsigned long long)src[1]);
++        return -1;
++    }
+     const uint8_t *b = m->base;
+     g_lzd.size = (lzd_size_fn)(void *)(b + src[0]); g_lzd.create = (lzd_create_fn)(void *)(b + create); g_lzd.destroy = (lzd_destroy_fn)(void *)(b + destroy); g_lzd.some = (lzd_some_fn)(void *)(b + src[1]);
+-    return src[1];
++    *out = src[1];
++    return 0;
+ }
+ // The compressor an Oodle stream names in its first block header (byte 0: 0x8C or 0xCC; byte 1 low 7 bits: the decoder: 6 Kraken, 10 Mermaid / Selkie, 12 Leviathan) as the API's
+ // OodleLZ_Compressor (Kraken 8, Mermaid 9, Leviathan 13), which Create sizes its memory for; -1 when it is none of them
+@@ -128,14 +168,22 @@ typedef int32_t (*lz5_fn)(const void *, void *, int32_t, int32_t);
+ 
+ // The decoder main has: LZ5 when main exports LZ5_decompress_safe, else Oodle (the one function that references its name)
+ static struct { const char *name; oodle_fn oodle; lz5_fn lz5; uint64_t off; } g_dec;
+-static void dec_find(const char *mode) {
++static int dec_find_try(char *err, size_t err_cap) {
+     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
+         void *p = module_sym(&g_mod[i], "LZ5_decompress_safe");
+-        if (p) { g_dec.name = "LZ5_decompress_safe"; g_dec.lz5 = (lz5_fn)p; g_dec.off = (uint64_t)((uint8_t *)p - g_mod[i].base); return; }
+-        if ((g_dec.off = oodle_find(&g_mod[i]))) { g_dec.oodle = (oodle_fn)(void *)(g_mod[i].base + g_dec.off); g_dec.name = "OodleLZ_Decompress"; return; }
+-        g_dec.off = lzd_find(&g_mod[i]); g_dec.name = "OodleLZDecoder_DecodeSome"; return;
++        if (p) { g_dec.name = "LZ5_decompress_safe"; g_dec.lz5 = (lz5_fn)p; g_dec.off = (uint64_t)((uint8_t *)p - g_mod[i].base); return 0; }
++        uint64_t off = 0;
++        if (oodle_find_try(&g_mod[i], &off, err, err_cap) < 0) return -1;
++        if (off) { g_dec.off = off; g_dec.oodle = (oodle_fn)(void *)(g_mod[i].base + g_dec.off); g_dec.name = "OodleLZ_Decompress"; return 0; }
++        if (lzd_find_try(&g_mod[i], &off, err, err_cap) < 0) return -1;
++        g_dec.off = off; g_dec.name = "OodleLZDecoder_DecodeSome"; return 0;
+     }
+-    die("%s: no main module", mode);
++    if (err && err_cap) snprintf(err, err_cap, "no main module");
++    return -1;
++}
++static void dec_find(const char *mode) {
++    char err[512] = "";
++    if (dec_find_try(err, sizeof err) < 0) die("%s: %s", mode, err);
+ }
+ static int64_t dec_run(const void *c, int64_t cl, void *r, int64_t rl, void *scratch, int64_t scratch_n, int legacy_lzna) {
+     // LZNA (block decoder 5) predates Oodle's fuzz-safe API. The offline ZIP reader requests this only for an LZNA entry from the extracted game.
+@@ -213,3 +261,95 @@ void dm_oodle_serve_maybe(int late) {
+     LOG("DM_OODLE_SERVE: %llu requests, %llu failed", (unsigned long long)n, (unsigned long long)bad);
+     fflush(stderr); _exit(bad ? 1 : 0);
+ }
++
++// ---- In-process Oodle API for iBuilderNX (iOS / Simulator) ----
++static pthread_mutex_t g_oodle_mu = PTHREAD_MUTEX_INITIALIZER;
++static void *g_oodle_scratch;
++static size_t g_oodle_scratch_n;
++static __thread int g_oodle_tls_ready;
++
++__attribute__((visibility("default")))
++int dm_oodle_open(const char *flat_dir, const char *modules_csv, char *err_buf, size_t err_cap) {
++    if (err_buf && err_cap) err_buf[0] = 0;
++    if (!flat_dir || !*flat_dir) {
++        if (err_buf && err_cap) snprintf(err_buf, err_cap, "dm_oodle_open: flat_dir is empty");
++        return -1;
++    }
++    pthread_mutex_lock(&g_oodle_mu);
++    if (g_nmod > 0) {
++        dm_modules_teardown();
++        memset(&g_dec, 0, sizeof g_dec);
++        memset(&g_lzd, 0, sizeof g_lzd);
++    }
++    const char *names[16]; int nmod = 0;
++    char *copy = strdup(modules_csv && *modules_csv ? modules_csv : "main");
++    if (!copy) {
++        pthread_mutex_unlock(&g_oodle_mu);
++        if (err_buf && err_cap) snprintf(err_buf, err_cap, "dm_oodle_open: out of memory");
++        return -1;
++    }
++    for (char *t = strtok(copy, " ,"); t && nmod < 16; t = strtok(NULL, " ,")) names[nmod++] = t;
++    if (nmod == 0) names[nmod++] = "main";
++    load_modules(flat_dir, names, nmod);
++    free(copy);
++    char err[512] = "";
++    if (dec_find_try(err, sizeof err) < 0) {
++        dm_modules_teardown();
++        memset(&g_dec, 0, sizeof g_dec);
++        memset(&g_lzd, 0, sizeof g_lzd);
++        pthread_mutex_unlock(&g_oodle_mu);
++        if (err_buf && err_cap) snprintf(err_buf, err_cap, "%s", err);
++        return -1;
++    }
++    if (g_dec.lz5 != NULL) {
++        dm_modules_teardown();
++        memset(&g_dec, 0, sizeof g_dec);
++        memset(&g_lzd, 0, sizeof g_lzd);
++        pthread_mutex_unlock(&g_oodle_mu);
++        if (err_buf && err_cap) snprintf(err_buf, err_cap, "LZ5 decoder requires full SDK startup (DM_OODLE_SERVE)");
++        return -2;
++    }
++    if (!g_oodle_scratch) {
++        g_oodle_scratch_n = 16u << 20;
++        g_oodle_scratch = malloc(g_oodle_scratch_n);
++        if (!g_oodle_scratch) {
++            dm_modules_teardown();
++            memset(&g_dec, 0, sizeof g_dec);
++            memset(&g_lzd, 0, sizeof g_lzd);
++            pthread_mutex_unlock(&g_oodle_mu);
++            if (err_buf && err_cap) snprintf(err_buf, err_cap, "dm_oodle_open: scratch allocation failed");
++            return -1;
++        }
++    }
++    LOG("dm_oodle_open: %s at main+%#llx", g_dec.name, (unsigned long long)g_dec.off);
++    pthread_mutex_unlock(&g_oodle_mu);
++    return 0;
++}
++
++__attribute__((visibility("default")))
++int64_t dm_oodle_decode(const void *comp, int64_t comp_len, void *raw, int64_t raw_len, int legacy_lzna) {
++    if (!g_oodle_tls_ready) {
++        guest_thread_init();
++        g_oodle_tls_ready = 1;
++    }
++    pthread_mutex_lock(&g_oodle_mu);
++    if ((!g_dec.oodle && !g_lzd.some) || !g_oodle_scratch) {
++        pthread_mutex_unlock(&g_oodle_mu);
++        return -1;
++    }
++    int64_t got = dec_run(comp, comp_len, raw, raw_len, g_oodle_scratch, (int64_t)g_oodle_scratch_n, legacy_lzna);
++    pthread_mutex_unlock(&g_oodle_mu);
++    return got;
++}
++
++__attribute__((visibility("default")))
++void dm_oodle_close(void) {
++    pthread_mutex_lock(&g_oodle_mu);
++    free(g_oodle_scratch);
++    g_oodle_scratch = NULL;
++    g_oodle_scratch_n = 0;
++    memset(&g_dec, 0, sizeof g_dec);
++    memset(&g_lzd, 0, sizeof g_lzd);
++    if (g_nmod > 0) dm_modules_teardown();
++    pthread_mutex_unlock(&g_oodle_mu);
++}
+diff --git a/dm/host/loader_teardown.inc b/dm/host/loader_teardown.inc
+index 7209073..6770444 100644
+--- a/dm/host/loader_teardown.inc
++++ b/dm/host/loader_teardown.inc
+@@ -47,4 +47,6 @@ void dm_modules_teardown(void) {
+     g_state_page = NULL; dm_fps_state = NULL; g_fps_mod = NULL;
+     dm_fps_step_max = 0; g_render_scale_max = 1.0f; g_fstep_t120 = 0;
+     g_rtld_manual_lookup = NULL;
++    g_nrefused = 0;
++    g_module_dir[0] = 0;
+ }

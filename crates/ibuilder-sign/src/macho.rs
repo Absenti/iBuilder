@@ -7,6 +7,11 @@ pub const LC_SEGMENT_64: u32 = 0x19;
 pub const LC_ID_DYLIB: u32 = 0xD;
 pub const LC_CODE_SIGNATURE: u32 = 0x1D;
 pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
+pub const MH_EXECUTE: u32 = 2;
+/// `mach_header_64.filetype`.
+pub fn filetype(d: &[u8]) -> Result<u32, Error> {
+    rd_u32(d, 12)
+}
 pub const SEG_LINKEDIT: &str = "__LINKEDIT";
 pub const OFF_NCMDS: usize = 16;
 pub const OFF_SIZEOFCMDS: usize = 20;

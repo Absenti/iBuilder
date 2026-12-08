@@ -139,6 +139,7 @@ fn ctx_for(r: &Run, backend: Arc<Backend>) -> (Ctx, Arc<MemLog>) {
     let mut ctx = Ctx::builder(r.docs.path()).log(log.clone()).build();
     ctx.adapters = Adapters {
         nup: None,
+        nsp: None,
         profile: Arc::new(MockProfile::new(TID, "main subsdk0 sdk")),
         rewriter: Arc::new(MockRewriter::default()),
         shaders: Some(backend),
@@ -148,6 +149,7 @@ fn ctx_for(r: &Run, backend: Arc<Backend>) -> (Ctx, Arc<MemLog>) {
         boot: None,
         launcher: Some(Arc::new(MockLauncher)),
         mods: None,
+        oodle: None,
     };
     load_config(&mut ctx, Some(&r.docs.path().join("gameapp.config")));
     (ctx, log)

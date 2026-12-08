@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-pub const CHAIN: &str = "c0ffee123456";
+pub const CHAIN: &str = ibuilder_shader::CHAIN; // the chain the stage implements: a build for another is refused
 
 pub fn scratch(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("ibsb-stop-{name}-{}", std::process::id()));
@@ -170,6 +170,7 @@ impl Finisher for Slow {
             ],
             ps_locs: BTreeSet::new(),
             log: Vec::new(),
+            final_spv: None,
         }
     }
 }
@@ -234,5 +235,19 @@ pub fn assert_entries_intact(cas: &Path) -> usize {
             p.display()
         );
     }
-    entries.len()
+    let mut total = entries.len();
+    if let Ok(rd) = fs::read_dir(cas) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(chain) = name
+                .strip_prefix("cas-")
+                .and_then(|s| s.strip_suffix(".pack"))
+            {
+                let pack = ibuilder_shaderbuild::packcas::PackCas::open(cas, chain)
+                    .unwrap_or_else(|err| panic!("{} did not open: {err}", e.path().display()));
+                total += pack.len();
+            }
+        }
+    }
+    total
 }

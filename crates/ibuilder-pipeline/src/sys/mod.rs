@@ -13,7 +13,9 @@
 
 pub mod boot;
 pub mod entitlements;
+pub mod fwload;
 pub mod mem;
+pub mod oodle;
 pub mod qos;
 pub mod redirect;
 pub mod signals;
@@ -38,6 +40,23 @@ pub fn unsetenv(name: &str) {
         unsafe {
             libc::unsetenv(n.as_ptr());
         }
+    }
+}
+
+/// Advises the Apple kernel not to retain pages read from `file` in the unified page cache,
+/// preventing multi-GB shader library reads from evicting live game RAM pages.
+pub fn set_file_nocache(file: &std::fs::File) {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `file` holds a valid open file descriptor for the duration of the call.
+        unsafe {
+            libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+        }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = file;
     }
 }
 

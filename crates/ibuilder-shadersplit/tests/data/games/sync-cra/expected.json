@@ -6,17 +6,19 @@
   "pkg/ps_other.bin": "d69ff5759d6518f370dfe8be43d1d85ffd262b371a8cc90d1efd2000782dccfb",
   "pkg/vs_data.bin": "e75bd48d4257c1494cff6bd4d966ac1121c09c2d38fa2ad372d24c8a5730a6e9",
   "pkg/vs_other.bin": "01a5a433762cfa5b596450ee4a15bdc9d4ae3249d6e59d05d75b29e5d03ead23",
+  "tables/geo_pairs.tsv": "b4989992f12bee31a87641cb7a67c9b8797eac2416099e04537fed339ccdb5ff",
+  "tables/mesh_pairs.tsv": "83289a9d391fc2b28868ab508dd2a0349a3a4a3243df99d9f4c522d4b4159598",
   "tables/pso_pairs.tsv": "f7ff7877621c87f2aad2cfbdd8d307f55c6b02161dd3e80adb19a3eb2f668d57",
   "tables/shader_facts.tsv": "b3b689c148a004d010db4212e8db2fbd440bc15d7178f76a20c98fad60493c39",
   "tables/shader_map.tsv": "765b71da19f1b773ff1593b40b90f53da5cc955354c795f3d83be3dbfd081ca1",
-  "tables/shader_pairs.tsv": "8261f4df94ffdf3f2574fa9bdbae4f294991c199d7d427c8390d95c06abdc7c2"
+  "tables/shader_pairs.tsv": "8de4591857221d289f38cb14db2bc5d45d464d1f3b32a4242a28ccd028941797"
  },
  "log": [
-  "[RED] 42: IndexError: index out of range (its shaders are left out)",
-  "[RED] 42: Error: shader/sum.narc: the checksum differs (its shaders are left out)",
-  "[RED] 2 file(s) could not be read, their shaders are left out (first: 42: IndexError: index out of range)",
+  "[RED] /42/shader/bad.narc/0: an LZ stream cut inside a token (its shaders are left out)",
+  "[RED] /42/shader/sum.narc: shader/sum.narc: the checksum differs (its shaders are left out)",
+  "[RED] 2 file(s) could not be read, their shaders are left out (first: /42/shader/bad.narc/0: an LZ stream cut inside a token)",
   "single-stage programs: 1 vertex shaders are paired with a cover of 1 pixel shader(s) (0596403cbf7cea0b)",
-  "shaders: 16 (compute 2, pixel 7, vertex 7); sources other 14, data 2; compute shader answers 2 rows; variation pairs 1"
+  "shaders: 16 (compute 2, pixel 7, vertex 7); sources other 14, data 2; compute shader answers 2 rows; variation pairs 0 (+ 1 cover)"
  ],
  "nro_dir": "nro",
  "shaders": 16,

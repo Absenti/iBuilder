@@ -1,0 +1,293 @@
+import Foundation
+
+/// « Plusieurs jeux jouables »: one slot per built game, `Documents/slots/<TitleID>/`.
+///
+/// WHY.  A build leaves ONE game in Documents (`DmGameProbe.framework`, `extract/flat`, the RomFS image, `profile.tsv`, the stamp): the next build, of any
+/// game, rewrites them.  A slot keeps what a game needs to boot, so that two built games are both playable and exportable.
+///
+/// WHAT A SLOT HOLDS.  Exactly what the boot and the IPA export read, cloned with APFS `clonefile` (copy-on-write: no space and almost no time until one
+/// side is written, so the RomFS image of a `.nup` is kept as well as a DirectArchive descriptor):
+///   `DmGameProbe.framework`, `extract/flat/`, `extract/RomFS.img`, `extract/RomFS.img.src` (a DirectArchive descriptor), `extract/icon.jpg`,
+///   `extract/control.nacp` (the engine reads it beside the RomFS: save and cache storage sizes, error codes, the local-play id of engine-patches-next/0587;
+///   without it in the slot, a game played from its slot read the control data of the last game built), `profile.tsv`, `gameapp.framework` (the stamp that says the build finished and with which engine).
+/// A slot is whole or it does not exist: it is written beside the final folder and swapped in, and `COMPLETE` is its last file.
+///
+/// WHEN.  `captureActive()` after every build that succeeded (and a hot re-assembly), before the next build starts, and before a slot replaces the active
+/// game; `activate(titleID:)` before « Jouer » or an export when the game is not the one in Documents.  Both run off the main thread (the callers are
+/// detached tasks), one at a time (`gate`).  A slot is never activated over a build that runs, was killed, or is paused: that build's files are in Documents.
+enum BuildSlots {
+    enum Outcome: Equatable {
+        case alreadyActive
+        case activated
+        case failed(String)
+    }
+
+    /// (path under Documents, required).  The order is the order of the swap, `profile.tsv` LAST: it names the game that owns the active files.
+    private static let items: [(path: String, required: Bool)] = [
+        ("DmGameProbe.framework", true),
+        ("gameapp.framework", true),
+        ("extract/flat", true),
+        ("extract/RomFS.img", true),
+        ("extract/RomFS.img.src", false),
+        ("extract/icon.jpg", false),
+        ("extract/control.nacp", false),   // the game's own control data (an older slot has none: missing beats another game's, the swap below removes it)
+        ("profile.tsv", true),
+    ]
+    /// Copying (when APFS refuses to clone) is only accepted for small items; a multi-GB image is never duplicated by accident.
+    private static let copyLimit: Int64 = 256 << 20
+
+    private static let gate = NSLock()
+
+    nonisolated static var rootDir: URL { Engine.documents.appendingPathComponent("slots", isDirectory: true) }
+    nonisolated private static var markerURL: URL { Engine.documents.appendingPathComponent(".slot-activating") }
+    nonisolated private static var stampURL: URL { Engine.documents.appendingPathComponent("gameapp.framework") }
+
+    nonisolated static func slotDir(_ titleID: String) -> URL {
+        rootDir.appendingPathComponent(titleID.uppercased(), isDirectory: true)
+    }
+
+    /// Posted (main thread) when a slot appeared, changed or went: the library re-reads which games are playable.
+    static let changed = Notification.Name("ibuildernx.buildSlotsChanged")
+
+    // MARK: - Questions (cheap file checks, fine off the main thread)
+
+    /// The slot is there and whole.
+    nonisolated static func hasSlot(_ titleID: String) -> Bool {
+        let dir = slotDir(titleID)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.appendingPathComponent("COMPLETE").path) else { return false }
+        return items.allSatisfy { !$0.required || fm.fileExists(atPath: dir.appendingPathComponent($0.path).path) }
+    }
+
+    /// What `hasSlot` saw, for the journal line that says why a game is shown « à construire » (`BuiltStateLogic.notBuiltReason`).
+    nonisolated static func slotState(_ titleID: String) -> BuiltStateLogic.SlotState {
+        let dir = slotDir(titleID)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.path) else { return .absent }
+        let complete = fm.fileExists(atPath: dir.appendingPathComponent("COMPLETE").path)
+        let missing = items.filter { $0.required && !fm.fileExists(atPath: dir.appendingPathComponent($0.path).path) }.map(\.path)
+        return complete && missing.isEmpty ? .whole : .incomplete(complete: complete, missing: missing)
+    }
+
+    /// The game whose files are in Documents now (the `title_id` row of `profile.tsv`).
+    nonisolated static func owner() -> String? {
+        StorageOptimizer.extractionTitle(in: Engine.documents)
+    }
+
+    /// The build in Documents is finished (the stamp is there), whole, and not half-way through an activation.
+    nonisolated static func activeIsWhole() -> Bool {
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: markerURL.path) else { return false }
+        return items.allSatisfy { !$0.required || fm.fileExists(atPath: Engine.documents.appendingPathComponent($0.path).path) }
+    }
+
+    /// This game is the one Documents boots right now.
+    nonisolated static func isActive(_ titleID: String) -> Bool {
+        owner() == titleID.uppercased() && activeIsWhole()
+    }
+
+    /// The game can be played or exported: it is the active one, or its slot is whole.
+    nonisolated static func isPlayable(_ titleID: String) -> Bool { isActive(titleID) || hasSlot(titleID) }
+
+    /// Why no slot may replace the active files right now, or nil.  Persisted facts only (the files), so it holds after the app was killed too.
+    nonisolated static func blocker() -> String? {
+        let fm = FileManager.default
+        if RunJournal.running { return String(localized: "Un build est en cours : attends sa fin avant de changer de jeu.") }
+        if fm.fileExists(atPath: ResumeBuild.killedURL.path) { return String(localized: "Un build interrompu attend d'être repris : reprends-le ou écarte-le avant de changer de jeu.") }
+        // paused: the stamp is gone (the chain removes it when a build starts) and the work folder of the shader stage is still there
+        if !fm.fileExists(atPath: stampURL.path), let o = owner(), hasWorkFolder(o) {
+            return String(localized: "Le build de ce jeu est en pause : reprends-le ou écarte-le avant de changer de jeu.")
+        }
+        return nil
+    }
+
+    nonisolated private static func hasWorkFolder(_ tid: String) -> Bool {
+        let fm = FileManager.default
+        let shaders = Engine.documents.appendingPathComponent("shaders")
+        var places = [shaders]
+        places += ((try? fm.contentsOfDirectory(at: shaders, includingPropertiesForKeys: nil)) ?? [])
+        return places.contains { fm.fileExists(atPath: $0.appendingPathComponent("\(tid).work").path) }
+    }
+
+    /// What the slot occupies (allocated bytes), 0 when there is none.
+    nonisolated static func slotBytes(_ titleID: String) -> Int64 { allocated(slotDir(titleID)) }
+
+    // MARK: - Capture
+
+    /// Keeps the game now in Documents as its slot (its id is the profile's).  False, with a line in the journal, when the build in Documents is not whole.
+    @discardableResult
+    nonisolated static func captureActive() -> Bool {
+        gate.lock(); defer { gate.unlock() }
+        return captureLocked()
+    }
+
+    nonisolated private static func captureLocked() -> Bool {
+        guard !ExportedGame.isPlayer, let tid = owner(), tid.count == 16, activeIsWhole() else { return false }
+        // the active game was deleted from the library (`games/<id>` is gone, `remove` already took its slot): its files in Documents are
+        // nobody's any more, and keeping them as a slot would bring back gigabytes no library entry shows.  Nothing to keep is not a failure.
+        guard gameFolderExists(tid) else {
+            RunJournal.app("emplacement de jeu (\(tid)) non enregistré : le jeu n'est plus dans la bibliothèque")
+            return true
+        }
+        let fm = FileManager.default
+        let docs = Engine.documents
+        let dest = slotDir(tid)
+        let tmp = rootDir.appendingPathComponent(".\(tid).tmp", isDirectory: true)
+        do {
+            try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
+            try? fm.removeItem(at: tmp)
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            var kept: [String] = []
+            for item in items {
+                let src = docs.appendingPathComponent(item.path)
+                guard fm.fileExists(atPath: src.path) else { continue }
+                let dst = tmp.appendingPathComponent(item.path)
+                try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try cloneOrCopy(src, to: dst)
+                kept.append(item.path)
+            }
+            try (kept.joined(separator: "\n") + "\n").write(to: tmp.appendingPathComponent("COMPLETE"), atomically: true, encoding: .utf8)
+            if fm.fileExists(atPath: dest.path) {
+                _ = try fm.replaceItemAt(dest, withItemAt: tmp)
+            } else {
+                try fm.moveItem(at: tmp, to: dest)
+            }
+            RunJournal.app("emplacement de jeu enregistré : \(tid) (\(kept.count) éléments)")
+            notifyChanged()
+            return true
+        } catch {
+            try? fm.removeItem(at: tmp)
+            RunJournal.app("emplacement de jeu (\(tid)) non enregistré : \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    /// `games/<id>` is there (any case: a hand-copied folder may not be in capitals).
+    nonisolated private static func gameFolderExists(_ tid: String) -> Bool {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: Engine.gameDir(tid).path) { return true }
+        let names = (try? fm.contentsOfDirectory(atPath: Engine.gamesDir.path)) ?? []
+        return names.contains { $0.caseInsensitiveCompare(tid) == .orderedSame }
+    }
+
+    // MARK: - Activation
+
+    /// The game is not the active one and has a slot: the files that make it bootable are about to be swapped in.
+    nonisolated static func needsActivation(_ titleID: String) -> Bool {
+        !isActive(titleID) && hasSlot(titleID)
+    }
+
+    /// Makes `titleID` the game Documents boots.  Off the main thread; one at a time.
+    nonisolated static func activate(titleID: String) -> Outcome {
+        gate.lock(); defer { gate.unlock() }
+        let tid = titleID.uppercased()
+        if isActive(tid) { return .alreadyActive }
+        guard !ExportedGame.isPlayer else { return .alreadyActive }
+        guard hasSlot(tid) else { return .failed(String(localized: "Ce jeu n'a pas de build gardé : construis-le d'abord.")) }
+        if let why = blocker() { return .failed(why) }
+        let fm = FileManager.default
+        let docs = Engine.documents
+        // the game now in Documents must not be lost: its slot is refreshed first (never over a half-made swap: its marker says so)
+        if owner() != nil, owner() != tid, !fm.fileExists(atPath: markerURL.path), activeIsWhole() {
+            guard captureLocked() else {
+                return .failed(String(localized: "Impossible de garder le jeu actuel avant d'en changer (place ou droits) : rien n'a été modifié."))
+            }
+        }
+        let slot = slotDir(tid)
+        var staged: [(tmp: URL, dst: URL)] = []
+        var swapping = false
+        func unstage() { staged.forEach { try? fm.removeItem(at: $0.tmp) } }
+        do {
+            try fm.createDirectory(at: docs.appendingPathComponent("extract", isDirectory: true), withIntermediateDirectories: true)
+            try tid.write(to: markerURL, atomically: true, encoding: .utf8)
+            // 1. everything is cloned beside its destination first: a failure here changes nothing that matters
+            for item in items {
+                let src = slot.appendingPathComponent(item.path)
+                guard fm.fileExists(atPath: src.path) else { continue }
+                let dst = docs.appendingPathComponent(item.path)
+                let tmp = dst.deletingLastPathComponent().appendingPathComponent(dst.lastPathComponent + ".ibslot")
+                try? fm.removeItem(at: tmp)
+                try cloneOrCopy(src, to: tmp)
+                staged.append((tmp, dst))
+            }
+            // 2. then swapped, the profile last
+            swapping = true
+            for (tmp, dst) in staged {
+                if fm.fileExists(atPath: dst.path) {
+                    _ = try fm.replaceItemAt(dst, withItemAt: tmp)
+                } else {
+                    try fm.moveItem(at: tmp, to: dst)
+                }
+            }
+            // an optional item the slot does not have must not survive from the other game (a stale DirectArchive descriptor next to another image)
+            for item in items where !item.required && !fm.fileExists(atPath: slot.appendingPathComponent(item.path).path) {
+                try? fm.removeItem(at: docs.appendingPathComponent(item.path))
+            }
+            try? fm.removeItem(at: markerURL)
+            RunJournal.app("emplacement de jeu activé : \(tid)")
+            notifyChanged()
+            return .activated
+        } catch {
+            unstage()
+            // the marker stays only once files started to be swapped: then the game is not « active » and the next activation redoes the whole swap
+            if !swapping { try? fm.removeItem(at: markerURL) }
+            RunJournal.app("activation de l'emplacement (\(tid)) impossible : \(error.localizedDescription)")
+            return .failed(String(localized: "Le jeu n'a pas pu être préparé : \(error.localizedDescription)"))
+        }
+    }
+
+    /// Off the main thread for the caller that is on it.
+    static func ensureActive(titleID: String) async -> Outcome {
+        await Task.detached(priority: .userInitiated) { activate(titleID: titleID) }.value
+    }
+
+    // MARK: - Removal
+
+    /// The game goes (library delete): so does its slot.  If it was the active one, Documents keeps its files until the next build or activation.
+    nonisolated static func remove(_ titleID: String) {
+        gate.lock(); defer { gate.unlock() }
+        try? FileManager.default.removeItem(at: slotDir(titleID))
+        notifyChanged()
+    }
+
+    nonisolated private static func notifyChanged() {
+        DispatchQueue.main.async { NotificationCenter.default.post(name: changed, object: nil) }
+    }
+
+    // MARK: - Files
+
+    /// `hc_clonefile` (clone_shim.h, what `Saves` uses): `dst` must not exist.  A clone that APFS refuses is a copy only when the item is small.
+    nonisolated private static func cloneOrCopy(_ src: URL, to dst: URL) throws {
+        let rc = src.path.withCString { s in dst.path.withCString { d in hc_clonefile(s, d) } }
+        if rc == 0 { return }
+        let reason = String(cString: hc_clonefile_error(rc))
+        guard allocated(src) <= copyLimit else {
+            throw SlotError.tooBigToCopy(String(localized: "\(src.lastPathComponent) : clonage impossible (\(reason)) et trop gros pour être copié"))
+        }
+        try FileManager.default.copyItem(at: src, to: dst)
+    }
+
+    enum SlotError: LocalizedError {
+        case tooBigToCopy(String)
+        var errorDescription: String? {
+            switch self { case .tooBigToCopy(let s): s }
+        }
+    }
+
+    nonisolated private static func allocated(_ url: URL) -> Int64 {
+        let fm = FileManager.default
+        var dir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &dir) else { return 0 }
+        if !dir.boolValue {
+            let v = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
+            return Int64(v?.totalFileAllocatedSize ?? v?.fileSize ?? 0)
+        }
+        var total: Int64 = 0
+        let e = fm.enumerator(at: url, includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileSizeKey], options: [], errorHandler: nil)
+        while let f = e?.nextObject() as? URL {
+            let v = try? f.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
+            total += Int64(v?.totalFileAllocatedSize ?? v?.fileSize ?? 0)
+        }
+        return total
+    }
+}

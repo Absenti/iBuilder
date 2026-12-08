@@ -37,20 +37,29 @@ static inline __attribute__((always_inline)) float4 dm_bz(float4 c, uint m)
 }
 static inline __attribute__((always_inline)) float4 dm_rop(float4 c, uint m)
 {
-    m &= 3u;
+    m &= 7u;
     if (m == 0u) return c;
+    if (m == 4u) {   // a 16-bit float target: the float truncated to a half's bits (toward zero), by the float32 exponent e
+        uint4 u = as_type<uint4>(c), e = (u >> 23u) & 0xffu, sg = u & 0x80000000u;
+        uint4 t = u & ~((uint4(1u) << (126u - clamp(e, 103u, 113u))) - 1u);   // 10 mantissa bits from e = 113 (2^-14, the smallest normal half), one fewer per exponent below
+        t = select(t, sg, e < 103u);   // below the half denormal grid (2^-24): a signed zero
+        t = select(t, sg | 0x477fe000u, e > 142u);   // past 65504: the largest finite half
+        return as_type<float4>(select(t, u, e == 255u));   // NaN and Inf as they are
+    }
     float4 s = m == 1u ? float4(255.0f) : (m == 2u ? float4(65535.0f) : float4(1023.0f, 1023.0f, 1023.0f, 3.0f));
     return rint(precise::clamp(c, 0.0f, 1.0f) * s) / s;   // precise: NaN goes to 0, as both store it; the product is float32's, rint rounds it to nearest even
 }
+constant bool dm_blend_off [[function_constant(217)]];   // abi.BLEND_OFF_FC: the pipeline's blend words are both 0 (nvn_mtl.m fn_off), so nothing to fix up
 static inline __attribute__((always_inline)) void dm_blend0(thread main0_out& dm_o, constant dm_blend_state& dm_s)
 {
+    if (is_function_constant_defined(dm_blend_off) && dm_blend_off) return;
     uint m = dm_s.zero, r = dm_s.round;
     if ((m | r) == 0u) return;
 "######;
 pub const BLEND_ZERO_POST: &str = r######"}
 "######;
 pub const BLEND_ZERO_BITS: u32 = 2;
-pub const BLEND_ROUND_BITS: u32 = 2;
+pub const BLEND_ROUND_BITS: u32 = 3;
 pub const UINT_FC: u32 = 208;
 pub const TG_MAX: u32 = 32768;
 pub const CBSIZE_BANK: u32 = 25;
@@ -62,11 +71,14 @@ pub const CAPTURE_WORDS: usize = 144;
 pub const BODY: &str = r######"static __attribute__((always_inline)) main0_out dm_body_main0("######;
 pub const TG_SLOT: u32 = 30;
 pub const POOL_MIN: u32 = 33;
-pub const POOL_MARK: &str = r######"template<typename P> static inline __attribute__((always_inline)) uint dm_pool_mark(constant P* p, uint i)
+pub const POOL_MARK: &str = r######"constant bool dm_pool_mark_off [[function_constant(218)]];
+template<typename P> static inline __attribute__((always_inline)) uint dm_pool_mark(constant P* p, uint i)
 {
-    device uint* w = reinterpret_cast<device uint*>(p->seen) + (i >> 5);
-    uint b = 1u << (i & 31u);
-    if (!(*w & b)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(w), b, memory_order_relaxed);
+    if (!is_function_constant_defined(dm_pool_mark_off) || !dm_pool_mark_off) {
+        device uint* w = reinterpret_cast<device uint*>(p->seen) + (i >> 5);
+        uint b = 1u << (i & 31u);
+        if (!(*w & b)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(w), b, memory_order_relaxed);
+    }
     return i;
 }
 
@@ -78,19 +90,33 @@ pub const GATHER4: &str = r######"template<typename T> static inline __attribute
 pub const HMMA_BODY: &str = r######"{
     threadgroup uint* s = &%(scr)s[uint(%(blk)s)];
     threadgroup half* h = (threadgroup half*)s;
-    const int f = int(%(fl)s), k = (f >> 8) * 2;
-    const bool areuse = f & 1, cslot = f & 2, dslot = f & 4, czero = f & 8, adirect = %(adirect)s;
+    const int f = int(%(fl)s), k = ((f >> 8) & 7) * 2, xs = ((f >> 12) & 31) * 2, ys = ((f >> 17) & 31) * 2, ks = ((f >> 22) & 31) * 2;
+    const bool areuse = f & 1, cslot = f & 2, dslot = f & 4, czero = f & 8, adirect = %(adirect)s, agather = %(agather)s, afromd = f & 128, dkeep = f & 2048, donly = f & (1 << 27), bmovm = f & (1 << 28);
     const bool btake = bmode >= 0 && (bmode & 1), bfill = bmode >= 0 && !(bmode & 1); const int bk = (bmode >> 1) * 2;
     uint g = uint(%(lane)s) >> 2, t = uint(%(lane)s) & 3;
-    if (!areuse && !adirect) { s[g * 8 + t] = uint(%(a0)s); s[(g + 8) * 8 + t] = uint(%(a1)s); s[g * 8 + 4 + t] = uint(%(a2)s); s[(g + 8) * 8 + 4 + t] = uint(%(a3)s); }
-    if (!btake) { s[128 + g * 8 + t] = uint(%(b0)s); s[128 + g * 8 + 4 + t] = uint(%(b1)s); }
+    if (!areuse && agather) {
+        // The row of LDSM matrix lane / 8 whose address this lane holds, 16 bytes, to where A's register that holds that matrix lies (q: A0..A3, rows 8 (q & 1), words 4 (q >> 1))
+        const int m = int(uint(%(lane)s) >> 3), r = int(uint(%(lane)s) & 7);
+        const int q = int(%(ao0)s) == m ? 0 : int(%(ao1)s) == m ? 1 : int(%(ao2)s) == m ? 2 : 3;
+        threadgroup uint* src = %(shm_words)s + (uint(%(aaddr)s) >> 2); threadgroup uint* dst = s + (r + 8 * (q & 1)) * 8 + 4 * (q >> 1);
+        const uint w0 = src[0], w1 = src[1], w2 = src[2], w3 = src[3];
+        dst[0] = w0; dst[1] = w1; dst[2] = w2; dst[3] = w3;
+    } else if (!areuse && !adirect && !afromd) { s[g * 8 + t] = uint(%(a0)s); s[(g + 8) * 8 + t] = uint(%(a1)s); s[g * 8 + 4 + t] = uint(%(a2)s); s[(g + 8) * 8 + 4 + t] = uint(%(a3)s); }
+    if (!btake && bmovm) { s[128 + g * 8 + t] = uint(%(bx0)s); s[128 + g * 8 + 4 + t] = uint(%(bx1)s); }   // B = the matrices before MOVM.MT88 as they lie (loaded untransposed below)
+    else if (!btake) { s[128 + g * 8 + t] = uint(%(b0)s); s[128 + g * 8 + 4 + t] = uint(%(b1)s); }
     if (!cslot && !czero) { s[192 + g * 4 + t] = uint(%(acc0)s); s[192 + (g + 8) * 4 + t] = uint(%(acc1)s); }
-    if (!btake || (!areuse && !adirect) || (!cslot && !czero)) simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (!btake || (!areuse && !adirect && !afromd) || (!cslot && !czero)) simdgroup_barrier(mem_flags::mem_threadgroup);
     if (!areuse && adirect) {
         threadgroup half* x = %(shm_base)s + (int(simd_broadcast(uint(%(aaddr)s), ushort(0))) >> 1);
         const ulong st = ulong(uint(%(astr)s) >> 1); const bool tr = f & 32;
         simdgroup_load(am[0], x + (int(%(ao0)s) >> 1), st, ulong2(0, 0), tr); simdgroup_load(am[1], x + (int(%(ao2)s) >> 1), st, ulong2(0, 0), tr);
         simdgroup_load(am[2], x + (int(%(ao1)s) >> 1), st, ulong2(0, 0), tr); simdgroup_load(am[3], x + (int(%(ao3)s) >> 1), st, ulong2(0, 0), tr);
+    } else if (!areuse && afromd) {   // A's rows 0-15 at k 0-7 are call x's D, at k 8-15 call y's
+        am[0] = dk[xs]; am[2] = dk[xs + 1]; am[1] = dk[ys]; am[3] = dk[ys + 1];
+    } else if (!areuse && agather) {   // each 8 x 8 block holds an LDSM matrix as it lies in memory: transposed for .MT88
+        const bool tr = f & 32;
+        simdgroup_load(am[0], h, 16, ulong2(0, 0), tr); simdgroup_load(am[1], h + 8, 16, ulong2(0, 0), tr);
+        simdgroup_load(am[2], h + 128, 16, ulong2(0, 0), tr); simdgroup_load(am[3], h + 136, 16, ulong2(0, 0), tr);
     } else if (!areuse) {
         simdgroup_load(am[0], h, 16, ulong2(0, 0)); simdgroup_load(am[1], h, 16, ulong2(8, 0)); simdgroup_load(am[2], h, 16, ulong2(0, 8)); simdgroup_load(am[3], h, 16, ulong2(8, 8));
     }
@@ -106,7 +132,7 @@ pub const HMMA_BODY: &str = r######"{
     simdgroup_half8x8 b0, b1, c0, c1;
     simdgroup_float8x8 f0, f1;
     if (btake) { b0 = bm[bk]; b1 = bm[bk + 1]; }
-    else { simdgroup_load(b0, h + 256, 16, ulong2(0, 0), true); simdgroup_load(b1, h + 256, 16, ulong2(8, 0), true); if (bfill) { bm[bk] = b0; bm[bk + 1] = b1; } }
+    else { simdgroup_load(b0, h + 256, 16, ulong2(0, 0), !bmovm); simdgroup_load(b1, h + 256, 16, ulong2(8, 0), !bmovm); if (bfill) { bm[bk] = b0; bm[bk + 1] = b1; } }
     if (czero) { c0 = make_filled_simdgroup_matrix<half, 8, 8>(0.0h); c1 = c0; }
     else if (cslot) { c0 = acc[k]; c1 = acc[k + 1]; }
     else { simdgroup_load(c0, h + 384, 8, ulong2(0, 0)); simdgroup_load(c1, h + 384, 8, ulong2(0, 8)); }
@@ -115,6 +141,8 @@ pub const HMMA_BODY: &str = r######"{
     simdgroup_multiply_accumulate(f0, am[1], b1, c0); simdgroup_multiply_accumulate(f1, am[3], b1, c1);
     for (int i = 0; i < 2; i++) { c0.thread_elements()[i] = half(f0.thread_elements()[i]); c1.thread_elements()[i] = half(f1.thread_elements()[i]); }
     if (dslot) { acc[k] = c0; acc[k + 1] = c1; simdgroup_barrier(mem_flags::mem_threadgroup); %(d1)s = 0; return 0; }
+    if (dkeep) { dk[ks] = c0; dk[ks + 1] = c1; }   // a later call's A (FlagAFromD)
+    if (donly) { simdgroup_barrier(mem_flags::mem_threadgroup); %(d1)s = 0; return 0; }
     simdgroup_store(c0, h + 384, 8, ulong2(0, 0)); simdgroup_store(c1, h + 384, 8, ulong2(0, 8));
     simdgroup_barrier(mem_flags::mem_threadgroup);
     uint d0 = s[192 + g * 4 + t], d1 = s[192 + (g + 8) * 4 + t];
@@ -153,6 +181,18 @@ pub const BUFFER_POOL_READ: &str = r######"template<typename P> static inline __
     uint m = c + b;
     return (&p->e[0])[i].read(m < b ? c : m);
 }
+template<typename P, typename V> static inline __attribute__((always_inline)) void dm_buffer_write(constant P* p, uint i, V v, uint c)
+{
+    uint b = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(p) + p->bias)[i];
+    uint m = c + b;
+    (&p->e[0])[i].write(v, m < b ? c : m);
+}
+template<typename P> static inline __attribute__((always_inline)) uint dm_buffer_coord(constant P* p, uint i, uint c)
+{
+    uint b = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(p) + p->bias)[i];
+    uint m = c + b;
+    return m < b ? c : m;
+}
 template<typename P> static inline __attribute__((always_inline)) uint dm_buffer_width(constant P* p, uint i)
 {
     uint b = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(p) + p->bias)[i];
@@ -160,4 +200,22 @@ template<typename P> static inline __attribute__((always_inline)) uint dm_buffer
 }
 
 "######;
-pub const HMMA_ARGS: [&str; 18] = ["lane", "blk", "a0", "a1", "a2", "a3", "b0", "b1", "acc0", "acc1", "fl", "aaddr", "ao0", "ao1", "ao2", "ao3", "astr", "d1"];
+pub const ROW_POOL_READ: &str = r######"template<typename P> static inline __attribute__((always_inline)) auto dm_pool_read_1d(constant P* p, uint i, uint2 xy, uint lod)
+{
+    constant auto* b = p->buffers;
+    uint lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(b) + b->bias)[i];
+    if (lead != uint(-1)) {
+        uint c = xy.x | (xy.y << 14);
+        return (&b->e[0])[dm_pool_mark(b, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1));
+    }
+    constant auto* r = p->rows;
+    return (&r->e[0])[dm_pool_mark(r, i)].read(xy, lod);
+}
+
+"######;
+pub const FLOAT_ADD_HELPER: &str = r######"#ifndef DM_ATOMIC_ADD_F32
+#define DM_ATOMIC_ADD_F32
+static __attribute__((noinline)) void dm_atomic_add_f32(device atomic_float* p, float v) { atomic_fetch_add_explicit(p, v, memory_order_relaxed); }
+#endif
+"######;
+pub const HMMA_ARGS: [&str; 20] = ["lane", "blk", "a0", "a1", "a2", "a3", "b0", "b1", "acc0", "acc1", "fl", "aaddr", "ao0", "ao1", "ao2", "ao3", "astr", "bx0", "bx1", "d1"];

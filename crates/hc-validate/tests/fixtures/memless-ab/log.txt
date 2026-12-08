@@ -1,0 +1,5 @@
+[memless-ab] run=61660-6 frame=6 role=B shot=ab_shot_6.png memless_passes=1 saved_bytes=33024 demotions=0 rt_sig=319d84ccfe0ff869 crop=0,0,96,64 size=96x64 format=70 gpu_ms=0.043 gpu_t0_ns=147536293070625 gpu_t1_ns=147536293113625 gpu_ts=submission
+[memless-ab] run=61660-6 frame=7 role=A1 shot=ab_shot_7.png memless_passes=0 saved_bytes=0 demotions=0 rt_sig=319d84ccfe0ff869 crop=0,0,96,64 size=96x64 format=70 gpu_ms=0.035 gpu_t0_ns=147536300760125 gpu_t1_ns=147536300795125 gpu_ts=submission
+[memless-ab] run=61660-6 frame=8 role=A2 shot=ab_shot_8.png memless_passes=0 saved_bytes=0 demotions=0 rt_sig=319d84ccfe0ff869 crop=0,0,96,64 size=96x64 format=70 gpu_ms=0.042 gpu_t0_ns=147536304967291 gpu_t1_ns=147536305009041 gpu_ts=submission
+[memless-ab] run=61660-6 frame=9 role=A3 shot=ab_shot_9.png memless_passes=0 saved_bytes=0 demotions=0 rt_sig=319d84ccfe0ff869 crop=0,0,96,64 size=96x64 format=70 gpu_ms=0.046 gpu_t0_ns=147536308947750 gpu_t1_ns=147536308993625 gpu_ts=submission
+[memless-ab] run=61660-6 done frames=6..9 B=6 A1=7 A2=8 A3=9 shots=4 rt_sig_same=yes dir=/tmp/t_memless_ab-pso0-enc0

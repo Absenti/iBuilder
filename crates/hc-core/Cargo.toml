@@ -1,0 +1,11 @@
+[package]
+name = "hc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Résilience du run: checkpoints atomiques (5 s), seed.ibseed versionné (CRC32), close_all_fds (anti-0xdead10cc). Lib pure, sans I/O implicite."
+
+[dependencies]
+libc = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -156,6 +156,8 @@ fn search_from_anchor(src: &str, what: &str, ok: &dyn Fn(usize) -> bool) -> Opti
 }
 
 /// dmsh_rewrite.first_store(msl, local) -> (the shader, [(storage binding's MSL name, word, value)])
+/// Out of the chain since nxnative 100a5f2 (bb260083): the translator hoists these stores (FirstStoreHoist.cs) and answers them in `res['first_store']`, which finish::mod
+/// copies into the reflection. Kept for the frozen `first_store` fixtures (the last Python that had it) and shader_post's timings.
 pub fn first_store(src: &str, local: Option<&[i64]>) -> (String, Vec<(String, i64, i64)>) {
     let unchanged = || (src.to_string(), Vec::new());
     let Some(l) = local else { return unchanged() };
@@ -198,9 +200,11 @@ pub fn first_store(src: &str, local: Option<&[i64]>) -> (String, Vec<(String, i6
             at = hend;
             continue;
         }
-        if let Some((bend, items)) = block(src, at, &guard) {
+        if let Some(r) = block(src, at, &guard) {
+            let Ok((bend, items)) = r else {
+                return unchanged();
+            };
             for (n, w, v) in items {
-                let w: i64 = w.parse().unwrap_or(i64::MAX);
                 if let Some(d) = v.strip_suffix('u') {
                     stores.push((n.to_string(), w, d.parse().unwrap_or(i64::MAX)));
                 } else {
@@ -271,11 +275,25 @@ fn held<'a>(src: &'a str, at: usize, guard: &str) -> Option<(usize, &'a str, i64
     Some((c.i, y, d.parse().unwrap_or(i64::MAX)))
 }
 
-/// `if \(G\)\s*\{\s*((?:\(\*\w+\.\w+\)\._m0\[\d+\] = (?:\d+u|uint\(\w+\));\s*)+)\}\s*` at `at` -> (end, the statements (name, word, value text) of group 1)
-/// A statement of a guarded block: (name, word, value text).
-type Stmt<'a> = (&'a str, &'a str, &'a str);
+/// One store of a guarded block (nxnative 34a7b06, eed6ffc9 / 48781edc): a plain store, or one guarded by TranslationFlags.MetalStorageBounds (c[27] length table), whose
+/// constant word 1 SPIRV-Cross may write as `int(c)`; both hoist to the host's pre-dispatch write. The Python's pattern (`s_plain|s_bound`), back-references and all
+const FIRST_STMT: &str = concat!(
+    r"^(?:\(\*\w+\.(?P<pn>\w+)\)\._m0\[(?P<pw>\d+)\] = (?P<pv>\d+u|uint\(\w+\));\s*",
+    r"|bool (?P<c>\w+) = [^;{}]+ < \(\*\w+\.\w+\)\._m0\[\d+\]\.[xyzw];\s*",
+    r"if \((?P=c)\)\s*\{\s*\(\*\w+\.(?P<bn>\w+)\)\._m0\[(?:(?P=c) \? (?P<bw>\d+) : 0|(?P<bi>int\((?P=c)\))|(?P<bd>\d+))\] = (?P<bv>\d+u|uint\(\w+\));\s*\}\s*)"
+);
 
-fn block<'a>(src: &'a str, at: usize, guard: &str) -> Option<(usize, Vec<Stmt<'a>>)> {
+fn first_stmt() -> &'static fancy_regex::Regex {
+    static RE: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| crate::pyre::compile(FIRST_STMT))
+}
+
+/// A statement of a guarded block: (name, word, value text).
+type Stmt<'a> = (&'a str, i64, &'a str);
+
+/// What `if \(G\)\s*\{\s*` at `at` starts: None when it is not there; Some(Err) when it is but the block is not made of stores (the Python then leaves the shader as it is);
+/// Some(Ok((end after `\}\s*`, the stores)))
+fn block<'a>(src: &'a str, at: usize, guard: &str) -> Option<Result<(usize, Vec<Stmt<'a>>), ()>> {
     let mut c = Cur::at(src, at);
     if !(c.lit("if (") && c.lit(guard) && c.lit(")")) {
         return None;
@@ -285,46 +303,65 @@ fn block<'a>(src: &'a str, at: usize, guard: &str) -> Option<(usize, Vec<Stmt<'a
         return None;
     }
     c.ws0();
+    let mut pos = c.i;
     let mut items = Vec::new();
-    loop {
-        let mut d = c;
-        if !d.lit("(*") || d.word().is_none() || !d.lit(".") {
-            break;
-        }
-        let Some(n) = d.word() else { break };
-        if !d.lit(")._m0[") {
-            break;
-        }
-        let Some(w) = d.digits() else { break };
-        if !d.lit("] = ") {
-            break;
-        }
-        // (?:\d+u|uint\(\w+\))
-        let v0 = d.i;
-        let mut e = d;
-        if e.digits().is_some() && e.lit("u") {
-        } else {
-            e = d;
-            if !(e.lit("uint(") && e.word().is_some() && e.lit(")")) {
-                break;
+    // `stmt.match(msl, pos)` on a window of 64 lines (crate::pyre: no search over the whole shader); both forms end in `\s*`, which the full text extends (below); a window that cut
+    // a statement short gives no match, and the whole rest is tried then
+    let window = |pos: usize| -> &str {
+        let b = src.as_bytes();
+        let mut w = pos;
+        for _ in 0..64 {
+            match memchr::memchr(b'\n', &b[w..]) {
+                Some(i) => w += i + 1,
+                None => return &src[pos..],
             }
         }
-        let v = &src[v0..e.i];
-        if !e.lit(";") {
+        &src[pos..w]
+    };
+    let stmt_at = |pos: usize| {
+        let w = window(pos);
+        match first_stmt().captures(w).expect("regex step budget") {
+            Some(m) => Some(m),
+            None if w.len() < src.len() - pos => first_stmt()
+                .captures(&src[pos..])
+                .expect("regex step budget"),
+            None => None,
+        }
+    };
+    while let Some(m) = stmt_at(pos) {
+        use crate::pyre::{g, has};
+        let n = if has(&m, "pn") {
+            g(&m, "pn")
+        } else {
+            g(&m, "bn")
+        };
+        let w: i64 = if has(&m, "bi") {
+            1
+        } else {
+            let d = [g(&m, "pw"), g(&m, "bw"), g(&m, "bd")]
+                .into_iter()
+                .find(|d| !d.is_empty())
+                .unwrap_or("");
+            d.parse().unwrap_or(i64::MAX)
+        };
+        let v = if has(&m, "pv") {
+            g(&m, "pv")
+        } else {
+            g(&m, "bv")
+        };
+        let e = skip_space(src.as_bytes(), pos + m.get(0).unwrap().end());
+        items.push((n, w, v));
+        if e == pos {
             break;
         }
-        e.ws0();
-        c = e;
-        items.push((n, w, v));
+        pos = e;
     }
-    if items.is_empty() {
-        return None;
+    let mut t = Cur::at(src, pos);
+    if items.is_empty() || !t.lit("}") {
+        return Some(Err(()));
     }
-    if !c.lit("}") {
-        return None;
-    }
-    c.ws0();
-    Some((c.i, items))
+    t.ws0();
+    Some(Ok((t.i, items)))
 }
 
 /// `int \w+ = [^;{}]*;\s*` at `at` -> end

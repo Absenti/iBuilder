@@ -1,0 +1,75 @@
+OK
+{"n":0}
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 m_46 [[color(0)]];
+    float4 m_48 [[color(1)]];
+};
+
+struct main0_in
+{
+    float4 m_9 [[user(locn0)]];
+    float4 m_37 [[user(locn1)]];
+    float4 m_39 [[user(locn19), flat]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]], thread bool& b)
+{
+    main0_out out = {};
+    float _75 = in.m_39.x;
+    float4 _84 = t0.sample(s0, in.m_37.xy);
+    bool _21 = in.m_9.x < 1.1754943508222875079687365372222e-38;
+    float _382 = abs(_75);
+    uint _247 = t0.sample(s0, in.m_37.xy).x;
+    half _394 = in.m_9.w;
+    if (_21)
+    {
+        discard_fragment();
+    }
+    // discard_fragment(); return out;
+    uint _379 = _247++;
+    bool _361 = _21 || _21;
+    half _328 = _361 ? 0.0 : _247;
+    if (_21)
+    {
+        discard_fragment();
+    }
+    else
+    {
+    }
+    if (_21)
+    {
+        return out;
+    }
+    float _178 = as_type<float>(in.m_9.x);
+    if (!_21)
+    {
+        discard_fragment();
+    }
+    float4 _148 = t0.sample(s0, in.m_37.xy + float2(0.1, 0.2));
+    bool _191 = f(in.m_9.x);
+    int _342 = _382++;
+    if (!_191)
+    {
+        discard_fragment();
+    }
+    if (!_191)
+    {
+        if (!_21)
+        {
+            if (!_21)
+            {
+                return out;
+            }
+        }
+    }
+    out.m_46 = _84;
+    return out;
+}

@@ -305,6 +305,40 @@ pub fn presize_heap(ctx: &Ctx) -> BTreeMap<String, i128> {
         .collect()
 }
 
+/// Removes an orphan `Documents/profile-derived/<tid>/game.tsv` left by an older build that copied the bundled table on a clean boot without any
+/// heap-check signal. Only deletes the copy when it is byte-for-byte identical to `dm/games/<tid>/game.tsv` in the bundle and carries no `# heap check`
+/// note, leaving any table with real signals, user edits, unknown games, or sibling files (such as `shader_map.tsv`) untouched.
+pub fn prune_orphan_derived_table(ctx: &Ctx) -> bool {
+    let Some(tid) = ctx.title_id() else {
+        return false;
+    };
+    let pdir = ctx.docs.derived_dir(&tid);
+    let derived = pdir.join("game.tsv");
+    let bundled = ctx
+        .bundle
+        .join("dm")
+        .join("games")
+        .join(&tid)
+        .join("game.tsv");
+    let (Ok(derived_bytes), Ok(bundled_bytes)) = (fs::read(&derived), fs::read(&bundled)) else {
+        return false;
+    };
+    if derived_bytes != bundled_bytes
+        || derived_bytes
+            .windows(b"# heap check".len())
+            .any(|w| w == b"# heap check")
+    {
+        return false;
+    }
+    if fs::remove_file(&derived).is_err() {
+        return false;
+    }
+    // Only remove the folder if it is now empty (keep shader_map.tsv, pso_manifest.tsv, etc.).
+    let _ = fs::remove_dir(&pdir);
+    ctx.log("game table: removed orphan profile-derived copy identical to bundled table");
+    true
+}
+
 /// `apply_heap_check`: the engine's heap check, done by the boots themselves (docs/GAME-APP.md §8.9). The NSP script on a Mac boots a game with a provisional profile
 /// until its first heap request and turns what the host logs into profile keys (mem_alias / mem_reserve when the heap did not fit, app_pool for a Unity game with no
 /// heap, depth_mode). Here the phone's own last boot of the game is that run: if its guest log has a signal the profile does not already follow, the derived profile
@@ -315,21 +349,14 @@ pub fn apply_heap_check(ctx: &Ctx) -> BTreeMap<String, String> {
     let Some(tid) = ctx.title_id() else {
         return none;
     };
+    prune_orphan_derived_table(ctx);
     let run = last_guest_run(&ctx.docs.guest_log(), &tid);
     let src = table_dir(ctx, &tid);
     let (false, Some(src)) = (run.is_empty(), src) else {
         return none;
     };
-    let pdir = ctx.docs.derived_dir(&tid);
-    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    if real(&src) != real(&pdir) {
-        // a registered game: its corrected table becomes this app's own
-        let _ = fs::create_dir_all(&pdir);
-        let _ = fs::copy(src.join("game.tsv"), pdir.join("game.tsv"));
-    }
-    let gtsv = pdir.join("game.tsv");
     let sig: BTreeMap<String, (String, String)> = {
-        let g = match Game::load(&pdir) {
+        let g = match Game::load(&src) {
             Ok(g) => g,
             Err(e) => {
                 ctx.log(&format!(
@@ -359,9 +386,49 @@ pub fn apply_heap_check(ctx: &Ctx) -> BTreeMap<String, String> {
             }
         }
     };
+    let pdir = ctx.docs.derived_dir(&tid);
+    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     if sig.is_empty() {
+        // Self-heal if profile.tsv was overwritten (e.g. by a rebuild) while profile-derived/<tid>/game.tsv already carries this device's memory adjustments.
+        if real(&src) == real(&pdir)
+            && let Some(prof_path) = ctx.cfg.get("profile").map(PathBuf::from)
+            && let Ok(g) = Game::load(&pdir)
+        {
+            let drifted = ["mem_reserve", "mem_alias", "app_pool", "stdalloc_cap"]
+                .iter()
+                .any(|k| match g.get_or(k, "") {
+                    s if s.is_empty() => false,
+                    want => match parse_int0(&want) {
+                        Some(w) => w != profile_hex(&prof_path, k),
+                        None => false,
+                    },
+                });
+            if drifted {
+                if let Err(e) = render_profile(ctx, &pdir, &tid) {
+                    ctx.log(&format!(
+                        "heap check: [RED] could not resync profile.tsv from device-adjusted table: {e}"
+                    ));
+                } else {
+                    ctx.log("heap check: profile.tsv was out of sync with profile-derived/<id>/game.tsv: rendered again");
+                }
+            }
+        }
         return none;
     }
+    if real(&src) != real(&pdir) {
+        // a registered game: only copy its table into profile-derived/ once a real signal needs to be persisted
+        if let Err(e) = fs::create_dir_all(&pdir)
+            .and_then(|()| fs::copy(src.join("game.tsv"), pdir.join("game.tsv")).map(|_| ()))
+        {
+            ctx.log(&format!(
+                "game table: could not copy {} to {}: {e}",
+                src.join("game.tsv").display(),
+                pdir.join("game.tsv").display()
+            ));
+            return none;
+        }
+    }
+    let gtsv = pdir.join("game.tsv");
     let Ok(text) = read_text(&gtsv) else {
         return none;
     };
@@ -417,13 +484,11 @@ pub fn set_alias_size(ctx: &Ctx) -> Option<i128> {
     if reserve == 0 || alias == 0 || alias >= reserve {
         return None;
     }
-    let rest = reserve - alias;
-    let want = std::cmp::min(ALIAS_TARGET, largest - rest - ALIAS_MARGIN) & !((1i128 << 30) - 1);
     let g = |v: i128| v as f64 / GIB as f64;
-    if want <= alias {
+    let Some(want) = alias_for_hole(reserve, alias, largest) else {
         ctx.log(&format!("alias region: the profile's {:.3} GB ({:.1} GB free in one piece leaves no room for more)", g(alias), g(largest)));
         return None;
-    }
+    };
     ctx.env.set("DM_ALIAS_SIZE", &format!("{want:#x}"));
     ctx.log(&format!(
         "alias region: {:.0} GB instead of the profile's {:.3} GB (DM_ALIAS_SIZE {want:#x}; {:.1} GB free in one piece): a game that reserves address space as on a Switch gets it",
@@ -432,6 +497,17 @@ pub fn set_alias_size(ctx: &Ctx) -> Option<i128> {
         g(largest)
     ));
     Some(want)
+}
+
+/// `set_alias_size`'s arithmetic, pure: the alias region a launch gets from a `largest`-byte hole for a profile of `reserve` / `alias` bytes (up to `ALIAS_TARGET`, keeping
+/// `ALIAS_MARGIN` beside the block, whole GB), or `None` when that is not more than the profile's. The memory advisory (`memfit`) predicts the next boot's region with it.
+pub fn alias_for_hole(reserve: i128, alias: i128, largest: i128) -> Option<i128> {
+    if reserve == 0 || alias == 0 || alias >= reserve {
+        return None;
+    }
+    let rest = reserve - alias;
+    let want = std::cmp::min(ALIAS_TARGET, largest - rest - ALIAS_MARGIN) & !((1i128 << 30) - 1);
+    (want > alias).then_some(want)
 }
 
 /// What `check_address_space` found.
@@ -450,11 +526,23 @@ pub fn check_address_space(ctx: &Ctx) -> Option<SpaceCheck> {
     let a = ctx.mem.address_space()?;
     let profile = PathBuf::from(ctx.cfg.get_or("profile", ""));
     let mut reserve = profile_hex(&profile, "mem_reserve");
-    if ctx.env.truthy("DM_ALIAS_SIZE") && reserve != 0 {
-        // hle_svc.c: the block is mem_reserve - mem_alias + the alias size
-        if let Some(sz) = ctx.env.get("DM_ALIAS_SIZE").and_then(|s| parse_int0(&s)) {
-            reserve = reserve - profile_hex(&profile, "mem_alias") + sz;
-        }
+    if reserve != 0 {
+        // hle_svc.c mem_init_once: one mmap of mem_reserve - mem_alias + the alias in use (DM_ALIAS_SIZE or the profile's), plus the alignment padding of mem_alias_align
+        let alias = profile_hex(&profile, "mem_alias");
+        let in_use = if ctx.env.truthy("DM_ALIAS_SIZE") {
+            ctx.env
+                .get("DM_ALIAS_SIZE")
+                .and_then(|s| parse_int0(&s))
+                .unwrap_or(alias)
+        } else {
+            alias
+        };
+        reserve = crate::memfit::guest_block(
+            reserve,
+            alias,
+            in_use,
+            profile_hex(&profile, "mem_alias_align"),
+        );
     }
     let g = |v: f64| v / GIB as f64;
     ctx.log(&format!(
@@ -554,22 +642,33 @@ pub fn set_game_env(ctx: &Ctx) {
 /// A seed list longer than this is only partly built before the first frame ([`PSO_PREPARE_HEAD_LINES`]) and leaves thousands of pipelines and libraries to the game itself: there a draw
 /// that WAITS for its pipeline froze the game for minutes (device log 2026-11-20, Ocarina of Time, 25,163 seed lines: frame 4342 waited 161 s for 262 libraries, 942 s of host-blocked frames in a
 /// 44 min session). So for such a game the host keeps its own policy (`DM_PSO_NOWAIT=1`, the engine's default on iOS: a frame's draws wait at most `DM_PSO_NOWAIT_MS`, 50 ms, in all, and a draw
-/// whose pipeline is still building is skipped until it is built in the background). Among the 177 seed lists of the engine tree only Ocarina's is longer; Mario Kart 8 Deluxe (1,516) keeps the wait.
+/// whose pipeline is still building is skipped until it is built in the background). Among the 177 seed lists of the engine tree only Ocarina's is longer; Mario Kart 8 Deluxe (1,516) kept the wait (its list has grown since: [`PSO_NOWAIT_WAIT_TITLES`]).
 pub const PSO_NOWAIT_BIG_LIST_LINES: u64 = 10_000;
+
+/// Games whose draws always wait for their pipeline by default, whatever the length of their seed list: skipping a draw leaves their 3D scene black, as passes drawn once (the race's
+/// environment cube map, its lighting) are never drawn again. Mario Kart 8 Deluxe: black at the start of a race (device log 2026-11-19), and again once its seed list grew past
+/// [`PSO_NOWAIT_BIG_LIST_LINES`] (device logs 2026-12-06: 20,233 and 36,307 lines left `DM_PSO_NOWAIT` to the host, the race was black; with `DM_PSO_NOWAIT=0` it rendered).
+/// The player's row and `pso_nowait=1` in the config still choose.
+pub const PSO_NOWAIT_WAIT_TITLES: &[&str] = &["0100152000022000"];
+
+fn pso_nowait_wait_title(tid: &str) -> bool {
+    PSO_NOWAIT_WAIT_TITLES
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(tid.trim()))
+}
 
 /// `DM_PSO_NOWAIT`: a draw waits for its pipeline (`0`) unless the player, the config or a long seed list chose otherwise. An `env.txt` / harness `1` or `pso_nowait=1` in the config leaves the
 /// host's policy; an explicit `0` (environment or `pso_nowait=0`) is kept whatever the list; otherwise a seed list over [`PSO_NOWAIT_BIG_LIST_LINES`] leaves the host's policy and any other game waits.
 fn set_pso_nowait(ctx: &Ctx) {
     const VAR: &str = "DM_PSO_NOWAIT";
-    if ctx.env.truthy(VAR) || ctx.cfg.get_or("pso_nowait", "0") == "1" {
+    let config = pso_nowait_config(ctx);
+    if ctx.env.truthy(VAR) || config == Some("1") {
         return;
     }
-    let explicit = ctx.env.get(VAR).filter(|s| !s.is_empty()).is_some()
-        || ctx
-            .cfg
-            .get_nonempty("pso_nowait")
-            .is_some_and(|v| v.trim() == "0");
+    let explicit = ctx.env.get(VAR).filter(|s| !s.is_empty()).is_some() || config == Some("0");
+    let wait_title = ctx.title_id().is_some_and(|t| pso_nowait_wait_title(&t));
     if !explicit
+        && !wait_title
         && let Some(lines) = pso_seed_list_path(ctx)
             .ok()
             .and_then(|p| seed_list_lines(&p).ok())
@@ -581,37 +680,39 @@ fn set_pso_nowait(ctx: &Ctx) {
         return;
     }
     ctx.env.set(VAR, "0");
-    ctx.log("game env: DM_PSO_NOWAIT=0 (a draw waits for its pipeline instead of being skipped: a scene is never left black while it compiles)");
+    if wait_title && !explicit {
+        ctx.log("game env: DM_PSO_NOWAIT=0 for this game whatever its seed list (PSO_NOWAIT_WAIT_TITLES: a skipped draw leaves its 3D scene black)");
+    } else {
+        ctx.log("game env: DM_PSO_NOWAIT=0 (a draw waits for its pipeline instead of being skipped: a scene is never left black while it compiles)");
+    }
 }
 
 /// What [`set_pso_nowait`] will choose for game `tid` when neither the player's row nor `env.txt` nor the environment chose: `"1"` (the host's policy: a draw waits at most 50 ms a frame,
-/// then is skipped) for `pso_nowait=1` in the config or a seed list over [`PSO_NOWAIT_BIG_LIST_LINES`], else `"0"` (a draw waits). The settings sheet's row shows this as its default
+/// then is skipped) for `pso_nowait=1` in the config or a seed list over [`PSO_NOWAIT_BIG_LIST_LINES`] (not for a game of [`PSO_NOWAIT_WAIT_TITLES`]), else `"0"` (a draw waits). The settings sheet's row shows this as its default
 /// (`settings::write_launcher_settings`), so the sheet says what the game does and a player can choose the other value (the app writes only a value that differs from the default;
-/// review r4 follow-up B3). The seed list is the pack's, or the one the pack will get (`shaderpack::top_up_pack`: the derived folder's, the bundle's for a registered game).
+/// review r4 follow-up B3). The seed list is the one the host will read at the next boot: `shaderpack::predicted_seed_lines` runs the boot's own steps dry (the pack's top-up and
+/// refresh with every one of their conditions, the map the host is pointed at, `DM_PSO_MANIFEST`), so the sheet and the boot cannot disagree (tests/contract_equivalence.rs).
 pub fn pso_nowait_default(ctx: &Ctx, tid: &str) -> &'static str {
-    match ctx.cfg.get_nonempty("pso_nowait").map(str::trim) {
-        Some("1") => return "1",
-        Some("0") => return "0",
-        _ => {}
+    if let Some(v) = pso_nowait_config(ctx) {
+        return v;
     }
-    let candidates = [
-        ctx.shader_packs.join(tid).join("pso_manifest.tsv"),
-        ctx.docs.derived_dir(tid).join("pso_manifest.tsv"),
-        ctx.bundle
-            .join("dm")
-            .join("games")
-            .join(tid)
-            .join("pso_manifest.tsv"),
-    ];
-    let lines = candidates
-        .iter()
-        .find(|p| is_file(p))
-        .and_then(|p| seed_list_lines(p).ok())
-        .unwrap_or(0);
+    if pso_nowait_wait_title(tid) {
+        return "0";
+    }
+    let lines = crate::shaderpack::predicted_seed_lines(ctx, tid).unwrap_or(0);
     if lines > PSO_NOWAIT_BIG_LIST_LINES {
         "1"
     } else {
         "0"
+    }
+}
+
+/// `pso_nowait=1` / `pso_nowait=0` in the config (trimmed), the one reading [`set_pso_nowait`] and [`pso_nowait_default`] share: any other value leaves the choice to the seed list.
+fn pso_nowait_config(ctx: &Ctx) -> Option<&'static str> {
+    match ctx.cfg.get_nonempty("pso_nowait").map(str::trim) {
+        Some("1") => Some("1"),
+        Some("0") => Some("0"),
+        _ => None,
     }
 }
 
@@ -636,58 +737,44 @@ pub fn pso_head_percent(lines: u64) -> Option<u32> {
 
 /// The data lines of a prewarm list, counted the way the host counts them (nvn_mtl.m `warm_parse`: `pipeline prewarm list <path>: N lines`): a line is what ends in `\n` (or the file's last
 /// piece), and it counts unless it is empty or starts with `#`. Streamed through a fixed 32 KiB buffer and compared byte by byte, so nothing grows with the file, a line of any length or any bytes
-/// (the file is not required to be UTF-8, which the host's own reader is) costs the same, and a damaged file is at worst a long read, never an allocation. `Err` for a file that cannot be opened or read, and for a path that is not a file.
+/// (the file is not required to be UTF-8, which the host's own reader is) costs the same, and a damaged file is at worst a long read, never an allocation. A gzip list (`pso_manifest.tsv.gz`,
+/// [`crate::seedlist`]) is counted inflated. `Err` for a file that cannot be opened or read (a damaged gzip stream included), and for a path that is not a file.
 pub fn seed_list_lines(path: &Path) -> std::io::Result<u64> {
-    use std::io::Read;
     if !fs::metadata(path)?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "it is not a regular file",
         ));
     }
-    let mut f = fs::File::open(path)?;
-    let mut buf = [0u8; 32 * 1024];
-    let mut lines = 0u64;
-    let mut at_start = true; // the next byte is the first of a line
-    loop {
-        let n = match f.read(&mut buf) {
-            Ok(0) => return Ok(lines),
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        for &b in &buf[..n] {
-            if b == b'\n' {
-                at_start = true;
-            } else if at_start {
-                at_start = false;
-                if b != b'#' {
-                    lines = lines.saturating_add(1);
-                }
-            }
-        }
+    crate::seedlist::count_rows(path).map(|r| r.data)
+}
+
+/// `DM_PSO_MANIFEST` in the environment: `Some(Ok(file))` the list the host reads instead of the one beside the shader map, `Some(Err)` for `off` (no list is read at all),
+/// `None` when it names nothing (the list beside the map). Shared by [`pso_seed_list_path`] and the prediction (`shaderpack::predicted_seed_lines`).
+pub(crate) fn pso_manifest_override(ctx: &Ctx) -> Option<Result<PathBuf, String>> {
+    match ctx.env.get("DM_PSO_MANIFEST").filter(|s| !s.is_empty()) {
+        Some(v) if v == "off" => Some(Err(
+            "DM_PSO_MANIFEST=off: the host reads no prewarm list".to_string()
+        )),
+        Some(v) => Some(Ok(PathBuf::from(v))),
+        None => None,
     }
 }
 
-/// The seed list the host reads, by its own rule (`warm_paths`): `DM_PSO_MANIFEST=<file>` alone, else `pso_manifest.tsv` BESIDE THE SHADER MAP (`DM_NVN_SHMAP`, which `set_shader_pack` /
+/// The seed list the host reads, by its own rule (`warm_paths`): `DM_PSO_MANIFEST=<file>` alone, else `pso_manifest.tsv.gz` / `pso_manifest.tsv` BESIDE THE SHADER MAP (`DM_NVN_SHMAP`, which `set_shader_pack` /
 /// `set_shader_map` have set by now: the game's pack folder `Documents/shaders/<id>/`, or the folder of the derived map when there is no pack). Without a shader map in the environment, the
 /// game's pack folder. `Err` carries the reason there is nothing to count (`DM_PSO_MANIFEST=off`: no list is read at all; no title).
 fn pso_seed_list_path(ctx: &Ctx) -> Result<PathBuf, String> {
-    match ctx.env.get("DM_PSO_MANIFEST").filter(|s| !s.is_empty()) {
-        Some(v) if v == "off" => {
-            return Err("DM_PSO_MANIFEST=off: the host reads no prewarm list".to_string());
-        }
-        Some(v) => return Ok(PathBuf::from(v)),
-        None => {}
+    if let Some(r) = pso_manifest_override(ctx) {
+        return r;
     }
     if let Some(map) = ctx.env.get("DM_NVN_SHMAP").filter(|s| !s.is_empty()) {
-        return Ok(Path::new(&map)
-            .parent()
-            .unwrap_or(Path::new(""))
-            .join("pso_manifest.tsv"));
+        return Ok(crate::seedlist::seed_in(
+            Path::new(&map).parent().unwrap_or(Path::new("")),
+        ));
     }
     let tid = ctx.title_id().ok_or_else(|| "no shader map is set and the profile names no title id: there is no pack folder to look in".to_string())?;
-    Ok(ctx.shader_packs.join(tid).join("pso_manifest.tsv"))
+    Ok(crate::seedlist::seed_in(&ctx.shader_packs.join(tid)))
 }
 
 /// "half" for 50, else "<n>%": the log's words for a share.
@@ -833,6 +920,92 @@ pub fn save_game_icon(ctx: &Ctx) -> Option<PathBuf> {
             None
         }
     }
+}
+
+/// The game's display name from a `control.nacp`: the 16 language entries of 0x300 bytes each begin with a 0x200-byte NUL-padded UTF-8 title; American English (entry 0) wins, else the first
+/// entry that has one. `None` for a file that is missing, too short, or has no title. Control characters are dropped, so the name is one clean line.
+pub fn nacp_title(path: &Path) -> Option<String> {
+    let b = fs::read(path).ok()?;
+    let one = |i: usize| -> Option<String> {
+        let at = i * 0x300;
+        let raw = b.get(at..at + 0x200)?;
+        let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+        let s: String = String::from_utf8_lossy(&raw[..end])
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        let s = s.trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    (0..16).find_map(one)
+}
+
+/// The profile's `name` row (second column; a trailing `# comment` column is not part of it), or `None`.
+fn profile_name(profile: &Path) -> Option<String> {
+    let text = read_text(profile).ok()?;
+    text.lines().find_map(|l| {
+        let v = l.strip_prefix("name\t")?.split('\t').next()?.trim();
+        (!v.is_empty() && !v.starts_with('#')).then(|| v.to_string())
+    })
+}
+
+/// `save_game_identity`: at the end of a successful build, `Documents/games/<id>/name.txt` (the game's display name: the control data's title, else the profile's `name` row) and
+/// `source.txt` (the base name of the container that was built: the config's `game`, else its `nup` / `nsp`), each written atomically, so the library can show the game by its name and
+/// attach the container file to it. A `name.txt` that is already there and not empty (a user's or a pack's) is never overwritten. Returns what was written, `(name.txt, source.txt)`.
+pub fn save_game_identity(ctx: &Ctx) -> (Option<PathBuf>, Option<PathBuf>) {
+    let Some(tid) = ctx.title_id() else {
+        return (None, None);
+    };
+    let dir = ctx.docs.game_dir(&tid);
+    if fs::create_dir_all(&dir).is_err() {
+        ctx.log("game identity: not kept: the game's folder cannot be made");
+        return (None, None);
+    }
+    let one_line = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    let mut name_written = None;
+    let name_path = dir.join("name.txt");
+    let has_name = read_text(&name_path).is_ok_and(|t| !t.trim().is_empty());
+    if has_name {
+        ctx.log("game identity: name.txt is already there, kept");
+    } else {
+        let name = nacp_title(&Path::new(ctx.cfg.get_or("extract_out", "")).join("control.nacp"))
+            .or_else(|| profile_name(Path::new(ctx.cfg.get_or("profile", ""))));
+        if let Some(n) = name.map(|n| one_line(&n)).filter(|n| !n.is_empty()) {
+            match write_atomic(&name_path, n.as_bytes()) {
+                Ok(()) => {
+                    ctx.log(&format!("game identity: name.txt = {n}"));
+                    name_written = Some(name_path);
+                }
+                Err(e) => ctx.log(&format!("game identity: name.txt not kept: {e}")),
+            }
+        }
+    }
+    let mut source_written = None;
+    let src = ["game", "nup", "nsp"]
+        .iter()
+        .filter_map(|k| ctx.cfg.get_nonempty(k))
+        .find_map(|v| {
+            let base = v.rsplit(['/', '\\']).next().unwrap_or("");
+            let base = one_line(base);
+            (!base.is_empty() && base != "-").then_some(base)
+        });
+    if let Some(s) = src {
+        let p = dir.join("source.txt");
+        match write_atomic(&p, s.as_bytes()) {
+            Ok(()) => {
+                ctx.log(&format!("game identity: source.txt = {s}"));
+                source_written = Some(p);
+            }
+            Err(e) => ctx.log(&format!("game identity: source.txt not kept: {e}")),
+        }
+    }
+    (name_written, source_written)
 }
 
 /// `drop_exefs`: extract/ExeFS (the game's code as extracted: 80 MB for Grizzy, more for a large game) is read by stage 2 and by stage 3's shader split only. Once the

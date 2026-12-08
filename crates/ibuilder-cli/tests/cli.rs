@@ -500,3 +500,50 @@ fn a_mock_chain_without_a_nup_reader_fails_stage_1_with_a_message_not_a_panic() 
             .contains("no NUP reader in this build")
     );
 }
+
+#[test]
+fn a_device_journal_is_replayed_and_a_different_decision_is_counted() {
+    let text = "1\tapp\tversion=1.0 (3)\tdevice=iPhone17,1\n\
+                2\tlaunch\tkind=Run\tin=args+args_ok\tapp=1.0 (3)\tdevice=iPhone17,1\n\
+                3\tlaunch\tkind=Nothing\tin=interrupted+args\n\
+                4\tlaunch\tkind=BootOnly\tin=boot+boot_read\n\
+                5\tlaunch\taction=Nothing\n\
+                6\tengine\tuse=bundled\n";
+    let (report, differ) = ibuilder_cli::replay_decisions_report(text);
+    assert_eq!(differ, 1, "{report}");
+    assert!(report.contains("DIFFERS: now Nothing"), "{report}");
+    assert!(report.contains("[1.0 (3) iPhone17,1]"), "{report}");
+    assert!(
+        report.contains("4 launch line(s): 2 same, 1 differ, 1 not replayable"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_journal_file_cut_before_its_last_newline_does_not_merge_with_the_next_file() {
+    // the `.1` file's last line was cut by a crash (the journal is not fsynced): joined as is, it ran into the next file's first line and
+    // `kind=Run4` was compared with the next line's inputs
+    let older = "2\tlaunch\tkind=Run\tin=args+args_ok\n3\tlaunch\tkind=Run".to_string();
+    let newer = "4\tlaunch\tkind=Nothing\tin=interrupted+args\n".to_string();
+    let (_, merged_differ) = ibuilder_cli::replay_decisions_report(&format!("{older}{newer}"));
+    assert_eq!(merged_differ, 1, "the bug this guards against");
+
+    let text = ibuilder_cli::join_journal_files(&[older, newer.clone(), String::new()]);
+    assert_eq!(
+        text,
+        "2\tlaunch\tkind=Run\tin=args+args_ok\n3\tlaunch\tkind=Run\n4\tlaunch\tkind=Nothing\tin=interrupted+args\n"
+    );
+    let (report, differ) = ibuilder_cli::replay_decisions_report(&text);
+    assert_eq!(differ, 0, "{report}");
+    assert!(
+        report.contains("3 launch line(s): 2 same, 0 differ, 1 not replayable"),
+        "{report}"
+    );
+    // a file that already ends with '\n' gets no blank line
+    assert_eq!(
+        ibuilder_cli::join_journal_files(&[newer.clone(), newer])
+            .lines()
+            .count(),
+        2
+    );
+}

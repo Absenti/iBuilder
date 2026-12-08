@@ -1,0 +1,652 @@
+# 0545 — nvn/pso: the prewarm tail on N workers at a chosen QoS (DM_PSO_TAIL_THREADS, DM_PSO_TAIL_QOS), a resume position that unfinished tasks hold back, per-kind task times in the tail's log, and the seed list with shader_seen.tsv first (DM_PSO_SEEN_FIRST)
+#
+# STATUS (2026-11-29): COMPILED in the real host build and TESTED on this Mac (M1 Pro, macOS 27.3, Xcode 27.2); NOT run on an iPhone, NOT run with a game.
+#   * scripts/build-host.sh device with 0401..0545 + 0550 (HOST_TESTS=1): 0 fuzz and 0 offset lines for every patch (0545 touches 7 files, 0550 applies after it with 0 fuzz); 78/78 host objects compiled; exports 3331 -> 3377, none lost; HOST_TESTS=1: 69 PASS, 0 FAIL (the 68 of 0544's tree plus pso_tail_workers). The PSO tests (warm_head, pso_head, pso_user_first, pso_binary_archive, pso_tail_resume, pso_tail_workers, pso_warm, pso_admission, pso_pending, shmap_warm, session_reset, gfx_suspend) were run again on the built tree with DM_PSO_TAIL_THREADS=2 DM_PSO_TAIL_QOS=background DM_PSO_SEEN_FIRST=1 exported, and with DM_PSO_TAIL_THREADS=1 DM_PSO_TAIL_QOS=utility DM_PSO_SEEN_FIRST=0 exported (all 24 runs pass; one run of pso_binary_archive failed once while the Mac was busy with a cargo test run and passed in 3 later runs, with and without the variables).
+#   * dm/gfx/tests/t_pso_tail_workers (added here; make GAME=<id> check_t_pso_tail_workers): 73 checks, 0 failed, each of DM_PSO_MTL4 0/1 under MTL_DEBUG_LAYER=1: 3 workers at background
+#     QoS build every task of the tail once (each library loaded once, each pipeline once), at most 3 loads side by side, every tail load at background QoS; a stop with one worker
+#     held inside a task while the others went past it keeps that task's line as the position and loses nothing over two starts; invalid values are said and the default used;
+#     shader_seen.tsv first (the head, the named shader no list holds, the seed's order kept, DM_PSO_SEEN_FIRST=0 the seed's own order, a position kept in one order not used in the
+#     other); at thermal state serious every worker leaves the seed's rows waiting and builds this device's rows. th_value (the thermal hook's variable) is an _Atomic int.
+#   * the tests this patch changes (they pin DM_PSO_TAIL_THREADS=1 and DM_PSO_TAIL_QOS=utility, what they test): t_pso_head 348, t_pso_tail_resume 55, t_pso_user_first 44 checks;
+#     unchanged and passing: t_warm_head 455 404, t_pso_warm 123, t_session_reset 9, t_shmap_warm 16, t_gfx_suspend 22 (all run by HOST_TESTS=1 too).
+#   * ThreadSanitizer on t_pso_tail_workers (before th_value became atomic): one report per run, in the test's own thermal-hook variable, none in the engine.
+#   NOT verified: that Metal's compiler service on iOS follows the requester's QoS as it does on macOS (measured there: the compiling thread of MTLCompilerService runs at priority 37
+#   for a user-initiated client, 20 for utility, 4 for background); how much slower a background tail is on an A17 Pro under the draws' load (on the Mac: 0.73-1.50 compilations/s with 2
+#   workers at load 6-9, 0/s at load 20-41); the value of maximumConcurrentCompilationTaskCount on iOS (the log line of this patch prints it; API_AVAILABLE(ios(26.0)));
+#   that shader_seen.tsv reaches the phone (crates/ibuilder-pipeline PACK_INPUT_TABLES and scripts/bundle-data.sh of iBuilderNX carry it; the engine side reads it BESIDE the shader map).
+#
+# Origin:  written in this repository (docs/SHADERS-OCARINA.md: measurements on Ocarina of Time, Switch 2, 0400486024DEC000). No upstream commit. Applies after 0544 (patch -p1 --forward,
+#          0 fuzz, 0 offset) to the tree out-stage/out-engine/engine + engine-patches/0401..0544; 0550 applies after it with 0 fuzz. It builds on 0412 (head and tail), 0413 (this
+#          device's rows first) and 0415 (the resume position, the heat wait): their switches and log lines are unchanged.
+# Licence: the licence of the tree it patches (the engine's MIT licence, Copyright (c) 2026 seedds and contributors).
+#
+# BASE: the tree after 0544 (nvn_mtl.m 24 036 lines, sha256 3245c9cfd017...; 24 158 after this patch).
+#
+# WHAT IT ADDS
+#   DM_PSO_TAIL_THREADS=<1..8>        default 2 (unset, empty, or anything that is not a whole number from 1 to 8: one log line, the default). The tail's workers: they take the next
+#       task of the same list (warm_claim_index), as the head's workers do; the first is the tail's own block, the others run on a concurrent queue beside it and are joined by it, so
+#       the end of the tail (the archive sweep, the dictionary released, the position's last write) runs once, after the last worker's last task. A stop, the background pause
+#       (graphics suspended) and the heat wait of 0415 apply to each worker.
+#   DM_PSO_TAIL_QOS=utility|background   default background (anything else: one log line, the default). The QoS of the tail's queues. Metal's compiler service runs a request at the QoS of
+#       its client (measured on macOS), so a background tail takes no CPU from the draws' own compiles (user-initiated) nor from the game, and runs on the efficiency cores.
+#   DM_PSO_TAIL_QOS=utility DM_PSO_TAIL_THREADS=1 gives the tail of 0412 / 0415 again: one serial worker at utility QoS, the same position rule, the same first log line ("started in the
+#       background, N tasks (L lines), one worker at utility QoS ..."); only the new lines below are added. DM_PSO_SEEN_FIRST is a separate switch: set it to 0 as well for the seed's own order.
+#   The resume position (pso_tail.tsv, 0415) is the LINE of the first seed task not done: with several workers a task taken and not finished (a worker held inside a compile when the
+#       process ends) holds the position back, so a stop never leaves a task out that was not built; a task left out by an earlier position counts as done. With one worker it is 0415's
+#       "the line after the last seed task built whole". It is written every 60 s, at the end (the seed's end) and at a stop.
+#   Log lines: "pipeline prewarm tail: N worker(s) at <QoS> QoS (DM_PSO_TAIL_THREADS, DM_PSO_TAIL_QOS: engine-patches/0545); Metal compiles side by side: M (maximumConcurrentCompilationTaskCount)"
+#       (M is 0 where the device does not answer), the progress line every 60 s with the time per kind of task ("... after 120 s; S 310 (4 ms each) R 52 (390 ms each) C 8 (80 ms each)",
+#       kinds S library, R render pipeline, C compute pipeline, M mesh pipeline; milliseconds are summed over the workers), and at the end "pipeline prewarm tail: time per task, summed over its
+#       N workers: ..." (also after a stop). The "device is hot" / "cool again" lines are said once for all the workers.
+#   DM_PSO_SEEN_FIRST=0|1             default 1. The profile's shader_seen.tsv, BESIDE the shader map (one 16-hex key per line, first column; # lines ignored: the shaders the playtests
+#       asked for, i.e. what a new player meets first), reorders the seed list: its tasks whose every shader (a library S, the vertex / fragment / task shaders of a pipeline R or M, a compute
+#       shader C) the file names go first, in the seed's order; then the shaders the file names that no list holds (a library load, or the compute pipeline for a compute shader; a key not in
+#       the shader map is left out and counted); then the seed's other tasks, in its order. This device's list (pso_user.tsv, 0413) stays before all of them, nothing is dropped, and nothing
+#       is built twice. The seed's tasks then carry their RANK in that order as their line (0415's position is a rank), and the order (shader_seen.tsv's size and time) is part of
+#       the position's identity (warm_seed_identity): a position kept for the other order, or for another shader_seen.tsv, starts the walk again. No shader_seen.tsv, an empty one,
+#       =0, or no seed list: the order of the lists, byte for byte as before. The head of DM_PSO_PREPARE_PERCENT is taken from the reordered list, so the first frame's prepare step builds
+#       what the shader_seen.tsv names first. One log line says the counts ("pipeline prewarm: shader_seen.tsv first (engine-patches/0545): N of the seed's M tasks have every shader among
+#       its K ..."). The non-prepare path (warm_start without a prepare step) uses the same order.
+#   Why these defaults (docs/SHADERS-OCARINA.md): on the Mac, Metal compiles at most ~2 libraries at a time whatever the workers (5.15/s with 2 user-initiated workers, 4.55/s with 6); a
+#       background tail beside a user-initiated draws' worker left the draws' rate unchanged (2.45-2.61/s alone or beside it) and ran at 0-0.26/s; the order's own gain is modest (75 % of the
+#       seen shaders after 5 506 tasks instead of 66 %). The risk is the tail's speed under load, which is why the old tail is one pair of switches away.
+#
+# HOOKS (line numbers in nvn_mtl.m after this patch, 24 158 lines)
+#   13887-13889 g_warm_seed_order, 13890-13893 warm_seed_identity (the order in the identity)   13894-13943 warm_seen_first   13944-13964 the defaults and the two parsers (warm_tail_threads,
+#   warm_tail_qos)   13965-13980 WarmTailRun and warm_tail_position   13994-14080 warm_tail_start: the workers, the walk block, the join, the end   14095 and 14118 warm_start and its background
+#   form call warm_seen_first
+#   docs/env_switches.tsv three rows (DM_PSO_SEEN_FIRST, DM_PSO_TAIL_QOS, DM_PSO_TAIL_THREADS); dm/gfx/tests/t_pso_tail_workers.m and its rule (check_t_pso_tail_workers, both compilers);
+#   t_pso_head.m, t_pso_tail_resume.m and t_pso_user_first.m pin DM_PSO_TAIL_THREADS=1 and DM_PSO_TAIL_QOS=utility (setenv): the tail of 0412 / 0415 that they test.
+#
+# Apply with: `patch -p1` at the root of the engine tree, after 0544 (scripts/build-host.sh does, in name order); scripts/build-host.sh's HOST_TESTS list runs t_pso_tail_workers.
+
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -13884,9 +13884,99 @@
+         MLOG("pipeline prewarm tail: %s", on ? "paused (graphics suspended: the app is in the background)" : "goes on (graphics resumed)");
+ }
+ static NSString *warm_tail_state_path(void) { NSString *u = pso_user_path(); return u ? [u.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_tail.tsv"] : nil; }
++// engine-patches/0545: the seed's order when shader_seen.tsv reordered it (warm_seen_first: "\tseen-first\t<its size>\t<its time>"), nil in the seed's own order. Part of the position's
++// identity: a position is a rank in the walked order, so one kept for the other order (or another shader_seen.tsv) starts the walk again
++static NSString *g_warm_seed_order;
+ static NSString *warm_seed_identity(void) {   // the seed list the position belongs to
+     struct stat st; if (!g_warm_seed_path || stat(g_warm_seed_path.fileSystemRepresentation, &st)) return nil;
+-    return [NSString stringWithFormat:@"seed\t%lld\t%lld\t%s", (long long)st.st_size, (long long)st.st_mtimespec.tv_sec, DMSH_CHAIN];
++    return [NSString stringWithFormat:@"seed\t%lld\t%lld\t%s%@", (long long)st.st_size, (long long)st.st_mtimespec.tv_sec, DMSH_CHAIN, g_warm_seed_order ?: @""];
++}
++// engine-patches/0545: DM_PSO_SEEN_FIRST (default on). The profile's shader_seen.tsv (beside the shader map: the shaders the playtests asked for, i.e. what a new player meets first: the
++// title, the opening, the first areas) puts the seed's tasks whose every shader it names first, in the seed's order, then the shaders it names that no list holds (a library load, or the
++// compute pipeline for a compute shader), then the rest of the seed in its order. This device's list (pso_user.tsv, engine-patches/0413) stays before all of them, and nothing is left
++// out or added twice: the same tasks, in another order (plus the named shaders no list had). The tasks of the seed then carry their RANK in this order as their line (0415's position in
++// the seed is a rank: the tail resumes by it, and its identity says the order, g_warm_seed_order). No shader_seen.tsv, an empty one, DM_PSO_SEEN_FIRST=0, or no seed list: the order of
++// the lists, as before. *lines grows by the tasks added
++static NSArray<WarmTask *> *warm_seen_first(NSArray<WarmTask *> *tasks, long *lines) {
++    g_warm_seed_order = nil;
++    int bad = 0, on = dm_env_flag("DM_PSO_SEEN_FIRST", 1, &bad), seed = g_warm_seed_src;
++    if (bad) MLOG("pipeline prewarm: DM_PSO_SEEN_FIRST=%s is not on / off: the default (on) is used", getenv("DM_PSO_SEEN_FIRST"));
++    if (!on || seed < 0 || !g_shmap_path) return tasks;
++    NSString *path = [g_shmap_path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"shader_seen.tsv"];
++    struct stat st; if (stat(path.fileSystemRepresentation, &st)) return tasks;
++    NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
++    if (!txt) { MLOG("[RED] pipeline prewarm: %s cannot be read: the seed list keeps its order", path.UTF8String); return tasks; }
++    NSMutableOrderedSet<NSString *> *seen = [NSMutableOrderedSet orderedSet];   // library names (<key>_b), in the file's order
++    for (NSString *l in [txt componentsSeparatedByString:@"\n"]) {
++        if (!l.length || [l hasPrefix:@"#"]) continue;
++        NSString *k = [l componentsSeparatedByString:@"\t"][0];
++        if (k.length != 16) continue;
++        int hex = 1; for (NSUInteger i = 0; i < 16 && hex; i++) { unichar c = [k characterAtIndex:i]; hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }
++        if (hex) [seen addObject:[k stringByAppendingString:@"_b"]];
++    }
++    if (!seen.count) { MLOG("pipeline prewarm: %s names no shader: the seed list keeps its order", path.UTF8String); return tasks; }
++    NSMutableArray<WarmTask *> *pre = [NSMutableArray array], *first = [NSMutableArray array], *rest = [NSMutableArray array], *added = [NSMutableArray array];
++    NSMutableSet<NSString *> *named = [NSMutableSet set];
++    for (WarmTask *t in tasks) {
++        NSArray<NSString *> *keys = t->kind == 0 || t->kind == 2 ? @[t->key] : [@[t->vkey] arrayByAddingObjectsFromArray:[@[t->fkey ?: @"", t->tkey ?: @""] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]]];
++        [named addObjectsFromArray:keys];
++        if (t->src != seed) { [pre addObject:t]; continue; }
++        int all = 1; for (NSString *k in keys) if (![seen containsObject:k]) { all = 0; break; }
++        [(all ? first : rest) addObject:t];
++    }
++    long stale = 0;
++    for (NSString *k in seen) {
++        if ([named containsObject:k]) continue;
++        NSString *ms = warm_map_stage(k); int stage = stage_of(ms);
++        if (stage < 0) { stale++; continue; }   // not in this version's shader map
++        WarmTask *t = [WarmTask new]; t->kind = stage == 5 ? 2 : 0; t->key = k; t->stage = stage; t->src = seed; [added addObject:t];
++    }
++    NSMutableArray<WarmTask *> *out = [NSMutableArray arrayWithCapacity:tasks.count + added.count];
++    [out addObjectsFromArray:pre]; [out addObjectsFromArray:first]; [out addObjectsFromArray:added]; [out addObjectsFromArray:rest];
++    long rank = 0; for (WarmTask *t in out) if (t->src == seed) t->line = ++rank;
++    *lines += (long)added.count;
++    g_warm_seed_order = [NSString stringWithFormat:@"\tseen-first\t%lld\t%lld", (long long)st.st_size, (long long)st.st_mtimespec.tv_sec];
++    MLOG("pipeline prewarm: shader_seen.tsv first (engine-patches/0545): %lu of the seed's %lu tasks have every shader among its %lu and go first, then %lu of its shaders no list names%s, then the seed's other %lu tasks (DM_PSO_SEEN_FIRST=0: the seed's own order)",
++         (unsigned long)first.count, (unsigned long)(first.count + rest.count), (unsigned long)seen.count, (unsigned long)added.count,
++         stale ? [NSString stringWithFormat:@" (%ld not in the shader map: left out)", stale].UTF8String : "", (unsigned long)rest.count);
++    return out;
++}
++// engine-patches/0545: the tail's workers and their QoS. DM_PSO_TAIL_THREADS=<1..8> workers (default WARM_TAIL_THREADS), DM_PSO_TAIL_QOS=utility|background (default
++// WARM_TAIL_QOS). Each worker takes the next task of the same list (warm_claim_index), as the head's workers do; the shader dictionary is shared under its lock as it is in the head.
++// A library a tail worker compiles from source runs at that worker's QoS (paches/0007's lib_from_source: qos_class_self), and so does its request to Metal's compiler service
++#define WARM_TAIL_THREADS 2
++#define WARM_TAIL_QOS QOS_CLASS_BACKGROUND
++static int warm_tail_threads(int *bad) {
++    const char *e = getenv("DM_PSO_TAIL_THREADS"); *bad = 0;
++    if (!e || !*e) return WARM_TAIL_THREADS;
++    char *end = NULL; long v = strtol(e, &end, 10);
++    while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) end++;
++    if (end == e || (end && *end) || v < 1 || v > 8) { *bad = 1; return WARM_TAIL_THREADS; }
++    return (int)v;
++}
++static qos_class_t warm_tail_qos(int *bad) {
++    const char *e = getenv("DM_PSO_TAIL_QOS"); *bad = 0;
++    if (!e || !*e) return WARM_TAIL_QOS;
++    if (dm_flag_is(e, "utility")) return QOS_CLASS_UTILITY;
++    if (dm_flag_is(e, "background")) return QOS_CLASS_BACKGROUND;
++    *bad = 1; return WARM_TAIL_QOS;
++}
++// The tail's walk, shared by its workers: the next task, the counts, the tasks done (a task left out by the position counts as done), the low-water mark of the done ones,
++// and the time per kind of task (S, R, C, M) for the progress lines
++@interface WarmTailRun : NSObject { @public _Atomic long next, ran, left_out; _Atomic uint64_t last, ns[4], cnt[4]; _Atomic int hot_said; _Atomic uint8_t *done; long n, low; os_unfair_lock low_lock; } @end
++@implementation WarmTailRun
++- (void)dealloc { free(done); }
++@end
++// The seed position the walk has reached: the line (rank) of the first seed task from `from` on that is not done (every seed task before it is), or end when there is none. With one
++// worker this is 0415's "the line after the last seed task built whole"; with several, a task taken by one worker and not finished holds the position back, so a stop never leaves
++// a task out that was not built
++static long warm_tail_position(WarmTailRun *r, NSArray<WarmTask *> *tasks, int seed, long end) {
++    os_unfair_lock_lock(&r->low_lock);
++    while (r->low < r->n && atomic_load(&r->done[r->low])) r->low++;
++    long pos = end;
++    for (long i = r->low; i < r->n; i++) { WarmTask *t = tasks[(NSUInteger)i]; if (t->src == seed && !atomic_load(&r->done[i])) { pos = t->line; break; } }
++    os_unfair_lock_unlock(&r->low_lock);
++    return pos;
+ }
+ static long warm_tail_resume_line(void) {   // the seed line the last start's tail got to (0: none, or another seed list)
+     NSString *p = warm_tail_state_path(), *id_ = warm_seed_identity(); if (!p || !id_) return 0;
+@@ -13904,7 +13994,12 @@
+ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent, long head_lines, long total_lines) {
+     long n = (long)tasks.count, tail_lines = total_lines - head_lines;
+     if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) return;   // the process or the graphics are ending: the tail is built at the next start
+-    dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-warm-tail", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
++    int bad_w = 0, bad_q = 0, workers = warm_tail_threads(&bad_w); qos_class_t qos = warm_tail_qos(&bad_q);   // engine-patches/0545
++    if (bad_w) MLOG("pipeline prewarm tail: DM_PSO_TAIL_THREADS=%s is not a whole number from 1 to 8: %d worker(s)", getenv("DM_PSO_TAIL_THREADS"), workers);
++    if (bad_q) MLOG("pipeline prewarm tail: DM_PSO_TAIL_QOS=%s is not utility or background: %s", getenv("DM_PSO_TAIL_QOS"), qos == QOS_CLASS_BACKGROUND ? "background" : "utility");
++    const char *qname = qos == QOS_CLASS_BACKGROUND ? "background" : "utility";
++    dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-warm-tail", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, qos, 0));
++    dispatch_queue_t hq = workers > 1 ? dispatch_queue_create("dm.nvn.pso-warm-tail-n", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, qos, 0)) : nil;
+     atomic_store(&g_warm_bg, 1); atomic_store(&g_warm_running, 1);
+     uint64_t t0 = bp_now();
+     int bad_r = 0, bad_h = 0, resume = dm_env_flag("DM_PSO_TAIL_RESUME", 1, &bad_r), hot_ok = dm_env_flag("DM_PSO_TAIL_HOT", 0, &bad_h), seed = g_warm_seed_src;   // dm_envflag.h: on / off / 1 / 0 ...
+@@ -13914,46 +14009,73 @@
+     if (user_only) { resume = 1; skip_line = LONG_MAX; }
+     for (long i = from; i < n; i++) { WarmTask *t = tasks[(NSUInteger)i]; if (t->src != seed) continue; seed_tasks++; if (t->line >= seed_end) seed_end = t->line + 1; if (resume && t->line < skip_line) skipping++; }
+     g_warm_tail_skipped = skipping > 0;
+-    MLOG("pipeline prewarm tail: started in the background, %ld tasks (%ld lines), one worker at utility QoS, %.1f s after the prewarm began (DM_PSO_PREPARE_PERCENT=%d)", n - from, tail_lines, (t0 - g_warm_t0) / 1e9, percent);
++    NSUInteger mc = [(id)g_dev respondsToSelector:@selector(maximumConcurrentCompilationTaskCount)] ? g_dev.maximumConcurrentCompilationTaskCount : 0;
++    if (workers == 1 && qos == QOS_CLASS_UTILITY)
++        MLOG("pipeline prewarm tail: started in the background, %ld tasks (%ld lines), one worker at utility QoS, %.1f s after the prewarm began (DM_PSO_PREPARE_PERCENT=%d)", n - from, tail_lines, (t0 - g_warm_t0) / 1e9, percent);
++    else
++        MLOG("pipeline prewarm tail: started in the background, %ld tasks (%ld lines), %d worker%s at %s QoS, %.1f s after the prewarm began (DM_PSO_PREPARE_PERCENT=%d)", n - from, tail_lines, workers, workers == 1 ? "" : "s", qname, (t0 - g_warm_t0) / 1e9, percent);
++    MLOG("pipeline prewarm tail: %d worker%s at %s QoS (DM_PSO_TAIL_THREADS, DM_PSO_TAIL_QOS: engine-patches/0545); Metal compiles side by side: %lu (maximumConcurrentCompilationTaskCount)", workers, workers == 1 ? "" : "s", qname, (unsigned long)mc);
+     if (user_only) MLOG("pipeline prewarm tail: DM_PSO_PREPARE_TAIL=user: only this device's rows (%ld tasks), the seed list's %ld tasks are left out", n - from - seed_tasks, seed_tasks);
+     else if (seed >= 0 && skip_line && resume) MLOG("pipeline prewarm tail: earlier sessions walked the seed list to its line %ld (pso_tail.tsv): %ld of the tail's %ld seed tasks are left out%s (DM_PSO_TAIL_RESUME=0 walks them again)",
+                                                 skip_line, skipping, seed_tasks, skipping == seed_tasks ? ", only this device's rows are built" : "");
+     else if (seed >= 0 && skip_line) MLOG("pipeline prewarm tail: earlier sessions walked the seed list to its line %ld (pso_tail.tsv); DM_PSO_TAIL_RESUME=0: walked again", skip_line);
+-    bg_async(q, ^{ @autoreleasepool {
+-        _Atomic long next = from; long ran = 0, left_out = 0, at = skip_line; uint64_t last = t0; int waited = 0;
++    WarmTailRun *r = [WarmTailRun new];
++    atomic_store(&r->next, from); r->n = n; r->low = from; r->low_lock = OS_UNFAIR_LOCK_INIT; atomic_store(&r->last, t0);
++    r->done = calloc((size_t)(n > 0 ? n : 1), sizeof *r->done);
++    static const char *const kname[4] = {"S", "R", "C", "M"};
++    // one worker's walk: the tail's loop of 0412 / 0415, for any number of them
++    void (^walk)(void) = ^{
+         for (;;) {
+             if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) break;
+             while (atomic_load(&g_warm_pause) && !atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) usleep((useconds_t)g_warm_tail_poll_ms * 1000);   // graphics suspended
+             if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) break;
+-            long i = warm_claim_index(&next, n); if (i < 0) break;
++            long i = warm_claim_index(&r->next, n); if (i < 0) break;
+             WarmTask *t = tasks[(NSUInteger)i];
+             if (t->src == seed) {
+-                if (resume && t->line < skip_line) { left_out++; continue; }
++                if (resume && t->line < skip_line) { atomic_fetch_add(&r->left_out, 1); atomic_store(&r->done[i], 1); continue; }
+                 if (!hot_ok) {   // speculative work waits while the device is hot
+                     int th = warm_thermal(); uint64_t w0 = bp_now();
+-                    if (th >= 2) { MLOG("pipeline prewarm tail: the device is hot (thermal state %d): the seed list's rows wait (this device's rows do not; DM_PSO_TAIL_HOT=1: no wait)", th); waited++; }
++                    if (th >= 2 && !atomic_exchange(&r->hot_said, 1)) MLOG("pipeline prewarm tail: the device is hot (thermal state %d): the seed list's rows wait (this device's rows do not; DM_PSO_TAIL_HOT=1: no wait)", th);
+                     while (th >= 2 && !atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) { usleep((useconds_t)g_warm_tail_poll_ms * 1000); th = warm_thermal(); }
+                     if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) break;
+-                    if (bp_now() - w0 > 1000000000ull) MLOG("pipeline prewarm tail: cool again after %.0f s: the seed list's rows go on", (bp_now() - w0) / 1e9);
++                    if (bp_now() - w0 > 1000000000ull && atomic_exchange(&r->hot_said, 0)) MLOG("pipeline prewarm tail: cool again after %.0f s: the seed list's rows go on", (bp_now() - w0) / 1e9);
+                 }
+             }
+-            warm_task(t); ran++;
+-            int whole = !atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop);   // a stop met inside a render task leaves its other pipelines out: that task is not counted as walked
+-            if (whole && t->src == seed && t->line + 1 > at) at = t->line + 1;
+-            uint64_t now = bp_now();
+-            if (now - last >= 60 * NSEC_PER_SEC) { last = now; if (seed >= 0 && !user_only && at > skip_line) warm_tail_save(at);
+-                MLOG("pipeline prewarm tail: %ld of %ld tasks done, %ld of %ld lines, after %.0f s", ran, n - from - skipping, (long)atomic_load(&g_warm_done) - head_lines, tail_lines, (now - t0) / 1e9); }
++            uint64_t a = bp_now();
++            @autoreleasepool { warm_task(t); }
++            int k = t->kind & 3; atomic_fetch_add(&r->ns[k], bp_now() - a); atomic_fetch_add(&r->cnt[k], 1);
++            atomic_fetch_add(&r->ran, 1);
++            if (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) atomic_store(&r->done[i], 1);   // a stop met inside a render task leaves its other pipelines out: that task is not walked
++            uint64_t now = bp_now(), last = atomic_load(&r->last);
++            if (now - last >= 60 * NSEC_PER_SEC && atomic_compare_exchange_strong(&r->last, &last, now)) {
++                long at = warm_tail_position(r, tasks, seed, seed_end);
++                if (seed >= 0 && !user_only && at > skip_line) warm_tail_save(at);
++                char per[160] = ""; size_t o = 0;
++                for (int j = 0; j < 4; j++) { uint64_t c = atomic_load(&r->cnt[j]); if (c && o < sizeof per) o += (size_t)snprintf(per + o, sizeof per - o, " %s %llu (%.0f ms each)", kname[j], (unsigned long long)c, atomic_load(&r->ns[j]) / 1e6 / (double)c); }
++                MLOG("pipeline prewarm tail: %ld of %ld tasks done, %ld of %ld lines, after %.0f s;%s", (long)atomic_load(&r->ran), n - from - skipping, (long)atomic_load(&g_warm_done) - head_lines, tail_lines, (now - t0) / 1e9, per);
++            }
+         }
++    };
++    bg_async(q, ^{ @autoreleasepool {
++        // worker 0 is this block; the others run beside it on their own queue and are joined here, so the end below runs once, after every worker's last task
++        dispatch_group_t helpers = dispatch_group_create();
++        for (int w = 1; w < workers; w++) dispatch_group_async(helpers, hq, ^{ @autoreleasepool { walk(); } });
++        walk();
++        dispatch_group_wait(helpers, DISPATCH_TIME_FOREVER);
++        long ran = atomic_load(&r->ran), left_out = atomic_load(&r->left_out), at = warm_tail_position(r, tasks, seed, seed_end);
++        char per[160] = ""; size_t o = 0;
++        for (int j = 0; j < 4; j++) { uint64_t c = atomic_load(&r->cnt[j]); if (c && o < sizeof per) o += (size_t)snprintf(per + o, sizeof per - o, " %s %llu (%.0f ms each)", kname[j], (unsigned long long)c, atomic_load(&r->ns[j]) / 1e6 / (double)c); }
+         if (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) {
+             if (seed >= 0 && seed_end && !user_only) warm_tail_save(seed_end > at ? seed_end : at);   // the seed list walked to its end
+             MLOG("pipeline prewarm tail: finished, %ld tasks (%ld lines) in %.1f s%s", ran, tail_lines, (bp_now() - t0) / 1e9, left_out ? " (the seed tasks earlier sessions walked left out)" : "");
++            if (ran) MLOG("pipeline prewarm tail: time per task, summed over its %d worker%s:%s", workers, workers == 1 ? "" : "s", per);
+             if (left_out) warm_finish_ex(0, 0); else warm_finish();
+         } else {
+             if (seed >= 0 && !user_only && at > skip_line) warm_tail_save(at);
+             MLOG("pipeline prewarm tail: stopped after %ld of %ld tasks, %.1f s (the process or the graphics are ending): the rest is built at the next start or on demand", ran, n - from - skipping, (bp_now() - t0) / 1e9);
++            if (ran) MLOG("pipeline prewarm tail: time per task, summed over its %d worker%s:%s", workers, workers == 1 ? "" : "s", per);
+             g_warm_dict = nil; g_warm_loads = nil; atomic_store(&g_warm_running, 0);
+         }
+-        (void)waited;
+     } });
+ }
+ static void warm_start(void) {
+@@ -13970,7 +14092,7 @@
+     g_warm_t0 = bp_now();
+     atomic_store(&g_warm_running, 1);
+     if (prepare_on()) {
+-        long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(paths, &lines);
++        long lines = 0; NSArray<WarmTask *> *tasks = warm_seen_first(warm_parse(paths, &lines), &lines);   // engine-patches/0545: shader_seen.tsv first
+         // DM_PSO_PREPARE_PERCENT: the head is the first warm_head_count(n, p) tasks, the tail the rest. 100 (the default) leaves head = n: nothing below differs from a start without the variable
+         long n = (long)tasks.count, head = n, head_lines = lines; int pct = prepare_percent();
+         if (pct < 100 && g_compact_enabled) { MLOG("DM_PSO_PREPARE_PERCENT=%d: this start compacts the pipeline archive, and a compaction has to see the whole prewarm: every line is built before the first frame", pct); pct = 100; }
+@@ -13993,7 +14115,7 @@
+     dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-warm", attr);
+     atomic_store(&g_warm_bg, 1);
+     bg_async(q, ^{ @autoreleasepool {
+-        long lines = 0; for (WarmTask *t in warm_parse(paths, &lines)) { if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) break; warm_task(t); }
++        long lines = 0; for (WarmTask *t in warm_seen_first(warm_parse(paths, &lines), &lines)) { if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) break; warm_task(t); }
+         if (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) warm_finish();
+         else { g_warm_dict = nil; g_warm_loads = nil; atomic_store(&g_warm_running, 0); }
+     } });
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -386,6 +386,9 @@
+ DM_PSO_PREPARE_THREADS	switch	`=<n>`: the workers of the prepare step that builds the prewarm lists before the first frame (default: the device's active cores)
+ DM_PSO_PULL_ALL	diagnostic	`=1`: every draw that has a pulling pipeline draws with it, never with the pipeline for its vertex layout
+ DM_PSO_RECORD	path	`=<file>`: appends the shaders and pipelines used in the run to that file, for re-recording the prewarm manifest
++DM_PSO_SEEN_FIRST	switch	`0` keeps the prewarm seed list (`pso_manifest.tsv`) in its own order; by default, when `shader_seen.tsv` stands beside the shader map (the shaders the playtests asked for: the title, the opening, the first areas), the seed's tasks whose every shader it names are built first, then the shaders it names that no list holds, then the rest of the seed; this device's list (`pso_user.tsv`) stays before all of them, nothing is left out, and the order is part of the identity of the tail's saved position (`pso_tail.tsv`); no `shader_seen.tsv`, no change (engine-patches/0545)
++DM_PSO_TAIL_QOS	switch	`utility` runs the prewarm tail's workers at utility QoS; default `background` (the Metal compiler service follows the requester's QoS, so the tail takes no CPU from the draws' own compiles and runs on the efficiency cores, and advances much slower on a loaded device); with `DM_PSO_TAIL_THREADS=1` that is the tail of engine-patches/0412 and 0415 (engine-patches/0545)
++DM_PSO_TAIL_THREADS	switch	`=<1..8>`: the workers of the prewarm tail (the part of the lists after `DM_PSO_PREPARE_PERCENT`'s head), default 2, all taking the next task of the same list; one worker is the serial tail of engine-patches/0412; the tail's position kept for the next start (`pso_tail.tsv`) is held back by any task taken and not finished; the tail's log lines give the workers, the QoS, Metal's `maximumConcurrentCompilationTaskCount` and the time per kind of task (engine-patches/0545)
+ DM_PSO_USER	path	The per-device list of shaders and pipelines built on the spot (default: `pso_user.tsv` in the parent of `DM_SAVE`)
+ DM_PSO_WAITLOG	diagnostic	`=1` logs each draw that waited more than 20 ms for its pipeline, with its shader pair and why no stand-in served it
+ DM_QOS_EDGES	switch	`=e1,e2`: the Switch priority edges of `DM_QOS_MAP` (default `44,59`)
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -599,6 +599,13 @@
+ check_t_pso_tail_resume: t_pso_tail_resume
+ 	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_tail_resume
+ 	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_tail_resume
++# DM_PSO_TAIL_THREADS / DM_PSO_TAIL_QOS / DM_PSO_SEEN_FIRST (engine-patches/0545): the prewarm tail on several workers at a chosen QoS, and the seed with shader_seen.tsv first
++t_pso_tail_workers: t_pso_tail_workers.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_tail_workers.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_pso_tail_workers
++check_t_pso_tail_workers: t_pso_tail_workers
++	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_tail_workers
++	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_tail_workers
+ # dm/host/dm_envflag.h (engine-patches/0415, review L7): one reading of on / off switches, no GPU
+ t_env_flag: t_env_flag.c ../../host/dm_envflag.h
+ 	clang -O1 -Wall -Wextra -Werror -o $@ t_env_flag.c
+--- a/dm/gfx/tests/t_pso_head.m
++++ b/dm/gfx/tests/t_pso_head.m
+@@ -191,6 +191,7 @@
+     alarm(240);   // a hang fails the run rather than the suite
+     setvbuf(stdout, NULL, _IOLBF, 0);
+     setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_NVN_PREDICT", "0", 1); setenv("DM_PSO_PREPARE", "1", 1);
++    setenv("DM_PSO_TAIL_THREADS", "1", 1); setenv("DM_PSO_TAIL_QOS", "utility", 1);   // engine-patches/0545: the tail of 0412 / 0415, one worker at utility QoS (t_pso_tail_workers checks the others)
+     unsetenv("DM_NVN_HILITE"); unsetenv("DM_NVN_MAGSCAN"); unsetenv("DM_PSO_RECORD"); unsetenv("DM_PSO_USER"); unsetenv("DM_SAVE"); unsetenv("DM_PSO_PREBUILD"); unsetenv("DM_PSO_HYBRID");
+     char tmpl[1024]; snprintf(tmpl, sizeof tmpl, "%s/t_pso_head.XXXXXX", NSTemporaryDirectory().fileSystemRepresentation);
+     if (!mkdtemp(tmpl)) { perror("mkdtemp"); return 1; }
+--- a/dm/gfx/tests/t_pso_tail_resume.m
++++ b/dm/gfx/tests/t_pso_tail_resume.m
+@@ -113,6 +113,7 @@
+ int main(void) { @autoreleasepool {
+     alarm(240); setvbuf(stdout, NULL, _IOLBF, 0);
+     setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_NVN_PREDICT", "0", 1); setenv("DM_PSO_PREPARE", "1", 1); setenv("DM_PSO_BINARY_ARCHIVE", "0", 1);
++    setenv("DM_PSO_TAIL_THREADS", "1", 1); setenv("DM_PSO_TAIL_QOS", "utility", 1);   // engine-patches/0545: the tail of 0412 / 0415, one worker at utility QoS (t_pso_tail_workers checks the others)
+     unsetenv("DM_PSO_RECORD"); unsetenv("DM_SAVE"); unsetenv("DM_PSO_PREBUILD"); unsetenv("DM_PSO_HYBRID"); unsetenv("DM_PSO_MANIFEST"); unsetenv("DM_PSO_USER_FIRST");
+     unsetenv("DM_PSO_TAIL_RESUME"); unsetenv("DM_PSO_TAIL_HOT"); unsetenv("DM_PSO_PREPARE_TAIL");
+     char tmpl[1024]; snprintf(tmpl, sizeof tmpl, "%s/t_pso_tail_resume.XXXXXX", NSTemporaryDirectory().fileSystemRepresentation);
+--- a/dm/gfx/tests/t_pso_user_first.m
++++ b/dm/gfx/tests/t_pso_user_first.m
+@@ -121,6 +121,7 @@
+     if (argc == 3 && !strcmp(argv[1], "--writer")) return child_writer(argv[2]);
+     alarm(240); setvbuf(stdout, NULL, _IOLBF, 0);
+     setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_NVN_PREDICT", "0", 1); setenv("DM_PSO_PREPARE", "1", 1);
++    setenv("DM_PSO_TAIL_THREADS", "1", 1); setenv("DM_PSO_TAIL_QOS", "utility", 1);   // engine-patches/0545: the tail of 0412 / 0415, one worker at utility QoS (t_pso_tail_workers checks the others)
+     unsetenv("DM_PSO_RECORD"); unsetenv("DM_SAVE"); unsetenv("DM_PSO_PREBUILD"); unsetenv("DM_PSO_HYBRID"); unsetenv("DM_PSO_MANIFEST"); unsetenv("DM_PSO_USER_FIRST");
+     unsetenv("DM_PSO_PREPARE_PERCENT"); unsetenv("DM_PSO_PREPARE_TAIL");
+     setenv("DM_PSO_TAIL_RESUME", "0", 1); setenv("DM_PSO_TAIL_HOT", "1", 1);   // engine-patches/0415: this test is 0413's; the tail's position file and heat wait are t_pso_tail_resume's
+--- /dev/null
++++ b/dm/gfx/tests/t_pso_tail_workers.m
+@@ -0,0 +1,306 @@
++// engine-patches/0545: the prewarm tail on several workers at a chosen QoS (DM_PSO_TAIL_THREADS, DM_PSO_TAIL_QOS), and the seed list with shader_seen.tsv first (DM_PSO_SEEN_FIRST).
++// On this Mac's GPU with t_pso_tail_resume's kind of synthetic libraries, named as the game's are (<16 hex>_b, the shader map keyed by the 16 hex): a seed list of 40 tasks beside
++// the shader map, DM_PSO_PREPARE_PERCENT=25. What it shows:
++//  - 3 workers at background QoS: every task of the tail built once (each library loaded once, each pipeline once), loads side by side (never more than 3), every tail load at background
++//    QoS, the sweep allowed and the dictionary released at the end, the position kept is the seed's end; the head is what it was (10 tasks, user-initiated QoS);
++//  - a stop while one of 3 workers is held inside a task and the others went past it: the position kept is that task's line (a task taken and not finished is never left out), and the
++//    next start builds every seed task the stopped one did not: nothing lost;
++//  - values that are not understood are said and the default used (one worker, utility QoS, the exact 0412 / 0415 log line);
++//  - shader_seen.tsv beside the shader map: the head is the seed tasks whose shaders it names, then the shader it names that no list holds, the seed's order kept among them; the rest
++//    follows; DM_PSO_SEEN_FIRST=0 gives the seed's own order; the tail's position belongs to the order (a position kept in one order is not used in the other);
++//  - at thermal state serious every worker leaves the seed's rows waiting and this device's rows (pso_user.tsv) are built.
++#include "../nvn/nvn_mtl.m"
++#include <fcntl.h>
++#include <unistd.h>
++
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++
++static int checks, failed;
++#define EXPECT(name, want, got) do { long long w_ = (long long)(want), g_ = (long long)(got); checks++; \
++    if (w_ != g_) { printf("FAIL %s: expected %lld, got %lld (line %d)\n", name, w_, g_, __LINE__); failed++; } } while (0)
++#define EXPECT_TRUE(name, cond) EXPECT(name, 1, (cond) ? 1 : 0)
++#define EXPECT_LOG(name, log, needle) do { checks++; if ([(log) rangeOfString:@needle].location == NSNotFound) { printf("FAIL %s: the log has no \"%s\"\n--- log\n%s\n---\n", name, needle, [(log) UTF8String]); failed++; } } while (0)
++#define EXPECT_NOLOG(name, log, needle) do { checks++; if ([(log) rangeOfString:@needle].location != NSNotFound) { printf("FAIL %s: the log has \"%s\"\n", name, needle); failed++; } } while (0)
++
++enum { NT = 40, EXTRA = 99 };   // tasks 0..39 in the seed; library EXTRA is in the shader map and in no list
++static NSString *g_dir, *g_seed, *g_user, *g_state, *g_seen;
++static int g_logfd; static off_t g_logmark;
++static NSString *log_since(void) {
++    off_t end = lseek(g_logfd, 0, SEEK_END); NSString *s = @"";
++    if (end > g_logmark) {
++        NSMutableData *d = [NSMutableData dataWithLength:(NSUInteger)(end - g_logmark)]; ssize_t n = pread(g_logfd, d.mutableBytes, d.length, g_logmark);
++        if (n > 0) s = [[NSString alloc] initWithBytes:d.bytes length:(NSUInteger)n encoding:NSUTF8StringEncoding] ?: @"";
++    }
++    g_logmark = end; return s;
++}
++static void show(const char *what, NSString *log) {
++    printf("-- %s\n", what);
++    for (NSString *l in [log componentsSeparatedByString:@"\n"])
++        if ([l containsString:@"prewarm tail"] || [l containsString:@"pipeline prewarm done"] || [l containsString:@"shader_seen"] || [l containsString:@"DM_PSO_TAIL"])
++            printf("   %s\n", [l stringByReplacingOccurrencesOfString:@"[dm] [nvn-mtl] " withString:@""].UTF8String);
++}
++// the device the libraries load through: counts them, can hold the N-th until released, slows each (so that workers overlap), records each load's QoS and how many of the TAIL's
++// loads run at once (a load not at user-initiated QoS: the head's workers are at user-initiated, the tail's at utility or background)
++@interface TwGate : NSObject {
++@public id<MTLDevice> device; dispatch_semaphore_t entered, release; _Atomic unsigned calls, inflight, max_inflight; unsigned block_at; useconds_t delay_us;
++    _Atomic int qos_of[256];
++}
++@end
++@implementation TwGate
++- (id)forwardingTargetForSelector:(SEL)selector { return device; }
++- (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
++    int tail = qos_class_self() != QOS_CLASS_USER_INITIATED;
++    unsigned n = atomic_fetch_add(&calls, 1) + 1, in = tail ? atomic_fetch_add(&inflight, 1) + 1 : 0;
++    for (unsigned m = atomic_load(&max_inflight); tail && in > m && !atomic_compare_exchange_weak(&max_inflight, &m, in);) {}
++    if (n < 256) atomic_store(&qos_of[n], (int)qos_class_self());
++    if (block_at && n == block_at) { dispatch_semaphore_signal(entered); dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER); }
++    if (delay_us) usleep(delay_us);
++    id<MTLLibrary> lib = [device newLibraryWithData:data error:error];
++    if (tail) atomic_fetch_sub(&inflight, 1);
++    return lib;
++}
++@end
++static TwGate *g_gate;
++static NSString *key16(int t) { return [NSString stringWithFormat:@"%016x", 0xa0000000u + (unsigned)t]; }   // a task's (vertex) shader key
++static NSString *key16f(int t) { return [NSString stringWithFormat:@"%016x", 0xb0000000u + (unsigned)t]; }  // a pair's pixel shader key
++static int build_fixtures(NSString *dir) {
++    NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
++        "vertex float4 vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); return float4(uv * 2 - 1, 0, 1); }\n"
++        "fragment float4 fs() { return float4(0.5, 0.25, 1, 0.5); }\n";
++    NSString *metal = [dir stringByAppendingPathComponent:@"fixture.metal"], *library = [dir stringByAppendingPathComponent:@"fixture.metallib"];
++    if (![source writeToFile:metal atomically:YES encoding:NSUTF8StringEncoding error:nil]) return 0;
++    NSTask *compiler = [NSTask new]; compiler.executableURL = [NSURL fileURLWithPath:@"/usr/bin/xcrun"];
++    compiler.arguments = @[@"-sdk", @"macosx", @"metal", metal, @"-o", library];
++    NSError *error = nil;
++    if (![compiler launchAndReturnError:&error]) { printf("fixture compiler: %s\n", error.localizedDescription.UTF8String); return 0; }
++    [compiler waitUntilExit]; if (compiler.terminationStatus) return 0;
++    NSFileManager *fm = NSFileManager.defaultManager; NSMutableDictionary *map = [NSMutableDictionary dictionary];
++    NSMutableArray<NSArray *> *libs = [NSMutableArray array];
++    for (int t = 0; t < NT; t++) {
++        if (t % 4 == 0) [libs addObject:@[key16(t), @"vs", @"vertex"]];
++        else { [libs addObject:@[key16(t), @"vs", @"vertex"]]; [libs addObject:@[key16f(t), @"fs", @"pixel"]]; }
++    }
++    [libs addObject:@[key16(EXTRA), @"vs", @"vertex"]];
++    for (NSArray *l in libs) {
++        NSString *name = [l[0] stringByAppendingString:@"_b"];
++        NSDictionary *reflection = @{@"chain": @DMSH_CHAIN, @"route": @"B", @"entry": l[1], @"entry_z": l[1], @"bindings": @[], @"vertex_inputs": @[]};
++        NSData *json = [NSJSONSerialization dataWithJSONObject:reflection options:0 error:nil];
++        if (![json writeToFile:[dir stringByAppendingPathComponent:[name stringByAppendingString:@".json"]] atomically:YES]) return 0;
++        if (![fm copyItemAtPath:library toPath:[dir stringByAppendingPathComponent:[name stringByAppendingString:@".metallib"]] error:nil]) return 0;
++        map[l[0]] = l[2];
++    }
++    g_msl_dir = dir; g_shmap = map;
++    return 1;
++}
++static NSString *rrow(NSString *vkey, NSString *fkey, unsigned chmask) {
++    NvShader *vs = [NvShader new], *fs = [NvShader new];
++    strcpy(vs->key, vkey.UTF8String); strcpy(fs->key, fkey.UTF8String); fs->stage = 1;
++    pso_key key = {0}; key.cfmt[0] = MTLPixelFormatRGBA8Unorm; key.samples = 1; key.chmask = chmask;
++    pso_skey sk; char hex[sizeof sk * 2 + 1]; pso_skey_from(&key, vs, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex);
++    return [NSString stringWithFormat:@"R\t%s\n", hex];
++}
++static NSString *task_rows(int t) {
++    if (t % 4 == 0) return [NSString stringWithFormat:@"S\t%@_b\t0\n", key16(t)];
++    NSString *v = [key16(t) stringByAppendingString:@"_b"], *f = [key16f(t) stringByAppendingString:@"_b"];
++    return [rrow(v, f, 15) stringByAppendingString:rrow(v, f, 7)];
++}
++static long first_line(int t) { long l = 1; for (int u = 0; u < t; u++) l += u % 4 ? 2 : 1; return l; }
++static unsigned libs_upto(int t) { unsigned n = 0; for (int u = 0; u < t; u++) n += u % 4 ? 2 : 1; return n; }
++static int task_of_key(NSString *k) { unsigned v = (unsigned)strtoul([k substringToIndex:16].UTF8String, NULL, 16); return v >= 0xb0000000u ? (int)(v - 0xb0000000u) : (int)(v - 0xa0000000u); }
++static int task_of_item(WarmItem *it) { return task_of_key(it->kind == 0 ? it->key : it->vs_key); }
++static void reset_warm(void) {
++    nvn_hm_clear(&g_pso, hm_rel); g_shcache = nil; g_warm_items = [NSMutableArray array]; g_warm_dict = nil; g_warm_loads = nil;
++    g_warm_started = 0; atomic_store(&g_warm_bg, 0); atomic_store(&g_warm_stop, 0); atomic_store(&g_warm_ready, 0); atomic_store(&g_warm_running, 0); atomic_store(&g_warm_done, 0);
++    atomic_store(&g_sweep_warm, 0); atomic_store(&g_sweep_pairs, 0); g_warm_tail_skipped = 0; g_pso_user_first = -1;
++    g_warm_shaders = g_warm_rps = g_warm_mps = g_warm_cps = g_warm_skip_fz = g_warm_skip_stale = 0; g_warm_claim_shaders = g_warm_claim_rps = g_warm_claim_cps = 0;
++}
++static NSArray<WarmItem *> *items_now(void) { os_unfair_lock_lock(&g_warm_lock); NSArray<WarmItem *> *a = [g_warm_items copy]; os_unfair_lock_unlock(&g_warm_lock); return a; }
++static NSSet<NSNumber *> *built(void) { NSMutableSet *s = [NSMutableSet set]; for (WarmItem *it in items_now()) [s addObject:@(task_of_item(it))]; return s; }
++static NSSet<NSNumber *> *tasks_set(int from, int to, NSSet *also) { NSMutableSet *s = [NSMutableSet setWithSet:also ?: [NSSet set]]; for (int t = from; t < to; t++) [s addObject:@(t)]; return s; }
++// every task built exactly once: an S task one item, an R pair two; and nothing else
++static int each_once(NSArray<WarmItem *> *items, NSSet<NSNumber *> *want) {
++    NSMutableDictionary<NSNumber *, NSNumber *> *c = [NSMutableDictionary dictionary];
++    for (WarmItem *it in items) { NSNumber *t = @(task_of_item(it)); c[t] = @(c[t].intValue + 1); }
++    if (![[NSSet setWithArray:c.allKeys] isEqualToSet:want]) return 0;
++    for (NSNumber *t in want) { int exp = t.intValue == EXTRA || t.intValue % 4 == 0 ? 1 : 2; if (c[t].intValue != exp) return 0; }
++    return 1;
++}
++static int wait_idle(double seconds) { uint64_t t0 = bp_now(); while (atomic_load(&g_warm_running)) { if ((bp_now() - t0) > (uint64_t)(seconds * 1e9)) return 0; usleep(2000); } return 1; }
++static long state_next(void) {
++    NSString *t = [NSString stringWithContentsOfFile:g_state encoding:NSUTF8StringEncoding error:nil];
++    for (NSString *l in [t componentsSeparatedByString:@"\n"]) if ([l hasPrefix:@"next\t"]) return [[l substringFromIndex:5] longLongValue];
++    return -1;
++}
++static void set_env(const char *k, const char *v) { if (v) setenv(k, v, 1); else unsetenv(k); }
++static NSString *start(const char *threads, const char *qos, unsigned block_at, useconds_t delay) {   // warm_start with PERCENT=25; the gate holds library load block_at (0: none)
++    reset_warm(); (void)log_since();
++    g_gate->entered = dispatch_semaphore_create(0); g_gate->release = dispatch_semaphore_create(0); g_gate->block_at = block_at; g_gate->delay_us = delay;
++    atomic_store(&g_gate->calls, 0); atomic_store(&g_gate->inflight, 0); atomic_store(&g_gate->max_inflight, 0);
++    for (int i = 0; i < 256; i++) atomic_store(&g_gate->qos_of[i], 0);
++    set_env("DM_PSO_TAIL_THREADS", threads); set_env("DM_PSO_TAIL_QOS", qos);
++    setenv("DM_PSO_PREPARE_PERCENT", "25", 1); warm_start(); unsetenv("DM_PSO_PREPARE_PERCENT");
++    set_env("DM_PSO_TAIL_THREADS", NULL); set_env("DM_PSO_TAIL_QOS", NULL);
++    return log_since();
++}
++static _Atomic int th_value; static int th_hook(void) { return atomic_load(&th_value); }   // read by the tail workers while main sets it (ThreadSanitizer)
++
++int main(void) { @autoreleasepool {
++    alarm(300); setvbuf(stdout, NULL, _IOLBF, 0);
++    setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_NVN_PREDICT", "0", 1); setenv("DM_PSO_PREPARE", "1", 1); setenv("DM_PSO_BINARY_ARCHIVE", "0", 1);
++    unsetenv("DM_PSO_RECORD"); unsetenv("DM_SAVE"); unsetenv("DM_PSO_PREBUILD"); unsetenv("DM_PSO_HYBRID"); unsetenv("DM_PSO_MANIFEST"); unsetenv("DM_PSO_USER_FIRST");
++    unsetenv("DM_PSO_TAIL_RESUME"); unsetenv("DM_PSO_TAIL_HOT"); unsetenv("DM_PSO_PREPARE_TAIL"); unsetenv("DM_PSO_SEEN_FIRST"); unsetenv("DM_PSO_TAIL_THREADS"); unsetenv("DM_PSO_TAIL_QOS");
++    char tmpl[1024]; snprintf(tmpl, sizeof tmpl, "%s/t_pso_tail_workers.XXXXXX", NSTemporaryDirectory().fileSystemRepresentation);
++    if (!mkdtemp(tmpl)) { perror("mkdtemp"); return 1; }
++    g_dir = @(tmpl); NSFileManager *fm = NSFileManager.defaultManager;
++    g_logfd = open([g_dir stringByAppendingPathComponent:@"engine.log"].fileSystemRepresentation, O_RDWR | O_CREAT | O_TRUNC, 0600);
++    if (g_logfd < 0 || dup2(g_logfd, 2) < 0) { perror("log"); return 1; }
++    g_seed = [g_dir stringByAppendingPathComponent:@"pso_manifest.tsv"]; g_user = [g_dir stringByAppendingPathComponent:@"pso_user.tsv"];
++    g_state = [g_dir stringByAppendingPathComponent:@"pso_tail.tsv"]; g_seen = [g_dir stringByAppendingPathComponent:@"shader_seen.tsv"];
++    setenv("DM_PSO_USER", g_user.UTF8String, 1);
++    mtl_init();
++    if (!build_fixtures(g_dir)) { printf("failed to make the synthetic shader libraries\n"); [fm removeItemAtPath:g_dir error:nil]; return 1; }
++    g_shmap_path = [g_dir stringByAppendingPathComponent:@"shader_map.tsv"];   // the seed, pso_tail.tsv's identity and shader_seen.tsv are found beside it
++    NSMutableString *seed = [NSMutableString string]; for (int t = 0; t < NT; t++) [seed appendString:task_rows(t)];
++    [seed writeToFile:g_seed atomically:YES encoding:NSUTF8StringEncoding error:nil];
++    pso4_init();
++    g_gate = [TwGate new]; g_gate->device = g_dev; g_dev = (id<MTLDevice>)g_gate;
++    g_warm_tail_poll_ms = 20; g_warm_thermal = th_hook;
++    NSSet *all = tasks_set(0, NT, nil), *head = tasks_set(0, 10, nil);
++    const char *mode = g_comp4 ? "Metal 4" : "MTLDevice";
++
++    // ---- 1. three workers at background QoS
++    {
++        [fm removeItemAtPath:g_state error:nil];
++        NSString *log = start("3", "background", 0, 15000);
++        EXPECT("3 workers: the tail finishes", 1, wait_idle(60)); log = [log stringByAppendingString:log_since()]; show("DM_PSO_TAIL_THREADS=3 DM_PSO_TAIL_QOS=background", log);
++        EXPECT_LOG("3 workers: the start line", log, "pipeline prewarm tail: started in the background, 30 tasks (53 lines), 3 workers at background QoS");
++        EXPECT_LOG("3 workers: the switches line", log, "3 workers at background QoS (DM_PSO_TAIL_THREADS, DM_PSO_TAIL_QOS: engine-patches/0545); Metal compiles side by side: ");
++        EXPECT_LOG("3 workers: time per task", log, "pipeline prewarm tail: time per task, summed over its 3 workers: S ");
++        EXPECT_TRUE("3 workers: every task built exactly once", each_once(items_now(), all));
++        EXPECT("3 workers: every library loaded once", libs_upto(NT), atomic_load(&g_gate->calls));
++        unsigned mx = atomic_load(&g_gate->max_inflight);
++        EXPECT_TRUE("3 workers: loads ran side by side", mx >= 2); EXPECT_TRUE("3 workers: never more than 3 at once", mx <= 3);
++        int bg = 1, ui = 1; for (unsigned i = 1; i <= libs_upto(10); i++) if (atomic_load(&g_gate->qos_of[i]) != QOS_CLASS_USER_INITIATED) ui = 0;
++        for (unsigned i = libs_upto(10) + 1; i <= libs_upto(NT); i++) if (atomic_load(&g_gate->qos_of[i]) != QOS_CLASS_BACKGROUND) bg = 0;
++        EXPECT_TRUE("3 workers: the head's loads at user-initiated QoS", ui); EXPECT_TRUE("3 workers: every tail load at background QoS", bg);
++        EXPECT("3 workers: the sweep allowed at the end", 1, atomic_load(&g_sweep_warm)); EXPECT("3 workers: dictionary released", 0, g_warm_dict != nil);
++        EXPECT("3 workers: the position is the seed's end", first_line(NT - 1) + 1, state_next());
++        EXPECT_LOG("3 workers: the prewarm's end line", log, "pipeline prewarm done: shaders 10 / render pipelines 60");
++    }
++    // ---- 2. a stop while one of three workers is held inside task 21 (its first library): the position stays at task 21, the next start builds what is left
++    {
++        [fm removeItemAtPath:g_state error:nil];
++        NSString *log = start("3", "utility", libs_upto(21) + 1, 15000);
++        EXPECT("stop: a worker reached task 21", 0, dispatch_semaphore_wait(g_gate->entered, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)));
++        uint64_t t0 = bp_now(); while (atomic_load(&g_gate->calls) < libs_upto(25) && bp_now() - t0 < 10000000000ull) usleep(2000);   // the other two went past it
++        atomic_store(&g_warm_stop, 1); dispatch_semaphore_signal(g_gate->release);
++        EXPECT("stop: the tail ends", 1, wait_idle(30)); log = [log stringByAppendingString:log_since()]; show("3 workers, stopped while one is held in task 21", log);
++        NSSet *b1 = built();
++        long pos = state_next();
++        int held_out = 0, past = 0;   // a task before the position that was not built (that would be left out for good), and tasks built past it (the other workers)
++        for (int t = 10; t < NT; t++) { if (first_line(t) < pos && ![b1 containsObject:@(t)]) held_out++; if (first_line(t) >= pos && [b1 containsObject:@(t)]) past++; }
++        EXPECT_TRUE("stop: a position was kept, past the head", pos >= first_line(10));
++        EXPECT("stop: every seed task before the position was built (a task taken and not finished holds it back)", 0, held_out);
++        EXPECT_TRUE("stop: the other workers built tasks past it", past > 0);
++        EXPECT_TRUE("stop: the held task is not built", b1.count < NT);
++        atomic_store(&g_warm_stop, 0);
++        log = start("3", "utility", 0, 0); EXPECT("stop: the next start's tail finishes", 1, wait_idle(60)); log = [log stringByAppendingString:log_since()]; show("  ... the next start", log);
++        NSMutableSet *u = [NSMutableSet setWithSet:b1]; [u unionSet:built()];
++        EXPECT_TRUE("stop: nothing lost over the two starts", [u isEqualToSet:all]);
++        EXPECT("stop: the position is the seed's end", first_line(NT - 1) + 1, state_next());
++    }
++    // ---- 3. values that are not understood: one worker, utility QoS, the 0412 line
++    {
++        [fm removeItemAtPath:g_state error:nil];
++        const char *bad[][2] = {{"abc", "fast"}, {"0", "user-initiated"}, {"9", ""}, {"2.5", "BACKGROUND "}};
++        for (int i = 0; i < 4; i++) {
++            [fm removeItemAtPath:g_state error:nil];
++            NSString *log = start(bad[i][0], bad[i][1], 0, 0); EXPECT("bad values: the tail finishes", 1, wait_idle(60)); log = [log stringByAppendingString:log_since()];
++            char nm[96]; snprintf(nm, sizeof nm, "bad DM_PSO_TAIL_THREADS=%s", bad[i][0]);
++            EXPECT_LOG(nm, log, "is not a whole number from 1 to 8: 2 worker(s)");
++            if (i < 2) { EXPECT_LOG("bad DM_PSO_TAIL_QOS: said", log, "is not utility or background: background"); EXPECT_LOG("bad: the default tail", log, "30 tasks (53 lines), 2 workers at background QoS"); }
++            if (i == 2) EXPECT_NOLOG("an empty DM_PSO_TAIL_QOS is the default, not a bad value", log, "is not utility or background");
++            if (i == 3) EXPECT_LOG("BACKGROUND (any case, blanks) is understood", log, "2 workers at background QoS");
++            EXPECT_TRUE("bad values: every task once", each_once(items_now(), all));
++        }
++        // unset: the default, two workers at background QoS
++        [fm removeItemAtPath:g_state error:nil];
++        NSString *log = start(NULL, NULL, 0, 15000); EXPECT("default: the tail finishes", 1, wait_idle(60)); log = [log stringByAppendingString:log_since()];
++        EXPECT_LOG("default: two workers at background QoS", log, "pipeline prewarm tail: started in the background, 30 tasks (53 lines), 2 workers at background QoS");
++        EXPECT_TRUE("default: at most two loads at once", atomic_load(&g_gate->max_inflight) <= 2);
++        int bq = 1; for (unsigned i = libs_upto(10) + 1; i <= libs_upto(NT); i++) if (atomic_load(&g_gate->qos_of[i]) != QOS_CLASS_BACKGROUND) bq = 0;
++        EXPECT_TRUE("default: every tail load at background QoS", bq);
++        EXPECT_TRUE("default: every task once", each_once(items_now(), all));
++        // DM_PSO_TAIL_THREADS=1 DM_PSO_TAIL_QOS=utility: 0415's tail exactly (its log line, one load at a time, utility)
++        [fm removeItemAtPath:g_state error:nil];
++        log = start("1", "utility", 0, 15000); EXPECT("1 utility: the tail finishes", 1, wait_idle(60)); log = [log stringByAppendingString:log_since()];
++        EXPECT_LOG("1 utility: the 0412 line", log, "pipeline prewarm tail: started in the background, 30 tasks (53 lines), one worker at utility QoS");
++        EXPECT("1 utility: never two loads at once", 1, atomic_load(&g_gate->max_inflight));
++        int ut = 1; for (unsigned i = libs_upto(10) + 1; i <= libs_upto(NT); i++) if (atomic_load(&g_gate->qos_of[i]) != QOS_CLASS_UTILITY) ut = 0;
++        EXPECT_TRUE("1 utility: every tail load at utility QoS", ut);
++    }
++    // ---- 4. shader_seen.tsv first: it names tasks 30..39 (both shaders of each pair) and EXTRA, which no list holds
++    {
++        [fm removeItemAtPath:g_state error:nil];
++        NSMutableString *seen = [NSMutableString stringWithString:@"# the shaders the playtests asked for\n"];
++        for (int t = 30; t < NT; t++) { [seen appendFormat:@"%@\tvertex\n", key16(t)]; if (t % 4) [seen appendFormat:@"%@\tpixel\n", key16f(t)]; }
++        [seen appendFormat:@"%@\tvertex\n", key16(EXTRA)]; [seen appendString:@"not-a-key\n"];
++        [seen writeToFile:g_seen atomically:YES encoding:NSUTF8StringEncoding error:nil];
++        NSString *log = start("1", "utility", libs_upto(NT) - libs_upto(30) + 1 + 1, 0);   // held at the tail's first library: tasks 30..39 and EXTRA's load are the head (11 of 41 tasks)
++        EXPECT("seen: the tail reached its first library", 0, dispatch_semaphore_wait(g_gate->entered, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)));
++        log = [log stringByAppendingString:log_since()]; show("shader_seen.tsv first", log);
++        EXPECT_LOG("seen: said", log, "pipeline prewarm: shader_seen.tsv first (engine-patches/0545): 10 of the seed's 40 tasks have every shader among its 19 and go first, then 1 of its shaders no list names, then the seed's other 30 tasks");
++        EXPECT_LOG("seen: the head is 11 of 41 tasks", log, "(the first 11 of 41 tasks) before the first frame");
++        EXPECT_TRUE("seen: the head built tasks 30..39 and EXTRA", [built() isEqualToSet:tasks_set(30, NT, [NSSet setWithObject:@(EXTRA)])]);
++        dispatch_semaphore_signal(g_gate->release);
++        EXPECT("seen: the tail finishes", 1, wait_idle(60)); log = log_since();
++        EXPECT_TRUE("seen: then every task once, EXTRA too", each_once(items_now(), tasks_set(0, NT, [NSSet setWithObject:@(EXTRA)])));
++        NSArray<WarmItem *> *it = items_now(); int asc = 1, last = -1;
++        for (NSUInteger i = 0; i < it.count; i++) { int t = task_of_item(it[i]); if (t == EXTRA || t >= 30) continue; if (t < last) asc = 0; last = t; }
++        EXPECT_TRUE("seen: the rest in the seed's order", asc);
++        EXPECT("seen: the position is the rank after the last (41 tasks)", 42, state_next());
++        // DM_PSO_SEEN_FIRST=0: the seed's order, and the position of the other order is not used
++        setenv("DM_PSO_SEEN_FIRST", "0", 1);
++        log = start("1", "utility", libs_upto(10) + 1, 0);
++        EXPECT("seen=0: the tail reached its first library", 0, dispatch_semaphore_wait(g_gate->entered, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)));
++        log = [log stringByAppendingString:log_since()];
++        EXPECT_NOLOG("seen=0: no reorder", log, "shader_seen.tsv first");
++        EXPECT_NOLOG("seen=0: the other order's position is not used", log, "earlier sessions walked");
++        EXPECT_TRUE("seen=0: the head is tasks 0..9", [built() isEqualToSet:head]);
++        dispatch_semaphore_signal(g_gate->release); EXPECT("seen=0: the tail finishes", 1, wait_idle(60)); (void)log_since();
++        unsetenv("DM_PSO_SEEN_FIRST");
++        // back on: the position of the seed's order is not used either
++        log = start(NULL, NULL, 0, 0); EXPECT("seen again: finishes", 1, wait_idle(60)); log = [log stringByAppendingString:log_since()];
++        EXPECT_NOLOG("seen again: the seed order's position is not used", log, "earlier sessions walked");
++        EXPECT_TRUE("seen again: every task", each_once(items_now(), tasks_set(0, NT, [NSSet setWithObject:@(EXTRA)])));
++        // and the start after uses its own: only the head
++        log = start(NULL, NULL, 0, 0); EXPECT("seen resume: finishes", 1, wait_idle(60)); log = [log stringByAppendingString:log_since()];
++        EXPECT_LOG("seen resume: its own position", log, "earlier sessions walked the seed list to its line 42 (pso_tail.tsv): 30 of the tail's 30 seed tasks are left out");
++        [fm removeItemAtPath:g_seen error:nil];
++    }
++    // ---- 5. hot, three workers: this device's rows (pso_user.tsv names tasks 25..39) are built, the seed's wait
++    {
++        [fm removeItemAtPath:g_state error:nil];
++        NSMutableString *user = [NSMutableString string]; for (int t = 25; t < NT; t++) [user appendString:task_rows(t)];
++        [user writeToFile:g_user atomically:YES encoding:NSUTF8StringEncoding error:nil];
++        atomic_store(&th_value, 2);
++        NSString *log = start("3", "background", 0, 0);
++        uint64_t t0 = bp_now(); while (built().count < 15 && bp_now() - t0 < 20000000000ull) usleep(5000);
++        usleep(300000); log = [log stringByAppendingString:log_since()]; show("hot, 3 workers", log);
++        EXPECT_TRUE("hot: this device's rows only", [built() isEqualToSet:tasks_set(25, NT, nil)]);
++        EXPECT("hot: no seed library loaded", libs_upto(NT) - libs_upto(25), atomic_load(&g_gate->calls));
++        EXPECT_LOG("hot: said once", log, "the device is hot (thermal state 2): the seed list's rows wait");
++        atomic_store(&th_value, 0);
++        EXPECT("hot: finishes once cool", 1, wait_idle(60)); (void)log_since();
++        EXPECT_TRUE("hot: then everything, once", each_once(items_now(), all));
++        [fm removeItemAtPath:g_user error:nil];
++    }
++    g_dev = g_gate->device; g_warm_thermal = NULL;
++    [fm removeItemAtPath:g_dir error:nil];
++    printf("t_pso_tail_workers: %d checks, %d failed; %s\n", checks, failed, mode);
++    return failed != 0;
++} }

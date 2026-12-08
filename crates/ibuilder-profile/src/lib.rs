@@ -11,6 +11,7 @@
 //! | `dm/tools/romfs.py` + `romfs_files` (manifest / DMROMFS1 image / folder) | [`romfs`] |
 //! | `dm/games/game.py` (`Game`, `header_one`, the `profile` subcommand) | [`game`] |
 //! | `gameapp/compare_profile.py` | [`compare`] |
+//! | (new) the profile of a game the app does not bundle, from the engine's repository | [`upstream`] |
 //!
 //! `#![forbid(unsafe_code)]`, no process is started, the NSO modules are processed one at a time and in parallel
 //! (rayon) and dropped as soon as their facts are extracted.
@@ -25,9 +26,11 @@ pub mod guess;
 pub mod nacp;
 pub mod nso;
 pub mod pyutil;
+pub mod refresh;
 pub mod romfs;
 pub mod search;
 pub mod syms;
+pub mod upstream;
 
 pub use error::Error;
 pub use facts::{Facts, facts_of};

@@ -16,10 +16,10 @@ use crate::ctl::{CTL_MAGIC, St, check, glslc_stage};
 use crate::error::{Failure, Res};
 use crate::red;
 use crate::scan::{FileRef, finish, scan_blob};
-use crate::scan_types::{Ctx, FileResult, Shader};
+use crate::scan_types::{Ctx, FileResult, Pair, PairKind, Shader};
 use crate::source::Source;
 use crate::unity::Trees;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub const MAGIC: &[u8; 4] = b"MDB1";
 
@@ -450,6 +450,23 @@ impl MvglJob {
     }
 }
 
+/// `mvgl_stem(name)`: Media.Vision MVGL paired shader stem: `<stem>_vp.shad` -> `(stem, Vs)`, `<stem>_fp.shad` -> `(stem, Ps)`.
+pub fn mvgl_stem(name: &str) -> Option<(&str, St)> {
+    let low = name.to_ascii_lowercase();
+    if low.ends_with("_vp.shad") || low.ends_with("_fp.shad") {
+        let stem = &name[..name.len() - 8];
+        if !stem.is_empty() && !stem.ends_with('\\') && !stem.ends_with('/') {
+            let st = if low.ends_with("_vp.shad") {
+                St::Vs
+            } else {
+                St::Ps
+            };
+            return Some((stem, st));
+        }
+    }
+    None
+}
+
 /// `mvgl_jobs(starting(MDB1))`: the jobs and the `(root, rel)` of every archive they take (an archive that cannot be read is taken too: its job is its red line)
 pub fn plan(
     files: &[FileRef],
@@ -487,10 +504,18 @@ pub fn plan(
     let total: u64 = found.iter().flat_map(|x| x.2.iter()).map(|e| e.2).sum();
     let step = (total / PARTS).max(1);
     for (f, wide, es) in found {
-        let (mut batch, mut size) = (Vec::new(), 0u64);
+        let mut groups: BTreeMap<(String, u8), Vec<ShadEntry>> = BTreeMap::new();
         for e in es {
-            size += e.2;
-            batch.push(e);
+            let gkey = match mvgl_stem(&e.0) {
+                Some((stem, _)) => (stem.to_string(), 0u8),
+                None => (e.0.clone(), 1u8),
+            };
+            groups.entry(gkey).or_default().push(e);
+        }
+        let (mut batch, mut size) = (Vec::new(), 0u64);
+        for (_, group_entries) in groups {
+            size += group_entries.iter().map(|e| e.2).sum::<u64>();
+            batch.extend(group_entries);
             if size >= step {
                 jobs.push(MvglJob {
                     file: f.clone(),
@@ -523,15 +548,40 @@ fn run(cx: &Ctx<'_>, job: &MvglJob) -> Res<FileResult> {
         .open()
         .map_err(|e| Failure::Red(format!("OSError: {e}")))?;
     let mut out = Vec::new();
+    let mut stems: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
     for (nm, off, n, cn) in &job.entries {
         let d = match read_entry(&src, *off, *n, *cn, job.wide) {
             Ok(d) => d,
             Err(DobozError::Value(e)) => red!("/{}/{nm}: {e}", f.rel),
             Err(DobozError::Index) => red!("IndexError: index out of range"),
         };
+        let before = out.len();
         scan_blob(cx, &d, &format!("/{}/{nm}", f.rel), &mut out, 0, None)?;
+        if let Some((stem, want_st)) = mvgl_stem(nm) {
+            let added = &out[before..];
+            if added.len() == 1
+                && added[0].st == want_st
+                && added[0].label.contains("#NXSH@")
+            {
+                let k = cx.skey(&added[0].ctl, &added[0].code)?;
+                let entry = stems.entry(stem.to_string()).or_default();
+                if want_st == St::Vs {
+                    entry.0.insert(k);
+                } else {
+                    entry.1.insert(k);
+                }
+            }
+        }
     }
-    finish(cx, &f.rel, out, std::iter::empty(), Trees::new())
+    let mut r = finish(cx, &f.rel, out, std::iter::empty(), Trees::new())?;
+    for (vs, ps) in stems.values() {
+        for v in vs {
+            for p in ps {
+                r.pairs.push(Pair::new(v.clone(), p.clone(), PairKind::Var));
+            }
+        }
+    }
+    Ok(r)
 }
 
 /// `scan_file((path, rel, (MDB1, wide, entries)))`: an entry that does not decode ends the job, not the split

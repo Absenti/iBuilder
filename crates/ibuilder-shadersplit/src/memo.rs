@@ -2,10 +2,10 @@
 //!
 //! The Python pickles each job's result under a digest of the job (the function's name and the repr of its arguments); a later run of the same split takes it from there. A file is
 //! written whole (tmp, then rename), so a kill leaves a job done or not done, never half. The caller owns what the folder is valid for (same game files, DLC, split version).
-//! The format here is this crate's own (`SSMEMO01`): the same results, not Python pickles; a folder left by the Python app is not read (`pipeline`: the signature includes the split version).
+//! The format here is this crate's own (`SSMEMO02`): the same results, not Python pickles; a folder left by the Python app is not read (`pipeline`: the signature includes the split version).
 
 use crate::ctl::St;
-use crate::scan_types::{Extra, FileResult, Pair, Shader};
+use crate::scan_types::{Extra, FileResult, Pair, PairKind, Shader};
 use crate::unity::{Node, Trees};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const MAGIC: &[u8; 8] = b"SSMEMO01";
+const MAGIC: &[u8; 8] = b"SSMEMO02"; // 02: pair kinds (geo, mesh, cover) and deferred trees (nxnative 34a7b06)
 
 pub struct JobMemo {
     folder: PathBuf,
@@ -57,7 +57,7 @@ impl JobMemo {
         let p = self.path(key);
         let f = fs::File::open(&p).ok()?;
         let len = f.metadata().ok()?.len();
-        match decode_from(std::io::BufReader::with_capacity(1 << 20, f), len) {
+        match decode_from(std::io::BufReader::with_capacity(64 << 10, f), len) {
             Some(v) => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 Some(v)
@@ -78,7 +78,7 @@ impl JobMemo {
             std::thread::current().id()
         ));
         let r = (|| -> std::io::Result<()> {
-            let mut w = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&tmp)?);
+            let mut w = std::io::BufWriter::with_capacity(64 << 10, fs::File::create(&tmp)?);
             encode_to(&mut w, value)?;
             w.flush()?;
             drop(w);
@@ -144,6 +144,23 @@ impl<T: Write> W<'_, T> {
     }
 }
 
+fn trees<T: Write>(w: &mut W<'_, T>, t: &Trees) {
+    w.u32(t.len() as u32);
+    let mut ks: Vec<_> = t.iter().collect();
+    ks.sort_by_key(|(k, _)| **k);
+    for ((cid, h), root) in ks {
+        w.u32(*cid as u32);
+        w.raw(h);
+        match root {
+            Some(n) => {
+                w.u8(1);
+                node(w, n);
+            }
+            None => w.u8(0),
+        }
+    }
+}
+
 fn node<T: Write>(w: &mut W<'_, T>, n: &Node) {
     w.str(&n.ty);
     w.str(&n.name);
@@ -173,27 +190,30 @@ pub fn encode_to<T: Write>(out: &mut T, rs: &[FileResult]) -> std::io::Result<()
         for p in &r.pairs {
             w.str(&p.a);
             w.str(&p.b);
-            w.u8(p.prog as u8);
+            w.u8(p.kind as u8);
+            if p.kind == PairKind::Mesh {
+                w.str(&p.c);
+            }
         }
         match &r.extra {
             Extra::Trees(t) => {
                 w.u8(0);
-                w.u32(t.len() as u32);
-                let mut ks: Vec<_> = t.iter().collect();
-                ks.sort_by_key(|(k, _)| **k);
-                for ((cid, h), root) in ks {
-                    w.u32(*cid as u32);
-                    w.raw(h);
-                    match root {
-                        Some(n) => {
-                            w.u8(1);
-                            node(&mut w, n);
+                trees(&mut w, t);
+            }
+            Extra::Defer(t, entries) => {
+                w.u8(1);
+                trees(&mut w, t);
+                match entries {
+                    Some(es) => {
+                        w.u8(1);
+                        w.u32(es.len() as u32);
+                        for &e in es {
+                            w.u32(e as u32);
                         }
-                        None => w.u8(0),
                     }
+                    None => w.u8(0),
                 }
             }
-            Extra::Defer => w.u8(1),
             Extra::Unreadable { why, count } => {
                 w.u8(2);
                 w.str(why);
@@ -270,6 +290,22 @@ fn read_node<T: Read>(r: &mut R<T>, depth: usize) -> Option<Node> {
     })
 }
 
+fn read_trees<T: Read>(r: &mut R<T>) -> Option<Trees> {
+    let nt = r.u32()? as usize;
+    let mut t = Trees::new();
+    for _ in 0..nt {
+        let cid = r.u32()? as i32;
+        let h: [u8; 16] = r.fixed::<16>()?;
+        let root = if r.u8()? == 1 {
+            Some(Arc::new(read_node(r, 0)?))
+        } else {
+            None
+        };
+        t.insert((cid, h), root);
+    }
+    Some(t)
+}
+
 /// A job's results from a memo file of `len` bytes, read as it is decoded; None when the file is damaged (any way)
 pub fn decode_from<T: Read>(inp: T, len: u64) -> Option<Vec<FileResult>> {
     let mut r = R { inp, left: len };
@@ -312,29 +348,43 @@ pub fn decode_from<T: Read>(inp: T, len: u64) -> Option<Vec<FileResult>> {
         let np = r.u32()? as usize;
         let mut pairs = Vec::new();
         for _ in 0..np {
-            pairs.push(Pair {
-                a: r.str()?,
-                b: r.str()?,
-                prog: r.u8()? != 0,
-            });
+            let (a, b) = (r.str()?, r.str()?);
+            let kind = match r.u8()? {
+                0 => PairKind::Var,
+                1 => PairKind::Prog,
+                2 => PairKind::Cover,
+                3 => PairKind::Geo,
+                4 => PairKind::Mesh,
+                _ => return None,
+            };
+            let c = if kind == PairKind::Mesh {
+                r.str()?
+            } else {
+                String::new()
+            };
+            pairs.push(Pair { a, b, kind, c });
         }
         let extra = match r.u8()? {
-            0 => {
-                let nt = r.u32()? as usize;
-                let mut t = Trees::new();
-                for _ in 0..nt {
-                    let cid = r.u32()? as i32;
-                    let h: [u8; 16] = r.fixed::<16>()?;
-                    let root = if r.u8()? == 1 {
-                        Some(Arc::new(read_node(&mut r, 0)?))
-                    } else {
-                        None
-                    };
-                    t.insert((cid, h), root);
-                }
-                Extra::Trees(t)
+            0 => Extra::Trees(read_trees(&mut r)?),
+            1 => {
+                let t = read_trees(&mut r)?;
+                let entries = match r.u8()? {
+                    0 => None,
+                    1 => {
+                        let n = r.u32()? as usize;
+                        if n as u64 > r.left / 4 {
+                            return None;
+                        }
+                        let mut v = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            v.push(r.u32()? as usize);
+                        }
+                        Some(v)
+                    }
+                    _ => return None,
+                };
+                Extra::Defer(t, entries)
             }
-            1 => Extra::Defer,
             2 => Extra::Unreadable {
                 why: r.str()?,
                 count: r.u32()? as usize,

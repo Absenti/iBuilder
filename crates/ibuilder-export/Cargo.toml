@@ -1,0 +1,18 @@
+[package]
+name = "ibuilder-export"
+description = "A built game exported as an IPA a sideloader or LiveContainer can import: the app bundle as its own player + the game, every Mach-O signed ad hoc (ibuilder-sign) or through the app's identity (CodeSigner seam), zip64 writer included"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ibuilder-sign = { path = "../ibuilder-sign" }
+# deflate of the small files, pure Rust backend (builds for aarch64-apple-ios)
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# CRC-32 of the zip entries (the crate flate2 already uses)
+crc32fast = "1"
+# the resource seal (CodeResources) hashes
+sha2 = { workspace = true }
+
+[dev-dependencies]
+ibuilder-testkit = { path = "../ibuilder-testkit" }

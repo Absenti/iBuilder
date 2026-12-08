@@ -1,0 +1,126 @@
+# engine-patches-next/host/0014 (iBuilderNX, review of 0590 by Gemini, validated by the lead): paches/0007's prog_pend_skip no longer skips a draw that 0554 / 0590 / 0592 would never skip: such a draw waits for its library compiled from source.
+# Applied by the recipe (load/prebuild_loadable.sh, through engine-patches-next/load/0210) to the same copy of dm/gfx/nvn/nvn_mtl.m as paches/0007, 0008 and 0009, after them; on 100a5f2fe9e5
+# (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4) + engine-patches-next/ through 0592. It changes nvn_mtl.m only.
+#
+# WHY: Mario Kart 8 Deluxe raced black in the app's "Auto" mode (DM_PSO_NOWAIT): draws into targets a game renders once (the environment cube map, lighting tables) were skipped and never redrawn.
+# 0590 / 0592 stop pso_get_ from skipping them while their PIPELINE compiles. But paches/0007 has a second skip, earlier: prog_pend_skip, called by draw() before draw_ (so before rp_begin_ex sets
+# g_pass), skips every draw whose program has a graphics stage whose .metal library is still compiling in the background (prog_fill: t_src_budget = st < 5 && pso_nowait_on(); lib_from_source
+# leaves it pending when the frame's budget is spent), without asking pso_skip_safe. On an iPhone whose shaders were translated on the device every library is .metal source, so the cube map,
+# array, 3D, depth-only, layered, storage-writing and transform-feedback draws that 0554 / 0590 protect were still dropped whenever one of their stages was still compiling.
+# WHAT IT CHANGES (dm/gfx/nvn/nvn_mtl.m): prog_pend_safe (new) decides, before the pass opens, whether a pending program's draw may be skipped, with pso_skip_safe's rules from what is known there:
+# transform feedback (S.tf_on); the stages the program already has (psh: sh_swrites, a storage or image write; psh[0]->layer_out, a layered pass); the targets the game bound (R.rt: no colour
+# target at all = depth/stencil-only or bare pass; a colour target whose NVN texture target is a cube, cube array, 2D array, 3D, 1D array or multisample array, 0592's nvn_once_target, which also
+# covers a block-compressed target drawn through a 2D shadow); and the open pass's g_pass (bare, depth-only, once_target, layered) when one is open. DM_PSO_SKIP_SAFE=0 turns it off (every pending
+# draw skipped, as before). When it is not safe, prog_pend_wait asks for the pending stages again with t_src_wait set: lib_from_source then waits for the compile without a budget (dispatch_sync on
+# its queue, as with DM_PSO_NOWAIT=0; a combined program waits through its source programs), prog_again runs even though no compile finished, the program is published, and the draw is drawn: a
+# hitch once instead of a missing cube map for the rest of the race. A stage still pending after that is one the app translates while the game runs (paches/0008 live_stage answered "not yet"):
+# that draw is still skipped (nothing here can wait for it). Logged: "a draw that must not be skipped ... waited N ms" (the first 8, then powers of two). sh_swrites is prog_swrites' per-shader
+# test, split out (prog_swrites unchanged in what it returns). Limits: a stage whose library is still compiling is not known yet, so its OWN storage writes or layer output cannot be judged before it
+# is compiled (its targets can, through R.rt); the rule is the 0554 one for everything that is known.
+# TEST: dm/gfx/tests/t_pso_skip_safe.m (0592) has the cases under PSS_PEND, which the Makefile defines when the nvn_mtl.m compiled carries this patch (apply host/0007, 0008, 0009 and 0014 to a copy
+# of the engine tree, then `make check_t_pso_skip_safe` there): real programs (NVN2 control sections, prog_key), a library folder with only <key>_b.metal sources, the real prog_get / prog_fill /
+# lib_from_source, the device's source compiles held by a gate: a 2D target is skipped while compiling and drawn after; a cube target, a depth-only pass, a 2D array target and transform feedback
+# wait (>= 100 ms on the gate) and are drawn; prog_pend_safe on a stage that writes a storage buffer, a layer-writing vertex stage, a bare pass, colour+depth 2D, no target. 64 checks on, 24 off;
+# without the guard line 6 fail. Not verified on the iPhone.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 4b3fc4a..1e77f96 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -12007,6 +12007,7 @@ static int lib_copy_mode(void) {
+ static _Atomic long g_src_compiled, g_src_failed, g_src_pend_n; static _Atomic uint64_t g_src_ns;
+ static _Atomic uint64_t g_src_gen;   // compiles finished: a pending program asks again when it moved (prog_get)
+ static __thread int t_src_budget, t_src_pending;   // set by prog_get around a graphics stage's shader_get (DM_PSO_NOWAIT); set when its library was left pending
++static __thread int t_src_wait;   // engine-patches-next/host/0014: set by prog_pend_wait: the libraries are waited for whatever t_src_budget says (a draw that must not be skipped)
+ static int pso_nowait_on(void); static uint64_t nw_left_ns(void); static void nw_spend_ns(uint64_t ns);   // paches/engine/0203: the switch and the frame's budget (submit thread)
+ static NSString *src_sibling(NSString *path) {
+     return [path hasSuffix:@".metallib"] ? [[path stringByDeletingPathExtension] stringByAppendingPathExtension:@"metal"] : nil;
+@@ -12043,7 +12044,7 @@ static int lib_copy_mode(void) {
+ }
+ static id<MTLLibrary> lib_from_source(NSString *path, NSData *src, NSError **err) {
+     NSString *digest = lib_digest(src.bytes, src.length);
+-    int budget = t_src_budget && pso_nowait_on();   // DM_PSO_NOWAIT=0 or another caller: waited for until it is there, as before
++    int budget = t_src_budget && pso_nowait_on() && !t_src_wait;   // DM_PSO_NOWAIT=0 or another caller: waited for until it is there, as before; host/0014: and prog_pend_wait's
+     uint64_t t0 = budget ? bp_now() : 0, until = budget ? t0 + nw_left_ns() : 0;
+     pthread_mutex_lock(&g_src_lib_mu);
+     if (!g_src_libs) { g_src_libs = [NSMutableDictionary dictionary]; g_src_bad = [NSMutableDictionary dictionary]; g_src_busy = [NSMutableDictionary dictionary]; }
+@@ -12627,7 +12628,7 @@ static void prog_publish(NvProg *o) {
+ // Asks again for the stages of pending program o (p's; a combined program's from its source programs) when a compile finished since, or the frame's budget has room to wait
+ static void prog_again(prog_t *p, NvProg *o) {
+     uint64_t gen = atomic_load(&g_src_gen);
+-    if (gen == o->pend_gen && !nw_left_ns()) return;
++    if (gen == o->pend_gen && !nw_left_ns() && !t_src_wait) return;   // host/0014: prog_pend_wait asks now
+     o->pend_gen = gen;
+     if (!o->comb) prog_fill(p, o, o->pend, program_depth_zero(p));
+     else for (int st = 0; st < 5; st++) {
+@@ -14972,17 +14973,20 @@ static void bare_dims(NSUInteger *w, NSUInteger *h) {
+ // each character with a vertex-only draw that writes its blended bone matrices from slot 0 of one shared buffer, which the character's draws then read, and puts ORDER_PRIMITIVES before
+ // the next character's: in one pass, the earlier character's later vertices read the next one's matrices (meshes stretched across the scene to another character, for a frame).
+ // → the stages that write an image or a storage buffer: bit 0 vertex, bit 1 fragment, bit 2 another
++// engine-patches-next/host/0014: one shader's part of it (prog_swrites, and prog_pend_safe for the stages a pending program already has)
++static int sh_swrites(__unsafe_unretained NvShader *sh) {
++    for (int i = 0; sh && i < sh->rf.nb; i++) {
++        const nvn_rbind *b = &sh->rf.b[i];
++        if (!b->rw) continue;
++        if (b->kind == NVN_RB_SBUFP && b->reg < 32 && (sh->sb_ro >> b->reg & 1)) continue;
++        if (b->kind == NVN_RB_IMG || b->kind == NVN_RB_IMGU || b->kind == NVN_RB_IMGP || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ || b->kind == NVN_RB_GMEM) return 1;
++    }
++    return 0;
++}
+ static int prog_swrites(NvProg *pr) {
+     if (pr && pr->c_sw) return pr->c_sw - 1;
+     int w = 0;
+-    for (int st = 0; pr && st < 6; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue;
+-        for (int i = 0; i < sh->rf.nb; i++) {
+-            const nvn_rbind *b = &sh->rf.b[i];
+-            if (!b->rw) continue;
+-            if (b->kind == NVN_RB_SBUFP && b->reg < 32 && (sh->sb_ro >> b->reg & 1)) continue;
+-            if (b->kind == NVN_RB_IMG || b->kind == NVN_RB_IMGU || b->kind == NVN_RB_IMGP || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ || b->kind == NVN_RB_GMEM) { w |= st == 0 ? 1 : st == 1 ? 2 : 4; break; }
+-        }
+-    }
++    for (int st = 0; pr && st < 6; st++) if (sh_swrites(pr->sh[st])) w |= st == 0 ? 1 : st == 1 ? 2 : 4;
+     if (pr) pr->c_sw = (int8_t)(w + 1);
+     return w;
+ }
+@@ -28477,11 +28481,40 @@ static __attribute__((noinline, cold)) void draw_passdump_cold(__unsafe_unretain
+ static uint64_t g_draw_cur_ps_pass, g_draw_mp_pass, g_draw_mp_gen;
+ static __unsafe_unretained id<MTLDepthStencilState> g_draw_cur_ds;
+ static uint64_t g_draw_cur_ds_pass;
+-// paches/0007: a draw whose program still waits for a library compiled in the background (prog_get, DM_PSO_NOWAIT) is skipped, as one whose pipeline is (pso_get_)
++// engine-patches-next/host/0014: whether a draw of pending program pr may be skipped (pso_skip_safe's rules, engine-patches-next/0554, 0590, 0592), decided before its pass opens: draw() asks
++// before draw_ opens the pass, so g_pass may still describe the previous one. From what is known here: transform feedback; the stages the program already has (psh: a storage or image
++// write, a vertex shader that writes the layer); the targets the game bound (R.rt: a colour target whose NVN texture is a cube, cube array, array, 3D or multisample array texture,
++// nvn_once_target; no colour target at all: a depth / stencil-only or bare pass); and the open pass's g_pass when one is open. A stage whose library is still compiling is not known
++// yet: its own storage writes or layer output cannot be judged (its targets can). DM_PSO_SKIP_SAFE=0: every pending draw is skipped, as before
++static int prog_pend_safe(__unsafe_unretained NvProg *pr) {
++    if (!pso_skip_safe_on()) return 1;
++    if (S.tf_on) return 0;
++    for (int st = 0; st < 6; st++) if (sh_swrites(pr->psh[st])) return 0;
++    if (pr->psh[0] && pr->psh[0]->layer_out) return 0;
++    if (g_enc && (g_pass.bare || ((g_pass.hd || g_pass.hs) && !g_pass.has_color) || g_pass.once_target || g_pass.layered)) return 0;
++    if (!R.has_rt) return 1;   // no target: the draw draws nothing (rp_begin_ex)
++    int color = 0;
++    for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i]) { color = 1; if (nvn_once_target((int)R.rt.color[i]->d.target)) return 0; }
++    return color;
++}
++// host/0014: the pending libraries of pr are waited for (lib_from_source without a budget, as with DM_PSO_NOWAIT=0; a combined program's through its source programs) and pr is published
++// when every stage came. A stage still pending after it is one the app translates while the game runs (paches/0008 live_stage answered "not yet"): nothing here can wait for that
++static uint64_t g_pend_waits, g_pend_wait_ns;
++static void prog_pend_wait(prog_t *p, __unsafe_unretained NvProg *pr) {
++    uint64_t t0 = bp_now();
++    t_src_wait = 1; prog_again(p, pr); t_src_wait = 0;
++    uint64_t dt = bp_now() - t0; g_pend_wait_ns += dt;   // shader_get_z counts it in g_bp_lib_ns
++    uint64_t n = ++g_pend_waits;
++    if (n <= 8 || !(n & (n - 1))) MLOG("shader library compiled in the background: a draw that must not be skipped (cube / array / 3D target, depth-only or layered pass, storage write, transform feedback) waited %.1f ms for it (%llu such waits, %.0f ms in all; %s)",
++                                       dt / 1e6, (unsigned long long)n, g_pend_wait_ns / 1e6, pr->pend ? "a stage is still translated while the game runs: skipped" : "drawn");
++}
++// paches/0007: a draw whose program still waits for a library compiled in the background (prog_get, DM_PSO_NOWAIT) is skipped, as one whose pipeline is (pso_get_);
++// host/0014: unless skipping it is not safe (prog_pend_safe): then the draw waits for its libraries and is drawn
+ static int prog_pend_skip(void) {
+     if (g_geo_program || !S.prog) return 0;
+     __unsafe_unretained NvProg *pr = prog_get(S.prog);
+     if (!pr || !pr->pend) return 0;
++    if (!prog_pend_safe(pr)) { prog_pend_wait((prog_t *)S.prog, pr); if (!pr->pend) return 0; }
+     PD("Z %llu draw skipped: a shader library of its program is compiled in the background (vertex %s)", g_stat_pass + !g_enc, pr->psh[0] ? pr->psh[0]->key : "-");
+     return 1;
+ }

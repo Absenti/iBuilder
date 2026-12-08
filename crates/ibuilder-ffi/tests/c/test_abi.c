@@ -134,6 +134,21 @@ int main(int argc, char **argv)
     /* ---- the library and the header agree ---- */
     CHECK(ibuilder_abi_version() == IBUILDER_ABI_VERSION, "the library's ABI version is the header's");
     CHECK(ibuilder_version() != NULL && ibuilder_version()[0] != 0, "ibuilder_version() is a string");
+    CHECK(ibuilder_host_spent() == 0 && ibuilder_host_torn_down() == 0, "no game ran in this process: its host is neither spent nor torn down");
+
+    /* ---- ibuilder_preset_rows: the buf/cap text protocol ---- */
+    {
+        char rows[512], tiny[8];
+        int need = ibuilder_preset_rows("memory", "0400486024DEC000", rows, sizeof rows);
+        CHECK(need > 0 && need < (int) sizeof rows && (int) strlen(rows) == need, "ibuilder_preset_rows returns the length it wrote");
+        CHECK(strstr(rows, "fps\t30\n") && strstr(rows, "mode\thandheld\n") && strstr(rows, "render_scale\t0.5\n") && strstr(rows, "prewarm\tlow\n"), "the memory profile's rows are in the sheet's vocabulary");
+        CHECK(ibuilder_preset_rows("memory", "0400486024DEC000", NULL, 0) == need, "a NULL buf with cap 0 gives the needed length");
+        CHECK(ibuilder_preset_rows("memory", "0400486024DEC000", tiny, sizeof tiny) == need && strlen(tiny) == sizeof tiny - 1, "a short buffer is truncated and the needed length is returned");
+        CHECK(ibuilder_preset_rows("standard", "0400486024DEC000", rows, sizeof rows) == 0 && rows[0] == 0, "standard sets no row");
+        CHECK(ibuilder_preset_rows("nonsense", "0400486024DEC000", rows, sizeof rows) == 0, "an unknown profile sets no row");
+        CHECK(ibuilder_preset_rows(NULL, "0400486024DEC000", rows, sizeof rows) < 0 && ibuilder_preset_rows("memory", NULL, rows, sizeof rows) < 0, "NULL strings are bad arguments");
+        CHECK(ibuilder_preset_rows("memory", "0400486024DEC000", NULL, 5) < 0 && ibuilder_preset_rows("memory", "0400486024DEC000", rows, -1) < 0, "a NULL buf with a cap, or a negative cap, is a bad argument");
+    }
 
     /* ---- argument checks: errors, not crashes ---- */
     int err = 0;
@@ -151,6 +166,8 @@ int main(int argc, char **argv)
         CHECK(ho != NULL, "a struct_size that ends at sign_adhoc (an older header) is taken");
         ibuilder_destroy(ho);
         CHECK(offsetof(ibuilder_options, glslang) == offsetof(ibuilder_options, sign_adhoc) + sizeof(ibuilder_sign_fn), "glslang is appended right after sign_adhoc");
+        CHECK(offsetof(ibuilder_options, fetch) == offsetof(ibuilder_options, glslang) + sizeof(ibuilder_tool_fn), "fetch is appended right after glslang");
+        CHECK(offsetof(ibuilder_options, fetch_user) == offsetof(ibuilder_options, fetch) + sizeof(ibuilder_fetch_fn), "fetch_user follows fetch");
     }
     CHECK(ibuilder_run_chain(NULL, NULL) == IBUILDER_E_BAD_ARG, "ibuilder_run_chain(NULL) fails with E_BAD_ARG");
     ibuilder_destroy(NULL);     /* a no-op */
@@ -318,7 +335,7 @@ int main(int argc, char **argv)
     CHECK(m.footprint > 0, "phys_footprint from task_info");
 #endif
     char line[256];
-    CHECK(ibuilder_mem_line(docs, line, sizeof line) > 20 && strstr(line, "resident") && strstr(line, "available"), "ibuilder_mem_line");
+    CHECK(ibuilder_mem_line(docs, line, sizeof line) > 20 && strstr(line, "Used") && strstr(line, "Available"), "ibuilder_mem_line");
     int64_t avail = ibuilder_available_bytes();
     CHECK(avail == -1 || avail > 0, "ibuilder_available_bytes: -1 where there is no jetsam ceiling, else the ceiling");
     CHECK(ibuilder_free_bytes(docs) > 0 && ibuilder_free_bytes("/no/such/folder/at/all") == -1, "ibuilder_free_bytes");
@@ -329,6 +346,14 @@ int main(int argc, char **argv)
 #else
     (void) asrc;
 #endif
+    {   /* the memory advisory: no memory limit on a Mac or Linux, so no verdict; the buf/cap protocol */
+        char fit[1024];
+        int need = ibuilder_memory_fit(docs, docs, "0100152000022000", fit, sizeof fit);
+        CHECK(need > 0 && need < (int) sizeof fit && strncmp(fit, "level\tunknown\n", 14) == 0 && strstr(fit, "\nreason\tinfo\tno_limit\t"), "ibuilder_memory_fit: no limit, no verdict");
+        CHECK(ibuilder_memory_fit(docs, docs, "0100152000022000", NULL, 0) == need, "ibuilder_memory_fit: a NULL buf with cap 0 gives the needed length");
+        CHECK(ibuilder_memory_fit(NULL, docs, "0100152000022000", fit, sizeof fit) < 0 && ibuilder_memory_fit(docs, docs, NULL, fit, sizeof fit) < 0 &&
+              ibuilder_memory_fit(docs, docs, "0100152000022000", NULL, 5) < 0, "ibuilder_memory_fit: bad arguments");
+    }
     char ident[256];
     CHECK(ibuilder_self_identifier(ident, sizeof ident) > 0, "ibuilder_self_identifier");
 
@@ -344,6 +369,14 @@ int main(int argc, char **argv)
           ibuilder_classify_framework_id(1, "app_build=B1\nframework_id=F1\n", "B1", NULL) == IBUILDER_FRAMEWORK_FRESH &&
           ibuilder_classify_framework_id(0, NULL, "B1", "F1") == IBUILDER_FRAMEWORK_NONE &&
           ibuilder_classify_framework(1, "app_build=B1\nframework_id=F1\n", "B2") == IBUILDER_FRAMEWORK_STALE, "ibuilder_classify_framework_id: the framework id decides, an older stamp falls back to the build id");
+    {
+        char pv[512];
+        int n1 = ibuilder_framework_previous_engine(NULL, "/nonexistent-pack", pv, sizeof pv);
+        int ok1 = n1 > 3 && strncmp(pv, "no ", 3) == 0;
+        int n2 = ibuilder_framework_previous_engine("app_build=B1\nframework_id=F1\nshader_chain=da51882ee408\n", "/nonexistent-pack", pv, sizeof pv);
+        CHECK(ok1 && n2 > 3 && strncmp(pv, "no ", 3) == 0 && strstr(pv, "da51882ee408") != NULL,
+              "ibuilder_framework_previous_engine: no stamp, or a stamped chain whose library is gone, is refused with the reason");
+    }
     CHECK(ibuilder_classify_previous_run("stage 5/5: booting the guest (x)", "[gameapp] the player ended the game: sending SIGTERM to self", "[dm] graceful exit done") == IBUILDER_PREV_PLAYER_END &&
           ibuilder_classify_previous_run("stage 2/5: rewriting", "[gameapp] dlopen OK", NULL) == IBUILDER_PREV_KILLED_OR_UNKNOWN, "ibuilder_classify_previous_run");
     CHECK(ibuilder_classify_previous_run_exit("stage 5/5: booting the guest (x)", "[gameapp] dm_host_probe_boot(x)", "[dm] graceful exit done", "[dm] received svcExitProcess: graceful exit") == IBUILDER_PREV_GUEST_EXIT &&

@@ -9,6 +9,9 @@
 //!   ibuilder-profile render <game dir | title ID> <out profile.tsv> [--bundle B]
 //!       == `python3 dm/games/game.py profile <id> <out>`
 //!   ibuilder-profile hooks [--bundle B]       the host hook names, one per line (for --hooks-file)
+//!   ibuilder-profile upstream-check <game dir>... [--bundle B]
+//!       the check an upstream game folder passes before the app uses it (docs/UPSTREAM-PROFILES.md): `game.tsv` rendered,
+//!       its keys within this engine's schema (plus the keys of the bundle's own tables), `pso_manifest.tsv` rows read. No network.
 //!
 //! `--bundle` (or `GAMEAPP_BUNDLE`) is the engine layout: `<B>/dm/games`, `<B>/dm/host`, `<B>/dm/gfx`.
 use ibuilder_profile::HookSet;
@@ -22,7 +25,7 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: ibuilder-profile derive <extract> [out.tsv] [profile_out] [--bundle B] [--romfs F] [--hooks-file F]\n       ibuilder-profile compare <app game.tsv> <orchestrator game.tsv> [<app profile.tsv> <harness profile.tsv>]\n       ibuilder-profile facts <ExeFS> <romfs> [--bundle B] [--hooks-file F]\n       ibuilder-profile render <game dir|id> <out.tsv> [--bundle B]\n       ibuilder-profile hooks [--bundle B]"
+        "usage: ibuilder-profile derive <extract> [out.tsv] [profile_out] [--bundle B] [--romfs F] [--hooks-file F]\n       ibuilder-profile compare <app game.tsv> <orchestrator game.tsv> [<app profile.tsv> <harness profile.tsv>]\n       ibuilder-profile facts <ExeFS> <romfs> [--bundle B] [--hooks-file F]\n       ibuilder-profile render <game dir|id> <out.tsv> [--bundle B]\n       ibuilder-profile hooks [--bundle B]\n       ibuilder-profile upstream-check <game dir>... [--bundle B]"
     );
     ExitCode::from(2)
 }
@@ -121,6 +124,44 @@ fn run(sub: &str, args: Vec<String>) -> Result<ExitCode, ibuilder_profile::Error
             println!("{}", o.pos[1]);
             eprintln!("{rows} rows");
             Ok(ExitCode::SUCCESS)
+        }
+        "upstream-check" => {
+            if o.pos.is_empty() {
+                return Ok(usage());
+            }
+            let known = ibuilder_profile::upstream::known_keys(
+                &o.bundle
+                    .clone()
+                    .unwrap_or_default()
+                    .join("dm")
+                    .join("games"),
+            );
+            let mut refused = 0;
+            for d in &o.pos {
+                let dir = PathBuf::from(d);
+                let id = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                match ibuilder_profile::upstream::validate_dir(&dir, &id, &known) {
+                    Ok(notes) => {
+                        println!("ok\t{id}");
+                        for n in notes {
+                            println!("  note\t{n}");
+                        }
+                    }
+                    Err(why) => {
+                        refused += 1;
+                        println!("refused\t{id}\t{why}");
+                    }
+                }
+            }
+            eprintln!("{} checked, {refused} refused", o.pos.len());
+            Ok(if refused == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
         }
         "hooks" => {
             print!("{}", hooks(&o)?.to_list());

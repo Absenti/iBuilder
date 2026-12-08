@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# scripts/lib-spawn.sh -- the ONE definition of "an import that starts a process", shared by scripts/check-no-spawn.sh and app/verify_ipa.sh (sourced, never run).
+# scripts/lib-spawn.sh -- the ONE definition of "an import that starts a process", used by scripts/check-no-spawn.sh (sourced, never run).
 # Review r4 §3.2/§3.3: the two scripts had two different lists, so the same IPA could pass one and fail the other. Edit the list HERE, nowhere else.
 #
 # Functions (bash 3.2 compatible, macOS tools only: nm, awk, file, xargs):

@@ -1,15 +1,20 @@
-# Contributing to iBuilder
+# Contributing to iBuilderNX
 
 Thanks for helping. This is a small project; these rules keep it correct and safe to publish. The documents are
 indexed in [docs/README.md](docs/README.md); [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the place to start.
 
 ## What the project is
 
-iBuilder is a Rust rewrite of the toolchain of iOSBuilder (Python, C# and C), which builds a Switch game as a native iOS
-game on the iPhone from the user's own dump. The engine host (nxnative) and the Ryujinx / LibHac libraries are third
-party and stay as they are. Goals, in this order: (1) **byte-identical output** to the Python toolchain, (2) lower wall
-time, (3) lower peak memory (the iPhone's jetsam ceiling is about 3.3 GiB), (4) no embedded runtimes (no CPython, no
-CoreCLR) on the phone.
+iBuilderNX builds a Switch game as a native iOS game, on the iPhone or iPad, from the user's own dump: a SwiftUI app
+(`ios-app/`) over a Rust chain (`crates/`) that reproduces the original iOSBuilder toolchain (Python, C# and C). The
+engine host (nxnative, NX2Apple) and Ryujinx's shader translator are third party and stay as they are. Goals, in this
+order: (1) **byte-identical output** to the Python toolchain, (2) lower wall time, (3) lower peak memory (the iPhone's
+jetsam ceiling is about 3.3 GiB), (4) no embedded runtimes (no CPython, no CoreCLR) on the phone.
+
+The repository's own rules for changes are in [AGENTS.md](AGENTS.md) (in French): audit every sibling case before
+fixing one, keep predictors aligned with the module they predict, never edit `engine-patches/` (new engine fixes go in
+`engine-patches-next/`), never edit the generated `ios-app/HyperCore.xcodeproj`, resolve engine symbols from Swift with
+`ibuilder_host_symbol(...)`, and run the Swift and localization gates after a Swift change.
 
 ## Build and test
 
@@ -20,8 +25,10 @@ You need a recent stable Rust toolchain (the workspace uses edition 2024) and, f
 cargo build --release --workspace          # everything that builds on a Mac
 scripts/test-report.sh                     # the whole test suite, then what the green number really means
 IBUILDER_STRICT_FIXTURES=1 scripts/test-report.sh   # the same, failing on any skipped test
-scripts/check-patches-apply.sh             # the app patches apply, in order, to a fresh copy of the C# snapshot
-scripts/check-no-spawn.sh <GameApp.app>    # a built app imports no fork / exec / spawn (give it the .app, not one file: the allowed imports are judged by their path)
+scripts/gate-all.sh --no-tests             # stubs, generated project, ABI parity, Swift unit tests: run it before a commit
+scripts/gate-swift-tests.sh                # the Swift unit tests alone, after a Swift change
+scripts/l10n-extract.sh && scripts/check-l10n.sh   # after adding or changing a localized Swift string
+scripts/check-no-spawn.sh <app folder>     # a built app imports no fork / exec / spawn (give it the .app, not one file: the allowed imports are judged by their path)
 scripts/check-forbidden-files.sh           # no key, certificate, profile, game container or Switch module in the tree (CI job `forbidden-files`)
 ```
 
@@ -38,11 +45,12 @@ contain. Such a test calls `ibuilder_testkit::skip(reason)` and is **listed as s
 CI (`.github/workflows/ci.yml`) runs the same suite with `cargo nextest run --profile ci` (`.config/nextest.toml`) plus `cargo test --doc`,
 and counts the skips from the same log; it also runs the C tests of `app/c` (`app/c/test/run.sh`) and a self-test of the no-spawn gate.
 
-Building the app (`scripts/build-app.sh device`) needs Xcode, the .NET SDK with the iOS workload, and **a checkout of
-the original iOSBuilder project as an input** (the prebuilt engine host, SPIRV-Cross archives and the zsign, OpenSSL and
+Building the app (`scripts/package-ipa.sh device`, see [docs/BUILDING.md](docs/BUILDING.md)) needs Xcode, XcodeGen, a
+.NET SDK (for the NativeAOT shader bridge), and **a checkout of the original iOSBuilder project as an input, which is not
+public** (the prebuilt engine host, SPIRV-Cross archives and the zsign, OpenSSL and
 zstd sources come from it; it is only read). Copy `scripts/local.env.example` to `scripts/local.env` (ignored by git),
-set `IOSBUILDER`, and the scripts and tests find it. A build made with the defaults embeds stand-in fonts derived from
-macOS's: it is for your own phone and must never be shared (see [NOTICE.md](NOTICE.md), "Fonts").
+set `IOSBUILDER`, and the scripts and tests find it. A build whose font stand-ins come from the engine's defaults
+embeds fonts derived from macOS's: it is for your own phone and must never be shared (see [NOTICE.md](NOTICE.md), "Fonts").
 
 ## Pull requests
 
@@ -88,7 +96,7 @@ macOS's: it is for your own phone and must never be shared (see [NOTICE.md](NOTI
 * **iOS constraints.** Core library crates do not use `fork`, `exec`, `std::process::Command` or macOS-only APIs; threads
   (`rayon`) are fine. Prefer `#![forbid(unsafe_code)]` and justify any `unsafe`. Keep crates buildable for
   `aarch64-apple-ios`. Mac-only binaries live in `src/bin/`.
-* **Layout.** A Cargo workspace, `members = ["crates/*"]`, names `ibuilder-<thing>`, library first (`src/lib.rs`), an
+* **Layout.** A Cargo workspace, `members = ["crates/*"]`, names `ibuilder-<thing>` (or `hc-<thing>`), library first (`src/lib.rs`), an
   optional CLI in `src/bin/`, edition 2024. Dependencies are kept few (`rayon`, `memmap2`, `sha2`, `lz4_flex`, `capstone`,
   `anyhow` / `thiserror`, `libc`, `clap`, `serde` / `serde_json`, `hex`); justify any other in the crate's doc.
 * **Toolchains.** The default `cargo` builds for the host. For iOS targets, prefix the command with the rustup toolchain's

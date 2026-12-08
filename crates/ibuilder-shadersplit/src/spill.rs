@@ -110,6 +110,11 @@ impl Spill {
         self.read_range(at.off, at.nctl as usize + at.ncode as usize, out)
     }
 
+    /// The first `n` bytes of a shader's control section (or all of it, when it is shorter), in `out`
+    pub fn read_ctl_prefix(&mut self, at: At, n: usize, out: &mut Vec<u8>) -> io::Result<()> {
+        self.read_range(at.off, n.min(at.nctl as usize), out)
+    }
+
     /// The first `n` bytes of a shader's code area (or all of it, when it is shorter), in `out`
     pub fn read_code_prefix(&mut self, at: At, n: usize, out: &mut Vec<u8>) -> io::Result<()> {
         self.read_range(at.off + at.nctl as u64, n.min(at.ncode as usize), out)

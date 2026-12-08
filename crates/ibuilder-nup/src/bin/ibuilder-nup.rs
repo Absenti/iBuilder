@@ -18,7 +18,7 @@ use std::time::Instant;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ibuilder-nup info FILE | extract FILE --out DIR [--aoc DIR] [--version N] [--program N] [--threads N] [--exefs-only] [--ruzstd] | verify FILE [--threads N] [--ruzstd] | bench-zstd FILE [N]"
+        "usage: ibuilder-nup info FILE | extract FILE --out DIR [--aoc DIR] [--version N] [--program N] [--threads N] [--exefs-only] [--ruzstd] | extract-romfs FILE --out DIR [--version N] [--program N] [--exefs] --prefix P... | verify FILE [--threads N] [--ruzstd] | bench-zstd FILE [N]"
     );
     std::process::exit(2);
 }
@@ -86,7 +86,8 @@ fn main() {
     let mut out: Option<PathBuf> = None;
     let mut aoc: Option<PathBuf> = None;
     let (mut version, mut program, mut threads) = (None::<u32>, None::<u32>, 0usize);
-    let (mut exefs_only, mut ruzstd) = (false, false);
+    let (mut exefs_only, mut exefs_too, mut ruzstd) = (false, false, false);
+    let mut prefixes: Vec<String> = vec![];
     let mut rest: Vec<String> = vec![];
     let mut i = 2;
     while i < args.len() {
@@ -102,6 +103,13 @@ fn main() {
             "--program" => program = Some(val(&mut i).parse().unwrap_or_else(|_| usage())),
             "--threads" => threads = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "--exefs-only" => exefs_only = true,
+            "--exefs" => exefs_too = true,
+            "--prefix" => {
+                let p = val(&mut i).trim_matches('/').to_string();
+                if !p.is_empty() {
+                    prefixes.push(p);
+                }
+            }
             "--ruzstd" => ruzstd = true,
             _ => rest.push(a.to_string()),
         }
@@ -211,6 +219,20 @@ fn main() {
         "bench-zstd" => {
             let nmax: usize = rest.first().and_then(|s| s.parse().ok()).unwrap_or(200);
             bench(&open(&file, false), nmax)
+        }
+        "extract-romfs" => {
+            let Some(out) = out else { usage() };
+            if prefixes.is_empty() {
+                usage();
+            }
+            extract_romfs(
+                &open(&file, ruzstd),
+                &out,
+                version,
+                program,
+                exefs_too,
+                &prefixes,
+            )
         }
         _ => usage(),
     };
@@ -350,4 +372,139 @@ fn bench(n: &Nup, nmax: usize) -> i32 {
         );
     }
     0
+}
+
+fn extract_romfs(
+    n: &Nup,
+    out: &Path,
+    version: Option<u32>,
+    program: Option<u32>,
+    exefs_too: bool,
+    prefixes: &[String],
+) -> i32 {
+    use std::sync::atomic::AtomicBool;
+
+    let sc = match scan(n, program) {
+        Ok(sc) => sc,
+        Err(e) => {
+            eprintln!("[RED] scan: {e}");
+            return 1;
+        }
+    };
+    let ver = version.unwrap_or_else(|| sc.versions.keys().next_back().copied().unwrap_or(0));
+    let ki = if ver != 0 {
+        sc.versions.get(&ver).copied()
+    } else {
+        sc.base
+    };
+    let Some(ki) = ki else {
+        eprintln!("[RED] no version {ver}");
+        return 1;
+    };
+
+    if exefs_too {
+        let exefs_dir = out.join("exefs");
+        if let Err(e) = ibuilder_nup::extract::exefs(n, &n.packages[ki], &exefs_dir, &Options::default()) {
+            eprintln!("[RED] exefs: {e}");
+            return 1;
+        }
+        println!("exefs written to {}", exefs_dir.display());
+    }
+
+    let romfs_dir = out.join("romfs");
+    let cancel = AtomicBool::new(false);
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+
+    let mut pkg_indices = Vec::new();
+    if let Some(bi) = sc.base
+        && bi != ki
+    {
+        pkg_indices.push(bi);
+    }
+    pkg_indices.push(ki);
+
+    for pi in pkg_indices {
+        let root = n.packages[pi].romfs;
+        if root == ibuilder_nup::NO_DIR {
+            continue;
+        }
+        if let Err(e) = walk_romfs_prefix(
+            n,
+            root,
+            "",
+            &romfs_dir,
+            prefixes,
+            &cancel,
+            &mut files,
+            &mut bytes,
+        ) {
+            eprintln!("[RED] extract-romfs: {e}");
+            return 1;
+        }
+    }
+
+    println!(
+        "extract-romfs: {files} files, {:.1} MiB written to {}",
+        bytes as f64 / (1024.0 * 1024.0),
+        romfs_dir.display()
+    );
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_romfs_prefix(
+    n: &Nup,
+    dir: u32,
+    rel_dir: &str,
+    out_root: &Path,
+    prefixes: &[String],
+    cancel: &std::sync::atomic::AtomicBool,
+    files: &mut usize,
+    bytes: &mut u64,
+) -> std::result::Result<(), String> {
+    use std::io::Write as _;
+
+    for c in n.children(dir) {
+        let name = String::from_utf8_lossy(c.name);
+        let rel = if rel_dir.is_empty() {
+            name.into_owned()
+        } else {
+            format!("{rel_dir}/{name}")
+        };
+        if c.is_dir {
+            let want_dir = prefixes.iter().any(|p| {
+                rel == *p || rel.starts_with(&format!("{p}/")) || p.starts_with(&format!("{rel}/"))
+            });
+            if want_dir {
+                walk_romfs_prefix(
+                    n,
+                    c.index as u32,
+                    &rel,
+                    out_root,
+                    prefixes,
+                    cancel,
+                    files,
+                    bytes,
+                )?;
+            }
+        } else {
+            let want_file = prefixes
+                .iter()
+                .any(|p| rel == *p || rel.starts_with(&format!("{p}/")));
+            if want_file {
+                let dst = out_root.join(&rel);
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+                }
+                let mut f =
+                    std::fs::File::create(&dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+                n.copy(c.index, &mut |chunk| f.write_all(chunk), cancel)
+                    .map_err(|e| format!("{}: {e}", dst.display()))?;
+                *files += 1;
+                *bytes += n.file_size(c.index);
+            }
+        }
+    }
+    Ok(())
 }

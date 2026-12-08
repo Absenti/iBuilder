@@ -1,0 +1,6 @@
+OK
+{"n":0}
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd

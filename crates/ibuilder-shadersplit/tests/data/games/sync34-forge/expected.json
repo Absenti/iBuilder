@@ -1,0 +1,24 @@
+{
+ "dlc": [],
+ "files": {
+  "pkg/cs_forge.bin": "7091afdde4d88edf94adc663ef1641195d3d1325bd3c5e894e61e16c4b1b7e52",
+  "pkg/ps_forge.bin": "f798c7541355a2d554b16b47395e6a6ad9500821118e53c70b880d217eb497e5",
+  "pkg/vs_forge.bin": "851c4a5cda3ad71371eb32bd328438804b0f6ab391774cb479e3f9ba7e58f765",
+  "tables/geo_pairs.tsv": "b4989992f12bee31a87641cb7a67c9b8797eac2416099e04537fed339ccdb5ff",
+  "tables/mesh_pairs.tsv": "83289a9d391fc2b28868ab508dd2a0349a3a4a3243df99d9f4c522d4b4159598",
+  "tables/pso_pairs.tsv": "f7ff7877621c87f2aad2cfbdd8d307f55c6b02161dd3e80adb19a3eb2f668d57",
+  "tables/shader_facts.tsv": "cce5012def82d0edeef71c0a06d193c68447e34366f1cdb29259c3b633603ba6",
+  "tables/shader_map.tsv": "2993e60c61b16d47c7f8a3fbd2b40310ddf68a8f4e8fb12110e8281a0f14844b",
+  "tables/shader_pairs.tsv": "16631bcd7be9dce7acee51664114cdd499e1d431870f3dfe528d2fb3b0e3a7fb"
+ },
+ "log": [
+  "[RED] /DataPC/e.forge: forge version 30 is not known (known: [25, 27, 28, 31]) (its shaders are left out)",
+  "[RED] DataPC/c.forge: Oodle- or LZ5-compressed game files: set DM_OODLE_HOST (the Mac host, make -C dm/host GAME=<id> dmhost) and DM_OODLE_MODULES (the rewritten modules) to decode them with the game's own decoder (its shaders are left out)",
+  "[RED] /DataPC/d.forge#SCIMITAR:Mat_31@0x12c8: no code area of 0xd0 bytes right after its 0x880-byte control section; left out",
+  "[RED] 2 file(s) could not be read, their shaders are left out (first: /DataPC/e.forge: forge version 30 is not known (known: [25, 27, 28, 31]))",
+  "single-stage programs: 2 vertex shaders are paired with a cover of 1 pixel shader(s) (29e33e31dd7c255d)",
+  "shaders: 11 (compute 1, pixel 5, vertex 5); sources forge 11; compute shader answers 1 rows; variation pairs 1 (+ 2 cover)"
+ ],
+ "shaders": 11,
+ "updates": []
+}

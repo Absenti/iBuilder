@@ -3,6 +3,7 @@
 //! `ue_region.py`, `ue_ring.py`). Each reads the module image as it is when it is called and returns what it found
 //! and the reason line the rewriter logs.
 
+pub mod aspect_ratio;
 pub mod fps_target;
 pub mod monolith;
 pub mod snowdrop;

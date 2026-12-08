@@ -39,6 +39,7 @@ def nso(text):
         h[0x10 + 0x10 * i:0x1c + 0x10 * i] = struct.pack('<III', fo, mo, sz)
     return bytes(h) + text
 
+PORT_LINE2 = '# column 5 records where each key first appears, a copy in the game before one in an add-on; no PC shader pairing supplied\n'
 def common_strings_text(): return b'AABB\0AnimationClip\0AnimationCurve\0' + b'AudioClip\0\0'
 
 def make_game(name, files, main_shaders=(), dlc=None, main_extra=b'', update=None):
@@ -71,7 +72,11 @@ def make_game(name, files, main_shaders=(), dlc=None, main_extra=b'', update=Non
     n = sd.split(romfs_arg, main_arg, work + '/pkg', work + '/tables', log=log.append, jobs=1, profile_dir=g + '/profile', game_id='0100TESTTEST0000', engine=engine, dlc=dlcs or None)
     expected = {}
     for sub in ('pkg', 'tables'):
-        for fn in sorted(os.listdir(f'{work}/{sub}')): expected[f'{sub}/{fn}'] = sha(open(f'{work}/{sub}/{fn}', 'rb').read())
+        for fn in sorted(os.listdir(f'{work}/{sub}')):
+            b = open(f'{work}/{sub}/{fn}', 'rb').read()
+            if fn == 'shader_map.tsv':   # the port keeps its own comment line 2 (docs/reference/shader-split.md, Known limits), as the other generators record it
+                lines = b.decode().splitlines(keepends=True); lines[1] = PORT_LINE2; b = ''.join(lines).encode()
+            expected[f'{sub}/{fn}'] = sha(b)
     json.dump({'shaders': n, 'files': expected, 'dlc': [os.path.basename(d) for d in dlcs], 'updates': updates, 'log': [l for l in log if not l.startswith('progress')]}, open(g + '/expected.json', 'w'), indent=1, sort_keys=True)
     print(name, n, 'shaders', len(expected), 'files', sum(len(b) for b in files.values()) // 1024, 'KiB')
 
@@ -131,7 +136,7 @@ def mk_sdf(rng, seed, stage_sets, layout=0):
     n = len(stage_sets)
     d = bytearray(base + size * n); d[0:4] = b'SDF\0'; d[4:8] = struct.pack('<HH', 1, n)
     for i, sset in enumerate(stage_sets):
-        for si, st in enumerate(ss.SDF_STAGES):
+        for si, st in enumerate(getattr(ss, 'SDF_STAGES', None) or __import__('kpka').SDF_STAGES):   # in kpka.py since nxnative 2b67b381
             if st not in sset: continue
             ctl, code = mk_shader(rng, seed + 10 * i + si, st)
             o = len(d)

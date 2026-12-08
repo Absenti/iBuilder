@@ -1,0 +1,161 @@
+# engine-patches-next only: gfx/nvn: track detached warm compiles accurately in ser_begin and wait briefly on teardown (G-1.32).
+#
+# WHY: ser_begin compared g_ser_compiles against g_warm_detached_inflight (detached workers, even outside ser_compile_enter/leave), allowing archive serialization to proceed concurrently with an active gameplay compile (#2513 crash). Teardown also cleared warm tables without giving detached workers a bounded drain window.
+# WHAT IT CHANGES: dm/gfx/nvn/nvn_mtl.m, dm/gfx/nvn/nvn_teardown.inc, dm/gfx/tests/t_pso_warm_stall.m: count detached compiles strictly inside ser_compile_enter/leave via g_ser_detached_compiles under g_ser_mu, and wait up to 250 ms in dm_gfx_teardown for g_warm_detached_inflight == 0. Chain identity unchanged.
+#
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index d31bf62..dee427b 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -16641,9 +16641,12 @@ static int arch_recent_present(void) {
+ // every time with the MTLBinaryArchive_Serialize thread in airntSerializeToURL (Super Mario Party's prebuild of 39,111 pairs, three crashes on an M4 Pro with macOS 27.2,
+ // after 4,000 to 22,000 pairs; GitHub issue #2513). The cause is in Metal: the host keeps the two apart. A serialization waits for the compiles under way and holds new ones
+ // back until it is written (writer first: the prebuild's 14 workers would otherwise keep it waiting for good); the compiles of the archive's own paths go through here
++@interface WarmPrepareState : NSObject { @public _Atomic int detached; int live_workers; os_unfair_lock lock; int ser_active, ser_detached; } @end
++@implementation WarmPrepareState @end
+ static pthread_mutex_t g_ser_mu = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t g_ser_cv = PTHREAD_COND_INITIALIZER;
+-static int g_ser_compiles, g_ser_plain, g_ser_want;   // compiles under way, those without a capture period, serializations waiting or under way
++static int g_ser_compiles, g_ser_detached_compiles, g_ser_plain, g_ser_want;   // compiles under way, those owned by detached warm_prepare workers, those without a capture period, serializations waiting or under way
++static __thread __unsafe_unretained WarmPrepareState *t_warm_prepare_state;
+ static _Atomic uint64_t g_ser_held_ns, g_ser_holds;   // compiles held back by a serialization: time in all, how many
+ // Whether a compile runs on the SUBMIT path (engine-patches/0504, review L6): the stall watchdog does not count seconds in which one does. A compile is on that path when its thread is inside a
+ // graphics API call (dm_host_work, set by gfx_enter) or is the encode thread; the prewarm head and tail, the archive's queue and the Metal 4 harvesters are not (their threads are not)
+@@ -16660,11 +16663,27 @@ static void ser_compile_enter(int plain) {
+         uint64_t t0 = bp_now(); while (g_ser_want) pthread_cond_wait(&g_ser_cv, &g_ser_mu);
+         atomic_fetch_add(&g_ser_held_ns, bp_now() - t0); atomic_fetch_add(&g_ser_holds, 1);
+     }
++    WarmPrepareState *ws = t_warm_prepare_state;
++    if (ws) {
++        ws->ser_active++;
++        if (ws->ser_detached) g_ser_detached_compiles++;
++    }
+     g_ser_compiles++; g_ser_plain += plain; pthread_mutex_unlock(&g_ser_mu);
+ }
+ static void ser_compile_begin(void) { ser_compile_enter(0); }
+ static void plain_compile_begin(void) { ser_compile_enter(1); }
+-static void ser_compile_leave(int plain) { fg_compile_leave(); pthread_mutex_lock(&g_ser_mu); g_ser_plain -= plain; if (--g_ser_compiles <= atomic_load_explicit(&g_warm_detached_inflight, memory_order_acquire) && g_ser_want) pthread_cond_broadcast(&g_ser_cv); pthread_mutex_unlock(&g_ser_mu); }
++static void ser_compile_leave(int plain) {
++    fg_compile_leave();
++    pthread_mutex_lock(&g_ser_mu);
++    WarmPrepareState *ws = t_warm_prepare_state;
++    if (ws) {
++        ws->ser_active--;
++        if (ws->ser_detached) g_ser_detached_compiles--;
++    }
++    g_ser_plain -= plain;
++    if (--g_ser_compiles <= g_ser_detached_compiles && g_ser_want) pthread_cond_broadcast(&g_ser_cv);
++    pthread_mutex_unlock(&g_ser_mu);
++}
+ static void ser_compile_end(void) { ser_compile_leave(0); }
+ static void plain_compile_end(void) { ser_compile_leave(1); }
+ // A stuck capture must not stop every later compile behind a waiting write: after g_ser_wait_ms the write can proceed beside captures of other periods. An unresolved plain compile
+@@ -16676,15 +16695,14 @@ static void ser_compile_enter(int plain) {
+ static int g_ser_wait_ms = SER_WAIT_MS, g_ser_tool_wait_ms = SER_TOOL_WAIT_MS;
+ static int ser_begin(void) {
+     pthread_mutex_lock(&g_ser_mu);
+-    int det = atomic_load_explicit(&g_warm_detached_inflight, memory_order_acquire);
+     g_ser_want++;
+-    if (g_ser_compiles > det) {
++    if (g_ser_compiles > g_ser_detached_compiles) {
+         const int wait_ms = g_pre_tool ? g_ser_tool_wait_ms : g_ser_wait_ms;
+         struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += wait_ms / 1000; until.tv_nsec += (long)(wait_ms % 1000) * 1000000;
+         if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+-        while (g_ser_compiles > atomic_load_explicit(&g_warm_detached_inflight, memory_order_acquire) && pthread_cond_timedwait(&g_ser_cv, &g_ser_mu, &until) != ETIMEDOUT) {}
+-        int left = g_ser_compiles, plain = g_ser_plain;
+-        static _Atomic int told; if (left > atomic_load_explicit(&g_warm_detached_inflight, memory_order_acquire) && !atomic_exchange(&told, 1)) MLOG("pipeline archive: %d compiles still under way after %d ms (%d plain): %s", left, wait_ms, plain,
++        while (g_ser_compiles > g_ser_detached_compiles && pthread_cond_timedwait(&g_ser_cv, &g_ser_mu, &until) != ETIMEDOUT) {}
++        int left = g_ser_compiles, det = g_ser_detached_compiles, plain = g_ser_plain;
++        static _Atomic int told; if (left > det && !atomic_exchange(&told, 1)) MLOG("pipeline archive: %d compiles still under way after %d ms (%d plain): %s", left - det, wait_ms, plain,
+             plain ? "the period is not written before those compiles report their errors" : "the write goes ahead beside captures of other periods (Metal may crash on that, see ser_begin)");
+     }
+     int plain = g_ser_plain; pthread_mutex_unlock(&g_ser_mu);
+@@ -18629,8 +18647,6 @@ @implementation WarmTask @end
+ @interface WarmLoad : NSObject { @public dispatch_group_t done; id shader; } @end
+ @implementation WarmLoad @end
+ static NSMutableDictionary<NSString *, WarmLoad *> *g_warm_loads;
+-@interface WarmPrepareState : NSObject { @public _Atomic int detached; int live_workers; os_unfair_lock lock; } @end
+-@implementation WarmPrepareState @end
+ static _Atomic int g_warm_prepare_detached;
+ static void (*g_warm_task_hook)(long idx);
+ static void warm_dict_reset(void) {
+@@ -19136,12 +19152,14 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long head, long lines) {
+     __block _Atomic long next = 0;
+     dispatch_group_t g = dispatch_group_create();
+     for (int w = 0; w < workers; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++        t_warm_prepare_state = st;
+         for (;;) {
+             if (warm_task_abort(st) || warm_budget_exceeded()) break;
+             long i = warm_claim_index(&next, n); if (i < 0) break;
+             if (g_warm_task_hook) g_warm_task_hook(i);
+             warm_task_c(tasks[(NSUInteger)i], st);
+         }
++        t_warm_prepare_state = nil;
+         os_unfair_lock_lock(&st->lock);
+         if (atomic_load_explicit(&st->detached, memory_order_relaxed)) atomic_fetch_sub(&g_warm_detached_inflight, 1);
+         else st->live_workers--;
+@@ -19175,7 +19193,13 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long head, long lines) {
+             st->live_workers = 0;
+             if (inflight > 0) atomic_fetch_add(&g_warm_detached_inflight, inflight);
+             os_unfair_lock_unlock(&st->lock);
+-            pthread_mutex_lock(&g_ser_mu); pthread_cond_broadcast(&g_ser_cv); pthread_mutex_unlock(&g_ser_mu);
++            pthread_mutex_lock(&g_ser_mu);
++            if (!st->ser_detached) {
++                st->ser_detached = 1;
++                g_ser_detached_compiles += st->ser_active;
++            }
++            pthread_cond_broadcast(&g_ser_cv);
++            pthread_mutex_unlock(&g_ser_mu);
+             atomic_store(&g_warm_prepare_detached, 1);
+             detached = 1;
+             if (stop_break && !stall_break) {
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index af3aea1..ff2c740 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -76,6 +76,8 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     pthread_mutex_unlock(&g_pp_mu);
+     mtl_wake_teardown();
+     dispatch_group_wait(bg_group(), DISPATCH_TIME_FOREVER);
++    // Give any detached warm_prepare workers a short bounded window (250 ms) to finish winding down before clearing shared tables.
++    for (int i = 0; i < 50 && atomic_load_explicit(&g_warm_detached_inflight, memory_order_acquire) > 0; i++) usleep(5000);
+     mtl_session_reset();   // the background work is done (bg_group): nothing reads these any more
+ 
+     if (g_q) {
+diff --git a/dm/gfx/tests/t_pso_warm_stall.m b/dm/gfx/tests/t_pso_warm_stall.m
+index 11ab57e..a412902 100644
+--- a/dm/gfx/tests/t_pso_warm_stall.m
++++ b/dm/gfx/tests/t_pso_warm_stall.m
+@@ -200,6 +200,32 @@ int main(void) {
+         dispatch_semaphore_signal(g_hook_release);
+         EXPECT("next<n: detached_inflight returns to 0", 1, wait_inflight_zero(1000));
+ 
++        // 6. Detached warm worker outside ser_compile_enter must NOT let ser_begin bypass an active gameplay compile (G-1.32)
++        reset_env();
++        setenv("DM_PSO_PREPARE_THREADS", "1", 1);
++        setenv("DM_PSO_PREPARE_STALL_MS", "100", 1);
++        g_hook_entered = dispatch_semaphore_create(0);
++        g_hook_release = dispatch_semaphore_create(0);
++        atomic_store(&g_hook_target, 0);
++        g_warm_task_hook = stall_hook;
++        mtl_init();
++        g_msl_dir = g_dir; g_shmap = g_map;
++        warm_start();
++        EXPECT("ser_gate: detached_inflight == 1", 1, atomic_load(&g_warm_detached_inflight));
++        // Simulate an active gameplay compile while the detached warm worker is outside ser_compile_enter
++        ser_compile_begin();
++        g_ser_wait_ms = 250;
++        uint64_t ser_t0 = bp_now();
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80 * (int64_t)NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++            ser_compile_end();
++        });
++        ser_begin();
++        uint64_t ser_dt_ms = (bp_now() - ser_t0) / 1000000ull;
++        ser_end();
++        EXPECT("ser_gate: waited for active gameplay compile (>= 60 ms)", 1, ser_dt_ms >= 60);
++        dispatch_semaphore_signal(g_hook_release);
++        EXPECT("ser_gate: detached_inflight returns to 0", 1, wait_inflight_zero(1000));
++
+         g_warm_task_hook = NULL;
+         dm_gfx_teardown();
+         [NSFileManager.defaultManager removeItemAtPath:g_dir error:nil];

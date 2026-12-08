@@ -1,0 +1,1115 @@
+# 0543 — nvn: DM_NVN_MEMLESS, depth targets made memoryless (MTLStorageModeMemoryless), their private texture given back (off by default)
+#
+# STATUS (2026-11-28): COMPILED in the real host build and TESTED on this Mac (M1 Pro = Apple7, macOS 27.3, Xcode 27.2) through the replay; NOT run with a game, NOT run on a
+# device (iPhone16,1 / A17 Pro = Apple9). Off by default: with DM_NVN_MEMLESS unset every hook is one int test and the rendering path is the one without this patch.
+#   * RECUT (2026-11-28, evening) on 0542's wide scan, which fuses a pass's resolves across all its draws and several colour attachments in one pass: mlz_pass asks
+#     msf_fused(slot) whether the opening pass carries a planned resolve of that slot (it read 0542's one-resolve plan); the msf_plan, copy_t2t_enc and Makefile hunks cut
+#     again on the new 0542, the same lines.
+#   * ONE FIX in this recut (an external review's question, checked against the code): a memoryless attachment needs its pass to run to its own end (a cut inside the pass
+#     stores nothing of it and loads it back for the rest). Only pass_split_try was kept from cutting such a pass (g_mlz_att); the cuts draw_ and mtl_exec make in an open
+#     pass were not looked at (mlz_ahead reads the later ops for reads of the range, not for the pass's end): an indirect or quad conversion (ixc_run), 8-bit indices to widen
+#     (wide_run), an indirect-count record copy or CPU count read (mdx_run, mdi_count), an unaligned vertex stream (vbuf_prepare), a feedback snapshot (fb_prepare), a view
+#     upgrade (tex_by_id), a deferred update conflict (ubd_conflict), an ordering barrier after shader writes. mlz_take now asks 0542's msf_cut() once mlz_ahead finds
+#     nothing: the scan's own proof with no destination, up to an op that ends the pass (a copy, a clear of a texture or buffer, DLSS, a SET_RT to other targets) or the
+#     submission's end, MSF_SCAN_MAX ops at most, S put back exactly; anything it cannot place (an inline update, a dispatch, a counter, an event, a clear in the pass) counts
+#     as a cut. At such a pass a candidate is not promoted (later), and a memoryless range goes private before the encoder opens (MLZ_W_PASS, its text naming msf_cut;
+#     lossless: mlz_take reaches that test only when the pass clears the plane or the guest never wrote it). On the full series 0401..0544 + 0550: t_memless 819 checks x 4 +
+#     820, 0 failed; dm/gfx/tests/t_ms_fuse 314 x 8 (its case 5: a fused 4x colour + 4x depth, 16 draws a frame, frames 0-7: depth memoryless at frame 3, colour at frame 4,
+#     every frame == off, 7 resolves taken, no demotion; frame 8, whose pass an indirect quad draw would cut: 2 demotions before the encoder, 0 lossy, == off); t_memless_ab
+#     (0544) 58 x 4. The lines below are this patch's first cut, still true of it (its hooks did not move, but for the msf_plan one: 18095 [18099]; mlz_take's msf_cut test
+#     is line 18369 [18373]).
+#   * scripts/build-host.sh device with 0401..0544 + 0550: 0 fuzz / offset lines for every patch; 78/78 host sources compiled; exports 3331 -> 3364, none lost (one more than
+#     with 0541 + 0542 alone: own_alias_release_locked, nvn_owner.m); nvn_mtl.m's compile has the same 65 warnings, text for text, as without 0543 / 0544; nvn_owner.m none.
+#     scripts/build-host.sh simulator: applies and builds, 73/78 as before (the same 5 failures: nvn_mtl.m stops at its line 5, MetalFX/MetalFX.h, absent from the simulator
+#     SDK, before any line of this patch), so the device build and the macOS -Wall build of the tests below are the compile proof (the same 65 warnings as without the patch).
+#   * HOST_TESTS=1 scripts/build-host.sh device simulator: the engine's 68 self-tests on the built tree, 68 PASS / 0 FAIL with the switches unset, and 68 PASS / 0 FAIL
+#     again with DM_NVN_MEMLESS=1 in their environment (two of them attach a depth target, lazy_clear_order and readback, and read the switch; none of their targets is in
+#     scope, so nothing is promoted: the run shows the switch leaves out-of-scope targets alone; t_memless below is the exercise). t_tiled_resolve, t_clear_msaa,
+#     t_pso_msaa, t_unwritten_store, t_image_attachment_store, t_attachment_capacity, t_dead_targets, t_lazy_clear_order and t_readback pass again with DM_NVN_MEMLESS=1
+#     DM_NVN_MS_FUSE=1 DM_MEMORYLESS_AUDIT=2, and t_ms_fuse (0542) passes on the tree with this patch.
+#   * dm/gfx/tests/t_memless (added here; make GAME=<id> check_t_memless): 819 checks, 0 failed, each of DM_PSO_MTL4 0/1 x DM_NVN_ENC_THREAD 0/1 under MTL_DEBUG_LAYER=1
+#     MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1, then once without the validation layer. Hand-made records through mtl_exec, frame by frame (mtl_set_frame),
+#     against the same records with the switch off, memcmp of every frame's output; each readback twice: the engine's own Metal 4 submission (whose state is its commit
+#     feedback) and a legacy command buffer with errorOptions = EncoderExecutionStatus and a log state (status Completed, [cmdBuf logs] empty):
+#       1   a Depth32Float target cleared every frame, never read: promoted at frame 3 (after frames 0, 1, 2 clean), its private texture out of the tables (tex_get nil, no
+#           sharing entry), 5 memoryless passes in 8 frames, frames 0-7 == off; another surface over its bytes (an R32F texture object registered at its offset) reads
+#           nothing of it (still memoryless), the depth itself registered after the promotion demotes it. 1b: a 2048x2048 target behind a 64x64 colour target (its clear is
+#           larger than the pass): == off, the 16 MB texture and its heap deallocated, and without the validation layer (820 checks then) the device's allocated size falls
+#           by 18.0 MB (43.1 -> 25.2 MB, the heap) once it leaves the recycle pool; under the layer it does not move (the layer keeps what it tracked)
+#       2   read back: a texture ID over it (registered) -> never promoted; loaded by a second pass -> never promoted; copied later in the promoted frame's own submission ->
+#           demoted before the encoder opened (the lookahead), the pictures and the copy == off; copied in a later submission -> demoted at the copy, counted lossy, the copy
+#           reads the private texture made again (the documented loss), every picture == off; the same with DM_MEMORYLESS_AUDIT=1 (a child process) stops with SIGABRT and
+#           "[RED] memoryless audit (DM_MEMORYLESS_AUDIT=1): a promoted range met an operation the promotion did not foresee (the source of a copy, ser=986002): stopping here"
+#       3   D24S8 (Depth32Float_Stencil8 on both slots): stencil written and tested in one pass -> memoryless; stencil written in one pass and tested in the next -> private (the
+#           stencil is kept: "a pass loads its stencil after the guest wrote it"); stencil never written -> memoryless, stencil loaded DontCare and stored DontCare
+#       4   a 4x RGBA8 target whose resolve DM_NVN_MS_FUSE fuses + its 4x depth: both memoryless (colour MultisampleResolve from frame 4, depth DontCare from frame 3), the
+#           resolved texture == off in every frame, 7 fused resolves taken
+#     A negative control (the twin's store left at Store) is refused by the validation layer: "Deferred Store Action Validation storeAction unsupported for Memoryless attachment".
+#   * tools/metal-oracle G / H (iBuilderNX): the engine's own form with Metal 4 encoders and its deferred stores (Unknown at creation, set at the pass end) is byte-identical
+#     to private for Depth32Float, Depth32Float_Stencil8 on both slots with the stencil written and tested in the pass, and 4x colour + 4x depth resolved in the pass
+#     (G_d32 / G_ds / G_ms, memcmp == 0, no error, no log); a memoryless texture in a residency set is refused ("residency sets do not support memoryless resources", G_d32_res:
+#     the twin is never res_add'ed); a memoryless twin has allocatedSize 0 and costs the device's allocation nothing (H_memless); setPurgeableState:Empty frees nothing of the
+#     footprint on this Mac and a command buffer that still references the resource is refused at commit (H_tex / H_heap / H_read: why this patch releases the private texture
+#     instead of purging it); releasing it frees its 64 MB at once (H_free / H_free_heap).
+#
+# BASE: the tree scripts/build-host.sh builds — $IOSBUILDER_WORKTREE/out-stage/out-engine/engine (nvn_mtl.m 20 792 lines) + engine-patches/0401..0539 + 0541 + 0542 in name order:
+#   nvn_mtl.m 23 482 lines, blob a1486f2680f0 (the index lines below; 0542 of the wide scan); 0550 (after this one) touches none of these files.
+#
+# WHAT IT DOES (the design: docs/ENGINE-ACCEL.md §3.1.3 of iBuilderNX, with what proved wrong or impossible refused below)
+#   A range — (NVNmemoryPool, offset, size, format, width, height, samples), never the NVNtexture pointer (the game copies those by value) — is watched from the first pass that
+#   attaches a depth target in scope: Depth16 / Depth32F / Depth24S8 / Depth32FS8 (Metal Depth16Unorm, Depth32Float, Depth32Float_Stencil8), 2D or 2D multisample, one level,
+#   one layer, in a GPU-only physical pool (CPU_NO_ACCESS, not virtual, not sparse), no DISPLAY / VIDEO / LINEAR / SPARSE / IMAGE flag, attached as itself (no format, level,
+#   layer or target view, no shadow), its private texture its own allocation or alone in a recycled heap (rh_place; a heap of several textures gives nothing back).
+#   The state machine (mlz_rec.state): OBSERVE -> MEMLESS (promotion) -> PRIVATE (demotion, permanently_private); OBSERVE -> PRIVATE (rejected, for the session). Two validities
+#   per plane: g_dv / g_sv, the guest's (1 once a pass wrote or cleared the plane; 0 when another surface is attached over the range; never 0 for a DontCare store —
+#   nvnCommandBufferDiscardDepthStencil is not recorded at all, hle_nvn.c: it cannot clear them), and h_dv / h_sv, what memory holds (the last real store). A Load of a plane the
+#   guest never wrote is no read (the twin takes it DontCare: a D24S8 whose stencil no draw writes is DontCare / DontCare on both stencil actions).
+#   Rejected / demoted, with the reason the [memless] line names: a pass that loads a plane the guest wrote; a clear-only pass; a layered pass; a view; a texture ID over the
+#   bytes (mtl_reg_tex, and one scan of the registrations when the range is first seen: a texture can be sampled, by handle, bindless or through a pool table, only through
+#   an ID; only the surface itself counts: another surface over the bytes is another host texture, which the engine keeps apart, so it only ends the guest's content of the
+#   range); a binding of such an ID reaching tex_fast_rid (every texture a shader can reach on any stage resolves there: TEX, the 32-bit handles of NVN_RB_TEXU read from a
+#   uniform buffer, TEXD, TEXA, images, pool and handle tables); a copy from or into it (copy_t2t incl. a Downsample in a pass of its own, copy_t2b, copy_b2t), a clear outside a
+#   pass (clear_tex), a CPU read or write (mtl_read_texels, mtl_tex_cpu_written), a DLSS input; and, once memoryless, a later op of the same submission that reads it
+#   (mlz_ahead: op_next from the opening draw, 4096 ops), an engine path that makes its private texture again (tex_mtl_), a multisample colour slot whose resolve is not fused.
+#   Promotion after MLZ_CLEAN = 3 frames that used the range with no fault (frames 0, 1, 2 at the earliest), at the next pass that can take the twin, before its encoder opens:
+#   the twin is made (storageMode Memoryless, usage RenderTarget alone, never res_add), the private texture is released (nvn_owner.m own_alias_release_locked: every serial entry
+#   naming it, then its sharing entry, retired after the submission in flight; its texture IDs drop their views, as tu_pass does; refused if a pin holds it) and the pass
+#   attaches the twin, loaded Clear (or DontCare) and stored DontCare (sd_finish). Every other path still resolves the tex_t to a private texture: one that asks makes it again
+#   (tex_mtl_: a new private texture, zeroed) — the synchronous reallocation to private — and the range is PRIVATE for the session. A demotion found at the pass opening is
+#   lossless when the pass clears; one found at an op outside a pass (a later submission's copy, a registration) loses that frame's content of the range, is counted lossy and
+#   logged [RED]; with DM_MEMORYLESS_AUDIT (0541) set, a lossy demotion stops the process instead (MLOG [RED] + abort), so a test sees it.
+#   A multisample colour target whose resolve 0542 fuses (DM_NVN_MS_FUSE=1) is watched from its first fused pass, the same way; memoryless, it is stored MultisampleResolve
+#   (never StoreAndMultisampleResolve: tools/metal-oracle C_d2) and stays so only while every pass of it is fused (a pass that is not goes private before its encoder opens).
+#   The engine's own pass split (pass_split_try, DM_NVN_PASS_SPLIT) is not taken while a memoryless attachment is open (it would store and load the pass's attachments). The
+#   blueprint's "sub_cut must not split a pass while a memoryless attachment is active" names g_rce, which does not exist: the open render encoder is g_enc, and sub_cut already
+#   returns while g_enc is set (it commits between passes only); pass_split_try is the one that ends a pass to cut, and it is the one guarded (g_mlz_att). The cuts a
+#   draw makes in an open pass for its own preparation (conversions, copies, snapshots, deferred updates) are not guarded: a pass that may meet one takes no twin
+#   (mlz_take asks 0542's msf_cut before the encoder opens; the fix of the recut above).
+#   Counters: memless_passes, saved_bytes (the private bytes the memoryless ranges do not hold now), promotions, demotions (with reason, lossy ones apart), rejections (with
+#   reason), in the [memless] line at frame 2 and every 300 frames, and at each promotion / rejection / demotion (64 named lines at most).
+#
+# REFUSED, WITH THEIR REASON (in code: a range out of scope stays private, with its reason)
+#   * purging the private texture (setPurgeableState:Empty) instead of releasing it: measured on this Mac (tools/metal-oracle H_tex / H_heap / H_read), Empty gives no footprint
+#     back, the content stays readable, and a command buffer referencing an Empty resource is refused at commit by the validation layer ("is in volatile or empty purgeable state
+#     at commit") — an engine path the promotion did not foresee would fault on it. The release through the engine's own tables gives the memory back (1b, H_free) and leaves
+#     every path a valid private texture.
+#   * guest_valid = 0 on nvnCommandBufferDiscardDepthStencil: hle_nvn.c records nothing for it (an empty function); recording it would change the record format and what
+#     GetCommandMemoryUsed reports, which games size heaps by. Only "another surface over the range" clears the guest's validity.
+#   * a heap of several textures (a resolution family's image heap, a storage pair) as the private texture: releasing it gives nothing back (MLZ_W_HEAP).
+#   * DM_AB alternation of the switch: a memoryless range cannot go back to private without losing its content; DM_NVN_MEMLESS=ab reads as off, with a [RED] line.
+#   * multisample colour twins while a diagnostic reads colour attachments (DM_NVN_MAGSCAN, DM_NVN_TEXDUMP, DM_NVN_TEXSNAP): off for that run, said once.
+#
+# WHAT DOES NOT TRANSFER FROM THIS MAC (M1 Pro, Apple7) TO THE TARGET (iPhone16,1, A17 Pro, Apple9): the validation layer's verdicts are the same code, the GPU is not. Not proved
+#   here: the tile memory a memoryless Depth32Float_Stencil8 takes on Apple9 (a large twin may need more tile memory than a smaller private target's pass, which Metal then
+#   splits internally: no API sign of it); the iOS footprint accounting of the released texture (the iPhone's recycle policy frees an idle heap within 2 s, at once under
+#   pressure: nvn_rt_recycle.h); the gain itself (bandwidth, GPU time, memory) on a game; and which ranges a real game leaves eligible (games that sample their depth, or register
+#   it in a texture pool, keep it private by construction).
+#
+# HOOKS (line numbers in nvn_mtl.m after this patch, 23 895 lines; after 0544 too, 24 036 lines, in brackets), each one int test when off:
+#   2564 declarations (g_mlz_mode, g_mlz_watch, g_mlz_pn, g_mlz_att, g_mlz_force_private, the mlz_* prototypes, the MLZ_W_* reasons) [2564]
+#   3641 mtl_set_frame -> mlz_frame [3644]            6181 / 19463 mtl_tex_cpu_written, mtl_read_texels -> mlz_tex_op (CPU) [6184 / 19603]
+#   6825 tex_mtl_resolve, before a new host texture is made -> mlz_made [6828]
+#   7799 rp_begin_ex_ colour attach -> mlz_color [7802]   7837 depth attach -> mlz_depth [7840]   7897 the own-clear pass skips a memoryless twin [7900]
+#   7917 after msf_attach -> mlz_pass [7920]          8016 rt_dims -> mlz_twin [8020]          9229 mtl_reg_tex -> mlz_tex_op (pool) [9233]
+#   9671 tex_fast_rid -> mlz_tex_op (sampled) [9675]  16014 / 16022 sd_finish -> mlz_store / mlz_pass_end [16018 / 16026]
+#   18095 msf_plan -> mlz_twin (a memoryless source)  [18099]   18160-18535 the mlz_* block, after 0542's msf_* block [18164-18539]; its mlz_pass asks msf_fused,
+#   its mlz_take msf_cut (0542, at the end of the file)
+#   19410 copy_t2b, 19541 copy_b2t, 20023 copy_t2t_enc (after msf_take), 20292 dlss_eval, 20404 clear_tex -> mlz_tex_op [19550, 19681, 20163, 20432, 20544]
+#   20538 pass_split_try: no split while a memoryless attachment is open [20678]
+#   nvn_geometry.inc geo_color_omit_ -> mlz_twin; nvn_owner.h / nvn_owner.m own_alias_release_locked; docs/env_switches.tsv one row; dm/gfx/tests/t_memless.m and its rule.
+#
+# Apply with: `patch -p1` at the root of the engine tree, after 0542 (scripts/build-host.sh does, in name order). Regenerate it if that tree moves: the index lines below are
+# the blobs it was cut against.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index a1486f2680f0..717f8662c4a9 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -2559,6 +2559,21 @@
+ static int g_msf_mode = -1, g_msf_n;
+ static void msf_attach(MTL4RenderPassDescriptor *pd);   // rp_begin_ex_: put the resolves this pass ends with on its descriptor
+ static int msf_store(int slot);                          // sd_finish: 1 when that colour slot's store must resolve
++// 0543, DM_NVN_MEMLESS (the mlz_* block after 0542's msf_* block): depth targets promoted to MTLStorageModeMemoryless, their private texture given back. g_mlz_mode is 0 when the
++// switch is unset (read at the first pass that attaches a depth target) and g_mlz_watch / g_mlz_pn / g_mlz_att stay 0 while no range is watched, so each hook below is one int test
++static int g_mlz_mode = -1, g_mlz_watch, g_mlz_pn; static uint32_t g_mlz_att;   // watch: ranges observed or memoryless; pn: ranges attached by the pass being encoded; att: its memoryless planes
++static int g_mlz_force_private;   // 0544 (DM_NVN_MEMLESS_AB): frames drawn private on purpose, the A of the A/B; the private twins they make are expected (mlz_made)
++static int mlz_depth(MTL4RenderPassDescriptor *pd, int clear_only);           // rp_begin_ex_: 1 when it attached the depth target's memoryless twin itself (attach not called)
++static int mlz_color(MTL4RenderPassDescriptor *pd, int slot, int clear_only); // the same for a multisample colour slot whose resolve 0542 fuses
++static void mlz_pass(MTL4RenderPassDescriptor *pd, int clear_only);          // rp_begin_ex_, after msf_attach: what the pass does to the watched ranges, the twins' load actions
++static void mlz_store(int depth, int idx, int wrote, MTLStoreAction *sa);    // sd_finish: a twin's store (DontCare / MultisampleResolve), the ranges' validity
++static void mlz_pass_end(void);                                               // sd_finish, after its stores
++static void mlz_tex_op(const tex_t *t, int why);               // an operation on a watched range outside a render pass (copy, clear, CPU, registration, binding)
++static void mlz_made(const tex_t *t);                                         // tex_mtl_ makes a host texture: over a memoryless range, an engine path asked for its private texture
++static id<MTLTexture> mlz_twin(const tex_t *t);                               // the twin a memoryless range is attached as (rt_dims, msf_plan, geo_color_omit_): its size and format
++static void mlz_frame(uint64_t f);                                            // mtl_set_frame
++enum { MLZ_W_NONE, MLZ_W_LOAD, MLZ_W_LOAD_S, MLZ_W_OWN_CLEAR, MLZ_W_CLEAR_ONLY, MLZ_W_VIEW, MLZ_W_POOL, MLZ_W_SAMPLE, MLZ_W_COPY_SRC, MLZ_W_COPY_DST, MLZ_W_CLEAR_TEX,
++       MLZ_W_CPU, MLZ_W_DLSS, MLZ_W_NOT_FUSED, MLZ_W_REMADE, MLZ_W_AHEAD, MLZ_W_PASS, MLZ_W_RELEASE, MLZ_W_MAKE, MLZ_W_HEAP, MLZ_W_N };
+ void mtl_sub_begin(void) {
+     mtl_init(); mem_trim_if_requested();   // 0512: a trim asked for since the last submission, before anything of this one is encoded
+     g_sub_serial++; g_seg = 0; g_vis_need = 1;   // until its first samples-passed reset or report (vis_need_scan)
+@@ -3623,7 +3638,7 @@
+              (unsigned long long)g_mla.resolve, (unsigned long long)g_mla.resolve_later, (unsigned long long)g_mla.resolve_same,
+              (unsigned long long)g_mla.load_undef, (unsigned long long)g_mla.alias, (unsigned long long)g_mla.alias_same, (unsigned long long)g_mla.clean);
+ }
+-void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); if (ab_len()) ab_frame(f); gpu_capture_frame(f); mtl_mem_pressure_tick(f); mla_frame(f); }   // 0512: the headroom watermark
++void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); if (ab_len()) ab_frame(f); gpu_capture_frame(f); mtl_mem_pressure_tick(f); mla_frame(f); if (g_mlz_mode > 0) mlz_frame(f); }   // 0512: the headroom watermark
+ // GPU timing registration: gpu_tag_begin(frame) before commit, gpu_tag_done(frame, GPU start, GPU end) on completion (seconds on the CACurrentMediaTime base).
+ // Old-queue command buffers go through gpu_tag_f; the Metal 4 main submission backfills in the feedback of mtl_sub_commit (when switching to Metal 4 all the call sites were lost and the GPU column of the timing line became empty)
+ static void gpu_tag_begin(uint64_t f) {
+@@ -6163,6 +6178,7 @@
+     return (((id<MTLTexture>)o).usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0;
+ }
+ void mtl_tex_cpu_written(const tex_t *t) {
++    if (g_mlz_watch) mlz_tex_op(t, MLZ_W_CPU);   // 0543
+     uint64_t serial = t->serial;
+     if (!serial) return;
+     // nvn_ft_poll can mark a snapshot after Finalize. Serialize the live check with release (g_smu → g_cpu_tex_mu), so that mark goes straight to retired metadata.
+@@ -6806,6 +6822,7 @@
+     id<MTLTexture> mt = tex_linear(t); int tu = 0;
+     if (!mt && t->pool && nvn_sparse_pool(t->pool)) mt = sparse_gpu_make(t);   // a large one in a sparse pool: only the tiles the game maps take memory
+     if (!mt) {
++        if (g_mlz_watch) mlz_made(t);   // 0543 DM_NVN_MEMLESS: a host texture made over a memoryless range
+         MTLTextureDescriptor *d = tex_desc(t, 0);
+         if (!d) return NULL;
+         tu = (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && rh_fits(t, d.usage);   // a render target another one may draw over (tu_pass)
+@@ -7779,7 +7796,7 @@
+     for (int i = 0; i < R.rt.n; i++) {
+         if (!R.rt.color[i] || (clear_only == 1 && !R.clear_c[i]) || (g_geo_omit_colors && !R.clear_c[i])) continue;
+         if (rt_dup_slot(&R.rt, i)) continue;   // a slot attached twice is not attached (see rt_dup_slot)
+-        attach(pd.colorAttachments[i], R.rt.color[i], &R.rt.cview[i], R.rt.has_cview[i]);
++        if (!(g_mlz_watch && mlz_color(pd, i, clear_only))) attach(pd.colorAttachments[i], R.rt.color[i], &R.rt.cview[i], R.rt.has_cview[i]);   // 0543: or its memoryless twin
+         if (!pd.colorAttachments[i].texture) continue;
+         any = 1;
+         pd.colorAttachments[i].loadAction = R.clear_c[i] ? MTLLoadActionClear : MTLLoadActionLoad;
+@@ -7817,7 +7834,7 @@
+     }
+     // clear_only: 0 attach all, 1 only those with clears
+     if (R.rt.depth && !(clear_only == 1 && !R.clear_d && !R.clear_s)) {
+-        attach(pd.depthAttachment, R.rt.depth, &R.rt.dview, R.rt.has_dview);
++        if (!(g_mlz_mode && mlz_depth(pd, clear_only))) attach(pd.depthAttachment, R.rt.depth, &R.rt.dview, R.rt.has_dview);   // 0543 DM_NVN_MEMLESS: or its memoryless twin
+         id<MTLTexture> t = pd.depthAttachment.texture;
+         MTLPixelFormat pf = t.pixelFormat;
+         // Combined storage stays on both attachments: single-plane descriptors work
+@@ -7877,6 +7894,7 @@
+             MTLRenderPassAttachmentDescriptor *a = i < (NSUInteger)R.rt.n ? pd.colorAttachments[i] : pd.depthAttachment.texture ? pd.depthAttachment : pd.stencilAttachment;
+             int ds = i == (NSUInteger)R.rt.n, cd = ds && pd.depthAttachment.texture && pd.depthAttachment.loadAction == MTLLoadActionClear, cs = ds && pd.stencilAttachment.texture && pd.stencilAttachment.loadAction == MTLLoadActionClear;
+             if (!a.texture || (ds ? !cd && !cs : a.loadAction != MTLLoadActionClear)) continue;
++            if (a.texture.storageMode == MTLStorageModeMemoryless) continue;   // 0543: a memoryless twin stores nothing, so what lies outside the pass is never seen: its own Clear is enough
+             NSUInteger nl = g_rp_layered ? 1 : att_layers(a, ds ? &R.rt.dview : &R.rt.cview[i], ds ? R.rt.has_dview : R.rt.has_cview[i]);
+             if (nl < 2 && mip_extent(a.texture.width, a.level) <= pw && mip_extent(a.texture.height, a.level) <= ph) continue;
+             MTL4RenderPassDescriptor *cp = [MTL4RenderPassDescriptor new];
+@@ -7896,6 +7914,7 @@
+         }
+     }
+     if (g_msf_mode) msf_attach(pd);   // 0542 DM_NVN_MS_FUSE: the resolve this pass ends with rides on its store (before the audit and the store bookkeeping below, which see it)
++    if (g_mlz_mode) mlz_pass(pd, clear_only);   // 0543 DM_NVN_MEMLESS: the watched ranges this pass attaches, the twins' load actions (after the fusion, which a colour twin needs)
+     // Bandwidth ledger: attachments with Load count as load, all attachments count as store (currently always Store)
+     mla_pass(pd);   // DM_MEMORYLESS_AUDIT: does this pass resolve its own multisample attachments?
+     int nload = 0, natt = 0;
+@@ -7994,7 +8013,7 @@
+     for (int i = 0; i < R.rt.n && i < 8 && !t0; i++) if (R.rt.color[i]) {
+         t0 = tex_mtl_replay(R.rt.color[i]); level = R.rt.has_cview[i] && R.rt.cview[i].set_levels ? R.rt.cview[i].base_level : 0;
+     }
+-    if (!t0 && R.rt.depth) { t0 = tex_mtl_replay(R.rt.depth); level = R.rt.has_dview && R.rt.dview.set_levels ? R.rt.dview.base_level : 0; }
++    if (!t0 && R.rt.depth) { t0 = mlz_twin(R.rt.depth); if (!t0) t0 = tex_mtl_replay(R.rt.depth); level = R.rt.has_dview && R.rt.dview.set_levels ? R.rt.dview.base_level : 0; }
+     *tw = t0 ? mip_extent(t0.width, level) : 16384; *th = t0 ? mip_extent(t0.height, level) : 16384;   // no targets: an attachment-less pass can be up to 16384 (bare_dims)
+ }
+ // There are pending clears but no draw in the pass: open a pass once to land the clears
+@@ -9207,6 +9226,7 @@
+ }
+ void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
+     int id_ = tid; if (id_ < 0) return;
++    if (g_mlz_watch && t) mlz_tex_op(t, MLZ_W_POOL);   // 0543 DM_NVN_MEMLESS: a texture ID over a watched range (a shader may sample it)
+     os_unfair_lock_lock(&g_rmu);
+     if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc_or_die(g_treg, n * sizeof *g_treg, "the texture registrations"); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+     // Registering what the ID already holds changes nothing: its view and the registration generation stay (the lookup still checks the base texture). About 1 in 6 of the
+@@ -9637,7 +9657,7 @@
+     r->im = (void *)CFBridgingRetain(v); r->im_of = (__bridge void *)t; r->im_rid = v.gpuResourceID._impl;
+     *rid = r->im_rid; return v;
+ }
+-static inline __attribute__((always_inline)) uint64_t tex_fast_rid(int tid, void **out) {
++static inline __attribute__((always_inline)) uint64_t tex_fast_rid_(int tid, void **out) {
+     uint64_t ep = treg_ep();   // first, as in tex_fast
+     if (tid > 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].view && g_treg[tid].view_ser == ep && (!g_treg[tid].view_pkg || g_treg[tid].view_dirty == nvn_dirty_now())) {
+         if (!g_pool_walk) g_treg[tid].used = g_tu_now;   // a binding: a use (tu_pass)
+@@ -9646,6 +9666,13 @@
+     if (t && tid > 0 && tid < g_ntreg && (__bridge void *)t == g_treg[tid].view) return g_treg[tid].view_rid;   // the view tex_by_id kept: its resource ID without a message per ID (pool_gpu)
+     return t ? t.gpuResourceID._impl : 0;
+ }
++// 0543 DM_NVN_MEMLESS: every texture a shader can reach is resolved here (a binding of any stage, a handle read from a uniform buffer, a pool or handle table): one over a
++// watched range is a read of it (a registration over the range already keeps it private: this is the net under it)
++static inline __attribute__((always_inline)) uint64_t tex_fast_rid(int tid, void **out) {
++    uint64_t r = tex_fast_rid_(tid, out);
++    if (__builtin_expect(g_mlz_watch, 0) && tid > 0 && tid < g_ntreg && g_treg[tid].ok) mlz_tex_op(&g_treg[tid].t, MLZ_W_SAMPLE);
++    return r;
++}
+ static MTLSamplerAddressMode wrapm(int w) {
+     switch (w) { case 0: case 7: return MTLSamplerAddressModeClampToEdge; case 1: return MTLSamplerAddressModeRepeat;
+         case 3: case 2: return MTLSamplerAddressModeMirrorClampToEdge; case 5: case 4: return MTLSamplerAddressModeClampToBorderColor;
+@@ -15984,6 +16011,7 @@
+         // 0542 DM_NVN_MS_FUSE: a slot whose descriptor carries a resolve target (msf_attach) must resolve: Metal refuses any other final store for it (tools/metal-oracle F_cancel).
+         // The samples are stored or not exactly as decided above: Store becomes StoreAndMultisampleResolve, DontCare becomes MultisampleResolve
+         if (g_msf_n && !t->depth && msf_store(t->idx)) sa = dead ? MTLStoreActionMultisampleResolve : MTLStoreActionStoreAndMultisampleResolve;
++        if (g_mlz_pn) mlz_store(t->depth, t->idx, t->wrote, &sa);   // 0543 DM_NVN_MEMLESS: a memoryless twin stores nothing (DontCare; a fused colour: MultisampleResolve)
+         if (t->depth == 1) [g_enc setDepthStoreAction:sa]; else if (t->depth == 2) [g_enc setStencilStoreAction:sa]; else [g_enc setColorStoreAction:sa atIndex:(NSUInteger)t->idx];
+         g_sd_n_all++; if (dead) { g_sd_n_dead++; g_sd_dead_bytes += t->bytes; g_bw_store -= t->bytes; if (udc_dead) g_udc_saved_bytes += t->bytes; }
+         if (!t->state) t->why = 5;
+@@ -15991,6 +16019,7 @@
+         if (udc_on()) PD("U %llu %s ser=%llu lv%u sl%u runtime=%s reason=%s state=%d load=%d", g_stat_pass, t->depth == 1 ? "d" : t->depth == 2 ? "s" : "c", (unsigned long long)t->ser, t->lv, t->sl, t->wrote ? "written" : "unwritten", t->wwhy == 1 ? "image_write" : t->wwhy == 2 ? "color_write_mask" : t->wwhy == 4 ? "depth_write" : t->wwhy == 5 ? "stencil_write" : "none", t->state, t->load);
+     }
+     g_nsd = 0;
++    if (g_mlz_pn) mlz_pass_end();
+ }
+ // Continue scanning in real replay order: current list -> callers at each level (return stack from the top down) -> remaining handles of this submit; the render pass necessarily ends when the submit ends (rp_flush before commit)
+ // Coverage proof (holds only if all are satisfied; anything unrecognized is treated as not holding):
+@@ -18063,6 +18092,7 @@
+     if (slot < 0) MSF_NO(MSF_W_SRC);   // another pass drew the samples, or two slots hold them
+     MTLRenderPassColorAttachmentDescriptor *a = pd.colorAttachments[slot];
+     id<MTLTexture> s = msf_have(st), d = msf_have(dt);
++    if (!s) s = mlz_twin(st);   // 0543 DM_NVN_MEMLESS: a memoryless source is attached as its twin (its private texture is gone)
+     if (!s || a.texture != s || bcrt_is(a.texture)) MSF_NO(MSF_W_FMT);   // attached through a view, a shadow, or not the texture the copy path would resolve
+     if (!d) MSF_NO(MSF_W_DST);
+     if (s.sampleCount <= 1 || (s.textureType != MTLTextureType2DMultisample && s.textureType != MTLTextureType2DMultisampleArray) || s.pixelFormat != d.pixelFormat
+@@ -18127,6 +18157,382 @@
+     PD("F %llu resolve %llu -> %llu: resolved at the store of this pass, no resolve pass", (unsigned long long)g_stat_pass, (unsigned long long)c->src->serial, (unsigned long long)c->dst->serial);
+     return d;
+ }
++// ---------- 0543, DM_NVN_MEMLESS: depth targets made memoryless, their private texture given back ----------
++// A depth or depth-stencil target that nothing reads back needs no memory between its passes: its content lives in the tiles of the pass that draws it. A range qualifies when,
++// over MLZ_CLEAN frames that use it, every pass that attaches it clears it or loads a plane the guest never wrote, and nothing else touches it: no copy from or into it, no
++// clear outside a pass, no CPU read or write, no texture ID over its bytes (a texture pool's registration: a shader could sample it, by handle or through a pool), no DLSS input,
++// no view, layer or level of it attached. Then, at the next pass that can take it and before that pass's encoder opens, the range is promoted: its private texture leaves the
++// engine's tables (nvn_owner.m own_alias_release_locked, as a render target the RT_DEAD pass releases; its memory goes back after the submission in flight) and that pass, and
++// every later one, attaches a memoryless twin instead (no residency set: Metal refuses memoryless textures there, tools/metal-oracle G_d32_res), loaded Clear or DontCare and
++// stored DontCare. A multisample colour target whose resolve 0542 fuses into its pass is watched the same way and stored MultisampleResolve, never StoreAndMultisampleResolve,
++// which Metal refuses on memoryless (tools/metal-oracle C_d2): it stays watched only while every pass of it is fused.
++// Every other path of the engine still resolves the range's tex_t to a private texture: one that asks makes it again (tex_mtl_: a new private texture, zeroed), and that range is
++// private for the rest of the session (permanently, with its reason: a demotion). A pass that cannot take the twin is seen before its encoder opens: a load of what the guest
++// wrote (lossy: that content lived in the twin), a later op of the same submission that reads it (mlz_ahead, lossless), a clear-only pass, a resolve not fused (lossless when
++// it clears). An op outside a pass after the promotion (a copy, a registration in a pool, a CPU read in a later submission) is not foreseeable: the range goes private there, its
++// content of that frame lost. DM_MEMORYLESS_AUDIT (0541) set: a lossy demotion stops the process with a [RED] line instead (a test sees it).
++// Two validities per plane, as NVN and Metal see them: g_dv / g_sv, the guest's (1 once a pass wrote or cleared the plane, 0 when another surface was attached over the range;
++// never 0 for a DontCare store), and h_dv / h_sv, what memory holds (the last pass's real store). A Load of a plane the guest never wrote is no read: the twin takes it DontCare
++// (on a Depth32Float_Stencil8 whose stencil no draw writes, both stencil actions are DontCare).
++//   unset or 0   off: the default
++//   1            on
++// Lines: [memless] at a promotion, a rejection, a demotion ([RED] when content was lost) and every 300 frames (ranges, bytes given back, passes, reasons)
++enum { MLZ_MAX = 32, MLZ_CLEAN = 3, MLZ_IDLE = 3600 };
++enum { MLZ_OBSERVE = 1, MLZ_MEMLESS, MLZ_PRIVATE };
++static const char *const k_mlz_why[MLZ_W_N] = {"none", "a pass loads its depth after the guest wrote it", "a pass loads its stencil after the guest wrote it", "unused",
++    "a clear-only pass (a later pass loads what it cleared)", "attached through a view, a layer, a level or a shadow", "a texture ID over its bytes (a texture pool's registration)",
++    "sampled through a texture ID", "the source of a copy", "the destination of a copy", "cleared outside a pass", "read or written by the CPU", "an input of DLSS",
++    "its resolve is not fused into the pass that draws it (0542)", "an engine path made its private texture again", "a later op of the same submission reads it",
++    "a pass the twin cannot take (layered, face-split, slice-merged, geometry, a diagnostic that reads attachments, a draw that may end it early: 0542's msf_cut)", "its private texture could not be released (a pin holds it)",
++    "no memoryless texture could be made", "its private texture shares a heap with other textures (a resolution family's, a storage pair's): releasing it gives nothing back"};
++typedef struct {
++    const void *pool; int64_t off; uint64_t size; uint32_t fmt, w, h, samples;   // the range: NVNmemoryPool, offset and size in it, and the surface over it (never the NVNtexture pointer)
++    alias_key ak;                    // its host texture's sharing-table key (tex_alias_key): what a promotion releases
++    uint64_t serial, seen, born;     // the last serial attached over it; the frame it was last attached in, first seen in
++    int state, kind, why;            // kind 0 depth / depth-stencil, 1 multisample colour (0542-fused)
++    uint32_t clean;                  // frames that used it with no fault, while observed
++    uint8_t used, g_dv, g_sv, h_dv, h_sv, stencil, twin;   // twin: a private texture of it exists (the A of 0544's A/B), released at its next memoryless pass
++    uint64_t passes, bytes;          // its memoryless passes; the bytes of the private texture it gave back
++    __strong id<MTLTexture> m;       // the memoryless twin
++} mlz_rec;
++static mlz_rec g_mlz[MLZ_MAX];
++static os_unfair_lock g_mlz_lk = OS_UNFAIR_LOCK_INIT;   // the records: a leaf lock (taken under g_rmu by tex_fast_rid's callers; never around a call into the engine)
++static const void *volatile g_mlz_wpool[MLZ_MAX]; static volatile int g_mlz_nwp;   // the pools of the watched ranges, read without the lock (a quick no for every other texture)
++static int g_mlz_pr[1 + 8];      // the pass being encoded: record + 1 of its depth target, of colour slot i
++static int g_mlz_nocolor;        // a diagnostic reads colour attachments (DM_NVN_MAGSCAN / TEXDUMP / TEXSNAP): colour twins off
++static uint64_t g_mlz_passes, g_mlz_fpasses, g_mlz_last_fpasses, g_mlz_promos, g_mlz_demos, g_mlz_lossy, g_mlz_rejects, g_mlz_released, g_mlz_saved;
++static uint64_t g_mlz_dwhy[MLZ_W_N], g_mlz_rwhy[MLZ_W_N]; static int g_mlz_nlog;
++static int mlz_on(void) {
++    if (g_mlz_mode < 0) {
++        int m = sw_mode("DM_NVN_MEMLESS", 0);
++        if (m >= 2) { MLOG("[RED] DM_NVN_MEMLESS=%s: not alternated with DM_AB (a target made memoryless cannot go back to private without losing its content): off", getenv("DM_NVN_MEMLESS")); m = 0; }
++        g_mlz_nocolor = getenv("DM_NVN_MAGSCAN") || getenv("DM_NVN_TEXDUMP") || getenv("DM_NVN_TEXSNAP");
++        g_mlz_mode = m;
++        if (m) MLOG("DM_NVN_MEMLESS=1: a depth target nothing reads back becomes memoryless after %d clean frames, its private texture given back (engine-patches/0543)%s", MLZ_CLEAN,
++                    g_mlz_nocolor ? "; multisample colour targets stay private: a diagnostic reads colour attachments" : "");
++    }
++    return g_mlz_mode == 1;
++}
++static int mlz_key_eq(const mlz_rec *r, const tex_t *t) {
++    return t && r->pool == (const void *)t->pool && r->off == t->off && r->size == t->L.size && r->fmt == t->d.format && r->w == t->d.width && r->h == t->d.height && r->samples == t->d.samples;
++}
++static int mlz_overlap(const mlz_rec *r, const tex_t *t) {   // the same pool, overlapping bytes (the scope keeps virtual and sparse pools out: no other pool aliases these)
++    return t && r->pool == (const void *)t->pool && t->off < r->off + (int64_t)r->size && r->off < t->off + (int64_t)(t->L.size ? t->L.size : 1);
++}
++static int mlz_quick(const tex_t *t) { int n = g_mlz_nwp; for (int i = 0; i < n && i < MLZ_MAX; i++) if (g_mlz_wpool[i] == (const void *)t->pool) return 1; return 0; }
++static void mlz_recount_locked(void) {
++    int n = 0, np = 0;
++    for (int i = 0; i < MLZ_MAX; i++) { const mlz_rec *r = &g_mlz[i]; if (r->state != MLZ_OBSERVE && r->state != MLZ_MEMLESS) continue; n++;
++        int seen = 0; for (int k = 0; k < np; k++) seen |= g_mlz_wpool[k] == r->pool; if (!seen) g_mlz_wpool[np++] = r->pool; }
++    g_mlz_nwp = np; g_mlz_watch = n;
++}
++// The tex_t-level scope: a GPU-only physical pool (the CPU never reads it), no flag that makes the texture something else than a render target, one level, one layer
++static int mlz_scope_t(const tex_t *t, int kind) {
++    if (!t || !t->serial || t->magic != MAGIC('T', 'E', 'X', 0) || !t->pool || t->pool->magic != MAGIC('P', 'O', 'O', 'L') || !t->mem || !t->L.size) return 0;
++    if (!(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || nvn_sparse_pool(t->pool)) return 0;
++    if (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_IMAGE)) return 0;
++    if (t->d.levels > 1 || t->d.depth > 1) return 0;
++    if (kind == 0) return fmt_depth(t->d.format) && (t->d.target == NVN_TEXTURE_TARGET_2D || t->d.target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE);
++    return t->d.target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE && t->d.samples > 1 && !fmt_depth(t->d.format);
++}
++// The Metal-level scope of its private texture: 2D or 2D multisample, one level, one layer, a depth / depth-stencil format (kind 0) or a plain colour one (kind 1); and
++// (mlz_heap_ok) its own allocation or alone in a recycled heap (rh_place): a heap of several textures (a resolution family's, a storage pair's) gives nothing back when one goes
++static int mlz_scope_m(id<MTLTexture> p, int kind) {
++    if (!p || p.parentTexture || p.mipmapLevelCount != 1 || p.arrayLength != 1 || bcrt_is(p)) return 0;
++    if (p.textureType != MTLTextureType2D && p.textureType != MTLTextureType2DMultisample) return 0;
++    MTLPixelFormat f = p.pixelFormat;
++    if (kind == 0 && f != MTLPixelFormatDepth16Unorm && f != MTLPixelFormatDepth32Float && f != MTLPixelFormatDepth32Float_Stencil8) return 0;
++    if (kind == 1 && (p.sampleCount < 2 || mtl_fmt_depth(f) || fmt_int_or_ds(f) || mtl_fmt_block(f))) return 0;
++    return 1;
++}
++static int mlz_heap_ok(id<MTLTexture> p) {   // its own allocation, or alone in a recycled heap (rh_place)
++    return p && (!p.heap || [objc_getAssociatedObject(p, &g_rh_owner_key) isKindOfClass:[NvRecycledHeap class]]) && !objc_getAssociatedObject(p, &g_pair_key);
++}
++static int mlz_view_ok(int has_v, const view_t *v) {   // the target itself: no format, type, level or layer of it
++    return !has_v || (!v->set_format && !v->set_target && (!v->set_levels || v->base_level == 0) && (!v->set_layers || v->min_layer == 0));
++}
++static void mlz_say(const mlz_rec *r, const char *what, int why) {   // a promotion, a range kept private (64 lines at most, then the counts of the [memless] line)
++    if (g_mlz_nlog++ >= 64) return;
++    MLOG("[memless] frame %llu: ser=%llu %ux%u format %#x%s %s%s%s%s", (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)r->serial, r->w, r->h, r->fmt,
++         r->kind ? " (multisample colour)" : "", what, why > 0 ? ": " : "", why > 0 ? k_mlz_why[why] : "", g_mlz_nlog == 64 ? "; further cases are counted, not named" : "");
++}
++static void mlz_reject_locked(mlz_rec *r, int why) {   // an observed range stays private for the session
++    if (r->state != MLZ_OBSERVE) return;
++    r->state = MLZ_PRIVATE; r->why = why; g_mlz_rejects++; g_mlz_rwhy[why]++;
++    mlz_say(r, "stays private", why);
++}
++// A memoryless range goes private for the session: its twin comes back to the caller (released after the submission in flight). lossy: the content of a plane the guest wrote
++// lived in the twin and is lost; DM_MEMORYLESS_AUDIT stops the process there
++static id mlz_demote_locked(mlz_rec *r, int why, int lossy) {
++    if (r->state != MLZ_MEMLESS) return nil;
++    r->state = MLZ_PRIVATE; r->why = why; g_mlz_demos++; g_mlz_dwhy[why]++; if (lossy) g_mlz_lossy++;
++    if (g_mlz_nlog++ < 64)
++        MLOG("%s[memless] frame %llu: ser=%llu %ux%u format %#x demoted to private for the rest of the session (%s): %s", lossy ? "[RED] " : "", (unsigned long long)atomic_load(&g_cur_frame),
++             (unsigned long long)r->serial, r->w, r->h, r->fmt, lossy ? "its content of this frame is lost" : "before the encoder opened, nothing lost", k_mlz_why[why]);
++    if (lossy && mla_mode()) {
++        MLOG("[RED] memoryless audit (DM_MEMORYLESS_AUDIT=%d): a promoted range met an operation the promotion did not foresee (%s, ser=%llu): stopping here", mla_mode(), k_mlz_why[why], (unsigned long long)r->serial);
++        abort();
++    }
++    id m = r->m; r->m = nil; r->twin = 0;
++    return m;
++}
++static int mlz_find(const tex_t *t, int kind) {
++    os_unfair_lock_lock(&g_mlz_lk);
++    int k = -1; for (int i = 0; i < MLZ_MAX && k < 0; i++) if (g_mlz[i].state && g_mlz[i].kind == kind && mlz_key_eq(&g_mlz[i], t)) k = i;
++    os_unfair_lock_unlock(&g_mlz_lk); return k;
++}
++static int mlz_registered(const tex_t *t) {   // a texture ID over the range: one scan of the registrations, when the range is first seen (later ones: mtl_reg_tex's hook)
++    int hit = 0; os_unfair_lock_lock(&g_rmu);
++    for (int i = 1; i < g_ntreg && !hit; i++) { const treg_t *q = &g_treg[i];
++        hit = q->ok && !q->gone && q->t.pool == t->pool && q->t.off < t->off + (int64_t)t->L.size && t->off < q->t.off + (int64_t)(q->t.L.size ? q->t.L.size : 1); }
++    os_unfair_lock_unlock(&g_rmu); return hit;
++}
++static int mlz_new(const tex_t *t, int kind) {   // the submit thread: a range seen for the first time
++    int reg = mlz_registered(t);
++    os_unfair_lock_lock(&g_mlz_lk);
++    int k = -1; for (int i = 0; i < MLZ_MAX && k < 0; i++) if (!g_mlz[i].state) k = i;
++    if (k < 0) { os_unfair_lock_unlock(&g_mlz_lk); static int once; if (!once++) MLOG("[memless] the range table is full (%d ranges): further targets stay private", MLZ_MAX); return -1; }
++    mlz_rec *r = &g_mlz[k]; uint64_t f = atomic_load(&g_cur_frame);
++    r->pool = t->pool; r->off = t->off; r->size = t->L.size; r->fmt = t->d.format; r->w = t->d.width; r->h = t->d.height; r->samples = t->d.samples;
++    r->ak = tex_alias_key(t); r->serial = t->serial; r->seen = r->born = f; r->kind = kind; r->why = 0; r->clean = 0;
++    r->used = 0; r->g_dv = r->g_sv = 0; r->h_dv = r->h_sv = 1; r->twin = 0; r->passes = r->bytes = 0; r->m = nil;
++    r->stencil = kind == 0 && (t->d.format == NVN_FORMAT_DEPTH24_STENCIL8 || t->d.format == NVN_FORMAT_DEPTH32F_STENCIL8);
++    r->state = MLZ_OBSERVE;
++    if (reg) mlz_reject_locked(r, MLZ_W_POOL);
++    mlz_recount_locked();
++    os_unfair_lock_unlock(&g_mlz_lk);
++    return k;
++}
++static id<MTLTexture> mlz_make(id<MTLTexture> p) {
++    MTLTextureDescriptor *d = [MTLTextureDescriptor new];
++    d.textureType = p.textureType; d.pixelFormat = p.pixelFormat; d.width = p.width; d.height = p.height; d.depth = 1; d.arrayLength = 1; d.mipmapLevelCount = 1; d.sampleCount = p.sampleCount;
++    d.storageMode = MTLStorageModeMemoryless; d.usage = MTLTextureUsageRenderTarget;   // render target alone: nothing samples, views or copies it
++    id<MTLTexture> m = [g_dev newTextureWithDescriptor:d];   // never res_add (tools/metal-oracle G_d32_res: "residency sets do not support memoryless resources")
++    if (m) m.label = @"memoryless twin (DM_NVN_MEMLESS)";
++    return m;
++}
++// The range's private texture leaves the tables: the sharing entry and every serial entry naming it (nvn_owner.m), then its texture IDs drop their views, as tu_pass does.
++// -> its bytes; 0 when none is registered (already released); -1 when the release is refused (a pin holds it)
++static int64_t mlz_release(const alias_key *ak) {
++    uint64_t *sers = NULL; uint32_t n = 0; int64_t bytes = 0;
++    pthread_mutex_lock(&g_smu);
++    id o = own_alias_get_locked(ak);
++    if (o) { bytes = [o respondsToSelector:@selector(allocatedSize)] ? (int64_t)((id<MTLResource>)o).allocatedSize : 0; if (!own_alias_release_locked(ak, o, &sers, &n)) bytes = -1; }
++    pthread_mutex_unlock(&g_smu);
++    if (n) { os_unfair_lock_lock(&g_rmu);
++        for (uint32_t i = 0; i < n; i++) for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &sers[i]); k; k = g_treg[k - 1].next) treg_drop_views(&g_treg[k - 1]);
++        os_unfair_lock_unlock(&g_rmu); }
++    free(sers);
++    return bytes;
++}
++// A later op of this submission that would read the range before a pass clears it again: the stream after the draw that opens this pass, read only (op_next), 4096 ops at most.
++// Lossless when it finds one: the pass has not run, the private texture is made again for it. What a later submission does is not known here (the hooks see it, lossy)
++static int mlz_ahead(const mlz_rec *r) {
++    if (!g_exec_next || g_ret_n > 8) return 0;
++    op_cursor cur = {.p = g_exec_next, .pass_multi = 1}; for (int k = 0; k < g_ret_n; k++) cur.ret[cur.ret_n++] = g_ret[k];
++    int again = 0;   // a later SET_RT attached the range again: until its depth clear, a draw there loads it
++    for (int guard = 0; guard < 4096; guard++) {
++        const uint8_t *q; op_hdr h; const void *a;
++        if (!op_next(&cur, &q, &h, &a)) return 0;
++        switch (h.op) {
++            case OP_SET_RT: { p_set_rt rt; memset(&rt, 0, sizeof rt); memcpy(&rt, a, MIN(sizeof rt, (size_t)h.size - 8)); again = 0;
++                for (int k = 0; k < rt.n && k < 8; k++) if (rt.color[k] && mlz_overlap(r, rt.color[k])) return 0;   // another surface over the range: the guest's content of it goes
++                if (rt.depth && mlz_overlap(r, rt.depth)) { if (!mlz_key_eq(r, rt.depth)) return 0; again = 1; }
++                continue; }
++            case OP_CLEAR_DS: { p_clear_ds c; memcpy(&c, a, sizeof c); if (again && c.depth_mask) return 0; continue; }   // cleared again first: the twin's content was never needed
++            case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW: case OP_DRAW_TEX: if (again) return MLZ_W_AHEAD; continue;
++            case OP_COPY_T2T: { p_copy_t2t c; memcpy(&c, a, sizeof c);
++                if (r->kind == 1 && (c.flags & DM_COPY_RESOLVE) && mlz_key_eq(r, c.src)) return 0;   // a colour range's own resolve: fused into this pass, or mlz_pass takes the range back
++                if (mlz_overlap(r, c.src) || mlz_overlap(r, c.dst)) return MLZ_W_AHEAD; continue; }
++            case OP_COPY_T2B: case OP_COPY_B2T: { p_copy_b2t c; memcpy(&c, a, sizeof c); if (mlz_overlap(r, c.tex)) return MLZ_W_AHEAD; continue; }
++            case OP_CLEAR_TEX: { p_clear_tex c; memcpy(&c, a, sizeof c); if (mlz_overlap(r, c.tex)) return MLZ_W_AHEAD; continue; }
++            case OP_DLSS: { p_dlss c; memcpy(&c, a, sizeof c); for (int k = 0; k < DLSS_TEXTURES; k++) if (mlz_overlap(r, c.tex[k])) return MLZ_W_AHEAD; continue; }
++            default: continue;
++        }
++    }
++    return 0;
++}
++// rp_begin_ex_, before the range's slot is attached (slot -1: the depth target): 1 when the twin is attached in a (attach() is not called), 0 for attach (private). A candidate is
++// promoted here, at a pass the twin can take, before the encoder opens; a memoryless range that this pass cannot take goes private here, attach then making its texture again
++static int mlz_take(int i, int slot, int clear_only, MTLRenderPassAttachmentDescriptor *a, const tex_t *t, int has_v, const view_t *v) {
++    mlz_rec *r = &g_mlz[i];
++    os_unfair_lock_lock(&g_mlz_lk); int st = r->state, kind = r->kind, gdv = r->g_dv, gsv = r->g_sv, twin = r->twin, clean = (int)r->clean; id<MTLTexture> m = r->m; os_unfair_lock_unlock(&g_mlz_lk);
++    if (st == MLZ_PRIVATE || (st == MLZ_OBSERVE && clean < MLZ_CLEAN)) return 0;
++    if (st == MLZ_MEMLESS && g_mlz_force_private) return 0;   // 0544: a frame of the A/B drawn private (attach makes the private twin; mlz_made expects it)
++    int why = 0;
++    if (!mlz_view_ok(has_v, v)) why = MLZ_W_VIEW;
++    else if (clear_only) why = MLZ_W_CLEAR_ONLY;
++    else if (g_rp_layered || (kind == 1 && (g_fsp_plan.on || g_sm_plan.on || g_geo_omit_colors || g_mlz_nocolor))) why = MLZ_W_PASS;
++    else if (kind == 0 && !R.clear_d && gdv) why = MLZ_W_LOAD;
++    else if (kind == 0 && r->stencil && !R.clear_s && gsv) why = MLZ_W_LOAD_S;
++    else if (kind == 1 && !R.clear_c[slot] && gdv) why = MLZ_W_LOAD;
++    else if (!(why = mlz_ahead(r)) && msf_cut()) { if (st == MLZ_OBSERVE) return 0; why = MLZ_W_PASS; }   // 0542's msf_cut: a draw may end this pass early (not now / private now)
++    if (st == MLZ_OBSERVE) {   // a candidate
++        id<MTLTexture> p = why ? nil : msf_have(t), nm = nil; int64_t got = 0;   // its private texture (the serial table only: nothing is made)
++        if (!why && (!p || !mlz_scope_m(p, kind))) why = MLZ_W_VIEW;
++        if (!why && !mlz_heap_ok(p)) why = MLZ_W_HEAP;
++        if (!why && !(nm = mlz_make(p))) why = MLZ_W_MAKE;
++        if (!why && (got = mlz_release(&r->ak)) < 0) why = MLZ_W_RELEASE;
++        os_unfair_lock_lock(&g_mlz_lk);
++        if (why || r->state != MLZ_OBSERVE) { mlz_reject_locked(r, why ? why : MLZ_W_POOL); mlz_recount_locked(); os_unfair_lock_unlock(&g_mlz_lk); return 0; }   // (a registration on another thread meanwhile)
++        r->state = MLZ_MEMLESS; r->m = nm; r->bytes = got > 0 ? (uint64_t)got : (uint64_t)p.allocatedSize; r->twin = 0; r->serial = t->serial;
++        g_mlz_promos++; g_mlz_released += r->bytes; mlz_recount_locked();
++        char w[128]; snprintf(w, sizeof w, "promoted to memoryless after %u clean frames, %llu bytes (%.1f MB) of private storage given back", r->clean, (unsigned long long)r->bytes, r->bytes / 1048576.0);
++        mlz_say(r, w, 0);
++        os_unfair_lock_unlock(&g_mlz_lk);
++        m = nm;
++    } else {
++        if (why) { os_unfair_lock_lock(&g_mlz_lk); id drop = mlz_demote_locked(r, why, why == MLZ_W_LOAD || why == MLZ_W_LOAD_S); mlz_recount_locked(); os_unfair_lock_unlock(&g_mlz_lk);
++            defer_obj_unref(drop); return 0; }
++        if (twin) { int64_t got = mlz_release(&r->ak); os_unfair_lock_lock(&g_mlz_lk); r->twin = 0; if (got > 0) { r->bytes = (uint64_t)got; g_mlz_released += (uint64_t)got; } os_unfair_lock_unlock(&g_mlz_lk); }   // 0544's private twin goes again
++    }
++    if (!m) return 0;
++    a.texture = m; a.level = 0; a.slice = 0; a.depthPlane = 0;
++    return 1;
++}
++static int mlz_depth(MTL4RenderPassDescriptor *pd, int clear_only) {
++    if (g_mlz_mode < 0) mlz_on();
++    if (g_mlz_mode != 1 || !mlz_scope_t(R.rt.depth, 0)) return 0;
++    int i = mlz_find(R.rt.depth, 0); if (i < 0) i = mlz_new(R.rt.depth, 0);
++    return i >= 0 && mlz_take(i, -1, clear_only, pd.depthAttachment, R.rt.depth, R.rt.has_dview, &R.rt.dview);
++}
++static int mlz_color(MTL4RenderPassDescriptor *pd, int s, int clear_only) {   // only ranges already watched: a colour range starts being watched at a fused pass (mlz_pass)
++    const tex_t *ct = R.rt.color[s];
++    if (!ct || ct->d.samples <= 1 || !mlz_quick(ct)) return 0;
++    int i = mlz_find(ct, 1);
++    return i >= 0 && mlz_take(i, s, clear_only, pd.colorAttachments[s], ct, R.rt.has_cview[s], &R.rt.cview[s]);
++}
++// rp_begin_ex_, after msf_attach (0542 has put its resolve on the descriptor) and before the store bookkeeping: what this pass does to the watched ranges, and the twins' loads
++static void mlz_pass(MTL4RenderPassDescriptor *pd, int clear_only) {
++    g_mlz_att = 0; g_mlz_pn = 0; memset(g_mlz_pr, 0, sizeof g_mlz_pr);
++    if (g_mlz_mode < 0) mlz_on();
++    if (g_mlz_mode != 1) return;
++    uint64_t f = atomic_load(&g_cur_frame);
++    id<MTLTexture> dt = pd.depthAttachment.texture ?: pd.stencilAttachment.texture;
++    int di = R.rt.depth && dt && mlz_scope_t(R.rt.depth, 0) ? mlz_find(R.rt.depth, 0) : -1;
++    if (di >= 0) {
++        mlz_rec *r = &g_mlz[di]; g_mlz_pr[0] = di + 1; g_mlz_pn++;
++        os_unfair_lock_lock(&g_mlz_lk);
++        r->used = 1; r->seen = f; r->serial = R.rt.depth->serial;
++        if (r->state == MLZ_MEMLESS && r->m && dt == r->m) {
++            if (pd.depthAttachment.texture && pd.depthAttachment.loadAction == MTLLoadActionLoad) pd.depthAttachment.loadAction = MTLLoadActionDontCare;   // the guest never wrote it (mlz_take)
++            if (pd.stencilAttachment.texture && pd.stencilAttachment.loadAction == MTLLoadActionLoad) pd.stencilAttachment.loadAction = MTLLoadActionDontCare;
++            g_mlz_att |= (pd.depthAttachment.texture ? 1u : 0u) | (pd.stencilAttachment.texture ? 2u : 0u); r->passes++; g_mlz_passes++; g_mlz_fpasses++;
++        } else if (r->state == MLZ_OBSERVE) {
++            int dl = pd.depthAttachment.texture && pd.depthAttachment.loadAction == MTLLoadActionLoad && !R.clear_d;   // (with R.clear_d the clear went to a pass of its own: no read)
++            int sl = pd.stencilAttachment.texture && pd.stencilAttachment.loadAction == MTLLoadActionLoad && !R.clear_s;
++            int why = clear_only ? MLZ_W_CLEAR_ONLY : g_rp_layered ? MLZ_W_PASS : !mlz_view_ok(R.rt.has_dview, &R.rt.dview) || !mlz_scope_m(dt, 0) ? MLZ_W_VIEW
++                    : !mlz_heap_ok(dt) ? MLZ_W_HEAP : dl && r->g_dv ? MLZ_W_LOAD : sl && r->g_sv ? MLZ_W_LOAD_S : 0;
++            if (why) { mlz_reject_locked(r, why); mlz_recount_locked(); }
++        }
++        os_unfair_lock_unlock(&g_mlz_lk);
++    }
++    for (int s = 0; s < R.rt.n && s < 8; s++) {   // multisample colour slots whose resolve 0542 fused into this pass
++        const tex_t *ct = R.rt.color[s]; MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[s];
++        if (!ct || !c.texture || ct->d.samples <= 1) continue;
++        int fused = msf_fused(s);   // 0542 planned a resolve of this slot into this pass (one of the pass's resolves: msf_scan may fuse several)
++        int i = mlz_scope_t(ct, 1) ? mlz_find(ct, 1) : -1;
++        if (i < 0 && fused && !clear_only && !g_mlz_nocolor && mlz_scope_t(ct, 1) && mlz_scope_m(c.texture, 1) && mlz_heap_ok(c.texture)) i = mlz_new(ct, 1);
++        if (i < 0) continue;
++        mlz_rec *r = &g_mlz[i]; g_mlz_pr[1 + s] = i + 1; g_mlz_pn++;
++        os_unfair_lock_lock(&g_mlz_lk); r->used = 1; r->seen = f; r->serial = ct->serial; int st = r->state, twin_on = r->m && c.texture == r->m, gdv = r->g_dv; os_unfair_lock_unlock(&g_mlz_lk);
++        if (st == MLZ_MEMLESS && twin_on) {
++            if (!fused) {   // the twin is attached and its resolve does not ride on this pass: the samples would have to be stored. Private again, before the encoder opens
++                MTLLoadAction la = c.loadAction; MTLClearColor cc = c.clearColor;
++                os_unfair_lock_lock(&g_mlz_lk); id drop = mlz_demote_locked(r, MLZ_W_NOT_FUSED, la != MTLLoadActionClear && gdv); mlz_recount_locked(); os_unfair_lock_unlock(&g_mlz_lk); defer_obj_unref(drop);
++                attach(c, ct, &R.rt.cview[s], R.rt.has_cview[s]); c.loadAction = la == MTLLoadActionClear ? la : MTLLoadActionLoad; c.clearColor = cc; c.storeAction = MTLStoreActionStore;
++                continue;
++            }
++            if (c.loadAction == MTLLoadActionLoad) c.loadAction = MTLLoadActionDontCare;
++            os_unfair_lock_lock(&g_mlz_lk); r->passes++; os_unfair_lock_unlock(&g_mlz_lk);
++            g_mlz_att |= 4u << s; g_mlz_passes++; g_mlz_fpasses++;
++        } else if (st == MLZ_OBSERVE) {
++            int why = !fused ? MLZ_W_NOT_FUSED : c.loadAction == MTLLoadActionLoad && !R.clear_c[s] && gdv ? MLZ_W_LOAD : !mlz_view_ok(R.rt.has_cview[s], &R.rt.cview[s]) ? MLZ_W_VIEW : 0;
++            if (why) { os_unfair_lock_lock(&g_mlz_lk); mlz_reject_locked(r, why); mlz_recount_locked(); os_unfair_lock_unlock(&g_mlz_lk); }
++        }
++    }
++    if (g_mlz_watch) {   // another surface attached over a watched range: what the range held is the guest's no more
++        os_unfair_lock_lock(&g_mlz_lk);
++        for (int k = 0; k < MLZ_MAX; k++) { mlz_rec *r = &g_mlz[k]; if (r->state != MLZ_OBSERVE && r->state != MLZ_MEMLESS) continue;
++            for (int s = -1; s < R.rt.n && s < 8; s++) { const tex_t *at = s < 0 ? R.rt.depth : R.rt.color[s];
++                if (at && mlz_overlap(r, at) && !mlz_key_eq(r, at)) r->g_dv = r->g_sv = 0; } }
++        os_unfair_lock_unlock(&g_mlz_lk);
++    }
++}
++// sd_finish, for each attachment of the pass that ends: a twin's store, and the validity of every watched range attached
++static void mlz_store(int depth, int idx, int wrote, MTLStoreAction *sa) {
++    int ri = depth ? g_mlz_pr[0] - 1 : idx >= 0 && idx < 8 ? g_mlz_pr[1 + idx] - 1 : -1;
++    if (ri < 0) return;
++    uint32_t bit = depth == 1 ? 1u : depth == 2 ? 2u : 4u << idx;
++    if (g_mlz_att & bit) *sa = depth ? MTLStoreActionDontCare : MTLStoreActionMultisampleResolve;   // (a fused slot's store resolves: msf_store set it so, the twin's form stores nothing)
++    mlz_rec *r = &g_mlz[ri];
++    os_unfair_lock_lock(&g_mlz_lk);
++    int kept = *sa == MTLStoreActionStore || *sa == MTLStoreActionStoreAndMultisampleResolve;
++    if (depth == 2) { if (wrote) r->g_sv = 1; r->h_sv = (uint8_t)kept; } else { if (wrote) r->g_dv = 1; r->h_dv = (uint8_t)kept; }
++    os_unfair_lock_unlock(&g_mlz_lk);
++}
++static void mlz_pass_end(void) { g_mlz_att = 0; g_mlz_pn = 0; memset(g_mlz_pr, 0, sizeof g_mlz_pr); }
++// An operation on a watched range outside a render pass, on any thread: an observed range stays private, a memoryless one goes private (lossy: the op reads or writes what the
++// twin held; the op's own lookup then makes the private texture again). The surface itself only (the same key: the same host texture, whatever NVNtexture copy or view names
++// it): another surface over the bytes is another host texture, which the engine keeps apart from this one (its storage pairs and shared heaps are out of 0543's scope), so it
++// reads nothing of the range; it only ends the guest's content of it
++static void mlz_tex_op(const tex_t *t, int why) {
++    if (!t || !g_mlz_watch || !t->pool || !mlz_quick(t)) return;
++    id drop[MLZ_MAX]; int nd = 0;
++    os_unfair_lock_lock(&g_mlz_lk);
++    for (int i = 0; i < MLZ_MAX; i++) { mlz_rec *r = &g_mlz[i];
++        if ((r->state != MLZ_OBSERVE && r->state != MLZ_MEMLESS) || !mlz_overlap(r, t)) continue;
++        if (!mlz_key_eq(r, t)) { r->g_dv = r->g_sv = 0; continue; }
++        if (r->state == MLZ_OBSERVE) mlz_reject_locked(r, why);
++        else { id m = mlz_demote_locked(r, why, 1); if (m) drop[nd++] = m; } }
++    mlz_recount_locked();
++    os_unfair_lock_unlock(&g_mlz_lk);
++    for (int i = 0; i < nd; i++) defer_obj_unref(drop[i]);
++}
++static void mlz_made(const tex_t *t) {   // tex_mtl_ makes a host texture over a memoryless range: the A/B's twin (0544), else an engine path the promotion did not foresee
++    if (!t || !g_mlz_watch || !t->pool || !mlz_quick(t)) return;
++    id drop[MLZ_MAX]; int nd = 0;
++    os_unfair_lock_lock(&g_mlz_lk);
++    for (int i = 0; i < MLZ_MAX; i++) { mlz_rec *r = &g_mlz[i];
++        if (r->state != MLZ_MEMLESS || !mlz_key_eq(r, t)) continue;   // (another surface over the bytes is another host texture: mlz_tex_op)
++        if (g_mlz_force_private) { r->twin = 1; continue; }
++        id m = mlz_demote_locked(r, MLZ_W_REMADE, 1); if (m) drop[nd++] = m; }
++    mlz_recount_locked();
++    os_unfair_lock_unlock(&g_mlz_lk);
++    for (int i = 0; i < nd; i++) defer_obj_unref(drop[i]);
++}
++static id<MTLTexture> mlz_twin(const tex_t *t) {
++    if (!t || !g_mlz_watch || !t->pool || !mlz_quick(t)) return nil;
++    id<MTLTexture> m = nil;
++    os_unfair_lock_lock(&g_mlz_lk);
++    for (int i = 0; i < MLZ_MAX && !m; i++) if (g_mlz[i].state == MLZ_MEMLESS && !g_mlz[i].twin && mlz_key_eq(&g_mlz[i], t)) m = g_mlz[i].m;
++    os_unfair_lock_unlock(&g_mlz_lk);
++    return m;
++}
++static void mlz_frame(uint64_t f) {   // a frame boundary (mtl_set_frame, the submit thread, between submissions)
++    if (g_mlz_mode != 1) return;
++    g_mlz_last_fpasses = g_mlz_fpasses; g_mlz_fpasses = 0;
++    id drop[MLZ_MAX]; int nd = 0, nmem = 0, nobs = 0; uint64_t saved = 0;
++    os_unfair_lock_lock(&g_mlz_lk);
++    for (int i = 0; i < MLZ_MAX; i++) { mlz_rec *r = &g_mlz[i]; if (!r->state) continue;
++        if (r->used && r->state == MLZ_OBSERVE && r->clean < MLZ_CLEAN) r->clean++;   // a frame that used it with no fault (a fault made it private at once)
++        r->used = 0;
++        if (f > r->seen + MLZ_IDLE) { if (r->m) drop[nd++] = r->m; r->m = nil; r->state = 0; continue; }   // not attached for MLZ_IDLE frames: the slot goes
++        if (r->state == MLZ_MEMLESS) { nmem++; if (!r->twin) saved += r->bytes; } else if (r->state == MLZ_OBSERVE) nobs++; }
++    g_mlz_saved = saved; mlz_recount_locked();
++    os_unfair_lock_unlock(&g_mlz_lk);
++    for (int i = 0; i < nd; i++) defer_obj_unref(drop[i]);
++    if (f != 2 && (!f || f % 300)) return;
++    char dw[256] = "", rw[384] = ""; size_t o = 0, p = 0;
++    for (int k = 1; k < MLZ_W_N; k++) {
++        if (g_mlz_dwhy[k] && o < sizeof dw - 1) { int n = snprintf(dw + o, sizeof dw - o, "%s%s %llu", o ? "; " : "", k_mlz_why[k], (unsigned long long)g_mlz_dwhy[k]); if (n > 0) o = MIN(o + (size_t)n, sizeof dw - 1); }
++        if (g_mlz_rwhy[k] && p < sizeof rw - 1) { int n = snprintf(rw + p, sizeof rw - p, "%s%s %llu", p ? "; " : "", k_mlz_why[k], (unsigned long long)g_mlz_rwhy[k]); if (n > 0) p = MIN(p + (size_t)n, sizeof rw - 1); } }
++    MLOG("[memless] frame %llu: %d ranges memoryless (%.1f MB of private storage given back), %d observed; memless_passes %llu (%llu in the last frame), saved_bytes %llu; "
++         "%llu promotions, %llu demotions (%llu lossy)%s%s%s; %llu ranges kept private%s%s%s",
++         (unsigned long long)f, nmem, saved / 1048576.0, nobs, (unsigned long long)g_mlz_passes, (unsigned long long)g_mlz_last_fpasses, (unsigned long long)saved,
++         (unsigned long long)g_mlz_promos, (unsigned long long)g_mlz_demos, (unsigned long long)g_mlz_lossy, o ? " (" : "", dw, o ? ")" : "",
++         (unsigned long long)g_mlz_rejects, p ? " (" : "", rw, p ? ")" : "");
++}
+ // Whether a dispatch comes before the first op that would stop cs_hoist_try's scan, looking at op codes only. Most passes have none: the scan then saved and restored the
+ // whole replay state (S, R) and marked every argument table dirty at each pass's first draw for nothing (BotW: 2.5% of the submit thread in those copies alone).
+ // Ops it cannot rule out (draws whose reads may stop the full scan) count as passable, so a 1 here only means the full scan may move something
+@@ -19001,6 +19407,7 @@
+ static int rb_copy_shift(const tex_t *t, id<MTLTexture> mt) { return mt.buffer ? 0 : rb_packed_shift(t->d.format); }
+ static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
+     rp_flush();   // Materialize pending clears before reading, matching copy_t2t.
++    if (g_mlz_watch) mlz_tex_op(c->tex, MLZ_W_COPY_SRC);   // 0543
+     g_wr_epoch++; g_mdx_epoch++;
+     id<MTLTexture> t = tex_mtl_all(c->tex);
+     if (!t) return;
+@@ -19053,6 +19460,7 @@
+ }
+ // CPU texture read (ReadTexels): for packaged textures the pool memory is the ground truth, de-layout and read directly; the rest are read back from the MTLTexture by blit (the caller has already waited for the GPU per NVN rules)
+ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
++    if (g_mlz_watch) mlz_tex_op(t, MLZ_W_CPU);   // 0543
+     PD("U cpu_read ser=%llu lv%u sl%u xyz=%d,%d,%d size=%d,%d,%d dst=%p row=%lu img=%lu", t->serial, level, layer0, r->xoffset, r->yoffset, r->zoffset, r->width, r->height, r->depth, dst, (unsigned long)row, (unsigned long)img);
+     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+     size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (r->height + bh - 1) / bh, x0 = (size_t)(r->xoffset / bw) * bpb, y0 = r->yoffset / bh;
+@@ -19130,6 +19538,7 @@
+     return mtl_pf_bytes(pf);
+ }
+ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
++    if (g_mlz_watch) mlz_tex_op(c->tex, MLZ_W_COPY_DST);   // 0543
+     id<MTLTexture> t = tex_mtl_all(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t);
+     if (!t) { PD("C ser=%llu (no host texture)", c->tex->serial); return; }
+     tex_t pair; int paired = bcp_before(c->tex, t, &pair);   // a side of a compressed-alias pair: filled first, the copied region goes into its other side after
+@@ -19611,6 +20020,7 @@
+ }
+ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
+     if (g_msf_n && (c->flags & DM_COPY_RESOLVE)) { id<MTLTexture> fd = msf_take(c); if (fd) return fd; }   // 0542 DM_NVN_MS_FUSE: resolved by the store of the pass that drew it (the run's first op ends it)
++    if (g_mlz_watch) { mlz_tex_op(c->src, MLZ_W_COPY_SRC); mlz_tex_op(c->dst, MLZ_W_COPY_DST); }   // 0543 DM_NVN_MEMLESS: a copy (a resolve in a pass of its own too) reads or writes a watched range
+     rp_flush();   // Land the pending pure-clear render pass first; the blit() below would end the render pass anyway
+     id<MTLTexture> s = tex_mtl_all(c->src);
+     PD("T src=%llu dst=%llu %dx%dx%d→%dx%dx%d flags=%#x", c->src->serial, c->dst->serial, c->sr.width, c->sr.height, c->sr.depth, c->dr.width, c->dr.height, c->dr.depth, c->flags);
+@@ -19879,6 +20289,7 @@
+ }
+ static void dlss_eval(const p_dlss *c) {
+     rp_flush();   // the passes before it land first: they write its inputs
++    if (g_mlz_watch) for (int k = 0; k < DLSS_TEXTURES; k++) mlz_tex_op(c->tex[k], MLZ_W_DLSS);   // 0543
+     id<MTLTexture> col = c->tex[DLSS_COLOR] ? tex_mtl_replay(c->tex[DLSS_COLOR]) : nil, dep = c->tex[DLSS_DEPTH] ? tex_mtl_replay(c->tex[DLSS_DEPTH]) : nil, mot = c->tex[DLSS_MOTION] ? tex_mtl_replay(c->tex[DLSS_MOTION]) : nil,
+                    out = c->tex[DLSS_OUTPUT] ? tex_mtl_replay(c->tex[DLSS_OUTPUT]) : nil, bias = c->tex[DLSS_BIAS] ? tex_mtl_replay(c->tex[DLSS_BIAS]) : nil;
+     if (!col || !out) { static int once; if (!once++) MLOG("[RED] DLSS evaluated without %s", col ? "an output" : "an input colour"); return; }
+@@ -19990,6 +20401,7 @@
+ // View with changed format: clear on that view. Partial colour regions / channel masks use a triangle and preserve everything else.
+ static void clear_tex_tri(id<MTLTexture> t, unsigned lv, unsigned l0, const p_clear_tex *c);
+ static void clear_tex(const p_clear_tex *c) {
++    if (g_mlz_watch) mlz_tex_op(c->tex, MLZ_W_CLEAR_TEX);   // 0543
+     id<MTLTexture> t = tex_mtl_all(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t);
+     tex_t pair; int paired = t && bcp_before(c->tex, t, &pair);   // a side of a compressed-alias pair: filled first, the cleared region goes into its other side after
+     PD("X ser=%llu view format %#x region %d,%d,%d %dx%dx%d mask %#x %s %g,%g,%g,%g", c->tex ? c->tex->serial : 0ull, c->has_view && c->view.set_format ? c->view.format : -1, c->r.xoffset, c->r.yoffset, c->r.zoffset, c->r.width, c->r.height, c->r.depth, c->mask,
+@@ -20123,6 +20535,7 @@
+     int n = pass_split_draws();
+     if (n <= 0 || !g_enc || g_stat_draw - g_cut_draw0 < (uint64_t)n || atomic_load_explicit(&g_seg_inflight, memory_order_relaxed) || !sub_cut_ready()) return;
+     if (g_sm_pass) return;
++    if (g_mlz_att) return;   // 0543 DM_NVN_MEMLESS: a memoryless attachment cannot be stored and loaded back: the pass is not split
+     if (g_split_pass != g_setrt_n) { g_split_pass = g_setrt_n; g_split_n = 0; }
+     if (pass_split_max() > 0 && g_split_n >= pass_split_max()) return;
+     g_split_n++;
+
+diff --git a/dm/gfx/nvn/nvn_owner.h b/dm/gfx/nvn/nvn_owner.h
+index 702f87fc34bf..dc63f629457b 100644
+--- a/dm/gfx/nvn/nvn_owner.h
++++ b/dm/gfx/nvn/nvn_owner.h
+@@ -103,6 +103,10 @@
+ // covered entry of its pool wrote after that last use, goes, max of them at most: from every serial entry that names it or a view of it (each a note), then from the sharing table
+ // (retired). use_of is asked of every entry. *serials (malloc'ed, the caller frees it; NULL when none) lists the serials whose entries went, *nserials of them. Caller holds g_smu
+ own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, own_use_fn use_of, uint32_t max, uint64_t **serials, uint32_t *nserials);
++// engine-patches/0543 (DM_NVN_MEMLESS): o, k's shared texture, goes on purpose, as own_alias_dead_locked's would: from every serial entry that names it or a view of it (live
++// and ghost, each a note), then from the sharing table (retired: released after the submission in flight); the next lookup of one of its serials makes it again. Refused (0,
++// nothing changed) when k's entry is not o or a pin holds o or a view of it. -> 1; *serials / *nserials as own_alias_dead_locked's. Caller holds g_smu
++int own_alias_release_locked(const alias_key *k, id o, uint64_t **serials, uint32_t *nserials);
+ // Caller holds g_smu
+ // A pool's Finalize: its sharing-table entries go (retired, own_hook_drop; a new epoch), so do the entries of its live texture objects, whatever they hold, and every serial entry,
+ // live or ghost, that names one of those textures, one of `also` (may be NULL) or a part of one (own_hook_parts), or a view of one (each a note). → how many sharing-table entries
+
+diff --git a/dm/gfx/nvn/nvn_owner.m b/dm/gfx/nvn/nvn_owner.m
+index 5ea1b0822af9..8e02336410b3 100644
+--- a/dm/gfx/nvn/nvn_owner.m
++++ b/dm/gfx/nvn/nvn_owner.m
+@@ -553,6 +553,18 @@
+     }
+     free(vk); CFRelease(dead);
+     return st;
++}
++// engine-patches/0543: a depth target nvn_mtl.m promotes to memoryless gives its private texture back (nvn_owner.h)
++int own_alias_release_locked(const alias_key *k, id o, uint64_t **serials, uint32_t *nserials) {
++    *serials = NULL; *nserials = 0;
++    if (!o || hm_get_id(&g_alias, k) != o) return 0;
++    for (uint32_t i = 0; i < g_tex_pins.cap; i++) { tex_pin *pin = g_tex_pins.vals[i]; if (!pin || !pin->object) continue;
++        for (id x = (__bridge id)pin->object; x; x = view_parent(x)) if (x == o) return 0; }
++    CFMutableSetRef dead = CFSetCreateMutable(NULL, 0, NULL); CFSetAddValue(dead, (__bridge const void *)o);
++    drop_entries_naming_locked(dead, 1, 1, serials, nserials);
++    alias_del(k);
++    CFRelease(dead);
++    return 1;
+ }
+ 
+ // A submitted descriptor and a queue binding hold the compiled program by its immutable initialization serial. Retaining it must not mint serial aliases:
+
+diff --git a/dm/gfx/nvn/nvn_geometry.inc b/dm/gfx/nvn/nvn_geometry.inc
+index 786412ac74cd..24a1133755b5 100644
+--- a/dm/gfx/nvn/nvn_geometry.inc
++++ b/dm/gfx/nvn/nvn_geometry.inc
+@@ -293,7 +293,7 @@
+ static int geo_color_omit_(void) {
+     // Removing an inactive color must not change raster bounds, sample count or
+     // layer selection. Keep the general case on the original attachment path.
+-    id<MTLTexture> d = tex_mtl_replay(R.rt.depth);
++    id<MTLTexture> d = mlz_twin(R.rt.depth); if (!d) d = tex_mtl_replay(R.rt.depth);   // 0543: a memoryless target's size is its twin's
+     if (!d || d.textureType != MTLTextureType2D || !mtl_fmt_depth(d.pixelFormat) || d.pixelFormat == MTLPixelFormatStencil8) return 0;
+     NSUInteger dl = R.rt.has_dview && R.rt.dview.set_levels ? R.rt.dview.base_level : 0;
+     NSUInteger w = mip_extent(d.width, dl), h = mip_extent(d.height, dl);
+
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+index 15396a45d588..2fb4a5acf01f 100644
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -230,6 +230,7 @@
+ DM_NVN_LOG	diagnostic	`=1` logs the creation of NVN objects
+ DM_NVN_MAGSCAN	diagnostic	`=<fs key>[:every[:phase]]`: device self-check that reads each pass's colour attachments every `every` frames (default 30) and logs `[mag]` lines for solid magenta 16×16 blocks or non-finite pixels
+ DM_NVN_MDX_PRESCAN	switch	`0` copies an indirect-count multi-draw's records at its own first draw, which splits a render pass an earlier draw opened; by default the draw that opens a pass copies those of the multi-draws after it first (ab with DM_AB)
++DM_NVN_MEMLESS	switch	`=1` makes a depth or depth-stencil target memoryless (`MTLStorageModeMemoryless`) once three frames that use it show nothing reads it back (every pass clears it or loads a plane the guest never wrote; no copy, clear outside a pass, CPU access, texture ID over its bytes, DLSS input or view of it), and gives its private texture back; a multisample colour target whose resolve `DM_NVN_MS_FUSE` fuses likewise (stored `MultisampleResolve`); a range something reads later goes private for the session (a demotion, counted with its reason in the `[memless]` line; with `DM_MEMORYLESS_AUDIT` a demotion that lost content stops the process); off by default, not alternated by `DM_AB` (engine-patches/0543)
+ DM_NVN_MFX_DIRECT	switch	`0` copies the game's colour into MetalFX's RGBA16F input (DM_UPSCALER=metalfx) unless it is RGBA16F; by default an input that is the whole rectangle MetalFX reads is taken in its own format (ab with DM_AB)
+ DM_NVN_MS_FUSE	switch	`=1` resolves a multisample colour attachment (`nvnCommandBufferDownsample`) at the store of the pass that drew it when that resolve is the first work after the pass's opening draw (only state in between), instead of storing the samples and resolving them in a pass of their own; off by default, `ab` alternates it with the DM_AB phases; `[msf]` lines count what was fused and why the rest was not (engine-patches/0542)
+ DM_NVN_PARTIAL_UPLOAD	switch	`0` reads a texture whole from its storage at every re-upload; by default a re-upload reads only the images (a layer's level) with a page written since the last upload and copies the others from the texture it replaces
+
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 1f03931eca3f..87ebbec2cfd5 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -667,6 +667,15 @@
+ 	@for compiler in 0 1; do for enc in 0 1; do for barrier in full game; do \
+ 	    DM_PSO_MTL4=$$compiler DM_NVN_ENC_THREAD=$$enc DM_NVN_BARRIER=$$barrier MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1 ./t_ms_fuse || exit $$?; \
+ 	done; done; done
++# engine-patches/0543: DM_NVN_MEMLESS, both pipeline compilers and both encoding modes, under the validation layer with shader validation (it refuses a load or a store of a memoryless attachment)
++t_memless: t_memless.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_memless.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_memless
++check_t_memless: t_memless
++	@for compiler in 0 1; do for enc in 0 1; do \
++	    DM_PSO_MTL4=$$compiler DM_NVN_ENC_THREAD=$$enc MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1 ./t_memless || exit $$?; \
++	done; done
++	DM_PSO_MTL4=1 DM_NVN_ENC_THREAD=0 ./t_memless   # and once without the validation layer, which keeps what it tracked: case 1b's allocated size
+ t_copy_alias: t_copy_alias.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_copy_alias.m ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX)) $(FW)
+ .PHONY: check_t_copy_alias
+
+diff --git a/dm/gfx/tests/t_memless.m b/dm/gfx/tests/t_memless.m
+new file mode 100644
+index 000000000000..87f4fd74cbaa
+--- /dev/null
++++ b/dm/gfx/tests/t_memless.m
+@@ -0,0 +1,308 @@
++// DM_NVN_MEMLESS (engine-patches/0543): depth targets made memoryless, through the replay (mtl_exec) of hand-made records, frame by frame (mtl_set_frame), against the same
++// records with the switch off. Under MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1 (make GAME=<id> check_t_memless: DM_PSO_MTL4 0/1 x DM_NVN_ENC_THREAD 0/1),
++// which stops the process on a load or a store of a memoryless attachment, a memoryless texture in a residency set, or any other validation error. Every frame's output is read
++// back twice: by the engine's own submission (a copy in its Metal 4 command buffer) and by a legacy command buffer made with errorOptions = EncoderExecutionStatus and a log
++// state, whose status must be Completed with no log line (the engine's Metal 4 command buffers have neither: their state is the commit feedback, mtl_last_commit_error).
++//   1  a depth target cleared every frame and never read: promoted after 3 clean frames, its private texture released, output == off (memcmp)
++//   2  the same target read: registered in a texture pool (sampled) -> never promoted; loaded by a second pass -> never promoted; copied later in the promoted frame's own
++//      submission -> demoted before the encoder opens, output and the copy == off; copied in a later submission -> demoted at the copy (its content of that frame is lost,
++//      counted lossy), every frame after == off; with DM_MEMORYLESS_AUDIT=1 that last case stops the process with a [RED] line (a child process of this test)
++//   3  D24S8 (Depth32Float_Stencil8): stencil written and tested in one pass -> both planes memoryless; stencil written in one pass and tested in the next -> kept (private);
++//      stencil never written -> stencil DontCare / DontCare
++//   4  a 4x colour target whose resolve DM_NVN_MS_FUSE fuses + its 4x depth: both memoryless (MultisampleResolve / DontCare), the resolved texture == off
++// make GAME=<id> check_t_memless (the four modes under the validation layer, then once without it: 1b's allocated size)
++#include "../nvn/nvn_mtl.m"
++#include <spawn.h>
++#include <sys/wait.h>
++extern char **environ;
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
++enum { TW = 64, TH = 64, NF = 8 };
++static uint8_t *commands; static size_t used;
++static void emit(unsigned op, const void *p, size_t n) {
++    size_t size = (8 + n + 7) & ~7ull; op_hdr h = {op, (uint32_t)size};
++    memcpy(commands + used, &h, 8); if (n) memcpy(commands + used + 8, p, n); used += size;
++}
++static pool_t g_pool; static int64_t g_next_off = 0;
++static prog_t program = {.serial = 985001};
++static unsigned g_tw = TW, g_th = TH;   // the size target() makes (1b: a large depth target behind the 64x64 colour)
++static tex_t target(uint64_t serial, NVNformat format, int samples) {   // a render target in a GPU-only pool, as a game makes one (the scope 0543 promotes)
++    tex_t t = {.magic = MAGIC('T','E','X',0), .serial = serial, .pool = &g_pool, .off = g_next_off};
++    t.d = (nvn_texdesc){.target = samples > 1 ? NVN_TEXTURE_TARGET_2D_MULTISAMPLE : NVN_TEXTURE_TARGET_2D, .format = format, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE, .width = g_tw, .height = g_th, .depth = 1, .levels = 1, .samples = samples > 1 ? samples : 1};
++    nvn_tex_layout(&t.d, &t.L); t.mem = g_pool.mem + t.off; g_next_off += (int64_t)((t.L.size + 0xffff) & ~0xffffull);
++    mtl_tex_init(&t); return t;
++}
++static void ds_state(int dt, int dw, int df, int st, int sf, int zpass) {
++    ds_st s; memset(&s, 0, sizeof s); s.dt = dt; s.dw = dw; s.df = df; s.st = st; s.sf_f = s.sf_b = sf;
++    s.fail_f = s.fail_b = s.zfail_f = s.zfail_b = NVN_STENCIL_OP_KEEP; s.zpass_f = s.zpass_b = zpass;
++    p_bind_state b = {.kind = 5}; memcpy(b.bytes, &s, sizeof s); emit(OP_BIND_STATE, &b, 8 + sizeof s);
++}
++static void stencil_ref(int ref) {
++    for (int w = 0; w < 3; w++) { p_stencil s = {.face = 3, .value_mask = 0xff, .mask = 0xff, .ref = ref, .which = w}; emit(OP_STENCIL, &s, sizeof s); }
++}
++static void set_rt(tex_t *c, tex_t *d) { p_set_rt rt = {.n = 1}; rt.color[0] = c; rt.depth = d; emit(OP_SET_RT, &rt, sizeof rt); }
++static void clear_c(void) { p_clear_color cl = {.index = 0, .mask = 15, .rgba = {0.05f, 0.05f, 0.1f, 1}}; emit(OP_CLEAR_COLOR, &cl, sizeof cl); }
++static void clear_ds(int depth, int stencil) { p_clear_ds c = {.depth = 1.0f, .depth_mask = depth, .stencil = 0, .stencil_mask = stencil ? 0xff : 0}; emit(OP_CLEAR_DS, &c, sizeof c); }
++static void vp(void) { p_viewports v = {.n = 1}; v.v[0][2] = TW; v.v[0][3] = TH; emit(OP_VIEWPORTS, &v, sizeof v); }
++static void prog(void) { p_bind_program bp = {&program, 3}; emit(OP_BIND_PROGRAM, &bp, sizeof bp); }
++static void tdraw(int first, int count) { p_draw dr = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .first = first, .count = count, .instances = 1}; emit(OP_DRAW, &dr, sizeof dr); }
++static void copy(tex_t *s, tex_t *d, int flags) { p_copy_t2t c = {.src = s, .dst = d, .flags = flags}; c.sr = (NVNcopyRegion){0, 0, 0, TW, TH, 1}; c.dr = c.sr; emit(OP_COPY_T2T, &c, sizeof c); }
++// The legacy readback: errorOptions = EncoderExecutionStatus, a log state; status Completed, no log
++static id<MTLLogState> g_log; static NSMutableArray *g_logs;
++static NSData *legacy_read(id<MTLTexture> t, int bpp) {
++    MTLCommandBufferDescriptor *d = [MTLCommandBufferDescriptor new]; d.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus; if (g_log) d.logState = g_log;
++    id<MTLCommandBuffer> cb = [g_q commandBufferWithDescriptor:d];
++    id<MTLBuffer> out = [g_dev newBufferWithLength:TW * TH * bpp options:MTLResourceStorageModeShared];
++    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
++    [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(TW, TH, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:TW * bpp destinationBytesPerImage:TW * TH * bpp];
++    [b endEncoding]; [g_logs removeAllObjects]; [cb commit]; [cb waitUntilCompleted];
++    NSUInteger nl = 0; for (id l in cb.logs) { (void)l; nl++; }
++    CHECK(cb.status == MTLCommandBufferStatusCompleted && !cb.error, "legacy readback: status Completed, no error");
++    CHECK(nl == 0 && g_logs.count == 0, "legacy readback: [cmdBuf logs] empty");
++    return [NSData dataWithBytes:out.contents length:TW * TH * bpp];
++}
++// One submission of the records built since begin(): then the colour (and an extra depth texture) read back in the same submission, and by the legacy readback
++static NSData *g_extra;   // the second texture's bytes (a copy's destination), when asked
++static NSData *submit(tex_t *read, tex_t *extra) {
++    emit(OP_END, NULL, 0);
++    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(commands); rp_end();
++    id<MTLBuffer> out = [g_dev newBufferWithLength:TW * TH * 4 options:MTLResourceStorageModeShared]; res_add(out);
++    if (read) enc_b_copy_texture_buffer(blit(), tex_mtl(read), 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(TW, TH, 1), out, 0, TW * 4, TW * TH * 4);
++    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completes");
++    CHECK(!mtl_last_commit_error(), "submission has no Metal error (commit feedback)");
++    NSData *px = read ? [NSData dataWithBytes:out.contents length:TW * TH * 4] : nil;
++    if (read) CHECK([legacy_read(tex_mtl(read), 4) isEqualToData:px], "the legacy readback reads the same bytes");
++    g_extra = extra ? legacy_read(tex_mtl(extra), 4) : nil;
++    mtl_drain(); res_remove(out); used = 0;
++    return px;
++}
++static void frame(uint64_t f) { mtl_set_frame(f); }
++static int colours(NSData *px) {   // distinct colours, up to 4
++    const uint32_t *p = px.bytes; uint32_t c[4] = {p[0]}; int n = 1;
++    for (int i = 1; i < TW * TH && n < 4; i++) { int seen = 0; for (int k = 0; k < n; k++) seen |= c[k] == p[i]; if (!seen) c[n++] = p[i]; }
++    return n;
++}
++static int nontrivial(NSData *px) { return colours(px) >= 3; }   // the depth test decided something: three colours or more
++static mlz_rec *rec_of(const tex_t *t, int kind) { int i = mlz_find(t, kind); return i >= 0 ? &g_mlz[i] : NULL; }
++static int private_gone(const tex_t *t) { pthread_mutex_lock(&g_smu); alias_key k = tex_alias_key(t); id o = own_alias_get_locked(&k); pthread_mutex_unlock(&g_smu); return o == nil && !tex_get(t->serial); }
++// A scene: one pass (clear, depth-tested triangles) into c / d, frame by frame. kinds: 0 plain, 1 + a second pass that loads d, 2 stencil in one pass, 3 stencil across
++// two passes, 4 depth-only clears (stencil never written), 5 copy d in the same submission at frame `at`, 6 copy d in a later submission at frame `at`
++static NSData *g_out[NF], *g_cp[NF];
++static void scene(tex_t *c, tex_t *c2, tex_t *d, tex_t *e, int kind, int at) {
++    for (int f = 0; f < NF; f++) {
++        frame((uint64_t)f);
++        set_rt(c, d); clear_c(); clear_ds(1, kind == 4 ? 0 : 1); vp(); prog();
++        if (kind == 2 || kind == 3) { ds_state(1, 1, NVN_DEPTH_FUNC_LESS, 1, NVN_STENCIL_FUNC_ALWAYS, NVN_STENCIL_OP_REPLACE); stencil_ref(1); tdraw(0, 6); }
++        else { ds_state(1, 1, NVN_DEPTH_FUNC_LESS, 0, NVN_STENCIL_FUNC_ALWAYS, NVN_STENCIL_OP_KEEP); tdraw(0, 12); }
++        if (kind == 2) { ds_state(0, 0, NVN_DEPTH_FUNC_ALWAYS, 1, NVN_STENCIL_FUNC_EQUAL, NVN_STENCIL_OP_KEEP); tdraw(12, 3); }   // where the stencil is 1: the big triangle
++        if (kind == 1 || kind == 3) {   // a second pass over d, which loads it (no clear)
++            set_rt(c2, d); clear_c(); vp();
++            if (kind == 3) clear_ds(1, 0), ds_state(0, 0, NVN_DEPTH_FUNC_ALWAYS, 1, NVN_STENCIL_FUNC_EQUAL, NVN_STENCIL_OP_KEEP), tdraw(12, 3);   // the depth cleared again, the stencil kept
++            else ds_state(1, 0, NVN_DEPTH_FUNC_LESS, 0, NVN_STENCIL_FUNC_ALWAYS, NVN_STENCIL_OP_KEEP), tdraw(12, 3);   // the big triangle (z 0.5) where the loaded depth is farther
++        }
++        if (kind == 5 && f == at) copy(d, e, 0);
++        g_out[f] = submit(kind == 1 || kind == 3 ? c2 : c, kind == 5 && f == at ? e : NULL);
++        g_cp[f] = g_extra;
++        if (kind == 6 && f == at) { copy(d, e, 0); submit(NULL, e); g_cp[f] = g_extra; }
++    }
++}
++static void same(NSData *const *a, NSData *const *b, int from, const char *label) {
++    int ok = 1; for (int f = from; f < NF; f++) ok &= [a[f] isEqualToData:b[f]];
++    char l[200]; snprintf(l, sizeof l, "%s: frames %d-%d memcmp == 0 against the switch off", label, from, NF - 1); CHECK(ok, l);
++    if (ok) printf("%s\n", l);
++}
++int main(int argc, char **argv) { @autoreleasepool {
++    setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1);
++    setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_PSO_HYBRID", "0", 1); setenv("DM_NVN_PREDICT", "0", 1);
++    int child = argc > 1 && !strcmp(argv[1], "--audit-child");
++    if (!child) unsetenv("DM_MEMORYLESS_AUDIT");
++    setenv("DM_NVN_MEMLESS", "1", 1);
++    mtl_init();
++    { MTLLogStateDescriptor *ld = [MTLLogStateDescriptor new]; ld.level = MTLLogLevelDebug; ld.bufferSize = 65536; NSError *e = nil; g_logs = [NSMutableArray array];
++      g_log = [g_dev newLogStateWithDescriptor:ld error:&e]; NSMutableArray *logs = g_logs;
++      [g_log addLogHandler:^(NSString *s, NSString *c, MTLLogLevel l, NSString *m) { (void)s; (void)c; (void)l; [logs addObject:m ?: @""]; fprintf(stderr, "log state: %s\n", m.UTF8String); }]; }
++    void *memory = NULL; if (posix_memalign(&memory, getpagesize(), 1 << 20)) abort(); memset(memory, 0, 1 << 20); mtl_pool_add(memory, 1 << 20); commands = memory;
++    void *pm = NULL; if (posix_memalign(&pm, 16384, 96 << 20)) abort(); memset(pm, 0, 96 << 20);
++    g_pool = (pool_t){.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem = pm, .size = 96 << 20};
++    NSError *error = nil;
++    id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
++        "struct V { float4 p [[position]]; float4 c [[flat]]; };\n"
++        // five triangles, each its own depth and colour; 0-3 overlap at angles through pixel interiors (the depth test decides), 4 covers the target (drawn where the stencil is 1)
++        "vertex V v(uint n [[vertex_id]]) {\n"
++        "  const float2 p[15] = {float2(-0.9,-0.8), float2(0.7,-0.95), float2(-0.2,0.85),  float2(-0.6,0.9), float2(0.95,0.1), float2(-0.1,-0.97),\n"
++        "                        float2(0.1,0.95), float2(-0.95,-0.3), float2(0.8,-0.6),   float2(-0.3,-0.5), float2(0.9,0.9), float2(-0.85,0.6),\n"
++        "                        float2(-1,-1), float2(3,-1), float2(-1,3)};\n"
++        "  const float z[5] = {0.6, 0.3, 0.45, 0.15, 0.5};\n"
++        "  const float4 c[5] = {float4(1,0.2,0.2,1), float4(0.2,1,0.2,1), float4(0.2,0.2,1,1), float4(1,1,0.2,1), float4(0.9,0.5,1,1)};\n"
++        "  V o; uint t = n / 3; o.p = float4(p[n], z[t], 1); o.c = c[t]; return o; }\n"
++        "fragment float4 f(V in [[stage_in]]) { return in.c; }\n" options:nil error:&error];
++    CHECK(lib != nil, "fixture shaders compile"); if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 1; }
++    NvProg *pr = [NvProg new];
++    pr->sh[0] = [NvShader new]; pr->sh[0]->stage = 0; pr->sh[0]->fn = fn4_note([lib newFunctionWithName:@"v"], lib, @"v", nil);
++    NvShader *fs = [NvShader new]; pr->sh[1] = fs; fs->stage = 1; fs->fn = fn4_note([lib newFunctionWithName:@"f"], lib, @"f", nil);
++    fs->rf.color_known = 1; fs->rf.color_mask = 1;
++    serial_put(program.serial, pr);   // NOLINT(clang-analyzer-osx.cocoa.RetainCount): serial_put retains it
++
++    if (child) {   // the audit child: case 2's copy in a later submission, with DM_MEMORYLESS_AUDIT=1: must stop at the demotion
++        g_mlz_mode = 1; tex_t c = target(986001, NVN_FORMAT_RGBA8, 1), d = target(986002, NVN_FORMAT_DEPTH32F, 1), e = target(986003, NVN_FORMAT_DEPTH32F, 1);
++        scene(&c, NULL, &d, &e, 6, 5);
++        printf("audit child: not stopped\n"); return 0;
++    }
++    g_mlz_mode = -1; CHECK(mlz_on() == 1, "DM_NVN_MEMLESS=1 is on");
++    // ---- 1. a depth target cleared every frame, never read
++    NSData *off[NF];
++    g_mlz_mode = 0;
++    { tex_t c = target(985010, NVN_FORMAT_RGBA8, 1), d = target(985011, NVN_FORMAT_DEPTH32F, 1); scene(&c, NULL, &d, NULL, 0, -1); for (int f = 0; f < NF; f++) off[f] = g_out[f]; }
++    CHECK(nontrivial(off[0]), "the depth test decides the picture (3 colours or more)");
++    g_mlz_mode = 1;
++    uint64_t p0 = g_mlz_passes, pr0 = g_mlz_promos;
++    tex_t c1 = target(985020, NVN_FORMAT_RGBA8, 1), d1 = target(985021, NVN_FORMAT_DEPTH32F, 1);
++    scene(&c1, NULL, &d1, NULL, 0, -1);
++    same(off, g_out, 0, "1. depth cleared every frame, never read");
++    mlz_rec *r1 = rec_of(&d1, 0);
++    CHECK(r1 && r1->state == MLZ_MEMLESS, "1. promoted");
++    CHECK(g_mlz_promos == pr0 + 1 && g_mlz_passes - p0 == NF - MLZ_CLEAN, "1. promoted at frame 3 (after frames 0, 1, 2 clean): one memoryless pass a frame from there");
++    CHECK(r1 && r1->bytes > 0 && private_gone(&d1), "1. its private texture left the tables (bytes given back)");
++    CHECK(r1 && r1->m && r1->m.storageMode == MTLStorageModeMemoryless && r1->m.usage == MTLTextureUsageRenderTarget, "1. the twin is memoryless, render target only");
++    printf("1. promoted at frame %d: %llu memoryless passes, %llu bytes of private storage given back\n", MLZ_CLEAN, (unsigned long long)(g_mlz_passes - p0), r1 ? (unsigned long long)r1->bytes : 0ull);
++    {   // another surface over its bytes (an R32F texture object at its offset, registered in a texture pool): another host texture, which reads nothing of the range; only the
++        // guest's content of the range ends. The range stays memoryless; the same surface registered (a texture ID of the depth itself) is a read: demoted
++        tex_t al = d1; al.serial = 985029; al.d.format = NVN_FORMAT_R32F; nvn_tex_layout(&al.d, &al.L); mtl_tex_init(&al);
++        uint64_t dm0 = g_mlz_demos; mtl_reg_tex(978, &al, NULL);
++        CHECK(r1 && r1->state == MLZ_MEMLESS && !r1->g_dv && g_mlz_demos == dm0, "1. another surface over the bytes: no read (still memoryless), the guest's content of the range ends");
++        mtl_reg_tex_gone(978);
++        mtl_reg_tex(979, &d1, NULL);
++        CHECK(r1 && r1->state == MLZ_PRIVATE && r1->why == MLZ_W_POOL && g_mlz_demos == dm0 + 1, "1. a texture ID of the depth itself after the promotion: demoted (a shader may sample it)");
++        mtl_reg_tex_gone(979);
++    }
++    {   // ---- 1b. the bytes come back: a 2048x2048 depth target (16 MB) behind the 64x64 colour target. Its clear is larger than the pass: private, it lands in a pass of its
++        // own (stored, then loaded: no read of the guest's content); memoryless, the twin's own Clear is enough (nothing outside the pass is stored). Then the released texture's
++        // heap leaves the recycle pool (rh_trim_all, as the iPhone's policy does within 2 s) and the device's allocated size falls by it
++        NSData *ref[NF]; g_mlz_mode = 0;
++        { tex_t c = target(985200, NVN_FORMAT_RGBA8, 1); g_tw = g_th = 2048; tex_t d = target(985201, NVN_FORMAT_DEPTH32F, 1); g_tw = TW; g_th = TH; scene(&c, NULL, &d, NULL, 0, -1); for (int f = 0; f < NF; f++) ref[f] = g_out[f]; }
++        unsigned nt = 0; rh_trim_all(&nt); mtl_drain();
++        g_mlz_mode = 1;
++        tex_t c = target(985202, NVN_FORMAT_RGBA8, 1); g_tw = g_th = 2048; tex_t d = target(985203, NVN_FORMAT_DEPTH32F, 1); g_tw = TW; g_th = TH;
++        uint64_t a0 = 0, a1 = 0; __weak id wp = nil; __weak id wheap = nil;
++        for (int f = 0; f < NF; f++) {
++            frame((uint64_t)f);
++            set_rt(&c, &d); clear_c(); clear_ds(1, 0); vp(); prog(); ds_state(1, 1, NVN_DEPTH_FUNC_LESS, 0, NVN_STENCIL_FUNC_ALWAYS, NVN_STENCIL_OP_KEEP); tdraw(0, 12);
++            g_out[f] = submit(&c, NULL);
++            if (f == MLZ_CLEAN - 1) { rh_trim_all(&nt); mtl_drain(); a0 = g_dev.currentAllocatedSize; @autoreleasepool { id<MTLTexture> p = tex_get(d.serial); wp = p; wheap = p.heap; } }   // frame 2: the private depth texture exists
++        }
++        // a submission after the trim: the residency set's removals (res_remove) are committed with it, and the heap's last reference goes
++        for (int k = 0; k < 3; k++) { rh_trim_all(&nt); mtl_drain(); frame(NF + (uint64_t)k); submit(NULL, NULL); }
++        uint64_t f1 = g_dev.currentAllocatedSize; usleep(500000); a1 = g_dev.currentAllocatedSize;
++        printf("1b. device allocated right after the release %.1f MB, 0.5 s later %.1f MB\n", f1 / 1048576.0, a1 / 1048576.0);
++        CHECK(wp == nil, "1b. the private depth texture is deallocated (no engine table holds it)");
++        CHECK(wheap == nil, "1b. and its heap (it left the recycle pool)");
++        same(ref, g_out, 0, "1b. a 2048x2048 depth target behind a 64x64 colour target");
++        mlz_rec *r = rec_of(&d, 0);
++        CHECK(r && r->state == MLZ_MEMLESS && r->bytes >= (16u << 20), "1b. promoted: its 16 MB private texture given back");
++        // Under MTL_DEBUG_LAYER the validation layer keeps what it tracked (measured: the device's allocated size does not move), so the fall is checked without it (the
++        // Makefile's fifth run); with it, the texture and its heap are still checked deallocated above
++        if (getenv("MTL_DEBUG_LAYER")) printf("1b. (validation layer on: the allocated size is not checked, the deallocation is)\n");
++        else CHECK(a0 > a1 && a0 - a1 + (1u << 20) >= r->bytes, "1b. the device's allocated size fell by the private texture's heap (no validation layer)");
++        printf("1b. 2048x2048 Depth32Float: %llu bytes given back; device allocated %.1f MB at frame 2, %.1f MB after the release (%.1f MB less)\n", r ? (unsigned long long)r->bytes : 0ull,
++               a0 / 1048576.0, a1 / 1048576.0, ((double)a0 - (double)a1) / 1048576.0);
++    }
++    // ---- 2. read back: never promoted, or demoted before the encoder opens
++    {   // sampled: a texture ID over it (a texture pool's registration)
++        tex_t c = target(985030, NVN_FORMAT_RGBA8, 1), d = target(985031, NVN_FORMAT_DEPTH32F, 1); mtl_reg_tex(977, &d, NULL);
++        scene(&c, NULL, &d, NULL, 0, -1); same(off, g_out, 0, "2. registered in a texture pool");
++        mlz_rec *r = rec_of(&d, 0); CHECK(r && r->state == MLZ_PRIVATE && r->why == MLZ_W_POOL, "2. registered: never promoted (a shader may sample it)");
++        mtl_reg_tex_gone(977);
++    }
++    {   // loaded by a second pass
++        NSData *ref[NF]; g_mlz_mode = 0;
++        { tex_t c = target(985040, NVN_FORMAT_RGBA8, 1), c2 = target(985041, NVN_FORMAT_RGBA8, 1), d = target(985042, NVN_FORMAT_DEPTH32F, 1); scene(&c, &c2, &d, NULL, 1, -1); for (int f = 0; f < NF; f++) ref[f] = g_out[f]; }
++        g_mlz_mode = 1;
++        tex_t c = target(985043, NVN_FORMAT_RGBA8, 1), c2 = target(985044, NVN_FORMAT_RGBA8, 1), d = target(985045, NVN_FORMAT_DEPTH32F, 1);
++        scene(&c, &c2, &d, NULL, 1, -1); same(ref, g_out, 0, "2. loaded by a second pass");
++        mlz_rec *r = rec_of(&d, 0); CHECK(r && r->state == MLZ_PRIVATE && r->why == MLZ_W_LOAD, "2. loaded by a later pass: never promoted");
++        CHECK(colours(ref[0]) >= 2, "2. the second pass's depth test decides its picture (the big triangle where the loaded depth is farther)");
++    }
++    {   // copied later in the promoted frame's own submission: the lookahead sees it before the pass opens
++        NSData *ref[NF], *refcp; g_mlz_mode = 0;
++        { tex_t c = target(985050, NVN_FORMAT_RGBA8, 1), d = target(985051, NVN_FORMAT_DEPTH32F, 1), e = target(985052, NVN_FORMAT_DEPTH32F, 1); scene(&c, NULL, &d, &e, 5, 5); for (int f = 0; f < NF; f++) ref[f] = g_out[f]; refcp = g_cp[5]; }
++        g_mlz_mode = 1; uint64_t dm0 = g_mlz_demos, lo0 = g_mlz_lossy;
++        tex_t c = target(985053, NVN_FORMAT_RGBA8, 1), d = target(985054, NVN_FORMAT_DEPTH32F, 1), e = target(985055, NVN_FORMAT_DEPTH32F, 1);
++        scene(&c, NULL, &d, &e, 5, 5); same(ref, g_out, 0, "2. copied later in the same submission");
++        CHECK(refcp && [g_cp[5] isEqualToData:refcp], "2. the copy reads the depth the pass drew (memcmp == 0)");
++        mlz_rec *r = rec_of(&d, 0); CHECK(r && r->state == MLZ_PRIVATE && r->why == MLZ_W_AHEAD && g_mlz_demos == dm0 + 1 && g_mlz_lossy == lo0, "2. demoted at frame 5 before its encoder opened (a later op of the submission reads it), nothing lost");
++    }
++    {   // copied in a later submission: not foreseeable; demoted at the copy, that frame's content lost, every frame after == off
++        NSData *ref[NF], *refcp; g_mlz_mode = 0;
++        { tex_t c = target(985060, NVN_FORMAT_RGBA8, 1), d = target(985061, NVN_FORMAT_DEPTH32F, 1), e = target(985062, NVN_FORMAT_DEPTH32F, 1); scene(&c, NULL, &d, &e, 6, 5); for (int f = 0; f < NF; f++) ref[f] = g_out[f]; refcp = g_cp[5]; }
++        g_mlz_mode = 1; uint64_t lo0 = g_mlz_lossy;
++        tex_t c = target(985063, NVN_FORMAT_RGBA8, 1), d = target(985064, NVN_FORMAT_DEPTH32F, 1), e = target(985065, NVN_FORMAT_DEPTH32F, 1);
++        scene(&c, NULL, &d, &e, 6, 5); same(ref, g_out, 0, "2. copied in a later submission (the pictures)");
++        mlz_rec *r = rec_of(&d, 0); CHECK(r && r->state == MLZ_PRIVATE && r->why == MLZ_W_COPY_SRC && g_mlz_lossy == lo0 + 1, "2. demoted at the copy of a later submission, counted lossy");
++        CHECK(refcp && g_cp[5] && ![g_cp[5] isEqualToData:refcp], "2. that copy read the private texture made again, not the frame's depth (the documented loss)");
++    }
++    {   // the same with DM_MEMORYLESS_AUDIT=1, in a child process: stopped with a [RED] line
++        char out[] = "/tmp/t_memless_audit_XXXXXX"; int fd = mkstemp(out); posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
++        posix_spawn_file_actions_adddup2(&fa, fd, 1); posix_spawn_file_actions_adddup2(&fa, fd, 2);
++        setenv("DM_MEMORYLESS_AUDIT", "1", 1); pid_t pid; char *av[] = {argv[0], "--audit-child", NULL};
++        int sp = posix_spawn(&pid, argv[0], &fa, NULL, av, environ); unsetenv("DM_MEMORYLESS_AUDIT"); int st = 0; if (!sp) waitpid(pid, &st, 0);
++        close(fd); NSString *log = [NSString stringWithContentsOfFile:@(out) encoding:NSUTF8StringEncoding error:nil] ?: @""; unlink(out);
++        int red = [log containsString:@"[RED] memoryless audit (DM_MEMORYLESS_AUDIT=1)"];
++        CHECK(!sp && WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT && red, "2. DM_MEMORYLESS_AUDIT=1: the unforeseen copy stops the process with a [RED] line");
++        if (red) { NSRange a = [log rangeOfString:@"[RED] memoryless audit"]; NSString *l = [log substringFromIndex:a.location]; NSRange e = [l rangeOfString:@"\n"]; printf("2. audit child (signal %d): %s\n", WIFSIGNALED(st) ? WTERMSIG(st) : 0, (e.location != NSNotFound ? [l substringToIndex:e.location] : l).UTF8String); }
++    }
++    // ---- 3. D24S8 (Depth32Float_Stencil8)
++    {   NSData *ref[NF]; g_mlz_mode = 0;
++        { tex_t c = target(985070, NVN_FORMAT_RGBA8, 1), d = target(985071, NVN_FORMAT_DEPTH24_STENCIL8, 1); scene(&c, NULL, &d, NULL, 2, -1); for (int f = 0; f < NF; f++) ref[f] = g_out[f]; }
++        g_mlz_mode = 1; tex_t c = target(985072, NVN_FORMAT_RGBA8, 1), d = target(985073, NVN_FORMAT_DEPTH24_STENCIL8, 1);
++        scene(&c, NULL, &d, NULL, 2, -1); same(ref, g_out, 0, "3. D24S8, stencil written and tested in one pass");
++        mlz_rec *r = rec_of(&d, 0); CHECK(r && r->state == MLZ_MEMLESS && r->m.pixelFormat == MTLPixelFormatDepth32Float_Stencil8, "3. both planes memoryless (one Depth32Float_Stencil8 twin on the depth and stencil slots)");
++        CHECK(colours(ref[0]) >= 2, "3. the stencil decides part of the picture");
++    }
++    {   NSData *ref[NF]; g_mlz_mode = 0;
++        { tex_t c = target(985080, NVN_FORMAT_RGBA8, 1), c2 = target(985081, NVN_FORMAT_RGBA8, 1), d = target(985082, NVN_FORMAT_DEPTH24_STENCIL8, 1); scene(&c, &c2, &d, NULL, 3, -1); for (int f = 0; f < NF; f++) ref[f] = g_out[f]; }
++        g_mlz_mode = 1; tex_t c = target(985083, NVN_FORMAT_RGBA8, 1), c2 = target(985084, NVN_FORMAT_RGBA8, 1), d = target(985085, NVN_FORMAT_DEPTH24_STENCIL8, 1);
++        scene(&c, &c2, &d, NULL, 3, -1); same(ref, g_out, 0, "3. D24S8, stencil written in one pass and tested in the next");
++        mlz_rec *r = rec_of(&d, 0); CHECK(r && r->state == MLZ_PRIVATE && r->why == MLZ_W_LOAD_S, "3. the stencil a later pass tests is kept: private");
++        CHECK(colours(ref[0]) >= 2, "3. the stencil the second pass tests decides part of its picture");
++    }
++    {   NSData *ref[NF]; g_mlz_mode = 0;
++        { tex_t c = target(985090, NVN_FORMAT_RGBA8, 1), d = target(985091, NVN_FORMAT_DEPTH24_STENCIL8, 1); scene(&c, NULL, &d, NULL, 4, -1); for (int f = 0; f < NF; f++) ref[f] = g_out[f]; }
++        g_mlz_mode = 1; tex_t c = target(985092, NVN_FORMAT_RGBA8, 1), d = target(985093, NVN_FORMAT_DEPTH24_STENCIL8, 1);
++        scene(&c, NULL, &d, NULL, 4, -1); same(ref, g_out, 0, "3. D24S8, depth cleared, stencil never written");
++        mlz_rec *r = rec_of(&d, 0); CHECK(r && r->state == MLZ_MEMLESS && !r->g_sv, "3. stencil never written: loaded DontCare, stored DontCare, memoryless");
++    }
++    // ---- 4. a fused 4x colour + its 4x depth
++    {   setenv("DM_NVN_MS_FUSE", "1", 1); g_msf_mode = -1; CHECK(msf_on() == 1, "4. DM_NVN_MS_FUSE=1");
++        NSData *ref[NF]; g_mlz_mode = 0;
++        for (int pass = 0; pass < 2; pass++) {
++            tex_t s = target(985100 + 10 * pass, NVN_FORMAT_RGBA8, 4), ds = target(985101 + 10 * pass, NVN_FORMAT_DEPTH32F, 4), d = target(985102 + 10 * pass, NVN_FORMAT_RGBA8, 1);
++            uint64_t taken0 = g_msf_taken, p0 = g_mlz_passes;
++            for (int f = 0; f < NF; f++) {
++                frame((uint64_t)f);
++                set_rt(&s, &ds); clear_c(); clear_ds(1, 0); vp(); prog(); ds_state(1, 1, NVN_DEPTH_FUNC_LESS, 0, NVN_STENCIL_FUNC_ALWAYS, NVN_STENCIL_OP_KEEP); tdraw(0, 12);
++                copy(&s, &d, DM_COPY_RESOLVE);
++                NSData *px = submit(&d, NULL); if (!pass) ref[f] = px; else g_out[f] = px;
++            }
++            if (!pass) { CHECK(nontrivial(ref[1]), "4. resolved picture: depth-tested and averaged"); g_mlz_mode = 1; continue; }
++            same(ref, g_out, 0, "4. fused 4x colour + 4x depth, resolved texture");
++            mlz_rec *rc = rec_of(&s, 1), *rd = rec_of(&ds, 0);
++            CHECK(rc && rc->state == MLZ_MEMLESS && rc->m.sampleCount == 4, "4. the 4x colour is memoryless (its resolve rides on the pass: MultisampleResolve)");
++            CHECK(rd && rd->state == MLZ_MEMLESS && rd->m.sampleCount == 4, "4. the 4x depth is memoryless (DontCare)");
++            CHECK(g_msf_taken - taken0 >= NF - 1, "4. every resolve but the first was fused (the destination exists from frame 1)");
++            printf("4. fused resolves taken %llu, memoryless passes %llu (colour from frame %d, depth from frame %d)\n", (unsigned long long)(g_msf_taken - taken0), (unsigned long long)(g_mlz_passes - p0),
++                   rc ? (int)rc->born + MLZ_CLEAN : -1, rd ? (int)rd->born + MLZ_CLEAN : -1);
++        }
++        unsetenv("DM_NVN_MS_FUSE"); g_msf_mode = -1;
++    }
++    {   pthread_mutex_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu); CHECK(ok, why); }   // the sharing table's invariants after the releases
++    frame(300);   // the [memless] line
++    mtl_pool_del(memory); free(memory);
++    printf("memless: %d checks, %d failed (promotions %llu, demotions %llu of which lossy %llu, kept private %llu, memoryless passes %llu, bytes given back %llu)\n", checks, failed,
++           (unsigned long long)g_mlz_promos, (unsigned long long)g_mlz_demos, (unsigned long long)g_mlz_lossy, (unsigned long long)g_mlz_rejects, (unsigned long long)g_mlz_passes, (unsigned long long)g_mlz_released);
++    return failed != 0;
++} }
+

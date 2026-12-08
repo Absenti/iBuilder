@@ -4,6 +4,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+/// The separator of the `nsp_dlc` list.
+pub const NSP_DLC_SEP: char = '|';
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config(BTreeMap<String, String>);
 
@@ -84,6 +87,17 @@ impl Config {
         self.int(key, default).unwrap_or(default)
     }
 
+    /// The `nsp_dlc` row: the DLC containers (`.nsp` / `.xci` / `.nsz`, each of one DLC or a SuperXCI holding them all) a `.nsp` / `.xci` build takes, separated by `|`
+    /// (`NSP_DLC_SEP`; the app refuses a file name that holds one). Empty entries are dropped.
+    pub fn nsp_dlc(&self) -> Vec<String> {
+        self.get_or("nsp_dlc", "")
+            .split(NSP_DLC_SEP)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect()
+    }
+
     /// The `modules` row: `cfg.get('modules', 'main subsdk0 sdk').split()`
     pub fn modules(&self) -> Vec<String> {
         self.get_or("modules", "main subsdk0 sdk")
@@ -114,6 +128,14 @@ impl std::fmt::Display for Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dlc_list_is_split_on_the_bar_and_drops_empty_entries() {
+        let c = Config::parse("nsp_dlc= /D/a b.nsp | /D/c.xci||  \n");
+        assert_eq!(c.nsp_dlc(), vec!["/D/a b.nsp", "/D/c.xci"]);
+        assert!(Config::parse("nsp_dlc=\n").nsp_dlc().is_empty());
+        assert!(Config::new().nsp_dlc().is_empty());
+    }
 
     #[test]
     fn parse_matches_read_config() {

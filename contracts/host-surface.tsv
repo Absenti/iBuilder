@@ -1,0 +1,67 @@
+# Contrat de la surface hote : les symboles que CE depot demande au moteur precompile.
+#
+# Colonnes (TSV) :
+#   symbol        nom resolu par ibuilder_host_symbol / dlsym
+#   kind          fn (pointeur de fonction) ou data
+#   requested_by  fichier(s) du depot qui le demandent, par un appel de resolution
+#   verified_by   ce qui, dans le depot, garantit aujourd'hui que le symbole est exporte :
+#                 build-host (scripts/build-host.sh REQ_COMMON/REQ_ios, verifie apres la compilation),
+#                 build-host:next (ajoute par ENGINE_NEXT=1), gate (crates/hc-ota/src/host/gate.rs
+#                 REQUIRED_COMMON, ce qu'un moteur OTA doit exporter), ou none
+#   from_patch    patch(s) du moteur qui NOMMENT ce symbole (engine-patches*/). Une mention ne prouve
+#                 pas qu'il est exporte : c'est la provenance, pas une garantie.
+#   live          yes = reglage modifiable PENDANT une partie ; no = fixe pour le run ou appele une fois
+#   note          a quoi il sert, en une ligne
+#
+# Le point sensible est `verified_by=none` : l'app ne demande ces symboles que si l'hote les exporte
+# (`if let`, `?`), donc un hote qui ne les a pas ne plante pas — il degrade en silence et rien ne le
+# dit. `scripts/gate-host-surface.sh` re-verifie chaque colonne contre le depot et affiche la liste.
+# Regenerer ce fichier (a la main, ou en corrigeant le gate) quand un symbole est ajoute ou retire.
+dm_amiibo_name	fn	ios-app/HyperCore/Engine/AmiiboBridge.swift	none	none	no	lit le nom d'un amiibo
+dm_amiibo_remove	fn	ios-app/HyperCore/Engine/AmiiboBridge.swift	none	none	no	retire un amiibo
+dm_amiibo_scan	fn	ios-app/HyperCore/Engine/AmiiboBridge.swift	none	none	no	lit un amiibo (appel ponctuel)
+dm_audio_suspend	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	build-host,gate	0414-nvn-device-pipeline-archive.patch	no	suspend ou reprend l'audio en arriere-plan
+dm_focus_set	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	none	no	informe le jeu de la perte ou reprise de focus
+dm_front_pad_create	fn	app/gameapp_shim_rust.c	build-host,gate	none	no	cree l'ecran tactile au demarrage
+dm_front_pad_layout	fn	app/gameapp_shim_rust.c	build-host,gate	0207-front-pad-live-menu-actions.patch,0208-front-pad-v154-picture-layout.patch	no	place l'ecran tactile au demarrage
+dm_front_pad_layout_tv	fn	app/gameapp_shim_rust.c	build-host,gate	none	no	place l'ecran tactile, variante TV
+dm_front_set_layer	fn	crates/ibuilder-pipeline/src/sys/boot.rs	build-host,gate	none	no	la CAMetalLayer, une fois au demarrage
+dm_front_set_picture_fit	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	none	yes	cadrage remplir/ajuster, en jeu
+dm_front_tv_attached	fn	app/gameapp_shim_rust.c	build-host,gate	none	no	un ecran externe est branche
+dm_game_menu	fn	app/gameapp_shim_rust.c	build-host,gate	0207-front-pad-live-menu-actions.patch	no	ouvre le menu du jeu
+dm_gamepad_active	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	0012-touch-layout-hook.patch	no	reactivation des manettes au retour au premier plan
+dm_gamepad_inactive	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	none	no	relache les entrees manette a la perte de focus
+dm_gamepad_opmode_changed	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	none	yes	l'ecran tactile se replace apres un changement de mode
+dm_gamepad_teardown	fn	ios-app/HyperCore/Engine/Engine.swift	none	none	no	arrete manettes, mouvement et ecran tactile avant l'arret dans l'app
+dm_gamepad_touch_feedback	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0207-front-pad-live-menu-actions.patch	yes	retour tactile de l'ecran, en jeu
+dm_gfx_memtrim	fn	ios-app/HyperCore/Engine/DynamicScaleGovernor.swift	none	0525-nvn-memory-idle-spares-and-texture-eviction.patch,0549-nvn-memory-headroom-watermark.patch	no	rend la memoire GPU (gouverneur d'echelle)
+dm_gfx_suspend	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	build-host,gate	0412-nvn-prepare-head-then-background.patch,0414-nvn-device-pipeline-archive.patch	no	suspend ou reprend le rendu Metal en arriere-plan
+dm_haptics_enabled	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	none	yes	lit l'etat des vibrations
+dm_haptics_set_enabled	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	none	yes	vibrations, en jeu
+dm_host_probe_boot	fn	app/gameapp_shim_rust.c,crates/ibuilder-pipeline/src/sys/boot.rs,ios-app/HyperCore/Engine/GameLifecycle.swift	build-host,gate	none	no	sonde de l'hote au demarrage
+dm_host_teardown_for_shell	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	none	no	arrete l'hote dans l'app quand le joueur quitte (sinon l'app se ferme)
+dm_lan_apply_saved_peers	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	none	no	multijoueur local, au demarrage
+dm_lan_discovery_start	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	none	no	multijoueur local, au demarrage
+dm_lan_discovery_stop	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	none	no	multijoueur local : arrete la decouverte quand le joueur quitte
+dm_movie_active	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	0527-host-clock-freeze-prepare-archive-open.patch	no	signale l'etat actif au decodeur video iOS
+dm_nvn_frame_count	fn	ios-app/HyperCore/Engine/PerfLog.swift	none	0504-host-stall-watchdog-live-thread-dump.patch,0527-host-clock-freeze-prepare-archive-open.patch	no	compteur d'images du HUD
+dm_oodle_close	fn	crates/ibuilder-pipeline/src/sys/oodle.rs	build-host:next	0557-host-oodle-inprocess-api.patch	no	decompression Oodle, par appel (moteur next)
+dm_oodle_decode	fn	crates/ibuilder-pipeline/src/sys/oodle.rs	build-host:next	0557-host-oodle-inprocess-api.patch	no	decompression Oodle, par appel (moteur next)
+dm_oodle_open	fn	crates/ibuilder-pipeline/src/sys/oodle.rs	build-host:next	0557-host-oodle-inprocess-api.patch	no	decompression Oodle, par appel (moteur next)
+dm_opmode	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0012-touch-layout-hook.patch,0013-controllers-players-remap.patch	yes	lit le mode courant (docke/portable)
+dm_pad_layout	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0012-touch-layout-hook.patch,0013-controllers-players-remap.patch	yes	lit la disposition courante
+dm_pad_layout_offered	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0012-touch-layout-hook.patch,0013-controllers-players-remap.patch	yes	lit la disposition proposee par le jeu
+dm_pad_layout_set	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0012-touch-layout-hook.patch,0013-controllers-players-remap.patch	yes	disposition des boutons, en jeu
+dm_romfs_set_fs_ops	fn	crates/ibuilder-pipeline/src/sys/boot.rs	build-host,gate	0550-romfs-source-nca.patch	no	point d'entree RomFS, une fois
+dm_set_opmode	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	none	yes	mode docke/portable, applique en jeu
+guest_clock_freeze_for	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	0527-host-clock-freeze-prepare-archive-open.patch,0559-nvn-seed-gz-dva-and-progress.patch	no	gele l'horloge du jeu en arriere-plan
+mtl_gpu_ms	fn	ios-app/HyperCore/Engine/PerfLog.swift	none	0521-nvn-shader-code-pools-file-wire-late-30fps.patch,0528-nvn-fstep-stalls-and-named-pauses.patch	no	mesure GPU du HUD
+mtl_link_mode_set	fn	ios-app/HyperCore/Engine/PerfLog.swift	none	none	no	mode de liaison de l'ecran, une fois
+mtl_low_latency_on	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0206-live-low-latency.patch,0207-front-pad-live-menu-actions.patch	yes	lit l'etat de la faible latence
+mtl_low_latency_set	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0206-live-low-latency.patch,0207-front-pad-live-menu-actions.patch	yes	active/desactive la faible latence en jeu
+mtl_present_sharp_milli_get	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0207-front-pad-live-menu-actions.patch,0555-nvn-present-rcas.patch	yes	lit la nettete courante
+mtl_present_sharp_milli_set	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0207-front-pad-live-menu-actions.patch,0555-nvn-present-rcas.patch	yes	nettete (RCAS) en jeu, en milliemes
+mtl_warm_pause	fn	ios-app/HyperCore/Engine/DynamicScaleGovernor.swift	none	0415-nvn-prewarm-tail-resume-and-heat.patch,0545-nvn-prewarm-tail-workers-qos-seen-first.patch	no	rechauffe les pipelines apres une reprise
+nvn_live_ready	fn	crates/ibuilder-pipeline/src/sys/boot.rs	build-host	0008-live-shaders.patch	no	couche NVN live, une fois
+nvn_live_set	fn	crates/ibuilder-pipeline/src/sys/boot.rs	build-host	0008-live-shaders.patch	no	couche NVN live, une fois
+save_sync_flush	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	none	none	no	vide la sauvegarde avant la suspension

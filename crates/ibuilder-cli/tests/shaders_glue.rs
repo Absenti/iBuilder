@@ -29,6 +29,8 @@ fn the_pipelines_tools_get_the_program_name_first_and_the_builds_do_not() {
             stderr: String::new(),
         }),
         glslang: None,
+        xlate_mem: None,
+        spirv_cross_mem: None,
     };
     let b = fn_tools(&t);
     let r = b.xlate(&["jobs.json".into(), "out".into()]);
@@ -53,6 +55,8 @@ fn without_the_finish_port_the_build_refuses_in_words_not_with_a_stand_in_librar
         xlate: Arc::new(|_: &[String]| ToolOutput::default()),
         spirv_cross: Arc::new(|_: &[String]| ToolOutput::default()),
         glslang: None,
+        xlate_mem: None,
+        spirv_cross_mem: None,
     };
     let p = Path::new("/nonexistent");
     let req = BuildRequest {
@@ -60,12 +64,13 @@ fn without_the_finish_port_the_build_refuses_in_words_not_with_a_stand_in_librar
         profile_dir: p,
         game_id: "g",
         out_dir: p,
-        chain: "c",
+        chain: ibuilder_shaderbuild::SHADER_CHAIN,
         jobs: 1,
         tables: true,
         pulling: false,
         cas: p,
         tools: &tools,
+        air_emit: false,
     };
     let e = RustShaders
         .build(&req, &mut |_| {})
@@ -99,6 +104,7 @@ fn without_the_split_crate_the_split_refuses_in_words() {
         jobs: 1,
         memo_dir: p,
         gate: &gate,
+        oodle: None,
     };
     let e = RustShaders.split(&req, &NullLog).unwrap_err().to_string();
     assert!(e.contains("ibuilder-shadersplit"), "{e}");
@@ -121,6 +127,8 @@ fn live_entries_the_host_got_wrong_are_refused_with_the_splits_messages() {
         xlate: Arc::new(|_: &[String]| ToolOutput::default()),
         spirv_cross: Arc::new(|_: &[String]| ToolOutput::default()),
         glslang: None,
+        xlate_mem: None,
+        spirv_cross_mem: None,
     };
     let entries = vec![
         LiveEntry {
@@ -143,9 +151,10 @@ fn live_entries_the_host_got_wrong_are_refused_with_the_splits_messages() {
                 derived: &derived,
                 game_id: "g",
                 work: &work,
-                chain: "c",
+                chain: ibuilder_shaderbuild::SHADER_CHAIN,
                 tools: &tools,
                 cas: None,
+                air_emit: false,
             },
             &NullLog,
         )
@@ -210,6 +219,8 @@ fn the_layer_tools_take_glslang_from_the_pipeline() {
         xlate: echo(9),
         spirv_cross: echo(0),
         glslang: Some(echo(2)),
+        xlate_mem: None,
+        spirv_cross_mem: None,
     };
     let l = layer_tools(&t);
     let g = l.glslang(&["-E".into(), "-S".into(), "vert".into(), "a.in".into()]);

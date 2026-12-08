@@ -147,6 +147,7 @@ fn run(d: &[u8], label: &str) -> Result<Vec<Shader>, Failure> {
         zdicts: &dicts,
         log: &log,
         files: &files,
+        oodle: None,
         bahs_var: RefCell::new(HashMap::new()),
     };
     snowdrop_shaders(&cx, d, label, true)
@@ -273,6 +274,7 @@ fn byte_packed_secondary_stages() {
         zdicts: &dicts,
         log: &log,
         files: &files,
+        oodle: None,
         bahs_var: RefCell::new(HashMap::new()),
     };
     assert!(var_pairs_of(&cx, &found).unwrap().is_empty());

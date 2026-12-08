@@ -22,6 +22,10 @@ const ZSTD: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 pub const ROUNDS: usize = 16;
 /// the key setup's first instructions: cmp w1, #0; mov w8, #-3; csel w8, w8, w1, eq; cmn w8, #3; str w8, [x0]
 const SETUP: [u32; 5] = [0x7100003f, 0x12800048, 0x1a810108, 0x31000d1f, 0xb9000008];
+/// Ounce v458752 stores the tag before the comparison and traps on an unsupported tag.
+const SETUP_OUNCE: [u32; 7] = [
+    0x7100003f, 0x12800048, 0x1a810108, 0xb9000008, 0x31000d1f, 0x54000040, 0x00008002,
+];
 
 /// `(path, offset, stored length, length (None for a resource), compressed, resource flags (None for a plain file))`
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,6 +218,58 @@ pub fn key_from_setup(img: &[u8], text: (u32, u32)) -> (Vec<[u8; 32]>, Option<St
     (out, None)
 }
 
+/// `key_from_immediates(img, text)`: Ounce v458752 builds the eight key words with MOVZ/MOVK into W registers and stores them as X pairs at x0+8.
+pub fn key_from_immediates(img: &[u8], text: (u32, u32)) -> Vec<[u8; 32]> {
+    let (start, length) = (text.0 as usize, text.1 as usize);
+    let end = start.saturating_add(length).min(img.len());
+    let pat: Vec<u8> = SETUP_OUNCE.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let key_offsets = [8usize, 24, 40, 56];
+    let mut out = Vec::new();
+    let mut at = crate::bytes::find_in(img, &pat, start, end);
+    while let Some(s) = at {
+        let mut words: HashMap<u32, u32> = HashMap::new();
+        let mut pairs: HashMap<usize, [u8; 8]> = HashMap::new();
+        let mut a = s + pat.len();
+        let lim = (s + 0x80).min(end);
+        while a + 4 <= lim {
+            let insn = u32::from_le_bytes(img[a..a + 4].try_into().unwrap());
+            let op = insn & 0xff80_0000;
+            let rd = insn & 31;
+            if op == 0x5280_0000 || op == 0x7280_0000 {
+                let shift = ((insn >> 21) & 1) * 16;
+                let imm = ((insn >> 5) & 0xffff) << shift;
+                if op == 0x5280_0000 {
+                    words.insert(rd, imm);
+                } else if let Some(prev) = words.get_mut(&rd) {
+                    *prev = (*prev & !(0xffffu32 << shift)) | imm;
+                }
+            } else if insn & 0xffc0_03e0 == 0xa900_0000 {
+                let offset = (((insn >> 15) & 0x7f) * 8) as usize;
+                let rt2 = (insn >> 10) & 31;
+                if key_offsets.contains(&offset)
+                    && let (Some(&w1), Some(&w2)) = (words.get(&rd), words.get(&rt2))
+                {
+                    let mut p = [0u8; 8];
+                    p[0..4].copy_from_slice(&w1.to_be_bytes());
+                    p[4..8].copy_from_slice(&w2.to_be_bytes());
+                    pairs.insert(offset, p);
+                    if pairs.len() == key_offsets.len() {
+                        let mut k = [0u8; 32];
+                        for (i, o) in key_offsets.iter().enumerate() {
+                            k[i * 8..i * 8 + 8].copy_from_slice(&pairs[o]);
+                        }
+                        out.push(k);
+                        break;
+                    }
+                }
+            }
+            a += 4;
+        }
+        at = crate::bytes::find_in(img, &pat, s + 4, end);
+    }
+    out
+}
+
 /// `find_key(nso, rpf)` on a loaded main: the key that decrypts the archive's first entry block `blk` to the root directory: the key setup's candidates first, then every
 /// 4-aligned 32-byte window (at least 24 distinct bytes) of the read-only and data segments
 /// (`Err`: the struct.error of a key setup cut short, which ends the Python's split)
@@ -231,6 +287,11 @@ pub fn find_key(
     }
     if let Some(e) = err {
         return Err(e);
+    }
+    for k in key_from_immediates(img, segments[0]) {
+        if opens(&k) {
+            return Ok(Some(k));
+        }
     }
     if blk.len() < 16 {
         return Ok(None); // nothing decrypts to a root of 16 bytes

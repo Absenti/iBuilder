@@ -1,0 +1,5 @@
+{
+    bool _58 = gl_FragCoord.x > _40;
+    float _36 = gl_FragCoord.xyz;
+    float _17 = _30 * 2.0;
+}

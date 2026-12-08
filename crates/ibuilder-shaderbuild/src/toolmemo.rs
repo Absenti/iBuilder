@@ -38,6 +38,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAGIC: &[u8; 8] = b"DMSBTOL1";
+/// a packed entry (a cache that is kept, `cache::Store::keep`): the same header, the data as ONE zstd frame
+pub const MAGIC_PACKED: &[u8; 8] = b"DMSBTOL2";
 /// part of every key: bump it when the key or the entry changes meaning
 const FORMAT: &str = "ibuilder-shaderbuild tool memo 1";
 /// the folder of the memo inside a chain's cache folder
@@ -102,6 +104,8 @@ pub struct MemoTools<'a> {
     cross_id: Option<String>,
     pub stats: MemoStats,
     seq: AtomicU64,
+    /// the cache is kept after the build (`cache::Store::keep`): entries are written packed, a hit touches its entry (for `shaderpack::prune_lru`). Readers take either form whatever this says
+    pub keep: bool,
 }
 
 fn part(h: &mut Sha256, tag: &str, v: &[u8]) {
@@ -126,11 +130,30 @@ fn encode(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-/// an entry read back; `None`: absent, damaged, truncated or longer than it says
+/// a packed entry's bytes
+fn encode_packed(files: &[(String, Vec<u8>)]) -> Option<Vec<u8>> {
+    let mut raw = Vec::with_capacity(files.iter().map(|f| f.1.len()).sum());
+    for (_, d) in files {
+        raw.extend_from_slice(d);
+    }
+    let comp = crate::cache::pack_frame(&raw).ok()?;
+    let mut out = MAGIC_PACKED.to_vec();
+    out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    for (n, d) in files {
+        out.extend_from_slice(&(n.len() as u16).to_le_bytes());
+        out.extend_from_slice(n.as_bytes());
+        out.extend_from_slice(&(d.len() as u64).to_le_bytes());
+    }
+    out.extend_from_slice(&comp);
+    Some(out)
+}
+
+/// an entry read back (plain or packed); `None`: absent, damaged, truncated or longer than it says
 fn decode(b: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
-    if b.len() < 12 || &b[..8] != MAGIC {
+    if b.len() < 12 || (&b[..8] != MAGIC && &b[..8] != MAGIC_PACKED) {
         return None;
     }
+    let packed = &b[..8] == MAGIC_PACKED;
     let count = u32::from_le_bytes(b[8..12].try_into().ok()?) as usize;
     if count > 64 {
         return None;
@@ -149,6 +172,24 @@ fn decode(b: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
         table.push((name, usize::try_from(dl).ok()?));
     }
     let mut out = Vec::with_capacity(count);
+    if packed {
+        let total = table
+            .iter()
+            .try_fold(0usize, |t, (_, l)| t.checked_add(*l))?;
+        if total > (1 << 30) {
+            return None;
+        }
+        let raw = zstd::bulk::decompress(b.get(p..)?, total).ok()?;
+        if raw.len() != total {
+            return None;
+        }
+        let mut at = 0usize;
+        for (n, l) in table {
+            out.push((n, raw[at..at + l].to_vec()));
+            at += l;
+        }
+        return Some(out);
+    }
     for (n, l) in table {
         let e = p.checked_add(l)?;
         out.push((n, b.get(p..e)?.to_vec()));
@@ -180,6 +221,7 @@ impl<'a> MemoTools<'a> {
             cross_id,
             stats: MemoStats::default(),
             seq: AtomicU64::new(0),
+            keep: false,
         }
     }
 
@@ -195,13 +237,23 @@ impl<'a> MemoTools<'a> {
     }
 
     fn load(&self, digest: &str) -> Option<Vec<(String, Vec<u8>)>> {
-        decode(&fs::read(self.path_of(digest)).ok()?)
+        let p = self.path_of(digest);
+        let files = decode(&fs::read(&p).ok()?)?;
+        if self.keep {
+            crate::cache::touch(&p);
+        }
+        Some(files)
     }
 
     fn store(&self, digest: &str, files: &[(String, Vec<u8>)]) {
         let p = self.path_of(digest);
+        let bytes = if self.keep {
+            encode_packed(files).unwrap_or_else(|| encode(files))
+        } else {
+            encode(files)
+        };
         let ok = p.parent().is_some_and(|d| fs::create_dir_all(d).is_ok())
-            && write_atomic(&p, &encode(files)).is_ok();
+            && write_atomic(&p, &bytes).is_ok();
         let c = if ok {
             &self.stats.stored
         } else {
@@ -530,6 +582,35 @@ mod tests {
         let mut huge = b.clone();
         huge[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode(&huge).is_none());
+    }
+
+    #[test]
+    fn a_packed_entry_reads_back_like_a_plain_one() {
+        let files = vec![
+            (".res.json".to_string(), b"{\"a\": [1, 2, 3]}".to_vec()),
+            (
+                ".spv".to_string(),
+                (0..4000u32).flat_map(|i| (i % 37).to_le_bytes()).collect(),
+            ),
+            (".empty".to_string(), Vec::new()),
+        ];
+        let b = encode_packed(&files).unwrap();
+        assert_eq!(&b[..8], MAGIC_PACKED);
+        assert!(b.len() * 3 < encode(&files).len(), "the SPIR-V words pack");
+        assert_eq!(decode(&b).unwrap(), files);
+        for n in 0..b.len() {
+            assert!(decode(&b[..n]).is_none(), "truncated to {n}");
+        }
+        let mut bad = b.clone();
+        let n = bad.len();
+        bad[n - 6] ^= 0x55;
+        assert!(
+            decode(&bad).is_none(),
+            "the frame's checksum refuses a damaged entry"
+        );
+        let mut longer = b.clone();
+        longer.push(0);
+        assert!(decode(&longer).is_none());
     }
 
     #[test]

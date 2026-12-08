@@ -1,0 +1,287 @@
+# engine-patches-next only: gfx/nvn: review fixes of 0590: a block-compressed cube / array / 3D target drawn through its shadow, and the multisample-array and 1D-array types, are once targets too.
+#
+# WHY (iBuilderNX, review of 0590 by Gemini, validated by the lead): 0590 (Mario Kart 8 Deluxe: black race in the app's "Auto" = DM_PSO_NOWAIT) refuses to skip a draw while its pipeline compiles when
+# the pass draws into a cube, cube array, 2D array or 3D colour target (tex_once_target on the attachment's root texture). Two gaps: (1) a block-compressed or depth texture drawn into (a BC6H / BC7
+# environment cube map, a compressed lookup table or volume) is attached through a shadow (bcrt_attach): a MTLTextureType2D texture with no parentTexture, the real texture kept in g_bcrt[k].base.
+# tex_once_target saw a plain 2D target and the draws there were skipped again, and never redrawn; (2) MTLTextureType2DMultisampleArray (NVN 2D_MULTISAMPLE_ARRAY, mtl_tex_init) and
+# MTLTextureType1DArray (dummy textures) were not in the list.
+# WHAT IT CHANGES: dm/gfx/nvn/nvn_mtl.m: tex_once_target also takes the 2D multisample array and the 1D array; nvn_once_target (new) says the same from the game's NVN texture target (3D, 1D array,
+# 2D array, 2D multisample array, cube, cube array); rt_once_target (new, beside bcrt_is) judges a bcrt shadow by its base texture and also by the game texture's NVN target, and the pass setup
+# (rp_begin_ex_, g_pass.once_target) uses it. nvn_once_target is also what engine-patches-next/host/0014 (prog_pend_skip, decided before the pass opens) reads. DM_PSO_SKIP_SAFE=0 still turns the
+# guard off (pso_skip_safe, unchanged). dm/gfx/tests/t_pso_skip_safe.m: tex_once_target on a 2D multisample array and a 1D array (and not a 2D multisample texture), nvn_once_target's table, and the
+# real pass setup (rp_begin) into a BC7 and a BC6H cube face through RGBA32UI views: the attachment is a 2D shadow (bcrt_attach), which 0590's test alone calls a plain 2D texture, and
+# g_pass.once_target is 1; a BC7 2D array through its shadow likewise; a plain 2D BC7 texture through its shadow is not a once target; an RGBA8 cube face is. 31 -> 47 checks (on), 9 (off). With
+# 0590's code (call site and type list reverted) 5 of them fail. The Makefile defines PSS_PEND when the nvn_mtl.m it compiles carries host/0014 (a tree with the host-level patches applied): the test then
+# also runs host/0014's prog_pend_skip cases (that code is not in this tree; see host/0014). Chain identity unchanged. Not verified on the iPhone.
+#
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 3336d2e..3999fa9 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -9999,7 +9999,14 @@ static int tex_once_target(id<MTLTexture> t) {
+     if (!t) return 0;
+     id<MTLTexture> root = t; while (root.parentTexture) root = root.parentTexture;
+     MTLTextureType tt = root.textureType;
+-    return tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray || tt == MTLTextureType2DArray || tt == MTLTextureType3D;
++    return tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray || tt == MTLTextureType2DArray || tt == MTLTextureType3D
++        || tt == MTLTextureType2DMultisampleArray || tt == MTLTextureType1DArray;   // iBuilderNX 0592: the layered types 0590 missed
++}
++// iBuilderNX 0592: the same from the game's NVN texture target (what the Metal root is made from, mtl_tex_init: cube and cube array are 2D arrays there, 1D array a 2D array, the
++// multisample array a 2D multisample array): for a target the pass draws into through a shadow of another type (bcrt_attach) and for a draw decided before its pass opens
++static int nvn_once_target(int target) {
++    return target == NVN_TEXTURE_TARGET_3D || target == NVN_TEXTURE_TARGET_1D_ARRAY || target == NVN_TEXTURE_TARGET_2D_ARRAY || target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY
++        || target == NVN_TEXTURE_TARGET_CUBEMAP || target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY;
+ }
+ static struct { uint32_t cfmt[8], dfmt, sfmt, samples; int hd, hs; NSUInteger tw, th; uint64_t serial; int layered; uint8_t bare, has_color, once_target;
+     const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
+@@ -10559,6 +10566,14 @@ static int bcrt_view(id<MTLTexture> base, const view_t *v, MTLPixelFormat *pf_ou
+ static bcrt_t g_bcrt[8];
+ static __strong id<MTLTexture> g_bcrt_sh[8]; static __strong id<MTLBuffer> g_bcrt_buf[8];
+ static int bcrt_is(id<MTLTexture> t) { for (int i = 0; i < g_nbcrt; i++) if (t && g_bcrt[i].shadow == t) return 1; return 0; }
++// iBuilderNX 0592: whether colour attachment att, made for the game's texture t, is a once target (0590's tex_once_target). A shadow (bcrt_attach: a block-compressed or depth texture drawn
++// into, a 2D texture with no parent) is judged by the texture it stands for, and the game's NVN target decides too: a BC6H / BC7 environment cube map or a compressed lookup volume drawn
++// through a shadow was a plain 2D target to 0590, and its draws were skipped again
++static int rt_once_target(const tex_t *t, id<MTLTexture> att) {
++    __unsafe_unretained id<MTLTexture> own = att;
++    for (int i = 0; own && i < g_nbcrt; i++) if (g_bcrt[i].shadow == own) { own = g_bcrt[i].base; break; }
++    return tex_once_target(own) || (t && nvn_once_target((int)t->d.target));
++}
+ static void bcrt_flush(void) {
+     int n = g_nbcrt; g_nbcrt = 0;
+     for (int i = 0; i < n; i++) { bcrt_t e = g_bcrt[i]; g_bcrt[i] = (bcrt_t){0};
+@@ -11034,7 +11049,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+         g_pass.bare = (uint8_t)bare;
+         for (int i = 0; i < R.rt.n && i < 8; i++) { id<MTLTexture> t = R.rt.color[i] ? pd.colorAttachments[i].texture : nil;
+             if (t) { g_pass.cfmt[i] = (uint32_t)t.pixelFormat; g_pass.samples = (uint32_t)t.sampleCount; g_pass.has_color = 1;
+-                     if (tex_once_target(t)) g_pass.once_target = 1; } }   // iBuilderNX 0590 (see pso_skip_safe)
++                     if (rt_once_target(R.rt.color[i], t)) g_pass.once_target = 1; } }   // iBuilderNX 0590 (see pso_skip_safe); 0592: a shadow's own texture, the NVN target
+         id<MTLTexture> dt = R.rt.depth ? pd.depthAttachment.texture : nil, stt = R.rt.depth ? pd.stencilAttachment.texture : nil;   // Depth / stencil attachments are fetched separately (possibly only one of them is attached)
+         g_pass.hd = dt != nil; g_pass.hs = stt != nil;
+         g_pass.dfmt = dt ? (uint32_t)dt.pixelFormat : 0; g_pass.sfmt = stt ? (uint32_t)stt.pixelFormat : 0;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 86c889d..27d0d72 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -110,8 +110,10 @@ t_oom_relief: t_oom_relief.m $(MTL_T_DEP)
+ check_t_oom_relief: t_oom_relief
+ 	MTL_DEBUG_LAYER=1 ./t_oom_relief && MTL_DEBUG_LAYER=1 ./t_oom_relief off && MTL_DEBUG_LAYER=1 ./t_oom_relief trickle
+ # engine-patches-next/0554: DM_PSO_SKIP_SAFE guard and lock-free GPU watchdog (DM_GPU_WD_MS)
++# iBuilderNX 0592: PSS_PEND adds engine-patches-next/host/0014's cases (prog_pend_skip) when the nvn_mtl.m compiled carries the host-level patches (they are applied to a copy of the file at
++# build time, not to this tree): `patch -p1 < engine-patches-next/host/00{07,08,09,14}-*.patch` on a copy of the tree, then this target there
+ t_pso_skip_safe: t_pso_skip_safe.m $(MTL_T_DEP)
+-	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_skip_safe.m $(MTL_T_SRC) $(FW)
++	clang $(CFLAGS) $(shell grep -q 'static int prog_pend_safe' ../nvn/nvn_mtl.m && echo -DPSS_PEND) -fobjc-arc -o $@ t_pso_skip_safe.m $(MTL_T_SRC) $(FW)
+ .PHONY: check_t_pso_skip_safe
+ check_t_pso_skip_safe: t_pso_skip_safe
+ 	MTL_DEBUG_LAYER=1 ./t_pso_skip_safe && DM_PSO_SKIP_SAFE=0 MTL_DEBUG_LAYER=1 ./t_pso_skip_safe off
+diff --git a/dm/gfx/tests/t_pso_skip_safe.m b/dm/gfx/tests/t_pso_skip_safe.m
+index 1031f2c..2392527 100644
+--- a/dm/gfx/tests/t_pso_skip_safe.m
++++ b/dm/gfx/tests/t_pso_skip_safe.m
+@@ -22,10 +22,81 @@ void svc_thread_dump(void) {}
+     return pr;
+ }
+ 
++// iBuilderNX 0592: a game texture drawn into through the real pass setup (rp_begin: attach, bcrt_attach, g_pass), in a pool of its own
++enum { BCRT_POOL = 1 << 20 };
++static void *g_tp_mem; static pool_t g_tp_pool;
++static tex_t pass_tex(uint64_t serial, uint64_t off, int format, int target, uint32_t depth) {
++    tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .serial = serial, .pool = &g_tp_pool, .off = off, .mem = (uint8_t *)g_tp_mem + off};
++    t.d = (nvn_texdesc){.target = target, .format = format, .width = 16, .height = 16, .depth = depth, .levels = 1, .samples = 1};
++    nvn_tex_layout(&t.d, &t.L);
++    mtl_tex_init(&t);
++    return t;
++}
++// Opens a pass into t through view format vf (none: 0; layer 2 when the texture has layers) and ends it; 1 when it opened and completed. *shadow: its colour attachment went through
++// bcrt_attach (a 2D texture with no parent); *plain_says: 0590's tex_once_target of that shadow (-1 without one); *once: g_pass.once_target
++static int pass_into(tex_t *t, int vf, int *shadow, int *once, int *plain_says) {
++    view_t v = {.format = vf, .set_format = vf != 0};
++    if (t->d.depth >= 3) { v.min_layer = 2; v.nlayers = 1; v.set_layers = 1; }
++    mtl_sub_begin();
++    state_reset(); memset(&R, 0, sizeof R);
++    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = t; R.rt.cview[0] = v; R.rt.has_cview[0] = 1;
++    R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1, 2, 3, 4);
++    int ok = rp_begin() != nil;
++    *shadow = g_nbcrt == 1 && g_bcrt[0].shadow && g_bcrt[0].shadow.textureType == MTLTextureType2D && !g_bcrt[0].shadow.parentTexture;
++    *plain_says = *shadow ? tex_once_target(g_bcrt[0].shadow) : -1;
++    *once = g_pass.once_target;
++    rp_end();
++    ok &= mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error();
++    return ok;
++}
++
++#ifdef PSS_PEND
++// engine-patches-next/host/0014 (the Makefile defines PSS_PEND when the nvn_mtl.m it compiles carries it: a tree with the host-level patches applied, see the Makefile): a draw whose program waits for a
++// library compiled from Metal source (paches/0007 prog_pend_skip) is skipped only where 0554 / 0590 / 0592 would skip it; elsewhere it waits for the library and is drawn.
++// Real programs (prog_t with NVN2 control sections, keys by prog_key), a real library folder holding only <key>_b.metal sources and their reflection, the real prog_get / prog_fill /
++// lib_from_source; the device's source compiles are held by a gate until the test opens it, so "still compiling" is not a race
++@interface PendGateDevice : NSObject { @public id<MTLDevice> device; _Atomic int closed; _Atomic unsigned calls; } @end
++@implementation PendGateDevice
++- (id)forwardingTargetForSelector:(SEL)selector { return device; }
++- (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error {
++    atomic_fetch_add(&calls, 1);
++    while (atomic_load(&closed)) usleep(1000);
++    return [device newLibraryWithSource:source options:options error:error];
++}
++@end
++static NSString *g_pend_dir;
++// A two-stage program (vertex, pixel) whose libraries are Metal source only; n makes its keys and its source (its compile) its own
++static prog_t *pend_prog(int n) {
++    prog_t *p = calloc(1, sizeof *p); p->magic = MAGIC('P', 'R', 'O', 'G'); p->nstage = 2; p->serial = nvn_new_serial();
++    NSString *src = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n// case %d\n"
++        "vertex float4 vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); return float4(uv * 2 - 1, 0, 1); }\n"
++        "fragment float4 fs() { return float4(0.5, 0.25, 1, 0.5); }\n", n];
++    for (int i = 0; i < 2; i++) {
++        uint8_t *c = calloc(1, 0x100), *code = calloc(1, 256); uint32_t magic = 0x98761234u, ver = 0xc9u, len = 128;
++        memcpy(c, &magic, 4); memcpy(c + 4, &ver, 4); memcpy(c + 0x44, &len, 4);
++        code[0] = (uint8_t)n; code[1] = (uint8_t)i; code[2] = 0xa5;
++        p->sd[i].control = c; p->sd[i].data = (uint64_t)(uintptr_t)code;
++        uint8_t md[8]; if (!prog_key(p, i, md)) abort();
++        NSString *k = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]];
++        NSString *entry = i ? @"fs" : @"vs";
++        NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"chain": @DMSH_CHAIN, @"route": @"B", @"entry": entry, @"entry_z": entry, @"bindings": @[], @"vertex_inputs": @[]} options:0 error:nil];
++        if (![src writeToFile:[g_pend_dir stringByAppendingPathComponent:[k stringByAppendingString:@"_b.metal"]] atomically:YES encoding:NSUTF8StringEncoding error:nil]
++            || ![json writeToFile:[g_pend_dir stringByAppendingPathComponent:[k stringByAppendingString:@"_b.json"]] atomically:YES]) abort();
++        g_shmap[k] = i ? @"pixel" : @"vertex";
++    }
++    return p;
++}
++static void no_budget(void) { nw_left_ns(); g_nw_spent = 1ull << 62; }   // the frame's DM_PSO_NOWAIT budget spent: a library not there is left pending at once
++static void gate_open_after(PendGateDevice *gate, int ms) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * 1000000), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ atomic_store(&gate->closed, 0); }); }
++#endif
++
+ int main(int argc, char **argv) { @autoreleasepool {
+     int off = argc > 1 && !strcmp(argv[1], "off");
+     setenv("DM_GPU_WD_MS", "20", 1);
+     setenv("DM_GPU_WD_TEST", "1", 1);
++#ifdef PSS_PEND
++    setenv("DM_PSO_NOWAIT", "1", 1);   // host/0014's cases: libraries from source are left pending (paches/0007), as on iOS
++#endif
+     mtl_init();
+ 
+     NvProg *color_prog = make_prog(-1);
+@@ -75,7 +146,124 @@ int main(int argc, char **argv) { @autoreleasepool {
+         CHECK(tex_once_target([plain newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm textureType:MTLTextureType2D levels:NSMakeRange(1, 1) slices:NSMakeRange(0, 1)]) == 0,
+               "nor a mip view of one");
+         CHECK(tex_once_target(nil) == 0, "no texture is not");
++        // 0592: the multisample array and the 1D array are layered types too
++        MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
++        md.usage = MTLTextureUsageRenderTarget; md.storageMode = MTLStorageModePrivate; md.textureType = MTLTextureType2DMultisampleArray; md.sampleCount = 4; md.arrayLength = 2;
++        id<MTLTexture> msa = [dev newTextureWithDescriptor:md];
++        CHECK(msa && msa.textureType == MTLTextureType2DMultisampleArray && tex_once_target(msa) == 1, "a 2D multisample array texture is a once target (0592)");
++        MTLTextureDescriptor *ld = [MTLTextureDescriptor new];
++        ld.pixelFormat = MTLPixelFormatRGBA8Unorm; ld.width = 16; ld.height = 1; ld.textureType = MTLTextureType1DArray; ld.arrayLength = 3; ld.usage = MTLTextureUsageShaderRead;
++        id<MTLTexture> la = [dev newTextureWithDescriptor:ld];
++        CHECK(la && la.textureType == MTLTextureType1DArray && tex_once_target(la) == 1, "a 1D array texture is a once target (0592)");
++        md.textureType = MTLTextureType2DMultisample; md.arrayLength = 1;
++        CHECK(tex_once_target([dev newTextureWithDescriptor:md]) == 0, "a plain 2D multisample texture is not");
++        // 0592: the game's NVN targets (a shadow's own texture, and the decision made before a pass opens)
++        CHECK(nvn_once_target(NVN_TEXTURE_TARGET_CUBEMAP) && nvn_once_target(NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) && nvn_once_target(NVN_TEXTURE_TARGET_2D_ARRAY)
++              && nvn_once_target(NVN_TEXTURE_TARGET_3D) && nvn_once_target(NVN_TEXTURE_TARGET_1D_ARRAY) && nvn_once_target(NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY),
++              "NVN cube, cube array, 2D array, 3D, 1D array and multisample array targets are once targets");
++        CHECK(!nvn_once_target(NVN_TEXTURE_TARGET_2D) && !nvn_once_target(NVN_TEXTURE_TARGET_1D) && !nvn_once_target(NVN_TEXTURE_TARGET_2D_MULTISAMPLE) && !nvn_once_target(NVN_TEXTURE_TARGET_RECTANGLE),
++              "NVN 2D, 1D, 2D multisample and rectangle targets are not");
++
++        // 0592: a block-compressed cube map drawn into goes through a 2D shadow (bcrt_attach), which 0590 judged a plain 2D target: the real pass setup must see a once target
++        if (dev.supportsBCTextureCompression) {
++            if (posix_memalign(&g_tp_mem, getpagesize(), BCRT_POOL)) abort();
++            memset(g_tp_mem, 0, BCRT_POOL);
++            g_tp_pool = (pool_t){.magic = MAGIC('P', 'O', 'O', 'L'), .mem = g_tp_mem, .size = BCRT_POOL, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++            mtl_pool_add(g_tp_mem, BCRT_POOL); nvn_dirty_add_range(g_tp_mem, BCRT_POOL);
++            static const struct { int fmt; const char *name; } bcs[] = {{NVN_FORMAT_BPTC_UNORM, "BC7"}, {NVN_FORMAT_BPTC_SFLOAT, "BC6H"}};
++            for (int b = 0; b < 2; b++) {
++                int sh = 0, once = 0, plain = 0;
++                tex_t cube = pass_tex(9100 + b, 0x10000 * (b + 1), bcs[b].fmt, NVN_TEXTURE_TARGET_CUBEMAP, 6);
++                CHECK(pass_into(&cube, NVN_FORMAT_RGBA32UI, &sh, &once, &plain), "%s cube face pass opens and completes", bcs[b].name);
++                CHECK(sh, "%s cube face is drawn through a 2D shadow (bcrt_attach)", bcs[b].name);
++                CHECK(plain == 0, "the %s shadow alone is a plain 2D texture (what 0590 judged)", bcs[b].name);
++                CHECK(once == 1, "%s cube map drawn through its shadow is a once target (0592)", bcs[b].name);
++                mtl_tex_release(&cube);
++            }
++            int sh = 0, once = 0, plain = 0;
++            tex_t arr = pass_tex(9110, 0x40000, NVN_FORMAT_BPTC_UNORM, NVN_TEXTURE_TARGET_2D_ARRAY, 4);   // a compressed lookup table
++            CHECK(pass_into(&arr, NVN_FORMAT_RGBA32UI, &sh, &once, &plain) && sh && once == 1, "a BC7 2D array drawn through its shadow is a once target (0592)");
++            mtl_tex_release(&arr);
++            tex_t flat = pass_tex(9111, 0x60000, NVN_FORMAT_BPTC_UNORM, NVN_TEXTURE_TARGET_2D, 1);
++            CHECK(pass_into(&flat, NVN_FORMAT_RGBA32UI, &sh, &once, &plain) && sh && once == 0, "a plain 2D BC7 texture drawn through its shadow is not");
++            mtl_tex_release(&flat);
++            tex_t rgba = pass_tex(9112, 0x80000, NVN_FORMAT_RGBA8, NVN_TEXTURE_TARGET_CUBEMAP, 6);
++            CHECK(pass_into(&rgba, 0, &sh, &once, &plain) && !sh && once == 1, "an RGBA8 cube face (no shadow) is a once target");
++            mtl_tex_release(&rgba);
++            mtl_alias_drop_pool(&g_tp_pool); nvn_dirty_remove_range(g_tp_mem); mtl_pool_del(g_tp_mem); mtl_drain(); free(g_tp_mem);
++        } else printf("  (this GPU has no BC textures: the shadow cases are not run)\n");
++    }
++#ifdef PSS_PEND
++    {   // host/0014: prog_pend_skip, the draw-level skip of a program whose library is compiled from source in the background
++        g_pend_dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"t_pso_skip_safe-%d", getpid()]];
++        [NSFileManager.defaultManager createDirectoryAtPath:g_pend_dir withIntermediateDirectories:YES attributes:nil error:nil];
++        g_msl_dir = g_pend_dir; g_shmap = [NSMutableDictionary dictionary];   // set before prog_get's shmap_load: the map is not read from a game folder
++        PendGateDevice *gate = [PendGateDevice new]; gate->device = g_dev; atomic_store(&gate->closed, 1);
++        g_dev = (id<MTLDevice>)gate;
++        tex_t t2d = {.magic = MAGIC('T', 'E', 'X', 0)}, tcube = t2d, tarr = t2d, tdepth = t2d;
++        t2d.d.target = NVN_TEXTURE_TARGET_2D; tcube.d.target = NVN_TEXTURE_TARGET_CUBEMAP; tarr.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; tdepth.d.target = NVN_TEXTURE_TARGET_2D;
++        memset(&R, 0, sizeof R); state_reset(); g_geo_program = 0;
++        CHECK(g_enc == nil, "no pass is open (the decision is made before draw_ opens one)");
++        #define PEND_RT(c, z) do { memset(&R.rt, 0, sizeof R.rt); R.has_rt = 1; R.rt.n = (c) ? 1 : 0; R.rt.color[0] = (c); R.rt.depth = (z); } while (0)
++
++        // 1. a 2D colour target: skipped while its library compiles (paches/0007, unchanged), drawn once it is there
++        prog_t *p1 = pend_prog(1); S.prog = p1; PEND_RT(&t2d, NULL); no_budget();
++        CHECK(prog_pend_skip() == 1, "a pending program's draw into a plain 2D target is skipped");
++        __unsafe_unretained NvProg *o1 = (NvProg *)serial_get(p1->serial);
++        CHECK(o1 && o1->pend == 3 && !o1->sh[0], "both of its stages are pending (their library is compiling)");
++        CHECK(prog_pend_safe(o1) == 1, "prog_pend_safe: a plain 2D target is safe to skip");
++        atomic_store(&gate->closed, 0);
++        int drawn = 0; for (int i = 0; i < 5000 && !drawn; i++) { no_budget(); drawn = !prog_pend_skip(); if (!drawn) usleep(1000); }
++        CHECK(drawn && !o1->pend && o1->sh[0] && o1->sh[1], "once its library is compiled the program is published and drawn");
++        atomic_store(&gate->closed, 1);
++
++        // 2. a cube target (an environment map drawn once): the draw waits for its library and is drawn (DM_PSO_SKIP_SAFE=0: skipped, as before)
++        prog_t *p2 = pend_prog(2); S.prog = p2; PEND_RT(&tcube, NULL); no_budget();
++        uint64_t waits0 = g_pend_waits; gate_open_after(gate, 150);
++        uint64_t t0 = bp_now(); int sk = prog_pend_skip(); uint64_t dt = bp_now() - t0;
++        __unsafe_unretained NvProg *o2 = (NvProg *)serial_get(p2->serial);
++        if (!off) {
++            CHECK(sk == 0, "a pending program's draw into a cube map is not skipped (host/0014)");
++            CHECK(dt >= 100000000ull && g_pend_waits == waits0 + 1, "it waited for the library still compiling (%.0f ms)", dt / 1e6);
++            CHECK(o2 && !o2->pend && o2->sh[0] && o2->sh[1], "and its program is published with both stages");
++        } else CHECK(sk == 1 && o2 && o2->pend, "DM_PSO_SKIP_SAFE=0: the cube map draw is skipped, as before host/0014");
++        while (atomic_load(&gate->closed)) usleep(1000);
++        atomic_store(&gate->closed, 1);
++
++        // 3. a depth-only pass, 4. a 2D array target, 5. transform feedback into a 2D target: waited for too
++        struct { const char *what; tex_t *c, *z; int tf; } cases[] = {{"a depth-only pass", NULL, &tdepth, 0}, {"a 2D array target", &tarr, NULL, 0}, {"transform feedback", &t2d, NULL, 1}};
++        for (int c = 0; c < 3; c++) {
++            prog_t *p = pend_prog(3 + c); S.prog = p; PEND_RT(cases[c].c, cases[c].z); S.tf_on = cases[c].tf; no_budget();
++            gate_open_after(gate, 50);
++            int s = prog_pend_skip();
++            __unsafe_unretained NvProg *o = (NvProg *)serial_get(p->serial);
++            CHECK(s == (off ? 1 : 0) && o && !!o->pend == !!off, "%s: a pending program's draw %s", cases[c].what, off ? "is skipped (DM_PSO_SKIP_SAFE=0)" : "waits for its library and is drawn");
++            S.tf_on = 0;
++            while (atomic_load(&gate->closed)) usleep(1000);
++            atomic_store(&gate->closed, 1);
++        }
++
++        // prog_pend_safe on what a pending program already has (psh) and on the targets
++        NvProg *sw = make_prog(NVN_RB_SBUFP); sw->psh[1] = sw->sh[1]; sw->psh[0] = sw->sh[0]; sw->sh[0] = sw->sh[1] = nil; sw->pend = 1;
++        PEND_RT(&t2d, NULL);
++        CHECK(prog_pend_safe(sw) == (off ? 1 : 0), "a stage it has writes a storage buffer: not skipped");
++        NvProg *ly = make_prog(-1); ly->psh[0] = ly->sh[0]; ly->sh[0] = nil; ly->psh[0]->layer_out = 1; ly->pend = 2;
++        CHECK(prog_pend_safe(ly) == (off ? 1 : 0), "its vertex stage writes the layer: not skipped");
++        NvProg *pl = make_prog(-1); pl->psh[0] = pl->sh[0]; pl->sh[0] = nil; pl->pend = 2;
++        CHECK(prog_pend_safe(pl) == 1, "a plain vertex stage into a 2D target: skipped");
++        PEND_RT(NULL, NULL);
++        CHECK(prog_pend_safe(pl) == (off ? 1 : 0), "no attachment at all (a bare pass): not skipped");
++        PEND_RT(&t2d, &tdepth);
++        CHECK(prog_pend_safe(pl) == 1, "colour and depth into 2D targets: skipped");
++        R.has_rt = 0;
++        CHECK(prog_pend_safe(pl) == 1, "no render target set (the draw draws nothing): skipped");
++        #undef PEND_RT
++
++        atomic_store(&gate->closed, 0); g_dev = gate->device;
++        S.prog = NULL; memset(&R, 0, sizeof R);
++        [NSFileManager.defaultManager removeItemAtPath:g_pend_dir error:nil];
+     }
++#endif
+ 
+     // Lock-free GPU watchdog matrix
+     if (!off) {

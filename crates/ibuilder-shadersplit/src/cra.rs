@@ -679,7 +679,12 @@ fn cap() -> CraErr {
 pub fn lz_undo(d: &[u8], mut at: usize) -> R<Vec<u8>> {
     let n = d.len();
     let mut out: Vec<u8> = Vec::new();
-    let g = |i: usize| d.get(i).copied().ok_or_else(index_err);
+    // 715a9403: an index past the end is a token cut short, cra.Error
+    let g = |i: usize| {
+        d.get(i)
+            .copied()
+            .ok_or_else(|| CraErr::Cra("an LZ stream cut inside a token".into()))
+    };
     while at < n {
         let f = d[at];
         at += 1;
@@ -745,6 +750,11 @@ fn zlib_or_none(d: &[u8], raw: bool) -> Option<Vec<u8>> {
     crate::casc::zlib_decompress(d).ok()
 }
 
+/// `LZ4_RATIO`: an LZ4 block expands at most about 255 times (each extra match-length byte adds 255)
+const LZ4_RATIO: u64 = 255;
+/// `MMMM_DEPTH`
+const MMMM_DEPTH: usize = 8;
+
 /// `undo(d)`: a member unpacked by the kind in its first byte (anything else is the member itself)
 pub fn undo(zstd: &dyn crate::zstd::Zstd, d: &[u8]) -> R<Vec<u8>> {
     undo_at(zstd, d, 0)
@@ -760,13 +770,31 @@ fn undo_at(zstd: &dyn crate::zstd::Zstd, d: &[u8], depth: usize) -> R<Vec<u8>> {
         return Ok(d.to_vec());
     };
     if k == 0x4d && d.starts_with(b"MMMM") {
+        // 715a9403: the nesting, the header, the table and each chunk are checked before anything is unpacked (cra.Error)
+        if depth >= MMMM_DEPTH {
+            return Err(CraErr::Cra("MMMM chunks nested too deeply".into()));
+        }
+        if d.len() < 12 {
+            return Err(CraErr::Cra(format!(
+                "an MMMM header cut at {} of 12 bytes",
+                d.len()
+            )));
+        }
         let h = upk(d, 4, 8)?; // `total, n = unpack_from('<II', d, 4)`
         let n = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
+        if 12 + 4 * n > d.len() {
+            return Err(CraErr::Cra(format!(
+                "an MMMM table of {n} chunks past the end"
+            )));
+        }
         let mut at = (12 + 4 * n + 15) & !15;
         let mut out = Vec::new();
         for i in 0..n {
             let s = u32at(d, 12 + 4 * i as i64)? as usize;
-            let part = &d[at.min(d.len())..at.saturating_add(s).min(d.len())];
+            if at + s > d.len() {
+                return Err(CraErr::Cra(format!("MMMM chunk {i} past the end")));
+            }
+            let part = &d[at..at + s];
             out.extend(undo_at(zstd, part, depth + 1)?);
             if out.len() > crate::inflate::MAX_DECODED {
                 return Err(cap());
@@ -778,22 +806,34 @@ fn undo_at(zstd: &dyn crate::zstd::Zstd, d: &[u8], depth: usize) -> R<Vec<u8>> {
     if k == 0x94 && d.len() >= 8 {
         let size = u32at(d, 4)?;
         let b = &d[8..];
-        let lim = size.min(256 * b.len() as u64 + 64) as usize;
-        let mut out = vec![0u8; lim];
+        // 715a9403: more than LZ4 can encode is not an allocation to make
+        if size > LZ4_RATIO * b.len() as u64 {
+            return Err(CraErr::Cra(format!(
+                "an LZ4 member of {} bytes that would expand to {size}",
+                b.len()
+            )));
+        }
+        let mut out = vec![0u8; size as usize];
         return match lz4_flex::block::decompress_into(b, &mut out) {
             Ok(n) => {
                 out.truncate(n);
                 Ok(out)
             }
-            Err(e) => Err(CraErr::Other(format!(
-                "LZ4BlockError: Decompression failed: corrupt input or insufficient space in destination buffer ({e})"
+            Err(e) => Err(CraErr::Cra(format!(
+                "an LZ4 member: Decompression failed: corrupt input or insufficient space in destination buffer ({e})"
             ))),
         };
     }
     if k == 0x5a && d.starts_with(b"Z\0\0\0") {
+        if d.len() < 8 {
+            return Err(CraErr::Cra(format!(
+                "a zstd member header cut at {} of 8 bytes",
+                d.len()
+            )));
+        }
         return zstd
-            .decompress(&d[8.min(d.len())..], None, None)
-            .map_err(|e| CraErr::Other(format!("ZstdError: {e}")));
+            .decompress(&d[8..], None, None)
+            .map_err(|e| CraErr::Cra(format!("a zstd member: {e}")));
     }
     if k == 0x50 && d.len() >= 8 {
         return lz_undo(d, 8);
@@ -939,19 +979,18 @@ pub fn shaders(cx: &Ctx<'_>, job: &CraJob) -> Res<Vec<Shader>> {
     let t = |e: CraErr| Failure::Red(e.text());
     let mut out = Vec::new();
     for e in &job.entries {
-        let h = head(&src, e).map_err(t)?;
+        let wh = format!("/{}/{}", job.file.rel, e.path);
+        // 715a9403: a cra.Error of the entry is the entry's red line, named by its path
+        let named = |x: CraErr| match x {
+            CraErr::Cra(m) => Failure::Red(format!("{wh}: {m}")),
+            o => t(o),
+        };
+        let h = head(&src, e).map_err(named)?;
         if h.len() >= 4 && (&h[..4] == b"FSTM" || h[..4] == [0x1a, 0x45, 0xdf, 0xa3]) {
             continue;
         }
-        let d = undo(cx.zstd, &read(&src, e).map_err(t)?).map_err(t)?;
-        scan_blob(
-            cx,
-            &d,
-            &format!("/{}/{}", job.file.rel, e.path),
-            &mut out,
-            0,
-            None,
-        )?;
+        let d = undo(cx.zstd, &read(&src, e).map_err(named)?).map_err(named)?;
+        scan_blob(cx, &d, &wh, &mut out, 0, None)?;
     }
     Ok(out)
 }

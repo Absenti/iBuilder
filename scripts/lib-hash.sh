@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# scripts/lib-hash.sh -- content fingerprints shared by scripts/build-app.sh and scripts/build-ios-ffi.sh (sourced, never run). One xargs pass per tree instead of three processes per file
+# scripts/lib-hash.sh -- content fingerprints shared by scripts/build-app.sh, scripts/build-ios-ffi.sh and scripts/framework-id.sh (sourced, never run). One xargs pass per tree instead of three processes per file
 # (review r4 §6.3: find|while read|shasum|cut was 8.4x slower for the crates, 19x for a plain folder). The values are IDENTICAL to the ones the per-file loops produced.
 #
 #   hash_listing [<hex digits kept, default 64>]   stdin: one path per line (relative to the current folder); stdout: `<sha256 prefix> <path>` per line, in input order
@@ -32,6 +32,8 @@ rust_tree_hashes() {
 }
 
 # ---- the FRAMEWORK ID ------------------------------------------------------------------------------------------------------------------------------------------------------
+# NOTE: this listing is the definition of the former .NET app build, kept for scripts/framework-id.sh as a diagnostic. The Swift app's framework id is the narrower one
+# scripts/bundle-data.sh writes into HyperBuild.plist (the host's sha256 and its shader chain): docs/BUILDING.md, "The framework id".
 # The app's build id (GameAppBuild.Id, <yyyymmdd-hhmmss>-rust<hash>) changes with every build; a built game's framework stamp (Documents/gameapp.framework) compared with it made every
 # game "Needs setup" after every app update. The framework id (GameAppBuild.FrameworkId, the config's framework_id=, stamped as framework_id=) is a hash of ONLY what shapes a built
 # framework (DmGameProbe.framework, extract/flat, profile.tsv) and its use at the boot: an app whose framework id is the stamp's boots the game with no rebuild; any other id rebuilds.
@@ -51,13 +53,13 @@ rust_tree_hashes() {
 #   engine-settings      sha256 of <engine>/dm/games/settings.tsv (the settings the profile and the launcher render)
 #   engine-game-tables   the hash listing of every <engine>/dm/games/<id>/game.tsv (the registered games' tables the profile is derived from)
 #   engine-host-sources  the hash listing of <engine>/dm/host/*.c, dm/gfx/*.c, dm/gfx/nvn/*.c, dm/gfx/vk/*.m (the hook set the profile reads from the host's sources)
-#   extractor            sha256 of <engine>/dm/tools/nx_extract/Program.cs and app/patches/nx_extract_merged_update.py (stage 1: what the game's code is read from)
-# NOT inputs: the C# app (app/gameapp, app/patches/*.patch), the build time, ibuilder-shader / -shaderbuild / -shadersplit (the shader library: its own versioning), ibuilder-ffi,
+#   extractor            sha256 of <engine>/dm/tools/nx_extract/Program.cs (stage 1: what the game's code is read from)
+# NOT inputs: the app's own UI code, the build time, ibuilder-shader / -shaderbuild / -shadersplit (the shader library: its own versioning), ibuilder-ffi,
 # ibuilder-alloc, ibuilder-pack, ibuilder-testkit, the shim, zsign / OpenSSL (a framework already signed stays signed), the docs. The id is the first 16 hex digits of the sha256 of the
 # listing. Same tree, same id: scripts/framework-id.sh prints it without building anything.
 FRAMEWORK_EPOCH=1
 FRAMEWORK_CRATES="ibuilder-nso ibuilder-a64 ibuilder-rewrite ibuilder-macho ibuilder-sign ibuilder-profile ibuilder-mods ibuilder-nup"
-FRAMEWORK_PIPELINE_EXCLUDED="src/shaders.rs src/shaderpack.rs src/live.rs src/gate.rs src/thermal.rs src/memory.rs src/log.rs src/logwindow.rs src/diag.rs src/timings.rs src/stop.rs src/state.rs src/stage.rs src/markers.rs src/mock.rs src/testutil.rs src/sys/mem.rs src/sys/qos.rs src/sys/signals.rs src/sys/redirect.rs"
+FRAMEWORK_PIPELINE_EXCLUDED="src/shaders.rs src/shaderpack.rs src/prepare.rs src/live.rs src/gate.rs src/thermal.rs src/memory.rs src/log.rs src/logwindow.rs src/diag.rs src/timings.rs src/stop.rs src/state.rs src/stage.rs src/markers.rs src/mock.rs src/testutil.rs src/sys/mem.rs src/sys/qos.rs src/sys/signals.rs src/sys/redirect.rs"
 
 file_sha_or_dash() { if [ -f "$1" ]; then shasum -a 256 < "$1" | cut -d' ' -f1; else echo -; fi; }
 
@@ -82,7 +84,7 @@ framework_id_listing() {
   if [ -d "$engine/dm" ]; then
     printf 'engine-host-sources\t%s\n' "$( (cd "$engine/dm" && ls host/*.c gfx/*.c gfx/nvn/*.c gfx/vk/*.m 2>/dev/null | LC_ALL=C sort | hash_listing) | shasum -a 256 | cut -d' ' -f1)"
   else printf 'engine-host-sources\t-\n'; fi
-  printf 'extractor\t%s %s\n' "$(file_sha_or_dash "$engine/dm/tools/nx_extract/Program.cs")" "$(file_sha_or_dash "$root/app/patches/nx_extract_merged_update.py")"
+  printf 'extractor\t%s\n' "$(file_sha_or_dash "$engine/dm/tools/nx_extract/Program.cs")"
 }
 
 framework_id_of() { shasum -a 256 | cut -c1-16; }   # stdin: a framework_id_listing

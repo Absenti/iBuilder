@@ -491,7 +491,7 @@ pub fn has_typed(msl: &str) -> bool {
 /// is, and main0 gets no logic operation entry point beside it
 pub fn unit(msl: &str) -> (Option<String>, UnitInfo) {
     let typed = has_typed(msl);
-    let es = match entries_except(msl, &["main0_u"]) {
+    let es = match entries_except(msl, &["main0_u", "main0_early"]) {
         Ok(e) => e,
         Err(e) => {
             return (

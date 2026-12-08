@@ -1,0 +1,17 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct spvDescriptorSetBuffer0
+{
+    array<texture_buffer<uint>, 2048> fp_tb_cb7_2A [[id(0)]];
+    const int _12* fp_s0 [[id(1)]];
+};
+
+static inline __attribute__((always_inline))
+float4 h0(uint i, constant array<texture_buffer<uint>, 2048>& fp_tb_cb7_2A)
+{
+    auto x0 = fp_tb_cb7_2A[0u].sample

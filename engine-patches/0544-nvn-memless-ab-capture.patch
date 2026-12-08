@@ -1,0 +1,395 @@
+# 0544 — nvn: DM_NVN_MEMLESS_AB=<N>, the A/B capture of DM_NVN_MEMLESS (0543) in one run: B, A1, A2, A3, their present crops as PNG and one [memless-ab] line each
+#
+# STATUS (2026-11-28): COMPILED in the real host build and TESTED on this Mac (M1 Pro, macOS 27.3, Xcode 27.2) through the replay and the present path; NOT run with a game,
+# NOT run on a device. Unset (the default): every hook is one int test.
+#   * scripts/build-host.sh device with 0401..0544 + 0550: 0 fuzz; 78/78; exports 3331 -> 3364, none lost; nvn_mtl.m's 65 warnings unchanged, text for text.
+#   * dm/gfx/tests/t_memless_ab (added here; make GAME=<id> check_t_memless_ab): 58 checks, 0 failed, each of DM_PSO_MTL4 0/1 x DM_NVN_ENC_THREAD 0/1 under MTL_DEBUG_LAYER=1
+#     MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1. A 96x64 window texture and a depth target cleared every frame (0543 promotes it at frame 3), presented every
+#     frame through present_now; DM_NVN_MEMLESS_AB=6: frames 7-9 draw the depth private (its private twin made again for each, given back at frame 10), the writer puts
+#     ab_shot_6..9.png and five lines into the directory at frame 10; the four shots decode to the same bytes (memcmp), B says memless_passes=1 saved_bytes=33024, A1-A3 say 0,
+#     rt_sig the same, gpu_ms and gpu_ts=submission present. Then, from the Mac, hc-validate's `ab-check --memless-ab <dir>` gives VALIDATED on each of the four
+#     directories, and FAILED_TILE_CLUSTER on each copy whose B has one 16x16 block off by 60 ("amas de 256 pixels faux nets dans la fenêtre wx=5 wy=3").
+#
+# BASE: the tree after 0543 (nvn_mtl.m 23 598 lines, blob 91851e286c9e; the index lines below).
+#
+# WHAT IT DOES
+#   Frame N is drawn as the run draws it (B: the targets 0543 promoted are memoryless). Frames N+1, N+2 and N+3 are drawn private (A1, A2 the stability witness, A3 a spare):
+#   g_mlz_force_private makes 0543's attach path leave each promoted target to attach(), which makes its private texture again (ab_backup_priv_tex: a private twin that exists
+#   only during the test), and the target's next memoryless pass, at N+4, releases it again. Nothing else differs between the four frames, in one run: no second launch, no drift.
+#   At the first present of each of the four frames (present_now, after DM_NVN_SHOT), once the frame's GPU work is done (mtl_finish_gpu, as DM_NVN_SHOT waits), a blit copies
+#   the present crop — present_crop_rect: the rectangle of the window texture the screen shows — into a shared buffer; nothing waits for it. At frame N+4 a queue of its own
+#   encodes the four buffers as PNG (DM_NVN_SHOT's ImageIO encoding: 8-bit, sRGB, alpha skipped) into <dir>/ab_shot_<frame>.png and appends to <dir>/log.txt, and to the log:
+#     [memless-ab] run=<pid>-<N> frame=<f> role=B|A1|A2|A3 shot=ab_shot_<f>.png memless_passes=<0543's passes of that frame> saved_bytes=<private bytes not held at its end>
+#                  demotions=<0543's so far> rt_sig=<16 hex> crop=<x>,<y>,<w>,<h> size=<w>x<h> format=<MTLPixelFormat> gpu_ms=<..|na> gpu_t0_ns=<..> gpu_t1_ns=<..> gpu_ts=<mode>
+#     [memless-ab] run=<id> done frames=<N>..<N+3> B=<N> A1=<N+1> A2=<N+2> A3=<N+3> shots=<4> rt_sig_same=yes|no dir=<dir>
+#   rt_sig: FNV-1a of each render pass of the frame, in order, over its attachments' pixel formats, sizes, sample counts, levels and whether they clear — not their storage, so
+#   B and the A frames sign the same when they drew the same passes. gpu_ms / gpu_t0_ns / gpu_t1_ns: the frame's GPU time and span as its command buffers report them
+#   (mtl_gpu_ms / mtl_gpu_span, GPUStartTime / GPUEndTime); gpu_ts: the run's DM_NVN_GPU_TS (with =submission the guest's counter timestamps are one per submission: no
+#   per-pass time exists to report). A shot not taken within 5 s (no present of that frame, a window format that is not 8-bit RGBA / BGRA) is a line with shot=none missing=<why>.
+#   <dir>: DM_NVN_MEMLESS_AB_DIR, else the app's Documents on iOS ($HOME/Documents: the ProofCard lists ab_shot_*.png and log.txt there), else the working directory.
+#   hc-validate (iBuilderNX crates/hc-validate) reads exactly these files: `ab-check --memless-ab <dir>` takes the last complete run of log.txt, its three PNG (B, A1, A2) and its
+#   coverage (memless_passes / saved_bytes of B, memless_passes of A1).
+#
+# HOOKS (line numbers in nvn_mtl.m after this patch, 23 739 lines):
+#   2576 declarations (g_mab_n, mab_frame, mab_pass)   3644 mtl_set_frame -> mab_frame (after 0543's mlz_frame closed the frame)   7921 rp_begin_ex_ -> mab_pass (rt_sig)
+#   18540-18675 the mab_* block, after 0543's mlz_* block   22002 present_now, after DM_NVN_SHOT -> mab_present
+#   docs/env_switches.tsv two rows (DM_NVN_MEMLESS_AB, DM_NVN_MEMLESS_AB_DIR); dm/gfx/tests/t_memless_ab.m and its rule.
+#
+# Apply with: `patch -p1` at the root of the engine tree, after 0543 (scripts/build-host.sh does, in name order).
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 91851e286c9e..ec8e4f5cf3b3 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -2572,6 +2572,9 @@
+ static void mlz_made(const tex_t *t);                                         // tex_mtl_ makes a host texture: over a memoryless range, an engine path asked for its private texture
+ static id<MTLTexture> mlz_twin(const tex_t *t);                               // the twin a memoryless range is attached as (rt_dims, msf_plan, geo_color_omit_): its size and format
+ static void mlz_frame(uint64_t f);                                            // mtl_set_frame
++// 0544, DM_NVN_MEMLESS_AB (the mab_* block after the mlz_* block): the A/B capture. g_mab_n is -1 when unset (read at the first frame), so each hook is one int test
++static long g_mab_n = -2;
++static void mab_frame(uint64_t f); static void mab_pass(MTL4RenderPassDescriptor *pd);
+ enum { MLZ_W_NONE, MLZ_W_LOAD, MLZ_W_LOAD_S, MLZ_W_OWN_CLEAR, MLZ_W_CLEAR_ONLY, MLZ_W_VIEW, MLZ_W_POOL, MLZ_W_SAMPLE, MLZ_W_COPY_SRC, MLZ_W_COPY_DST, MLZ_W_CLEAR_TEX,
+        MLZ_W_CPU, MLZ_W_DLSS, MLZ_W_NOT_FUSED, MLZ_W_REMADE, MLZ_W_AHEAD, MLZ_W_PASS, MLZ_W_RELEASE, MLZ_W_MAKE, MLZ_W_HEAP, MLZ_W_N };
+ void mtl_sub_begin(void) {
+@@ -3638,7 +3641,7 @@
+              (unsigned long long)g_mla.resolve, (unsigned long long)g_mla.resolve_later, (unsigned long long)g_mla.resolve_same,
+              (unsigned long long)g_mla.load_undef, (unsigned long long)g_mla.alias, (unsigned long long)g_mla.alias_same, (unsigned long long)g_mla.clean);
+ }
+-void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); if (ab_len()) ab_frame(f); gpu_capture_frame(f); mtl_mem_pressure_tick(f); mla_frame(f); if (g_mlz_mode > 0) mlz_frame(f); }   // 0512: the headroom watermark
++void mtl_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); if (g_ub_n) ub_frame(f); if (ab_len()) ab_frame(f); gpu_capture_frame(f); mtl_mem_pressure_tick(f); mla_frame(f); if (g_mlz_mode > 0) mlz_frame(f); if (g_mab_n != -1) mab_frame(f); }   // 0512: the headroom watermark
+ // GPU timing registration: gpu_tag_begin(frame) before commit, gpu_tag_done(frame, GPU start, GPU end) on completion (seconds on the CACurrentMediaTime base).
+ // Old-queue command buffers go through gpu_tag_f; the Metal 4 main submission backfills in the feedback of mtl_sub_commit (when switching to Metal 4 all the call sites were lost and the GPU column of the timing line became empty)
+ static void gpu_tag_begin(uint64_t f) {
+@@ -7915,6 +7918,7 @@
+     }
+     if (g_msf_mode) msf_attach(pd);   // 0542 DM_NVN_MS_FUSE: the resolve this pass ends with rides on its store (before the audit and the store bookkeeping below, which see it)
+     if (g_mlz_mode) mlz_pass(pd, clear_only);   // 0543 DM_NVN_MEMLESS: the watched ranges this pass attaches, the twins' load actions (after the fusion, which a colour twin needs)
++    if (g_mab_n >= 0) mab_pass(pd);   // 0544 DM_NVN_MEMLESS_AB: the frame's render target signature (rt_sig)
+     // Bandwidth ledger: attachments with Load count as load, all attachments count as store (currently always Store)
+     mla_pass(pd);   // DM_MEMORYLESS_AUDIT: does this pass resolve its own multisample attachments?
+     int nload = 0, natt = 0;
+@@ -18533,6 +18537,142 @@
+          (unsigned long long)g_mlz_promos, (unsigned long long)g_mlz_demos, (unsigned long long)g_mlz_lossy, o ? " (" : "", dw, o ? ")" : "",
+          (unsigned long long)g_mlz_rejects, p ? " (" : "", rw, p ? ")" : "");
+ }
++// ---------- 0544, DM_NVN_MEMLESS_AB=<N>: the A/B capture of the memoryless promotion, in one run ----------
++// Frame N is drawn as the run draws it (B: the promoted targets memoryless, 0543); frames N+1, N+2 and N+3 are drawn private (A1, A2 the stability witness, A3 a spare): each
++// promoted target gets a private twin again for those three frames (made by the attach path, released at its next memoryless pass), so the four frames differ in nothing else.
++// At each of the four presents the present crop (present_crop_rect: what the screen shows of the window texture) is copied by the GPU into a buffer; at frame N+4 a queue of its
++// own encodes them as PNG and writes <dir>/ab_shot_<frame>.png and one [memless-ab] line per shot appended to <dir>/log.txt (and the log), off the render path:
++//   [memless-ab] run=<id> frame=600 role=B shot=ab_shot_600.png memless_passes=12 saved_bytes=8388608 demotions=0 rt_sig=<16 hex> crop=0,0,1280,720 size=1280x720 ...
++// memless_passes / saved_bytes are 0543's counts of that frame (passes that attached a twin; private bytes not held at its end), rt_sig a signature of its render passes'
++// attachments (formats, sizes, samples, cleared or not: not their storage), gpu_ms / gpu_t0_ns / gpu_t1_ns the frame's GPU time and span as its command buffers' GPU times give
++// them (mtl_gpu_ms / mtl_gpu_span), gpu_ts the DM_NVN_GPU_TS mode of the run. hc-validate's `ab-check --memless-ab <dir>` reads exactly these files.
++// <dir>: DM_NVN_MEMLESS_AB_DIR, else the app's Documents on iOS ($HOME/Documents, which the app's ProofCard lists), else the working directory. Unset or negative: off
++typedef struct { int taken, ok; NSUInteger x, y, w, h, pf; int ll; uint64_t frame, passes, saved, demos, sig; __strong id<MTLBuffer> buf; __strong dispatch_semaphore_t done; char why[96]; } mab_shot;
++static int present_crop_rect(id<MTLTexture> src, const int crop[4], NSUInteger r[4]);
++static mab_shot g_mab[4];
++static pthread_mutex_t g_mab_mu = PTHREAD_MUTEX_INITIALIZER;   // g_mab between the present thread (the copies) and the writer
++static uint64_t g_mab_sig = 1469598103934665603ull, g_mab_npass;   // this frame's render passes (FNV-1a)
++static char g_mab_dir[1024], g_mab_run[48];
++static int mab_on(void) {
++    if (g_mab_n == -2) {
++        const char *e = getenv("DM_NVN_MEMLESS_AB"); g_mab_n = e && *e ? atol(e) : -1; if (g_mab_n < 0) g_mab_n = -1;
++        if (g_mab_n >= 0) {
++            const char *d = getenv("DM_NVN_MEMLESS_AB_DIR");
++#if TARGET_OS_IPHONE
++            if (!d || !*d) { const char *home = getenv("HOME"); snprintf(g_mab_dir, sizeof g_mab_dir, "%s/Documents", home ? home : "."); } else
++#endif
++            strlcpy(g_mab_dir, d && *d ? d : ".", sizeof g_mab_dir);
++            snprintf(g_mab_run, sizeof g_mab_run, "%d-%ld", (int)getpid(), g_mab_n);
++            for (int k = 0; k < 4; k++) { g_mab[k].done = dispatch_semaphore_create(0); g_mab[k].frame = (uint64_t)g_mab_n + (uint64_t)k; }
++            MLOG("DM_NVN_MEMLESS_AB=%ld: frame %ld drawn as the run draws it (B), %ld-%ld private (A1 A2 A3); their present crops go to %s/ab_shot_<frame>.png, [memless-ab] lines to %s/log.txt at frame %ld (engine-patches/0544)",
++                 g_mab_n, g_mab_n, g_mab_n + 1, g_mab_n + 3, g_mab_dir, g_mab_dir, g_mab_n + 4);
++        }
++    }
++    return g_mab_n >= 0;
++}
++static inline uint64_t mab_fnv(uint64_t h, uint64_t v) { for (int i = 0; i < 8; i++) { h ^= (v >> (8 * i)) & 0xff; h *= 1099511628211ull; } return h; }
++static void mab_pass(MTL4RenderPassDescriptor *pd) {   // rp_begin_ex_ after 0543's mlz_pass: the frame's render target signature, while the capture runs
++    uint64_t f = atomic_load(&g_cur_frame);
++    if (f < (uint64_t)g_mab_n || f > (uint64_t)g_mab_n + 3) return;
++    uint64_t h = mab_fnv(g_mab_sig, ++g_mab_npass);
++    for (NSUInteger i = 0; i < (NSUInteger)R.rt.n + 2 && i < 10; i++) {
++        MTLRenderPassAttachmentDescriptor *a = i < (NSUInteger)R.rt.n ? pd.colorAttachments[i] : i == (NSUInteger)R.rt.n ? pd.depthAttachment : pd.stencilAttachment;
++        if (!a.texture) continue;
++        h = mab_fnv(h, i); h = mab_fnv(h, a.texture.pixelFormat); h = mab_fnv(h, a.texture.width | (uint64_t)a.texture.height << 32);
++        h = mab_fnv(h, a.texture.sampleCount | (uint64_t)a.level << 8 | (uint64_t)(a.loadAction == MTLLoadActionClear) << 16);
++    }
++    g_mab_sig = h;
++}
++// present_now, after DM_NVN_SHOT: the present crop of frames N..N+3, copied by the GPU once the frame's work is done (as DM_NVN_SHOT waits for it), nothing waited for here
++static void mab_present(const tex_t *t, id<MTLTexture> src, const int crop[4], uint64_t frame) {
++    if (frame < (uint64_t)g_mab_n || frame > (uint64_t)g_mab_n + 3) return;
++    if ((t->serial >> 61) == 1 && (t->serial & (1ull << 40))) return;   // a generated frame (frame generation): the frame's own picture comes after it
++    int k = (int)(frame - (uint64_t)g_mab_n);
++    pthread_mutex_lock(&g_mab_mu); int taken = g_mab[k].taken; g_mab[k].taken = 1; pthread_mutex_unlock(&g_mab_mu);
++    if (taken) return;   // the first present of the frame
++    NSUInteger r[4]; MTLPixelFormat pf = src.pixelFormat;
++    int fmt_ok = pf == MTLPixelFormatRGBA8Unorm || pf == MTLPixelFormatRGBA8Unorm_sRGB || pf == MTLPixelFormatBGRA8Unorm || pf == MTLPixelFormatBGRA8Unorm_sRGB;
++    if (!fmt_ok || !present_crop_rect(src, crop, r) || !r[2] || !r[3]) {
++        pthread_mutex_lock(&g_mab_mu); snprintf(g_mab[k].why, sizeof g_mab[k].why, fmt_ok ? "no present crop" : "window format %lu is not 8-bit RGBA / BGRA", (unsigned long)pf); pthread_mutex_unlock(&g_mab_mu);
++        dispatch_semaphore_signal(g_mab[k].done); return; }
++    mtl_finish_gpu();   // the frame's rendering is done (DM_NVN_SHOT's wait): the copy reads its last pass's result
++    id<MTLBuffer> buf = [g_dev newBufferWithLength:r[2] * r[3] * 4 options:MTLResourceStorageModeShared];
++    id<MTLCommandBuffer> cb = buf ? q_cb() : nil;
++    if (!cb) { pthread_mutex_lock(&g_mab_mu); snprintf(g_mab[k].why, sizeof g_mab[k].why, "no buffer for the copy"); pthread_mutex_unlock(&g_mab_mu); dispatch_semaphore_signal(g_mab[k].done); return; }
++    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
++    [b copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(r[0], r[1], 0) sourceSize:MTLSizeMake(r[2], r[3], 1) toBuffer:buf destinationOffset:0 destinationBytesPerRow:r[2] * 4 destinationBytesPerImage:r[2] * r[3] * 4];
++    [b endEncoding];
++    pthread_mutex_lock(&g_mab_mu);
++    g_mab[k].buf = buf; g_mab[k].x = r[0]; g_mab[k].y = r[1]; g_mab[k].w = r[2]; g_mab[k].h = r[3]; g_mab[k].pf = pf; g_mab[k].ll = atomic_load_explicit(&g_origin_ll, memory_order_relaxed) && !(crop && (crop[2] || crop[3]));
++    pthread_mutex_unlock(&g_mab_mu);
++    dispatch_semaphore_t done = g_mab[k].done;
++    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { pthread_mutex_lock(&g_mab_mu); g_mab[k].ok = c.status == MTLCommandBufferStatusCompleted; if (!g_mab[k].ok) snprintf(g_mab[k].why, sizeof g_mab[k].why, "the copy failed"); pthread_mutex_unlock(&g_mab_mu); dispatch_semaphore_signal(done); }];
++    [cb commit];
++}
++static int mab_png(const mab_shot *s, const char *path) {   // DM_NVN_SHOT's encoding (ImageIO, sRGB, alpha skipped)
++    size_t w = s->w, h = s->h, row = w * 4; uint8_t *p = s->buf.contents;
++    if (s->ll) { uint8_t *tmp = malloc(row); if (tmp) { for (size_t y = 0; y < h / 2; y++) { memcpy(tmp, p + y * row, row); memcpy(p + y * row, p + (h - 1 - y) * row, row); memcpy(p + (h - 1 - y) * row, tmp, row); } free(tmp); } }
++    int bgra = s->pf == MTLPixelFormatBGRA8Unorm || s->pf == MTLPixelFormatBGRA8Unorm_sRGB;
++    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++    CGContextRef ctx = CGBitmapContextCreate(p, w, h, 8, row, cs, bgra ? (kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little) : (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
++    CGImageRef img = ctx ? CGBitmapContextCreateImage(ctx) : NULL;
++    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
++    CGImageDestinationRef dst = url && img ? CGImageDestinationCreateWithURL(url, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL) : NULL;
++    int ok = 0; if (dst) { CGImageDestinationAddImage(dst, img, NULL); ok = CGImageDestinationFinalize(dst); }
++    if (dst) CFRelease(dst); if (url) CFRelease(url); CGImageRelease(img); CGContextRelease(ctx); CGColorSpaceRelease(cs);
++    return ok;
++}
++static _Atomic int g_mab_written;   // the writer has finished (the tests wait for it)
++static void mab_write(void) {   // frame N+4 begins: the files, on a queue of their own
++    static char ts[32]; const char *gts = getenv("DM_NVN_GPU_TS"); strlcpy(ts, gts && *gts ? gts : "segment", sizeof ts);   // (static: a block cannot capture an array)
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool {
++        static const char *const role[4] = {"B", "A1", "A2", "A3"};
++        char lpath[1100]; snprintf(lpath, sizeof lpath, "%s/log.txt", g_mab_dir);
++        FILE *lf = fopen(lpath, "a");
++        if (!lf) MLOG("[RED] [memless-ab] cannot open %s: the lines go to the log only", lpath);
++        int nok = 0; uint64_t sig0 = 0; int same = 1;
++        for (int k = 0; k < 4; k++) {
++            mab_shot *s = &g_mab[k];
++            long wait = dispatch_semaphore_wait(s->done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
++            pthread_mutex_lock(&g_mab_mu);
++            char name[64]; snprintf(name, sizeof name, "ab_shot_%llu.png", (unsigned long long)s->frame);
++            char path[1200]; snprintf(path, sizeof path, "%s/%s", g_mab_dir, name);
++            int ok = !wait && s->ok && s->buf && mab_png(s, path);
++            if (!ok && !s->why[0]) snprintf(s->why, sizeof s->why, wait ? "no present of that frame within 5 s" : "the PNG could not be written");
++            double gms = -1; uint64_t t0 = 0, t1 = 0;
++            for (int tries = 0; tries < 40 && (gms = mtl_gpu_ms(s->frame)) < 0; tries++) usleep(50000);   // the frame's command buffers report their GPU times on completion
++            mtl_gpu_span(s->frame, &t0, &t1);
++            if (!k) sig0 = s->sig; else if (s->sig != sig0) same = 0;
++            char gbuf[32]; if (gms >= 0) snprintf(gbuf, sizeof gbuf, "%.3f", gms); else strlcpy(gbuf, "na", sizeof gbuf);
++            char line[768];
++            snprintf(line, sizeof line, "[memless-ab] run=%s frame=%llu role=%s shot=%s memless_passes=%llu saved_bytes=%llu demotions=%llu rt_sig=%016llx crop=%lu,%lu,%lu,%lu size=%lux%lu format=%lu gpu_ms=%s gpu_t0_ns=%llu gpu_t1_ns=%llu gpu_ts=%s%s%s",
++                     g_mab_run, (unsigned long long)s->frame, role[k], ok ? name : "none", (unsigned long long)s->passes, (unsigned long long)s->saved, (unsigned long long)s->demos, (unsigned long long)s->sig,
++                     (unsigned long)s->x, (unsigned long)s->y, (unsigned long)s->w, (unsigned long)s->h, (unsigned long)s->w, (unsigned long)s->h, (unsigned long)s->pf, gbuf,
++                     (unsigned long long)t0, (unsigned long long)t1, ts, ok ? "" : " missing=", ok ? "" : s->why);
++            s->buf = nil;
++            pthread_mutex_unlock(&g_mab_mu);
++            nok += ok;
++            MLOG("%s", line); if (lf) fprintf(lf, "%s\n", line);
++        }
++        char line[512];
++        snprintf(line, sizeof line, "[memless-ab] run=%s done frames=%ld..%ld B=%ld A1=%ld A2=%ld A3=%ld shots=%d rt_sig_same=%s dir=%s", g_mab_run, g_mab_n, g_mab_n + 3, g_mab_n, g_mab_n + 1, g_mab_n + 2, g_mab_n + 3,
++                 nok, same ? "yes" : "no", g_mab_dir);
++        MLOG("%s", line); if (lf) { fprintf(lf, "%s\n", line); fclose(lf); }
++        atomic_store(&g_mab_written, 1);
++    } });
++}
++static void mab_frame(uint64_t f) {   // frame f begins (mtl_set_frame, after 0543's mlz_frame closed frame f - 1)
++    if (!mab_on()) return;
++    uint64_t n = (uint64_t)g_mab_n;
++    if (f >= n + 1 && f <= n + 4) {   // frame f - 1 of the four has ended: its counts
++        int k = (int)(f - 1 - n);
++        pthread_mutex_lock(&g_mab_mu); g_mab[k].passes = g_mlz_last_fpasses; g_mab[k].saved = g_mlz_saved; g_mab[k].demos = g_mlz_demos; g_mab[k].sig = g_mab_sig; pthread_mutex_unlock(&g_mab_mu);
++    }
++    g_mab_sig = 1469598103934665603ull; g_mab_npass = 0;
++    g_mlz_force_private = f >= n + 1 && f <= n + 3;   // A1 A2 A3: the promoted targets drawn private (0543 makes their twins, then gives them back)
++    if (f == n) MLOG("[memless-ab] run=%s begin frame=%llu memless=%d dir=%s", g_mab_run, (unsigned long long)f, g_mlz_mode == 1, g_mab_dir);
++    if (f == n + 4) mab_write();
++}
+ // Whether a dispatch comes before the first op that would stop cs_hoist_try's scan, looking at op codes only. Most passes have none: the scan then saved and restored the
+ // whole replay state (S, R) and marked every argument table dirty at each pass's first draw for nothing (BotW: 2.5% of the submit thread in those copies alone).
+ // Ops it cannot rule out (draws whose reads may stop the full scan) count as passable, so a 1 here only means the full scan may move something
+@@ -21859,6 +21999,7 @@
+     for (int i = 0; i < g_nshotq;) if (g_present_n >= g_shotq[i].frame) { mtl_finish_gpu(); shot(src, g_shotq[i].path, 1, crop); g_shotq[i] = g_shotq[--g_nshotq]; } else i++;
+     pthread_mutex_unlock(&g_shotq_mu);
+ 
++    if (g_mab_n != -1 && mab_on()) mab_present(t, src, crop, frame);   // 0544 DM_NVN_MEMLESS_AB: the present crop of the A/B frames, copied by the GPU
+     if (atomic_load(&g_gpu_lost)) return 0;   // the display command buffer would be ignored too: take no drawable from the screen the front end is about to close
+     CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
+     if (!layer) return 0;
+
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+index 2fb4a5acf01f..2a30c7ba3cf5 100644
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -231,6 +231,8 @@
+ DM_NVN_MAGSCAN	diagnostic	`=<fs key>[:every[:phase]]`: device self-check that reads each pass's colour attachments every `every` frames (default 30) and logs `[mag]` lines for solid magenta 16×16 blocks or non-finite pixels
+ DM_NVN_MDX_PRESCAN	switch	`0` copies an indirect-count multi-draw's records at its own first draw, which splits a render pass an earlier draw opened; by default the draw that opens a pass copies those of the multi-draws after it first (ab with DM_AB)
+ DM_NVN_MEMLESS	switch	`=1` makes a depth or depth-stencil target memoryless (`MTLStorageModeMemoryless`) once three frames that use it show nothing reads it back (every pass clears it or loads a plane the guest never wrote; no copy, clear outside a pass, CPU access, texture ID over its bytes, DLSS input or view of it), and gives its private texture back; a multisample colour target whose resolve `DM_NVN_MS_FUSE` fuses likewise (stored `MultisampleResolve`); a range something reads later goes private for the session (a demotion, counted with its reason in the `[memless]` line; with `DM_MEMORYLESS_AUDIT` a demotion that lost content stops the process); off by default, not alternated by `DM_AB` (engine-patches/0543)
++DM_NVN_MEMLESS_AB	diagnostic	`=<N>`: the A/B capture of `DM_NVN_MEMLESS` in one run: frame N is drawn as the run draws it (B, its promoted targets memoryless), N+1 to N+3 private (A1, A2, A3: each promoted target gets a private twin back for those frames); the present crop of each of the four goes to `ab_shot_<frame>.png` and a `[memless-ab]` line per shot (memless_passes, saved_bytes, rt_sig, crop, GPU time) to `log.txt`, both in `DM_NVN_MEMLESS_AB_DIR`, written at frame N+4 off the render path; `hc-validate`'s `ab-check --memless-ab <dir>` reads them (engine-patches/0544)
++DM_NVN_MEMLESS_AB_DIR	path	`=<dir>`: where `DM_NVN_MEMLESS_AB` writes its shots and `log.txt` (default: `Documents` on iOS, the working directory elsewhere)
+ DM_NVN_MFX_DIRECT	switch	`0` copies the game's colour into MetalFX's RGBA16F input (DM_UPSCALER=metalfx) unless it is RGBA16F; by default an input that is the whole rectangle MetalFX reads is taken in its own format (ab with DM_AB)
+ DM_NVN_MS_FUSE	switch	`=1` resolves a multisample colour attachment (`nvnCommandBufferDownsample`) at the store of the pass that drew it when that resolve is the first work after the pass's opening draw (only state in between), instead of storing the samples and resolving them in a pass of their own; off by default, `ab` alternates it with the DM_AB phases; `[msf]` lines count what was fused and why the rest was not (engine-patches/0542)
+ DM_NVN_PARTIAL_UPLOAD	switch	`0` reads a texture whole from its storage at every re-upload; by default a re-upload reads only the images (a layer's level) with a page written since the last upload and copies the others from the texture it replaces
+
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index ef6df718d33a..54dff756369c 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -676,6 +676,14 @@
+ 	    DM_PSO_MTL4=$$compiler DM_NVN_ENC_THREAD=$$enc MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1 ./t_memless || exit $$?; \
+ 	done; done
+ 	DM_PSO_MTL4=1 DM_NVN_ENC_THREAD=0 ./t_memless   # and once without the validation layer, which keeps what it tracked: case 1b's allocated size
++# engine-patches/0544: DM_NVN_MEMLESS_AB, the A/B capture (shots + log.txt in /tmp/t_memless_ab-pso<c>-enc<e>, the input of hc-validate's ab-check --memless-ab)
++t_memless_ab: t_memless_ab.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_memless_ab.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_memless_ab
++check_t_memless_ab: t_memless_ab
++	@for compiler in 0 1; do for enc in 0 1; do \
++	    DM_PSO_MTL4=$$compiler DM_NVN_ENC_THREAD=$$enc MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1 ./t_memless_ab || exit $$?; \
++	done; done
+ t_copy_alias: t_copy_alias.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_copy_alias.m ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX)) $(FW)
+ .PHONY: check_t_copy_alias
+
+diff --git a/dm/gfx/tests/t_memless_ab.m b/dm/gfx/tests/t_memless_ab.m
+new file mode 100644
+index 000000000000..6dc13c770e66
+--- /dev/null
++++ b/dm/gfx/tests/t_memless_ab.m
+@@ -0,0 +1,133 @@
++// DM_NVN_MEMLESS_AB (engine-patches/0544): the A/B capture of DM_NVN_MEMLESS in one run, through the replay (mtl_exec) and the present path (present_now) of hand-made records.
++// A window texture and a depth target cleared every frame (0543 promotes the depth at frame 3), presented every frame; DM_NVN_MEMLESS_AB=6: frame 6 is B (memoryless), 7-9 A1-A3
++// (private: the depth gets a private twin back for those three frames, given back at frame 10). At frame 10 the writer puts ab_shot_6..9.png and five [memless-ab] lines into
++// the directory; the four shots must decode to the same pixels, B's line must say memoryless passes and saved bytes, the A lines none, rt_sig the same in all four. A copy of the
++// directory with B's PNG damaged in one 16x16 block is written beside it (<dir>-corrupt): hc-validate's ab-check must say VALIDATED on the first, FAILED_TILE_CLUSTER on the second.
++// make GAME=<id> check_t_memless_ab (DM_PSO_MTL4 0/1 x DM_NVN_ENC_THREAD 0/1, under MTL_DEBUG_LAYER=1 + assert + MTL_SHADER_VALIDATION=1; each mode its own directory)
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
++enum { TW = 96, TH = 64, N = 6, NF = 13 };
++static uint8_t *commands; static size_t used;
++static void emit(unsigned op, const void *p, size_t n) {
++    size_t size = (8 + n + 7) & ~7ull; op_hdr h = {op, (uint32_t)size};
++    memcpy(commands + used, &h, 8); if (n) memcpy(commands + used + 8, p, n); used += size;
++}
++static pool_t g_pool; static int64_t g_next_off;
++static prog_t program = {.serial = 987001};
++static tex_t target(uint64_t serial, NVNformat format) {
++    tex_t t = {.magic = MAGIC('T','E','X',0), .serial = serial, .pool = &g_pool, .off = g_next_off};
++    t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = format, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE, .width = TW, .height = TH, .depth = 1, .levels = 1, .samples = 1};
++    nvn_tex_layout(&t.d, &t.L); t.mem = g_pool.mem + t.off; g_next_off += (int64_t)((t.L.size + 0xffff) & ~0xffffull);
++    mtl_tex_init(&t); return t;
++}
++static NSData *decode(NSString *path) {   // RGBA8, as hc-validate compares it (alpha ignored there)
++    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL); if (!src) return nil;
++    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL); CFRelease(src); if (!img) return nil;
++    size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img); NSMutableData *d = [NSMutableData dataWithLength:w * h * 4];
++    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++    CGContextRef ctx = CGBitmapContextCreate(d.mutableBytes, w, h, 8, w * 4, cs, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
++    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img); CGContextRelease(ctx); CGColorSpaceRelease(cs); CGImageRelease(img);
++    return w == TW && h == TH ? d : nil;
++}
++static int encode(NSData *px, NSString *path) {
++    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++    CGContextRef ctx = CGBitmapContextCreate((void *)px.bytes, TW, TH, 8, TW * 4, cs, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
++    CGImageRef img = CGBitmapContextCreateImage(ctx);
++    CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);
++    CGImageDestinationAddImage(dst, img, NULL); int ok = CGImageDestinationFinalize(dst);
++    CFRelease(dst); CGImageRelease(img); CGContextRelease(ctx); CGColorSpaceRelease(cs); return ok;
++}
++static NSString *field(NSString *line, NSString *key) {
++    for (NSString *w in [line componentsSeparatedByString:@" "]) if ([w hasPrefix:[key stringByAppendingString:@"="]]) return [w substringFromIndex:key.length + 1];
++    return nil;
++}
++int main(void) { @autoreleasepool {
++    setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1);
++    setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_PSO_HYBRID", "0", 1); setenv("DM_NVN_PREDICT", "0", 1); unsetenv("DM_MEMORYLESS_AUDIT");
++    const char *m4 = getenv("DM_PSO_MTL4"), *et = getenv("DM_NVN_ENC_THREAD");
++    char dir[256]; snprintf(dir, sizeof dir, "/tmp/t_memless_ab-pso%s-enc%s", m4 ? m4 : "x", et ? et : "x");
++    NSString *ds = @(dir), *dc = [ds stringByAppendingString:@"-corrupt"];
++    [[NSFileManager defaultManager] removeItemAtPath:ds error:nil]; [[NSFileManager defaultManager] removeItemAtPath:dc error:nil];
++    [[NSFileManager defaultManager] createDirectoryAtPath:ds withIntermediateDirectories:YES attributes:nil error:nil];
++    [[NSFileManager defaultManager] createDirectoryAtPath:dc withIntermediateDirectories:YES attributes:nil error:nil];
++    setenv("DM_NVN_MEMLESS", "1", 1); setenv("DM_NVN_MEMLESS_AB", "6", 1); setenv("DM_NVN_MEMLESS_AB_DIR", dir, 1); setenv("DM_NVN_GPU_TS", "submission", 1);
++    mtl_init();
++    void *memory = NULL; if (posix_memalign(&memory, getpagesize(), 1 << 20)) abort(); memset(memory, 0, 1 << 20); mtl_pool_add(memory, 1 << 20); commands = memory;
++    void *pm = NULL; if (posix_memalign(&pm, 16384, 16 << 20)) abort(); memset(pm, 0, 16 << 20);
++    g_pool = (pool_t){.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem = pm, .size = 16 << 20};
++    NSError *error = nil;
++    id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
++        "struct V { float4 p [[position]]; float4 c [[flat]]; };\n"
++        "vertex V v(uint n [[vertex_id]]) {\n"
++        "  const float2 p[12] = {float2(-0.9,-0.8), float2(0.7,-0.95), float2(-0.2,0.85),  float2(-0.6,0.9), float2(0.95,0.1), float2(-0.1,-0.97),\n"
++        "                        float2(0.1,0.95), float2(-0.95,-0.3), float2(0.8,-0.6),   float2(-0.3,-0.5), float2(0.9,0.9), float2(-0.85,0.6)};\n"
++        "  const float z[4] = {0.6, 0.3, 0.45, 0.15};\n"
++        "  const float4 c[4] = {float4(1,0.2,0.2,1), float4(0.2,1,0.2,1), float4(0.2,0.2,1,1), float4(1,1,0.2,1)};\n"
++        "  V o; uint t = n / 3; o.p = float4(p[n], z[t], 1); o.c = c[t]; return o; }\n"
++        "fragment float4 f(V in [[stage_in]]) { return in.c; }\n" options:nil error:&error];
++    CHECK(lib != nil, "fixture shaders compile"); if (!lib) return 1;
++    NvProg *pr = [NvProg new];
++    pr->sh[0] = [NvShader new]; pr->sh[0]->stage = 0; pr->sh[0]->fn = fn4_note([lib newFunctionWithName:@"v"], lib, @"v", nil);
++    NvShader *fs = [NvShader new]; pr->sh[1] = fs; fs->stage = 1; fs->fn = fn4_note([lib newFunctionWithName:@"f"], lib, @"f", nil);
++    fs->rf.color_known = 1; fs->rf.color_mask = 1;
++    serial_put(program.serial, pr);   // NOLINT(clang-analyzer-osx.cocoa.RetainCount): serial_put retains it
++    tex_t w = target(987010, NVN_FORMAT_RGBA8), d = target(987011, NVN_FORMAT_DEPTH32F);
++    int twin_seen = 0, twin_gone = 0;
++    for (int f = 0; f < NF; f++) {
++        mtl_set_frame((uint64_t)f);
++        used = 0;
++        p_set_rt rt = {.n = 1}; rt.color[0] = &w; rt.depth = &d; emit(OP_SET_RT, &rt, sizeof rt);
++        p_clear_color cl = {.index = 0, .mask = 15, .rgba = {0.05f, 0.05f, 0.1f, 1}}; emit(OP_CLEAR_COLOR, &cl, sizeof cl);
++        p_clear_ds cd = {.depth = 1.0f, .depth_mask = 1, .stencil_mask = 0}; emit(OP_CLEAR_DS, &cd, sizeof cd);
++        p_viewports vp = {.n = 1}; vp.v[0][2] = TW; vp.v[0][3] = TH; emit(OP_VIEWPORTS, &vp, sizeof vp);
++        p_bind_program bp = {&program, 3}; emit(OP_BIND_PROGRAM, &bp, sizeof bp);
++        ds_st s; memset(&s, 0, sizeof s); s.dt = 1; s.dw = 1; s.df = NVN_DEPTH_FUNC_LESS; p_bind_state b = {.kind = 5}; memcpy(b.bytes, &s, sizeof s); emit(OP_BIND_STATE, &b, 8 + sizeof s);
++        p_draw dr = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 12, .instances = 1}; emit(OP_DRAW, &dr, sizeof dr);
++        emit(OP_END, NULL, 0);
++        state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(commands); rp_end();
++        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completes");
++        CHECK(!mtl_last_commit_error(), "submission has no Metal error (commit feedback)");
++        if (f >= N + 1 && f <= N + 3) { mlz_rec *r = &g_mlz[mlz_find(&d, 0) >= 0 ? mlz_find(&d, 0) : 0]; twin_seen += r->state == MLZ_MEMLESS && r->twin && tex_get(d.serial) != nil; }
++        if (f == N + 4) { pthread_mutex_lock(&g_smu); alias_key k = tex_alias_key(&d); id o = own_alias_get_locked(&k); pthread_mutex_unlock(&g_smu); twin_gone = !o; }
++        present_now(&w, 0, (uint64_t)f, (uint64_t)f + 1, NULL, nil, 0);
++        mtl_drain();
++    }
++    for (int k = 0; k < 200 && !atomic_load(&g_mab_written); k++) usleep(50000);
++    CHECK(atomic_load(&g_mab_written), "the writer finished");
++    CHECK(twin_seen == 3, "A1-A3 drew the depth target private: its private twin made again for frames 7, 8, 9");
++    CHECK(twin_gone, "frame 10 (memoryless again): the twin given back");
++    NSString *log = [NSString stringWithContentsOfFile:[ds stringByAppendingPathComponent:@"log.txt"] encoding:NSUTF8StringEncoding error:nil];
++    NSMutableArray *lines = [NSMutableArray array]; for (NSString *l in [log componentsSeparatedByString:@"\n"]) if ([l hasPrefix:@"[memless-ab]"]) [lines addObject:l];
++    CHECK(lines.count == 5, "log.txt: four shot lines and the done line");
++    NSString *roles[4] = {@"B", @"A1", @"A2", @"A3"}; NSData *px[4] = {nil};
++    for (int k = 0; k < 4 && k < (int)lines.count; k++) {
++        NSString *l = lines[k]; printf("%s\n", l.UTF8String);
++        CHECK([field(l, @"role") isEqualToString:roles[k]] && field(l, @"frame").intValue == N + k, "a shot line per frame, in order");
++        CHECK(([field(l, @"shot") isEqualToString:[NSString stringWithFormat:@"ab_shot_%d.png", N + k]]), "the shot's file name");
++        long long mp = field(l, @"memless_passes").longLongValue, sb = field(l, @"saved_bytes").longLongValue;
++        if (!k) CHECK(mp >= 1 && sb > 0, "B: memoryless passes and saved bytes");
++        else CHECK(mp == 0 && sb == 0, "A: no memoryless pass, nothing saved (the twin holds its bytes)");
++        CHECK(([field(l, @"crop") isEqualToString:[NSString stringWithFormat:@"0,0,%d,%d", TW, TH]]), "the present crop: the whole window texture");
++        CHECK(![field(l, @"gpu_ms") isEqualToString:@"na"] && [field(l, @"gpu_ts") isEqualToString:@"submission"], "the frame's GPU time, DM_NVN_GPU_TS's mode");
++        px[k] = decode([ds stringByAppendingPathComponent:field(l, @"shot")]);
++        CHECK(px[k] != nil, "the PNG decodes at the window's size");
++    }
++    if (lines.count == 5) { NSString *l = lines[4]; printf("%s\n", l.UTF8String); CHECK([l containsString:@" done "] && [field(l, @"shots") isEqualToString:@"4"] && [field(l, @"rt_sig_same") isEqualToString:@"yes"], "done: 4 shots, one render target signature"); }
++    CHECK(px[0] && px[1] && px[2] && px[3] && [px[0] isEqualToData:px[1]] && [px[1] isEqualToData:px[2]] && [px[2] isEqualToData:px[3]], "B == A1 == A2 == A3 (memcmp of the decoded shots)");
++    if (px[0]) {   // the damaged copy: B's PNG with one 16x16 block off by 60 in red
++        NSMutableData *bad = [px[0] mutableCopy]; uint8_t *q = bad.mutableBytes;
++        for (int y = 24; y < 40; y++) for (int x = 40; x < 56; x++) { uint8_t *c = q + 4 * (y * TW + x); c[0] = c[0] > 127 ? c[0] - 60 : c[0] + 60; }
++        CHECK((encode(bad, [dc stringByAppendingPathComponent:[NSString stringWithFormat:@"ab_shot_%d.png", N]])), "the damaged B written");
++        for (int k = 1; k < 4; k++) { NSString *n = [NSString stringWithFormat:@"ab_shot_%d.png", N + k]; [[NSFileManager defaultManager] copyItemAtPath:[ds stringByAppendingPathComponent:n] toPath:[dc stringByAppendingPathComponent:n] error:nil]; }
++        [[NSFileManager defaultManager] copyItemAtPath:[ds stringByAppendingPathComponent:@"log.txt"] toPath:[dc stringByAppendingPathComponent:@"log.txt"] error:nil];
++    }
++    mtl_pool_del(memory); free(memory);
++    printf("memless ab: %d checks, %d failed; shots in %s, the damaged copy in %s-corrupt\n", checks, failed, dir, dir);
++    return failed != 0;
++} }

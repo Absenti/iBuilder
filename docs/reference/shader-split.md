@@ -28,10 +28,11 @@ The Python original is the engine's `shader_split.py` (plus its Unity reader, th
 | job memo and thread pool | `memo.rs`, `split.rs` |
 | NVN2 ray-tracing module check | `rt.rs` |
 | live shader package check | `live.rs` |
+| readers new in nxnative 2b67b381: Mojang RenderDragon, PAK2 v1.1, Bethesda BSA 105 / `.fxp`, Kylotonn PPKG 2 / `.PFX`, TT Games `.DATNX` (`datnx.py`), Visual Concepts stores (`visual_concepts.py`), Spelunky 2 (`spelunky_assets.py`), Tactics Ogre's `Data/Shaders/Shader.dat` | `renderdragon.rs`, `pak2.rs`, `bethesda.rs`, `ppkg.rs`, `datnx.rs`, `vc.rs`, `spelunky.rs`, `bl.rs` |
 
 New in Rust: `spill.rs` keeps the merged shaders' bytes in a temporary file instead of a map in memory; `record.rs` records which readers a split needed (the targeted re-split, below).
 
-The port follows the engine the app ships (nxnative a3663659 + the NX2Apple patches) and, since 2026-11-22, these later upstream commits: the Unreal pak reader (`uepak.py` as of 184847c5, with 22222648 and b3e0d8c5), 930e9195 (Falcom, Phyre RYHP GLSLC), 131bd013 + 8cc63cc9 (MVGL / NXSH), a63ca651 (NXSD), c9b12271 + f41613f7 (registered sources), and e74c3fa7's check of the Snowdrop bare zlib blocks; since 2026-11-23 every reader of `shader_split.py` at 033793f0 (the audit below), but for the two still refused there.
+The port follows the engine the app ships (nxnative a3663659 + the NX2Apple patches) and, since 2026-11-22, these later upstream commits: the Unreal pak reader (`uepak.py` as of 184847c5, with 22222648 and b3e0d8c5), 930e9195 (Falcom, Phyre RYHP GLSLC), 131bd013 + 8cc63cc9 (MVGL / NXSH), a63ca651 (NXSD), c9b12271 + f41613f7 (registered sources), and e74c3fa7's check of the Snowdrop bare zlib blocks; since 2026-11-23 every reader of `shader_split.py` at 033793f0 (the audit below), but for the two still refused there. Since 2026-12-02 it follows nxnative 2b67b381 (NX2Apple v1.5.3; `SPLIT_REV` 5): what changed and where it is ported is in [SHADER-SPLIT-PORT-v153.md](../SHADER-SPLIT-PORT-v153.md) (in French); LZHAM (`.DATNX`) and Oodle method 27 (Visual Concepts) end the split as unsupported.
 
 ## Input and output
 

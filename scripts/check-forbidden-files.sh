@@ -37,8 +37,8 @@ nso_fixture_allowed() {
       [ "$2" -le 65536 ] && return 0 ;;
   esac
   case "$1" in
-    # 2. The rewriter's per-game stub fixtures, built by crates/ibuilder-rewrite/tools/stubsynth.py ("No game code is in it: a function is nops and a ret", docs/crates/REWRITE-RUST.md,
-    #    "Verification of the ports"). The biggest is 244,616 bytes, hence the larger cap (256 KB) for this one folder.
+    # 2. The rewriter's per-game stub fixtures, built by crates/ibuilder-rewrite/tools/stubsynth.py ("No game code is in it: a function is nops and a ret", the script's own docstring;
+    #    see also docs/reference/rewrite.md). The biggest is 244,616 bytes, hence the larger cap (256 KB) for this one folder.
     crates/ibuilder-rewrite/tests/fixtures/stubs/*.nso)
       [ "$2" -le 262144 ] && return 0 ;;
   esac
@@ -50,9 +50,25 @@ nso_fixture_allowed() {
   esac
   return 1
 }
-# Text files allowed to contain a line the [key-line] / [private-key] scan matches (documentation of a format, never a value). Return 0 = allowed. $1 = path relative to <root>.
+# Text files allowed to contain a line the [key-line] / [private-key] scan matches (documentation of a format, never a value). Return 0 = allowed. $1 = path relative to <root>, $2 = size in bytes.
 text_hit_allowed() {
-  # None today. An entry would be a case clause, for example:  case "$1" in docs/some-format-note.md) return 0 ;; esac
+  case "$1" in
+    crates/hc-keys/src/lib.rs|\
+    crates/hc-vfs/src/ctr_ex.rs|\
+    crates/hc-vfs/src/extract.rs|\
+    crates/hc-vfs/src/sparse.rs|\
+    crates/ibuilder-cli/tests/nsp_stage1.rs|\
+    crates/ibuilder-ffi/src/remote_cover.rs)
+      return 0 ;;
+  esac
+  case "$1" in
+    # valeurs fictives du rédacteur de journaux: the log redactor's comment and its tests hold made-up prod.keys lines (the hex runs 0123456789abcdef… and 00112233…) to check that a
+    # key line is masked in the logs. Caps: 16 KB for LogRedactor.swift (4.6 KB today), 1 MB for the logic tests (231 KB today).
+    ios-app/HyperCore/System/LogRedactor.swift)
+      [ "${2:-0}" -le 16384 ] && return 0 ;;
+    ios-app/Tests/HyperCoreLogicTests.swift)
+      [ "${2:-0}" -le 1048576 ] && return 0 ;;
+  esac
   return 1
 }
 # ==================================================================================================================================================================
@@ -177,7 +193,8 @@ done < "$LIST"
 scan() {   # scan <rule> <detail> <ERE>
   [ -s "$SCAN" ] || return 0
   xargs -0 grep -IlE -e "$3" -- < "$SCAN" 2>/dev/null | while IFS= read -r p; do
-    text_hit_allowed "$PREFIX$p" || hit "$1" "$p" "$2"
+    sz="$(wc -c < "$p")"; sz="${sz// /}"
+    text_hit_allowed "$PREFIX$p" "$sz" || hit "$1" "$p" "$2"
   done
 }
 scan private-key 'holds a private key block' 'BEGIN [A-Z0-9 ]*PRIVATE KEY'

@@ -56,8 +56,21 @@ fn ocarina_starts_at_memory_saver_and_other_games_at_standard() {
             ("DM_DYNAMIC_RESOLUTION", "1"),
             ("DM_FPS_TARGET", "30"),
             ("DM_RENDER_SCALE", "0.5"),
+            ("DM_PRESENT_UPSCALE", "metalfx"),
+            ("DM_FX_DYNIN", "1"),
+            ("DM_LOW_MEMORY", "1"),
+            ("DM_NVN_TEX_MIP_SKIP", "2"),
+            ("DM_NVN_MEMLESS", "1"),
+            ("DM_NVN_MS_FUSE", "1"),
             ("DM_PSO_PREBUILD", "0"),
-            ("DM_PSO_PREPARE_TAIL", "0"),
+            ("DM_PSO_PREPARE_TAIL", "1"),
+            ("DM_PSO_TAIL_QOS", "background"),
+            ("DM_PSO_TAIL_THREADS", "1"),
+            ("DM_PSO_SEEN_FIRST", "1"),
+            ("DM_SPIN_POLL", "250"),
+            ("DM_YIELD_BACKOFF", "500:300"),
+            ("DM_BC6H_RGB9E5", "1"),
+            ("DM_UE_TEXTURE_POOL", "512"),
         ]
     );
 }
@@ -77,11 +90,11 @@ fn the_profile_row_comes_first_and_carries_both_sets_of_values() {
     // standard: the catalogue's own defaults; memory: the profile's values; only the rows the sheet has (no DM_PSO_PREBUILD row, no DM_SHOW_FPS)
     assert_eq!(
         p["presets"]["standard"],
-        json!({"DM_DYNAMIC_RESOLUTION": "0", "DM_FPS_TARGET": "60", "DM_OPMODE": "1", "DM_RENDER_SCALE": "1.0"})
+        json!({"DM_DYNAMIC_RESOLUTION": "0", "DM_FPS_TARGET": "60", "DM_LOW_MEMORY": "0", "DM_OPMODE": "1", "DM_RENDER_SCALE": "1.0"})
     );
     assert_eq!(
         p["presets"]["memory"],
-        json!({"DM_DYNAMIC_RESOLUTION": "1", "DM_FPS_TARGET": "30", "DM_OPMODE": "0", "DM_RENDER_SCALE": "0.5"})
+        json!({"DM_DYNAMIC_RESOLUTION": "1", "DM_FPS_TARGET": "30", "DM_LOW_MEMORY": "1", "DM_OPMODE": "0", "DM_RENDER_SCALE": "0.5"})
     );
     // Ocarina's sheet shows what the game will run with
     for (env, v) in [
@@ -89,6 +102,7 @@ fn the_profile_row_comes_first_and_carries_both_sets_of_values() {
         ("DM_DYNAMIC_RESOLUTION", "1"),
         ("DM_RENDER_SCALE", "0.5"),
         ("DM_OPMODE", "0"),
+        ("DM_LOW_MEMORY", "1"),
     ] {
         assert_eq!(default_of(&rows, env), v, "{env}");
     }
@@ -96,11 +110,6 @@ fn the_profile_row_comes_first_and_carries_both_sets_of_values() {
         default_of(&rows, "DM_SHOW_FPS"),
         "1",
         "a row the profile does not cover is untouched"
-    );
-    assert_eq!(
-        default_of(&rows, "DM_LOW_MEMORY"),
-        "0",
-        "Low memory is no longer part of Memory saver (device log 2026-11-20 evening)"
     );
     // a second pass (a launcher.json written again) keeps one row
     add_preset_row(&mut rows, OOT);
@@ -134,8 +143,13 @@ fn another_game_keeps_its_defaults_and_offers_the_profile() {
 fn ocarina_with_no_choice_gets_the_whole_memory_set() {
     let fx = game(OOT);
     let set = apply_preset(&fx.ctx);
-    assert_eq!(set.len(), 6, "{set:?}");
-    for (env, v) in preset_values(PRESET_MEMORY) {
+    assert_eq!(set.len(), 21, "{set:?}");
+    let mut want: std::collections::BTreeMap<&str, &str> =
+        preset_values(PRESET_MEMORY).iter().copied().collect();
+    for (k, v) in preset_game_extras(OOT, PRESET_MEMORY) {
+        want.insert(k, v);
+    }
+    for (env, v) in &want {
         assert_eq!(fx.env.get(env).as_deref(), Some(*v), "{env}");
     }
     assert!(
@@ -156,9 +170,12 @@ fn a_row_the_player_set_env_txt_and_the_environment_win() {
     assert_eq!(set.get("DM_OPMODE"), None);
     assert_eq!(set.get("DM_RENDER_SCALE"), None);
     assert_eq!(fx.env.get("DM_RENDER_SCALE").as_deref(), Some("0.75"));
-    assert_eq!(fx.env.get("DM_LOW_MEMORY"), None, "not part of the profile");
+    assert_eq!(fx.env.get("DM_LOW_MEMORY").as_deref(), Some("1"));
+    assert_eq!(fx.env.get("DM_NVN_LOD_BIAS"), None, "not part of the profile");
     assert_eq!(fx.env.get("DM_PSO_PREBUILD").as_deref(), Some("0"));
-    assert_eq!(fx.env.get("DM_PSO_PREPARE_TAIL").as_deref(), Some("0"));
+    assert_eq!(fx.env.get("DM_PSO_PREPARE_TAIL").as_deref(), Some("1"));
+    assert_eq!(fx.env.get("DM_PSO_TAIL_QOS").as_deref(), Some("background"));
+    assert_eq!(fx.env.get("DM_PSO_TAIL_THREADS").as_deref(), Some("1"));
     assert!(
         fx.log.any(
             |l| l.contains("kept as chosen elsewhere: DM_OPMODE DM_FPS_TARGET DM_RENDER_SCALE")
@@ -184,7 +201,7 @@ fn another_game_sets_nothing_unless_memory_saver_is_chosen() {
     assert_eq!(fx.env.get("DM_LOW_MEMORY"), None);
     let fx = game(OTHER);
     settings(&fx, OTHER, "DM_PRESET\tmemory\n");
-    assert_eq!(apply_preset(&fx.ctx).len(), 6);
+    assert_eq!(apply_preset(&fx.ctx).len(), 19);
     assert!(
         fx.log
             .any(|l| l.starts_with("game profile: memory (chosen in the game's settings)")),
@@ -227,4 +244,144 @@ fn the_boot_applies_the_profile_after_the_settings_and_env_txt() {
         Some("0"),
         "the profile, a switch with no row"
     );
+}
+
+/// The black screen of 2026-11-30 : a profile that skips the pipeline prewarm tail makes the engine compile its Metal libraries one by one at the draw.
+/// No profile may set `DM_PSO_PREPARE_TAIL=0` again; `memory` and `performance_8gb` set exactly what `prewarm=low` sets, and still keep the bulk prebuild off.
+#[test]
+fn no_profile_turns_the_prewarm_tail_off_and_the_lean_ones_prewarm_like_low() {
+    for name in [
+        PRESET_MEMORY,
+        PRESET_PERF_8GB,
+        PRESET_QUALITY_40,
+        PRESET_TURBO_FPS,
+        PRESET_COOLBOOST,
+    ] {
+        assert!(
+            !preset_values(name).contains(&("DM_PSO_PREPARE_TAIL", "0")),
+            "{name} turns the prewarm tail off"
+        );
+    }
+    for name in [
+        PRESET_MEMORY,
+        PRESET_PERF_8GB,
+        PRESET_TURBO_FPS,
+        PRESET_COOLBOOST,
+    ] {
+        let v = preset_values(name);
+        for pair in game_setting_extras("prewarm", "low") {
+            assert!(v.contains(pair), "{name} lacks {pair:?} of prewarm=low");
+        }
+    }
+    for name in [PRESET_MEMORY, PRESET_PERF_8GB] {
+        let v = preset_values(name);
+        assert_eq!(
+            v.iter()
+                .filter(|(k, _)| *k == "DM_PSO_PREPARE_TAIL")
+                .count(),
+            1
+        );
+    }
+    assert!(preset_values(PRESET_MEMORY).contains(&("DM_PSO_PREBUILD", "0")));
+    assert!(preset_values(PRESET_PERF_8GB).contains(&("DM_PSO_PREBUILD", "0")));
+}
+
+fn rows_text(name: &str, tid: &str) -> String {
+    preset_rows(name, tid)
+        .iter()
+        .map(|(r, v)| format!("{r}\t{v}\n"))
+        .collect()
+}
+
+/// The rows a profile sets, in the game sheet's vocabulary : what the sheet shows as "30 (profile)".
+#[test]
+fn a_profile_names_the_sheets_rows_it_sets() {
+    assert_eq!(
+        rows_text(PRESET_MEMORY, OOT),
+        "fps\t30\nrender_scale\t0.5\nmode\thandheld\nupscaler\tmetalfx_game\nmip_skip\t2\nmemless\t1\nprewarm\tlow\ncoolboost\tbalanced\ngfx_scale\t1\nue_tex_pool\t512\nlow_memory\t1\n"
+    );
+    assert_eq!(
+        rows_text(PRESET_PERF_8GB, OOT),
+        "fps\t30\nrender_scale\t0.59\nmode\thandheld\nupscaler\tmetalfx_balanced\nmip_skip\t1\nmemless\t1\nprewarm\tlow\npresent_sharp\t0.25\n"
+    );
+    assert_eq!(
+        rows_text(PRESET_QUALITY_40, OOT),
+        "fps\t40\nrender_scale\t0.67\nmode\thandheld\nupscaler\tmetalfx_quality\nmemless\t1\n"
+    );
+    assert_eq!(
+        rows_text(PRESET_TURBO_FPS, OOT),
+        "fps\t30\nrender_scale\t0.5\nmode\thandheld\nupscaler\tmetalfx_performance\nmip_skip\t1\nmemless\t1\nprewarm\tlow\nframegen\tperf\npso_nowait\t1\ncoolboost\tbalanced\npresent_snap\t1\nshader_prefetch\t0\nue_tex_pool\t512\npresent_sharp\t0.25\n"
+    );
+    assert_eq!(
+        rows_text(PRESET_COOLBOOST, OOT),
+        "fps\t30\nrender_scale\t0.5\nmode\thandheld\nupscaler\tmetalfx_game\nmip_skip\t1\nmemless\t1\nprewarm\tlow\nframegen\toff\npso_nowait\t1\ncoolboost\tmax\ngfx_scale\t1\nshader_prefetch\t0\nue_tex_pool\t512\npresent_sharp\t0.25\n"
+    );
+    // the same for a game that has no extras of its own (no DM_DYNAMIC_RESOLUTION row anyway)
+    assert_eq!(
+        rows_text(PRESET_PERF_8GB, OTHER),
+        rows_text(PRESET_PERF_8GB, OOT)
+    );
+    assert_eq!(rows_text(PRESET_STANDARD, OOT), "");
+    assert_eq!(rows_text("nonsense", OOT), "");
+    assert_eq!(rows_text("", ""), "");
+}
+
+/// Applying the rows a profile names through `game_setting` / `game_setting_extras` (what `apply_game_settings` does with `settings.tsv`) gives, for every switch that has a row, the value the profile
+/// sets: the sheet and the engine agree. Every row and value is one the sheet accepts.
+#[test]
+fn the_rows_of_a_profile_set_the_switches_it_sets() {
+    for name in [
+        PRESET_MEMORY,
+        PRESET_PERF_8GB,
+        PRESET_QUALITY_40,
+        PRESET_TURBO_FPS,
+        PRESET_COOLBOOST,
+    ] {
+        let rows = preset_rows(name, OOT);
+        assert!(!rows.is_empty(), "{name}");
+        let mut env = std::collections::BTreeMap::new();
+        let mut extras = Vec::new();
+        for (k, v) in &rows {
+            let accepted = GAME_SETTING_CHOICES
+                .iter()
+                .any(|(row, values)| row == k && values.contains(&v.as_str()));
+            assert!(accepted, "{name}: {k} {v} is not a value of the sheet");
+            if let Some((e, val)) = game_setting(k, v) {
+                env.entry(e).or_insert(val);
+            }
+            extras.extend_from_slice(game_setting_extras(k, v));
+        }
+        for (e, v) in extras {
+            env.entry(e).or_insert_with(|| v.to_string());
+        }
+        let mut expected: std::collections::BTreeMap<&str, &str> =
+            preset_values(name).iter().copied().collect();
+        for (k, v) in preset_game_extras(OOT, name) {
+            expected.insert(k, v);
+        }
+        for e in [
+            "DM_FPS_TARGET",
+            "DM_RENDER_SCALE",
+            "DM_OPMODE",
+            "DM_UPSCALER",
+            "DM_PRESENT_UPSCALE",
+            "DM_PRESENT_SHARP",
+            "DM_NVN_TEX_MIP_SKIP",
+            "DM_NVN_MEMLESS",
+            "DM_PSO_PREPARE_TAIL",
+            "DM_PSO_TAIL_QOS",
+            "DM_PSO_TAIL_THREADS",
+            "DM_FRAMEGEN",
+            "DM_FRAMEGEN_SCALE",
+            "DM_PSO_NOWAIT",
+            "DM_SPIN_POLL",
+            "DM_GFX_SCALE",
+            "DM_TOUCH_HAPTICS",
+            "DM_RUMBLE_MIN",
+        ] {
+            if let Some(want) = expected.get(e) {
+                assert_eq!(env.get(e).map(String::as_str), Some(*want), "{name}: {e}");
+            }
+        }
+    }
 }

@@ -13,12 +13,28 @@ mod acnh;
 mod aoc;
 mod astral;
 mod botw;
+mod cyberpunk;
+mod darksouls;
+mod engine;
+mod fft;
+mod grime2;
 mod hades;
 mod kirby;
+mod luigi3;
 mod mkworld;
 mod ocarina;
 mod ori;
+mod peacewalker;
+mod pikmin4;
 mod pokopia;
+mod rsaga3;
+mod skyrim;
+mod sports;
+mod storm4;
+mod stormconn;
+mod tetris;
+mod tomodachi;
+mod torna;
 mod totk;
 mod ttyd;
 mod xenox;
@@ -42,21 +58,38 @@ pub struct GamePort {
     pub match_stubs: &'static [(&'static str, &'static [RulePort])],
 }
 
-/// every ported game, in profile order
+/// every ported game, in profile order (then the shared patch files)
 pub static PORTS: &[&GamePort] = &[
+    &grime2::PORT,
+    &skyrim::PORT,
     &aoc::PORT,
+    &fft::PORT,
+    &storm4::PORT,
     &xenox::PORT,
+    &darksouls::PORT,
+    &tomodachi::PORT,
     &acnh::PORT,
     &astral::PORT,
     &botw::PORT,
     &ori::PORT,
+    &peacewalker::PORT,
     &hades::PORT,
     &kirby::PORT,
+    &pikmin4::PORT,
+    &peacewalker::PORT_JP,
+    &torna::PORT,
+    &rsaga3::PORT,
+    &stormconn::PORT,
+    &sports::PORT,
+    &luigi3::PORT,
+    &tetris::PORT,
     &ttyd::PORT,
     &totk::PORT,
     &ocarina::PORT,
     &pokopia::PORT,
     &mkworld::PORT,
+    &cyberpunk::PORT,
+    &engine::PORT,
 ];
 
 /// the port of a game profile, when its digest is the one of the patch file the tables were generated from

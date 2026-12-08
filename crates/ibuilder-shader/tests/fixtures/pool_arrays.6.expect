@@ -13,6 +13,18 @@ template<typename P> static inline __attribute__((always_inline)) auto dm_buffer
     uint m = c + b;
     return (&p->e[0])[i].read(m < b ? c : m);
 }
+template<typename P, typename V> static inline __attribute__((always_inline)) void dm_buffer_write(constant P* p, uint i, V v, uint c)
+{
+    uint b = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(p) + p->bias)[i];
+    uint m = c + b;
+    (&p->e[0])[i].write(v, m < b ? c : m);
+}
+template<typename P> static inline __attribute__((always_inline)) uint dm_buffer_coord(constant P* p, uint i, uint c)
+{
+    uint b = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(p) + p->bias)[i];
+    uint m = c + b;
+    return m < b ? c : m;
+}
 template<typename P> static inline __attribute__((always_inline)) uint dm_buffer_width(constant P* p, uint i)
 {
     uint b = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(p) + p->bias)[i];

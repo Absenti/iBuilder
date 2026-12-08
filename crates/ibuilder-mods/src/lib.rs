@@ -18,6 +18,7 @@
 //!   `exefs_patches` (the 0x100 header offset rule: a module offset is the IPS offset minus 0x100);
 //! * [`nso`]: the NSO image (LZ4 segments), `apply_writes`, `build_nso` (stored plain, flags cleared), `patch_nso`;
 //! * [`chain`]: the hooks stage 2 calls: `plan`, `apply_module`, `remove_patched`, `mark_applied`, `record_build_ids`;
+//! * [`manage`] (+ [`zip`]): the app's side, which the game sheet drives through the FFI: list, switch, delete and import (a .zip or a folder, the layouts of `GameAppMods.cs`);
 //! * [`boot`]: `apply_boot` (RomFS overlay -> `DM_ROMFS_OVERLAY`, cheat files -> `cheats-run` -> `DM_CHEATS`).
 //!
 //! No process is spawned, no `unsafe`, nothing that is not in `std` besides `sha2`: the crate builds for iOS. What the Python raises is a
@@ -28,8 +29,11 @@
 
 pub mod boot;
 pub mod chain;
+pub mod cheat_anchor;
+pub mod conflicts;
 pub mod error;
 pub mod lz4;
+pub mod manage;
 pub mod nso;
 pub mod patch;
 pub mod pyfmt;
@@ -37,9 +41,12 @@ pub mod pyfmt;
 #[rustfmt::skip]
 mod pytables;
 pub mod store;
+pub mod xmod;
+pub mod zip;
 
 pub use boot::{
     Environ, apply_boot, cheat_file_bid, cheat_sections, romfs_overlays, write_cheats_folder,
+    write_cheats_folder_with_relocation,
 };
 pub use chain::{
     ModPlan, apply_module, is_module_name, mark_applied, plan, record_build_ids, remove_patched,
@@ -56,6 +63,10 @@ pub const NSO_ZSTD: u32 = 1 << 7;
 pub const STATE_NAME: &str = "mods.tsv";
 pub const APPLIED_NAME: &str = "mods.applied";
 pub const BUILD_IDS_NAME: &str = "build_ids.txt";
+/// The exefs patches of different mods that write the same bytes differently (`conflicts::overlaps`), written by `chain::plan`, read by the mods sheet.
+pub const CONFLICTS_NAME: &str = "mods-conflicts.tsv";
+/// What became of each cheat file at the last boot (`boot`: exact build, relocated, set aside), read by the mods sheet.
+pub const CHEATS_REPORT_NAME: &str = "cheats-report.tsv";
 /// The patched copies of the modules, only while stage 2 reads them.
 pub const PATCHED_DIR: &str = "mods-exefs";
 /// What `DM_CHEATS` names: regenerated at each boot from the store and `mods.tsv`.

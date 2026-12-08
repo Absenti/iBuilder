@@ -1,0 +1,22 @@
+{
+ "dlc": [],
+ "files": {
+  "pkg/ps_data.bin": "8f9463998bc3f186af157bfd6b0084fa9185035689a19805e8d16787a9003cef",
+  "pkg/vs_data.bin": "f5651ea1bea43b1725bfd5b0e42ca8e5bb78f65aa573eb87720765782ec0cdd8",
+  "tables/geo_pairs.tsv": "b4989992f12bee31a87641cb7a67c9b8797eac2416099e04537fed339ccdb5ff",
+  "tables/mesh_pairs.tsv": "83289a9d391fc2b28868ab508dd2a0349a3a4a3243df99d9f4c522d4b4159598",
+  "tables/pso_pairs.tsv": "f7ff7877621c87f2aad2cfbdd8d307f55c6b02161dd3e80adb19a3eb2f668d57",
+  "tables/shader_facts.tsv": "f2ba7b14c9b0912d59d94603955272d90ab8f1b5b538d5f541340e5c62f089cb",
+  "tables/shader_map.tsv": "3dc98ae4aec73497cab8ac1f2482af16dd0ee39473922bde7ad3b68c6ed723fc",
+  "tables/shader_pairs.tsv": "482ae52511e10da104b557efeeeb9b71cb6514cb487b2946edda20a29d16449a"
+ },
+ "log": [
+  "[RED] /Data/bad.dat.nx SHADERS (water.fx:mainVS): shader blob at 0x0 overlaps preceding blob ending at 0x95c (its shaders are left out)",
+  "[RED] /Data/k.dat.nx SHADERS entry 0 (x:y): code stage 'vs' does not match entry stage 'ps' (its shaders are left out)",
+  "[RED] 2 file(s) could not be read, their shaders are left out (first: /Data/bad.dat.nx SHADERS (water.fx:mainVS): shader blob at 0x0 overlaps preceding blob ending at 0x95c)",
+  "single-stage programs: 2 vertex shaders are paired with a cover of 1 pixel shader(s) (b78cb8869fd7341c)",
+  "shaders: 3 (pixel 1, vertex 2); sources data 3; compute shader answers 0 rows; variation pairs 0 (+ 2 cover)"
+ ],
+ "shaders": 3,
+ "updates": []
+}

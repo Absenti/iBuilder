@@ -1,0 +1,27 @@
+OK
+{}
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+#ifndef DM_ATOMIC_ADD_F32
+#define DM_ATOMIC_ADD_F32
+static __attribute__((noinline)) void dm_atomic_add_f32(device atomic_float* p, float v) { atomic_fetch_add_explicit(p, v, memory_order_relaxed); }
+#endif
+
+kernel void main0()
+{
+        if (x)
+        {
+            dm_atomic_add_f32((device atomic_float*)&(*spvDescriptorSet0.cp_s1)._m0[int(_8)], _5);
+        }
+        else
+        {
+            ulong _82 = dmsh_sparse_storage_address(spvDescriptorSet0.cp_sp, uint(_5));
+            if (_82 != 0ul) dm_atomic_add_f32(reinterpret_cast<device atomic_float*>(_82), _5);
+        }
+        bool _47 = false;
+bool _58 = _18 != 0;
+}

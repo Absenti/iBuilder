@@ -108,6 +108,7 @@ struct Chain {
 fn adapters(rw: Arc<dyn Rewriter>, shaders: Arc<dyn ShaderBackend>) -> Adapters {
     Adapters {
         nup: None,
+        nsp: None,
         profile: Arc::new(MockProfile::new(TID, "main subsdk0 sdk")),
         rewriter: rw,
         shaders: Some(shaders),
@@ -117,6 +118,7 @@ fn adapters(rw: Arc<dyn Rewriter>, shaders: Arc<dyn ShaderBackend>) -> Adapters 
         boot: Some(Arc::new(MockBoot::default())),
         launcher: Some(Arc::new(MockLauncher)),
         mods: None,
+        oodle: None,
     }
 }
 
@@ -333,7 +335,7 @@ fn a_cancel_after_a_pause_ends_the_run_cancelled() {
     impl Log for CancelAfterPause {
         fn line(&self, s: &str) {
             self.0.line(s);
-            if s.contains("[mem:after-rewrite-main] resident") {
+            if s.contains("[mem:after-rewrite-main] Used") {
                 stop::request(stop::CANCEL);
             }
         }
@@ -752,4 +754,96 @@ fn a_stop_during_a_boot_only_launchs_stage_3_boots_nothing_and_ends_paused_or_ca
             "no library was made"
         );
     }
+}
+
+#[test]
+fn withdrawn_pause_after_cancelled_build_keeps_work_and_resumes_split() {
+    let _g = serial();
+    struct WithdrawnPauseBuild {
+        splits: AtomicUsize,
+        builds: AtomicUsize,
+    }
+    impl ShaderBackend for WithdrawnPauseBuild {
+        fn split_version(&self) -> String {
+            "mocksplit001".into()
+        }
+        fn split(
+            &self,
+            req: &SplitRequest<'_>,
+            log: &dyn Log,
+        ) -> ibuilder_pipeline::Result<SplitResult> {
+            self.splits.fetch_add(1, Ordering::SeqCst);
+            MockShaders {
+                shaders: 5,
+                ..Default::default()
+            }
+            .split(req, log)
+        }
+        fn build(
+            &self,
+            req: &BuildRequest<'_>,
+            progress: &mut dyn FnMut(&str),
+        ) -> ibuilder_pipeline::Result<PathBuf> {
+            if self.builds.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Simulate background expiry raising PAUSE, then cameBack() withdrawing it
+                // while workers were already returning `"cancelled"`.
+                stop::request(stop::PAUSE);
+                stop::clear();
+                return Err(PipelineError::failed("cancelled"));
+            }
+            MockShaders {
+                shaders: 5,
+                ..Default::default()
+            }
+            .build(req, progress)
+        }
+        fn live_translate(
+            &self,
+            req: &LiveRequest<'_>,
+            log: &dyn Log,
+        ) -> ibuilder_pipeline::Result<LiveResult> {
+            MockShaders::default().live_translate(req, log)
+        }
+    }
+
+    let backend = Arc::new(WithdrawnPauseBuild {
+        splits: AtomicUsize::new(0),
+        builds: AtomicUsize::new(0),
+    });
+    let c = chain("", Arc::new(MockRewriter::default()), backend.clone());
+    let docs = c.fx.docs().to_path_buf();
+    let mut ctx1 = Ctx::builder(&docs)
+        .env(c.fx.env.clone())
+        .log(c.fx.log.clone())
+        .mem(c.fx.mem.clone())
+        .adapters(adapters(Arc::new(MockRewriter::default()), backend.clone()))
+        .build();
+    ibuilder_pipeline::chain::load_config(&mut ctx1, Some(&docs.join("gameapp.config")));
+    let rep1 = run_chain(&mut ctx1);
+    stop::clear();
+    assert_eq!(rep1.rc, RC_PAUSED, "{:?}", c.fx.log.lines());
+
+    let work = docs.join(format!("shaders/{TID}.work"));
+    assert!(work.join("split.ok").is_file(), "split.ok must be kept");
+    assert!(
+        work.join("stopped.by.user").is_file(),
+        "stopped.by.user must be written"
+    );
+    assert_eq!(backend.splits.load(Ordering::SeqCst), 1);
+
+    let mut ctx2 = Ctx::builder(&docs)
+        .env(c.fx.env.clone())
+        .log(c.fx.log.clone())
+        .mem(c.fx.mem.clone())
+        .adapters(adapters(Arc::new(MockRewriter::default()), backend.clone()))
+        .build();
+    ibuilder_pipeline::chain::load_config(&mut ctx2, Some(&docs.join("gameapp.config")));
+    let rep2 = run_chain(&mut ctx2);
+    stop::clear();
+    assert_eq!(rep2.rc, 0, "{:?}", c.fx.log.lines());
+    assert_eq!(
+        backend.splits.load(Ordering::SeqCst),
+        1,
+        "resumed build must reuse split.ok without re-splitting"
+    );
 }

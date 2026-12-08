@@ -13,16 +13,17 @@ use crate::markers::{
 };
 use crate::memory::{mem_line, release_memory};
 use crate::mods::apply_mods;
+use crate::previous_engine;
 use crate::profile::{
-    apply_heap_check, check_address_space, presize_heap, profile_modules, set_alias_size,
-    set_game_env,
+    apply_heap_check, check_address_space, presize_heap, profile_modules,
+    prune_orphan_derived_table, set_alias_size, set_game_env,
 };
 use crate::settings::{
     apply_default_language, apply_env_files, apply_game_settings, apply_preset, launcher_stale,
     write_launcher_settings,
 };
 use crate::shaderpack::{set_shader_map, set_shader_pack};
-use crate::shaders::{LiveShaders, build_shaders};
+use crate::shaders::{LiveShaders, ensure_shaders_for_boot};
 use crate::stage::write_stage;
 use crate::state::framework_matches;
 use crate::util::{is_dir, is_file};
@@ -35,6 +36,7 @@ pub const BOOT_STAGE_TEXT: &str =
 /// The steps both boots take before the guest runs, in their order: the heap region for a first boot, the heap check from the last boot's log, the player's settings, `env.txt`, the mods, the shader pack and
 /// map, the save/temp folders, the alias region, the address-space check. Everything lands in `ctx.env` and is made visible to the host by `Env::commit` right before the boot.
 pub fn prepare_boot(ctx: &Ctx) {
+    prune_orphan_derived_table(ctx);
     presize_heap(ctx);
     apply_heap_check(ctx);
     apply_game_settings(ctx);
@@ -106,10 +108,38 @@ const BOOT_RETURN_NOTE: &str = "(stage 0 = the guest ran and came back; 3 = dlop
 /// The in-process boot of `_chain` words it differently from `boot_only` (the Python has two texts).
 const BOOT_RETURN_NOTE_IN_PROCESS: &str = "(stage 0 = the guest ran in this process and came back; 3 = dlopen failed, 4 = dm_host_probe_boot not found, guest -1 = never called)";
 
+/// The framework on disk against `crate::previous_engine`, with the game's pack of this config.
+fn previous_engine_of(ctx: &Ctx) -> previous_engine::Verdict {
+    let stamp = fs::read_to_string(ctx.docs.framework_stamp()).ok();
+    let Some(tid) = ctx.title_id() else {
+        return previous_engine::Verdict::Refused(
+            "le jeu n'a pas d'identifiant dans profile.tsv".into(),
+        );
+    };
+    previous_engine::verdict(
+        stamp.as_deref(),
+        &ctx.shader_packs.join(&tid),
+        previous_engine::HYPER_ABI_VERSION,
+    )
+}
+
+/// This boot runs the framework's own engine: its library's chain replaces this app's in the config of THIS run (the file is not written), nothing is built (`shader_build=0`:
+/// this app's translator makes another chain, which the old host refuses), and the engine marker says `previous` (the OTA history does not judge the active engine on it).
+fn use_previous_engine(ctx: &mut Ctx, chain: &str) {
+    if !chain.is_empty() {
+        ctx.cfg.set("shader_chain", chain);
+    }
+    ctx.cfg.set("shader_build", "0");
+    // a shader pack waiting in Documents is of another chain (prepared for a rebuild): installed now it would replace the library this engine reads (`shaders::build_shaders_with_mode`)
+    ctx.cfg.set(previous_engine::PREVIOUS_ENGINE_CFG, "1");
+    crate::sys::boot::set_marker_host(Some(previous_engine::PREVIOUS_ENGINE_MARKER));
+}
+
 /// `boot_only`: stage 5 by itself. Returns the chain's result (0 the boot ran and came back, 1 the boot did not run: the dlopen failed or the host has no entry point, 2 no boot host,
 /// 3 nothing to boot, 4 the boot was refused: the game has no shader library and this launch could not build it, 131 / 130 a pause / a cancel during that stage 3: not booted). The Python returned 0 for a boot that did not run (review r3 §5.2): a
 /// caller that decides on the code took it for a game that ran.
 pub fn boot_only(ctx: &mut Ctx) -> i32 {
+    crate::sys::boot::set_marker_host(None); // this boot's engine is decided below
     if ctx.adapters.boot.is_none() {
         ctx.log("boot-only: no boot host in this build (the dlopen adapter is not registered)");
         return 2;
@@ -142,6 +172,23 @@ pub fn boot_only(ctx: &mut Ctx) -> i32 {
         );
         return 3;
     }
+    // A framework whose stamp names another app/host interface is never booted, whatever the config says of the app: a config left by an earlier build (an app updated since,
+    // whose launch did not rewrite it) still names that build's app, so the identity check below would take the framework for this app's own (review of 16f4fa1, bug 1b).
+    let stamped_abi = read_framework_stamp(ctx)
+        .get("hyper_abi")
+        .map(|v| v.trim().parse::<u32>().unwrap_or(u32::MAX));
+    if let Some(why) = stamped_abi
+        .and_then(|abi| previous_engine::abi_refusal(abi, previous_engine::HYPER_ABI_VERSION))
+    {
+        ctx.log(&format!(
+            "boot-only: the framework on disk cannot be booted with its own engine ({why}), so it is not booted; run a build"
+        ));
+        boot_only_consume(
+            ctx,
+            "the framework was built for another app/host interface, so a build has to come first",
+        );
+        return 3;
+    }
     // Only a framework THIS app may boot is booted without a rebuild: its stamp's framework id is this app's (`framework_id`), or, for a stamp from before framework ids, its
     // build id is (`state::framework_matches`). A config with neither (a harness that predates them) skips the check; the app always writes both.
     let want = ctx.cfg.get_or("app_build", "").to_string();
@@ -157,16 +204,30 @@ pub fn boot_only(ctx: &mut Ctx) -> i32 {
                 (true, false) => format!("framework id {f}"),
                 (false, false) => format!("{b} (framework id {f})"),
             };
-            ctx.log(&format!(
-                "boot-only: the framework on disk was built by '{}', this app is '{}' -- it would run an older host and rewrite, so it is not booted; run a build",
-                id(&have, &have_fw),
-                id(&want, &want_fw)
-            ));
-            boot_only_consume(
-                ctx,
-                "the framework was not built by this version of the app, so a build has to come first",
-            );
-            return 3;
+            // « Lancer avec le moteur d'origine » (crate::previous_engine): the framework holds the host it was built with, and its rewrite and library are that host's
+            match previous_engine_of(ctx) {
+                previous_engine::Verdict::Bootable { chain } => {
+                    ctx.log(&format!(
+                        "boot-only: the framework on disk was built by '{}', this app is '{}' -- booted with ITS OWN engine (the host inside the framework{}); rebuild it to move it to this app's engine",
+                        id(&have, &have_fw),
+                        id(&want, &want_fw),
+                        if chain.is_empty() { String::new() } else { format!(", its library of chain {chain}") }
+                    ));
+                    use_previous_engine(ctx, &chain);
+                }
+                previous_engine::Verdict::Refused(why) => {
+                    ctx.log(&format!(
+                        "boot-only: the framework on disk was built by '{}', this app is '{}' -- it cannot be booted with its own engine ({why}), so it is not booted; run a build",
+                        id(&have, &have_fw),
+                        id(&want, &want_fw)
+                    ));
+                    boot_only_consume(
+                        ctx,
+                        "the framework was not built by this version of the app, so a build has to come first",
+                    );
+                    return 3;
+                }
+            }
         }
     }
     // Signed ad hoc for export only (no .p12 at the build): iOS refuses to map such a framework from Documents on a device, so it is never dlopen'd here. Export it, or sign it again.
@@ -188,7 +249,8 @@ pub fn boot_only(ctx: &mut Ctx) -> i32 {
     release_memory("before-boot", &*ctx.log, &*ctx.mem);
     // A framework built before stage 3 could translate (or a stage 3 that did not finish) leaves a game with no library: build it here, in this launch that rewrote nothing, rather than boot
     // a game that draws nothing. A library that cannot be built refuses the boot (review r4 §4.1: its result was not looked at, and the guest started with no library).
-    let built = build_shaders(ctx);
+    // Fast-boot partial packs (or packs built under earlier split/DLC/AIR settings) are playable as-is and must not be rebuilt here because ExeFS is removed after build.
+    let built = ensure_shaders_for_boot(ctx);
     // A pause or cancel asked for during that stage 3 ends it early with no library (`Ok(None)`, or an error the stop caused): the game is not booted either (review r4 follow-up H1: it
     // was, with no library, rc 0, the request consumed). Looked at before the error, as `chain::timed_stage` does.
     if ctx.cancelled() {
@@ -267,6 +329,8 @@ pub fn boot_only(ctx: &mut Ctx) -> i32 {
 /// needs a process that built nothing -- right after Grizzy's 13-minute build the guest stalled before its first frame (0 fps, a black screen), while a fresh launch played at 60 fps. Unless
 /// `boot_after_build=1` (the harness), stage 5 is not started; if the memory left is below `boot_floor_mib` the boot is handed to the next launch (`gameapp.boot-only`); otherwise it runs here.
 pub fn boot_after_build(ctx: &mut Ctx, framework: &Path, flat: &Path) {
+    // the framework was just built by this app: its marker names the active host, never a `previous` left by a boot-only of this process (review of 16f4fa1, bug 5)
+    crate::sys::boot::set_marker_host(None);
     let avail = ctx.mem.mem().available;
     let floor = crate::util::mib_bytes(ctx.cfg.int_or("boot_floor_mib", 2500));
     let modules = ctx.cfg.get_or("modules", "main subsdk0 sdk").to_string();

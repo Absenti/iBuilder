@@ -1,0 +1,9 @@
+[package]
+name = "hc-keys"
+version = "0.1.0"
+edition = "2021"
+description = "prod.keys parsing and the AES-128 key derivation the chain needs (GenerateAesKek -> titlekek / key_area_key_application)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+ibuilder-shadersplit = { path = "../ibuilder-shadersplit" }

@@ -1,6 +1,8 @@
 //! The real finisher: `ibuilder_shader::finish` (package F2, `docs/shaders/SHADER-FINISH-RUST.md` section 1) behind [`Finisher`]. Feature `f2-finish`.
 use crate::finish::{Finished, Finisher};
-use ibuilder_shader::finish::{Ctx, Options, Partners, finish_partners, finish_with_locs};
+use ibuilder_shader::finish::{
+    Ctx, MemShaderInput, Options, Partners, finish_partners, finish_partners_mem, finish_with_locs,
+};
 use ibuilder_shader::tools::ShaderTools;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -27,6 +29,11 @@ impl RustFinisher {
         let ctx = Ctx::load(profile_dir, game_id, chain, opts)?;
         Ok(RustFinisher { ctx, opts_fp })
     }
+
+    pub fn with_lazy_variants(mut self, on: bool) -> Self {
+        self.ctx.lazy_variants = on;
+        self
+    }
 }
 
 impl Finisher for RustFinisher {
@@ -52,6 +59,7 @@ impl Finisher for RustFinisher {
             outputs: r.outputs,
             ps_locs: r.ps_locs,
             log: r.log,
+            final_spv: r.final_spv,
         }
     }
 
@@ -72,6 +80,49 @@ impl Finisher for RustFinisher {
             outputs: r.outputs,
             ps_locs: r.ps_locs,
             log: r.log,
+            final_spv: r.final_spv,
         }
+    }
+
+    fn finish_with_mem(
+        &self,
+        key: &str,
+        work: &Path,
+        job: &mut Value,
+        c1: &[u8],
+        tools: &dyn ShaderTools,
+        partners: &dyn Partners,
+        mem: MemShaderInput<'_>,
+    ) -> Finished {
+        let r = finish_partners_mem(&self.ctx, key, work, job, c1, tools, partners, Some(mem));
+        Finished {
+            status: r.status,
+            detail: r.detail,
+            refl: r.refl,
+            outputs: r.outputs,
+            ps_locs: r.ps_locs,
+            log: r.log,
+            final_spv: r.final_spv,
+        }
+    }
+
+    fn try_direct_air(
+        &self,
+        key: &str,
+        job: &Value,
+        c1: &[u8],
+        mem: MemShaderInput<'_>,
+        need_tables: bool,
+    ) -> Option<ibuilder_shader::finish::spv_direct::DirectAirPlan> {
+        ibuilder_shader::finish::spv_direct::try_direct_air_plan(
+            &self.ctx,
+            key,
+            job,
+            c1,
+            mem.spv,
+            mem.res_json,
+            mem.code,
+            need_tables,
+        )
     }
 }

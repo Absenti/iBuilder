@@ -13,6 +13,8 @@ eng = os.path.abspath(sys.argv[1])
 sys.path.insert(0, os.path.join(eng, 'dm/gfx/tools')); sys.path.insert(0, os.path.join(eng, 'dm/tools'))
 import dmsh_rewrite as rw, dmsh_entry as en, dmsh_wide, dmsh_atomic, dmsh_reflect, dmsh_side, dmsh_geometry  # noqa: E402
 import dmsh_tess, dmsh_meshstage as dms, dmsh_mesh  # noqa: E402  (round 3: tools/tessmesh/)
+import dmsh_metalwa  # noqa: E402  (nxnative 34a7b06)
+import dmsh_fetch  # noqa: E402  (nxnative 2b67b381: _screen_uv_vars)
 import zlib as _z
 
 def _extract(names):   # functions / constants of dmsh_build.py by name, executed alone (the module itself runs a whole build at import)
@@ -49,7 +51,7 @@ def read_only_of(res):   # dmsh_build.finish(): the MSL s<n> numbers (binding or
     return {i for i, b in enumerate(sorted(res['sbufs'], key=lambda b: b['binding'])) if not b['flags'] & 1 and b['cb_slot'] != abi.GMEM_MAP_CB_SLOT}
 
 def head_rewrites(msl, stage, read_only, mode, local, mesh_kind):
-    """dmsh_build.finish() from check_msl to the raw / mesh helpers' rewrites (upstream 033793f0, dmsh_build.py l.880-937), without a mesh stage's to_stage (dmsh_meshstage)"""
+    """dmsh_build.finish() from check_msl to the raw / mesh helpers' rewrites (upstream 2b67b381, dmsh_build.py l.885-990), without a mesh stage's to_stage (dmsh_meshstage)"""
     src = dmsh_atomic.check_msl(msl)
     if stage == 'ps': src = rw.per_vertex(src)
     src = rw.precise(src)
@@ -69,13 +71,17 @@ def head_rewrites(msl, stage, read_only, mode, local, mesh_kind):
     src = rw.uniform_tests(src)
     blend0 = 0
     if stage == 'ps': src, blend0 = rw.blend_zero(src)
+    if stage == 'ps': src = rw.discard_outputs(src)[0]   # 2b67b381: after blend_zero (dmsh_build.py l.940)
+    if stage == 'ps' and hasattr(rw, 'discard_unify'): src = rw.discard_unify(src)[0]   # 100a5f2: after discard_outputs (dmsh_build.py l.958)
+    if stage not in ('vs', 'ds'): src = dmsh_metalwa.apply(src)[0]   # Metal compiler workarounds (34a7b06), before mesh wrapping and the compute tail
     first, spill, loop_sites = [], 0, []
     if not mesh_kind and stage == 'cs':
-        src, first = rw.first_store(src, local)
+        if hasattr(rw, 'first_store'): src, first = rw.first_store(src, local)   # nxnative bb260083: the translator hoists these stores (res['first_store'])
         src, spill = rw.tg_spill(src)
         src, loop_sites = rw.compute_loops(src)
         src = rw.max_threads(src, local)
     if 'dmsh_raw_find' in src: src = rw.raw_noinline(src, mesh_kind or stage)
+    if 'dmsh_sparse_storage_' in src and hasattr(rw, 'sparse_storage_inline'): src = rw.sparse_storage_inline(src, mesh_kind or stage)   # 100a5f2 (dmsh_build.py l.987)
     if mesh_kind == 'ms': src = rw.mesh_subgroup_noinline(src)
     return src, blend0, first, spill, loop_sites
 
@@ -84,11 +90,11 @@ def rewrites(msl, a):   # the `rewrites` step: args {stage, local, read_only, mo
     return src, {'blend0': blend0, 'first': [list(f) for f in first], 'spill': spill, 'loop_sites': sites}
 
 def chain(msl, a):
-    """dmsh_build.finish() from check_msl to the file it writes, for ps / vs / cs (upstream 033793f0, dmsh_build.py l.880-970), on the engine's own functions"""
+    """dmsh_build.finish() from check_msl to the file it writes, for ps / vs / cs (upstream 2b67b381, dmsh_build.py l.885-1050), on the engine's own functions"""
     stage = a['stage']; local = a.get('local'); tf = a.get('tf'); partner = a.get('partner')
     res = json.load(open(a['res'])) if a.get('res') else {'notes': [], 'sbufs': []}
     src, blend0, first, spill, loop_sites = head_rewrites(msl, stage, read_only_of(res), a.get('mode', 'fp'), local, None)
-    pad = []; lay = None; discard = False; fu = fd = None; shared = None; analysis = None; plain_len = None; viewport_mask = False
+    pad = []; lay = None; discard = False; fu = None; shared = None; analysis = None; plain_len = None; viewport_mask = False; early = None; early_src = ''
     if stage == 'cs':
         out = src
     elif stage == 'vs':
@@ -108,11 +114,15 @@ def chain(msl, a):
         out = full; analysis = src
     else:
         fu = en.fs_uint(src)
-        fd = en.fs_dual(src) if a.get('dual_want') else None
-        shared = dmsh_side.shared_body(src) if fu or fd else None
-        if shared: out = shared + (fu or '') + (fd or ''); analysis = src
-        else: out = src; fu = fd = None
-    meta = {'blend0': blend0, 'fu': bool(fu), 'fd': bool(fd), 'shared': bool(shared), 'pad': pad, 'discard': discard, 'lay': lay, 'first': [list(f) for f in first], 'spill': spill,
+        early = dmsh_reflect.pool_early_variant(src) if stage == 'ps' else None   # 2b67b381 (dmsh_build.py l.997-1006): main0_early, the [[early_fragment_tests]] twin of a pool-marking main0
+        shared = dmsh_side.shared_body(src) if fu or early else None
+        if shared and early:
+            e = dmsh_side.entry(src, 'main0')
+            if e and not e['attr']:
+                early_src = dmsh_side.calling({**e, 'attr': '[[early_fragment_tests]] '}, 'main0_early', e['ret'], 'return out;')
+        if shared and (fu or early_src): out = shared + (fu or '') + early_src; analysis = src
+        else: out = src; fu = None; shared = None   # the meta's `shared`: the shared body was written (a main0_early refused for main0's attribute leaves it unused)
+    meta = {'blend0': blend0, 'fu': bool(fu), 'dual': bool(fu and en.typed_ops(fu)['dual']), 'depth': bool(fu and en.typed_ops(fu)['depth']), 'early': early if early_src else None, 'shared': bool(shared), 'pad': pad, 'discard': discard, 'lay': lay, 'first': [list(f) for f in first], 'spill': spill,
             'analysis_crc': crc(analysis), 'plain_len': plain_len, 'loop_sites': loop_sites, 'viewport_mask': viewport_mask}
     return out, meta
 
@@ -155,7 +165,6 @@ STEPS = {
     'vs_layer_entry': lambda m, a: (lambda r: (r[0], {'lay': r[1]}))(en.vs_layer_entry(m)),
     'capture': lambda m, a: (dmsh_geometry.capture(m), {}),
     'fs_uint': lambda m, a: none_or(en.fs_uint(m)),
-    'fs_dual': lambda m, a: none_or(en.fs_dual(m)),
     'shared_body': lambda m, a: none_or(dmsh_side.shared_body(m)),
     'vs_tf': lambda m, a: (BUILD['vs_tf'](m, a['tf']), {}),
     # upstream 033793f0's new steps, and its finish() order over the rewrites (`rewrites`)
@@ -164,6 +173,17 @@ STEPS = {
     'raw_noinline': lambda m, a: (rw.raw_noinline(m, a.get('stage', 'cs')), {}),
     'mesh_subgroup_noinline': lambda m, a: (rw.mesh_subgroup_noinline(m), {}),
     'rewrites': rewrites,
+    # nxnative 34a7b06
+    'metalwa': lambda m, a: (lambda r: (r[0], {'stats': {str(k): v for k, v in sorted(r[1].items())}}))(dmsh_metalwa.apply(m)),
+    'include_guards': lambda m, a: ('', {'guards': dmsh_mesh.guards(m)}),
+    'pool_names': lambda m, a: ('', {'names': [[l, dmsh_reflect.pool_fallback(l), dmsh_reflect.pool_image(l), dmsh_reflect.pool_row_fetch(l)] for l in m.split('\n') if l]}),
+    # nxnative 2b67b381: discard_outputs (the returns cleaned in the meta), pool_early_variant, fold's _screen_uv_vars (over main0's body as given)
+    'discard_outputs': lambda m, a: (lambda r: (r[0], {'n': r[1]}))(rw.discard_outputs(m)),
+    'pool_early_variant': lambda m, a: (lambda t: ('', {'variant': dmsh_reflect.pool_early_variant(t)}))(dmsh_reflect.pool_arrays(m) if a.get('arrays') else m),   # `arrays`: over pool_arrays' output
+    'screen_uv': lambda m, a: ('', {'vars': sorted(dmsh_fetch._screen_uv_vars(m))}),
+    # nxnative 100a5f2: discard_unify (the discards unified in the meta), sparse_storage_inline (args `stage`)
+    'discard_unify': lambda m, a: (lambda r: (r[0], {'n': r[1]}))(rw.discard_unify(m)),
+    'sparse_storage_inline': lambda m, a: (rw.sparse_storage_inline(m, a.get('stage', 'cs')), {}),
 }
 
 # ---- round 3 (tools/tessmesh/): tessellation, task / mesh shaders, passthrough geometry -----------------------------------------------------------------------------
@@ -192,7 +212,7 @@ def mesh_to_stage(m, a):
     i = _tuples(a['info'])
     reads = {int(k): v for k, v in a['reads'].items()} if a.get('reads') is not None else None
     out = dms.to_stage(m, i, reads)
-    return out, {'spill': bool(i.get('spill'))}
+    return out, {'prim': bool(i.get('prim')), 'spill': bool(i.get('spill'))}
 
 def mesh_pixel_reads(m, a):
     return '', {'reads': {str(k): v for k, v in dms.pixel_reads(bytes.fromhex(a['sph'])).items()}}

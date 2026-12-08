@@ -1,0 +1,218 @@
+# engine-patches-next only (new, 2026-11-29): dm_prep_compile, a game's Metal libraries compiled BEFORE it is played, for the system's compile cache (the app's "Préparer les shaders"). Applies after 0550.
+#
+# Origin:  written in this repository (docs/SHADERS-PREPARE.md: the app's preparation compiles with the host's own options, which an earlier
+#          app had to keep equal to the host's by hand). No upstream commit. Licence: the licence of the tree it patches (the engine's MIT licence, Copyright (c) 2026 seedds and contributors).
+# Which cache the engine reuses at play time (read in the code, measured on the Mac):
+#   * LIBRARIES: paches/0007's src_compile calls [MTLDevice newLibraryWithSource:options:] for each library at its first use (0.97 s each on this Mac under load, 28-525 ms on an A17 Pro). That compile
+#     is served by the system's Metal compile cache, keyed by the source text and the compile options, shared by every process of the same app: 1-4 ms for a library already compiled. This is what a
+#     preparation must fill, and to fill it the options must be the host's, field for field (0535: optimizationLevel Size; 0007: Relaxed, invariance, MSL 4.0 for "vertex_value<").
+#   * PIPELINES: render, compute and mesh pipelines are made through the MTLDevice on iOS (pso4_on() is 0). The system's cache serves them too (measured: a render pipeline 90 ms cold, 2.9 ms in the next
+#     process; the key is the compiled function and the descriptor, not the source's comments) but only for a descriptor built exactly as the draw builds it, which takes the whole of a game's engine state
+#     (shader map, profile, depth mode, reflection, pulling libraries). The other cache, 0414's MTLBinaryArchive in games/<id>/pso_archive/, is capped at 400 pipelines / 24 MB (the open costs a
+#     footprint that grows with the square of the file) and is filled by the engine's own prewarm while the game runs.
+#   So the preparation compiles LIBRARIES, from outside the engine's per-game state, and leaves the pipelines to the engine's prewarm (0412 / 0415 / 0545), which now meets every library it asks for
+#   in the cache. Why not the pipelines too: a game's engine state is made once per process and frozen by the first game that uses it (hle_profile.c: dm_profile() loads at its first call; warm_start:
+#   g_warm_started++; shmap_read_once: a function-static flag; pso4_on and the options are read once), and a process that has run a prepare of game A must still boot game B for the player. Driving
+#   warm_task for a queue of games in one process would leave the first game's profile, shader map and switches in the game the player starts next. docs/SHADERS-PREPARE.md has the argument.
+# WHAT IT ADDS (dm/gfx/nvn/nvn_mtl.m, at the end; dm/gfx/tests/t_prep_libs.m, new):
+#   int dm_prep_compile(const void *source, size_t length, uint32_t flags, double *ms)   0 compiled; -1 not UTF-8; -2 did not compile (dm_prep_error()); -3 no Metal device
+#   const char *dm_prep_error(void), uint32_t dm_prep_abi(void) (1), int dm_prep_describe(char *buf, size_t cap), void dm_prep_stats(uint64_t out[3])
+#   The library is released at once (the cache keeps the work: 5,000 of them hold nothing here). It touches no per-game state, only a MTLDevice (g_dev when graphics began, else its own) and the options.
+#   Thread-safe, QoS of the calling thread (Metal's compiler service follows its client: 0545), so the caller's workers choose how much of the phone it takes.
+#   The options repeat src_compile's (0007) and 0535's, field for field, and DM_MTL_OPT_SIZE (read at each call). scripts/build-host.sh checks that the host's copy of nvn_mtl.m (0007 applied) still
+#   says the same lines ('src_compile options'); t_prep_libs compiles a source through dm_prep_compile and then through src_compile's own code and expects the second to be a CACHE HIT (0.0 ms after 262 ms),
+#   and another optimization level NOT to be one (221 ms): the equality that matters is Metal's own.
+# Tests (M1 Pro, macOS 27.3): t_prep_libs 24 checks, 0 failed, on (Size) and off (DM_MTL_OPT_SIZE=0); in HOST_TESTS_EXTRA of the switch (scripts/lib-engine-next.sh). Mutation: preserveInvariance = NO fails 4 checks.
+# NOT run on an iPhone: whether the cache keeps what is prepared until the game starts (iOS may purge a Caches folder under storage pressure; it kept ~5,500-5,800 of Ocarina's libraries between
+#   two sessions, DEVICE-FINDINGS), the compile rate on an A17 Pro at background QoS.
+# WHO CALLS IT: the Mac proofs (tools/prepare/) and any host already loaded. NOT the app's preparation: that one would have to dlopen the bare host beside the framework the player boots later, and two
+#   images of the same host in one process make the ObjC runtime keep the first image's classes ("Class X is implemented in both ... which one is used is undefined"): DmGameMarker and the others
+#   would then look for the guest's sections in the wrong image. So the app compiles through its own function (ios-app/HyperCore/Engine/ShaderPrep.swift: the same options, one place), and this one is
+#   the oracle that keeps it honest: its options are pinned by t_prep_libs against src_compile's and its cache equality is measured; tools/prepare/ checks the app's options against it too.
+# Apply with: patch -p1, to the tree after engine-patches-next/0550, in the order of the numbers of this folder (scripts/build-host.sh does).
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 63bb3ae..feb0cb7 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -34893,3 +34893,70 @@ static int msf_cut(void) {
+     return msf_prove(&x, end, ndraw) != 0;
+ }
+ #pragma clang attribute pop
++// ---- engine-patches/0548: a game's Metal libraries compiled BEFORE it is played, for the system's compile cache (dm_prep_*) ----
++// The app's "Préparer les shaders" (game sheet) compiles the libraries a built game will need, ahead of its first session, on the cores and at the QoS the player chose, so that the
++// system's Metal compile cache already holds them when paches/0007's src_compile asks (28-525 ms on an A17 Pro, 0.97 s on this Mac under load, each, one after the other in the first
++// session's frames; 1-4 ms from the cache). The cache is keyed by the source text AND the compile options, so the options must be the ones src_compile makes, to the last field: this is
++// the one place the app asks for them. It touches NONE of the per-game state of this file (no shader map, no profile, no library directory, no cache of loaded shaders: a game's engine
++// state is made once per process and is frozen by the first game that uses it, so a queue of games prepared in one process must leave it alone), only a MTLDevice and the options below.
++// The library is released at once (the cache keeps the work, not this process): preparing 5,000 of them holds nothing.
++//   int dm_prep_compile(const void *source, size_t length, uint32_t flags, double *ms)
++//       0 compiled (ms: how long; a hit of the system's cache is a few ms, a miss hundreds), -1 the source is not UTF-8, -2 it did not compile (dm_prep_error() says why), -3 no Metal
++//       device. flags: 0 (reserved). Safe from any number of threads at once; the compile runs at the QoS of the calling thread (Metal's compiler service follows its client, measured
++//       on macOS: engine-patches/0545), so the caller's workers choose how much of the phone this takes.
++//   const char *dm_prep_error(void)       the last error of THIS thread's call ("" when it succeeded)
++//   uint32_t dm_prep_abi(void)            1
++//   int dm_prep_describe(char *buf, size_t cap)   the options in words, for the logs and the tests
++//   void dm_prep_stats(uint64_t out[3])   compiled, failed, nanoseconds spent in compiles, since the process began
++// The options of src_compile (paches/0007) and of 0535 are repeated here, field for field: mathMode Relaxed, preserveInvariance YES, languageVersion 4.0 only for a source containing
++// "vertex_value<", optimizationLevel Size unless DM_MTL_OPT_SIZE is off (read at each call, as 0535 reads it once: the value the app gave this process is the one the game boots with,
++// and dm_env_flag's reading is the same), every other field the default of [MTLCompileOptions new]. scripts/build-host.sh checks that 0007's text and this one still say the same
++// (the 'src_compile options' check), and t_prep_libs compiles through both and expects the second to be a cache hit.
++#define DM_PREP_ABI 1
++static _Atomic uint64_t g_prep_n, g_prep_fail, g_prep_ns;
++static __thread char t_prep_err[320];
++static id<MTLDevice> prep_device(void) {
++    static id<MTLDevice> dev; static dispatch_once_t once;
++    if (g_dev) return g_dev;   // a run that has begun graphics: its own device object (the same GPU either way)
++    dispatch_once(&once, ^{ dev = MTLCreateSystemDefaultDevice(); });
++    return dev;
++}
++static MTLCompileOptions *prep_options(NSString *text) {
++    MTLCompileOptions *o = [[MTLCompileOptions alloc] init];
++    int bad = 0; if (dm_env_flag("DM_MTL_OPT_SIZE", 1, &bad)) o.optimizationLevel = MTLLibraryOptimizationLevelSize;   // 0535: DmMslCompileOptions +new
++    o.mathMode = MTLMathModeRelaxed;                                                                                    // 0007 src_compile: these lines, in this order
++    o.preserveInvariance = YES;
++    if ([text rangeOfString:@"vertex_value<"].location != NSNotFound) { if (@available(iOS 26.0, macOS 26.0, *)) o.languageVersion = MTLLanguageVersion4_0; }
++    return o;
++}
++uint32_t dm_prep_abi(void) { return DM_PREP_ABI; }
++const char *dm_prep_error(void) { return t_prep_err; }
++int dm_prep_describe(char *buf, size_t cap) {
++    int bad = 0, size = dm_env_flag("DM_MTL_OPT_SIZE", 1, &bad);
++    return snprintf(buf, cap, "optimizationLevel %s, mathMode Relaxed, preserveInvariance, languageVersion 4.0 only for a source using vertex_value, no macros", size ? "Size" : "Default");
++}
++void dm_prep_stats(uint64_t out[3]) { out[0] = atomic_load(&g_prep_n); out[1] = atomic_load(&g_prep_fail); out[2] = atomic_load(&g_prep_ns); }
++int dm_prep_compile(const void *source, size_t length, uint32_t flags, double *ms) {
++    (void)flags;
++    t_prep_err[0] = 0; if (ms) *ms = 0;
++    @autoreleasepool {
++        NSString *text = source ? [[NSString alloc] initWithBytes:source length:length encoding:NSUTF8StringEncoding] : nil;
++        if (!text) { snprintf(t_prep_err, sizeof t_prep_err, "the source is not UTF-8"); atomic_fetch_add(&g_prep_fail, 1); return -1; }
++        id<MTLDevice> dev = prep_device();
++        if (!dev) { snprintf(t_prep_err, sizeof t_prep_err, "no Metal device"); return -3; }
++        static dispatch_once_t logged;
++        dispatch_once(&logged, ^{ char d[256]; dm_prep_describe(d, sizeof d); MLOG("shader preparation (engine-patches/0548): libraries are compiled ahead of play for Metal's compile cache with %s", d); });
++        MTLCompileOptions *o = prep_options(text);
++        NSError *e = nil; uint64_t t0 = bp_now();
++        id<MTLLibrary> lib = [dev newLibraryWithSource:text options:o error:&e];
++        uint64_t dt = bp_now() - t0;
++        if (ms) *ms = dt / 1e6;
++        if (!lib) {
++            snprintf(t_prep_err, sizeof t_prep_err, "%s", (e ? e.localizedDescription : @"no library").UTF8String);
++            atomic_fetch_add(&g_prep_fail, 1); return -2;
++        }
++        atomic_fetch_add(&g_prep_n, 1); atomic_fetch_add(&g_prep_ns, dt);
++        lib = nil;   // the cache keeps the compile, not this process
++        return 0;
++    }
++}
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 0c4084b..fc125dc 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1445,3 +1445,10 @@ t_stall_watch: t_stall_watch.c ../nvn/hle_nvn.c ../nvn/nvn_stall_watch.h ../../h
+ 	clang $(CFLAGS) -DDM_TEST_NVN_SDK -fobjc-arc -o $@ t_stall_watch.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
+ t_submit_compile: t_submit_compile.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_submit_compile.m $(MTL_T_SRC) $(FW)
++
++# engine-patches/0548: dm_prep_compile, the libraries compiled ahead of play: its options against src_compile's (a cache hit proves the same key), on and off
++t_prep_libs: t_prep_libs.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_prep_libs.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_prep_libs
++check_t_prep_libs: t_prep_libs
++	MTL_DEBUG_LAYER=1 ./t_prep_libs && MTL_DEBUG_LAYER=1 ./t_prep_libs off
+diff --git a/dm/gfx/tests/t_prep_libs.m b/dm/gfx/tests/t_prep_libs.m
+new file mode 100644
+index 0000000..eab6d64
+--- /dev/null
++++ b/dm/gfx/tests/t_prep_libs.m
+@@ -0,0 +1,89 @@
++// engine-patches/0548: dm_prep_compile, a library compiled ahead of play for the system's compile cache. Its options must be the ones paches/0007's src_compile makes (after 0535), and the
++// proof that matters is Metal's own: a source compiled by dm_prep_compile is a cache HIT for a compile made the way src_compile makes it, and a compile with another optimization level is not.
++// paches/0007 is not in the tree this test is built from (the host's copy of nvn_mtl.m gets it): engine_options below is src_compile's code, line for line.
++//   t_prep_libs        DM_MTL_OPT_SIZE unset (Size)       t_prep_libs off     DM_MTL_OPT_SIZE=0 (Default level, as before 0535)
++#include "../nvn/nvn_mtl.m"
++#include <pthread.h>
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, ...) do { checks++; if (!(c)) { failed++; printf("  FAIL: "); printf(__VA_ARGS__); printf("\n"); } } while (0)
++static MTLCompileOptions *engine_options(NSString *text) {   // paches/0007 src_compile (with 0535's class between [MTLCompileOptions new] and the rest)
++    MTLCompileOptions *o = [DmMslCompileOptions new];
++    o.mathMode = MTLMathModeRelaxed;
++    o.preserveInvariance = YES;
++    if ([text rangeOfString:@"vertex_value<"].location != NSNotFound) { if (@available(iOS 26.0, macOS 26.0, *)) o.languageVersion = MTLLanguageVersion4_0; }
++    return o;
++}
++static NSString *heavy_source(NSString *tag, int vertex_value) {
++    return [NSString stringWithFormat:@"// %@\n#include <metal_stdlib>\nusing namespace metal;\n%@"
++        "struct V { float4 p [[position]]; float2 uv; };\n"
++        "vertex V vmain(uint i [[vertex_id]], constant float4 *c [[buffer(0)]]) { V o; o.p = c[i]; o.uv = c[i].xy; return o; }\n"
++        "fragment float4 fmain(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float4 *k [[buffer(0)]]) {\n"
++        "  float4 x = t.sample(s, in.uv); for (int j = 0; j < 40; j++) x = sin(x * k[j & 3]) * 1.37f + cos(x.yzwx) * k[(j + 1) & 3] + exp2(x * 0.01f) * k[(j + 2) & 3]; return x; }\n",
++        tag, vertex_value ? @"// vertex_value<float> is named here\n" : @""];
++}
++static double engine_compile_ms(id<MTLDevice> dev, NSString *text, MTLCompileOptions *o, int *ok) {
++    NSError *e = nil; uint64_t t0 = bp_now();
++    id<MTLLibrary> lib = [dev newLibraryWithSource:text options:o error:&e];
++    if (ok) *ok = lib != nil;
++    return (bp_now() - t0) / 1e6;
++}
++typedef struct { int i; int rc; double ms; char err[64]; } job_t;
++static void *job_run(void *p) {
++    job_t *j = p; NSString *s = heavy_source([NSString stringWithFormat:@"t_prep_libs thread %d %u", j->i, arc4random()], 0); NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
++    j->rc = dm_prep_compile(d.bytes, d.length, 0, &j->ms); snprintf(j->err, sizeof j->err, "%s", dm_prep_error());
++    return NULL;
++}
++int main(int argc, char **argv) { @autoreleasepool {
++    int off = argc > 1 && !strcmp(argv[1], "off");
++    if (off) setenv("DM_MTL_OPT_SIZE", "0", 1); else unsetenv("DM_MTL_OPT_SIZE");
++    MTLLibraryOptimizationLevel want = off ? MTLLibraryOptimizationLevelDefault : MTLLibraryOptimizationLevelSize;
++    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
++    CHECK(dm_prep_abi() == 1, "abi %u", dm_prep_abi());
++    // 1. the options, field for field, against src_compile's
++    for (int mv = 0; mv < 2; mv++) {
++        NSString *t = heavy_source(@"options", mv);
++        MTLCompileOptions *a = prep_options(t), *b = engine_options(t), *plain = [MTLCompileOptions new];
++        CHECK([a class] == [b class] && [a class] == [plain class], "a real MTLCompileOptions (%s / %s)", object_getClassName(a), object_getClassName(b));
++        CHECK(a.optimizationLevel == want && b.optimizationLevel == want, "optimizationLevel %ld / %ld, want %ld", (long)a.optimizationLevel, (long)b.optimizationLevel, (long)want);
++        CHECK(a.mathMode == b.mathMode && a.mathMode == MTLMathModeRelaxed, "mathMode %ld / %ld", (long)a.mathMode, (long)b.mathMode);
++        CHECK(a.preserveInvariance && b.preserveInvariance, "preserveInvariance");
++        CHECK(a.languageVersion == b.languageVersion, "languageVersion %lu / %lu", (unsigned long)a.languageVersion, (unsigned long)b.languageVersion);
++        if (@available(macOS 26.0, *)) CHECK(mv ? a.languageVersion == MTLLanguageVersion4_0 : a.languageVersion == plain.languageVersion, "languageVersion %lu for a source %s vertex_value<", (unsigned long)a.languageVersion, mv ? "with" : "without");
++        CHECK(a.mathFloatingPointFunctions == b.mathFloatingPointFunctions && a.libraryType == b.libraryType && a.maxTotalThreadsPerThreadgroup == b.maxTotalThreadsPerThreadgroup
++              && a.enableLogging == b.enableLogging && !a.preprocessorMacros && !b.preprocessorMacros && !a.installName && !b.installName && !a.libraries && !b.libraries,
++              "every other field is the default of [MTLCompileOptions new]");
++    }
++    char d[256]; int dn = dm_prep_describe(d, sizeof d);
++    CHECK(dn > 0 && strstr(d, off ? "optimizationLevel Default" : "optimizationLevel Size") && strstr(d, "Relaxed") && strstr(d, "preserveInvariance"), "describe: %s", d);
++    // 2. errors: not UTF-8, not a library, no source
++    const unsigned char bad[] = {0xff, 0xfe, 0xfd, 'x'}; double ms = -1;
++    CHECK(dm_prep_compile(bad, sizeof bad, 0, &ms) == -1 && strstr(dm_prep_error(), "UTF-8"), "invalid UTF-8: %s", dm_prep_error());
++    const char *broken = "this is not metal"; CHECK(dm_prep_compile(broken, strlen(broken), 0, &ms) == -2 && dm_prep_error()[0], "a source that does not compile says why: '%s'", dm_prep_error());
++    CHECK(dm_prep_compile(NULL, 0, 0, &ms) == -1, "no source");
++    CHECK(dm_prep_compile("// fine\n", 8, 0, &ms) == 0 && !dm_prep_error()[0], "an empty library compiles and clears the error");
++    // 3. the cache: dm_prep_compile first (a miss), then the compile src_compile makes (a hit), then the other optimization level (a miss: the options are part of the key)
++    NSString *src = heavy_source([NSString stringWithFormat:@"t_prep_libs cache %u %u", arc4random(), arc4random()], 0); NSData *sd = [src dataUsingEncoding:NSUTF8StringEncoding];
++    double cold = 0; int rc = dm_prep_compile(sd.bytes, sd.length, 0, &cold);
++    int ok2 = 0, ok3 = 0; double hit = engine_compile_ms(dev, src, engine_options(src), &ok2);
++    MTLCompileOptions *other = engine_options(src); other.optimizationLevel = want == MTLLibraryOptimizationLevelSize ? MTLLibraryOptimizationLevelDefault : MTLLibraryOptimizationLevelSize;
++    double miss = engine_compile_ms(dev, src, other, &ok3);
++    printf("  cache: dm_prep_compile %.1f ms (cold), the compile src_compile makes %.1f ms, the other optimization level %.1f ms\n", cold, hit, miss);
++    CHECK(rc == 0 && ok2 && ok3, "the compiles succeed (%d %d %d)", rc, ok2, ok3);
++    if (cold >= 25) {   // a cold compile of this source took long enough to tell from a hit
++        CHECK(hit < cold * 0.5, "the compile src_compile makes after dm_prep_compile is a cache hit (%.1f ms after %.1f ms)", hit, cold);
++        CHECK(miss > hit * 2 && miss > cold * 0.3, "a compile with another optimization level is NOT a hit (%.1f ms; the hit was %.1f ms): the test can tell the two apart", miss, hit);
++    } else printf("  (the cold compile was too fast to tell a cache hit from a miss on this Mac: %.1f ms; the timing checks are skipped)\n", cold);
++    // 4. threads: eight at once, each its own error, every library compiled once
++    pthread_t th[8]; job_t jobs[8]; uint64_t s0[3], s1[3]; dm_prep_stats(s0);
++    for (int i = 0; i < 8; i++) { jobs[i].i = i; pthread_create(&th[i], NULL, job_run, &jobs[i]); }
++    for (int i = 0; i < 8; i++) pthread_join(th[i], NULL);
++    int allok = 1; for (int i = 0; i < 8; i++) allok &= jobs[i].rc == 0 && !jobs[i].err[0] && jobs[i].ms > 0;
++    dm_prep_stats(s1);
++    CHECK(allok && s1[0] - s0[0] == 8, "eight threads, eight libraries (%llu counted)", (unsigned long long)(s1[0] - s0[0]));
++    printf("t_prep_libs%s: %d checks, %d failed\n", off ? " off" : "", checks, failed); return failed != 0;
++}}

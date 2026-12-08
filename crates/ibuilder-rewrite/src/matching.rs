@@ -5,7 +5,7 @@
 //! function boundaries; every locator finds exactly one place with its assumptions checked, or none.
 
 use crate::fde::fde_ranges;
-use crate::patches::{FnRule, Rule};
+use crate::patches::{CalledBy, FnRule, Rule};
 use ibuilder_a64::bits::{rd32, rd64};
 use ibuilder_a64::cs;
 use sha2::{Digest, Sha256};
@@ -491,9 +491,61 @@ impl<'a> Image<'a> {
         Ok(matches[0])
     }
 
+    /// `locate_rule`: the start of a rule's function, directly by fingerprint or through its unique `called_by` direct call (the callee must then be a verified
+    /// function of the rule's size with one of its fingerprints)
+    pub fn locate_rule(
+        &mut self,
+        size: usize,
+        fingerprints: &[&str],
+        called_by: Option<(usize, &[&str], i64)>,
+    ) -> Res<i64> {
+        let Some((csize, cfps, call)) = called_by else {
+            return self.locate(size, fingerprints);
+        };
+        let site = self.locate(csize, cfps)? + call;
+        let word = self
+            .image
+            .get(site as usize..site as usize + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .ok_or_else(|| MatchError(format!("expected a direct call at {site:#x}")))?;
+        if word & 0xfc000000 != 0x94000000 {
+            return Err(MatchError(format!("expected a direct call at {site:#x}")));
+        }
+        let start = site + 4 * signed((word & 0x3ffffff) as i64, 26);
+        if self.functions.get(&start) != Some(&(start + size as i64))
+            || !fingerprints.contains(&self.fingerprint(start)?.as_str())
+        {
+            return Err(MatchError(format!("callee at {start:#x} does not match")));
+        }
+        Ok(start)
+    }
+
     /// the cuts of one function rule: `(off, old, new, reason + " [function match]")`
     fn match_fn(&mut self, f: &FnRule) -> Res<Vec<(i64, String, String, String)>> {
-        let start = self.locate(f.size, f.fingerprints)?;
+        // the differential test's synthetic fingerprints (`stubs::TEST_FINGERPRINTS`) stand for the registered ones here too: the Python replaces them in the patch file's
+        // text, so a MATCH_CUTS function that is also a stub rule's function (Ocarina of Time's movie draw) is found by both
+        let fps = crate::stubs::effective(f.fingerprints);
+        let fps: Vec<&str> = fps.iter().map(|s| s.as_str()).collect();
+        let cfps = f.called_by.map(|c| crate::stubs::effective(c.fingerprints));
+        let cfps: Option<Vec<&str>> = cfps
+            .as_ref()
+            .map(|v| v.iter().map(|s| s.as_str()).collect());
+        let start = self.locate_rule(
+            f.size,
+            &fps,
+            f.called_by
+                .zip(cfps.as_deref())
+                .map(|(c, cf): (CalledBy, &[&str])| (c.size, cf, c.call)),
+        )?;
+        if let Some((name, digest)) = f.check {
+            let Some((_, _, check)) = CHECKS.iter().find(|(n, d, _)| *n == name && *d == digest)
+            else {
+                return Err(MatchError(format!(
+                    "its check {name} ({digest}) is not ported to this version of the rewriter"
+                )));
+            };
+            check(self, start)?;
+        }
         let mut cuts = Vec::new();
         for c in f.cuts {
             let off = start + c.off;
@@ -547,6 +599,177 @@ impl<'a> Image<'a> {
         }
         Ok(cuts)
     }
+}
+
+/// `check(module, start)` of a MATCH_CUTS function: refuses the function (a `MatchError`) when data its cuts assume differs
+pub type CheckFn = fn(&Image, i64) -> Res<()>;
+
+/// The ported checks: (name, sha256 of the Python function's source (16 hex digits, `tools/gen_patch_tables.py`), port). A rule whose check is not here with
+/// its digest does not match, so a changed check in the engine stops its patch until the port is redone.
+pub static CHECKS: &[(&str, &str, CheckFn)] = &[
+    (
+        "check_redengine_va_reserve",
+        "4c4a389ea225c119",
+        check_redengine_va_reserve,
+    ),
+    (
+        "check_lets_go_period_table",
+        "c9e9161e7b711f51",
+        check_lets_go_period_table,
+    ),
+];
+
+fn word_at(img: &[u8], off: i64) -> Res<u32> {
+    usize::try_from(off)
+        .ok()
+        .and_then(|o| img.get(o..o.checked_add(4)?))
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| MatchError(format!("cannot read the word at {off:#x}")))
+}
+
+/// `loader_census.adrp`: (rd, page)
+fn adrp_of(w: u32, pc: i64) -> Option<(u32, i64)> {
+    if w & 0x9f000000 != 0x90000000 {
+        return None;
+    }
+    let mut imm = (((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3)) as i64) << 12;
+    if imm & (1 << 32) != 0 {
+        imm -= 1 << 33;
+    }
+    Some((w & 31, (pc & !0xfff) + imm))
+}
+
+/// `loader_census.ldr64`: (rt, rn, byte offset)
+fn ldr64_of(w: u32) -> Option<(u32, u32, i64)> {
+    (w & 0xffc00000 == 0xf9400000)
+        .then(|| (w & 31, (w >> 5) & 31, (((w >> 10) & 0xfff) * 8) as i64))
+}
+
+/// `engine_patches.check_redengine_va_reserve`: the bl at +0x14 goes to a standard PLT stub whose GOT slot's JMPREL entry names
+/// `nn::os::AllocateAddressRegion(uintptr_t*, size_t)`. (The Python's reads raise `struct.error` / `ValueError` on a damaged module, which stops the whole
+/// run; here they refuse the rule.)
+fn check_redengine_va_reserve(module: &Image, start: i64) -> Res<()> {
+    let img = module.image;
+    let call_pc = start + 0x14;
+    let w = word_at(img, call_pc)?;
+    if w & 0xfc000000 != 0x94000000 {
+        return Err(MatchError(
+            "virtual-address initializer does not call at +0x14".into(),
+        ));
+    }
+    let plt = call_pc + signed((w & 0x3ffffff) as i64, 26) * 4;
+    if !(0 <= plt && plt <= module.text_end - 16) {
+        return Err(MatchError(
+            "virtual-address initializer call target is outside text".into(),
+        ));
+    }
+    let (w0, w1, w3) = (
+        word_at(img, plt)?,
+        word_at(img, plt + 4)?,
+        word_at(img, plt + 12)?,
+    );
+    let (page, load) = (adrp_of(w0, plt), ldr64_of(w1));
+    let (Some(page), Some(load)) = (page, load) else {
+        return Err(MatchError(
+            "virtual-address initializer does not target a standard PLT stub".into(),
+        ));
+    };
+    if page.0 != 16 || (load.0, load.1) != (17, 16) || w3 != 0xd61f0220 {
+        return Err(MatchError(
+            "virtual-address initializer does not target a standard PLT stub".into(),
+        ));
+    }
+    let got = page.1 + load.2;
+    let mod0 = word_at(img, 4)? as i64;
+    if img.get(mod0 as usize..mod0 as usize + 4) != Some(b"MOD0") {
+        return Err(MatchError("missing MOD0 header".into()));
+    }
+    let dynp = mod0 + word_at(img, mod0 + 4)? as i32 as i64;
+    let rd64 = |off: i64| -> Res<u64> {
+        usize::try_from(off)
+            .ok()
+            .and_then(|o| img.get(o..o.checked_add(8)?))
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+            .ok_or_else(|| MatchError(format!("cannot read the dynamic table at {off:#x}")))
+    };
+    let mut tags: HashMap<i64, u64> = HashMap::new();
+    for k in 0..4096 {
+        let t = rd64(dynp + k * 16)? as i64;
+        let v = rd64(dynp + k * 16 + 8)?;
+        if t == 0 {
+            break;
+        }
+        tags.entry(t).or_insert(v);
+    }
+    if ![2, 5, 6, 23].iter().all(|t| tags.contains_key(t)) {
+        return Err(MatchError("missing dynamic relocation tables".into()));
+    }
+    let (symtab, strtab, jmprel, pltrelsz) = (
+        tags[&6] as i64,
+        tags[&5] as i64,
+        tags[&23] as i64,
+        tags[&2] as i64,
+    );
+    let mut off = jmprel;
+    while off < jmprel + pltrelsz {
+        let (r_off, r_info) = (rd64(off)? as i64, rd64(off + 8)?);
+        rd64(off + 16)?;
+        if r_off == got {
+            let name_off = word_at(img, symtab + (r_info >> 32) as i64 * 24)? as i64;
+            let from = (strtab + name_off) as usize;
+            let end = img
+                .get(from..)
+                .and_then(|t| t.iter().position(|&b| b == 0))
+                .ok_or_else(|| MatchError("unterminated symbol name".into()))?;
+            // decode('latin1'): one char per byte
+            let sym: String = img[from..from + end].iter().map(|&b| b as char).collect();
+            if sym != "_ZN2nn2os21AllocateAddressRegionEPmm" {
+                return Err(MatchError(format!(
+                    "virtual-address initializer calls {sym}, not nn::os::AllocateAddressRegion"
+                )));
+            }
+            return Ok(());
+        }
+        off += 24;
+    }
+    Err(MatchError(
+        "virtual-address initializer PLT slot has no JMPREL entry".into(),
+    ))
+}
+
+/// `engine_patches.check_lets_go_period_table`: the relocated table behind the constructor's ADRP/LDR at +0xc0 starts with the periods 16,666,667 and
+/// 33,333,334 ns (the fingerprint normalizes its address across builds). A module whose relocations cannot be read refuses the rule (the Python raises there).
+fn check_lets_go_period_table(module: &Image, start: i64) -> Res<()> {
+    let (page_word, load_word) = (
+        word_at(module.image, start + 0xc0)?,
+        word_at(module.image, start + 0xc4)?,
+    );
+    let page = adrp_of(page_word, start + 0xc0);
+    let load = ldr64_of(load_word);
+    let (Some(page), Some(load)) = (page, load) else {
+        return Err(MatchError(
+            "the frame-period table load does not match".into(),
+        ));
+    };
+    if page.0 != load.1 {
+        return Err(MatchError(
+            "the frame-period table load does not match".into(),
+        ));
+    }
+    let got = crate::fde::try_got_values(module.image).map_err(MatchError)?;
+    let table = got.get(page.1 + load.2);
+    let mut periods = 16_666_667u64.to_le_bytes().to_vec();
+    periods.extend(33_333_334u64.to_le_bytes());
+    let ok = table.is_some_and(|t| {
+        t >= module.text_end
+            && module.image.get(t as usize..t as usize + periods.len()) == Some(&periods[..])
+    });
+    if !ok {
+        return Err(MatchError(
+            "the first two frame periods are not 16,666,667 and 33,333,334 ns".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// A function an anchored MATCH_FRAME_STEP rule located, for its `find` (`nso_match.Function`): start and end (module offsets), `calls` (offsets in it of its calls
@@ -724,6 +947,7 @@ impl<'a> LazyImage<'a> {
 
 /// Verified cuts without mutating the image; refuse missing/ambiguous rules. `report` receives the log lines.
 /// `red == false` logs a patch that does not apply as a plain line (SDK-wide patches, which a module may not need).
+/// `alias_only` receives the offsets of the cuts of matched rules with `alias_only` set.
 pub fn resolve(
     image: &[u8],
     text_end: i64,
@@ -731,6 +955,7 @@ pub fn resolve(
     report: &mut dyn FnMut(String),
     outcomes: Option<&mut Vec<Outcome>>,
     red: bool,
+    alias_only: Option<&mut Vec<i64>>,
 ) -> Res<Vec<(i64, String, String, String)>> {
     resolve_in(
         &mut LazyImage::new(image, text_end),
@@ -738,6 +963,7 @@ pub fn resolve(
         report,
         outcomes,
         red,
+        alias_only,
     )
 }
 
@@ -749,6 +975,7 @@ pub fn resolve_in(
     report: &mut dyn FnMut(String),
     outcomes: Option<&mut Vec<Outcome>>,
     red: bool,
+    mut alias_only: Option<&mut Vec<i64>>,
 ) -> Res<Vec<(i64, String, String, String)>> {
     if rules.is_empty() {
         return Ok(vec![]);
@@ -792,7 +1019,7 @@ pub fn resolve_in(
         let (mut found, mut misses) = (Vec::new(), Vec::new());
         for (i, rule) in alternatives.iter().enumerate() {
             match module.match_patch(rule) {
-                Ok(g) => found.push((i + 1, g)),
+                Ok(g) => found.push((i + 1, rule.alias_only, g)),
                 Err(e) => misses.push(e.0),
             }
         }
@@ -805,7 +1032,14 @@ pub fn resolve_in(
             missed(report, red, name, &why, outcomes);
             continue;
         }
-        let (i, got) = found.pop().unwrap();
+        let (i, alias, got) = found.pop().unwrap();
+        if alias && let Some(a) = alias_only.as_deref_mut() {
+            for c in &got {
+                if !a.contains(&c.0) {
+                    a.push(c.0);
+                }
+            }
+        }
         let offs: Vec<String> = got.iter().map(|c| format!("{:#x}", c.0)).collect();
         let mut line = format!(
             "function patch {}: matched at {}",

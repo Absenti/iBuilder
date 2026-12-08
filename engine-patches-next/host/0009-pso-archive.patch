@@ -1,0 +1,192 @@
+# RE-CUT 2026-12-06 for engine-patches-next/host/: iOSBuilder paches/0009 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
+# Re-cut note: RECUT: upstream's missing-vertex guard kept before the archive lookup
+#
+# --- header of the shipped patch (iOSBuilder paches/0009-pso-archive.patch), unchanged ---
+iOSBuilder paches/0009: a per-game MTLBinaryArchive for the pipelines built through the MTLDevice (applied after 0008, to the same copy of
+nvn_mtl.m: load/prebuild_loadable.sh step 1b). Bounded: size cap, pending cap, batches on a utility queue. See docs/DECISIONS.md trap 83.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 2161ec1..fc637c8 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -139,6 +139,160 @@ static id compile_done(id result, NSError *error, NSError **out) {
+     if (!result) { arch_died(error); if (out) *out = error; }
+     plain_compile_end(); return result;
+ }
++// PSOARCH-BEGIN
++// ---- A persistent pipeline cache for the MTLDevice path (iBuilder paches/0009, docs/DECISIONS.md 83) ----
++// On iOS the render and compute pipelines a game creates are compiled again at every launch (the Metal 4 bases and their archive, pso4_on, are off there). Here each pipeline
++// built through dev_rps / dev_cps is also added, off the submit thread, to an MTLBinaryArchive kept per game in <game folder>/pipelines-<chain>-<gpu>.mtlarchive, and a pipeline
++// is first looked up in that archive (binaryArchives + FailOnBinaryArchiveMiss: a miss costs nothing, the compile that follows is the one made before). It is a cache and never
++// a condition of drawing: any failure turns it off for the run with one log line.
++// Limits: the file is capped (DM_PSO_ARCHIVE_MB, 256 by default; at the cap nothing more is added, the archive stays in use); at most PA_PENDING_MAX descriptors wait to be added
++// (more are dropped, they come again at a later start); adds run in batches on one utility queue, never in the thermal state serious or worse nor below 400 MiB available; the
++// archive is written (serializeToURL, to a .tmp renamed over the file) at most every DM_PSO_ARCHIVE_SECS (60) seconds and when the app goes to the background or ends. The file
++// is dropped when the host build, the shader chain, the OS build or the GPU differs from the header beside it (<file>.hdr). DM_PSO_BINARY_ARCHIVE=0 turns it off.
++// (named DM_PSO_BINARY_ARCHIVE, not DM_PSO_ARCHIVE: that one already names the Metal 4 archive's folder or "off".)
++enum { PA_PENDING_MAX = 48, PA_TICK_MS = 2000 };
++static int pso4_on(void);
++static int ser_begin(void); static void ser_end(void);
++static int g_pa_state;   // 0 not tried, 1 on, 2 off
++static os_unfair_lock g_pa_init_lk = OS_UNFAIR_LOCK_INIT, g_pa_lk = OS_UNFAIR_LOCK_INIT;   // g_pa_lk: the pending list and its flags
++static pthread_rwlock_t g_pa_rw = PTHREAD_RWLOCK_INITIALIZER;   // lookups try-read (a miss when a batch is being added or written: the compile that follows is today's); adds and the write take it
++static id<MTLBinaryArchive> g_pa_ar; static NSString *g_pa_path, *g_pa_hdr_path, *g_pa_hdr; static dispatch_queue_t g_pa_q;
++static NSMutableArray *g_pa_pend; static int g_pa_tick_set, g_pa_dirty, g_pa_capped; static uint64_t g_pa_cap, g_pa_last_ser_ns, g_pa_secs;
++static _Atomic uint64_t g_pa_hits, g_pa_miss, g_pa_added, g_pa_dropped, g_pa_wr, g_pa_size;
++static void pa_off(const char *why) { if (g_pa_state != 2) { g_pa_state = 2; MLOG("[RED] pipeline binary archive: off for this run (%s); pipelines are built as without it", why); } }
++// The header: what the archive's binaries are valid for. A different host build, chain, OS build or GPU makes Metal refuse or ignore the binaries, so the file is not kept
++static NSString *pa_header(NSString *gpu) {
++    NSString *os = NSProcessInfo.processInfo.operatingSystemVersionString;
++    return [NSString stringWithFormat:@"iBuilderPSO1\nhost=%s %s\nchain=%s\nos=%@\ngpu=%@\n", __DATE__, __TIME__, DMSH_CHAIN, os, gpu];
++}
++static uint64_t pa_file_size(NSString *p) { struct stat st; return p && !stat(p.fileSystemRepresentation, &st) ? (uint64_t)st.st_size : 0; }
++static void pa_serialize(int final);
++static void pa_tick(void);
++static void pa_schedule(uint64_t ms) {   // g_pa_lk held
++    if (g_pa_tick_set) return; g_pa_tick_set = 1;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(ms * NSEC_PER_MSEC)), g_pa_q, ^{ pa_tick(); });
++}
++static int pa_on(void) {
++    if (g_pa_state) return g_pa_state == 1;
++    os_unfair_lock_lock(&g_pa_init_lk);
++    if (!g_pa_state) @autoreleasepool {
++        const char *e = getenv("DM_PSO_BINARY_ARCHIVE");
++        if (e && (!strcmp(e, "0") || !strcmp(e, "off"))) { g_pa_state = 2; MLOG("pipeline binary archive (DM_PSO_BINARY_ARCHIVE): off"); }
++        else if (pso4_on()) { g_pa_state = 2; MLOG("pipeline binary archive: not used, the Metal 4 pipeline archive keeps the pipelines"); }
++        else if (!g_dev || ![g_dev respondsToSelector:@selector(newBinaryArchiveWithDescriptor:error:)]) pa_off("this device makes no MTLBinaryArchive");
++        else {
++            const char *d = getenv("DM_PSO_BINARY_DIR"), *save = getenv("DM_SAVE");
++            NSString *dir = d && *d ? @(d) : save && *save ? [@(save) stringByDeletingLastPathComponent] : nil;
++            if (!dir) pa_off("no game folder (DM_SAVE)");
++            else {
++                const char *mb = getenv("DM_PSO_ARCHIVE_MB"), *sc = getenv("DM_PSO_ARCHIVE_SECS");
++                long m = mb ? atol(mb) : 256; g_pa_cap = (uint64_t)(m > 0 ? m : 256) << 20;
++                long s = sc ? atol(sc) : 60; g_pa_secs = (uint64_t)(s >= 5 ? s : 60);
++                NSMutableString *gpu = [NSMutableString string];
++                NSString *an = nil; if (@available(iOS 14.0, macOS 11.0, *)) an = g_dev.architecture.name;
++                NSString *w = an ?: g_dev.name; for (NSUInteger i = 0; i < w.length && gpu.length < 24; i++) { unichar c = [w characterAtIndex:i]; if (isalnum(c)) [gpu appendFormat:@"%C", c]; }
++                NSString *name = [NSString stringWithFormat:@"pipelines-%s-%@.mtlarchive", DMSH_CHAIN, gpu];
++                g_pa_path = [dir stringByAppendingPathComponent:name]; g_pa_hdr_path = [g_pa_path stringByAppendingString:@".hdr"]; g_pa_hdr = pa_header(gpu);
++                NSFileManager *fm = NSFileManager.defaultManager;
++                // Archives of another chain or GPU in this folder are dead weight: removed (the same folder holds only this game's)
++                for (NSString *f in [fm contentsOfDirectoryAtPath:dir error:nil] ?: @[])
++                    if ([f hasPrefix:@"pipelines-"] && ([f hasSuffix:@".mtlarchive"] || [f hasSuffix:@".mtlarchive.hdr"] || [f hasSuffix:@".mtlarchive.tmp"]) && ![f hasPrefix:name]) [fm removeItemAtPath:[dir stringByAppendingPathComponent:f] error:nil];
++                NSString *have = [NSString stringWithContentsOfFile:g_pa_hdr_path encoding:NSUTF8StringEncoding error:nil];
++                if ([fm fileExistsAtPath:g_pa_path] && ![have isEqualToString:g_pa_hdr]) {
++                    MLOG("pipeline binary archive: %s was made for another host build, shader chain, OS build or GPU: dropped", name.UTF8String);
++                    [fm removeItemAtPath:g_pa_path error:nil]; [fm removeItemAtPath:g_pa_hdr_path error:nil];
++                }
++                int existed = [fm fileExistsAtPath:g_pa_path]; NSError *err = nil;
++                MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new]; if (existed) bd.url = [NSURL fileURLWithPath:g_pa_path];
++                g_pa_ar = [g_dev newBinaryArchiveWithDescriptor:bd error:&err];
++                if (!g_pa_ar && existed) {   // unreadable: start again empty
++                    MLOG("pipeline binary archive: %s cannot be opened (%s): started again", name.UTF8String, err.localizedDescription.UTF8String);
++                    [fm removeItemAtPath:g_pa_path error:nil]; [fm removeItemAtPath:g_pa_hdr_path error:nil]; existed = 0; err = nil;
++                    g_pa_ar = [g_dev newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
++                }
++                if (!g_pa_ar) pa_off(err ? err.localizedDescription.UTF8String : "no archive made");
++                else {
++                    g_pa_pend = [NSMutableArray array]; g_pa_q = dispatch_queue_create("ibuilder.psoarchive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
++                    g_pa_size = pa_file_size(g_pa_path); g_pa_capped = g_pa_size >= g_pa_cap; g_pa_last_ser_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++                    g_pa_state = 1;
++                    MLOG("pipeline binary archive: %s, %.1f MB of the %.0f MB cap%s; written at most every %llu s", name.UTF8String, g_pa_size / 1048576.0, g_pa_cap / 1048576.0,
++                         g_pa_capped ? " (full: nothing more is added)" : existed ? "" : " (new)", (unsigned long long)g_pa_secs);
++                    // Written when the app goes to the background and when the process ends (not the pending descriptors: those are built again at the next start)
++                    [[NSNotificationCenter defaultCenter] addObserverForName:@"UIApplicationDidEnterBackgroundNotification" object:nil queue:nil usingBlock:^(NSNotification *n) { dispatch_async(g_pa_q, ^{ pa_serialize(1); }); }];
++                    atexit_b(^{ if (g_pa_state != 1) return; dispatch_semaphore_t s = dispatch_semaphore_create(0); dispatch_async(g_pa_q, ^{ pa_serialize(1); dispatch_semaphore_signal(s); }); dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)); });
++                }
++            }
++        }
++    }
++    os_unfair_lock_unlock(&g_pa_init_lk);
++    return g_pa_state == 1;
++}
++// Writes the archive when something was added since the last write (final: now; else when DM_PSO_ARCHIVE_SECS passed). On g_pa_q.
++static void pa_serialize(int final) {
++    if (g_pa_state != 1) return;
++    os_unfair_lock_lock(&g_pa_lk); int dirty = g_pa_dirty; os_unfair_lock_unlock(&g_pa_lk);
++    if (!dirty) return;
++    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if (!final && now - g_pa_last_ser_ns < g_pa_secs * 1000000000ull) { os_unfair_lock_lock(&g_pa_lk); pa_schedule((g_pa_secs * 1000000000ull - (now - g_pa_last_ser_ns)) / 1000000ull + 50); os_unfair_lock_unlock(&g_pa_lk); return; }
++    NSString *tmp = [g_pa_path stringByAppendingString:@".tmp"]; NSError *err = nil; BOOL ok;
++    pthread_rwlock_wrlock(&g_pa_rw);
++    ser_begin();   // not beside a compile: the host's own serialization gate (Metal frees entries a compile reads while an archive is written)
++    @autoreleasepool { ok = [g_pa_ar serializeToURL:[NSURL fileURLWithPath:tmp] error:&err]; }
++    ser_end(); pthread_rwlock_unlock(&g_pa_rw);
++    if (ok && !rename(tmp.fileSystemRepresentation, g_pa_path.fileSystemRepresentation)) {
++        [g_pa_hdr writeToFile:g_pa_hdr_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
++        uint64_t sz = pa_file_size(g_pa_path); g_pa_size = sz; g_pa_last_ser_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); atomic_fetch_add(&g_pa_wr, 1);
++        os_unfair_lock_lock(&g_pa_lk); g_pa_dirty = 0; if (sz >= g_pa_cap && !g_pa_capped) { g_pa_capped = 1; [g_pa_pend removeAllObjects]; MLOG("pipeline binary archive: %.1f MB reached the %.0f MB cap: nothing more is added, the archive stays in use", sz / 1048576.0, g_pa_cap / 1048576.0); } os_unfair_lock_unlock(&g_pa_lk);
++        MLOG("pipeline binary archive: written, %.1f MB: %llu pipelines taken from it, %llu built, %llu added, %llu dropped (queue full or too hot)", sz / 1048576.0, (unsigned long long)g_pa_hits, (unsigned long long)g_pa_miss, (unsigned long long)g_pa_added, (unsigned long long)g_pa_dropped);
++    } else { remove(tmp.fileSystemRepresentation); pa_off(err ? err.localizedDescription.UTF8String : "the write failed"); }
++}
++// A batch: what waited is added to the archive (this compiles each once more; the system's compile cache usually makes that cheap), then the archive is written if it is due. On g_pa_q.
++static void pa_tick(void) {
++    os_unfair_lock_lock(&g_pa_lk); g_pa_tick_set = 0; NSArray *batch = [g_pa_pend copy]; [g_pa_pend removeAllObjects]; os_unfair_lock_unlock(&g_pa_lk);
++    if (g_pa_state != 1) return;
++    int hot = NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious;
++#if TARGET_OS_IPHONE
++    hot = hot || os_proc_available_memory() < (400u << 20);
++#endif
++    if (batch.count && (hot || g_pa_capped)) { atomic_fetch_add(&g_pa_dropped, batch.count); batch = nil; }
++    if (batch.count) {
++        pthread_rwlock_wrlock(&g_pa_rw); int n = 0;
++        for (NSArray *it in batch) @autoreleasepool {
++            if (g_pa_state != 1) break;
++            ser_compile_begin(); NSError *err = nil; BOOL ok;
++            if ([it[0] intValue] == 0) ok = [g_pa_ar addRenderPipelineFunctionsWithDescriptor:it[1] error:&err];
++            else ok = [g_pa_ar addComputePipelineFunctionsWithDescriptor:it[1] error:&err];
++            ser_compile_end();
++            if (ok) { n++; atomic_fetch_add(&g_pa_added, 1); } else { static _Atomic int told; if (!atomic_exchange(&told, 1)) MLOG("pipeline binary archive: a pipeline was not added (%s); the others go on", err.localizedDescription.UTF8String); }
++        }
++        pthread_rwlock_unlock(&g_pa_rw);
++        if (n) { os_unfair_lock_lock(&g_pa_lk); g_pa_dirty = 1; os_unfair_lock_unlock(&g_pa_lk); }
++    }
++    pa_serialize(0);
++}
++// A pipeline from the archive, or nil (then the caller builds it as before and offers it with pa_offer). kind 0 render (d), 1 compute (d).
++static id pa_lookup(int kind, id d) {
++    if (!pa_on() || pthread_rwlock_tryrdlock(&g_pa_rw)) return nil;
++    id ps = nil;
++    @autoreleasepool {
++        id dd = [d copy]; [dd setBinaryArchives:@[g_pa_ar]];
++        NSError *err = nil;
++        ps = kind == 0 ? (id)[g_dev newRenderPipelineStateWithDescriptor:dd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&err]
++                       : (id)[g_dev newComputePipelineStateWithDescriptor:dd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&err];
++    }
++    pthread_rwlock_unlock(&g_pa_rw);
++    atomic_fetch_add(ps ? &g_pa_hits : &g_pa_miss, 1);
++    return ps;
++}
++static void pa_offer(int kind, id d) {
++    if (g_pa_state != 1) return;
++    os_unfair_lock_lock(&g_pa_lk);
++    if (g_pa_capped) { os_unfair_lock_unlock(&g_pa_lk); return; }
++    if (g_pa_pend.count >= PA_PENDING_MAX) atomic_fetch_add(&g_pa_dropped, 1);
++    else { [g_pa_pend addObject:@[@(kind), [d copy]]]; pa_schedule(PA_TICK_MS); }
++    os_unfair_lock_unlock(&g_pa_lk);
++}
++// PSOARCH-END
+ static id missing_pipeline_function(NSString *stage, NSError **out) {
+     if (out) *out = [NSError errorWithDomain:@"nxnative.NVN.Pipeline" code:3
+         userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"missing %@ function", stage]}];
+@@ -146,11 +300,17 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+ }
+ static id<MTLComputePipelineState> dev_cps(id<MTLFunction> f, NSError **out) {
+     if (!f) return missing_pipeline_function(@"compute", out);
+-    plain_compile_begin(); NSError *e = nil; id ps = [g_dev newComputePipelineStateWithFunction:f error:&e]; return compile_done(ps, e, out);
++    plain_compile_begin(); NSError *e = nil;
++    MTLComputePipelineDescriptor *cd = nil; id ps = nil;
++    if (pa_on()) { cd = [MTLComputePipelineDescriptor new]; cd.computeFunction = f; ps = pa_lookup(1, cd); }   // the binary archive first (paches/0009)
++    if (!ps) { ps = [g_dev newComputePipelineStateWithFunction:f error:&e]; if (ps && cd) pa_offer(1, cd); }
++    return compile_done(ps, e, out);
+ }
+ static id<MTLRenderPipelineState> dev_rps(MTLRenderPipelineDescriptor *d, NSError **out) {
+     if (!d.vertexFunction) return missing_pipeline_function(@"vertex", out);
+-    plain_compile_begin(); NSError *e = nil; id ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&e]; return compile_done(ps, e, out);
++    plain_compile_begin(); NSError *e = nil; id ps = pa_on() ? pa_lookup(0, d) : nil;
++    if (!ps) { ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&e]; if (ps && pa_on()) pa_offer(0, d); }
++    return compile_done(ps, e, out);
+ }
+ static id<MTLRenderPipelineState> dev_mps(MTLMeshRenderPipelineDescriptor *d, NSError **out) {
+     // A mesh pipeline requires a fragment function even for depth-only rendering (mtk_nop_fragment).

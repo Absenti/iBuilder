@@ -200,6 +200,7 @@ fn to_stage_over_a_real_build_matches_the_python() {
                 }
                 if let Some(img) = &image {
                     let mut fin = ibuilder_shader::steps::raw_noinline(&out, &i.kind).into_owned();
+                    fin = ibuilder_shader::steps::sparse_storage_inline(&fin, &i.kind).into_owned();
                     if i.kind == "ms" {
                         fin = ibuilder_shader::steps::mesh_subgroup_noinline(&fin).into_owned();
                     }

@@ -1,0 +1,21 @@
+{
+ "dlc": [],
+ "files": {
+  "pkg/ps_content.bin": "0a57f50cbe6f0a4189ab8c255bae72002e65e18ded1bd47d477936a0a39d2942",
+  "pkg/vs_content.bin": "a1c969587e43b2672991f4ee055484a9690b8d8b2a45ab87f2936da4cedd05e2",
+  "tables/geo_pairs.tsv": "b4989992f12bee31a87641cb7a67c9b8797eac2416099e04537fed339ccdb5ff",
+  "tables/mesh_pairs.tsv": "83289a9d391fc2b28868ab508dd2a0349a3a4a3243df99d9f4c522d4b4159598",
+  "tables/pso_pairs.tsv": "f7ff7877621c87f2aad2cfbdd8d307f55c6b02161dd3e80adb19a3eb2f668d57",
+  "tables/shader_facts.tsv": "f2ba7b14c9b0912d59d94603955272d90ab8f1b5b538d5f541340e5c62f089cb",
+  "tables/shader_map.tsv": "6c532cabfe1bccd800671454c7789147afdd7316ad4b0d1ab3b43fc16c176793",
+  "tables/shader_pairs.tsv": "dbdd19c0c81d9ccccd2240120ffb6004a690085c30cc5586679ebfd68c71acda"
+ },
+ "log": [
+  "[RED] /Content/cut.zxnb: truncated raw-DEFLATE stream (its shaders are left out)",
+  "[RED] 1 file(s) could not be read, their shaders are left out (first: /Content/cut.zxnb: truncated raw-DEFLATE stream)",
+  "single-stage programs: 2 vertex shaders are paired with a cover of 1 pixel shader(s) (90a129e9e4a103db)",
+  "shaders: 4 (pixel 2, vertex 2); sources content 4; compute shader answers 0 rows; variation pairs 0 (+ 2 cover)"
+ ],
+ "shaders": 4,
+ "updates": []
+}

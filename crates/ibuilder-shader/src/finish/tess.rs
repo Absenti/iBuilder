@@ -62,25 +62,33 @@ pub fn mode_bits(m: &Mode) -> Result<u32, String> {
     Ok((m.mode == "triangles") as u32 | sp << 1 | ((m.winding == "cw") as u32) << 3)
 }
 
-/// `control_mode(ctl)`: a domain shader's own tessellation mode from its control section (+0x738 primitive mode, +0x73c spacing, +0x744 vertex order, as OpenGL enums)
+/// `dmsh_ampere.is_nvn2(ctl)`: an NVN2 control section (magic 0x98761234, version 0xc9)
+fn is_nvn2(ctl: &[u8]) -> bool {
+    let u = |o: usize| u32::from_le_bytes([ctl[o], ctl[o + 1], ctl[o + 2], ctl[o + 3]]);
+    ctl.len() >= 0x48 && u(0) == 0x9876_1234 && u(4) == 0xc9
+}
+
+/// `control_mode(ctl)`: a domain shader's own tessellation mode from its control section, as OpenGL enums: primitive mode, spacing, (a word), vertex order from +0x738, or
+/// from +0x58 in an NVN2 control section (nxnative 99417aac: The Witcher 3 Switch 2 Edition)
 pub fn control_mode(ctl: &[u8]) -> Option<Mode> {
-    if ctl.len() < 0x748 {
+    let base = if is_nvn2(ctl) { 0x58 } else { 0x738 };
+    if ctl.len() < base + 0x10 {
         return None;
     }
     let u = |o: usize| u32::from_le_bytes([ctl[o], ctl[o + 1], ctl[o + 2], ctl[o + 3]]);
-    let mode = match u(0x738) {
+    let mode = match u(base) {
         0x0004 => "triangles",
         0x0007 => "quads",
         0x8E7A => "isolines",
         _ => return None,
     };
-    let spacing = match u(0x73c) {
+    let spacing = match u(base + 4) {
         0x0202 => "equal",
         0x8E7B => "fractional_odd",
         0x8E7C => "fractional_even",
         _ => return None,
     };
-    let order = match u(0x744) {
+    let order = match u(base + 0xc) {
         0x0900 => "cw",
         0x0901 => "ccw",
         _ => return None,
@@ -485,18 +493,19 @@ pub fn domain(src: &str, spv: &[u8], mode: Option<&Mode>) -> Result<(String, Dom
     let Some(entry) = RE_DOM_ENTRY.captures(src) else {
         return Err("tessellation: domain without a patch vertex entry".into());
     };
+    // nxnative 2b67b381: `[p.strip() for p in entry.group(1).split(', ') if p.strip()]` (an entry point with no parameter left has none, not one empty one)
     let params: Vec<&str> = entry
         .get(1)
         .unwrap()
         .as_str()
         .split(", ")
         .map(strip)
+        .filter(|p| !p.is_empty())
         .collect();
+    let patch_param = "main0_patchIn patchIn [[stage_in]]";
     let mut keep: Vec<String> = Vec::new();
     for p in &params {
-        if *p == "main0_patchIn patchIn [[stage_in]]"
-            || *p == "float3 gl_TessCoord [[position_in_patch]]"
-        {
+        if *p == patch_param || *p == "float3 gl_TessCoord [[position_in_patch]]" {
             continue;
         }
         if RE_DOM_PRIM.is_match(p) {
@@ -546,11 +555,15 @@ pub fn domain(src: &str, spv: &[u8], mode: Option<&Mode>) -> Result<(String, Dom
             &src[me..]
         );
     }
-    let Some((ms, me, lines)) = struct_of(&src, "main0_patchIn") else {
-        return Err("tessellation: domain without main0_patchIn".into());
-    };
+    // nxnative 2b67b381: SPIRV-Cross writes no stage-in struct for a procedural domain shader that reads the tessellation coordinate or the primitive ID and no patch
+    // attribute; the struct and the entry point's parameter must agree (`if bool(m) != (patch_param in params): raise ValueError(...)`)
+    let patch_in = struct_of(&src, "main0_patchIn");
+    if patch_in.is_some() != params.contains(&patch_param) {
+        return Err("tessellation: domain patch input struct and parameter disagree".into());
+    }
     let (mut patch_loads, mut plain): (Vec<(String, String, u32)>, Vec<String>) =
         (Vec::new(), Vec::new());
+    let lines = patch_in.as_ref().map(|p| p.2.clone()).unwrap_or_default();
     for ln in lines {
         if strip(ln) == "patch_control_point<main0_in> gl_in;" {
             plain.push("    dm_cps<main0_in> gl_in;".into());
@@ -581,13 +594,16 @@ pub fn domain(src: &str, spv: &[u8], mode: Option<&Mode>) -> Result<(String, Dom
     let helper = format!(
         "template<typename T> struct dm_cps\n{{\n    T e[32];\n    uint n;\n    T operator[](uint i) const thread {{ return i < n && i < 32u ? e[i] : T{{}}; }}\n    uint size() const thread {{ return n; }}\n}};\n\n{TESS_MSL}\n"
     );
-    src = format!(
-        "{}{}struct main0_patchIn\n{{\n{}\n}};{}",
-        &src[..ms],
-        helper,
-        plain.join("\n"),
-        &src[me..]
-    );
+    let has_patch = patch_in.is_some();
+    if let Some((ms, me, _)) = patch_in {
+        src = format!(
+            "{}{}struct main0_patchIn\n{{\n{}\n}};{}",
+            &src[..ms],
+            helper,
+            plain.join("\n"),
+            &src[me..]
+        );
+    }
     let entry = RE_DOM_ENTRY.captures(&src);
     let pos = RE_OUT_STRUCT.captures(&src).and_then(|o| {
         RE_POSITION
@@ -609,30 +625,35 @@ pub fn domain(src: &str, spv: &[u8], mode: Option<&Mode>) -> Result<(String, Dom
         }
     };
     let mut pro: Vec<String> = vec![
-        "    uint dm_ncp = dm_tinfo[0].y;".into(),
         "    uint dm_e = ((device const uint*)((device const uchar*)dm_tbuf + dm_tinfo[1].y))[dm_vid / 6u];".into(),
         "    uint gl_PrimitiveID = dm_e >> 12, dm_k = dm_vid % 6u;".into(),
         "    device const half* dm_lev = (device const half*)((device const uchar*)dm_tbuf + dm_tinfo[1].x) + ulong(gl_PrimitiveID) * 6u;".into(),
         format!("    float3 gl_TessCoord = dm_tvert(dm_e & 4095u, dm_k, dm_lev, float(dm_tinfo[1].w), {md}u);"),
-        format!("    device const float4* dm_cp = dm_tbuf + ulong(gl_PrimitiveID) * dm_ncp * {CP_SLOTS}u;"),
-        format!("    device const float4* dm_pp = dm_tbuf + dm_tinfo[0].z / 16u + ulong(gl_PrimitiveID) * {PATCH_SLOTS}u;"),
-        "    main0_patchIn patchIn;".into(),
-        "    patchIn.gl_in.n = dm_ncp;".into(),
-        "    for (uint dm_i = 0; dm_i < dm_ncp && dm_i < 32u; dm_i++)".into(),
-        "    {".into(),
     ];
-    for (mem, ty, slot) in &cp_loads {
-        pro.push(format!(
-            "        patchIn.gl_in.e[dm_i].{mem} = {};",
-            ld(ty, format!("dm_cp[dm_i * {CP_SLOTS}u + {slot}u]"))
-        ));
-    }
-    pro.push("    }".into());
-    for (mem, ty, slot) in &patch_loads {
-        pro.push(format!(
-            "    patchIn.{mem} = {};",
-            ld(ty, format!("dm_pp[{slot}u]"))
-        ));
+    // the patch's loads only where there is a patch input (nxnative 2b67b381)
+    if has_patch {
+        pro.insert(0, "    uint dm_ncp = dm_tinfo[0].y;".into());
+        pro.extend([
+            format!("    device const float4* dm_cp = dm_tbuf + ulong(gl_PrimitiveID) * dm_ncp * {CP_SLOTS}u;"),
+            format!("    device const float4* dm_pp = dm_tbuf + dm_tinfo[0].z / 16u + ulong(gl_PrimitiveID) * {PATCH_SLOTS}u;"),
+            "    main0_patchIn patchIn;".into(),
+            "    patchIn.gl_in.n = dm_ncp;".into(),
+            "    for (uint dm_i = 0; dm_i < dm_ncp && dm_i < 32u; dm_i++)".into(),
+            "    {".into(),
+        ]);
+        for (mem, ty, slot) in &cp_loads {
+            pro.push(format!(
+                "        patchIn.gl_in.e[dm_i].{mem} = {};",
+                ld(ty, format!("dm_cp[dm_i * {CP_SLOTS}u + {slot}u]"))
+            ));
+        }
+        pro.push("    }".into());
+        for (mem, ty, slot) in &patch_loads {
+            pro.push(format!(
+                "    patchIn.{mem} = {};",
+                ld(ty, format!("dm_pp[{slot}u]"))
+            ));
+        }
     }
     let body_start = e1;
     let tail = body_end(&src, body_start);
@@ -641,9 +662,15 @@ pub fn domain(src: &str, spv: &[u8], mode: Option<&Mode>) -> Result<(String, Dom
         return Err("tessellation: domain without return".into());
     };
     let head = format!("vertex main0_out main0({})\n{{\n", keep.join(", "));
+    // without a patch input the dm_cps helper is not needed, and the tessellation helpers go right before the entry point: `('' if m else TESS_MSL + '\n')`
     let out = format!(
-        "{}{}{}\n{}{}",
+        "{}{}{}{}\n{}{}",
         &src[..e0],
+        if has_patch {
+            String::new()
+        } else {
+            format!("{TESS_MSL}\n")
+        },
         head,
         pro.join("\n"),
         body,
@@ -706,6 +733,19 @@ mod tests {
         );
         assert_eq!(mode_bits(&m).unwrap(), 2 << 1 | 8);
         assert!(control_mode(&d[..0x747]).is_none());
+        // NVN2 (nxnative 99417aac): the same words from +0x58
+        let mut n = vec![0u8; 0x68];
+        n[0..4].copy_from_slice(&0x9876_1234u32.to_le_bytes());
+        n[4..8].copy_from_slice(&0xc9u32.to_le_bytes());
+        n[0x58..0x5c].copy_from_slice(&0x8E7Au32.to_le_bytes());
+        n[0x5c..0x60].copy_from_slice(&0x0202u32.to_le_bytes());
+        n[0x64..0x68].copy_from_slice(&0x0901u32.to_le_bytes());
+        let m = control_mode(&n).unwrap();
+        assert_eq!(
+            (m.mode.as_str(), m.spacing.as_str(), m.winding.as_str()),
+            ("isolines", "equal", "ccw")
+        );
+        assert!(control_mode(&n[..0x67]).is_none());
     }
 
     #[test]

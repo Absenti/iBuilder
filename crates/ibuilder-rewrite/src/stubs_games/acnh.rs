@@ -1,7 +1,8 @@
 //! Animal Crossing: New Horizons (01006F8002326000) 3.0.3 (v2228224) main: `FRAME_STEP` of `dm/games/01006F8002326000/patches.py`. The game has no frame step stubs: FRAME_STEP only
 //! gives its main the state page that the screen shape stubs read (DM_SCREEN_ASPECT, as for Breath of the Wild); with it unset the page stays zero and every stub runs the original
-//! instructions. A screen taller than 16:9 keeps the picture's width (1920) and takes the height of the screen's ratio (state +0x48), the layout space 1280 x 2/3 of it (+0x4c, +0x50
-//! as a float); each stub is one bit of the conversion site mask (+0x54, DM_SCREEN_ASPECT_SITES, all on by default); a height of 0 (16:9) leaves the original value.
+//! instructions. A screen taller than 16:9 takes the output width at state +0x44 (1920 on wide screens, 1280 in portrait so SwapChain and render targets stay within
+//! AppSysHeap's budget) and the height of the screen's ratio (+0x48 in 1920 units; +0x4c the 1280-wide layout height, +0x50 the same as a float); each stub is one bit of the
+//! conversion site mask (+0x54, DM_SCREEN_ASPECT_SITES, all on by default); a height of 0 (16:9) leaves the original value.
 
 use crate::Res;
 use crate::stubs::StubCtx;
@@ -10,7 +11,7 @@ use ibuilder_a64::asm::{self, b};
 
 pub static PORT: GamePort = GamePort {
     profile: "01006F8002326000",
-    digest: "a7a061b0102df320",
+    digest: "1cd904f3eed12918",
     frame_step: &[("ff1d1c05670db6021c85b624a710b963", screen_shape)],
     stubs: &[],
     match_frame_step: &[],
@@ -23,10 +24,14 @@ static SIZE_SITES: &[(i64, &[u32], &str)] = &[
         0x5c9b80,
         &[
             0xb9405611, // ldr w17, [x16, #0x54]   sites
-            0x360000d1, // tbz w17, #0, orig
-            0xb9404a11, // ldr w17, [x16, #0x48]   the output's height (0 = 16:9)
-            0x34000091, // cbz w17, orig
-            0x1b117d28, // mul w8, w9, w17         height = width x the output's height / 1920 (each mode of the table: 960 → 672, 1280 → 896, 1920 → 1344)
+            0x36000151, // tbz w17, #0, orig
+            0xb9404a11, // ldr w17, [x16, #0x48]   the 1920-wide output height (0 = 16:9)
+            0x34000111, // cbz w17, orig
+            0xb9404608, // ldr w8, [x16, #0x44]    the output width cap (1280 in portrait, 1920 otherwise; 0 = 1920)
+            0x34000068, // cbz w8, scale
+            0x6b08013f, // cmp w9, w8
+            0x1a898109, // csel w9, w8, w9, hi
+            0x1b117d28, // scale: mul w8, w9, w17  height = width x oh / 1920 (960 → 672, 1280 → 896 / 1376, 1920 → 1344)
             0x5280f011, // mov w17, #1920
             0x1ad10908, // udiv w8, w8, w17
             0x290c2029, // orig: stp w9, w8, [x1, #0x60]
@@ -49,10 +54,14 @@ static SIZE_SITES: &[(i64, &[u32], &str)] = &[
         0x5cdd74,
         &[
             0xb9405611, // ldr w17, [x16, #0x54]
-            0x361000d1, // tbz w17, #2, orig
+            0x36100151, // tbz w17, #2, orig
             0xb9404a11, // ldr w17, [x16, #0x48]
-            0x34000091, // cbz w17, orig
-            0x1b117d28, // mul w8, w9, w17
+            0x34000111, // cbz w17, orig
+            0xb9404608, // ldr w8, [x16, #0x44]
+            0x34000068, // cbz w8, scale
+            0x6b08013f, // cmp w9, w8
+            0x1a898109, // csel w9, w8, w9, hi
+            0x1b117d28, // scale: mul w8, w9, w17
             0x5280f011, // mov w17, #1920
             0x1ad10908, // udiv w8, w8, w17
             0x29002149, // orig: stp w9, w8, [x10]
@@ -76,10 +85,16 @@ static SIZE_SITES: &[(i64, &[u32], &str)] = &[
         0x5cdcc8,
         &[
             0xb9405611, // ldr w17, [x16, #0x54]
-            0x36200091, // tbz w17, #4, orig
+            0x36200151, // tbz w17, #4, orig
             0xb9404a11, // ldr w17, [x16, #0x48]
-            0x34000051, // cbz w17, orig
-            0xb3607e28, // bfi x8, x17, #32, #32   1920 x the output's height
+            0x34000111, // cbz w17, orig
+            0xb9404610, // ldr w16, [x16, #0x44]
+            0x34000050, // cbz w16, scale
+            0x2a1003e8, // mov w8, w16             ow (1280 or 1920)
+            0x1b117d10, // scale: mul w16, w8, w17
+            0x5280f011, // mov w17, #1920
+            0x1ad10a11, // udiv w17, w16, w17
+            0xb3607e28, // bfi x8, x17, #32, #32   ow x output height
             0xf8014028, // orig: stur x8, [x1, #0x14]
         ],
         "platform config slot 3: the arg's 1920x1080 in the screen's shape (bit 4)",
@@ -139,10 +154,17 @@ fn screen_shape(ctx: &mut StubCtx) -> Res<()> {
     }
     // Every frame main+0x1527ebc picks the resolution table's mode into [main+0x512e2e0], divides the entry by the framebuffer's size into the 3D views' render scale and sets
     // the display buffer's crop to the entry: the presented picture was cropped back to the top 1920x1080 of the 1920x1344 window. The two loads of the entry take the height of
-    // the screen's shape, the width x the output's height / 1920 in integers (1920 -> 1344 exactly; a float product truncated to 1343). Bit 7 of the sites
-    for (at, orig, cvt, back) in [
-        (0x1527f00i64, 0x2d400500u32, 0x1e380010u32, 0x1e220201u32), // ldp s0, s1, [x8]; fcvtzs w16, s0; scvtf s1, w16
-        (0x1527f2c, 0x2d400d02, 0x1e380050, 0x1e220203), // ldp s2, s3, [x8]; fcvtzs w16, s2; scvtf s3, w16
+    // the screen's shape, the width x the output's height / 1920 in integers (1920 -> 1344 exactly; a float product truncated to 1343). Bit 7 of the sites. s4.. and x16 / x17
+    // are free there
+    for (at, orig, fmin_w, cvt, back) in [
+        (
+            0x1527f00i64,
+            0x2d400500u32,
+            0x1e245800u32,
+            0x1e380010u32,
+            0x1e220201u32,
+        ), // ldp s0, s1, [x8]; fmin s0, s0, s4; fcvtzs w16, s0; scvtf s1, w16
+        (0x1527f2c, 0x2d400d02, 0x1e245842, 0x1e380050, 0x1e220203), // ldp s2, s3, [x8]; fmin s2, s2, s4; fcvtzs w16, s2; scvtf s3, w16
     ] {
         ctx.site(at, &word_hex(orig))?;
         let start = ctx.here();
@@ -151,10 +173,14 @@ fn screen_shape(ctx: &mut StubCtx) -> Res<()> {
         ctx.emit(w);
         for w in [
             0xb9405611u32, // ldr w17, [x16, #0x54]   sites
-            0x36380111,    // tbz w17, #7, back (+8)
-            0xb9404a11,    // ldr w17, [x16, #0x48]   the output's height (0 = 16:9)
-            0x340000d1,    // cbz w17, back (+6)
-            cvt,           // fcvtzs w16, <width>
+            0x36380191,    // tbz w17, #7, back (+12)
+            0xb9404a11,    // ldr w17, [x16, #0x48]   the 1920-wide output height (0 = 16:9)
+            0x34000151,    // cbz w17, back (+10)
+            0xb9404610,    // ldr w16, [x16, #0x44]   the output width cap (1280 in portrait)
+            0x34000070,    // cbz w16, scale (+3)
+            0x1e230204,    // ucvtf s4, w16
+            fmin_w,        // fmin <width>, <width>, s4
+            cvt,           // scale: fcvtzs w16, <width>
             0x1b117e10,    // mul w16, w16, w17
             0x5280f011,    // mov w17, #1920
             0x1ad10a10,    // udiv w16, w16, w17
@@ -168,14 +194,33 @@ fn screen_shape(ctx: &mut StubCtx) -> Res<()> {
         ctx.put(at, &[w], "resolution table entry of the frame (crop, render scale): the height of the screen's shape (bit 7)");
     }
     // The layouts' DrawInfo takes the framebuffer's size twice, 1920.0 x 1080.0 at +0x108 and 1920 x 1080 at +0x138, which nn::ui2d's scissors and captures map the screen with:
-    // both take the output's height. Each stub runs the site's original movk first. v16 is dead there, x16 / x17 free. Bit 8 of the sites
+    // both take the output's width and height (1280 x lh in portrait, else 1920 x oh). Each stub runs the site's original movk first. v16 is dead there, x16 / x17 free.
+    // Bit 8 of the sites
     for (at, orig, words) in [
         (
             0x31cee60i64,
             0xf2e890f8u32,
-            &[0x1e230230u32, 0x1e260211, 0xb3607e38][..],
-        ), // movk x24, #0x4487, lsl #48; ucvtf s16, w17; fmov w17, s16; bfi x24, x17, #32, #32
-        (0x31cee9c, 0xf2c08708, &[0xb3607e28][..]), // movk x8, #0x438, lsl #32; bfi x8, x17, #32, #32
+            &[
+                0xb9404611u32,
+                0x7114023f,
+                0x54000081,
+                0x52a89418,
+                0xb9405211,
+                0x14000004,
+                0xb9404a11,
+                0x1e230230,
+                0x1e260211,
+                0xb3607e38,
+            ][..],
+        ),
+        (
+            0x31cee9c,
+            0xf2c08708,
+            &[
+                0xb9404611, 0x7114023f, 0x54000081, 0x2a1103e8, 0xb9404e11, 0x14000002, 0xb9404a11,
+                0xb3607e28,
+            ][..],
+        ),
     ] {
         ctx.site(at, &word_hex(orig))?;
         let start = ctx.here();
@@ -286,57 +331,41 @@ fn screen_shape(ctx: &mut StubCtx) -> Res<()> {
     // below. Only a 16:9 projection is divided (|m5| / |m0| within 5 % of 16/9); another shape (a square render target) is left alone. Bit 6 of the sites. At the return s0..s4 are free
     ctx.site(0x265140, "c0035fd6")?;
     let start = ctx.here();
-    let mut w: Vec<u32> = vec![
-        asm::adrp(16, start, st)?,
-        0xb9404a11, // ldr w17, [x16, #0x48]   the output's height (0 = 16:9)
-        0,          // cbz w17, ret_end
-        0xb9405611, // ldr w17, [x16, #0x54]
-        0,          // tbz w17, #6, ret_end
-        0xbd401001, // ldr s1, [x0, #0x10]     m0
-        0x1e20c021, // fabs s1, s1
-        0xbd402402, // ldr s2, [x0, #0x24]     m5
-        0x1e20c042, // fabs s2, s2
-        0x5291c731, // mov w17, #0x8e39
-        0x72a7fc71, // movk w17, #0x3fe3, lsl #16   16/9
-        0x1e270223, // fmov s3, w17
-        0x1e230823, // fmul s3, s1, s3
-        0x7ea3d443, // fabd s3, s2, s3
-        0x529999b1, // mov w17, #0xcccd
-        0x72a7a991, // movk w17, #0x3d4c, lsl #16   0.05
-        0x1e270224, // fmov s4, w17
-        0x1e240824, // fmul s4, s1, s4
-        0x1e242060, // fcmp s3, s4
-        0,          // b.gt ret_end            not 16:9: as it is
-        0x5291c731, // mov w17, #0x8e39
-        0x72a7fc71, // movk w17, #0x3fe3, lsl #16   s3 = 16/9
-        0x1e270223, // fmov s3, w17
-        0xbd405a00, // ldr s0, [x16, #0x58]    r = 1920 / oh
-        0x1e232000, // fcmp s0, s3
-        0,          // b.gt wide_path
-        0xbd408600, // ldr s0, [x16, #0x84]    taller: anc[1] = lh / 720
-    ];
+    let w = asm::adrp(16, ctx.here(), st)?;
+    ctx.emit(w);
+    for w in [
+        0xb9404a11u32, // ldr w17, [x16, #0x48]   the output's height (0 = 16:9)
+        0x34000511,    // cbz w17, ret (+41)
+        0xb9405611,    // ldr w17, [x16, #0x54]
+        0x363004d1,    // tbz w17, #6, ret (+39)
+        0xbd401001,    // ldr s1, [x0, #0x10]
+        0x1e20c021,    // fabs s1, s1
+        0xbd402402,    // ldr s2, [x0, #0x24]
+        0x1e20c042,    // fabs s2, s2
+        0x5291c731,    // mov w17, #0x8e39
+        0x72a7fc71,    // movk w17, #0x3fe3, lsl #16
+        0x1e270223,    // fmov s3, w17
+        0x1e230823,    // fmul s3, s1, s3
+        0x7ea3d443,    // fabd s3, s2, s3
+        0x529999b1,    // mov w17, #0xcccd
+        0x72a7a991,    // movk w17, #0x3d4c, lsl #16
+        0x1e270224,    // fmov s4, w17
+        0x1e240824,    // fmul s4, s1, s4
+        0x1e242060,    // fcmp s3, s4
+        0x540002ec,    // b.gt ret (+23)   not 16:9: as it is
+        0xbd408600,    // ldr s0, [x16, #0x84]
+    ] {
+        ctx.emit(w);
+    }
     for i in [1u32, 4, 5, 6, 7, 9, 13] {
         let o = (0x10 + 4 * i) / 4;
-        w.extend([0xbd400001 | (o << 10), 0x1e201821, 0xbd000001 | (o << 10)]);
+        ctx.emit(0xbd400001 | (o << 10)); // ldr s1, [x0, #0x10 + 4 i]
+        ctx.emit(0x1e201821); // fdiv s1, s1, s0
+        ctx.emit(0xbd000001 | (o << 10)); // str s1, [x0, #0x10 + 4 i]
     }
-    w.push(0xd65f03c0); // ret
-    let wide_idx = w.len() as u32;
-    w.push(0x1e201860); // wide: fdiv s0, s3, s0   (16/9) / r
-    for i in [0u32, 1, 2, 3, 4, 8, 12] {
-        let o = (0x10 + 4 * i) / 4;
-        w.extend([0xbd400001 | (o << 10), 0x1e200821, 0xbd000001 | (o << 10)]);
-    }
-    let ret_idx = w.len() as u32;
-    w.push(0xd65f03c0); // ret_end: ret
-    w[2] = 0x34000011 | (((ret_idx - 2) & 0x7ffff) << 5); // cbz w17, ret_end
-    w[4] = 0x36300011 | (((ret_idx - 4) & 0x3fff) << 5); // tbz w17, #6, ret_end
-    w[19] = 0x5400000c | (((ret_idx - 19) & 0x7ffff) << 5); // b.gt ret_end
-    w[25] = 0x5400000c | (((wide_idx - 25) & 0x7ffff) << 5); // b.gt wide_path
-    for insn in w {
-        ctx.emit(insn);
-    }
+    ctx.emit(0xd65f03c0); // ret
     let w = b(0x265140, start)?;
-    ctx.put(0x265140, &[w], "nn::ui2d::DrawInfo::SetProjectionMtx: y row divided on taller screens, x row scaled on wider screens (bit 6)");
-    ctx.add_capability("HEIGHT_WIDE_ASPECT");
+    ctx.put(0x265140, &[w], "nn::ui2d::DrawInfo::SetProjectionMtx: the y row divided by the vertical stretch, layouts in their own shape (bit 6)");
+    ctx.add_capability("SCREEN_ASPECT");
     Ok(())
 }

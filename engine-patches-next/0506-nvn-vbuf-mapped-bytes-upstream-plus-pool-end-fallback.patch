@@ -1,0 +1,274 @@
+# RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
+# Re-cut note: RECUT: bind_vbufs / pull_layout_fill: upstream's per-draw proof kept; our pool-end fallback (vbuf_fallback_bytes, vbuf_skip_note, vbuf_path_note) re-added on the new g_bind_vbuf_cache / want code
+#
+# --- header of the shipped patch (engine-patches/0506-nvn-vbuf-mapped-bytes-upstream-plus-pool-end-fallback.patch), unchanged ---
+# nvn/vertex: upstream's "bind the mapped bytes a draw reads" (nxnative c96c45e9 + 79555b67), plus iBuilder's safety net: a stream whose read range cannot be proven is bound up
+# to its pool's end instead of having its draw skipped
+#
+# Replaces the first engine-patches/0506 (nvn-vbuf-clamp-to-pool-end). That one ran South Park on the owner's iPhone 15 Pro, and was the base of 0507-0509.
+# Upstream:  https://github.com/seedds/nxnative commits c96c45e9b010d90675903001068a43365ada51ab "nvn/vertex: bind the mapped bytes a draw reads" and
+#            79555b67629b285bb2aecfc00b9938d28662dd78 "nvn/vertex: bind the mapped bytes of indexed draws" (2026-11-21, seedds; MIT, Copyright (c) 2026 seedds and
+#            contributors, the attribution kept as the licence asks). Taken: their dm/gfx/nvn and dm/gfx/tests parts, which apply to our tree unchanged.
+#            Not taken: the README / docs lines of 79555b67, and the commit between them (e74c3fa7, PR #843: the South Park game table, Snowdrop cache decoding, allocator
+#            patches) — it changes the shader chain and is not about vertex streams.
+# WHY: Snowdrop (South Park: The Fractured But Whole, 01008F2005154000) binds vertex buffers from offsets inside a buffer with the whole buffer's size. The declared range runs past
+#   the pool's end, the host's full-range lookup failed, and the draws were skipped: blank character preview, missing loading indicator, the title flickering, frames with no draw.
+# WHAT IT CHANGES (dm/gfx/nvn/nvn_mtl.m, nvn_feedback.inc, nvn_geometry.inc, nvn_tess.inc, hle_nvn.c; tests):
+#   * Upstream:
+#     - bind_vbufs and pull_layout_fill take the draw (dw / di). When the full lookup fails, vbuf_draw_bytes proves the bytes this draw reads: its vertex and instance ranges, or
+#       the min / max of a direct indexed draw's CPU-readable indices plus base vertex (vbuf_index_last). Not when the indices have pending writes or the pools are sparse.
+#     - Those bytes are bound (not cached) and also bound format conversion (g_vbuf_prefix_mask / g_vbuf_prefix_bytes).
+#     - The cache key includes the size.
+#     - Unknown or out-of-pool ranges are rejected.
+#   * Ours (the fallback): vbuf_fallback_bytes. When the proof gives no range (indirect or multi-draws, pending index writes, a negative effective index, sparse pools, a format of
+#     unknown size, an unaligned stream) and the stream's START lies in a pool, the stream is bound up to that pool's end; format conversion is bounded the same way.
+#     A range PROVEN to reach past the pool stays skipped, as upstream: a fetch past the buffer would fault.
+#   * DM_NVN_VBUF_CLAMP:
+#     - 1 (default): the fallback;
+#     - 0: no fallback, upstream exactly;
+#     - 2: also bind up to the pool's end when the proof says the draw reads past it (the first 0506's behaviour).
+#   * Logged, counted, at 1, 2, 4, 8, ...:
+#     - "vertex stream S at A: bound the bytes the draw reads (upstream): N of M declared bytes (K so far)";
+#     - "... bound up to the pool's end (fallback): ...".
+#     Skipped draws: vbuf_skip_note replaces RED_ONCE 158 at its three call sites. It keeps the "is in no memory pool; draw skipped" wording, and adds the size, whether the start
+#     is in a pool, the nearest pools and a running count. mtl_vbuf_skips feeds the slow-frame row @vbuf_skips (hle_nvn.c, weak reference).
+# DEFAULT: the fallback on.
+# Shader chain: not touched (b24b25240cad; dmsh_chain.h unchanged).
+# Tests (M1 Pro):
+#   - t_vbuf: upstream's, 143 checks, 0 failed in both runs. check_t_vbuf now runs it with DM_NVN_VBUF_CLAMP=0: its expectations are upstream's. With the fallback, its 4 unproven
+#     cases (indirect draw, negative index, pending index copy, twice) are bound instead of skipped, as intended.
+#   - t_pull: upstream's call-site change, 434/0.
+#   - t_vbuf_clamp: rewritten for the fallback, 11/0 in modes 1, 0 and 2 (make check_t_vbuf_clamp).
+#   NOT run on a device in this form; no host dylib built.
+# 0507, 0508 and 0509 do not apply to this patch without fuzz: rebased copies (context only, same behaviour) are target/agent-work/southpark/rebased-050[789]-*.patch.
+# Checked: base + this + the three rebased, --fuzz=0, gives the tested tree byte for byte; paches/0007 -> 0008 still apply on top; dmsh_chain.py prints b24b25240cad.
+
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+index f979e0b..6d89a34 100644
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -3895,6 +3895,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+             trow(f, "@call_ms", (t0 - g_t0_ns) / 1e6);
+         }
+         trow(f, "@passes", (double)(ps - prev_pass)); trow(f, "@draws", (double)(dr - prev_draw));
++        { extern uint64_t mtl_vbuf_skips(void) __attribute__((weak_import)); static uint64_t pvs; uint64_t vs = mtl_vbuf_skips ? mtl_vbuf_skips() : 0; trow(f, "@vbuf_skips", (double)(vs - pvs)); pvs = vs; }   // draws skipped for a vertex stream in no pool (nvn_mtl.m vbuf_skip_note)
+         static uint64_t pl, pst, pf, pudc; uint64_t l, st, fu; mtl_bw(&l, &st, &fu);
+         trow(f, "@rt_load_mb", (l - pl) / 1048576.0); trow(f, "@rt_store_mb", (st - pst) / 1048576.0); trow(f, "@pass_full_rw", (double)(fu - pf));
+         uint64_t udc = mtl_udc_saved_bytes(); trow(f, "@unwritten_dc_mb", (udc - pudc) / 1048576.0);
+diff --git a/dm/gfx/nvn/nvn_feedback.inc b/dm/gfx/nvn/nvn_feedback.inc
+index 7d86613..194e8f3 100644
+--- a/dm/gfx/nvn/nvn_feedback.inc
++++ b/dm/gfx/nvn/nvn_feedback.inc
+@@ -195,7 +195,7 @@ static void tf_draw(NvProg *pr,const p_draw *dw,const p_draw_idx *di) {
+         g_tf_enc=enc_r_begin(rd);g_tf_npass++;
+     }
+     id<MTL4RenderCommandEncoder> en=g_tf_enc;enc_r_pso(en,ps);
+-    {int bad=bind_vbufs(en,&vs->rf,dw,NULL);if(bad>=0){RED_ONCE(158,"vertex stream %d's buffer %#llx is in no memory pool; draw skipped",bad,(unsigned long long)S.vbuf[bad].address);tf_pass_end();return;}}
++    {int bad=bind_vbufs(en,&vs->rf,dw,NULL);if(bad>=0){vbuf_skip_note(bad,S.vbuf[bad].address,S.vbuf[bad].size);tf_pass_end();return;}}
+     vconv_bind(en,vs,1,dw,NULL);
+     args_dirty_all();encode_args(en,vs,0,1);enc_r_vbuf(en,14,job);
+     for(int b=0;b<4;b++)if(vs->tf_stride[b])enc_r_vbuf(en,TF_SLOT+b,dst[b]);
+diff --git a/dm/gfx/nvn/nvn_geometry.inc b/dm/gfx/nvn/nvn_geometry.inc
+index b86f82b..39a8fce 100644
+--- a/dm/gfx/nvn/nvn_geometry.inc
++++ b/dm/gfx/nvn/nvn_geometry.inc
+@@ -142,7 +142,7 @@ static __attribute__((noinline, cold)) void vertex_dump(__unsafe_unretained NvSh
+     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+     MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
+     id<MTL4RenderCommandEncoder> en = enc_r_begin(rd); enc_r_pso(en, ps);
+-    { int bad = bind_vbufs(en, &vs->rf, &range, NULL); if (bad >= 0) { RED_ONCE(158, "vertex stream %d's buffer %#llx is in no memory pool; draw skipped", bad, (unsigned long long)S.vbuf[bad].address); enc_r_end(en); return; } }
++    { int bad = bind_vbufs(en, &vs->rf, &range, NULL); if (bad >= 0) { vbuf_skip_note(bad, S.vbuf[bad].address, S.vbuf[bad].size); enc_r_end(en); return; } }
+     vconv_bind(en, vs, 1, &range, NULL); args_dirty_all(); encode_args(en, vs, 0, 1); enc_r_vbuf(en, 13, gpu);
+     enc_r_draw_instanced(en, MTLPrimitiveTypePoint, lo, span, 1, (uint32_t)info[3]); enc_r_end(en);
+     mdi_wait();
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 90f8d15..a322c74 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -2458,6 +2458,54 @@ static int mtl_gpu_addr_len_why(uint64_t addr, uint64_t len, void **buf, uint64_
+     return mtl_lookup_why(addr, len, why, buf, off, gpu, blen);
+ }
+ 
++// Vertex streams, iBuilder's safety net beside upstream's proof (bind_vbufs, pull_layout_fill; engine-patches/0506). NVN binds a vertex buffer as an address and a size, and the
++// GPU fetches only the vertices a draw reads. Snowdrop (South Park: The Fractured But Whole, 01008F2005154000) binds from offsets inside a buffer with the whole buffer's size, so the
++// declared range runs past the pool's end. When the full-range lookup fails, upstream (nxnative c96c45e9, 79555b67) proves the bytes this draw reads: from its vertex and instance
++// ranges, or from the CPU-readable indices of a direct indexed draw. It binds those bytes, and skips the draw when they are unknown or reach past the pool.
++// The fallback is ours: when the proof cannot place the read range (an indirect or multi-draw, indices the GPU writes in this submission, sparse pools, a format of unknown size)
++// and the stream's START lies in a pool, the stream is bound up to that pool's end, as iBuilder's first 0506 did. That build ran South Park on an iPhone 15 Pro, with hundreds of
++// such bindings and no frame without draws.
++// A proven range past the pool's end stays skipped, as upstream (a fetch past the buffer would fault).
++// DM_NVN_VBUF_CLAMP=0: no fallback, upstream exactly. 1 (default): the fallback. 2: also bind up to the pool's end when the proof says the draw reads past it (the first 0506).
++// Which path served is counted and logged at 1, 2, 4, 8, ...; skipped draws are counted, logged the same way with the address's neighbourhood, and appear in the slow-frame row
++// @vbuf_skips (mtl_vbuf_skips)
++static uint64_t g_vbuf_upstream, g_vbuf_clamped, g_vbuf_skips;
++uint64_t mtl_vbuf_skips(void) { return __atomic_load_n(&g_vbuf_skips, __ATOMIC_RELAXED); }
++static int vbuf_clamp_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_VBUF_CLAMP"); v = e && *e ? atoi(e) : 1; if (v < 0 || v > 2) v = 1; } return v; }
++static uint64_t pool_tail(uint64_t addr) {   // caller holds g_mu: the bytes from addr to the end of the pool holding it, 0 when no pool does
++    int b = big_of(addr); if (b >= 0) return g_big[b].hi - addr;
++    int i = pool_held(addr, 1); return i >= 0 ? g_pools[i].hi - addr : 0;
++}
++static void pool_near(uint64_t addr, uint64_t *below_end, uint64_t *above_lo) {   // caller holds g_mu: the nearest pool end at or below addr and pool start above it (0 / ~0 when none)
++    *below_end = 0; *above_lo = ~0ull;
++    for (int i = 0; i < g_npool; i++) { if (g_pools[i].hi <= addr && g_pools[i].hi > *below_end) *below_end = g_pools[i].hi; if (g_pools[i].lo > addr && g_pools[i].lo < *above_lo) *above_lo = g_pools[i].lo; }
++    for (int i = 0; i < g_nbig; i++) { if (g_big[i].hi <= addr && g_big[i].hi > *below_end) *below_end = g_big[i].hi; if (g_big[i].lo > addr && g_big[i].lo < *above_lo) *above_lo = g_big[i].lo; }
++}
++static void vbuf_path_note(int fallback, int s, uint64_t addr, uint64_t size, uint64_t bytes) {
++    uint64_t n = fallback ? ++g_vbuf_clamped : ++g_vbuf_upstream;
++    if (n & (n - 1)) return;
++    if (fallback) MLOG("vertex stream %d at %#llx: bound up to the pool's end (fallback): %llu of %llu declared bytes, the draw's read range unproven (%llu so far; DM_NVN_VBUF_CLAMP=0 skips such draws as upstream)",
++                       s, (unsigned long long)addr, (unsigned long long)bytes, (unsigned long long)size, (unsigned long long)n);
++    else MLOG("vertex stream %d at %#llx: bound the bytes the draw reads (upstream): %llu of %llu declared bytes (%llu so far)", s, (unsigned long long)addr, (unsigned long long)bytes, (unsigned long long)size, (unsigned long long)n);
++}
++// The safety net for a stream whose full-range lookup failed: proven = the bytes upstream's proof gave (0: unknown). Returns the bytes to bind up to the pool's end, 0 for none
++static uint64_t vbuf_fallback_bytes(uint64_t addr, uint64_t size, uint64_t proven) {
++    int mode = vbuf_clamp_mode();
++    if (!mode || (proven && mode < 2)) return 0;   // a proven range the pool cannot hold stays skipped (mode 2: bound anyway)
++    pthread_mutex_lock(&g_mu); uint64_t room = pool_tail(addr); pthread_mutex_unlock(&g_mu);
++    return room && room < size ? room : 0;
++}
++static void vbuf_skip_note(int s, uint64_t addr, uint64_t size) {   // a draw skipped for vertex stream s (the callers' former RED_ONCE 158)
++    uint64_t n = __atomic_add_fetch(&g_vbuf_skips, 1, __ATOMIC_RELAXED);
++    if (n & (n - 1)) return;
++    uint64_t room, be, al; pthread_mutex_lock(&g_mu); room = pool_tail(addr); pool_near(addr, &be, &al); pthread_mutex_unlock(&g_mu);
++    char near[160] = "";
++    if (!room) snprintf(near, sizeof near, "; the nearest pool below ends %s%#llx bytes before it, the nearest above starts %s%#llx bytes after it",
++                        be ? "" : "(none) ", (unsigned long long)(be ? addr - be : 0), al != ~0ull ? "" : "(none) ", (unsigned long long)(al != ~0ull ? al - addr : 0));
++    MLOG("[RED] vertex stream %d's buffer %#llx (%llu bytes) %s; draw skipped (%llu draws skipped so far%s)", s, (unsigned long long)addr, (unsigned long long)size,
++         room ? "runs past its memory pool's end" : "is in no memory pool", (unsigned long long)n, near);
++}
++
+ // ---------- Submission ----------
+ // For visibility (kind 3), vis holds the slot list, or v = 1 marks a single buffer in vis and slot index in type. seg records the segment at encoding (sub_cut).
+ typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; void *vis; uint32_t seg; uint64_t copy_end; } post_op;
+@@ -13738,9 +13786,18 @@ static int bind_vbufs_(__unsafe_unretained id<MTL4RenderCommandEncoder> en, cons
+                     g_vbuf_prefix_bytes[s] = bytes;
+                     PD("v %llu stream %d at %#llx: mapped %llu of %llu declared bytes for this draw", g_stat_pass, s,
+                        (unsigned long long)addr, (unsigned long long)bytes, (unsigned long long)size);
++                    vbuf_path_note(0, s, addr, size, bytes);
+                     enc_r_vbuf_vb_s(en, VB_SLOT(s), gpu, S.stream[s].stride);   // this lookup only proved the current draw's range
+                     continue;
+                 }
++                uint64_t room = used >> s & 1 ? vbuf_fallback_bytes(addr, size, bytes) : 0;   // iBuilder's safety net (engine-patches/0506): the range unproven, the start in a pool
++                if (room && mtl_gpu_addr(addr, room, &mb, &mo, &gpu)) {
++                    g_vbuf_prefix_mask |= 1u << s; g_vbuf_prefix_bytes[s] = room;   // format conversion reads no further either
++                    PD("v %llu stream %d at %#llx: bound %llu of %llu declared bytes up to the pool's end (fallback)", g_stat_pass, s, (unsigned long long)addr, (unsigned long long)room, (unsigned long long)size);
++                    vbuf_path_note(1, s, addr, size, room);
++                    enc_r_vbuf_vb_s(en, VB_SLOT(s), gpu, S.stream[s].stride);   // not cached: the next draw proves its own range
++                    continue;
++                }
+                 if (bad < 0 && used >> s & 1) bad = s;   // a stale stream no input reads is no matter
+                 continue;
+             }
+@@ -13788,7 +13845,11 @@ static void pull_layout_fill(pull_layout *Lp, const nvn_refl *rf, const p_draw *
+                     const pc_ent *c = pc_get(addr, size); if (c && c->buf == (__bridge id<MTLBuffer>)mb) { m->pc = *c; vbp_insert(gen, c); } else m->pc.hi = 0; }
+             } else {
+                 uint64_t bytes = !(addr & 3) ? vbuf_draw_bytes(st, rf, dw, di) : 0;
+-                if (!bytes || bytes >= size || !mtl_gpu_addr(addr, (bytes + 3) & ~3ull, &mb, &mo, &gpu)) { bad_mask |= 1u << st; continue; }   // the pulling shader loads whole words
++                if (!bytes || bytes >= size || !mtl_gpu_addr(addr, (bytes + 3) & ~3ull, &mb, &mo, &gpu)) {   // the pulling shader loads whole words
++                    uint64_t room = vbuf_fallback_bytes(addr, size, bytes);   // engine-patches/0506: up to the pool's end (a pool ends on a page: whole words)
++                    if (!room || !mtl_gpu_addr(addr, room, &mb, &mo, &gpu)) { bad_mask |= 1u << st; continue; }
++                    vbuf_path_note(1, st, addr, size, room);
++                } else vbuf_path_note(0, st, addr, size, bytes);
+             }
+         }
+         uint32_t l = (uint32_t)(gpu & 3);
+@@ -26621,7 +26682,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+     else if (!g_mtk.on) {
+         int bad = bind_vbufs_(en, vertex, g_geo_vrange ? g_geo_vrange : dw, g_geo_vrange ? NULL : di, vbuf_bias);
+         if (bad >= 0) {
+-            RED_ONCE(158, "vertex stream %d's buffer %#llx is in no memory pool; draw skipped", bad, (unsigned long long)S.vbuf[bad].address);
++            vbuf_skip_note(bad, S.vbuf[bad].address, S.vbuf[bad].size);
+             PD("Z %llu draw skipped: stream %d range %#llx+%llu has no mapped vertex binding", g_stat_pass, bad,
+                (unsigned long long)S.vbuf[bad].address, (unsigned long long)S.vbuf[bad].size);
+             return;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 1f3367e..75f7105 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -350,6 +350,11 @@ t_file_wire: t_file_wire.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_file_wire.m $(MTL_T_SRC) $(FW)
+ t_gpu_only_addr: t_gpu_only_addr.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_gpu_only_addr.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
++t_vbuf_clamp: t_vbuf_clamp.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_vbuf_clamp.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_vbuf_clamp
++check_t_vbuf_clamp: t_vbuf_clamp
++	./t_vbuf_clamp && DM_NVN_VBUF_CLAMP=0 ./t_vbuf_clamp && DM_NVN_VBUF_CLAMP=2 ./t_vbuf_clamp
+ t_pool_chunks: t_pool_chunks.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_pool_chunks.m $(MTL_T_SRC) $(FW)
+ t_pool_retire: t_pool_retire.m $(MTL_T_DEP)
+@@ -518,9 +523,9 @@ check_t_args_gen: RUN_ENV = MTL_DEBUG_LAYER=1
+ t_vbuf: t_vbuf.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_vbuf.m $(MTL_T_SRC) $(FW)
+ .PHONY: check_t_vbuf
+-check_t_vbuf: t_vbuf
+-	MTL_DEBUG_LAYER=1 ./t_vbuf
+-	DM_NVN_VBUF_CACHE=0 MTL_DEBUG_LAYER=1 ./t_vbuf
++check_t_vbuf: t_vbuf   # upstream's expectations: no fallback (DM_NVN_VBUF_CLAMP=0); the fallback has t_vbuf_clamp (engine-patches/0506)
++	DM_NVN_VBUF_CLAMP=0 MTL_DEBUG_LAYER=1 ./t_vbuf
++	DM_NVN_VBUF_CLAMP=0 DM_NVN_VBUF_CACHE=0 MTL_DEBUG_LAYER=1 ./t_vbuf
+ t_geometry: t_geometry.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_geometry.m $(MTL_T_SRC) $(FW)
+ check_t_geometry: RUN_ENV = MTL_DEBUG_LAYER=1
+diff --git a/dm/gfx/tests/t_vbuf_clamp.m b/dm/gfx/tests/t_vbuf_clamp.m
+new file mode 100644
+index 0000000..13abfdd
+--- /dev/null
++++ b/dm/gfx/tests/t_vbuf_clamp.m
+@@ -0,0 +1,56 @@
++// The vertex-stream safety net beside upstream's proof (nvn_mtl.m vbuf_fallback_bytes, engine-patches/0506). When the full-range lookup fails, a draw whose read range upstream proves
++// binds those bytes; one whose range is unproven (an indirect draw here) and whose stream starts in a pool is bound up to the pool's end (DM_NVN_VBUF_CLAMP=1, the default); one
++// proven to read past the pool stays skipped (bound anyway with DM_NVN_VBUF_CLAMP=2); a stream in no pool is skipped in every mode; DM_NVN_VBUF_CLAMP=0 is upstream exactly. Both
++// paths and the skips are counted. The check target runs modes 1, 0 and 2. Ordinary and chunked (large) pools. Draft for South Park: The Fractured But Whole (01008F2005154000)
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
++int main(void) { @autoreleasepool {
++    mtl_init();
++    const int mode = vbuf_clamp_mode();
++    const size_t n = 4u << 20;
++    uint8_t *mem = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (mem == MAP_FAILED) abort();
++    uint64_t base = (uint64_t)(uintptr_t)mem; mtl_pool_add(mem, n);
++    nvn_refl rf; memset(&rf, 0, sizeof rf); rf.nv = 1; rf.v[0].nvn = 0;
++    S.nattr = 1; S.attr[0] = (va_st){.fmt = 0x0a, .stream = 0}; S.stream[0].stride = 4;
++    uint64_t tail = base + n - 16;   // 16 bytes to the pool's end, bound with 4096
++    S.vbuf[0] = (NVNbufferRange){tail, 4096};
++    uint64_t up0 = g_vbuf_upstream, fb0 = g_vbuf_clamped;
++    p_draw one = {.prim = 4, .first = 0, .count = 1, .instances = 1};
++    CHECK("a proven range binds (upstream)", bind_vbufs(nil, &rf, &one, NULL) == -1 && g_vbuf_prefix_mask == 1 && g_vbuf_prefix_bytes[0] == 4 && g_vbuf_upstream == up0 + 1);
++    p_draw_idx ind = {.prim = 4, .itype = 1, .count = 3, .instances = 1, .ibuf = base, .ind = base + 64};   // indirect: the range cannot be proven
++    int r = bind_vbufs(nil, &rf, NULL, &ind);
++    if (mode) CHECK("unproven range, start in a pool: bound up to the pool's end (fallback)", r == -1 && g_vbuf_prefix_mask == 1 && g_vbuf_prefix_bytes[0] == 16 && g_vbuf_clamped == fb0 + 1);
++    else CHECK("DM_NVN_VBUF_CLAMP=0: unproven range skipped (upstream)", r == 0 && g_vbuf_prefix_mask == 0 && g_vbuf_clamped == fb0);
++    pull_layout L; pull_layout_fill(&L, &rf, NULL, &ind);
++    CHECK(mode ? "pulling binds the same fallback" : "pulling skips it too", mode ? L.s[0].base != 0 : L.s[0].base == 0);
++    p_draw five = {.prim = 4, .first = 0, .count = 5, .instances = 1};   // proven: 20 bytes, the pool holds 16
++    r = bind_vbufs(nil, &rf, &five, NULL);
++    if (mode == 2) CHECK("DM_NVN_VBUF_CLAMP=2: a proven overrun is bound up to the end", r == -1 && g_vbuf_prefix_bytes[0] == 16);
++    else CHECK("a proven read past the pool stays skipped", r == 0);
++    S.vbuf[0] = (NVNbufferRange){base + n + (1u << 20), 4096};   // in no pool
++    CHECK("a stream in no pool is skipped in every mode", bind_vbufs(nil, &rf, NULL, &ind) == 0);
++    uint64_t s0 = mtl_vbuf_skips(); vbuf_skip_note(0, base + n + 16, 4096); vbuf_skip_note(0, tail, 4096);
++    CHECK("skipped draws are counted", mtl_vbuf_skips() == s0 + 2);
++    pthread_mutex_lock(&g_mu); uint64_t room = pool_tail(tail), none = pool_tail(base + n + 16), be, al; pool_near(base + n + 16, &be, &al); pthread_mutex_unlock(&g_mu);
++    CHECK("pool_tail: the bytes to the pool's end", room == 16 && none == 0);
++    CHECK("pool_near: the pool below ends at its end", be == base + n);
++    // a large pool (in chunks): the same fallback at its end
++    const size_t nb = (size_t)BIG_MIN + (32u << 20);
++    uint8_t *big = mmap(NULL, nb, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (big == MAP_FAILED) abort();
++    uint64_t bb = (uint64_t)(uintptr_t)big; mtl_pool_add(big, nb);
++    CHECK("the large pool is in chunks", big_of(bb) >= 0);
++    S.vbuf[0] = (NVNbufferRange){bb + nb - 4096, 1u << 20};
++    r = bind_vbufs(nil, &rf, NULL, &ind);
++    CHECK(mode ? "large pool: unproven range bound up to its end" : "large pool: unproven range skipped", mode ? r == -1 && g_vbuf_prefix_bytes[0] == 4096 : r == 0);
++    mtl_pool_del(big); mtl_pool_del(mem);
++    S.vbuf[0] = (NVNbufferRange){tail, 4096};
++    CHECK("a removed pool's stream is skipped", bind_vbufs(nil, &rf, NULL, &ind) == 0);
++    printf("t_vbuf_clamp (DM_NVN_VBUF_CLAMP %d): %d checks, %d failed\n", mode, checks, failed);
++    return failed != 0;
++} }

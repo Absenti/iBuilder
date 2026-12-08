@@ -1,4 +1,6 @@
-//! dmsh_entry.fs_uint / typed_ops / fs_dual: the typed-output and dual-source entry points of a pixel shader.
+//! dmsh_entry.fs_uint / typed_ops: the typed-output entry point of a pixel shader, which holds dual-source blending too (nxnative 34a7b06, c25a8670: the per-game dual_want.tsv and main0_d are gone),
+//! and, since nxnative 2b67b381, depth-output gating (DMSH_TYPED_DEPTH_FC, `dm_wd`: false leaves `[[depth(...)]]` out, so a classic MTLDevice pipeline can draw a depth-writing shader into a
+//! pass with no depth attachment; nvn_mtl.m typed_fn).
 use crate::blend::out_struct;
 use crate::finish::{abi, texts, unit};
 use crate::side;
@@ -60,8 +62,16 @@ fn colour_type(ty: &str) -> Option<(&'static str, &str)> {
     matches!(rest, "" | "2" | "3" | "4").then_some((k, rest))
 }
 
+/// `re.fullmatch(r'\[\[depth\((?:any|greater|less)\)\]\]', at)`
+fn depth_attr(at: &str) -> bool {
+    matches!(
+        at,
+        "[[depth(any)]]" | "[[depth(greater)]]" | "[[depth(less)]]"
+    )
+}
+
 /// dmsh_entry.fs_uint: the typed-output entry point main0_u (with the helpers it uses), to append to the source with its body shared; None when main0 is not of a
-/// shape `side::entry` knows, does not return main0_out, or has no colour output
+/// shape `side::entry` knows, does not return main0_out, or has neither colour nor depth output (nxnative 2b67b381: a shader writing only depth gets one too)
 pub fn fs_uint(src: &str) -> Option<String> {
     let st = out_struct(src);
     let e = side::entry(src, "main0").ok().flatten();
@@ -72,29 +82,59 @@ pub fn fs_uint(src: &str) -> Option<String> {
         return None;
     }
     let mem = out_members(st);
-    // member -> (scalar type, width suffix, colour), as the Python's dict (a later member of the same name takes the earlier one's place)
+    // colour member -> (scalar type, width suffix, colour), as the Python's dict (a later member of the same name takes the earlier one's place); depth member -> attribute
+    // (nxnative 2b67b381: `elif re.fullmatch(r'\[\[depth\((?:any|greater|less)\)\]\]', at or ''): depth[nm] = at`)
     let mut col: Vec<(&str, (&str, &str, u32))> = Vec::new();
+    let mut depth: Vec<(&str, &str)> = Vec::new();
     for (ty, nm, at) in &mem {
         if let (Some(c), Some((k, w))) = (plain_color(at), colour_type(ty)) {
             match col.iter_mut().find(|(n, _)| n == nm) {
                 Some(slot) => slot.1 = (k, w, c),
                 None => col.push((nm, (k, w, c))),
             }
+        } else if depth_attr(at) {
+            match depth.iter_mut().find(|(n, _)| n == nm) {
+                Some(slot) => slot.1 = at,
+                None => depth.push((nm, at)),
+            }
         }
     }
-    if col.is_empty() {
+    if col.is_empty() && depth.is_empty() {
         return None;
     }
     let col_of = |nm: &str| col.iter().find(|(n, _)| *n == nm).map(|(_, v)| *v);
-    let mut ns: Vec<u32> = col.iter().map(|(_, (_, _, n))| *n).collect();
-    ns.sort_unstable();
-    ns.dedup();
+    let depth_of = |nm: &str| depth.iter().find(|(n, _)| *n == nm).map(|(_, a)| *a);
+    // by_n = {n: (nm, k0, w)}: the last member of a colour (in col's order) wins
+    let mut by_n: std::collections::BTreeMap<u32, &str> = std::collections::BTreeMap::new();
+    for (_, (_, w, n)) in &col {
+        by_n.insert(*n, w);
+    }
+    // dual-source blending (nxnative 34a7b06, c25a8670): Maxwell feeds output 1 as target 0's second blend source; Metal reads [[color(0), index(1)]] of the same type as
+    // colour 0 with no colour >= 1 present
+    let dual = matches!((by_n.get(&0), by_n.get(&1)), (Some(a), Some(b)) if a == b)
+        && mem
+            .iter()
+            .all(|(_, nm, at)| !color_1_to_7(at) || col_of(nm).is_some());
+    let ns: Vec<u32> = by_n.keys().copied().collect();
     let mut consts = String::new();
+    if dual {
+        consts.push_str(&format!(
+            "constant bool dm_du [[function_constant({})]];\n",
+            abi::TYPED_DUAL_FC
+        ));
+    }
+    if !depth.is_empty() {
+        consts.push_str(&format!(
+            "constant bool dm_wd [[function_constant({})]];\n",
+            abi::TYPED_DEPTH_FC
+        ));
+    }
     for n in &ns {
         consts.push_str(&format!(
-            "constant bool dm_ui{n} [[function_constant({})]];\nconstant bool dm_si{n} [[function_constant({})]];\nconstant bool dm_uf{n} = !dm_ui{n} && !dm_si{n};\n",
+            "constant bool dm_ui{n} [[function_constant({})]];\nconstant bool dm_si{n} [[function_constant({})]];\nconstant bool dm_uf{n} = !dm_ui{n} && !dm_si{n}{};\n",
             abi::UINT_FC + i64::from(*n),
-            abi::SINT_FC + i64::from(*n)
+            abi::SINT_FC + i64::from(*n),
+            if dual && *n >= 1 { " && !dm_du" } else { "" }
         ));
     }
     const KINDS: [(&str, &str, &str); 3] = [
@@ -104,6 +144,15 @@ pub fn fs_uint(src: &str) -> Option<String> {
     ];
     let mut members = String::new();
     for (ty, nm, at) in &mem {
+        // a depth member keeps its attribute, gated by dm_wd: `f'    {ty} {nm} {at[:-2]}, function_constant(dm_wd)]];\n'`. `at` is the member's OWN attribute (a struct that names
+        // a depth member twice, or a colour member like a depth one, has the name in `depth` for every member of that name: the Python writes each with its own, '' when it has none)
+        if depth_of(nm).is_some() {
+            members.push_str(&format!(
+                "    {ty} {nm} {}, function_constant(dm_wd)]];\n",
+                &at[..at.len().saturating_sub(2)]
+            ));
+            continue;
+        }
         match col_of(nm) {
             None if at.is_empty() => members.push_str(&format!("    {ty} {nm};\n")),
             None => members.push_str(&format!("    {ty} {nm} {at};\n")),
@@ -113,11 +162,20 @@ pub fn fs_uint(src: &str) -> Option<String> {
                         "    {k}{w} {nm}{sfx} [[color({n}), function_constant({fc}{n})]];\n"
                     ));
                 }
+                if dual && n == 1 {
+                    members.push_str(&format!(
+                        "    float{w} {nm}_du [[color(0), index(1), function_constant(dm_du)]];\n"
+                    ));
+                }
             }
         }
     }
     let mut stores = String::new();
     for (_, nm, _) in &mem {
+        if depth_of(nm).is_some() {
+            stores.push_str(&format!("    if (dm_wd) r.{nm} = out.{nm};\n"));
+            continue;
+        }
         match col_of(nm) {
             None => stores.push_str(&format!("    r.{nm} = out.{nm};\n")),
             Some((k0, w, n)) => {
@@ -128,12 +186,22 @@ pub fn fs_uint(src: &str) -> Option<String> {
                         format!("r.{nm}{sfx} = as_type<{k}{w}>(out.{nm});")
                     }
                 };
-                stores.push_str(&format!(
-                    "    if (dm_ui{n}) {} else if (dm_si{n}) {} else {}\n",
+                let body = format!(
+                    "if (dm_ui{n}) {} else if (dm_si{n}) {} else {}",
                     put("uint", "_ui"),
                     put("int", "_si"),
                     put("float", "")
-                ));
+                );
+                if dual && n == 1 {
+                    stores.push_str(&format!(
+                        "    if (dm_du) {} else {body}\n",
+                        put("float", "_du")
+                    ));
+                } else if dual && n >= 2 {
+                    stores.push_str(&format!("    if (!dm_du) {{ {body} }}\n"));
+                } else {
+                    stores.push_str(&format!("    {body}\n"));
+                }
             }
         }
     }
@@ -184,56 +252,38 @@ pub fn fs_uint(src: &str) -> Option<String> {
     ))
 }
 
-/// dmsh_entry.typed_ops: what the typed-output entry point `msl` (fs_uint's text) holds besides its outputs -> (alpha test, logic operation): the reflection's
-/// `entry_u_alpha`, `entry_u_logic`
-pub fn typed_ops(msl: &str) -> (bool, bool) {
-    (
-        msl.contains(&format!(
+/// `re.fullmatch(r'\[\[color\([1-7]\)\]\]', at)`
+fn color_1_to_7(at: &str) -> bool {
+    matches!(plain_color(at), Some(1..=7))
+}
+
+/// dmsh_entry.typed_ops: what the typed-output entry point `msl` (fs_uint's text) holds besides its outputs: the reflection's `entry_u_alpha`, `entry_u_logic`, `entry_u_dual`,
+/// `entry_u_depth` (nxnative 2b67b381)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TypedOps {
+    pub alpha: bool,
+    pub logic: bool,
+    pub dual: bool,
+    pub depth: bool,
+}
+
+pub fn typed_ops(msl: &str) -> TypedOps {
+    TypedOps {
+        alpha: msl.contains(&format!(
             "dm_at [[function_constant({})]]",
             abi::TYPED_ALPHA_FC
         )),
-        msl.contains(&format!(
+        logic: msl.contains(&format!(
             "dm_lo [[function_constant({})]]",
             abi::TYPED_LOGIC_FC
         )),
-    )
-}
-
-/// dmsh_entry.fs_dual (the profile's dual_want.tsv lists the shaders it applies to)
-pub fn fs_dual(src: &str) -> Option<String> {
-    let st = out_struct(src)?;
-    let e = side::entry(src, "main0").ok().flatten()?;
-    let mem = out_members(st);
-    let mut ats: Vec<&str> = mem
-        .iter()
-        .filter(|(_, _, at)| at.contains("color("))
-        .map(|(_, _, at)| *at)
-        .collect();
-    ats.sort_unstable();
-    if ats != ["[[color(0)]]", "[[color(1)]]"] {
-        return None;
+        dual: msl.contains(&format!(
+            "dm_du [[function_constant({})]]",
+            abi::TYPED_DUAL_FC
+        )),
+        depth: msl.contains(&format!(
+            "dm_wd [[function_constant({})]]",
+            abi::TYPED_DEPTH_FC
+        )),
     }
-    let mut s = String::from("struct main0_out_d\n{\n");
-    for (ty, nm, at) in &mem {
-        s.push_str(&format!(
-            "    {ty} {nm} {};\n",
-            if *at == "[[color(1)]]" {
-                "[[color(0), index(1)]]"
-            } else {
-                at
-            }
-        ));
-    }
-    s.push_str("};\n\n");
-    let ret = format!(
-        "return main0_out_d{{{}}};",
-        mem.iter()
-            .map(|(_, nm, _)| format!("out.{nm}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    Some(format!(
-        "\n{s}{}",
-        side::calling(&e, "main0_d", "main0_out_d", &ret)
-    ))
 }

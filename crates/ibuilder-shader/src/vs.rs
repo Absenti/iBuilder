@@ -247,7 +247,7 @@ pub fn vs_writes(src: &str, rw_buffers: bool) -> bool {
 }
 
 /// the `rw` of dmsh_reflect.reflect for a vertex shader: any storage-buffer binding (`<stage>_s<n>` member of the argument buffer) that the translator says is written; and the
-/// ValueErrors of `reflect` that depend on the members (an `[[id(` the member pattern cannot read, a bounded storage buffer that is not a uniform-buffer / push binding, bounded
+/// ValueErrors of `reflect` that depend on the members (an `[[id(` the member pattern cannot read, a bounded storage buffer whose length-table slot is out of the table, bounded
 /// storage buffers without their length table `<stage>_c27`). Exceptions the full reflection raises for names it cannot decode are not reproduced (F2's `finish` runs it).
 pub fn reflect_rw(src: &str, res: &serde_json::Value) -> Result<bool, PostError> {
     let Some((_, g0, g1)) = crate::border::descriptor_struct(src) else {
@@ -327,17 +327,25 @@ pub fn reflect_rw(src: &str, res: &serde_json::Value) -> Result<bool, PostError>
             rw = true;
         }
         if b.is_some() && flags & 2 != 0 {
-            // bounded: only a binding whose address is in the game's own uniform buffer (c[n >= 3]) or the pushed one (c[24]) can be
+            // bounded (nxnative 34a7b06, 48781edc: bounded c[0] storage buffers too): every game buffer kind of a vertex shader can be (sbuf, sbuf_push, sbuf_ubo), its length
+            // table slot must be one of the table's
             let cb = slot.unwrap_or(i64::MIN);
             let sl = b
                 .and_then(|b| b.get("slot"))
                 .and_then(|v| v.as_i64())
                 .unwrap_or(-1);
-            if cb < 3 || !(0..32).contains(&sl) {
+            if !(0..crate::finish::abi::SBLEN_SLOTS).contains(&sl) {
+                let kind = if cb == crate::finish::abi::PUSH_BANK {
+                    crate::finish::abi::KIND_SBUF_PUSH
+                } else if cb >= 3 {
+                    crate::finish::abi::KIND_SBUF_UBO
+                } else {
+                    crate::finish::abi::KIND_SBUF
+                };
                 return Err(failed(
                     "reflect",
                     format!(
-                        "storage buffer {} is bounded but is not a uniform-buffer binding, slot {sl}",
+                        "storage buffer {} is bounded but is a {kind} binding, slot {sl}",
                         m.name
                     ),
                 ));

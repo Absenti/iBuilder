@@ -14,7 +14,9 @@ use crate::ctx::Ctx;
 use crate::error::{PipelineError, Result};
 use crate::markers::{note_killed_run, restart_for_shaders, take_continue, write_pipeline_boot};
 use crate::memory::mem_line;
-use crate::profile::{drop_exefs, invalidate_previous_build, profile_modules, save_game_icon};
+use crate::profile::{
+    drop_exefs, invalidate_previous_build, profile_modules, save_game_icon, save_game_identity,
+};
 use crate::rewrite::{do_rewrite, patched_dir};
 use crate::settings::write_launcher_settings;
 use crate::shaderpack::use_config_paths;
@@ -25,6 +27,7 @@ use crate::util::{is_file, utc_now_iso};
 use crate::{assemble::do_assemble, config::Config};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -123,6 +126,143 @@ impl Stage for NupStage {
     }
 }
 
+/// Stage 1 for a `.nsp` / `.xci` game: the container read in this process (`extract_nsp`: `hc-vfs`), into the same `extract/` layout the `.nup` path writes. The
+/// stage is the `nup` row of the status map and of the timings: both are stage 1, whichever container it read.
+pub struct NspStage;
+impl Stage for NspStage {
+    fn id(&self) -> StageId {
+        StageId::Nup
+    }
+    fn run(&self, ctx: &mut Ctx) -> Result<StageOutcome> {
+        let reader = ctx.adapters.nsp.clone().ok_or_else(|| {
+            PipelineError::failed(
+                "reading a .nsp/.xci package: no container reader in this build (hc-vfs)",
+            )
+        })?;
+        let extract = ctx
+            .cfg
+            .get("extract_out")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| ctx.docs.extract());
+        let name = Path::new(ctx.cfg.get_or("nsp", ""))
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        write_stage(
+            &ctx.docs,
+            1,
+            5,
+            &format!("reading the game package ({name})"),
+            Some(&*ctx.log),
+        );
+        let t0 = Instant::now();
+        let tid = reader.extract_nsp(&ctx.view())?;
+        let f = apply_extract_fields(ctx, &extract);
+        // apparent size, and what the file really occupies: a DirectArchive descriptor is a hole of the RomFS's size holding only its header and index
+        let (romfs, allocated) = f
+            .romfs
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| {
+                use std::os::unix::fs::MetadataExt;
+                (m.len(), m.blocks() * 512)
+            })
+            .unwrap_or((0, 0));
+        let held = if allocated < romfs / 2 {
+            format!(
+                " apparent, {allocated} on disk: a DirectArchive descriptor, the data stays in the container"
+            )
+        } else {
+            String::new()
+        };
+        ctx.log(&format!(
+            "stage 1/5 nsp: {name} read in {:.1}s -> {} (title {tid}, {} modules, RomFS.img {romfs} bytes{held})",
+            t0.elapsed().as_secs_f64(),
+            extract.display(),
+            f.modules.len()
+        ));
+        Ok(StageOutcome::Done)
+    }
+}
+
+/// What an extraction left in `extract/`, as the config rows the rest of the chain reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtractFields {
+    pub exe_dir: PathBuf,
+    pub romfs: Option<PathBuf>,
+    pub modules: Vec<String>,
+    pub icon: Option<PathBuf>,
+}
+
+/// The modules of an ExeFS: the files that are NSOs, `main` first, then the rest in name order. `rtld` is left out (the loader is not one of the profile's modules,
+/// and the `.nup` path never lists it either); `main.npdm` is not an NSO and is not a module.
+pub fn modules_of(exe_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(exe_dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == "rtld" {
+            continue;
+        }
+        let mut magic = [0u8; 4];
+        let nso = fs::File::open(e.path())
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok()
+            && &magic == b"NSO0";
+        if nso {
+            out.push(name);
+        }
+    }
+    out.sort();
+    if let Some(i) = out.iter().position(|m| m == "main") {
+        let main = out.remove(i);
+        out.insert(0, main);
+    }
+    out
+}
+
+/// The fields an extraction holds, read back from it: `extract/ExeFS`, `extract/RomFS.img`, `extract/icon.jpg` (the last two `None` when the extraction wrote none).
+pub fn extract_fields(extract: &Path) -> ExtractFields {
+    let exe_dir = extract.join("ExeFS");
+    ExtractFields {
+        modules: modules_of(&exe_dir),
+        romfs: Some(extract.join("RomFS.img")).filter(|p| is_file(p)),
+        icon: Some(extract.join("icon.jpg")).filter(|p| is_file(p)),
+        exe_dir,
+    }
+}
+
+/// Put what an extraction holds into the config rows the rest of the chain reads (`exe_dir`, `romfs`, `modules`, `icon`): the same fields the `.nup` path leaves
+/// behind, so a `.nsp` / `.xci` build starts from the same config. `modules` replaces the config's own list only when the extraction lists some, and the change is
+/// logged like the profile's list is.
+pub fn apply_extract_fields(ctx: &mut Ctx, extract: &Path) -> ExtractFields {
+    let f = extract_fields(extract);
+    ctx.cfg
+        .set("exe_dir", f.exe_dir.to_string_lossy().into_owned());
+    if let Some(r) = &f.romfs {
+        ctx.cfg.set("romfs", r.to_string_lossy().into_owned());
+    }
+    if let Some(i) = &f.icon {
+        ctx.cfg.set("icon", i.to_string_lossy().into_owned());
+    }
+    if !f.modules.is_empty() {
+        let list = f.modules.join(" ");
+        if ctx.cfg.get("modules") != Some(list.as_str()) {
+            ctx.log(&format!(
+                "modules: {list} (listed in the extraction; the config said '{}')",
+                ctx.cfg.get_or("modules", "")
+            ));
+            ctx.cfg.set("modules", list);
+        }
+    }
+    f
+}
+
 /// Stage 0/1: the runtime profile is DERIVED here, from the game in Documents -- not supplied (docs/PROFILE-DERIVED.md). The config's `profile` path (`Documents/profile.tsv`) is overwritten
 /// with what this process derives, so the boot reads the profile the app produced.
 pub struct ProfileStage;
@@ -170,7 +310,14 @@ impl Stage for ShadersStage {
         StageId::Shaders
     }
     fn run(&self, ctx: &mut Ctx) -> Result<StageOutcome> {
-        Ok(match do_shaders(ctx)? {
+        let built = do_shaders(ctx)?;
+        // the settings sheet was written after stage 2, before this pack existed: its draw-wait default is made what the boot will choose with it
+        if built.is_some()
+            && let Some(tid) = ctx.title_id()
+        {
+            crate::settings::sync_launcher_pso_nowait(ctx, &tid);
+        }
+        Ok(match built {
             Some(_) => StageOutcome::Done,
             // a stop that ended the stage early is not "no library": the run ends paused or cancelled
             None if ctx.cancelled() => return Err(PipelineError::Cancelled),
@@ -193,7 +340,7 @@ impl Stage for AssembleStage {
     }
 }
 
-/// `nup_extracted`: extract/ExeFS/main and extract/RomFS.img are there: an earlier run of this build already read the Switch 2 package.
+/// `nup_extracted`: extract/ExeFS/main and extract/RomFS.img are there: an earlier run of this build already read the game's container (a `.nup`, a `.nsp` or a `.xci`).
 pub fn nup_extracted(ctx: &Ctx) -> bool {
     let extract = ctx
         .cfg
@@ -203,11 +350,83 @@ pub fn nup_extracted(ctx: &Ctx) -> bool {
     is_file(&extract.join("ExeFS").join("main")) && is_file(&extract.join("RomFS.img"))
 }
 
-/// A game file that holds nothing: missing, or zero bytes (the app's placeholder for a file it removed after the extraction, patches 0068 / 0071 / 0073).
+/// A game file that holds nothing: zero bytes (the app's placeholder for a file it removed after the extraction, patches 0068 / 0071 / 0073). A missing file is not one: it is
+/// an error stage 1 reports (it read as a placeholder, and the build went on with whatever `extract/` held, another game's included).
 pub fn nup_is_placeholder(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|m| m.is_file() && m.len() == 0)
-        .unwrap_or(true)
+        .unwrap_or(false)
+}
+
+/// The title id of the game `extract/` holds: nx_extract's `RomFS.img.id` (its `title`), else `ExeFS/main.npdm`'s program id -- what the profile stage identifies the game by
+/// (`ibuilder_profile::derive::title_id`). `None` when neither says.
+pub fn extract_title(extract: &Path) -> Option<u64> {
+    let from_id = fs::read_to_string(extract.join("RomFS.img.id"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("title").and_then(|t| t.as_str()).map(str::to_string))
+        .and_then(|t| {
+            let t = t.trim();
+            let t = t
+                .strip_prefix("0x")
+                .or_else(|| t.strip_prefix("0X"))
+                .unwrap_or(t);
+            u64::from_str_radix(&t.replace('_', ""), 16).ok()
+        });
+    from_id.or_else(|| {
+        let d = fs::read(extract.join("ExeFS").join("main.npdm")).ok()?;
+        let a = d.windows(4).position(|w| w == b"ACI0")?;
+        Some(u64::from_le_bytes(
+            d.get(a + 0x10..a + 0x18)?.try_into().ok()?,
+        ))
+    })
+}
+
+/// A Switch / Switch 2 title id in a file name (`Ocarina [0400486024DEC000][v131072].nup`): 16 hex digits starting `0100` or `0400`, not inside a longer word -- the
+/// app's `GameTitleFormatter.titleId(in:)`.
+fn title_in_name(name: &str) -> Option<u64> {
+    let b = name.as_bytes();
+    (0..b.len().saturating_sub(15)).find_map(|i| {
+        let w = &b[i..i + 16];
+        let bounded = (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+            && b.get(i + 16).is_none_or(|c| !c.is_ascii_alphanumeric());
+        (bounded
+            && (w.starts_with(b"0100") || w.starts_with(b"0400"))
+            && w.iter().all(u8::is_ascii_hexdigit))
+        .then(|| u64::from_str_radix(std::str::from_utf8(w).ok()?, 16).ok())
+        .flatten()
+    })
+}
+
+/// `extract/` holds the game of the placeholder `nup`, so a build may start from it: the title `extract/` holds is the one in the file's name (its update's counts: the low 12
+/// bits are the content), or the one whose `games/<title>/source.txt` names this file (written by the build that read it). `Err` says why not: another game's extraction
+/// (a build of B stopped before it dropped ExeFS) must not be built under A's file.
+fn placeholder_extract_owner(
+    ctx: &Ctx,
+    extract: &Path,
+    nup: &Path,
+) -> std::result::Result<String, String> {
+    let Some(tid) = extract_title(extract) else {
+        return Err(
+            "extract/ does not say which game it holds (no RomFS.img.id, no main.npdm)".into(),
+        );
+    };
+    let tid_hex = format!("{tid:016X}");
+    let base = nup
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if title_in_name(&base).is_some_and(|t| t & !0xFFF == tid & !0xFFF) {
+        return Ok(tid_hex);
+    }
+    let source =
+        fs::read_to_string(ctx.docs.game_dir(&tid_hex).join("source.txt")).unwrap_or_default();
+    if !base.is_empty() && source.trim() == base {
+        return Ok(tid_hex);
+    }
+    Err(format!(
+        "extract/ holds the game {tid_hex}, not the one of {base}"
+    ))
 }
 
 // ---- the driver ------------------------------------------------------------------------------------------------------------------------------------
@@ -264,6 +483,13 @@ pub fn run_chain(ctx: &mut Ctx) -> ChainReport {
 pub fn load_config(ctx: &mut Ctx, path: Option<&Path>) {
     let p = path.map(PathBuf::from).unwrap_or_else(|| ctx.docs.config());
     ctx.cfg = Config::read(&p);
+    // The app's containers change when it is reinstalled or updated and the config names the old ones: every path in the data container follows the current one, every path in the
+    // bundle is the current bundle's (`rebase`). Done here, where every reader (the chain, a boot-only launch, a hot re-assembly) gets its config.
+    let bundle = (ctx.bundle != ctx.docs.root()).then(|| ctx.bundle.clone());
+    let moved = crate::rebase::rebase_config(&mut ctx.cfg, ctx.docs.root(), bundle.as_deref());
+    if !moved.is_empty() {
+        ctx.log(&moved.line());
+    }
     ctx.log(&format!("config {}: {}", p.display(), ctx.cfg));
 }
 
@@ -332,7 +558,29 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
         .get("stage")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    if ctx.cfg.get_nonempty("nup").is_some()
+    if ctx.cfg.get_nonempty("nsp").is_some()
+        && !continued.is_empty()
+        && cont_stage >= 2
+        && nup_extracted(ctx)
+    {
+        // a continued build: the previous run read the container into extract/, nothing to read again
+        ctx.log("stage 1 nsp: the container was read by the build this one continues (extract/ExeFS and RomFS.img are there): not read again");
+        apply_extract_fields(ctx, Path::new(&extract_out));
+    } else if ctx.cfg.get_nonempty("nsp").is_some() {
+        match timed_stage(ctx, &NspStage) {
+            Ok(_) => {
+                ctx.status.insert("nup".into(), "ok".into());
+            }
+            Err(PipelineError::Cancelled) => {
+                return stopped(ctx, "stage 1 (the .nsp/.xci package)");
+            }
+            Err(e) => {
+                ctx.log(&format!("stage 1 nsp FAILED: {e}"));
+                ctx.log("the chain stops: the .nsp/.xci package could not be read");
+                return report(ctx, RC_FAILED);
+            }
+        }
+    } else if ctx.cfg.get_nonempty("nup").is_some()
         && !continued.is_empty()
         && cont_stage >= 2
         && nup_extracted(ctx)
@@ -342,8 +590,22 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
         && nup_is_placeholder(Path::new(&nup))
         && nup_extracted(ctx)
     {
-        // "Optimize storage" (app patch 0073) replaces a game's file by an empty one once it is extracted: a rebuild (after an app update) works from the extraction kept on disk
-        ctx.log(&format!("stage 1 nup: {nup} is an empty placeholder (the game's file was removed after its extraction) and extract/ExeFS and RomFS.img are there: built from them, not read"));
+        // "Optimize storage" (app patch 0073) replaces a game's file by an empty one once it is extracted: a rebuild (after an app update) works from the extraction kept on disk,
+        // when that extraction is this game's
+        match placeholder_extract_owner(ctx, Path::new(&extract_out), Path::new(&nup)) {
+            Ok(tid) => ctx.log(&format!("stage 1 nup: {nup} is an empty placeholder (the game's file was removed after its extraction) and extract/ExeFS and RomFS.img of {tid} are there: built from them, not read")),
+            Err(why) => {
+                ctx.log(&format!("stage 1 nup FAILED: {nup} is an empty placeholder and {why}"));
+                ctx.log("the chain stops: the game's file was emptied and the extraction on disk is not this game's -- import the game's file again");
+                return report(ctx, RC_FAILED);
+            }
+        }
+    } else if let Some(nup) = ctx.cfg.get_nonempty("nup").map(String::from)
+        && !Path::new(&nup).exists()
+    {
+        ctx.log(&format!("stage 1 nup FAILED: {nup} is not there"));
+        ctx.log("the chain stops: the Switch 2 package is missing (a missing file is not an emptied one: nothing on disk says which game it was) -- import it again");
+        return report(ctx, RC_FAILED);
     } else if ctx.cfg.get_nonempty("nup").is_some() {
         match timed_stage(ctx, &NupStage) {
             Ok(_) => {
@@ -430,7 +692,13 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
     let (mut framework, mut flat): (Option<PathBuf>, Option<PathBuf>) = (None, None);
     let mut assemble_error: Option<String> = None;
     let t = Instant::now();
-    let r = do_assemble(ctx);
+    let r = if let Some((fw, fl)) = ctx.preassembled.take() {
+        ctx.log("stage 4: framework already assembled and signed for Oodle shader extraction — reusing");
+        crate::assemble::stamp_framework(ctx);
+        Ok((fw, fl))
+    } else {
+        do_assemble(ctx)
+    };
     ctx.timing.add("assemble", t.elapsed().as_secs_f64());
     match r {
         Ok((f, fl)) => {
@@ -470,6 +738,10 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
         && ctx.status.get("shaders").map(String::as_str) == Some("ok")
     {
         drop_exefs(ctx);
+    }
+    if assemble_error.is_none() && shader_library_failure(&ctx.status).is_none() {
+        // a successful build (the boot below may never return: the guest runs inside this process): the library shows the game by its name and finds its container
+        save_game_identity(ctx);
     }
     ctx.log("process spawns: none (ibuilder-pipeline has no process API: no fork, exec, posix_spawn or system anywhere in the chain)");
     let no_library = shader_library_failure(&ctx.status).map(String::from);
@@ -523,12 +795,12 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
     rep
 }
 
-/// The run ends because a stop was asked of it, at `at`: a pause (`RC_PAUSED`) or a cancel (`RC_CANCELLED`, also when the request was withdrawn meanwhile: the old meaning of the error).
+/// The run ends because a stop was asked of it, at `at`: a cancel (`RC_CANCELLED`), or a pause (`RC_PAUSED`, including when a pause request was withdrawn while workers were already stopping so partial work is never discarded).
 fn stopped(ctx: &mut Ctx, at: &str) -> ChainReport {
-    if ctx.stop_kind() == stop::PAUSE {
-        paused(ctx, at)
-    } else {
+    if ctx.stop_kind() == stop::CANCEL {
         cancelled(ctx, at)
+    } else {
+        paused(ctx, at)
     }
 }
 
@@ -546,6 +818,44 @@ fn paused(ctx: &mut Ctx, at: &str) -> ChainReport {
     report(ctx, RC_PAUSED)
 }
 
+/// Hot-reassembles `DmGameProbe.framework` from an existing `extract/flat/` without re-extracting,
+/// re-profiling, re-writing or re-translating shaders (e.g. after switching OTA engine host).
+/// `flat/` is the active game's (a build slot restores it with `profile.tsv`) and is used as it is: `extract/rewrite/` belongs to the last game built, and rebuilding `flat/` from
+/// it gave this game another game's modules (`assemble::reassemble_from_flat`). The modules are the profile's (as `boot_only` reads them), else those `flat/` holds.
+pub fn reassemble_only(ctx: &mut Ctx) -> Result<ChainReport> {
+    use_config_paths(ctx);
+    let flat = ctx
+        .cfg
+        .get_nonempty("extract_out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctx.docs.extract())
+        .join("flat");
+    if !flat.is_dir() {
+        return Err(PipelineError::failed(
+            "ré-assemblage rapide impossible : extract/flat est absent (construis le jeu d'abord)",
+        ));
+    }
+    let _ = crate::settings::apply_game_settings(ctx);
+    let _ = crate::settings::apply_env_files(ctx);
+    let modules: Vec<String> = match profile_modules(ctx) {
+        Some(m) => m.split_whitespace().map(String::from).collect(),
+        None => crate::assemble::flat_modules(&flat, &ctx.cfg.modules()),
+    };
+    let list = modules.join(" ");
+    if ctx.cfg.get("modules") != Some(list.as_str()) {
+        ctx.log(&format!(
+            "modules: {list} (the game's, for the re-assembly; the config said '{}')",
+            ctx.cfg.get_or("modules", "")
+        ));
+        ctx.cfg.set("modules", list);
+    }
+    let (framework, flat_out) = crate::assemble::reassemble_from_flat(ctx, &flat, &modules)?;
+    let mut rep = report(ctx, RC_OK);
+    rep.framework = Some(framework);
+    rep.flat = Some(flat_out);
+    Ok(rep)
+}
+
 /// A one-line description of the run for logs.
 pub fn banner() -> String {
     format!(
@@ -556,4 +866,415 @@ pub fn banner() -> String {
         std::env::consts::ARCH,
         utc_now_iso()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A temp dir under the system's temp folder, removed with the test process (a few bytes: no fixture).
+    struct T(PathBuf);
+    impl T {
+        fn new(tag: &str) -> T {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "ibuilder-chain-{tag}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            T(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    fn exefs(dir: &Path, files: &[(&str, &[u8])]) {
+        let d = dir.join("ExeFS");
+        fs::create_dir_all(&d).unwrap();
+        for (n, b) in files {
+            fs::write(d.join(n), b).unwrap();
+        }
+    }
+
+    /// `modules_of`: the NSOs only, `main` first, `rtld`, `main.npdm` and dot files left out.
+    #[test]
+    fn the_modules_of_an_exefs_are_its_nsos_main_first() {
+        let t = T::new("modules");
+        exefs(
+            t.path(),
+            &[
+                ("main", b"NSO0...."),
+                ("main.npdm", b"META...."),
+                ("rtld", b"NSO0...."),
+                ("sdk", b"NSO0...."),
+                ("subsdk0", b"NSO0...."),
+                (".pack", b"NSO0...."),
+            ],
+        );
+        assert_eq!(
+            modules_of(&t.path().join("ExeFS")),
+            ["main", "sdk", "subsdk0"]
+        );
+        // no ExeFS at all: no modules, no panic
+        assert!(modules_of(&t.path().join("nothing")).is_empty());
+    }
+
+    /// `apply_extract_fields`: the four rows a `.nsp`/`.xci` read fills, with the module list replacing a config's own and the change logged.
+    #[test]
+    fn an_extraction_fills_the_rows_the_rest_of_the_chain_reads() {
+        let t = T::new("fields");
+        exefs(t.path(), &[("main", b"NSO0...."), ("sdk", b"NSO0....")]);
+        fs::write(t.path().join("RomFS.img"), vec![0u8; 32]).unwrap();
+        fs::write(t.path().join("icon.jpg"), vec![0u8; 8]).unwrap();
+
+        let log = crate::log::MemLog::new();
+        let mut ctx = Ctx::builder(t.path()).log(log.clone()).build();
+        ctx.cfg.set("modules", "main subsdk0 sdk");
+        let f = apply_extract_fields(&mut ctx, t.path());
+        assert_eq!(f.modules, ["main", "sdk"]);
+        assert_eq!(
+            ctx.cfg.get("exe_dir"),
+            Some(t.path().join("ExeFS").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            ctx.cfg.get("romfs"),
+            Some(t.path().join("RomFS.img").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            ctx.cfg.get("icon"),
+            Some(t.path().join("icon.jpg").to_string_lossy().as_ref())
+        );
+        assert_eq!(ctx.cfg.get("modules"), Some("main sdk"));
+        assert!(
+            log.contains(
+                "modules: main sdk (listed in the extraction; the config said 'main subsdk0 sdk')"
+            ),
+            "{}",
+            log.text()
+        );
+
+        // an extraction with no RomFS.img / icon.jpg sets neither (the rows keep what they had)
+        let bare = T::new("bare");
+        exefs(bare.path(), &[("main", b"NSO0....")]);
+        apply_extract_fields(&mut ctx, bare.path());
+        assert_eq!(
+            ctx.cfg.get("romfs"),
+            Some(t.path().join("RomFS.img").to_string_lossy().as_ref())
+        );
+        assert!(bare.path().join("ExeFS").is_dir());
+    }
+
+    /// C-1.4: the title an extraction holds (RomFS.img.id first, then main.npdm's ACI0 program id) and the one a file name carries.
+    #[test]
+    fn the_title_of_an_extraction_and_of_a_file_name() {
+        let t = T::new("extract-title");
+        assert_eq!(extract_title(t.path()), None);
+        let mut npdm = b"META".to_vec();
+        npdm.resize(0x40, 0);
+        npdm.extend_from_slice(b"ACI0");
+        npdm.resize(0x40 + 0x10, 0);
+        npdm.extend_from_slice(&0x0100_DFA0_2750_4000u64.to_le_bytes());
+        exefs(t.path(), &[("main.npdm", &npdm)]);
+        assert_eq!(extract_title(t.path()), Some(0x0100_DFA0_2750_4000));
+        fs::write(
+            t.path().join("RomFS.img.id"),
+            r#"{"title": "0400486024dec000", "version": 0}"#,
+        )
+        .unwrap();
+        assert_eq!(extract_title(t.path()), Some(0x0400_4860_24DE_C000));
+        assert_eq!(
+            title_in_name("Ocarina [0400486024DEC000][v131072].nup"),
+            Some(0x0400_4860_24DE_C000)
+        );
+        assert_eq!(
+            title_in_name("game_0100DFA027504800.nup"),
+            Some(0x0100_DFA0_2750_4800)
+        );
+        assert_eq!(title_in_name("x0100DFA027504000.nup"), None);
+        assert_eq!(title_in_name("My Game.nup"), None);
+    }
+
+    /// G-1.10: the active game A's `flat/` (restored by its build slot) is re-assembled as it is, with A's profile modules; `extract/rewrite/` holds the last game BUILT (B, with
+    /// a module A lacks) and is never used. A re-assembly that fails leaves A's framework and `flat/` as they were.
+    #[test]
+    fn a_reassembly_uses_the_active_games_flat_never_the_last_builds_rewrite() {
+        use crate::mock::{MockAssembler, MockSigner};
+        use sha2::{Digest, Sha256};
+        use std::sync::Arc;
+        let t = T::new("reassemble-flat");
+        let d = t.path();
+        let a = "0100AAAA00000000";
+        let mut ctx = Ctx::builder(d).build();
+        ctx.cfg = Config::parse(&format!(
+            "extract_out={0}/extract\nframework_out={0}/DmGameProbe.framework/DmGameProbe\nhost_dylib={0}/host.dylib\nmodules=main subsdk0 sdk\nprofile={0}/profile.tsv\napp_build=B1\n",
+            d.display()
+        ));
+        ctx.adapters.assembler = Arc::new(MockAssembler);
+        ctx.adapters.signer = Arc::new(MockSigner { rc: 0 });
+        fs::write(d.join("host.dylib"), "HOST").unwrap();
+        fs::write(d.join("profile.tsv"), format!("title_id\t{a}\n")).unwrap();
+        let table = ctx.docs.derived_dir(a);
+        fs::create_dir_all(&table).unwrap();
+        fs::write(
+            table.join("game.tsv"),
+            format!("title_id\t{a}\nmodules\tmain sdk\n"),
+        )
+        .unwrap();
+        let flat = d.join("extract/flat");
+        fs::create_dir_all(&flat).unwrap();
+        for m in ["main", "sdk"] {
+            fs::write(flat.join(format!("{m}.patched.bin")), format!("A-{m}")).unwrap();
+            fs::write(flat.join(format!("{m}.fixups.tsv")), "").unwrap();
+            fs::write(flat.join(format!("{m}.gates.tsv")), "").unwrap();
+        }
+        for m in ["main", "subsdk0", "sdk"] {
+            let r = d.join("extract/rewrite").join(m);
+            fs::create_dir_all(&r).unwrap();
+            fs::write(r.join(format!("{m}.patched.bin")), format!("B-{m}")).unwrap();
+            fs::write(r.join(format!("{m}.fixups.tsv")), "").unwrap();
+            fs::write(r.join(format!("{m}.gates.tsv")), "").unwrap();
+        }
+        let fw = d.join("DmGameProbe.framework/DmGameProbe");
+        fs::create_dir_all(fw.parent().unwrap()).unwrap();
+        fs::write(&fw, "A's framework, old host").unwrap();
+
+        // a signature that fails: nothing in place changes
+        ctx.adapters.signer = Arc::new(MockSigner { rc: 20 });
+        assert!(reassemble_only(&mut ctx).is_err());
+        assert_eq!(fs::read_to_string(&fw).unwrap(), "A's framework, old host");
+        assert!(!d.join(".reassembly").exists());
+
+        ctx.adapters.signer = Arc::new(MockSigner { rc: 0 });
+        let rep = reassemble_only(&mut ctx).unwrap();
+        assert_eq!(rep.framework.as_deref(), Some(fw.as_path()));
+        assert_eq!(ctx.cfg.get("modules"), Some("main sdk"));
+        // flat/ is A's, untouched
+        assert_eq!(
+            fs::read_to_string(flat.join("main.patched.bin")).unwrap(),
+            "A-main"
+        );
+        assert!(!flat.join("subsdk0.patched.bin").exists());
+        // the framework was assembled from A's modules
+        let mut h = Sha256::new();
+        h.update(b"A-main");
+        h.update(b"A-sdk");
+        let want: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let got = fs::read_to_string(&fw).unwrap();
+        assert!(
+            got.contains(&format!("modules-sha256 {want}")) && got.ends_with("MOCK-SIGNATURE\n"),
+            "{got}"
+        );
+        assert!(d.join("DmGameProbe.framework/Info.plist").is_file());
+        assert!(!d.join(".reassembly").exists());
+        // no profile row: the modules flat/ holds
+        fs::write(table.join("game.tsv"), format!("title_id\t{a}\n")).unwrap();
+        reassemble_only(&mut ctx).unwrap();
+        assert_eq!(ctx.cfg.get("modules"), Some("main sdk"));
+    }
+
+    #[test]
+    fn the_modules_a_flat_holds_follow_the_listed_order_then_main_and_names() {
+        let t = T::new("flat-modules");
+        for m in ["sdk", "subsdk1", "main", "subsdk0"] {
+            fs::write(t.path().join(format!("{m}.patched.bin")), "").unwrap();
+        }
+        fs::write(t.path().join("main.gates.tsv"), "").unwrap();
+        let listed: Vec<String> = ["main", "subsdk0", "sdk", "subsdk9"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            crate::assemble::flat_modules(t.path(), &listed),
+            ["main", "subsdk0", "sdk", "subsdk1"]
+        );
+        assert_eq!(
+            crate::assemble::flat_modules(t.path(), &[]),
+            ["main", "sdk", "subsdk0", "subsdk1"]
+        );
+    }
+
+    #[test]
+    fn reassemble_only_refuses_missing_flat_dir() {
+        let t = T::new("reassemble-missing");
+        let mut ctx = Ctx::builder(t.path()).build();
+        assert!(reassemble_only(&mut ctx).is_err());
+    }
+
+    #[test]
+    fn oodle_preassembly_stamps_framework_only_after_stage_3_succeeds() {
+        // G-5.1: when stage 3 pre-assembles the framework for an Oodle decoder (needs_framework() == true),
+        // gameapp.framework must NOT be written until stage 3 finishes without failure.
+        use crate::adapters::{
+            BuildRequest, LiveRequest, LiveResult, OodleDecodeFn, OodleProvider, OodleSession,
+            ShaderBackend, ShaderTools, SplitRequest, SplitResult, ToolOutput,
+        };
+        use crate::mock::{MockAssembler, MockProfile, MockRewriter, MockSigner};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct StubOodle {
+            fail_open: bool,
+            opens: Arc<AtomicUsize>,
+            stage_at_open: Arc<Mutex<String>>,
+        }
+        struct StubSession;
+        impl OodleSession for StubSession {
+            fn decode_fn(&self) -> OodleDecodeFn {
+                Arc::new(|b, _, _| Ok(b.to_vec()))
+            }
+        }
+        impl OodleProvider for StubOodle {
+            fn needs_framework(&self) -> bool {
+                true
+            }
+            fn open(
+                &self,
+                framework: &Path,
+                _flat: &Path,
+                _modules_csv: &str,
+                _log: &dyn crate::log::Log,
+            ) -> Result<Box<dyn OodleSession>> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                assert!(framework.is_file(), "pre-assembly must write framework before Oodle open");
+                // the screen's line while the game's decoder reads the shaders: stage 3, not the pre-assembly's stage 4
+                let docs = framework.parent().and_then(Path::parent).unwrap();
+                *self.stage_at_open.lock().unwrap() =
+                    fs::read_to_string(docs.join(crate::layout::STAGE_FILE)).unwrap_or_default();
+                if self.fail_open {
+                    Err(PipelineError::failed("mock oodle open failure"))
+                } else {
+                    Ok(Box::new(StubSession))
+                }
+            }
+        }
+        struct OodleBackend;
+        impl ShaderBackend for OodleBackend {
+            fn split_version(&self) -> String {
+                "1".into()
+            }
+            fn split(&self, req: &SplitRequest<'_>, _log: &dyn crate::log::Log) -> Result<SplitResult> {
+                if req.oodle.is_none() {
+                    return Err(PipelineError::failed("Oodle-compressed shader payload"));
+                }
+                fs::create_dir_all(req.pkg_dir).unwrap();
+                fs::write(req.pkg_dir.join("0000000000000001.bin"), b"SHAD").unwrap();
+                Ok(SplitResult {
+                    shaders: 1,
+                    jobs_reused: 0,
+                    jobs_ran: 1,
+                })
+            }
+            fn build(
+                &self,
+                req: &BuildRequest<'_>,
+                _progress: &mut dyn FnMut(&str),
+            ) -> Result<PathBuf> {
+                fs::create_dir_all(req.out_dir).unwrap();
+                let lib = req.out_dir.join(format!("b-{}.img", req.chain));
+                fs::write(&lib, b"DMROMFS1").unwrap();
+                Ok(lib)
+            }
+            fn live_translate(
+                &self,
+                _req: &LiveRequest<'_>,
+                _log: &dyn crate::log::Log,
+            ) -> Result<LiveResult> {
+                Ok(LiveResult::default())
+            }
+        }
+
+        let run_case = |tag: &str, fail_open: bool| -> (ChainReport, bool, usize) {
+            let t = T::new(tag);
+            let d = t.path();
+            let exefs = d.join("extract/ExeFS");
+            fs::create_dir_all(&exefs).unwrap();
+            fs::write(exefs.join("main"), b"NSO0").unwrap();
+            fs::write(d.join("extract/RomFS.img"), b"DMROMFS1").unwrap();
+            let host = d.join("host-prebuilt.dylib");
+            fs::write(&host, b"HOST").unwrap();
+            let bundle = d.join("bundle");
+            let gtab = bundle.join("dm/games/0100ABCD12340000");
+            fs::create_dir_all(&gtab).unwrap();
+            fs::write(
+                gtab.join("game.tsv"),
+                "title_id\t0100ABCD12340000\nname\tOodleGame\nmodules\tmain\n",
+            )
+            .unwrap();
+            let opens = Arc::new(AtomicUsize::new(0));
+            let stage_at_open = Arc::new(Mutex::new(String::new()));
+            let mut adapters = crate::adapters::Adapters::unwired();
+            adapters.profile = Arc::new(MockProfile::new("0100ABCD12340000", "main"));
+            adapters.rewriter = Arc::new(MockRewriter {
+                calls: Mutex::new(Vec::new()),
+            });
+            adapters.assembler = Arc::new(MockAssembler);
+            adapters.signer = Arc::new(MockSigner { rc: 0 });
+            adapters.shaders = Some(Arc::new(OodleBackend));
+            adapters.tools = Some(ShaderTools {
+                xlate: Arc::new(|_| ToolOutput {
+                    rc: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
+                spirv_cross: Arc::new(|_| ToolOutput {
+                    rc: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
+                glslang: None,
+                xlate_mem: None,
+                spirv_cross_mem: None,
+            });
+            adapters.oodle = Some(Arc::new(StubOodle {
+                fail_open,
+                opens: opens.clone(),
+                stage_at_open: stage_at_open.clone(),
+            }));
+            let mut ctx = Ctx::builder(d).bundle(&bundle).adapters(adapters).build();
+            ctx.cfg.set("exe_dir", exefs.to_string_lossy());
+            ctx.cfg.set("extract_out", d.join("extract").to_string_lossy());
+            ctx.cfg.set("patched_dir", d.join("extract/rewrite").to_string_lossy());
+            ctx.cfg.set("romfs", d.join("extract/RomFS.img").to_string_lossy());
+            ctx.cfg.set("profile", d.join("profile.tsv").to_string_lossy());
+            ctx.cfg.set("host_dylib", host.to_string_lossy());
+            ctx.cfg.set(
+                "framework_out",
+                d.join("DmGameProbe.framework/DmGameProbe").to_string_lossy(),
+            );
+            ctx.cfg.set("modules", "main");
+            ctx.cfg.set("app_build", "test-build");
+            ctx.cfg.set("boot_after_build", "0");
+            ctx.cfg.set("shader_chain", "abcdef123456");
+            ctx.cfg.set("game", "OodleGame [0100ABCD12340000].nsp");
+            let rep = run_chain(&mut ctx);
+            let stage = stage_at_open.lock().unwrap().clone();
+            assert!(
+                stage.starts_with("stage 3/5: shaders: reading the game's shaders through its Oodle decoder"),
+                "the screen must be back on stage 3 once the pre-assembly is signed: {stage:?}"
+            );
+            (
+                rep,
+                d.join("gameapp.framework").exists(),
+                opens.load(Ordering::SeqCst),
+            )
+        };
+
+        let (rep_fail, stamped_fail, opens_fail) = run_case("oodle-stamp-fail", true);
+        assert_eq!(opens_fail, 1, "Oodle pre-assembly + open must have run");
+        assert_ne!(rep_fail.rc, 0, "stage 3 failed: chain must fail");
+        assert!(
+            !stamped_fail,
+            "Oodle pre-assembly must NOT leave gameapp.framework when stage 3 fails"
+        );
+
+        let (rep_ok, stamped_ok, opens_ok) = run_case("oodle-stamp-ok", false);
+        assert_eq!(opens_ok, 1, "Oodle pre-assembly + open must have run");
+        assert_eq!(rep_ok.rc, 0, "stage 3 succeeded: {rep_ok:?}");
+        assert!(
+            stamped_ok,
+            "gameapp.framework must be written once stage 3 succeeds and stage 4 reuses preassembled"
+        );
+    }
 }

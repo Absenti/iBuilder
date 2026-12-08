@@ -95,6 +95,11 @@ pub fn read_text(path: &Path) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
 }
 
+/// The first `n` **characters** of `s` (all of it when it is shorter). A commit, an id or an
+/// engine name read from a file of `Documents` is not guaranteed ASCII, and `&s[..n]` panics when
+/// the byte index falls inside a UTF-8 character: the one copy of the rule is `hc_core::text`.
+pub use hc_core::text::head;
+
 /// The block `rfind_line` reads at a time, from the end of the file.
 pub const TAIL_BLOCK: u64 = 64 << 10;
 
@@ -189,9 +194,19 @@ pub fn rmtree(p: &Path) {
     let _ = fs::remove_dir_all(p);
 }
 
-/// Write `data` to a temporary file beside `path` and rename it over `path` (a reader never sees half a file). The temporary file is this writer's own, `<path>.<pid>.<n>.tmp` (`n` counts the
-/// calls of this process): two writers of one path (two threads, or the app and a chain) never write into, or rename away, each other's (review r3 §5.5). It is removed when the write fails.
+/// Write `data` to a unique temporary file beside `path`, `fsync` it, rename it over `path`, and `fsync` the parent directory
+/// (via [`hc_core::util::write_atomic`]): two writers never share a temp name and a crash never leaves a half-written file.
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    hc_core::util::write_atomic(path, data).map_err(|e| match e {
+        hc_core::Error::Io { source, .. } => source,
+        other => io::Error::other(other.to_string()),
+    })
+}
+
+/// [`write_atomic`] without the `fsync`s, for a file that is only a live view (the stage line the UI polls several times a second): a reader still
+/// never sees half a file (unique temporary beside it, then `rename`), but a crash may lose the last line, which the next one replaces anyway.
+/// Forcing it to the disk cost ~5 ms per line (a full flush on Apple systems) for nothing.
+pub fn write_replace(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = temp_beside(path);
     let r = fs::write(&tmp, data).and_then(|()| fs::rename(&tmp, path));
     if r.is_err() {
@@ -200,7 +215,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     r
 }
 
-/// The temporary name `write_atomic` and `copy_atomic` write to: `<path>.<pid>.<n>.tmp`, this writer's own (`n` counts the calls of this process).
+/// The temporary name `copy_atomic` and `write_replace` write to: `<path>.<pid>.<n>.tmp`, this writer's own (`n` counts the calls of this process).
 fn temp_beside(path: &Path) -> PathBuf {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -209,15 +224,23 @@ fn temp_beside(path: &Path) -> PathBuf {
     PathBuf::from(tmp)
 }
 
-/// `write_atomic` for a copy: `src` is copied to this writer's own temporary name beside `dst`, which is then renamed over `dst` (review r4 §4.1: a fixed `<dst>.tmp` was shared by
-/// every writer). The temporary file is removed when the copy or the rename fails.
+/// `write_atomic` for a copy: `src` is copied to this writer's own temporary name beside `dst`, synced, renamed over `dst`,
+/// and the parent directory is synced (review r4 §4.1: a fixed `<dst>.tmp` was shared by every writer).
 pub fn copy_atomic(src: &Path, dst: &Path) -> io::Result<()> {
     let tmp = temp_beside(dst);
-    let r = fs::copy(src, &tmp).and_then(|_| fs::rename(&tmp, dst));
+    let r = fs::copy(src, &tmp)
+        .and_then(|_| fs::File::open(&tmp).and_then(|f| f.sync_all()))
+        .and_then(|()| fs::rename(&tmp, dst));
     if r.is_err() {
         let _ = fs::remove_file(&tmp);
+        return r;
     }
-    r
+    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 /// `dst` becomes a copy of `src` made of hard links (a plain copy where linking fails). Nothing downstream edits these files in place.

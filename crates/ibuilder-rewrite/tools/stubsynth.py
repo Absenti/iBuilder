@@ -62,7 +62,8 @@ def build(functions, pokes, text_size, build_id, bss=0x1000, imports=()):
         name_at[sym] = len(strtab); strtab += sym.encode() + b'\0'
     extra_len = (str_off + len(strtab)) if nimp else 0
     ro_size = extra_off_in_ro + extra_len
-    data_off = ro_off + align(ro_size, 0x1000)
+    # data on a 16 KB page of its own past the code: the engine's mod_layout.py (Apple's 16 KB pages) then leaves the module as it is, and with or without it the rewrite is the same
+    data_off = max(ro_off + align(ro_size, 0x1000), align(text_size, 0x4000))
     for i, (sym, plt) in enumerate(imports):
         slot = data_off + 0x10 + 8 * i
         slots[sym] = slot

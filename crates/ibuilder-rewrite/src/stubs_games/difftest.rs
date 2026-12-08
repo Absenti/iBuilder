@@ -73,8 +73,17 @@ fn stub_ports_match_the_python_oracle() {
             no_relayout: true,
             ..Default::default()
         };
+        // the `qs-*` cases: Unity's QualitySettings the Python's stub ctx got (PTR, IDX, ARR, SIZE, VSYNC)
+        *crate::stubs::TEST_UNITY_QS.lock().unwrap() = case.meta.get("unity_qs").map(|v| {
+            let n: Vec<i64> = v
+                .split(',')
+                .map(|x| i64::from_str_radix(x.trim_start_matches("0x"), 16).unwrap())
+                .collect();
+            (n[0], n[1], n[2], n[3], n[4])
+        });
         let got = rewrite(&file, name, &case.meta["module"], &opts);
         crate::stubs::TEST_FINGERPRINTS.lock().unwrap().clear();
+        *crate::stubs::TEST_UNITY_QS.lock().unwrap() = None;
         match (case.meta["result"].as_str(), got) {
             ("ok", Ok(r)) => {
                 let mut sums: BTreeMap<String, String> = BTreeMap::new();

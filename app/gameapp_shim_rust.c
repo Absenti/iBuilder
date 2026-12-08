@@ -15,6 +15,7 @@
  * Sources of the parts kept as they were: the Keychain code and device_identity_sign come from gameapp/gameapp_shim.c of the iOSBuilder worktree
  * (app/SNAPSHOT.tsv names it in docs/APP-RUST.md); the pad entries keep its log lines and return codes.
  */
+#include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -199,8 +200,14 @@ static void provision_path(char *out, size_t n)
     }
 }
 
+static int export_cancel_cb(void *user)
+{
+    (void) user;
+    return ibuilder_export_is_cancelled();
+}
+
 /* The device identity path: embedded.mobileprovision + the Keychain .p12, both in memory (no secret file). rc as the header says: 10 no profile,
- * 11 unreadable, 12 no certificate, 13 the item carries no .p12, 14 the passphrase does not fit the buffer or is not a string, 20 zsign refused. */
+ * 11 unreadable, 12 no certificate, 13 the item carries no .p12, 14 the passphrase does not fit the buffer or is not a string, 20 zsign refused, 21 cancelled. */
 static int device_identity_sign(const char *framework, const char *exe, const char *identifier)
 {
     char profPath[4096];
@@ -273,13 +280,15 @@ static int device_identity_sign(const char *framework, const char *exe, const ch
     logln("[gameapp] identity: .p12 read from the Keychain, %zu bytes, in memory only", p12Len);
 
     char err[1024] = {0};
-    int rc = nxpocket_zsign_sign_memory(p12, (int) p12Len, pass, prov, (int) provLen,
-                                        NULL, 0, framework, exe, identifier, err, (int) sizeof err);
+    int rc = nxpocket_zsign_sign_memory_cancellable(p12, (int) p12Len, pass, prov, (int) provLen,
+                                                    NULL, 0, framework, exe, identifier,
+                                                    export_cancel_cb, NULL, err, (int) sizeof err);
     logln("[gameapp] nxpocket_zsign_sign_memory -> %d%s%s", rc, err[0] ? ": " : "", err);
     if (pl) CFRelease(pl);
     free(blob);
     free(prov);
     memset(pass, 0, sizeof pass);
+    if (rc == NXPOCKET_SIGN_CANCELLED) return 21;
     return rc == 0 ? 0 : 20;
 }
 
@@ -373,8 +382,12 @@ static int sign_cb(void *user, const char *framework_dir, const char *exe, char 
 {
     (void) user;
     char ident[256] = {0};
-    ibuilder_self_identifier(ident, (int) sizeof ident);
-    if (ident[0] == 0) snprintf(ident, sizeof ident, "dev.ibuilder.app");
+    if (identifier && identifier_cap > 1 && identifier[0] != 0) {
+        snprintf(ident, sizeof ident, "%.*s", identifier_cap - 1, identifier);
+    } else {
+        ibuilder_self_identifier(ident, (int) sizeof ident);
+        if (ident[0] == 0) snprintf(ident, sizeof ident, "dev.ibuilder.app");
+    }
     fill(identifier, identifier_cap, ident);
     if (err && err_cap > 0) err[0] = 0;
     char prof[4096];
@@ -386,10 +399,21 @@ static int sign_cb(void *user, const char *framework_dir, const char *exe, char 
     }
     fill(mode, mode_cap, "adhoc(zsign, no certificate)");
     char e[1024] = {0};
-    int rc = nxpocket_sign_adhoc(framework_dir, exe, ident, e, (int) sizeof e);
+    int rc = nxpocket_sign_adhoc_cancellable(framework_dir, exe, ident, export_cancel_cb, NULL, e, (int) sizeof e);
     fill(err, err_cap, e);
-    return rc;
+    return rc == NXPOCKET_SIGN_CANCELLED ? 21 : rc;
 }
+
+/* iBuilderNX (SwiftUI): the callbacks above are static, so the Swift options builder cannot name
+ * them.  These two exports are the same functions, with the contract of ibuilder_sign_fn. */
+int gameapp_sign(void *user, const char *framework_dir, const char *exe, char *mode, int mode_cap,
+                 char *identifier, int identifier_cap, char *err, int err_cap)
+{
+    return sign_cb(user, framework_dir, exe, mode, mode_cap, identifier, identifier_cap, err, err_cap);
+}
+
+int gameapp_sign_adhoc(void *user, const char *framework_dir, const char *exe, char *mode, int mode_cap,
+                       char *identifier, int identifier_cap, char *err, int err_cap);
 
 /* Stage 4b's fallback (ibuilder_options.sign_adhoc): the chain calls it when sign_cb found no identity on this install (rc 10 no embedded.mobileprovision, 12 no certificate,
  * 13 the item holds no .p12). The same zsign ad hoc mode as the simulator's branch above: the framework is then built for EXPORT ONLY (the stamp says signature=adhoc-export), because
@@ -399,15 +423,25 @@ static int sign_adhoc_cb(void *user, const char *framework_dir, const char *exe,
 {
     (void) user;
     char ident[256] = {0};
-    ibuilder_self_identifier(ident, (int) sizeof ident);
-    if (ident[0] == 0) snprintf(ident, sizeof ident, "dev.ibuilder.app");
+    if (identifier && identifier_cap > 1 && identifier[0] != 0) {
+        snprintf(ident, sizeof ident, "%.*s", identifier_cap - 1, identifier);
+    } else {
+        ibuilder_self_identifier(ident, (int) sizeof ident);
+        if (ident[0] == 0) snprintf(ident, sizeof ident, "dev.ibuilder.app");
+    }
     fill(identifier, identifier_cap, ident);
     fill(mode, mode_cap, "adhoc(zsign, no certificate: export only)");
     char e[1024] = {0};
-    int rc = nxpocket_sign_adhoc(framework_dir, exe, ident, e, (int) sizeof e);
+    int rc = nxpocket_sign_adhoc_cancellable(framework_dir, exe, ident, export_cancel_cb, NULL, e, (int) sizeof e);
     fill(err, err_cap, e);
     logln("[gameapp] no signing identity here: %s/%s signed ad hoc for export only -> %d%s%s", framework_dir ? framework_dir : "?", exe ? exe : "?", rc, e[0] ? ": " : "", e);
-    return rc;
+    return rc == NXPOCKET_SIGN_CANCELLED ? 21 : rc;
+}
+
+int gameapp_sign_adhoc(void *user, const char *framework_dir, const char *exe, char *mode, int mode_cap,
+                       char *identifier, int identifier_cap, char *err, int err_cap)
+{
+    return sign_adhoc_cb(user, framework_dir, exe, mode, mode_cap, identifier, identifier_cap, err, err_cap);
 }
 
 /* "Sign again to play": a framework a build signed ad hoc because no .p12 was here (export only) is signed again with the identity the player has imported since, the way stage 4b
@@ -639,6 +673,39 @@ static int bundle_dir(char *out, size_t n)
  * long (the simulator: a 52 GB block, a census of 2,600 regions) the pad wins the race. Measured: an exported game's player on the simulator (docs/APP-RUST.md, "Found while testing").
  * The profile's path is in the config the app wrote; the file is final by the time any host is loaded (stage 5 is the only thing that loads one), so the variable is set here, before
  * the chain starts. The proper fix is in ibuilder-pipeline (sys/boot.rs: setenv before dlopen), which this package does not own; this keeps the shim safe either way. */
+/* The data container's root in `p` (`.../Containers/Data/Application/<UUID>`): the length of that prefix, 0 when `p` is not inside one. */
+static size_t data_container_prefix(const char *p)
+{
+    static const char marker[] = "/Containers/Data/Application/";
+    const char *at = strstr(p, marker);
+    if (at == NULL) return 0;
+    const char *id = at + sizeof marker - 1;
+    if (strlen(id) < 36) return 0;
+    for (int i = 0; i < 36; i++) {
+        char c = id[i];
+        int dash = (i == 8 || i == 13 || i == 18 || i == 23);
+        if (dash ? c != '-' : !isxdigit((unsigned char) c)) return 0;
+    }
+    if (id[36] != 0 && id[36] != '/') return 0;
+    return (size_t) (id + 36 - p);
+}
+
+/* The app's data container changes when it is reinstalled or updated, and iOS moves the contents along: a path the config wrote under the old container is the same file under this one.
+ * `path` is rewritten onto the container `docs` is in (the Rust core does the same for every key it reads: ibuilder-pipeline/src/rebase.rs). `/var` and `/private/var` are one place. */
+static void rebase_to_container(const char *docs, char *path, size_t n)
+{
+    size_t dn = data_container_prefix(docs), pn = data_container_prefix(path);
+    if (dn == 0 || pn == 0) return;
+    const char *d = docs, *p = path;
+    size_t dl = dn, pl = pn;
+    if (strncmp(d, "/private/", 9) == 0) { d += 8; dl -= 8; }
+    if (strncmp(p, "/private/", 9) == 0) { p += 8; pl -= 8; }
+    if (dl == pl && strncmp(d, p, dl) == 0) return;          /* the same container */
+    char out[PATH_MAX];
+    snprintf(out, sizeof out, "%.*s%s", (int) dn, docs, path + pn);
+    snprintf(path, n, "%s", out);
+}
+
 static void preset_profile_env(const char *docs, const char *cfg)
 {
     char path[PATH_MAX] = {0}, line[PATH_MAX + 16];
@@ -652,6 +719,7 @@ static void preset_profile_env(const char *docs, const char *cfg)
         fclose(f);
     }
     if (path[0] == 0) snprintf(path, sizeof path, "%s/profile.tsv", docs);
+    rebase_to_container(docs, path, sizeof path);   /* a config written before a reinstall names the old container */
     setenv("DM_PROFILE", path, 1);
     logln("[gameapp] chain: DM_PROFILE=%s set before any host is loaded", path);
 }
@@ -664,21 +732,19 @@ static void preset_profile_env(const char *docs, const char *cfg)
  *   int gameapp_request_stop(int kind)   kind 1 = PAUSE, 2 = CANCEL, anything else withdraws the request; returns the request in effect (0, 1, 2). A cancel overrides a pause, a
  *                                        pause never overrides a cancel. The run then returns 131 (paused: everything kept, run the chain again to continue) or 130 (cancelled).
  *                                        A request is cleared when a run STARTS: raise it only while gameapp_run_chain is running, and keep a Pause pressed earlier yourself.
- *   void gameapp_cancel_chain(void)      a cancel of the run that is going (as gameapp_request_stop(2)); a no-op when no chain is running.
+ *   void gameapp_cancel_chain(void)      gameapp_request_stop(2), kept for the symbol; a cancel with no chain running is cleared when the next run starts.
  *
- * gameapp_request_stop needs no handle, so it has no window between ibuilder_create and the store of g_chain: it is the one to P/Invoke. */
-static _Atomic(ibuilder_t *) g_chain;
-void gameapp_cancel_chain(void)
-{
-    ibuilder_t *h = atomic_load(&g_chain);
-    if (h != NULL) ibuilder_cancel(h);
-}
-
+ * Neither touches a handle: gameapp_cancel_chain used to load the running chain's handle and ibuilder_cancel it, racing gameapp_run_chain's ibuilder_destroy (a use after free). */
 int gameapp_request_stop(int kind)
 {
     int in_effect = ibuilder_request_stop(kind);
     logln("[gameapp] chain: stop requested (kind %d: %s) -> %d", kind, kind == IBUILDER_STOP_PAUSE ? "pause" : kind == IBUILDER_STOP_CANCEL ? "cancel" : "withdrawn", in_effect);
     return in_effect;
+}
+
+void gameapp_cancel_chain(void)
+{
+    (void) gameapp_request_stop(IBUILDER_STOP_CANCEL);
 }
 
 /* ---- the entry the managed app P/Invokes: gameapp_run_chain() -------------------------------------------------------------------------------------
@@ -726,7 +792,6 @@ int gameapp_run_chain(void)
         logln("[gameapp] ibuilder_create failed (%d): %s", err, m);
         return 2;
     }
-    atomic_store(&g_chain, h);
     logln("[gameapp] chain: ibuilder %s (ABI %u), bundle=%s", ibuilder_version(), ibuilder_abi_version(), bundle);
     logln("[gameapp] chain: no embedded interpreter; documents=%s config=%s", docs, cfg);
     int rc = ibuilder_run_chain(h, cfg);
@@ -734,7 +799,6 @@ int gameapp_run_chain(void)
     ibuilder_chain_status(h, st, (int) sizeof st);
     for (char *p = st; *p; p++) if (*p == '\n') *p = ' ';
     logln("[gameapp] chain: ibuilder_run_chain -> %d (%s)", rc, st);
-    atomic_store(&g_chain, NULL);
     ibuilder_destroy(h);
     return rc;
 }

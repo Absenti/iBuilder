@@ -128,7 +128,7 @@ fn an_lz4_block_that_declares_more_than_the_cap_is_refused_with_the_cap_named() 
     x.push(0x40); // flags: LZ4
     x.extend_from_slice(&(14u32).to_le_bytes()); // file size field
     x.extend_from_slice(&(0xFFFF_FFF0u32).to_le_bytes()); // decoded size
-    let e = red(xnb_decompress(&x, "/x.xnb").unwrap_err());
+    let e = red(xnb_decompress(&x, "/x.xnb", false).unwrap_err());
     assert!(
         e.contains("1073741824") && e.contains("declares 4294967280"),
         "{e}"
@@ -137,7 +137,7 @@ fn an_lz4_block_that_declares_more_than_the_cap_is_refused_with_the_cap_named() 
     let mut y = x.clone();
     y[10..14].copy_from_slice(&(64u32).to_le_bytes());
     y.extend_from_slice(&[0xF0, 0xFF, 0xFF]);
-    let e = red(xnb_decompress(&y, "/x.xnb").unwrap_err());
+    let e = red(xnb_decompress(&y, "/x.xnb", false).unwrap_err());
     assert!(
         e.starts_with("LZ4BlockError:") && !e.contains("passes"),
         "{e}"
@@ -226,6 +226,7 @@ fn with_cx<T>(f: impl FnOnce(&Ctx<'_>) -> T) -> T {
         zdicts: &dicts,
         log: &log,
         files: &files,
+        oodle: None,
         bahs_var: RefCell::new(HashMap::new()),
     };
     f(&cx)

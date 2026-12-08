@@ -167,6 +167,10 @@ pub fn bnsh_in(d: &[u8], label: &str, out: &mut Vec<Shader>) -> Res<()> {
 // ---- BAHS (agl's sharcb) ----------------------------------------------------------------------------------------------------
 
 pub fn bahs_shaders(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<Shader>> {
+    // 2b67b381: agl's .sharcfb shares the BAHS magic, but holds reflection and fallback data without NVN control sections
+    if label.ends_with(".sharcfb") && d.len() >= 0x20 && u32le(d, 8)? as usize == d.len() && !contains(d, &CTL_MAGIC) {
+        return Ok(vec![]);
+    }
     field_ok(d, 0x18, 8, &format!("{label} BAHS header"))?;
     let (rsz, region) = (u32le(d, 0x18)? as usize, u32le(d, 0x1c)? as usize);
     if region + rsz > d.len() {
@@ -571,11 +575,8 @@ pub fn needle_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
         let end = h + size;
         let mut c = find_in(d, &CTL_MAGIC, h + 12, end);
         while let Some(cc) = c {
-            let (desc, cmin, own) = rec(nvn2_ctl(at(
-                d,
-                cc,
-                NVN2_KEY_CTL.min(end.saturating_sub(cc)),
-            )));
+            let nvn2 = nvn2_ctl(at(d, cc, NVN2_KEY_CTL.min(end.saturating_sub(cc))));
+            let (desc, cmin, own) = rec(nvn2);
             if size < desc + cmin {
                 break; // too small for this kind of payload: not a container
             }
@@ -589,7 +590,10 @@ pub fn needle_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
                 u32le(d, s + 0x38)? as usize,
                 u32le(d, s + 0x3c)? as usize,
             );
-            if co != desc || cn < cmin || cn != u32le(d, cc + own)? as usize {
+            // 2b67b381: an NVN1 control header gives its own length, which the stored span may exceed (SONIC FORCES: 0x80 bytes of trailing data in one record); an NVN2
+            // section's own length is still the span
+            let control_size = u32le(d, cc + own)? as usize;
+            if co != desc || !(cmin <= control_size && control_size <= cn) || (nvn2 && control_size != cn) {
                 red!("{label} NEEDLE @{h:#x}: invalid control offset or control length at {s:#x}");
             }
             if ko < co + cn || kn == 0 || (co + cn).max(ko + kn) > end - s {
@@ -597,7 +601,7 @@ pub fn needle_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
                     "{label} NEEDLE @{h:#x}: NVN section at {s:#x} is outside its HNSHV002 container"
                 );
             }
-            let (ctl, code) = (at(d, cc, cn), at(d, s + ko, kn));
+            let (ctl, code) = (at(d, cc, control_size), at(d, s + ko, kn));
             let st = glslc_stage(ctl, code)?;
             let w = match st {
                 Some(st) => check(st, ctl, code)?.map(str::to_string),
@@ -1207,46 +1211,124 @@ impl<'a> RdNet<'a> {
     }
 }
 
-/// `mgfx_effect(d, p, label)`: a MonoGame effect at d[p:]; None when the header is not version 8's (or 5's) or its first shader is not an NVN one
+/// `mgfx_effect(d, p, label)`: a MonoGame effect at d[p:]; None when the header is not version 5's, 8's or 10's (3bcf8213: MonoGame 3.8+, i32 counts and indices, a trailing `MGFX`) or
+/// its first shader is not an NVN one. A read past the data inside the effect is its red line (`effect is truncated`)
 pub fn mgfx_effect(d: &[u8], p: usize, label: &str) -> Res<Option<Vec<Shader>>> {
-    let v5 = eq_at(d, p + 4, b"\x05");
-    if !eq_at(d, p + 4, b"\x08") && !v5 {
-        return Ok(None);
-    }
+    let ver = if p + 5 <= d.len() {
+        Some(d[p + 4])
+    } else {
+        None
+    };
+    let (v5, v10) = match ver {
+        Some(5) => (true, false),
+        Some(8) => (false, false),
+        Some(10) => (false, true),
+        _ => return Ok(None),
+    };
+    let xnb = {
+        let l = label.to_lowercase();
+        l.ends_with(".xnb") || l.ends_with(".zxnb")
+    };
     let mut r = RdNet {
         d,
         p: p + if v5 { 6 } else { 10 },
     };
-    let head = (|| -> Res<bool> {
-        for _ in 0..r.u8()? {
+    // `count()`: i32 in version 10, u8 before
+    fn count(r: &mut RdNet<'_>, v10: bool) -> Res<i64> {
+        if v10 {
+            let v = i32le(r.d, r.p)? as i64;
+            r.p += 4;
+            Ok(v)
+        } else {
+            Ok(r.u8()? as i64)
+        }
+    }
+    let head = (|| -> Res<Option<i64>> {
+        let ncb = count(&mut r, v10)?;
+        if !(0..0x1000).contains(&ncb) {
+            return Ok(None);
+        }
+        for _ in 0..ncb {
             if !v5 {
                 r.str()?;
             }
             r.raw(2);
-            let k = r.u8()? as usize;
-            r.raw(3 * k);
+            let npar = count(&mut r, v10)?;
+            if !(0..0x10000).contains(&npar) {
+                return Ok(None);
+            }
+            r.raw((if v10 { 6 } else { 3 }) * npar as usize);
         }
-        // shader count, then the first shader's stage, length (and control length)
+        let nsh = count(&mut r, v10)?;
+        if !(1..0x1000).contains(&nsh) || r.p + 13 > d.len() {
+            return Ok(None);
+        }
+        // the first shader's stage, length (and control length)
         let bad = if v5 {
-            !eq_at(d, r.p + 6, &GLSLC_MAGIC)
+            !eq_at(d, r.p + 5, &GLSLC_MAGIC)
         } else {
-            !eq_at(d, r.p + 10, &CTL_MAGIC)
+            !eq_at(d, r.p + 9, &CTL_MAGIC)
         };
-        Ok(bad)
+        Ok((!bad).then_some(nsh))
     })();
-    match head {
-        Ok(false) => {}
-        _ => return Ok(None),
+    let nsh = match head {
+        Ok(Some(n)) => n,
+        _ => return Ok(None), // `except (IndexError, struct.error): return None`
+    };
+    let mut out: Vec<Shader> = Vec::new();
+    let body = mgfx_body(d, p, label, &mut r, v5, v10, xnb, nsh, &mut out);
+    match body {
+        Ok(false) => return Ok(None),
+        Ok(true) => {}
+        Err(Failure::Red(m)) if m.starts_with("IndexError") || m.starts_with("struct.error") => {
+            red!(
+                "{label} MGFX @{p:#x}: effect is truncated at {:#x} (size {:#x})",
+                r.p,
+                d.len()
+            );
+        }
+        Err(e) => return Err(e),
     }
-    let xnb = label.ends_with(".xnb");
-    fn no_annotations(r: &mut RdNet<'_>, label: &str, p: usize) -> Res<()> {
-        if r.u8()? != 0 {
+    // in Bastion's 24 XNB files the length in front of 'MGFX' runs to the file's end, about 0xff0 bytes past the effect, all zeros
+    if r.p > d.len() || (xnb && sl(d, r.p, d.len()).iter().any(|&b| b != 0)) {
+        red!(
+            "{label} MGFX @{p:#x}: the effect ends at {:#x}, the file at {:#x}",
+            r.p,
+            d.len()
+        );
+    }
+    Ok(Some(out))
+}
+
+/// The shaders, parameters, techniques and passes of an effect whose header `mgfx_effect` accepted (the body of the Python's second `try`): `Ok(false)` is its `return None` (a stray
+/// `MGFX` whose shader runs past the data); an `IndexError` / `struct.error` is the caller's truncation line
+#[allow(clippy::too_many_arguments)]
+fn mgfx_body(
+    d: &[u8],
+    p: usize,
+    label: &str,
+    r: &mut RdNet<'_>,
+    v5: bool,
+    v10: bool,
+    xnb: bool,
+    nsh: i64,
+    out: &mut Vec<Shader>,
+) -> Res<bool> {
+    fn count(r: &mut RdNet<'_>, v10: bool) -> Res<i64> {
+        if v10 {
+            let v = i32le(r.d, r.p)? as i64;
+            r.p += 4;
+            Ok(v)
+        } else {
+            Ok(r.u8()? as i64)
+        }
+    }
+    fn no_annotations(r: &mut RdNet<'_>, v10: bool, label: &str, p: usize) -> Res<()> {
+        if count(r, v10)? != 0 {
             red!("{label} MGFX @{p:#x}: annotations (MonoGame writes none)");
         }
         Ok(())
     }
-    let mut out: Vec<Shader> = Vec::new();
-    let nsh = r.u8()?;
     for i in 0..nsh {
         let vs = r.u8()? as usize;
         let n = r.u32()? as usize;
@@ -1257,7 +1339,7 @@ pub fn mgfx_effect(d: &[u8], p: usize, label: &str) -> Res<Option<Vec<Shader>>> 
                     "{label} MGFX @{p:#x}: shader {i} claims {n:#x} bytes past the end of the file"
                 );
             }
-            return Ok(None);
+            return Ok(false);
         }
         let bc = r.raw(n);
         let (st, ctl, code): (Option<St>, Vec<u8>, Vec<u8>);
@@ -1268,7 +1350,11 @@ pub fn mgfx_effect(d: &[u8], p: usize, label: &str) -> Res<Option<Vec<Shader>>> 
                 false,
                 &[],
             )?;
-            if vs > 1 || g.len() != 1 || bc[..4] != GLSLC_MAGIC || u32le(bc, 0x44)? as usize != n {
+            if vs > 1
+                || g.len() != 1
+                || sl(bc, 0, 4) != GLSLC_MAGIC
+                || u32le(bc, 0x44)? as usize != n
+            {
                 red!(
                     "{label} MGFX @{p:#x} shader {i}: {n:#x} bytes, not one GLSLC output of one stage"
                 );
@@ -1341,11 +1427,15 @@ pub fn mgfx_effect(d: &[u8], p: usize, label: &str) -> Res<Option<Vec<Shader>>> 
             }
         }
     }
-    fn params(r: &mut RdNet<'_>, label: &str, p: usize, depth: usize) -> Res<u8> {
+    #[allow(clippy::too_many_arguments)]
+    fn params(r: &mut RdNet<'_>, v10: bool, label: &str, p: usize, depth: usize) -> Res<i64> {
         if depth > 64 {
             red!("{label} MGFX @{p:#x}: parameters nest too deep");
         }
-        let n = r.u8()?;
+        let n = count(r, v10)?;
+        if !(0..0x10000).contains(&n) {
+            red!("{label} MGFX @{p:#x}: invalid parameter count {n}");
+        }
         for _ in 0..n {
             let two = r.raw(2);
             let typ = *two
@@ -1353,10 +1443,10 @@ pub fn mgfx_effect(d: &[u8], p: usize, label: &str) -> Res<Option<Vec<Shader>>> 
                 .ok_or_else(|| Failure::Red("IndexError: index out of range".into()))?;
             r.str()?;
             r.str()?;
-            no_annotations(r, label, p)?;
+            no_annotations(r, v10, label, p)?;
             let (rows, cols) = (r.u8()? as usize, r.u8()? as usize);
-            let a = params(r, label, p, depth + 1)? as usize;
-            let b = params(r, label, p, depth + 1)? as usize;
+            let a = params(r, v10, label, p, depth + 1)?;
+            let b = params(r, v10, label, p, depth + 1)?;
             if a + b != 0 {
                 continue;
             }
@@ -1368,38 +1458,93 @@ pub fn mgfx_effect(d: &[u8], p: usize, label: &str) -> Res<Option<Vec<Shader>>> 
         }
         Ok(n)
     }
-    params(&mut r, label, p, 0)?;
-    for _ in 0..r.u8()? {
+    params(r, v10, label, p, 0)?;
+    let none: i64 = if v10 { -1 } else { 255 };
+    let ntech = count(r, v10)?;
+    if !(0..0x1000).contains(&ntech) {
+        red!("{label} MGFX @{p:#x}: invalid technique count {ntech}");
+    }
+    for _ in 0..ntech {
         // techniques
         r.str()?;
-        no_annotations(&mut r, label, p)?;
-        for _ in 0..r.u8()? {
+        no_annotations(r, v10, label, p)?;
+        let npass = count(r, v10)?;
+        if !(0..0x1000).contains(&npass) {
+            red!("{label} MGFX @{p:#x}: invalid pass count {npass}");
+        }
+        for _ in 0..npass {
             // passes: name, annotations, vertex / pixel shader index, then the blend, depth-stencil and rasterizer states when present
             r.str()?;
-            no_annotations(&mut r, label, p)?;
-            let (v, f) = (r.u8()? as usize, r.u8()? as usize);
-            if (v != 255 && v >= out.len()) || (f != 255 && f >= out.len()) {
-                red!(
-                    "{label} MGFX @{p:#x}: a pass names shader {v} / {f} of {}",
-                    out.len()
-                );
+            no_annotations(r, v10, label, p)?;
+            let (v, f) = (count(r, v10)?, count(r, v10)?);
+            let n = out.len() as i64;
+            if (v != none && !(0..n).contains(&v)) || (f != none && !(0..n).contains(&f)) {
+                red!("{label} MGFX @{p:#x}: a pass names shader {v} / {f} of {n}");
             }
-            for n in [18usize, 25, 12] {
+            for k in [18usize, 25, 12] {
                 if r.u8()? != 0 {
-                    r.raw(n);
+                    r.raw(k);
                 }
             }
         }
     }
-    // in Bastion's 24 XNB files the length in front of 'MGFX' runs to the file's end, about 0xff0 bytes past the effect, all zeros
-    if r.p > d.len() || (xnb && sl(d, r.p, d.len()).iter().any(|&b| b != 0)) {
+    if v10 && r.raw(4) != MGFX {
         red!(
-            "{label} MGFX @{p:#x}: the effect ends at {:#x}, the file at {:#x}",
-            r.p,
-            d.len()
+            "{label} MGFX @{p:#x}: missing trailing MGFX signature at {:#x}",
+            r.p - 4
         );
     }
-    Ok(Some(out))
+    Ok(true)
+}
+
+/// `_xnb_varint(buf, pos)`: a .NET 7-bit encoded int → (value, next position); `None` when the buffer ends inside it, -1 when it does not end within 5 bytes
+fn xnb_varint(buf: &[u8], mut pos: usize) -> (Option<i64>, usize) {
+    let (mut val, mut sh) = (0i64, 0u32);
+    while pos < buf.len() {
+        let b = buf[pos];
+        pos += 1;
+        val |= ((b & 0x7f) as i64) << sh;
+        if b < 0x80 {
+            return (Some(val), pos);
+        }
+        sh += 7;
+        if sh >= 35 {
+            return (Some(-1), pos);
+        }
+    }
+    (None, pos)
+}
+
+/// `_xnb_has_effect_reader(d)` (551228c9): an uncompressed XNB (with or without its 10-byte header) whose type reader table names an `.EffectReader`
+pub fn xnb_has_effect_reader(d: &[u8]) -> bool {
+    let mut pos = 0usize;
+    if starts(d, b"XNB") {
+        if d.len() < 11 || (d[4] == 5 && d[5] & 0xc0 != 0) {
+            return false;
+        }
+        pos = 10;
+    }
+    let (n, p) = xnb_varint(d, pos);
+    pos = p;
+    let Some(n) = n.filter(|n| (0..=0x10000).contains(n)) else {
+        return false;
+    };
+    for _ in 0..n {
+        let (ln, p) = xnb_varint(d, pos);
+        pos = p;
+        let Some(ln) = ln.filter(|l| (0..=0x10000).contains(l)) else {
+            return false;
+        };
+        let ln = ln as usize;
+        if pos + ln + 4 > d.len() {
+            return false;
+        }
+        if contains(&d[pos..pos + ln], b".EffectReader") {
+            return true;
+        }
+        pos += ln + 4;
+    }
+    false
 }
 
 pub fn mgfx_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
@@ -1407,10 +1552,104 @@ pub fn mgfx_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
     for m in find_all(d, MGFX) {
         out.extend(mgfx_effect(d, m, label)?.unwrap_or_default());
     }
-    if label.ends_with(".xnb") && contains(at(d, 0, 0x200), b"EffectReader") && out.is_empty() {
-        red!("{label}: an XNB effect without an MGFX version 5 or 8 effect of NVN shaders");
+    let l = label.to_lowercase();
+    if (l.ends_with(".xnb") || l.ends_with(".zxnb"))
+        && (xnb_has_effect_reader(d) || contains(at(d, 0, 0x200), b".EffectReader"))
+        && out.is_empty()
+    {
+        red!("{label}: an XNB effect without an MGFX version 5, 8 or 10 effect of NVN shaders");
     }
     Ok(out)
+}
+
+/// `zxnb_effect(path, label)` (3bcf8213, 551228c9): a raw-DEFLATE `.zxnb` (Tribute Games' ParisEngine: TMNT: Shredder's Revenge has 1,547, 13 of them effects): the whole decompressed XNB
+/// when its type reader table names an `.EffectReader` (or the XNB is itself LZX / LZ4-compressed), `Some(empty)` for any other asset, `None` when the file is not raw DEFLATE. Only the
+/// head is inflated for the others (as the Python's incremental reads: the zlib model stops where the output it asks for is out, so a damage past the head goes unseen as there)
+pub fn zxnb_effect(data: &[u8], label: &str) -> Res<Option<Vec<u8>>> {
+    use crate::inflate::{Wrap, run_as_zlib};
+    let limit = (crate::archive::GZIP_FLOOR as u64)
+        .max(crate::archive::NEST as u64 * data.len() as u64) as usize;
+    // the first `need` bytes of the stream (fewer when it ends or the file does): (bytes, eof)
+    let pull = |need: usize| -> Result<(Vec<u8>, bool), String> {
+        let z = run_as_zlib(data, Wrap::Raw, Some(need.min(limit + 1)))?;
+        Ok((z.out, z.eof))
+    };
+    let Ok((mut head, mut eof)) = pull(10) else {
+        return Ok(None);
+    };
+    if head.len() < 10 || &head[..3] != b"XNB" {
+        return Ok(Some(Vec::new()));
+    }
+    let bad = |e: String| Failure::Red(format!("{label}: invalid raw-DEFLATE stream ({e})"));
+    let mut is_effect = head[4] == 5 && head[5] & 0xc0 != 0;
+    if !is_effect {
+        // the reader table, pulled as far as each read needs
+        let have = |need: usize, head: &mut Vec<u8>, eof: &mut bool| -> Res<()> {
+            if head.len() < need && !*eof && head.len() <= limit {
+                let (h, e) = pull(need).map_err(bad)?;
+                *head = h;
+                *eof = e;
+            }
+            Ok(())
+        };
+        let varint =
+            |mut pos: usize, head: &mut Vec<u8>, eof: &mut bool| -> Res<(Option<i64>, usize)> {
+                let (mut val, mut sh) = (0i64, 0u32);
+                loop {
+                    have(pos + 1, head, eof)?;
+                    if pos >= head.len() {
+                        return Ok((None, pos));
+                    }
+                    let b = head[pos];
+                    pos += 1;
+                    val |= ((b & 0x7f) as i64) << sh;
+                    if b < 0x80 {
+                        return Ok((Some(val), pos));
+                    }
+                    sh += 7;
+                    if sh >= 35 {
+                        return Ok((Some(-1), pos));
+                    }
+                }
+            };
+        let (n, mut pos) = varint(10, &mut head, &mut eof)?;
+        if let Some(n) = n.filter(|n| (0..=0x10000).contains(n)) {
+            for _ in 0..n {
+                let (ln, p) = varint(pos, &mut head, &mut eof)?;
+                pos = p;
+                let Some(ln) = ln.filter(|l| (0..=0x10000).contains(l)) else {
+                    break;
+                };
+                let ln = ln as usize;
+                have(pos + ln + 4, &mut head, &mut eof)?;
+                if head.len() > limit {
+                    red!("{label}: raw-DEFLATE stream expands beyond its {limit:#x} byte budget");
+                }
+                if pos + ln > head.len() {
+                    if !eof {
+                        red!("{label}: truncated raw-DEFLATE stream");
+                    }
+                    break;
+                }
+                if contains(&head[pos..pos + ln], b".EffectReader") {
+                    is_effect = true;
+                    break;
+                }
+                pos += ln + 4;
+            }
+        }
+    }
+    if !is_effect {
+        return Ok(Some(Vec::new()));
+    }
+    let z = run_as_zlib(data, Wrap::Raw, Some(limit + 1)).map_err(bad)?;
+    if z.out.len() > limit {
+        red!("{label}: raw-DEFLATE stream expands beyond its {limit:#x} byte budget");
+    }
+    if !z.eof {
+        red!("{label}: truncated raw-DEFLATE stream");
+    }
+    Ok(Some(z.out))
 }
 
 // ---- Monolith HCPS / SLCT -----------------------------------------------------------------------------------------------------
@@ -1560,4 +1799,103 @@ pub fn slct_shaders(d: &[u8], base: usize, label: &str) -> Res<Vec<Shader>> {
     }
     header.extend_from_slice(at(d, base, size));
     hcps_shaders(&header, 0, &format!("{label}#SLCT@{base:#x}"))
+}
+
+// ---- GLSLCOBJ (Monster Boy) and HBH1 (Level-5) ------------------------------------------------------------------------------
+
+/// `glslcobj_shaders(data, label)`: paired graphics stages from a loose `.glslcobj` (Monster Boy).
+pub fn glslcobj_shaders(data: &[u8], label: &str) -> Res<Vec<Shader>> {
+    if data.len() < 24 {
+        red!("{label}: truncated GLSLCOBJ header");
+    }
+    let count = u32le(data, 0)?;
+    let name_size = u32le(data, 4)? as usize;
+    let first = u64le(data, 8)? as usize;
+    let second = u64le(data, 16)? as usize;
+    if count != 2
+        || name_size == 0
+        || 24usize.checked_add(name_size).is_none_or(|e| e > first)
+        || !(first < second && second < data.len())
+    {
+        red!("{label}: invalid GLSLCOBJ stage table");
+    }
+    if data[24 + name_size - 1] != 0 {
+        red!("{label}: unterminated GLSLCOBJ program name");
+    }
+    let mut found: Vec<Shader> = Vec::with_capacity(2);
+    for (start, end) in [(first, second), (second, data.len())] {
+        let code_start = start + 16;
+        if code_start > end {
+            red!("{label}: truncated GLSLCOBJ stage header at {start:#x}");
+        }
+        let stage_id = u32le(data, start)?;
+        let code_size = u32le(data, start + 4)? as usize;
+        let ctl_size = u32le(data, start + 8)? as usize;
+        let ctl_start = u32le(data, start + 12)? as usize;
+        let code_end = code_start.saturating_add(code_size);
+        let ctl_end = ctl_start.saturating_add(ctl_size);
+        if code_end > ctl_start || ctl_end > end {
+            red!("{label}: invalid GLSLCOBJ stage bounds at {start:#x}");
+        }
+        let code = &data[code_start..code_end];
+        let ctl = &data[ctl_start..ctl_end];
+        let stage = glslc_stage(ctl, code)?;
+        let want_id = match stage {
+            Some(St::Vs) => Some(0u32),
+            Some(St::Ps) => Some(1u32),
+            _ => None,
+        };
+        if want_id != Some(stage_id) || found.iter().any(|s| Some(s.st) == stage) {
+            red!("{label}: invalid GLSLCOBJ stage at {start:#x}");
+        }
+        let st = stage.unwrap();
+        if let Some(why) = check(st, ctl, code)? {
+            red!("{label}: GLSLCOBJ {}: {why}", st.short());
+        }
+        found.push(sh(format!("{label}#var"), st, ctl, code));
+    }
+    Ok(found)
+}
+
+pub const HBH1: &[u8; 4] = b"HBH1";
+
+/// `hbh1_shader(d, label)`: a Level-5 stage in an `HBH1` file (`NXGL` v1 block).
+pub fn hbh1_shader(d: &[u8], label: &str) -> Res<Shader> {
+    let wh = format!("{label} HBH1");
+    field_ok(d, 0x24, 8, &wh)?;
+    let start = u32le(d, 0x24)? as usize;
+    let size = u32le(d, 0x28)? as usize;
+    if start < 0x40 || size < 0x20 || start.checked_add(size).is_none_or(|e| e > d.len()) {
+        red!("{wh}: invalid NXGL block range");
+    }
+    field_ok(d, start, 24, &wh)?;
+    let magic = &d[start..start + 4];
+    let version = u32le(d, start + 4)?;
+    let code_at = u32le(d, start + 8)? as usize;
+    let code_size = u32le(d, start + 12)? as usize;
+    let ctl_at = u32le(d, start + 16)? as usize;
+    let ctl_size = u32le(d, start + 20)? as usize;
+    if magic != b"NXGL" || version != 1 {
+        red!("{wh}: expected NXGL version 1");
+    }
+    if !(code_size > 0
+        && ctl_size >= 0x760
+        && code_at >= 0x20
+        && code_at.checked_add(code_size).is_some_and(|e| e <= ctl_at)
+        && size.checked_sub(ctl_size).is_some_and(|lim| ctl_at <= lim))
+    {
+        red!("{wh}: invalid NXGL code or control range");
+    }
+    let code = &d[start + code_at..start + code_at + code_size];
+    let ctl = &d[start + ctl_at..start + ctl_at + ctl_size];
+    let Some(stage) = glslc_stage(ctl, code)? else {
+        red!("{wh}: unknown shader stage");
+    };
+    if stage != St::Cs && code_size < 0x80 {
+        red!("{wh}: truncated graphics code header");
+    }
+    if let Some(why) = check(stage, ctl, code)? {
+        red!("{wh}: {why}");
+    }
+    Ok(sh(format!("{label}#HBH1@{start:#x}"), stage, ctl, code))
 }

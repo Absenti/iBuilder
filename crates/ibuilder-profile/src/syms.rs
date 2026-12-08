@@ -30,10 +30,10 @@ fn rd<const N: usize>(img: &[u8], off: usize) -> Result<[u8; N]> {
 /// empty names are skipped.
 pub fn dynsyms(img: &[u8]) -> Result<Vec<Sym>> {
     let mod0 = u32::from_le_bytes(rd(img, 4)?) as usize;
-    if img.get(mod0..mod0 + 4) != Some(b"MOD0") {
+    if mod0.checked_add(4).and_then(|e| img.get(mod0..e)) != Some(b"MOD0") {
         return fmt_err("no MOD0");
     }
-    let rel = i32::from_le_bytes(rd(img, mod0 + 4)?) as i64;
+    let rel = i32::from_le_bytes(rd(img, mod0.saturating_add(4))?) as i64;
     let dyn_off = usize::try_from(mod0 as i64 + rel)
         .map_err(|_| Error::Format("negative dynamic table offset".into()))?;
     let mut tags: Vec<(i64, u64)> = Vec::new();
@@ -52,15 +52,16 @@ pub fn dynsyms(img: &[u8]) -> Result<Vec<Sym>> {
         return fmt_err("KeyError: the dynamic table has no DT_SYMTAB / DT_STRTAB");
     };
     let n: i64 = match tag(4) {
-        Some(hash) => u32::from_le_bytes(rd(img, hash as usize + 4)?) as i64,
-        None => (strtab as i64 - symtab as i64).div_euclid(24),
+        // offsets a damaged image says: saturating (an overflow panicked in a debug build, and wrapped to the head of the image in a release one)
+        Some(hash) => u32::from_le_bytes(rd(img, (hash as usize).saturating_add(4))?) as i64,
+        None => (strtab as i64).saturating_sub(symtab as i64).div_euclid(24),
     };
     let mut out = Vec::new();
     for i in 1..n.max(0) as usize {
-        let base = (symtab as usize).saturating_add(i * 24);
+        let base = (symtab as usize).saturating_add(i.saturating_mul(24));
         let name = u32::from_le_bytes(rd(img, base)?) as usize;
-        let info = rd::<1>(img, base + 4)?[0];
-        let shndx = u16::from_le_bytes(rd(img, base + 6)?);
+        let info = rd::<1>(img, base.saturating_add(4))?[0];
+        let shndx = u16::from_le_bytes(rd(img, base.saturating_add(6))?);
         let s0 = (strtab as usize).saturating_add(name);
         let tail = img
             .get(s0..)
@@ -264,6 +265,36 @@ fn vk_names(t: &str, out: &mut BTreeSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An image whose MOD0 points to a dynamic table of `tags` (and a zero tag after them).
+    fn image(tags: &[(i64, u64)]) -> Vec<u8> {
+        let mut img = vec![0u8; 32];
+        img[4..8].copy_from_slice(&16u32.to_le_bytes());
+        img[16..20].copy_from_slice(b"MOD0");
+        img[20..24].copy_from_slice(&16i32.to_le_bytes());
+        for (t, v) in tags.iter().chain([(0i64, 0u64)].iter()) {
+            img.extend_from_slice(&t.to_le_bytes());
+            img.extend_from_slice(&v.to_le_bytes());
+        }
+        img.extend_from_slice(&[0u8; 64]);
+        img
+    }
+
+    #[test]
+    fn offsets_a_damaged_image_says_are_refused_not_overflowed() {
+        // DT_HASH at the end of the address space: its count's offset overflowed
+        assert!(dynsyms(&image(&[(4, u64::MAX - 1), (5, 0x40), (6, 0x40)])).is_err());
+        // DT_STRTAB - DT_SYMTAB past i64: no symbol, no panic
+        assert_eq!(
+            dynsyms(&image(&[(5, 1u64 << 63), (6, (1u64 << 63) - 1)])).unwrap(),
+            vec![]
+        );
+        // a symbol table at the end of the address space: its entries' fields overflowed
+        let mut img = image(&[(4, 0x60), (5, 0x70), (6, u64::MAX - 30)]);
+        img[0x64..0x68].copy_from_slice(&3u32.to_le_bytes());
+        assert!(dynsyms(&img).is_err());
+    }
+
     #[test]
     fn areas() {
         assert_eq!(area("_ZN2nn2os17SetMemoryHeapSizeEm"), "nn::os");

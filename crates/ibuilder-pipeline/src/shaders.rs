@@ -16,7 +16,9 @@ use crate::log::Log;
 use crate::memory::{MemSource, SHADER_PER_JOB, mem_line, release_memory, shader_jobs_for_memory};
 use crate::settings::shader_pulling_wanted;
 use crate::shaderpack::{
-    aoc_images, dlc_signature, install_shader_packs, shader_cache_folder, stale_dlc, top_up_pack,
+    SHADER_PACK_SUFFIX, aoc_images, cache_keep_effective, cache_limit_bytes, dlc_signature,
+    install_shader_packs, prune_lru, set_cache_keep, set_tool_memo, shader_cache_folder, stale_dlc,
+    tool_memo_wanted, top_up_pack,
 };
 use crate::stage::write_stage;
 use crate::stop;
@@ -39,6 +41,10 @@ use std::time::Instant;
 /// "<pause|cancel> <time>", says a person stopped it. The next run then does not take the folder for one an earlier run DIED under (the memory kill that makes a run read and translate on one
 /// thread, below), and goes on at full speed.
 pub const STOPPED_BY_USER: &str = "stopped.by.user";
+/// In the work folder of a FINISHED build whose cache is kept (`shader_cache_keep=1`): the folder holds only the split (`pkg/`, `tables/`, `split.ok`, `resume.json`), which the next build of the
+/// same game, DLC, split version and chain takes as it is (the split is a tenth of a build, and all of a build that finds everything in the cache). The marker makes the next run take the
+/// folder for what it is, not for one the system ended (which would run at half speed and say so)
+pub const KEPT_SPLIT: &str = "kept.split";
 /// In the work folder: how many runs in a row ended under it without a person stopping them (a kill: memory, a crash, the background time running out). Removed with the folder,
 /// and when a person stops the build.
 pub const KILLED_RUNS: &str = "killed.runs";
@@ -50,11 +56,16 @@ pub const PREV_LIBRARY: &str = "prev";
 /// What the build leaves in `<out_dir>/prev/` about the previous library (`ibuilder_shaderbuild::cache::REUSE_FILE`): `state`, `entries`, `looked`, `hits` rows
 pub const PREV_REUSE: &str = "reuse.tsv";
 
-pub const SHADER_TABLES: [&str; 4] = [
+/// The split's tables the build reads from the profile folder (and that ride with the pack, as every `.tsv` of it does). nxnative 34a7b06: `geo_pairs.tsv` (610baa4d, every
+/// vertex / geometry pair of a shader variation: the build composes their mesh libraries, and the library's input digest covers it) and `mesh_pairs.tsv` (685d2aec, the task / mesh /
+/// pixel triples the host prebuilds Metal 4 mesh pipeline bases for, read beside the shader map), kept as `pso_pairs.tsv` is
+pub const SHADER_TABLES: [&str; 6] = [
     "shader_map.tsv",
     "shader_facts.tsv",
     "shader_pairs.tsv",
     "pso_pairs.tsv",
+    "geo_pairs.tsv",
+    "mesh_pairs.tsv",
 ];
 
 fn hex(d: &[u8]) -> String {
@@ -122,7 +133,7 @@ pub fn shader_work_signature(
     if let Some(d) = derived.filter(|d| is_dir(d)) {
         for name in list_names(d) {
             let path = d.join(&name);
-            if name.ends_with(".tsv") && is_file(&path) {
+            if (name.ends_with(".tsv") || name == crate::seedlist::SEED_GZ) && is_file(&path) {
                 h.update(name.as_bytes());
                 h.update(b"\0");
                 if let Ok(b) = fs::read(&path) {
@@ -249,6 +260,10 @@ fn marker_rows(text: &str) -> BTreeMap<String, String> {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
 }
+
+/// Beside `pack.txt`: every reason a shader stayed `.metal` in an AIR build, written by the build (`ibuilder_shaderbuild::build::AIR_FALLBACK_TSV`,
+/// the same name: a test there checks it) into its out folder and kept in the pack.
+pub const AIR_FALLBACK_TSV: &str = "air_fallback.tsv";
 
 /// `pack.txt`'s rows (`<key> TAB <value>`)
 fn pack_rows(text: &str) -> BTreeMap<String, String> {
@@ -431,6 +446,33 @@ fn work_record_rows(work: &Path) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// [`ShaderBackend::prepare_romfs`](crate::adapters::ShaderBackend::prepare_romfs) for the config's `romfs`, before stage 3 reads it (a DirectArchive image's
+/// sidecar opened and registered: the split, the probe and the GL / Vulkan layer then read the game's bytes); what it did goes to the log. Nothing to do
+/// without a backend or an image.
+pub fn prepare_romfs(ctx: &Ctx) -> Result<()> {
+    if let Some(line) = prepare_romfs_quiet(ctx)? {
+        ctx.log(&format!("stage 3 shaders: {line}"));
+    }
+    Ok(())
+}
+
+fn prepare_romfs_quiet(ctx: &Ctx) -> Result<Option<String>> {
+    let Some(backend) = ctx.adapters.shaders.as_deref() else {
+        return Ok(None);
+    };
+    let romfs = Path::new(ctx.cfg.get_or("romfs", ""));
+    if romfs.as_os_str().is_empty() || !romfs.is_file() {
+        return Ok(None);
+    }
+    backend.prepare_romfs(romfs, &ctx.view())
+}
+
+/// [`prepare_romfs`] before a verdict may probe the RomFS (a library split before records existed), without a line on success (a verdict has no
+/// side effects worth a log line): a refusal leaves the probe failing, which splits the game again, where stage 3's own [`prepare_romfs`] stops by name
+fn prepare_romfs_for_verdict(ctx: &Ctx) {
+    let _ = prepare_romfs_quiet(ctx);
+}
+
 /// `split_verdict` of the game's library (`pack.txt`), or None when there is none or it was not made on this device (an imported pack is never second-guessed)
 fn pack_verdict(ctx: &Ctx, tid: &str, pack: &Path) -> Option<SplitVerdict> {
     let rows = pack_rows(&read_text(&pack.join("pack.txt")).ok()?);
@@ -440,6 +482,7 @@ fn pack_verdict(ctx: &Ctx, tid: &str, pack: &Path) -> Option<SplitVerdict> {
     {
         return None;
     }
+    prepare_romfs_for_verdict(ctx);
     Some(split_verdict(
         ctx.adapters.shaders.as_deref(),
         &rows,
@@ -452,6 +495,7 @@ fn pack_verdict(ctx: &Ctx, tid: &str, pack: &Path) -> Option<SplitVerdict> {
 
 /// `split_verdict` of a no-shader marker's text
 fn marker_verdict(ctx: &Ctx, tid: &str, text: &str) -> SplitVerdict {
+    prepare_romfs_for_verdict(ctx);
     split_verdict(
         ctx.adapters.shaders.as_deref(),
         &marker_rows(text),
@@ -462,8 +506,42 @@ fn marker_verdict(ctx: &Ctx, tid: &str, text: &str) -> SplitVerdict {
     )
 }
 
-/// `shaders_will_build`: whether `build_shaders_on_device` would translate this game's shaders (no side effects): it has no library of this host's chain yet, is not marked as
-/// holding none, and its inputs are there.
+/// Whether an on-device pack disagrees with `shader_air_emit`: wanted and the pack was built as `.metal` or with an older AIR compiler fingerprint, or not wanted and the pack
+/// holds AIR libraries (switching the experimental compiler off is how a player gets back to `.metal` libraries when an AIR one draws wrong: without this, the AIR pack stayed until a
+/// manual rebuild). Imported Mac packs (`made` does not start with `"on this device"`) are never invalidated.
+fn stale_air_emit(ctx: &Ctx, pack: &Path) -> Option<String> {
+    let wanted = crate::shaderpack::air_emit_wanted(ctx);
+    let rows = pack_rows(&read_text(&pack.join("pack.txt")).ok()?);
+    if !rows
+        .get("made")
+        .is_some_and(|m| m.starts_with("on this device"))
+    {
+        return None;
+    }
+    // the same reading as the live translations' (`pack_air_emit`)
+    let air = pack_air_emit(pack);
+    if !wanted {
+        return air.then(|| "built with the AIR compiler (.metallib), now off".into());
+    }
+    if !air {
+        return Some("built without AIR (.metallib)".into());
+    }
+    if let Some(want_fp) = ctx
+        .adapters
+        .shaders
+        .as_deref()
+        .and_then(|s| s.air_compiler_fp())
+        && rows.get("air_emit_fp").map(String::as_str) != Some(want_fp.as_str())
+    {
+        return Some(format!("AIR compiler updated ({want_fp})"));
+    }
+    None
+}
+
+/// `shaders_will_build`: whether stage 3 (`do_shaders`) would translate this game's shaders (no side effects on the app's data): it has no library of this host's chain yet, is not marked as
+/// holding none, and its inputs are there. The pack judged is the one `build_shaders_with_mode` judges, after its first two steps: `recover_pack` (an `<id>.old` with no `<id>` is
+/// put back) and `install_shader_packs` (a waiting tar of this id replaces the pack: judged from its skeleton, [`crate::shaderpack::pending_install_view`]).
+/// `tests/contract_equivalence.rs` compares it with `do_shaders` over random states.
 pub fn shaders_will_build(ctx: &Ctx) -> bool {
     let Some(tid) = ctx.title_id() else {
         return false;
@@ -480,8 +558,13 @@ pub fn shaders_will_build(ctx: &Ctx) -> bool {
         return false;
     }
     let pack = ctx.shader_packs.join(&tid);
-    let dlc_sig = dlc_signature(&aoc_images(ctx, &tid));
     let none_marker = with_ext(&pack, ".none");
+    let view = crate::shaderpack::pending_install_view(ctx, &tid);
+    let pack = match &view {
+        Some(v) => v.path().to_path_buf(),
+        None => recovered_pack(&pack),
+    };
+    let dlc_sig = dlc_signature(&aoc_images(ctx, &tid));
     if is_file(&none_marker) {
         let t = read_text(&none_marker).unwrap_or_default();
         if !matches!(marker_verdict(ctx, &tid, &t), SplitVerdict::Stale(_))
@@ -492,19 +575,20 @@ pub fn shaders_will_build(ctx: &Ctx) -> bool {
             return false;
         }
     }
-    if crate::layers::current(&pack, &layer_version(ctx)).is_some()
-        && !matches!(pack_verdict(ctx, &tid, &pack), Some(SplitVerdict::Stale(_)))
-        && stale_dlc(&pack, &dlc_sig).is_none()
-    {
+    // the build's three checks that set the whole pack aside (`set_aside_library` removes it, a GL / Vulkan layer library included) before it looks for a library
+    let stale = matches!(pack_verdict(ctx, &tid, &pack), Some(SplitVerdict::Stale(_)))
+        || stale_dlc(&pack, &dlc_sig).is_some()
+        || stale_air_emit(ctx, &pack).is_some();
+    if !stale && crate::layers::current(&pack, &layer_version(ctx)).is_some() {
         return false; // GL / Vulkan (crate::layers)
     }
     let have = list_names(&pack)
         .iter()
         .any(|n| *n == format!("b-{chain}.img") || *n == format!("b-{chain}"));
-    if have
+    if !stale
+        && have
         && map_has_rows(&pack.join("shader_map.tsv"))
-        && !matches!(pack_verdict(ctx, &tid, &pack), Some(SplitVerdict::Stale(_)))
-        && stale_dlc(&pack, &dlc_sig).is_none()
+        && partial_pack(&pack).is_none()
     {
         return false;
     }
@@ -519,6 +603,12 @@ fn with_ext(p: &Path, suffix: &str) -> PathBuf {
     let mut s = p.as_os_str().to_owned();
     s.push(suffix);
     PathBuf::from(s)
+}
+
+/// The game's profile the build reads, `work/profile/<tid>`: its game.tsv is copied there, so the pulling decision reads it there too (it used to read `work/profile`, which never
+/// holds one: a profile turning pso_mtl4 on got no Metal 4 libraries)
+fn work_profile(work: &Path, tid: &str) -> PathBuf {
+    work.join("profile").join(tid)
 }
 
 /// `app_setting`: a row of `Documents/gameapp.settings.tsv` (the app's settings screen writes it), or `default`.
@@ -539,6 +629,17 @@ pub fn app_setting(ctx: &Ctx, key: &str) -> Option<String> {
 pub fn fast_build_setting(ctx: &Ctx) -> bool {
     matches!(
         app_setting(ctx, "fast_build")
+            .unwrap_or_default()
+            .to_lowercase()
+            .as_str(),
+        "1" | "on" | "yes" | "true"
+    )
+}
+
+/// The app's "Gentle background build" setting (`build_gentle_bg`, default off): 1 worker at background QoS, pauses on serious heat.
+pub fn gentle_build_setting(ctx: &Ctx) -> bool {
+    matches!(
+        app_setting(ctx, "build_gentle_bg")
             .unwrap_or_default()
             .to_lowercase()
             .as_str(),
@@ -656,6 +757,24 @@ fn set_aside_library(pack: &Path, work: &Path, chain: &str) -> Option<u64> {
     kept
 }
 
+/// The file a fast-boot build leaves in its profile folder when it built a subset of the shader map (`ibuilder_shaderbuild::build`): `mode`, `built`, `total` rows. The pipeline reads
+/// "partial" from it, and writes it to `pack.txt` as `partial 1` (+ `fast_boot_*`).
+pub const FAST_BOOT_MARKER: &str = "fast_boot.tsv";
+
+/// `(built, total)` when the pack's `pack.txt` says the library is a fast-boot PARTIAL one (`partial 1`)
+pub fn partial_pack(pack: &Path) -> Option<(String, String)> {
+    let rows = pack_rows(&read_text(&pack.join("pack.txt")).ok()?);
+    if rows.get("partial").map(String::as_str) != Some("1") {
+        return None;
+    }
+    let get = |k: &str| {
+        rows.get(&format!("fast_boot_{k}"))
+            .cloned()
+            .unwrap_or_else(|| "?".to_string())
+    };
+    Some((get("built"), get("total")))
+}
+
 fn kept_aside(ctx: &Ctx, kept: Option<u64>) {
     if let Some(bytes) = kept {
         ctx.log(&format!("stage 3 shaders: its library ({}) is kept aside until the new one is built: the shaders that did not change are taken from it instead of translated", gib_text(bytes as f64)));
@@ -669,6 +788,33 @@ fn drop_previous_library(work: &Path) {
         rmtree(&prev);
         if list_names(work).is_empty() {
             let _ = fs::remove_dir(work);
+        }
+    }
+}
+
+/// A finished build with a kept cache (`shader_cache_keep=1`): the work folder keeps the split only (`pkg/`, `tables/`, `split.ok`, `resume.json`: about half a GB for Ocarina) and the
+/// `KEPT_SPLIT` marker; the build's own work (`out/`, `profile/`, `splitjobs/`, the previous library, the work folder's own cache) goes. The next build of the same inputs does not read the
+/// game's shaders again (`ShaderResume::split_done`); a different game, DLC, split version, chain or profile table drops the folder as any stale one.
+fn keep_split_only(ctx: &Ctx, work: &Path) {
+    let keep = ["pkg", "tables", ShaderResume::OK, ShaderResume::FILE];
+    if !keep.iter().all(|n| exists(&work.join(n))) {
+        rmtree(work); // no whole split in it (a build whose split was not marked): nothing to keep
+        return;
+    }
+    for name in list_names(work) {
+        if !keep.contains(&name.as_str()) {
+            remove_path(&work.join(name));
+        }
+    }
+    match write_atomic(&work.join(KEPT_SPLIT), utc_now_iso().as_bytes()) {
+        Ok(()) => ctx.log(&format!(
+            "shader split: {} kept after the build ({}): the next build of the same game does not read its shaders again",
+            work.display(),
+            gib_text(folder_bytes(work) as f64)
+        )),
+        Err(e) => {
+            ctx.log(&format!("shader split: could not be kept ({e})"));
+            rmtree(work);
         }
     }
 }
@@ -741,10 +887,36 @@ impl ToolClock {
                 r
             })
         };
+        let xlate_mem = tools.xlate_mem.as_ref().map(|f| {
+            let (f, clock) = (f.clone(), self.clone());
+            Arc::new(move |job: &str, codes: &[(&str, &[u8])]| {
+                let t = Instant::now();
+                let r = f(job, codes);
+                clock.xlate_calls.fetch_add(1, Ordering::Relaxed);
+                clock
+                    .xlate_ns
+                    .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                r
+            }) as crate::adapters::XlateMemFn
+        });
+        let spirv_cross_mem = tools.spirv_cross_mem.as_ref().map(|f| {
+            let (f, clock) = (f.clone(), self.clone());
+            Arc::new(move |spv: &[u8], argv: &[String]| {
+                let t = Instant::now();
+                let r = f(spv, argv);
+                clock.cross_calls.fetch_add(1, Ordering::Relaxed);
+                clock
+                    .cross_ns
+                    .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                r
+            }) as crate::adapters::SpvcMemFn
+        });
         ShaderTools {
             xlate: timed(&tools.xlate, true),
             spirv_cross: timed(&tools.spirv_cross, false),
             glslang: tools.glslang.clone(), // GL games only: not counted in B2's two tool clocks
+            xlate_mem,
+            spirv_cross_mem,
         }
     }
 }
@@ -781,14 +953,52 @@ fn parse_cache_line(line: &str) -> Option<(u64, u64)> {
     Some((h.trim().parse().ok()?, r.trim().parse().ok()?))
 }
 
+/// `"air emit: 12 .metallib (...), 34 .metal fallback; top fallbacks: a=1, b=2"` -> `(12, 34, Some("a=1, b=2"))`
+fn parse_air_emit_line(line: &str) -> Option<(u64, u64, Option<String>)> {
+    let rest = line.strip_prefix("air emit: ")?;
+    let (emitted_s, after_emitted) = rest.split_once(" .metallib")?;
+    let emitted = emitted_s.trim().parse().ok()?;
+    let after_comma = after_emitted.split_once("), ")?.1;
+    let (fallback_s, tail) = after_comma.split_once(" .metal fallback")?;
+    let fallback = fallback_s.trim().parse().ok()?;
+    let top = tail
+        .strip_prefix("; top fallbacks: ")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some((emitted, fallback, top))
+}
+
 pub fn build_shaders_on_device(ctx: &mut Ctx) -> Option<PathBuf> {
     build_shaders(ctx).ok().flatten()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderBuildMode {
+    Build,
+    BootOnly,
+}
+
+fn has_playable_pack(ctx: &Ctx, pack: &Path, lib_names: &[String]) -> bool {
+    crate::layers::current(pack, &layer_version(ctx)).is_some()
+        || (list_names(pack).iter().any(|n| lib_names.contains(n))
+            && map_has_rows(&pack.join("shader_map.tsv")))
+}
+
+/// Ensures a shader library is present for `boot_only`: if a playable pack of the host's chain (including a fast-boot partial pack, or a pack built under earlier split/DLC/AIR settings) is
+/// already on disk, it is topped up and used directly without attempting a rebuild (the game's ExeFS is typically removed after build). Only when no playable pack exists does it fall back to
+/// building one.
+pub fn ensure_shaders_for_boot(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
+    build_shaders_with_mode(ctx, ShaderBuildMode::BootOnly)
 }
 
 /// `build_shaders_on_device`, with a failure told apart (review r3 §3.1): `Ok(Some(pack))` the library is there, `Ok(None)` there is nothing to build (no chain in the config, `shader_build=0`,
 /// a game whose split finds no shader) or a stop ended the stage, `Err` the game was to get a library and has none (too little space, no backend, inputs missing, the split, the translation or
 /// the install failed). The chain goes on after an `Err` too; it counts as a failed stage 3.
 pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
+    build_shaders_with_mode(ctx, ShaderBuildMode::Build)
+}
+
+fn build_shaders_with_mode(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> {
     let tid = ctx.title_id();
     let chain = ctx.cfg.get_or("shader_chain", "").to_string();
     let Some(tid) = tid.filter(|_| !chain.is_empty()) else {
@@ -805,7 +1015,38 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
     let dlc = aoc_images(ctx, &tid);
     let dlc_sig = dlc_signature(&dlc);
     let split_ver = split_version(ctx);
-    if is_file(&none_marker) {
+    let lib_names = [format!("b-{chain}.img"), format!("b-{chain}")];
+    if mode == ShaderBuildMode::BootOnly {
+        if is_file(&none_marker) {
+            let t = read_text(&none_marker).unwrap_or_default();
+            ctx.log(&format!(
+                "stage 3 shaders: {tid} holds no shader this split reads ({}) -- not tried again",
+                t.trim()
+            ));
+            drop_previous_library(&work);
+            return Ok(None);
+        }
+        if has_playable_pack(ctx, &pack, &lib_names) {
+            if let Some((built, total)) = partial_pack(&pack) {
+                ctx.log(&format!(
+                    "stage 3 shaders: Documents/shaders/{tid} holds a fast-boot partial library ({built} of {total} shaders) of chain {chain} -- using it for boot"
+                ));
+            } else if let Some(api) = crate::layers::current(&pack, &layer_version(ctx)) {
+                ctx.log(&format!(
+                    "stage 3 shaders: Documents/shaders/{tid} already holds its {api} layer library -- nothing to build"
+                ));
+            } else {
+                ctx.log(&format!(
+                    "stage 3 shaders: Documents/shaders/{tid} already holds a library of chain {chain} -- nothing to build"
+                ));
+            }
+            top_up_pack(ctx, &tid, &pack);
+            drop_previous_library(&work);
+            return Ok(Some(pack));
+        }
+    }
+    let can_rebuild = ctx.cfg.get_or("shader_build", "1") != "0";
+    if can_rebuild && is_file(&none_marker) {
         let t = read_text(&none_marker).unwrap_or_default();
         match marker_verdict(ctx, &tid, &t) {
             SplitVerdict::Current => {}
@@ -819,14 +1060,14 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
             }
         }
     }
-    if is_file(&none_marker) {
+    if can_rebuild && is_file(&none_marker) {
         let t = read_text(&none_marker).unwrap_or_default();
         if !t.contains(&format!("dlc {dlc_sig}\n")) && dlc_sig != "-" {
             ctx.log(&format!("stage 3 shaders: {tid} held no shader without its DLC; DLC {dlc_sig} is installed now -- split again"));
             let _ = fs::remove_file(&none_marker);
         }
     }
-    if is_file(&none_marker) {
+    if can_rebuild && is_file(&none_marker) {
         // GL / Vulkan (crate::layers): a marker written before this app could read the game's GLSL / SPIR-V
         let t = read_text(&none_marker).unwrap_or_default();
         if crate::layers::none_marker_misses_layers(&t, &layer_version(ctx)) {
@@ -843,37 +1084,57 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
         drop_previous_library(&work);
         return Ok(None);
     }
-    match pack_verdict(ctx, &tid, &pack) {
-        None | Some(SplitVerdict::Current) => {}
-        Some(SplitVerdict::Kept(rows)) => {
-            ctx.log(&format!("stage 3 shaders: Documents/shaders/{tid}: the readers of the shader split changed since it was split, none its game needs -- kept"));
-            let txt = pack.join("pack.txt");
-            let t = read_text(&txt).unwrap_or_default();
-            if let Err(e) = write_atomic(&txt, with_record_rows(&t, &rows, '\t').as_bytes()) {
+    if can_rebuild {
+        match pack_verdict(ctx, &tid, &pack) {
+            None | Some(SplitVerdict::Current) => {}
+            Some(SplitVerdict::Kept(rows)) => {
+                ctx.log(&format!("stage 3 shaders: Documents/shaders/{tid}: the readers of the shader split changed since it was split, none its game needs -- kept"));
+                let txt = pack.join("pack.txt");
+                let t = read_text(&txt).unwrap_or_default();
+                if let Err(e) = write_atomic(&txt, with_record_rows(&t, &rows, '\t').as_bytes()) {
+                    ctx.log(&format!(
+                        "stage 3 shaders: could not update {}: {e} (looked at again next run)",
+                        txt.display()
+                    ));
+                }
+            }
+            Some(SplitVerdict::Stale(why)) => {
                 ctx.log(&format!(
-                    "stage 3 shaders: could not update {}: {e} (looked at again next run)",
-                    txt.display()
+                    "stage 3 shaders: Documents/shaders/{tid} was {why}: it may miss shaders this version finds -- built again"
                 ));
+                kept_aside(ctx, set_aside_library(&pack, &work, &chain));
             }
         }
-        Some(SplitVerdict::Stale(why)) => {
-            ctx.log(&format!(
-                "stage 3 shaders: Documents/shaders/{tid} was {why}: it may miss shaders this version finds -- built again"
-            ));
+        if let Some((had, want)) = stale_dlc(&pack, &dlc_sig) {
+            ctx.log(&format!("stage 3 shaders: Documents/shaders/{tid} was split with DLC {had}, installed now {want}: split again so the DLC's own shaders are translated too"));
             kept_aside(ctx, set_aside_library(&pack, &work, &chain));
         }
-    }
-    if let Some((had, want)) = stale_dlc(&pack, &dlc_sig) {
-        ctx.log(&format!("stage 3 shaders: Documents/shaders/{tid} was split with DLC {had}, installed now {want}: split again so the DLC's own shaders are translated too"));
-        kept_aside(ctx, set_aside_library(&pack, &work, &chain));
+        if let Some(why) = stale_air_emit(ctx, &pack) {
+            let into = if crate::shaderpack::air_emit_wanted(ctx) {
+                "into .metallib"
+            } else {
+                "as .metal"
+            };
+            ctx.log(&format!("stage 3 shaders: Documents/shaders/{tid} is stale for AIR ({why}): rebuilding {into}"));
+            kept_aside(ctx, set_aside_library(&pack, &work, &chain));
+        }
     }
     if let Some(api) = crate::layers::current(&pack, &layer_version(ctx)) {
         // GL / Vulkan (crate::layers)
         ctx.log(&format!("stage 3 shaders: Documents/shaders/{tid} already holds its {api} layer library -- nothing to build"));
         return Ok(Some(pack));
     }
-    let lib_names = [format!("b-{chain}.img"), format!("b-{chain}")];
-    if list_names(&pack).iter().any(|n| lib_names.contains(n))
+    // a fast-boot PARTIAL library (`pack.txt` `partial 1`) is playable but not finished: this build completes it (the shaders it holds come from it and from the kept cache), unless the app
+    // does not build on this device (`shader_build=0`), where there is nothing to complete it with
+    let partial = partial_pack(&pack).filter(|_| can_rebuild);
+    let complete_partial = partial.is_some();
+    if let Some((built, total)) = &partial
+        && list_names(&pack).iter().any(|n| lib_names.contains(n))
+    {
+        ctx.log(&format!("stage 3 shaders: Documents/shaders/{tid} holds a fast-boot PARTIAL library ({built} of {total} shaders, pack.txt partial 1): this build completes it, every shader of the game; those it holds are taken from it and from the cache"));
+    }
+    if !complete_partial
+        && list_names(&pack).iter().any(|n| lib_names.contains(n))
         && map_has_rows(&pack.join("shader_map.tsv"))
     {
         ctx.log(&format!("stage 3 shaders: Documents/shaders/{tid} already holds a library of chain {chain} -- nothing to build"));
@@ -928,10 +1189,16 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
         missing.push(format!("a profile table for {tid}"));
     }
     if !missing.is_empty() {
-        let why = format!(
+        let mut why = format!(
             "cannot build on this device, missing {}",
             missing.join(", ")
         );
+        if !main_nso.exists() {
+            // an exported game (« sans les shaders »): it carries the rewritten modules, never the game's original ExeFS the translation reads, so it cannot build its library
+            why.push_str(&format!(
+                " (an exported game does not translate its shaders: put {tid}{SHADER_PACK_SUFFIX}, made by iBuilderNX, in this app's Documents)"
+            ));
+        }
         ctx.log(&format!("stage 3 shaders: [RED] {why}"));
         drop_previous_library(&work);
         return Err(PipelineError::failed(why));
@@ -981,6 +1248,26 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
         drop_previous_library(&work);
         return Err(PipelineError::failed(why));
     };
+    // the backend builds libraries of the chain it implements, and stamps them with it: a host of another chain would accept them by that stamp and read them wrong, so stage 3 stops
+    // here, by name, before the split (the backend refuses such a build itself too)
+    if let Some(own) = backend.shader_chain()
+        && own != chain
+    {
+        let why = format!(
+            "this app's stage 3 builds shader chain {own}, the host expects {chain}: a library built here would not be this host's"
+        );
+        ctx.log(&format!(
+            "stage 3 shaders: [RED] {why} -- not built on this device (an app and a host of the same engine are needed)"
+        ));
+        drop_previous_library(&work);
+        return Err(PipelineError::failed(why));
+    }
+    // a DirectArchive image (DMROMFS2) is read through its sidecar from here on (the split, the GL / Vulkan layer); one that cannot be stops stage 3 by name
+    if let Err(e) = prepare_romfs(ctx) {
+        ctx.log(&format!("stage 3 shaders: [RED] {e}"));
+        drop_previous_library(&work);
+        return Err(e);
+    }
     ctx.thermal.set_log(ctx.log.clone());
     let gate = Arc::new(ShaderMemoryGate::new(
         ctx.mem.clone(),
@@ -994,20 +1281,30 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
         .map(|n| n.get())
         .unwrap_or(4);
     let shader_jobs = ctx.cfg.int_or("shader_jobs", 0).clamp(0, 256); // a negative or absurd value is not a thread count
+    let auto_jobs = if cfg!(target_os = "macos") {
+        crate::sys::qos::perf_core_count().max(6).min(cpus)
+    } else {
+        cpus.clamp(2, 6)
+    };
     let mut jobs = if shader_jobs != 0 {
         shader_jobs as usize
     } else {
-        cpus.clamp(2, 6)
+        auto_jobs
     };
     let (parallel, why) = shader_parallelism(ctx);
     let mut build_jobs = jobs;
     if parallel && shader_jobs == 0 {
-        build_jobs = std::cmp::min(6, cpus); // an explicit shader_jobs in the config still wins
+        build_jobs = auto_jobs; // an explicit shader_jobs in the config still wins
+    } else if !parallel && shader_jobs == 0 {
+        build_jobs = 1;
     }
     // A work folder left behind is a translation that never finished: the process ended under it (iOS ended the app at 938 of 21,990 shaders on 2026-11-18, a memory kill: no signal in the
     // chain log). This one takes no chance. What that run finished is kept (ShaderResume): the same inputs resume, anything partial is done again.
     let stopped_marker = work.join(STOPPED_BY_USER);
-    let user_stopped = is_file(&stopped_marker);
+    let kept_marker = work.join(KEPT_SPLIT);
+    let by_user = is_file(&stopped_marker);
+    let kept_split = is_file(&kept_marker);
+    let user_stopped = by_user || kept_split;
     let left_behind = work_left_behind(&work) && !user_stopped; // a build a person stopped is not one the OS ended
     // Speed-up B1 (2026-11-22): a resume after ONE kill keeps half its threads (at least 2), not 1: the kill is as often the background time or a crash as memory, the Rust build peaks
     // near 1.1 GB on 6 threads where 6.4 GB are free, and the memory gate below (shader_jobs_for_memory, ShaderMemoryGate) still lowers the count when memory is short. Killed twice in a
@@ -1035,7 +1332,11 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
             }
         }
     }
-    if ctx.thermal.read().1 && shader_jobs == 0 {
+    if ctx.thermal.gentle() && shader_jobs == 0 {
+        ctx.log("stage 3 shaders: Gentle background build mode is on: 1 worker at background QoS (pauses when iPhone gets serious/hot)");
+        jobs = 1;
+        build_jobs = 1;
+    } else if ctx.thermal.read().1 && shader_jobs == 0 {
         // Low performance mode: at most 2 at once
         if std::cmp::max(jobs, build_jobs) > 2 {
             ctx.log("stage 3 shaders: Low performance mode is on: at most 2 jobs at once");
@@ -1081,11 +1382,22 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
     );
     let mut resume = ShaderResume::new(&work, &sig);
     let resumed = resume.open();
-    if user_stopped {
+    if by_user {
         let _ = fs::remove_file(&stopped_marker);
         ctx.log(&format!(
             "stage 3 shaders: the earlier run was stopped by the user: its work {}",
             if resumed { "is continued at full speed (nothing in it was lost: what it finished is not done again)" } else { "is dropped: the game, its DLC or this app changed since" }
+        ));
+    }
+    if kept_split {
+        let _ = fs::remove_file(&kept_marker);
+        ctx.log(&format!(
+            "stage 3 shaders: the earlier build kept its split (shader_cache_keep=1): {}",
+            if resumed {
+                "the same game, DLC and chain, so the shaders are not read again"
+            } else {
+                "the game, its DLC or this app changed since, so it is dropped"
+            }
         ));
     }
     if left_behind {
@@ -1099,11 +1411,8 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
         ));
     }
     if ctx.cancelled() {
-        return Ok(keep_work_for_stop(
-            ctx,
-            &work,
-            "before the game's shaders were read",
-        ));
+        keep_work_for_stop(ctx, &work, "before the game's shaders were read");
+        return Err(PipelineError::Cancelled);
     }
     ctx.stats.clear();
     ctx.stats.set_int("resumed", resumed as i64);
@@ -1132,9 +1441,11 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
     }
     let n: usize;
     {
+        let log_arc = ctx.log.clone();
+        let mem_arc = ctx.mem.clone();
         let split_log = SplitLog {
-            inner: &*ctx.log,
-            mem: &*ctx.mem,
+            inner: &*log_arc,
+            mem: &*mem_arc,
             last: Mutex::new(Instant::now()),
         };
         let done = if resumed { resume.split_done() } else { None };
@@ -1144,7 +1455,7 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
             n = d;
         } else {
             let (pkg, tables, memo) = (work.join("pkg"), work.join("tables"), resume.jobs_dir());
-            let req = SplitRequest {
+            let make_req = |oodle: Option<crate::adapters::OodleDecodeFn>| SplitRequest {
                 romfs: &romfs,
                 main_nso: &main_nso,
                 pkg_dir: &pkg,
@@ -1155,8 +1466,57 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
                 jobs,
                 memo_dir: &memo,
                 gate: &gate,
+                oodle,
             };
-            match backend.split(&req, &split_log) {
+            let first = backend.split(&make_req(None), &split_log);
+            let final_res = match first {
+                Err(e) if is_oodle_split_err(&e) && ctx.adapters.oodle.is_some() => {
+                    let provider = ctx.adapters.oodle.clone().unwrap();
+                    ctx.log("stage 3 shaders: Oodle-compressed shaders detected — opening game's own Oodle decoder");
+                    let modules_csv = ctx.cfg.modules().join(" ");
+                    let session_res: Result<Box<dyn crate::adapters::OodleSession>> = if provider.needs_framework() {
+                        // G-5.1: assemble and sign without stamping gameapp.framework yet — stage 3 has not finished
+                        match crate::assemble::do_assemble_unstamped(ctx) {
+                            Ok((fw, flat)) => {
+                                ctx.preassembled = Some((fw.clone(), flat.clone()));
+                                // the pre-assembly wrote stage 4's lines (assembling, signing): the reading through the game's decoder that follows is stage 3's, and
+                                // the screen stayed on « étape 4 » for all of it (Hogwarts Legacy: minutes) until the translation wrote its own line
+                                write_stage(
+                                    &ctx.docs,
+                                    3,
+                                    5,
+                                    &format!("shaders: reading the game's shaders through its Oodle decoder ({tid})"),
+                                    Some(&*ctx.log),
+                                );
+                                if ctx.export_only {
+                                    Err(PipelineError::failed(
+                                        "Oodle-compressed shaders require a signing certificate (.p12) in this app to load the game's decoder on iOS",
+                                    ))
+                                } else {
+                                    provider.open(&fw, &flat, &modules_csv, &*ctx.log)
+                                }
+                            }
+                            Err(ae) => Err(ae),
+                        }
+                    } else {
+                        let flat = Path::new(ctx.cfg.get_or("extract_out", "")).join("flat");
+                        let patched = crate::rewrite::patched_dir(ctx);
+                        let modules = ctx.cfg.modules();
+                        crate::assemble::make_flat(&patched, &flat, &modules)
+                            .and_then(|_| provider.open(&flat, &flat, &modules_csv, &*ctx.log))
+                    };
+                    match session_res {
+                        Ok(session) => {
+                            let res = backend.split(&make_req(Some(session.decode_fn())), &split_log);
+                            drop(session);
+                            res
+                        }
+                        Err(se) => Err(se),
+                    }
+                }
+                other => other,
+            };
+            match final_res {
                 Ok(r) => {
                     if r.jobs_reused > 0 {
                         ctx.log(&format!("stage 3 shaders: {} split job(s) came from the earlier run, {} ran now", r.jobs_reused, r.jobs_ran));
@@ -1168,13 +1528,14 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
                     n = r.shaders;
                 }
                 Err(e) => {
-                    if ctx.cancelled() {
+                    if ctx.cancelled() || is_cancelled_err(&e) {
                         ctx.log(&format!("stage 3 shaders: the split ended early ({e})"));
-                        return Ok(keep_work_for_stop(
+                        keep_work_for_stop(
                             ctx,
                             &work,
                             "during the split (the jobs it finished are in splitjobs/)",
-                        ));
+                        );
+                        return Err(PipelineError::Cancelled);
                     }
                     ctx.log(&format!("stage 3 shaders: [RED] the split failed: {e}"));
                     rmtree(&work);
@@ -1219,15 +1580,12 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     if ctx.cancelled() {
-        return Ok(keep_work_for_stop(
-            ctx,
-            &work,
-            "after the split, before the translation",
-        ));
+        keep_work_for_stop(ctx, &work, "after the split, before the translation");
+        return Err(PipelineError::Cancelled);
     }
     rmtree(&work.join("profile")); // made again from the tables: a resumed run finds the last one's
     rmtree(&work.join("out")); // nothing in it is kept: the build's own work and image
-    let prof = work.join("profile").join(&tid);
+    let prof = work_profile(&work, &tid);
     if let Err(e) = fs::create_dir_all(&prof) {
         ctx.log(&format!(
             "stage 3 shaders: [RED] the translation failed: {e}"
@@ -1257,7 +1615,7 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
         Some(&*ctx.log),
     );
     let out = work.join("out");
-    let pulling = shader_pulling_wanted(&work.join("profile"), &ctx.cfg);
+    let pulling = shader_pulling_wanted(&prof, &ctx.cfg);
     ctx.log(&format!(
         "stage 3 shaders: pulling libraries (Metal 4 pipelines) {}",
         if pulling { "built (the profile turns pso_mtl4 on)" } else { "skipped (pso_mtl4 off and the app has no Metal 4 switch: about a quarter of the image and of the build)" }
@@ -1273,6 +1631,29 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
     {
         ctx.log(&format!("stage 3 shaders: the previous library of chain {chain} ({}) stays until the new one is in place: the shaders that did not change are taken from it", gib_text(bytes as f64)));
     }
+    // `shader_cache_keep` / `shader_tool_memo`: this build's entries are written packed and touched when they hit, and the tool memo is on (shaderpack.rs, "the kept translation cache")
+    set_cache_keep(cache_keep_effective(ctx));
+    set_tool_memo(tool_memo_wanted(ctx));
+    // fast boot: the partial build keeps the cache and the split (`cache_keep_effective`), and the build that finds its partial pack completes it: every shader, fast boot off
+    let fast_boot = if complete_partial {
+        0
+    } else {
+        crate::shaderpack::fast_boot_wanted(ctx)
+    };
+    crate::shaderpack::set_complete_partial(complete_partial);
+    crate::shaderpack::set_fast_boot_mode(fast_boot);
+    if fast_boot != 0 && !crate::shaderpack::cache_keep_wanted(ctx) {
+        ctx.log("stage 3 shaders: fast boot builds a partial library first: the translation cache and the split are kept (as shader_cache_keep=1 does) so that the next build completes it");
+    }
+    crate::shaderpack::set_msl_minify(crate::shaderpack::msl_minify_wanted(ctx));
+    crate::shaderpack::set_lib_dedup(crate::shaderpack::lib_dedup_wanted(ctx));
+    crate::shaderpack::set_single_file_cas(crate::shaderpack::single_file_cas_wanted(ctx));
+    // AIR or .metal: passed to the build explicitly (`BuildRequest::air_emit`) and recorded in pack.txt from the same value, which the live translations of a play follow (`learn_shaders`)
+    let air_emit = crate::shaderpack::air_emit_wanted(ctx);
+    crate::shaderpack::set_lazy_variants(crate::shaderpack::lazy_variants_wanted(ctx));
+    crate::shaderpack::set_pipelined_prep(crate::shaderpack::pipelined_prep_wanted(ctx));
+    crate::shaderpack::set_fp16_fast(crate::shaderpack::fp16_fast_wanted(ctx));
+    crate::shaderpack::set_pack_limit(cache_limit_bytes(ctx));
     let cas = shader_cache_folder(ctx, &chain, resumed).unwrap_or_else(|| {
         // no shared cache: the build's own, kept in the work folder, which is what a resumed run restores from
         let c = work.join("cas");
@@ -1280,6 +1661,7 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
         c
     });
     let cache_line: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    let air_emit_summary: Mutex<Option<(u64, u64, Option<String>)>> = Mutex::new(None);
     let cpu0 = cpu_seconds();
     let t_wall = Instant::now();
     let img = {
@@ -1292,6 +1674,9 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
             log.line(line);
             if let Some(c) = parse_cache_line(line) {
                 *cache_line.lock().unwrap() = Some(c);
+            }
+            if let Some(a) = parse_air_emit_line(line) {
+                *air_emit_summary.lock().unwrap() = Some(a);
             }
             if let Some((done, total)) = parse_progress(line) {
                 stage.offer(
@@ -1321,6 +1706,7 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
             pulling,
             cas: &cas,
             tools: &gated,
+            air_emit,
         };
         let built = backend.build(&req, &mut progress);
         stage.flush(&docs); // a count held back by the throttle: the last one lands, whatever the build's end
@@ -1341,6 +1727,16 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
         ns(&clock.cross_ns),
         n_of(&clock.cross_calls)
     ));
+    let air_summary = air_emit_summary.lock().unwrap().clone();
+    if let Some((emitted, fallback, top)) = &air_summary {
+        let top_s = top
+            .as_deref()
+            .map(|t| format!("; top fallbacks: {t}"))
+            .unwrap_or_default();
+        ctx.log(&format!(
+            "stage 3 shaders: air emit: {emitted} .metallib, {fallback} .metal fallback{top_s}"
+        ));
+    }
     if let (Some((u0, s0)), Some((u1, s1))) = (cpu0, cpu_seconds()) {
         let (u, s) = (u1 - u0, s1 - s0);
         ctx.log(&format!(
@@ -1356,29 +1752,35 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
     // this chain's cache folder inside the cache, and its size: measured once with the whole cache's for the line below, and said again when it is removed after the build (nothing
     // writes into the cache in between: it walked the 22,000-43,000 files twice; review r4 §6.3)
     let chain_cache = cas.join(crate::shaderpack::shader_cache_name(&chain));
+    let keep_cache = cache_keep_effective(ctx);
     let chain_cache_bytes: u64;
     let img = match img {
         Ok(i) => {
-            let (total, in_chain) = cache_sizes(&cas, &chain_cache);
-            chain_cache_bytes = in_chain;
-            ctx.log(&format!(
-                "shader cache: {}, {} after this build",
-                cas.display(),
-                gib_text(total as f64)
-            ));
+            if keep_cache {
+                let (total, in_chain) = cache_sizes(&cas, &chain_cache);
+                chain_cache_bytes = in_chain;
+                ctx.log(&format!(
+                    "shader cache: {}, {} after this build",
+                    cas.display(),
+                    gib_text(total as f64)
+                ));
+            } else {
+                chain_cache_bytes = 0;
+            }
             i
         }
         Err(e) => {
-            if ctx.cancelled() {
+            if ctx.cancelled() || is_cancelled_err(&e) {
                 // the finished shaders are whole in the cache (each is renamed into place when it is done): the next build restores them
-                return Ok(keep_work_for_stop(
+                keep_work_for_stop(
                     ctx,
                     &work,
                     &format!(
                         "during the translation ({e}); what finished is in the shader cache {}",
                         cas.display()
                     ),
-                ));
+                );
+                return Err(PipelineError::Cancelled);
             }
             ctx.log(&format!(
                 "stage 3 shaders: [RED] the translation failed: {e}"
@@ -1389,6 +1791,7 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
             )));
         }
     };
+    crate::sys::mem::collect_shader_bridge_gc();
     release_memory("after-build", &*ctx.log, &*ctx.mem); // the translation's buffers go back before the pack is installed and the framework assembled
     ctx.stats
         .set_float("translate_s", t_build.elapsed().as_secs_f64());
@@ -1410,7 +1813,8 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
             let _ = fs::rename(&table, tmp.join(table.file_name().unwrap_or_default()));
         }
         for name in list_names(&prof) {
-            if name.ends_with(".tsv") {
+            // and the gzipped seed list (v1.5.3 ships it so for 326 of 327 games): the host reads it before pso_manifest.tsv, beside the shader map
+            if name.ends_with(".tsv") || name == crate::seedlist::SEED_GZ {
                 fs::copy(prof.join(&name), tmp.join(&name))?;
             }
         }
@@ -1420,10 +1824,52 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
                 fs::copy(built.join(name), tmp.join(name))?;
             }
         }
+        // partial: what the BUILD says (its `fast_boot.tsv`, written when it kept a subset of the map), not a guess from the sizes of two maps
+        let fast_boot_rows = read_text(&built.join(FAST_BOOT_MARKER))
+            .ok()
+            .map(|t| pack_rows(&t));
+        let is_partial = fast_boot_rows.is_some();
+        if is_partial && is_file(&built.join("shader_map.tsv")) {
+            fs::copy(built.join("shader_map.tsv"), tmp.join("shader_map.tsv"))?;
+        }
         let mut txt = format!(
             "game\t{tid}\nchain\t{chain}\nmade\ton this device, {}\nshaders\t{n}\nsplit\t{split_ver}\ndlc\t{dlc_sig}\n",
             utc_now_iso()
         );
+        if let Some(rows) = &fast_boot_rows {
+            txt.push_str("partial\t1\n");
+            for k in ["mode", "built", "total"] {
+                if let Some(v) = rows.get(k) {
+                    txt.push_str(&format!("fast_boot_{k}\t{v}\n"));
+                }
+            }
+        }
+        // what else shaped the library's bytes (all off by default): recorded so that the pack says how it was made
+        for (row, on) in [
+            ("msl_minify", crate::shaderpack::msl_minify()),
+            ("lib_dedup", crate::shaderpack::lib_dedup()),
+            ("single_file_cas", crate::shaderpack::single_file_cas()),
+            ("air_emit", air_emit),
+        ] {
+            if on {
+                txt.push_str(&format!("{row}\t1\n"));
+            }
+        }
+        if air_emit
+            && let Some(fp) = ctx
+                .adapters
+                .shaders
+                .as_deref()
+                .and_then(|s| s.air_compiler_fp())
+        {
+            txt.push_str(&format!("air_emit_fp\t{fp}\n"));
+        }
+        if let Some((emitted, fallback, top)) = &air_summary {
+            txt.push_str(&format!("air_emitted\t{emitted}\nair_fallback\t{fallback}\n"));
+            if let Some(t) = top {
+                txt.push_str(&format!("air_fallback_top\t{t}\n"));
+            }
+        }
         for (k, v) in &record {
             txt.push_str(&format!("{k}\t{v}\n"));
         }
@@ -1433,6 +1879,16 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
             crate::sys::qos::xlate_optimized() as u8
         ));
         fs::write(tmp.join("pack.txt"), txt)?;
+        if air_emit {
+            // every reason a shader stayed `.metal` (the build's `air_fallback.tsv`): what the app's AIR report sends. A build that
+            // translated nothing (all from the cache) counted nothing: the previous pack's file still says it
+            let fresh = out.join(AIR_FALLBACK_TSV);
+            let counted_nothing = read_text(&fresh).is_ok_and(|t| t.contains("\n# translated\t0\n"));
+            let from = if counted_nothing && is_file(&pack.join(AIR_FALLBACK_TSV)) { pack.join(AIR_FALLBACK_TSV) } else { fresh };
+            if is_file(&from) {
+                let _ = fs::copy(&from, tmp.join(AIR_FALLBACK_TSV));
+            }
+        }
         install_pack(&tmp, &pack)
     };
     if let Err(e) = assemble() {
@@ -1445,22 +1901,65 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
             "the pack could not be installed: {e}"
         )));
     }
-    rmtree(&work);
+    if cache_keep_effective(ctx) {
+        keep_split_only(ctx, &work);
+    } else {
+        rmtree(&work);
+    }
     // The pack takes every .tsv of the game's derived folder; a registered game whose derived folder holds only game.tsv (after the heap check, which copies just that file) still gets the
     // small input tables the bundle carries for it
     top_up_pack(ctx, &tid, &pack);
     // The cache served this build (and would serve a resumed one); a FINISHED build has no use for it, and it is one small file per shader: 22,000 for Grizzy, 30,000 for Mario Kart 8, 43,000 for
     // Ocarina of Time, all under Documents. The app walks Documents to show its sizes and to draw its screens (device log, 2026-11-19: "launch: view built in" went from 173 ms to 2-3 s once two
     // games were built), so every walk of the phone's folders paid for them. `shader_cache_keep=1` keeps it (another game on the same chain would restore shared shaders from it).
-    if ctx.cfg.get_or("shader_cache_keep", "0") != "1" {
+    if !cache_keep_effective(ctx) {
+        // the single-file cache (`shader_single_file_cas`) is the same cache: it goes too when the cache is not kept
+        for ext in ["pack", "idx", "pack.tmp"] {
+            let _ = fs::remove_file(cas.join(format!("cas-{chain}.{ext}")));
+        }
         let dir = chain_cache;
         if dir.is_dir() {
             rmtree(&dir);
-            ctx.log(&format!("shader cache: {} removed after the build ({} freed, many small files): shader_cache_keep=1 keeps it", dir.display(), gib_text(chain_cache_bytes as f64)));
+            if chain_cache_bytes > 0 {
+                ctx.log(&format!("shader cache: {} removed after the build ({} freed, many small files): shader_cache_keep=1 keeps it", dir.display(), gib_text(chain_cache_bytes as f64)));
+            } else {
+                ctx.log(&format!("shader cache: {} removed after the build: shader_cache_keep=1 keeps it", dir.display()));
+            }
         }
+    } else {
+        // kept: packed entries, bounded by `shader_cache_gib` (4 by default for a kept cache) with the least recently used entries going first
+        let st = prune_lru(&chain_cache, cache_limit_bytes(ctx));
+        let pack_cas_bytes = fs::metadata(cas.join(format!("cas-{chain}.pack")))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let kept_bytes = (st.bytes - st.removed_bytes) + pack_cas_bytes;
+        ctx.log(&format!(
+            "shader cache: {} kept after the build ({} files, {} on the drive{}); shader_cache_gib bounds it",
+            chain_cache.display(),
+            st.files - st.removed_files,
+            gib_text(kept_bytes as f64),
+            if st.removed_files > 0 {
+                format!(", the {} least recently used entries ({}) were removed", st.removed_files, gib_text(st.removed_bytes as f64))
+            } else {
+                String::new()
+            }
+        ));
     }
+    let kind_desc = if air_emit {
+        match &air_summary {
+            Some((emitted, fallback, _)) if *fallback == 0 => {
+                format!("AIR .metallib ({emitted} precompiled)")
+            }
+            Some((emitted, fallback, _)) => {
+                format!("AIR .metallib ({emitted} precompiled, {fallback} .metal fallback)")
+            }
+            None => "AIR .metallib".to_string(),
+        }
+    } else {
+        "Metal source: the host compiles each library at its first use".to_string()
+    };
     ctx.log(&format!(
-        "stage 3 shaders: Documents/shaders/{tid} built on this device in {:.0} s ({n} shaders, Metal source: the host compiles each library at its first use)",
+        "stage 3 shaders: Documents/shaders/{tid} built on this device in {:.0} s ({n} shaders, {kind_desc})",
         t0.elapsed().as_secs_f64()
     ));
     Ok(Some(pack))
@@ -1484,6 +1983,12 @@ pub(crate) fn install_pack(tmp: &Path, pack: &Path) -> std::io::Result<()> {
     }
     remove_path(&old);
     Ok(())
+}
+
+/// The folder that is `pack` once `recover_pack` has run (read-only): `<id>.old` when it is there and `<id>` is not, else `pack`.
+fn recovered_pack(pack: &Path) -> PathBuf {
+    let old = with_ext(pack, ".old");
+    if exists(&old) && !exists(pack) { old } else { pack.to_path_buf() }
 }
 
 /// What an install that a kill cut short left behind (review r4 §4.1). `install_pack` moves the old pack aside (`<id>.old`) before it renames the new one into place: a kill between the two
@@ -1573,16 +2078,29 @@ fn cache_sizes(cas: &Path, chain_dir: &Path) -> (u64, u64) {
     (total, in_chain)
 }
 
-/// Stage 3 ends early because a stop was asked for: what it finished stays (the work folder, the shader cache), the build's own folder goes, and the folder says a person stopped it. Always `None`:
-/// the stage has no pack to hand back (`ShadersStage` turns that into the stop, not into "no library").
-fn keep_work_for_stop(ctx: &Ctx, work: &Path, what: &str) -> Option<PathBuf> {
+fn is_oodle_split_err(e: &PipelineError) -> bool {
+    let s = e.to_string();
+    s.contains("Oodle") || s.contains("DM_OODLE_HOST") || s.contains("LZ5")
+}
+
+fn is_cancelled_err(e: &PipelineError) -> bool {
+    e.to_string().trim().eq_ignore_ascii_case("cancelled")
+}
+
+/// Stage 3 ends early because a stop was asked for: what it finished stays (the work folder, the shader cache), the build's own folder goes, and the folder says a person stopped it.
+fn keep_work_for_stop(ctx: &Ctx, work: &Path, what: &str) {
     rmtree(&work.join("out")); // the build's own work and image: nothing in it is kept (the next run makes them again)
-    let text = format!("{} {}\n", stop::name(ctx.stop_kind()), utc_now_iso());
+    let kind = ctx.stop_kind();
+    let label = if kind == stop::NONE {
+        "pause"
+    } else {
+        stop::name(kind)
+    };
+    let text = format!("{label} {}\n", utc_now_iso());
     match write_atomic(&work.join(STOPPED_BY_USER), text.as_bytes()) {
         Ok(()) => ctx.log(&format!("[stop] stage 3 shaders: stopped {what}: {} is kept, a later run continues from it", work.display())),
         Err(e) => ctx.log(&format!("[stop] stage 3 shaders: stopped {what}; {} is kept but could not be marked ({e}): the next run reads and translates on one thread", work.display())),
     }
-    None
 }
 
 fn with_ext_dir(dir: &Path, name: &str) -> PathBuf {
@@ -1672,6 +2190,47 @@ pub fn learned_keys(docs: &Docs, tid: &str, chain: &str) -> BTreeMap<String, Str
     out
 }
 
+/// Whether the library in `pack` was built as AIR: its pack.txt says `air_emit 1` (stage 3 writes the row only when it was on). No pack.txt, no row (a pack made before
+/// the row existed was `.metal`), or any other value: false.
+/// The file of a `learned_shaders/b-<chain>/` folder that says in which translator mode its outputs were made (`1` AIR, `0` .metal).
+pub const LEARNED_AIR_EMIT: &str = "air_emit.txt";
+
+/// The translator mode the learned outputs of this folder were made in; None for a folder made before the mode was recorded (kept as it is: its
+/// mode is then taken to be the pack's, and recorded by the next `learn_shaders`).
+pub fn learned_air_emit(dir: &Path) -> Option<bool> {
+    read_text(&dir.join(LEARNED_AIR_EMIT))
+        .ok()
+        .and_then(|t| crate::shaderpack::parse_air_emit(&t))
+}
+
+/// The learned outputs of `b-<chain>/` were made in one translator mode (AIR or .metal, `learned_air_emit`): once the pack is rebuilt in the other
+/// mode (the AIR switch turned, `stale_air_emit`) they must not keep being served -- they are shaders the pack never has, so nothing would shadow
+/// them.  The folder goes (its `raw/` bytes stay: `relearn_shaders` translates them again in the pack's mode).  Returns whether it went.
+pub fn drop_learned_of_other_mode(lc: &LiveCtx, tid: &str, chain: &str, want: bool) -> bool {
+    let dest = learned_dir(&lc.docs, tid, chain);
+    match learned_air_emit(&dest) {
+        Some(made) if made != want => {
+            rmtree(&dest);
+            lc.log.line(&format!(
+                "learned shaders: b-{chain} removed (made as {}, the library is now {}): translated again from what the game used",
+                if made { "AIR" } else { ".metal" },
+                if want { "AIR" } else { ".metal" }
+            ));
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn pack_air_emit(pack: &Path) -> bool {
+    read_text(&pack.join("pack.txt"))
+        .ok()
+        .map(|t| pack_rows(&t))
+        .and_then(|rows| rows.get("air_emit").cloned())
+        .and_then(|v| crate::shaderpack::parse_air_emit(&v))
+        .unwrap_or(false)
+}
+
 /// `learn_shaders`: translates shaders the game used that its library lacks (as the host hands them over, paches/0008) and keeps them for the next starts: the files the host reads go to
 /// `learned_shaders/b-<chain>/` (each written aside and renamed, so the host never reads half a file), their rows to its `learned_map.tsv` (the host's DM_NVN_SHMAP_LEARNED), their
 /// bytes to `raw/` (an app update with another chain translates them again, `relearn_shaders`). Returns `(key -> stage, key -> why refused)`.
@@ -1700,6 +2259,8 @@ pub fn learn_shaders(
         .and_then(|rows| rows.get("xlate_optimized").cloned())
         .is_some_and(|v| v.trim() == "1");
     crate::sys::qos::set_xlate_optimized(optimized);
+    // as the translator option: AIR or .metal as the library was built (pack.txt `air_emit`), never the settings of now nor what an earlier stage 3 of another game chose
+    let air_emit = pack_air_emit(pack);
     let work = lc.docs.game_dir(tid).join(LEARNED).join("work");
     let cache = lc.docs.shader_cache();
     let cas = if is_dir(&cache) {
@@ -1717,13 +2278,18 @@ pub fn learn_shaders(
             chain,
             tools: &lc.tools,
             cas,
+            air_emit,
         },
         log,
     )?;
     let dest = learned_dir(&lc.docs, tid, chain);
     let raw = learned_raw(&lc.docs, tid);
+    drop_learned_of_other_mode(lc, tid, chain, air_emit);
     fs::create_dir_all(&dest)?;
     fs::create_dir_all(&raw)?;
+    if learned_air_emit(&dest).is_none() {
+        fs::write(dest.join(LEARNED_AIR_EMIT), if air_emit { "1\n" } else { "0\n" })?;
+    }
     for (name, data) in &r.files {
         let tmp = dest.join(format!(".{name}.part"));
         fs::write(&tmp, data)?;
@@ -1768,6 +2334,8 @@ pub fn relearn_shaders(lc: &LiveCtx, tid: &str, chain: &str, pack: &Path) -> usi
             ));
         }
     }
+    // outputs of the other translator mode go (`drop_learned_of_other_mode`) and are translated again below from `raw/` in the pack's mode
+    drop_learned_of_other_mode(lc, tid, chain, pack_air_emit(pack));
     let raw = learned_raw(&lc.docs, tid);
     let have = learned_keys(&lc.docs, tid, chain);
     let mut keys: Vec<String> = list_names(&raw)
@@ -2073,6 +2641,23 @@ mod tests {
         fs::read_to_string(pack.join("b-x.img")).ok()
     }
 
+    /// The pulling decision reads the game.tsv the build copies into `work/profile/<tid>`: a profile turning pso_mtl4 on gets its Metal 4 libraries (`work/profile` itself holds no
+    /// game.tsv, and reading it there always said no).
+    #[test]
+    fn the_pulling_decision_reads_the_profile_the_build_copies() {
+        let d = crate::testutil::TempDir::new("pull-profile");
+        let work = d.join("work");
+        let tid = "0100DFA027504000";
+        crate::testutil::write(work_profile(&work, tid).join("game.tsv"), "pso_mtl4\ton\n");
+        let cfg = crate::config::Config::new();
+        assert!(shader_pulling_wanted(&work_profile(&work, tid), &cfg));
+        let forced = crate::env::rust_option("IBUILDER_SHADER_PULL").as_deref() == Some("1");
+        assert!(
+            forced || !shader_pulling_wanted(&work.join("profile"), &cfg),
+            "the parent holds no game.tsv"
+        );
+    }
+
     /// Review r3 §4.6: the old library stays until the new pack is in its place; a pack that cannot be put there leaves the old one as it was and nothing beside it.
     #[test]
     fn a_pack_that_cannot_be_put_in_place_leaves_the_old_library() {
@@ -2215,5 +2800,125 @@ mod tests {
             split.last.try_lock().is_ok(),
             "the limiter's lock is free after a line"
         );
+    }
+
+    #[test]
+    fn stale_air_emit_upgrades_on_device_packs_only() {
+        struct AirStub(&'static str);
+        impl crate::adapters::ShaderBackend for AirStub {
+            fn split_version(&self) -> String {
+                "1".into()
+            }
+            fn air_compiler_fp(&self) -> Option<String> {
+                Some(self.0.into())
+            }
+            fn split(
+                &self,
+                _: &crate::adapters::SplitRequest<'_>,
+                _: &dyn crate::log::Log,
+            ) -> crate::error::Result<crate::adapters::SplitResult> {
+                unreachable!()
+            }
+            fn build(
+                &self,
+                _: &crate::adapters::BuildRequest<'_>,
+                _: &mut dyn FnMut(&str),
+            ) -> crate::error::Result<std::path::PathBuf> {
+                unreachable!()
+            }
+            fn live_translate(
+                &self,
+                _: &crate::adapters::LiveRequest<'_>,
+                _: &dyn crate::log::Log,
+            ) -> crate::error::Result<crate::adapters::LiveResult> {
+                unreachable!()
+            }
+        }
+        let d = crate::testutil::TempDir::new("air-stale");
+        let pack = d.path().join("pack");
+        fs::create_dir_all(&pack).unwrap();
+        let mut ctx = Ctx::builder(d.path()).build();
+        crate::testutil::write(ctx.docs.app_settings(), "shader_air_emit\t1\n");
+        ctx.adapters.shaders = Some(std::sync::Arc::new(AirStub("fp_new")));
+
+        // On-device .metal pack -> stale
+        crate::testutil::write(pack.join("pack.txt"), "made\ton this device, 2026\n");
+        assert!(stale_air_emit(&ctx, &pack).is_some());
+
+        // On-device AIR pack with old fp -> stale
+        crate::testutil::write(
+            pack.join("pack.txt"),
+            "made\ton this device, 2026\nair_emit\t1\nair_emit_fp\tfp_old\n",
+        );
+        assert!(stale_air_emit(&ctx, &pack).is_some());
+
+        // On-device AIR pack with matching fp -> current
+        crate::testutil::write(
+            pack.join("pack.txt"),
+            "made\ton this device, 2026\nair_emit\t1\nair_emit_fp\tfp_new\n",
+        );
+        assert!(stale_air_emit(&ctx, &pack).is_none());
+
+        // Imported Mac pack -> never invalidated
+        crate::testutil::write(pack.join("pack.txt"), "made\ton a Mac, 2026\n");
+        assert!(stale_air_emit(&ctx, &pack).is_none());
+        // AIR switched off: the on-device AIR pack goes back to .metal, a .metal pack and an imported one stay
+        crate::testutil::write(ctx.docs.app_settings(), "shader_air_emit\t0\n");
+        crate::testutil::write(
+            pack.join("pack.txt"),
+            "made\ton this device, 2026\nair_emit\t1\nair_emit_fp\tfp_new\n",
+        );
+        assert!(stale_air_emit(&ctx, &pack).is_some());
+        crate::testutil::write(pack.join("pack.txt"), "made\ton this device, 2026\n");
+        assert!(stale_air_emit(&ctx, &pack).is_none());
+        crate::testutil::write(pack.join("pack.txt"), "made\ton a Mac, 2026\nair_emit\t1\n");
+        assert!(stale_air_emit(&ctx, &pack).is_none());
+    }
+
+    #[test]
+    fn air_emit_wanted_defaults_on_and_respects_per_game_override() {
+        let d = crate::testutil::TempDir::new("air-wanted-override");
+        let tid = "0100111100000000";
+        let prof_dir = d.path().join("profiles").join(tid);
+        fs::create_dir_all(&prof_dir).unwrap();
+        let prof_file = prof_dir.join("game.tsv");
+        crate::testutil::write(&prof_file, "title_id\t0100111100000000\n");
+        let ctx = Ctx::builder(d.path())
+            .config(crate::config::Config::parse(&format!(
+                "profile={}\n",
+                prof_file.display()
+            )))
+            .build();
+        assert_eq!(ctx.title_id().as_deref(), Some(tid));
+
+        // Unset global defaults to true (AIR Auto)
+        assert!(crate::shaderpack::air_emit_wanted(&ctx));
+
+        // Per-game override forces .metal even when global is on
+        let game_settings = ctx.docs.game_dir(tid).join("settings.tsv");
+        crate::testutil::write(&game_settings, "air_emit\t0\n");
+        assert!(!crate::shaderpack::air_emit_wanted(&ctx));
+
+        // Global off can be overridden per-game to 1
+        crate::testutil::write(ctx.docs.app_settings(), "shader_air_emit\t0\n");
+        crate::testutil::write(&game_settings, "air_emit\t1\n");
+        assert!(crate::shaderpack::air_emit_wanted(&ctx));
+    }
+
+    #[test]
+    fn parse_air_emit_line_extracts_counts_and_top_fallbacks() {
+        assert_eq!(
+            parse_air_emit_line(
+                "air emit: 120 .metallib (4 _bx, 1 _bf, 2 _bv), 35 .metal fallback"
+            ),
+            Some((120, 35, None))
+        );
+        assert_eq!(
+            parse_air_emit_line(
+                "air emit: 120 .metallib (0 _bx, 0 _bf, 0 _bv), 35 .metal fallback; top fallbacks: stage:gs=20, refl:entry_discard=15"
+            ),
+            Some((120, 35, Some("stage:gs=20, refl:entry_discard=15".into())))
+        );
+        assert_eq!(parse_air_emit_line("something else"), None);
     }
 }

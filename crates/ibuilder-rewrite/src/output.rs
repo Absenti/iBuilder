@@ -12,6 +12,63 @@ fn dict_repr(stats: &[(&'static str, u64)]) -> String {
     format!("{{{}}}", items.join(", "))
 }
 
+/// `movie_native_color_keys()`: the module's movie player converts NV12 colour keys natively (one
+/// `movie::convertMessageToMediaData` whose original text reads "nv12-colorspace" right after its one colour-key compare)
+fn movie_native_color_keys(rw: &Rw) -> bool {
+    const KEY: &[u8] = b"nv12-colorspace\0";
+    const SYMBOL: &str =
+        "_ZN5movie25convertMessageToMediaDataERKN7android2spINS0_8AMessageEEEPNS_9MediaDataE";
+    let img = &rw.img.b;
+    let (ro, data, text_end) = (rw.ro_off, rw.data_off, rw.text_end);
+    let mut sym = SYMBOL.as_bytes().to_vec();
+    sym.push(0);
+    if crate::detect::find(img, KEY, ro, data).is_none()
+        || crate::detect::find(img, &sym, ro, data).is_none()
+    {
+        return false;
+    }
+    let (start, size) = crate::fde::defined(img)
+        .get(SYMBOL)
+        .copied()
+        .unwrap_or((0, 0));
+    if !(0 < start && start < start + size && start + size <= text_end) {
+        return false;
+    }
+    // ORIG_TEXT[start:start + size], from the original words
+    let base = start & !3;
+    let mut orig = Vec::with_capacity((size + 8) as usize);
+    let mut a = base;
+    while a < start + size {
+        orig.extend_from_slice(&rw.img.orig_word(a).to_le_bytes());
+        a += 4;
+    }
+    let lo = (start - base) as usize;
+    let fun = &orig[lo..lo + size as usize];
+    let signature: Vec<u8> = [0x13881508u32, 0x51000509, 0x7100113f, 0x1a9f3102]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let Some(p) = memchr::memmem::find(fun, &signature) else {
+        return false;
+    };
+    let at = start + p as i64;
+    if at % 4 != 0
+        || at + 24 > start + size
+        || memchr::memmem::find(&fun[p + 4..], &signature).is_some()
+    {
+        return false;
+    }
+    // adrp x1, page; add x1, x1, #lo (capstone's 'adrp' / 'add' with an unshifted immediate, all of x1)
+    let (page, low) = (rw.img.orig_word(at + 16), rw.img.orig_word(at + 20));
+    if page & 0x9F00001F != 0x90000001 || low & 0xFFC003FF != 0x91000021 {
+        return false;
+    }
+    let target = ibuilder_a64::bits::adrp_page(page, at + 16) + ((low >> 10) & 0xFFF) as i64;
+    ro <= target
+        && target < data
+        && img.get(target as usize..target as usize + KEY.len()) == Some(KEY)
+}
+
 pub(crate) fn finish(mut rw: Rw) -> Res<Rewritten> {
     let name = rw.name.clone();
     let back_len = ((rw.patch_back.len() as i64 + 0x3FFF) & !0x3FFF) as usize;
@@ -72,6 +129,13 @@ pub(crate) fn finish(mut rw: Rw) -> Res<Rewritten> {
         rw.ro_off,
         rw.data_off
     ));
+    if rw.name == "main" {
+        // 16 KB page-rounded read+execute boundary for offline iOS cheat classification
+        f.push_str(&format!(
+            "# MAIN_RX_END\t{:#x}\n",
+            (rw.text_end + 0x3FFF) & !0x3FFF
+        ));
+    }
     if rw.far {
         f.push_str(&format!(
             "# IMAGE_SIZE\t{:#x}\n# FILE_IMAGE_LEN\t{:#x}\n",
@@ -90,16 +154,27 @@ pub(crate) fn finish(mut rw: Rw) -> Res<Rewritten> {
     if rw.fs_state_off != 0 {
         f.push_str(&format!("# FPS_STATE_OFF\t{:#x}\n", rw.fs_state_off));
     }
+    if rw.fs_state_off != 0 && rw.no_step {
+        // its stubs only read the settings (ctx.no_step): no frame step, the host paces as without the page
+        f.push_str("# NO_FRAME_STEP\t1\n");
+    }
     if let Some(m) = &rw.ue_malloc {
         f.push_str(&format!(
             "# UE_MALLOC_VT\t{:#x}\n# UE_MALLOC_SLOT\t{:#x}\n",
             m.vtable, m.slot
         ));
     }
+    if let Some(c) = rw.ue_region_call {
+        // return address of its AllocateAddressRegion call (profile_guess.py unreal_region_sites)
+        f.push_str(&format!("# UE_REGION_RET\t{:#x}\n", c + 4));
+    }
     if let Some((g, fl)) = rw.fps_target {
         f.push_str(&format!(
             "# FPS_TARGET_PTR\t{g:#x}\n# FPS_TARGET_FIELD\t{fl:#x}\n"
         ));
+    }
+    if rw.fps_target_f32 {
+        f.push_str("# FPS_TARGET_F32\t0x1\n");
     }
     if let Some(m) = rw.monolith_interval {
         f.push_str(&format!("# MONOLITH_INTERVAL\t{m:#x}\n"));
@@ -120,6 +195,17 @@ pub(crate) fn finish(mut rw: Rw) -> Res<Rewritten> {
         {
             f.push_str(&format!("# UNITY_QS_{k}\t{v:#x}\n"));
         }
+    }
+    if let Some((count, period)) = rw.unity.nvn {
+        f.push_str(&format!(
+            "# UNITY_NVN_COUNT\t{count:#x}\n# UNITY_NVN_PERIOD\t{period:#x}\n"
+        ));
+        if rw.unity.nvn_single_vblank {
+            f.push_str("# UNITY_NVN_SINGLE_VBLANK\t0x1\n");
+        }
+    }
+    if movie_native_color_keys(&rw) {
+        f.push_str("# MOVIE_NATIVE_COLOR_KEYS\t0x1\n");
     }
     for (n, o) in &rw.ue_cvars {
         f.push_str(&format!("# UE_CVAR:{n}\t{o:#x}\n"));
@@ -158,6 +244,18 @@ pub(crate) fn finish(mut rw: Rw) -> Res<Rewritten> {
             }
             f.push_str(&format!("# {c}\t1\n"));
         }
+    }
+    for (off, ob, nb) in &rw.alias_applied {
+        // an iOS-only alias cut the Mac loader undoes at load when the alias region is at least 64 GB
+        let nbb = crate::matching::unhex(nb);
+        let cur = rw.img.b.get(*off as usize..*off as usize + nbb.len());
+        if cur != Some(&nbb[..]) {
+            return Err(Fail::new(format!(
+                "ALIAS_CUT at {off:#x} was modified by a later rewriter pass: {}",
+                cur.map(crate::matching::hex).unwrap_or_default()
+            )));
+        }
+        f.push_str(&format!("# ALIAS_CUT\t{off:#x}\t{ob}\t{nb}\n"));
     }
     f.push_str(&format!("# BUILD_ID\t{}\n", rw.build_id));
 

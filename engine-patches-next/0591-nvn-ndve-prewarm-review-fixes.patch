@@ -1,0 +1,310 @@
+# engine-patches-next only: gfx/nvn: review of 0585 (Ocarina of Time black screen): no NDVE convolution is compiled before the game runs one, and the prewarm builds for every DM_AB phase.
+#
+# WHY (review of 0585 by Gemini, checked by the lead): 0585 kept the prewarm from building the NDVE network's convolutions (k_ndve_keys 1..12) and built the pool-mark-off pipeline,
+# but (1) it checked ndve_prewarm_skip only for the compute pipeline tasks (kind 2), not for a task of stage 5 that loads the library alone (kind 0); (2) under DM_AB its two
+# decisions were taken in phase 0, where the prewarm runs: DM_NVN_POOL_MARK_SKIP=ab is off there, so the (pool, 5) pipeline the odd phases ask for was never built, and
+# DM_NDVE_ENGINE=ab:0/2 is on there, so the convolutions the game runs in the odd phases were left out; (3) above all, the nine distinct `.metal` HMMA sources of the convolutions
+# were still compiled, on an iPhone (seconds each), by every other load of the shader: mtl_prog_prefetch at SetShaders, shader_prefetch_rest, and prog_get -> shader_get_z on the
+# submit thread (a compute stage has no DM_PSO_NOWAIT budget in paches/0007), while ndve_engine_dispatch, ua_prepare_shader and image_prepare use only the key and the reflection.
+# The review's own scenario for (1), an `S\t<key>_b\t5` row of pso_user.tsv, does not happen today: warm_parse reads C, R and M rows only (the S rows paches/0007 records are
+# not prewarm rows); a kind 0 task of stage 5 is still guarded, for any list that makes one.
+# WHAT IT CHANGES: dm/gfx/nvn/nvn_mtl.m: shader_load_z loads an NDVE convolution the host runs (shader_cs_lazy: stage 5, ndve_prewarm_skip, this chain, a plain kernel, its
+# library present) with its reflection only (shader_load_cs_refl, NvShader.fn_lazy, no library, function or argument encoder); dispatch_pso makes them (cs_fn_lazy) at the first
+# dispatch the host hands back to the game (DM_NDVE_ENGINE=0 / check, an ab phase, the engine turned off after a failure), tried once (a failure: cps_failed, its dispatches
+# skipped, as a missing library left its program without a compute shader). Every load path (both prefetches, prog_get, the prewarm) goes through shader_load_z, so none compiles
+# them; mtl_prog_prefetch keeps prefetching them (the reflection, off the submit thread) rather than leave that load to prog_get. warm_task_c: a kind 0 task of stage 5 skips the
+# convolutions; a kind 2 task of a fn_lazy kernel builds nothing; both pool variants are built when DM_NVN_POOL_MARK_SKIP is on or ab (pool_mark_skip_mode() != 0). sw_all: a
+# switch on in every DM_AB phase. dm/gfx/nvn/nvn_ndve.inc: ndve_prewarm_skip only when the host runs the network in every phase (sw_all), the same answer for the whole run.
+# dm/gfx/tests/t_pso_warm.m: compute_fixtures (an NDVE convolution with a real library), ndve_lazy_case (kind 0 task, reflection-only load, library at dispatch_pso equal to a full
+# load's, a convolution without a library and the colour conversion loaded as before), ab_case run as `t_pso_warm ab` under DM_AB=60 DM_NVN_POOL_MARK_SKIP=ab DM_NDVE_ENGINE=ab:0/2
+# (Makefile, MTLDevice and Metal 4). Chain identity unchanged. paches/0007-0009 (engine-patches-next/host) still apply, without fuzz. Not verified on the iPhone.
+#
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 3336d2e..164e27f 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -10169,6 +10169,8 @@ static int sw_mode(const char *name, int dflt) {
+     return m;
+ }
+ static inline int sw_on(int m) { return sw_on_at(m, atomic_load_explicit(&g_ab_phase, memory_order_relaxed)); }
++// engine-patches-next/0591: on in every phase (1, or an ab whose set holds every phase), for a decision made once for the whole run (the prewarm runs in phase 0)
++static inline int sw_all(int m) { return m == 1 || (m >= 2 && (m - 2) >> 4 == (1 << ((m - 2) & 15)) - 1); }
+ // Each phase is reported once its frames' GPU times have arrived (8 frames late) as an [ab] line: the switches on in it, GPU time and whole frame time (p50 / p90 / mean over the phase
+ // without its first quarter, while the GPU clock and the frame step settle), and attachment traffic and render passes per frame (the bandwidth ledger)
+ enum { AB_MAXF = 4096 };
+@@ -11446,6 +11448,7 @@ @interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, discard_fn,
+     id<MTLFunction> mesh_obj;   // a mesh shader with no task: the object function that launches its workgroups in blocks of DMSH_MESH_GRID (dmsh_meshstage.py main0_o)
+     uint32_t tess_out_cp, tess_in_bytes, tess_md; int tess_ok;   // a hull / domain shader rewritten for replay (dmsh_tess.py, nvn_tess.inc); tess_md: a domain's mode (dmsh_tess.mode_bits)
+     id<MTLComputePipelineState> geo_pso; int geo_pso_failed, cps_failed;   // cps_failed: the dispatch pipeline was refused or cannot run the shader's local size
++    uint8_t fn_lazy;   // engine-patches-next/0591: an NDVE convolution the host runs, loaded with its reflection only: its library, fn and ae at its first game dispatch (cs_fn_lazy)
+     uint64_t loop_sub, loop_gpu; _Atomic int loop_reported;   // this submission's per-kernel cap-hit state; feedback logs at most once per loaded kernel
+     int16_t *geo_slot; uint32_t geo_words;   // a lean passthrough kernel (dmsh_geometry.lean): capture word -> record slot (-1: not read), record words
+     NvShader *geo_lean_v[5]; uint8_t geo_lean_tried;   // a geometry shader's lean kernels by input topology (looked up once)
+@@ -12024,6 +12027,54 @@ @implementation FnOffSet @end
+     id n = [side isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)side)[key] : nil;
+     return [n isKindOfClass:[NSString class]] && [n length] ? n : own;
+ }
++// engine-patches-next/0591: an NDVE convolution the host runs (ndve_prewarm_skip) is loaded with its reflection only. ndve_engine_dispatch, ua_prepare_shader and image_prepare read
++// its key and reflection, never its function: its library (a `.metal` HMMA source compiled on an iPhone, seconds each) is made only when the host hands a dispatch back to the game
++// (dispatch_pso, cs_fn_lazy). Only a plain kernel of this chain whose library is there: anything else loads in full, as before
++static int ndve_prewarm_skip(const char *key);
++static int msl_has(NSString *path);
++static int shader_cs_lazy(NSString *pc, NSDictionary *j, NSString *dir, int stage, int layer) {
++    if (stage != 5 || layer || !j || pc.length >= sizeof(((NvShader *)nil)->key) || ![j[@"chain"] isEqual:@DMSH_CHAIN] || ![j[@"entry"] isKindOfClass:NSString.class] || ![j[@"entry"] length]) return 0;
++    for (NSString *k in @[@"entry_discard", @"entry_tf", @"entry_geometry_capture", @"entry_early", @"entry_u", @"entry_object", @"mesh_stage", @"tess", @"geometry", @"geometry_reader", @"layer_from", @"rt"])
++        if (j[k]) return 0;
++    return ndve_prewarm_skip(pc.UTF8String) && msl_has([NSString stringWithFormat:@"%@/%@.metallib", dir, pc]);
++}
++static NvShader *shader_load_cs_refl(NSString *pc, NSDictionary *j, uint8_t lib_idx, MslSibLib *sib, int zero) {   // shader_load_z's compute part, without the library
++    NvShader *o = [NvShader new]; o->gs_loc = o->lay_loc = -1; o->msl_lib = lib_idx;
++    char err[160];
++    if (nvn_refl_from_json(j, &o->rf, err, sizeof err)) { MLOG("[RED] shader %s reflection conversion failed: %s", pc.UTF8String, err); return nil; }
++    o->depth_zero = (uint8_t)(zero != 0); o->stage = 5; strlcpy(o->key, pc.UTF8String, sizeof o->key); o->ventry = j[@"entry"]; o->fn_lazy = 1;
++    if (o->rf.has_c1) c1_store(o);
++    NSDictionary<NSString *, NSString *> *cb_ext = sib ? sib->cb_ext : g_cb_ext;
++    NSString *ext = cb_ext[[pc hasSuffix:@"_b"] ? [pc substringToIndex:pc.length - 2] : pc];
++    for (NSString *f in [ext componentsSeparatedByString:@" "]) { int r = 0, n = 0;
++        if (sscanf(f.UTF8String, "%d:%d", &r, &n) == 2 && r >= 0 && r < 16 && n > 0) o->cb_ext[r] = (uint32_t)n;
++        else if (sscanf(f.UTF8String, "s%d", &r) == 1 && r >= 0 && r < 32) o->sb_ro |= 1u << r; }
++    static _Atomic int logged; if (atomic_fetch_add(&logged, 1) < 12) MLOG("NDVE engine: convolution %s loaded without its library (the host runs it; compiled only if a dispatch goes back to the game)", pc.UTF8String);
++    return o;
++}
++// The library, function and argument encoder of a kernel shader_load_cs_refl left without them, at its first dispatch the host does not take (submit thread). Tried once: a failure
++// skips its dispatches (cps_failed), as a library that does not load leaves its program without a compute shader
++static int cs_fn_lazy(NvShader *cs) {
++    if (!cs->fn_lazy) return 1;
++    cs->fn_lazy = 0;
++    NSError *e = nil, *fe = nil; uint64_t bt = bp_now();
++    NSString *pc = @(cs->key);
++    id<MTLLibrary> lib = lib_from_file([NSString stringWithFormat:@"%@/%@.metallib", msl_dir_at(cs->msl_lib), pc], &e);
++    id<MTLFunction> fn = lib ? fn_load(lib, cs->ventry, &fe) : nil;
++    if (lib && !fn && fe) { MLOG("[RED] shader %s: specializing its function constants failed: %s", pc.UTF8String, fe.localizedDescription.UTF8String); fn = [lib newFunctionWithName:cs->ventry]; }
++    id<MTLArgumentEncoder> ae = nil; NSUInteger len = 0;
++    if (fn && cs->rf.nb) {
++        ae = [fn newArgumentEncoderWithBufferIndex:cs->rf.abi]; len = ae.encodedLength;
++        int max_aid = -1; for (int i = 0; i < cs->rf.nb; i++) max_aid = MAX(max_aid, cs->rf.b[i].aid + (cs->rf.b[i].n ? cs->rf.b[i].n - 1 : 0));
++        if (len != (NSUInteger)(8 * (max_aid + 1)) || (len & 7) || max_aid >= NVN_REFL_MAXARG) {
++            MLOG("[RED] shader %s has an unexpected argument buffer layout: encodedLength=%lu maxAid=%d (its dispatches are skipped)", cs->key, (unsigned long)len, max_aid); fn = nil; }
++    }
++    if (!fn) { cs->cps_failed = 1; MLOG("[RED] failed to load shader %s at its first game dispatch: %s", cs->key, e ? e.localizedDescription.UTF8String : "no function"); shader_missing_note(cs->key); return 0; }
++    cs->ae = ae; cs->arg_len = len; cs->fn = fn;
++    uint64_t dt = bp_now() - bt; g_bp_lib_n++; g_bp_lib_ns += dt;
++    MLOG("NDVE engine: the game's convolution %s runs: its library loaded at its first dispatch (%.1f ms)", cs->key, dt / 1e6);
++    return 1;
++}
+ // layer: a vertex shader's layer entry points (entry_layer / entry_layer_z, which also write the layer) instead of main0 / main0_z, for a program whose geometry shader is a slice writer (prog_fold_gs)
+ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uint32_t dev_gen) {
+     NSError *e = nil;
+@@ -12038,6 +12089,7 @@ @implementation FnOffSet @end
+         o->gs_loc = [j[@"gs_slice"][@"loc"] intValue]; o->gs_comp = [[j[@"gs_slice"][@"comp"] description] UTF8String][0];
+         return o;
+     }
++    if (shader_cs_lazy(pc, j, dir, stage, layer)) return shader_load_cs_refl(pc, j, lib_idx, sib, zero);   // engine-patches-next/0591: an NDVE convolution the host runs
+     if (stage == 2 && !j) return nil;   // missing geometry translation: the caller's red line says so
+     NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", dir, pc];
+     id<MTLLibrary> lib = lib_from_file(lp, &e);
+@@ -19028,6 +19080,8 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+         int zero = atomic_load(&g_depth_zero);
+         uint32_t gen = atomic_load(&g_depth_dev_gen);
+         if (t->kind == 0) {
++            // engine-patches-next/0591: a compute shader's library alone (a task of stage 5): not for an NDVE convolution the host runs, as for its pipeline (kind 2) below
++            if (t->stage == 5 && ndve_prewarm_skip(t->key.UTF8String)) { g_warm_done++; return; }
+             NvShader *sh = warm_shader_z(t->key, t->stage, zero, gen);
+             if (sh && !warm_task_abort_mid(st)) { WarmItem *item = [WarmItem new]; item->kind = 0; item->key = shcache_key(t->key, t->stage, zero); item->shader = sh; warm_enqueue(item); }
+             g_warm_done++; return;
+@@ -19042,7 +19096,9 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+             // on every frame but the marking's probes (pool_mark_off): the prewarm built only the common one (off 1), so the first dispatch of such a kernel compiled
+             // on the submit thread under the submission lock (Ocarina of Time: ~50 s of black screen on the first movie frame). Both are built, the probes' first.
+             const int offs[2] = {FN_OFF_BORDER, FN_OFF_BORDER | FN_OFF_POOL_MARK};
+-            const int n = cs && cs->rf.pool && sw_on(pool_mark_skip_mode()) ? 2 : 1;
++            // 0591: whenever the skip may be on in some phase (on, or ab: the prewarm runs in DM_AB phase 0, where an ab switch is off)
++            const int n = cs && cs->rf.pool && pool_mark_skip_mode() ? 2 : 1;
++            if (cs && cs->fn_lazy) { g_warm_done++; return; }   // 0591: a kernel whose library waits for its first game dispatch (shader_load_z): nothing to build here
+             for (int v = 0; v < n; v++) {
+                 NSError *e = nil; id ps = cs ? cps_new_b(cs->fn, offs[v], &e) : nil;   // the pipeline g_cps keys by (shader, off)
+                 if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
+@@ -28925,6 +28981,7 @@ static uint64_t loop_state(NvShader *cs) {
+     id<MTLComputePipelineState> ps = hm_get_id(&g_cps, &k);
+     if (!ps) {
+         if (cs->cps_failed) return nil;   // asked again at every dispatch, Mario Kart World's refused shaders took 3,138 pipeline builds in 60 s
++        if (cs->fn_lazy && !cs_fn_lazy(cs)) return nil;   // engine-patches-next/0591: an NDVE convolution's library, now that the game's dispatch runs
+         NSError *e = nil; uint64_t bt = bp_now(); ps = cps_new_b(cs->fn, off, &e);
+         g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;
+         if (!ps) {
+diff --git a/dm/gfx/nvn/nvn_ndve.inc b/dm/gfx/nvn/nvn_ndve.inc
+index f86bec6..5ea3b41 100644
+--- a/dm/gfx/nvn/nvn_ndve.inc
++++ b/dm/gfx/nvn/nvn_ndve.inc
+@@ -226,9 +226,11 @@ static void ndve_wait_ready(void) {
+     static int once; if (!once++) MLOG("NDVE engine: the first movie frame waited %.0f ms for the host's network (%s)", (bp_now() - t0) / 1e6,
+                                       g_nd.state == 2 ? "ready" : g_nd.state == 1 ? "still building: the game's network runs this frame" : "failed");
+ }
+-// engine-patches-next/0585: the prewarm does not build the network's convolutions (k_ndve_keys 1..12) while the host runs them; under DM_NDVE_ENGINE=check or 0 it does
++// engine-patches-next/0585: the prewarm does not build the network's convolutions (k_ndve_keys 1..12) while the host runs them; under DM_NDVE_ENGINE=check or 0 it does.
++// 0591: nor under an ab that leaves some DM_AB phase to the game's network (the prewarm runs in phase 0, the game's dispatches in all of them): only when the host runs it in every
++// phase. The answer is the same for the whole run (shader_load_z leaves such a kernel's library for its first game dispatch on it)
+ static int ndve_prewarm_skip(const char *key) {
+-    if (!key || ndve_check() || !sw_on(ndve_mode())) return 0;
++    if (!key || ndve_check() || !sw_all(ndve_mode())) return 0;
+     for (int i = 1; i < NDVE_N - 1; i++) if (!strncmp(key, k_ndve_keys[i], 16)) return 1;
+     return 0;
+ }
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 86c889d..e65c2ed 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -759,6 +759,8 @@ t_pso_warm: t_pso_warm.m $(MTL_T_DEP)
+ check_t_pso_warm: t_pso_warm
+ 	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_warm
+ 	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_warm
++	DM_AB=60 DM_NVN_POOL_MARK_SKIP=ab DM_NDVE_ENGINE=ab:0/2 DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_warm ab   # engine-patches-next/0591: the prewarm under DM_AB (phase 0)
++	DM_AB=60 DM_NVN_POOL_MARK_SKIP=ab DM_NDVE_ENGINE=ab:0/2 DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_warm ab
+ # DM_PSO_PREPARE_PERCENT / DM_PSO_PREPARE_TAIL (engine-patches/0412): the head/tail split of the prepare step. t_warm_head is the pure part (nvn_warm_head.h: the head's size, the variable's text,
+ # the workers' claiming of task indexes), no GPU; t_pso_head runs the real warm_start on this Mac's GPU with synthetic shader libraries (as t_pso_warm), with and without the split
+ t_warm_head: t_warm_head.c ../nvn/nvn_warm_head.h
+diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
+index f0df546..7fc2492 100644
+--- a/dm/gfx/tests/t_pso_warm.m
++++ b/dm/gfx/tests/t_pso_warm.m
+@@ -477,7 +477,9 @@ static void tail_floor_case(void) {
+ // engine-patches-next/0585: a compute kernel that reads the global pool is dispatched with the pool marking off (FN_OFF_POOL_MARK) on every frame but the marking's
+ // probes; the prewarm builds both pipelines dispatch_pso looks up, so neither is compiled on the submit thread. The NDVE network's convolutions are not prewarmed
+ // while the host runs them, and the first movie frame waits (bounded) for the host's network.
+-static void compute_pool_variants_case(NSString *dir) {
++// The compute fixtures: warm-cs (a plain kernel), warm-csp (one that reads the global pool) and, 0591, ba079f68ae288dba, an NDVE convolution's key (k_ndve_keys[1]) with
++// a real library (warm-csp's), so that a prewarm or a load that compiles it leaves a trace
++static void compute_fixtures(NSString *dir) {
+     NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\nstruct Args { device uint *out [[id(0)]]; };\nkernel void cs(constant Args &a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a.out[i] = i; }\n";
+     NSString *metal = [dir stringByAppendingPathComponent:@"cs.metal"], *library = [dir stringByAppendingPathComponent:@"warm-cs.metallib"];
+     EXPECT("compute fixture written", 1, [source writeToFile:metal atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+@@ -493,6 +495,12 @@ static void compute_pool_variants_case(NSString *dir) {
+         EXPECT("compute reflection written", 1, [json writeToFile:[dir stringByAppendingPathComponent:[name stringByAppendingString:@".json"]] atomically:YES]);
+         g_shmap[name] = @"compute";
+     }
++    for (NSString *ext in @[@".metallib", @".json"])
++        EXPECT("NDVE convolution fixture copied", 1, [NSFileManager.defaultManager copyItemAtPath:[dir stringByAppendingPathComponent:[@"warm-csp" stringByAppendingString:ext]]
++                                                                                       toPath:[dir stringByAppendingPathComponent:[@"ba079f68ae288dba" stringByAppendingString:ext]] error:nil]);
++}
++static void compute_pool_variants_case(NSString *dir) {
++    compute_fixtures(dir);
+     nvn_hm_clear(&g_cps, hm_rel); g_shcache = nil; g_warm_items = [NSMutableArray array];
+     warm_load_begin();
+     g_warm_cps = g_warm_claim_cps = 0; atomic_store(&g_warm_ready, 0);
+@@ -535,13 +543,108 @@ static void compute_pool_variants_case(NSString *dir) {
+     g_shcache = nil; nvn_hm_clear(&g_cps, hm_rel);
+ }
+ 
+-int main(void) { @autoreleasepool {
++// engine-patches-next/0591 (review of 0585): with the host running the NDVE network (DM_NDVE_ENGINE on, the default), no path compiles a convolution's library before a dispatch
++// goes back to the game. (1) a task of stage 5 for its library alone (kind 0, as shader_seen.tsv or a pso_user.tsv S row would make) loads nothing; (2) shader_load_z, which the
++// prefetches and prog_get reach, loads its reflection only (no fn), and dispatch_pso makes its library, function and argument encoder at its first game dispatch, the same as a
++// full load's; (3) a convolution whose library is missing, and the colour conversion, load as before. compute_pool_variants_case ran first (the fixtures are there)
++static void ndve_lazy_case(NSString *dir) {
++    for (NSString *name in @[@"warm-cs", @"warm-csp", @"ba079f68ae288dba", @"5a7d69b067a7f011", @"49dff010b9832251"]) g_shmap[name] = @"compute";
++    for (NSString *ext in @[@".metallib", @".json"])
++        EXPECT("colour conversion fixture copied", 1, [NSFileManager.defaultManager copyItemAtPath:[dir stringByAppendingPathComponent:[@"warm-csp" stringByAppendingString:ext]]
++                                                                                           toPath:[dir stringByAppendingPathComponent:[@"49dff010b9832251" stringByAppendingString:ext]] error:nil]);
++    EXPECT("an NDVE convolution's json without its library", 1, [NSFileManager.defaultManager copyItemAtPath:[dir stringByAppendingPathComponent:@"warm-csp.json"]
++                                                                                                          toPath:[dir stringByAppendingPathComponent:@"5a7d69b067a7f011.json"] error:nil]);
++    nvn_hm_clear(&g_cps, hm_rel); g_shcache = nil; g_warm_items = [NSMutableArray array];
++    warm_load_begin();
++    g_warm_cps = g_warm_claim_cps = 0; long shaders0 = g_warm_shaders; atomic_store(&g_warm_ready, 0);
++    // (1) the S row of a pso_user.tsv (paches/0007's shader_get_z records one for every library it loads: not a prewarm row today) and a kind 0 task of stage 5
++    NSString *manifest = [dir stringByAppendingPathComponent:@"ndve-s.tsv"];
++    EXPECT("S manifest written", 1, [@"S\tba079f68ae288dba\t5\n" writeToFile:manifest atomically:YES encoding:NSUTF8StringEncoding error:nil]);
++    long lines = 0; NSMutableArray<WarmTask *> *tasks = [warm_parse(@[manifest], &lines) mutableCopy];
++    WarmTask *lib_task = [WarmTask new]; lib_task->kind = 0; lib_task->stage = 5; lib_task->key = @"ba079f68ae288dba"; [tasks addObject:lib_task];
++    WarmTask *plain_task = [WarmTask new]; plain_task->kind = 0; plain_task->stage = 5; plain_task->key = @"warm-cs"; [tasks addObject:plain_task];
++    g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
++    for (WarmTask *t in tasks) warm_task(t);
++    warm_finish(); warm_claim();
++    EXPECT("NDVE convolution: its library is not prewarmed by a stage 5 task", 1, g_shcache[@"ba079f68ae288dba"] == nil);
++    EXPECT("a plain kernel's stage 5 task still loads it", 1, g_shcache[@"warm-cs"] != nil && g_shcache[@"warm-cs"]->fn != nil);
++    EXPECT("one library loaded by the prewarm (the plain kernel's)", 1, g_warm_shaders - shaders0);
++    // (2) the load the prefetches and prog_get make: the reflection, no function; the library at the first dispatch the host hands back
++    uint32_t gen = atomic_load(&g_depth_dev_gen);
++    NvShader *eager = shader_load_z(@"warm-csp", 5, 0, 0, gen), *lazy = shader_load_z(@"ba079f68ae288dba", 5, 0, 0, gen);
++    EXPECT("pool kernel loaded in full", 1, eager && eager->fn && !eager->fn_lazy);
++    EXPECT("NDVE convolution loaded", 1, lazy != nil);
++    if (eager && lazy) {
++        EXPECT("NDVE convolution: no function at load", 1, lazy->fn == nil && lazy->ae == nil && lazy->fn_lazy == 1);
++        EXPECT("NDVE convolution: its reflection is there", 1, lazy->rf.pool == eager->rf.pool && lazy->rf.nb == eager->rf.nb && lazy->stage == 5 && !strcmp(lazy->key, "ba079f68ae288dba"));
++        id<MTLComputePipelineState> ps = dispatch_pso(lazy);
++        EXPECT("NDVE convolution handed back to the game: its pipeline", 1, ps != nil);
++        EXPECT("NDVE convolution handed back: function and argument encoder as a full load's", 1,
++               lazy->fn != nil && !lazy->fn_lazy && lazy->arg_len == eager->arg_len && (lazy->ae != nil) == (eager->ae != nil) && [lazy->fn.name isEqualToString:eager->fn.name]);
++        cps_key k = {(__bridge const void *)lazy, (uintptr_t)((!border_need(lazy, 5) ? FN_OFF_BORDER : 0) | (lazy->rf.pool && pool_mark_off() ? FN_OFF_POOL_MARK : 0))};
++        EXPECT("NDVE convolution: its pipeline kept", 1, hm_get_id(&g_cps, &k) == ps);
++        EXPECT("NDVE convolution: the next dispatch finds it", 1, dispatch_pso(lazy) == ps);
++    }
++    // (3) loaded as before: a convolution whose library is missing (nil, its red line), the colour conversion (k_ndve_keys[0], not replaced)
++    EXPECT("NDVE convolution without a library: not loaded", 1, shader_load_z(@"5a7d69b067a7f011", 5, 0, 0, gen) == nil);
++    NvShader *conv = shader_load_z(@"49dff010b9832251", 5, 0, 0, gen);
++    EXPECT("colour conversion loaded in full", 1, conv && conv->fn && !conv->fn_lazy);
++    EXPECT("sw_all: on", 1, sw_all(1)); EXPECT("sw_all: off", 0, sw_all(0));
++    for (NSString *name in @[@"warm-cs", @"warm-csp", @"ba079f68ae288dba", @"5a7d69b067a7f011", @"49dff010b9832251"]) [g_shmap removeObjectForKey:name];
++    g_shcache = nil; nvn_hm_clear(&g_cps, hm_rel);
++}
++
++// engine-patches-next/0591 (review of 0585): DM_AB=60 with DM_NVN_POOL_MARK_SKIP=ab and DM_NDVE_ENGINE=ab:0/2 (t_pso_warm ab). The prewarm runs in phase 0, where the pool-mark skip is
++// off and the host's network on: it must still build the pool kernels' pipelines with the marking off (the skip is on in the odd phases), and must build the convolutions, which the
++// game runs in the odd phases
++static void ab_case(NSString *dir) {
++    compute_fixtures(dir);
++    EXPECT("DM_AB phase 0", 0, atomic_load(&g_ab_phase));
++    EXPECT("pool-mark skip: ab, off in phase 0", 1, pool_mark_skip_mode() >= 2 && !sw_on(pool_mark_skip_mode()));
++    EXPECT("NDVE engine: ab:0/2, on in phase 0", 1, ndve_mode() >= 2 && sw_on(ndve_mode()));
++    EXPECT("NDVE engine on in phase 0 only: the convolutions are prewarmed", 0, ndve_prewarm_skip("ba079f68ae288dba"));
++    EXPECT("sw_all: ab:0/2 is not every phase", 0, sw_all(ndve_mode()));
++    setenv("T_PSO_WARM_SW_ALL", "ab:0,1/2", 1); EXPECT("sw_all: ab:0,1/2 is every phase", 1, sw_all(sw_mode("T_PSO_WARM_SW_ALL", 0)));
++    g_shmap[@"ba079f68ae288dba"] = @"compute";
++    nvn_hm_clear(&g_cps, hm_rel); g_shcache = nil; g_warm_items = [NSMutableArray array];
++    warm_load_begin();
++    g_warm_cps = g_warm_claim_cps = 0; atomic_store(&g_warm_ready, 0);
++    NSString *manifest = [dir stringByAppendingPathComponent:@"compute-ab.tsv"];
++    EXPECT("compute manifest written", 1, [@"C\twarm-csp\nC\tba079f68ae288dba\n" writeToFile:manifest atomically:YES encoding:NSUTF8StringEncoding error:nil]);
++    long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(@[manifest], &lines);
++    EXPECT("two compute rows parsed", 2, tasks.count);
++    g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
++    for (WarmTask *t in tasks) warm_task(t);
++    warm_finish(); warm_claim();
++    EXPECT("pool kernel: 2 pipelines, NDVE convolution (a pool reader too): 2", 4, g_warm_cps);
++    NvShader *pool = g_shcache[@"warm-csp"], *conv = g_shcache[@"ba079f68ae288dba"];
++    EXPECT("pool kernel cached", 1, pool && pool->rf.pool);
++    EXPECT("NDVE convolution prewarmed in full", 1, conv && conv->fn && !conv->fn_lazy);
++    for (NvShader *sh in @[pool ?: (id)NSNull.null, conv ?: (id)NSNull.null]) {
++        if ((id)sh == NSNull.null) continue;
++        cps_key k = {(__bridge const void *)sh, FN_OFF_BORDER};
++        EXPECT("ab: the probes' pipeline (pool, 1)", 1, hm_get_id(&g_cps, &k) != nil);
++        k.off = FN_OFF_BORDER | FN_OFF_POOL_MARK; EXPECT("ab: the marking-off pipeline (pool, 5) the odd phases ask for", 1, hm_get_id(&g_cps, &k) != nil);
++    }
++    [g_shmap removeObjectForKey:@"ba079f68ae288dba"];
++    g_shcache = nil; nvn_hm_clear(&g_cps, hm_rel);
++}
++
++int main(int argc, char **argv) { @autoreleasepool {
+     alarm(60);   // A regression in owner/waiter progress must fail rather than hang the suite.
+     setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_NVN_PREDICT", "0", 1);
+     unsetenv("DM_NVN_HILITE"); unsetenv("DM_NVN_MAGSCAN"); unsetenv("DM_PSO_RECORD"); unsetenv("DM_PSO_USER"); unsetenv("DM_SAVE");
++    const int ab = argc > 1 && !strcmp(argv[1], "ab");   // 0591: the DM_AB case alone (its switches are read once a process)
++    if (!ab) { unsetenv("DM_AB"); unsetenv("DM_NVN_POOL_MARK_SKIP"); unsetenv("DM_NDVE_ENGINE"); }
+     char dir[] = "/tmp/t_pso_warm.XXXXXX"; if (!mkdtemp(dir)) return 1;
+     mtl_init();
+     if (!fixtures(@(dir))) { fprintf(stderr, "failed to compile synthetic shader fixtures\n"); [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil]; return 1; }
++    if (ab) {
++        ab_case(@(dir));
++        [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
++        printf("t_pso_warm ab: %d checks, %d failed; %s\n", checks, failed, g_comp4 ? "Metal 4" : "MTLDevice");
++        return failed != 0;
++    }
+     // The prebuild tool's default workers: as many compiles as Metal runs at once, however few cores level 0 has
+     EXPECT("prebuild tool workers: Metal's concurrent compiles", g_dev.maximumConcurrentCompilationTaskCount, compile_tasks());
+     singleflight(@(dir));
+@@ -551,6 +654,7 @@ int main(void) { @autoreleasepool {
+     budget_stop_case(@(dir));
+     tail_floor_case();
+     compute_pool_variants_case(@(dir));
++    ndve_lazy_case(@(dir));
+     const char *mode = getenv("DM_PSO_MTL4");
+     if (mode) EXPECT("requested compiler path selected", strcmp(mode, "0") != 0, g_comp4 != nil);
+     [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
