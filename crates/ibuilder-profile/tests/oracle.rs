@@ -160,8 +160,7 @@ fn grizzy_derive_matches_the_stored_python_output_and_the_orchestrator() {
             lines_after(&g_old, 3),
             "{tag}: game.tsv differs from the stored Python output"
         );
-        let p_old =
-            fs::read_to_string(format!("{FIXTURES}/out-prof/derived-profile.tsv")).unwrap();
+        let p_old = fs::read_to_string(format!("{FIXTURES}/out-prof/derived-profile.tsv")).unwrap();
         assert_eq!(
             lines_after(&prof, 1),
             lines_after(&p_old, 1),

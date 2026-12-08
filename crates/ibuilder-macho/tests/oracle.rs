@@ -281,10 +281,9 @@ fn find_host(c: &Case) -> Result<PathBuf, String> {
         .hosts
         .iter()
         .map(|h| match h.strip_prefix("$IBUILDER_FIXTURES_WORKTREE/") {
-            Some(rest) => PathBuf::from(format!(
-                "{}/{rest}",
-                ibuilder_testkit::fixtures_worktree()
-            )),
+            Some(rest) => {
+                PathBuf::from(format!("{}/{rest}", ibuilder_testkit::fixtures_worktree()))
+            }
             None => PathBuf::from(format!("{FIXTURES}/{h}")),
         })
         .collect();
