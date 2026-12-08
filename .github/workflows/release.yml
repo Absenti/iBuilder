@@ -116,6 +116,11 @@ jobs:
           echo "IPA=$dl/$ipa" >> "$GITHUB_ENV"
           echo "release $TAG: $ipa, $size bytes, sha256 $sha (GitHub's digest: ${digest:-not reported})" | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # The IPA is signed with ldid, and codesign cannot read ldid's entitlements blob: without ldid,
+      # verify-ipa.sh falls back to codesign and reports the increased-memory-limit entitlement as missing.
+      - name: ldid (reads the IPA's entitlements)
+        run: brew install ldid
+
       - name: scripts/verify-ipa.sh of the tag
         run: |
           set -uo pipefail
