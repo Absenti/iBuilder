@@ -163,10 +163,11 @@ jobs:
             gh release create "$TAG" --repo "$REPO" --draft --target "$GITHUB_SHA" --title "iBuilder $VERSION" --generate-notes --prerelease="$pre"
           fi
           gh release upload "$TAG" "$IPA" "$IPA.sha256" --repo "$REPO" --clobber
+          # the tag is created on publish: on the commit this IPA was built from, whatever target the draft had
           if [ "$pre" = true ]; then
-            gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease
+            gh release edit "$TAG" --repo "$REPO" --target "$GITHUB_SHA" --draft=false --prerelease
           else
-            gh release edit "$TAG" --repo "$REPO" --draft=false --latest
+            gh release edit "$TAG" --repo "$REPO" --target "$GITHUB_SHA" --draft=false --latest
           fi
           echo "Published https://github.com/$REPO/releases/tag/$TAG with $name." >> "$GITHUB_STEP_SUMMARY"
 
