@@ -617,7 +617,10 @@ mod tests {
         make_nro("café");
         fs::write(d.join("nro.tsv"), "café\t1\n").unwrap();
         let (text, _) = gen_embed(&d, &[], &GenEmbedOptions::default()).unwrap();
-        assert!(text.contains("    .ascii \"café\"\n    .space 27\n"), "{text}");
+        assert!(
+            text.contains("    .ascii \"café\"\n    .space 27\n"),
+            "{text}"
+        );
 
         // 16 two-byte chars = 16 chars, 32 UTF-8 bytes -> must be rejected (>= 32 bytes)
         let long_utf8 = "é".repeat(16);

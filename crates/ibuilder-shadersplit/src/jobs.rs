@@ -229,9 +229,7 @@ pub fn zip_entries(src: &dyn Source) -> Result<Vec<ZipEntry>, String> {
         if ecd_at < 20 {
             return Err("Truncated ZIP64 central directory locator".into());
         }
-        let loc = src
-            .read(ecd_at - 20, 20)
-            .map_err(|err| err.to_string())?;
+        let loc = src.read(ecd_at - 20, 20).map_err(|err| err.to_string())?;
         if loc.len() < 20 || &loc[..4] != b"PK\x06\x07" {
             return Err("Missing ZIP64 end of central directory locator".into());
         }
@@ -251,9 +249,7 @@ pub fn zip_entries(src: &dyn Source) -> Result<Vec<ZipEntry>, String> {
             concat64 = actual
                 .checked_sub(eocd64_off)
                 .ok_or("Bad offset for ZIP64 central directory")?;
-            eocd64 = src
-                .read(actual, 56)
-                .map_err(|err| err.to_string())?;
+            eocd64 = src.read(actual, 56).map_err(|err| err.to_string())?;
         }
         if eocd64.len() < 56 || &eocd64[..4] != b"PK\x06\x06" {
             return Err("Bad magic number for ZIP64 end of central directory".into());
@@ -407,8 +403,9 @@ pub fn zip_member_viper(
             }
             z.out
         }
-        12 => crate::bzip2::decompress(&raw)
-            .map_err(|x| Failure::Red(format!("BZip2Error: {x}")))?,
+        12 => {
+            crate::bzip2::decompress(&raw).map_err(|x| Failure::Red(format!("BZip2Error: {x}")))?
+        }
         14 => {
             if raw.len() < 4 {
                 red!("LZMAError: truncated zip LZMA header ({name})");
@@ -417,12 +414,9 @@ pub fn zip_member_viper(
             if raw.len() < 4 + psz {
                 red!("LZMAError: truncated zip LZMA properties ({name})");
             }
-            let dec = crate::lzma1::decompress_props(
-                &raw[4..4 + psz],
-                &raw[4 + psz..],
-                e.size as usize,
-            )
-            .map_err(|x| Failure::Red(format!("LZMAError: {x}")))?;
+            let dec =
+                crate::lzma1::decompress_props(&raw[4..4 + psz], &raw[4 + psz..], e.size as usize)
+                    .map_err(|x| Failure::Red(format!("LZMAError: {x}")))?;
             dec.out
         }
         m => unsupported!("zip member compressed with method {m} ({name})"),

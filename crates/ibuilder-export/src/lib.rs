@@ -1997,8 +1997,14 @@ mod tests {
     #[test]
     fn player_info_plist_strips_url_schemes_and_queries() {
         let mut src = Value::dict();
-        src.set("CFBundleIdentifier", Value::String("dev.ibuilder.app".into()));
-        src.set("CFBundleURLTypes", Value::Array(vec![Value::String("ibuildernx".into())]));
+        src.set(
+            "CFBundleIdentifier",
+            Value::String("dev.ibuilder.app".into()),
+        );
+        src.set(
+            "CFBundleURLTypes",
+            Value::Array(vec![Value::String("ibuildernx".into())]),
+        );
         src.set(
             "LSApplicationQueriesSchemes",
             Value::Array(vec![Value::String("sidestore".into())]),

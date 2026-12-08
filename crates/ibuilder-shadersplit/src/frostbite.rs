@@ -680,7 +680,8 @@ pub fn read(
             0 => out.extend_from_slice(&src.read(o + 8, c as usize).map_err(io)?),
             0x19 => match oodle {
                 Some(dec) => {
-                    let uncomp_n = (u32::from_be_bytes([h[0], h[1], h[2], h[3]]) & 0x00ff_ffff) as usize;
+                    let uncomp_n =
+                        (u32::from_be_bytes([h[0], h[1], h[2], h[3]]) & 0x00ff_ffff) as usize;
                     let blk = src.read(o + 8, c as usize).map_err(io)?;
                     let decoded = dec
                         .decode(&blk, uncomp_n, false)

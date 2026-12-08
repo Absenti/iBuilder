@@ -559,10 +559,7 @@ fn run(cx: &Ctx<'_>, job: &MvglJob) -> Res<FileResult> {
         scan_blob(cx, &d, &format!("/{}/{nm}", f.rel), &mut out, 0, None)?;
         if let Some((stem, want_st)) = mvgl_stem(nm) {
             let added = &out[before..];
-            if added.len() == 1
-                && added[0].st == want_st
-                && added[0].label.contains("#NXSH@")
-            {
+            if added.len() == 1 && added[0].st == want_st && added[0].label.contains("#NXSH@") {
                 let k = cx.skey(&added[0].ctl, &added[0].code)?;
                 let entry = stems.entry(stem.to_string()).or_default();
                 if want_st == St::Vs {

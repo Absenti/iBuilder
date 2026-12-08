@@ -20,13 +20,10 @@ fn saber_sdc_blocks(d: &[u8], label: &str, combined: bool) -> Res<Vec<(usize, Ve
         let Some(data) = d.len().checked_sub(third) else {
             red!("{label}: invalid indexed shader cache header");
         };
-        if !(16 <= data && data <= d.len())
-            || !(0 < first && first <= (data - 16) / 8)
-            || {
-                field_ok(d, 12, 4, label)?;
-                u32le(d, 12)? != 1
-            }
-        {
+        if !(16 <= data && data <= d.len()) || !(0 < first && first <= (data - 16) / 8) || {
+            field_ok(d, 12, 4, label)?;
+            u32le(d, 12)? != 1
+        } {
             red!("{label}: invalid indexed shader cache header");
         }
         let mut s = Vec::with_capacity(first);

@@ -20,8 +20,8 @@
 //! `room` is `os_proc_available_memory()` NOW, in the app's library: the boot reads it a little later with less of the app's interface in memory, so this is on the safe
 //! side. The figure shown as "what the app gets" is the ceiling, room + footprint now.
 //!
-//! **Address space.** The engine takes the guest's block in ONE reservation (`hle_svc.c` `mem_init_once`): `mem_reserve - mem_alias + alias in use`, plus `mem_alias_align
-//! - page` of alignment padding ([`guest_block`]). The alias in use is what this pipeline gives the next boot: `DM_ALIAS_SIZE` from env.txt, else the profile's when the
+//! **Address space.** The engine takes the guest's block in ONE reservation (`hle_svc.c` `mem_init_once`): `mem_reserve - mem_alias + alias in use`, plus
+//! `mem_alias_align - page` of alignment padding ([`guest_block`]). The alias in use is what this pipeline gives the next boot: `DM_ALIAS_SIZE` from env.txt, else the profile's when the
 //! block is taken at launch (`sys::vm::reserve_decision`: ceiling under 5 GiB, `DM_AS_AT`, `set_alias_size` does nothing), else [`crate::profile::alias_for_hole`] of the
 //! largest free hole (up to 48 GB on a 64 GB extended address space). Then, as `profile::check_address_space` judges it: block <= largest hole → fits; larger with
 //! Extended Virtual Addressing → tight (« may stop »); larger without it → will not fit (« will most likely stop at startup », iOS grants one reservation of about 6 GiB

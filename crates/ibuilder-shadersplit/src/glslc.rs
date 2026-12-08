@@ -799,7 +799,10 @@ pub fn raw_shaders(
             continue;
         }
         // an unaligned control section only when the code area that ends at it, or a unique neighbour (48781edc: The Ezio Collection packs its shaders byte by byte), is found
-        if !(c & 3 == 0 || adjacent(c, 0)?.is_some() || adjacent_shader(d, c, c, None, false)?.is_some()) {
+        if !(c & 3 == 0
+            || adjacent(c, 0)?.is_some()
+            || adjacent_shader(d, c, c, None, false)?.is_some())
+        {
             continue;
         }
         let n = u32le(d, c + 0x20)? as usize;
@@ -837,7 +840,12 @@ pub fn raw_shaders(
         {
             // 2b67b381 (Tomodachi Life): 0x28-byte records {control pointer, headed code pointer, u64 0, u64 control length, u64 code length}
             let nctl = u32le(d, cu + 0x20)? as u64;
-            if (u64le(d, su + 0x10)?, u64le(d, su + 0x18)?, u64le(d, su + 0x20)?) == (0, nctl, n as u64) {
+            if (
+                u64le(d, su + 0x10)?,
+                u64le(d, su + 0x18)?,
+                u64le(d, su + 0x20)?,
+            ) == (0, nctl, n as u64)
+            {
                 code_of.insert(cu, k as usize);
             }
         }

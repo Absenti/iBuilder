@@ -214,7 +214,9 @@ fn sidecar_containers(docs: &Path, src: &Path) -> Result<(&'static str, Vec<Stri
     } else {
         Err(format!(
             "le descripteur {} n'est ni DMSRC001 ni DMSRC002",
-            src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            src.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
         ))
     }
 }
@@ -425,16 +427,21 @@ pub unsafe extern "C" fn ibuilder_export_plan(
             }
         };
         let mut info = romfs_info(&opts.docs);
-        opts.containers =
-            match required_containers(&opts.docs, &opts.tid, opts.full.is_some(), opts.flags, &info) {
-                Ok(c) => c,
-                Err(m) => {
-                    set_error(&m);
-                    // SAFETY: the caller's buffer contract.
-                    unsafe { fill(buf, cap, &m) };
-                    return E_IO;
-                }
-            };
+        opts.containers = match required_containers(
+            &opts.docs,
+            &opts.tid,
+            opts.full.is_some(),
+            opts.flags,
+            &info,
+        ) {
+            Ok(c) => c,
+            Err(m) => {
+                set_error(&m);
+                // SAFETY: the caller's buffer contract.
+                unsafe { fill(buf, cap, &m) };
+                return E_IO;
+            }
+        };
         if let Ok(i) = &mut info {
             // the `containers=` line says what the export needs, not what the descriptor names
             i.containers = opts.containers.clone();
@@ -670,7 +677,10 @@ pub unsafe extern "C" fn ibuilder_export_full_image(
             let pct = (frac * 100.0) as u64;
             if pct / 10 != last_pct.get() / 10 {
                 last_pct.set(pct);
-                say_line(&format!("export : image complète {pct} % ({} Mo)", done >> 20));
+                say_line(&format!(
+                    "export : image complète {pct} % ({} Mo)",
+                    done >> 20
+                ));
             }
         };
         let say_ref: &dyn Fn(&str) = &say_line;
@@ -768,8 +778,13 @@ mod tests {
         let nup = games.join("Demo.nup");
         std::fs::write(&nup, b"NUP0").unwrap();
         std::fs::write(extract.join("RomFS.img"), b"DMROMFS200000000").unwrap();
-        ibuilder_nup::romfs_src::write_sidecar_within(&dir, &extract.join("RomFS.img.src"), &nup, &[])
-            .unwrap();
+        ibuilder_nup::romfs_src::write_sidecar_within(
+            &dir,
+            &extract.join("RomFS.img.src"),
+            &nup,
+            &[],
+        )
+        .unwrap();
         let info = romfs_info(&dir).unwrap();
         assert_eq!(info.kind, "descriptor1");
         assert_eq!(info.containers, vec!["games/Demo.nup".to_string()]);
@@ -821,9 +836,16 @@ mod tests {
         std::fs::write(aoc.join("d1.img.src"), b"garbage!").unwrap();
         let none: Result<RomfsInfo, String> = Err("no RomFS".into());
         let err = required_containers(&dir, TID, false, 0, &none).unwrap_err();
-        assert!(err.contains("d1.img") && err.contains("descripteur illisible"), "{err}");
+        assert!(
+            err.contains("d1.img") && err.contains("descripteur illisible"),
+            "{err}"
+        );
         std::fs::remove_file(aoc.join("d1.img.src")).unwrap();
-        assert_eq!(required_containers(&dir, TID, false, 0, &none).unwrap(), Vec::<String>::new(), "no descriptor: copied whole, nothing needed");
+        assert_eq!(
+            required_containers(&dir, TID, false, 0, &none).unwrap(),
+            Vec::<String>::new(),
+            "no descriptor: copied whole, nothing needed"
+        );
 
         // a DMROMFS2 base whose descriptor cannot be read: refused when it goes as a reference, fine when a full image is embedded
         let extract = dir.join("extract");
@@ -834,31 +856,50 @@ mod tests {
         assert!(info.is_err());
         let err = required_containers(&dir, TID, false, 0, &info).unwrap_err();
         assert!(err.contains("RomFS.img"), "{err}");
-        assert!(required_containers(&dir, TID, true, EXPORT_NO_ROMFS, &info).is_err(), "left out: still a reference");
-        assert_eq!(required_containers(&dir, TID, true, 0, &info).unwrap(), Vec::<String>::new(), "embedded full image: no container");
+        assert!(
+            required_containers(&dir, TID, true, EXPORT_NO_ROMFS, &info).is_err(),
+            "left out: still a reference"
+        );
+        assert_eq!(
+            required_containers(&dir, TID, true, 0, &info).unwrap(),
+            Vec::<String>::new(),
+            "embedded full image: no container"
+        );
         // no RomFS image at all: nothing is needed
         std::fs::remove_dir_all(&extract).unwrap();
-        assert_eq!(required_containers(&dir, TID, false, 0, &romfs_info(&dir)).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            required_containers(&dir, TID, false, 0, &romfs_info(&dir)).unwrap(),
+            Vec::<String>::new()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn required_containers_follow_what_the_plan_packs_for_every_romfs_case() {
         const TID: &str = "0100DFA027504000";
-        let dir = std::env::temp_dir().join(format!("ibuilder-ffi-required-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ibuilder-ffi-required-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let aoc = dir.join("games").join(TID).join("aoc");
         // packed sparse: its container is needed
         dmromfs2(&aoc.join("d1.img"));
         std::fs::write(aoc.join("d1.img.src"), sidecar2("games/DLC1.nsp")).unwrap();
         // a full (DMROMFS1) add-on image is copied whole: its descriptor's container is NOT needed
-        std::fs::write(aoc.join("d2.img"), [b"DMROMFS1".as_slice(), &[0u8; 40]].concat()).unwrap();
+        std::fs::write(
+            aoc.join("d2.img"),
+            [b"DMROMFS1".as_slice(), &[0u8; 40]].concat(),
+        )
+        .unwrap();
         std::fs::write(aoc.join("d2.img.src"), sidecar2("games/DLC2.nsp")).unwrap();
         // a descriptor without its image: nothing is packed sparse
         std::fs::write(aoc.join("d3.img.src"), sidecar2("games/DLC3.nsp")).unwrap();
         // a nested add-on image is walked by the plan
         dmromfs2(&aoc.join("sub").join("d4.img"));
-        std::fs::write(aoc.join("sub").join("d4.img.src"), sidecar2("games/DLC4.nsp")).unwrap();
+        std::fs::write(
+            aoc.join("sub").join("d4.img.src"),
+            sidecar2("games/DLC4.nsp"),
+        )
+        .unwrap();
         // the same container twice is named once
         dmromfs2(&aoc.join("d5.img"));
         std::fs::write(aoc.join("d5.img.src"), sidecar2("games/DLC1.nsp")).unwrap();
@@ -870,11 +911,22 @@ mod tests {
             .collect();
         assert_eq!(sparse, ["d1.img", "d5.img", "sub/d4.img"]);
         let aoc_want = ["games/DLC1.nsp", "games/DLC4.nsp"];
-        assert_eq!(aoc_containers(&dir, TID).expect("readable descriptors"), aoc_want);
+        assert_eq!(
+            aoc_containers(&dir, TID).expect("readable descriptors"),
+            aoc_want
+        );
 
         let base = || -> Vec<(&str, Result<RomfsInfo, String>, Vec<&str>)> {
             vec![
-                ("full", Ok(RomfsInfo { kind: "full", containers: vec![], image_len: 1 }), vec![]),
+                (
+                    "full",
+                    Ok(RomfsInfo {
+                        kind: "full",
+                        containers: vec![],
+                        image_len: 1,
+                    }),
+                    vec![],
+                ),
                 (
                     "descriptor2",
                     Ok(RomfsInfo {
@@ -886,7 +938,11 @@ mod tests {
                 ),
                 (
                     "descriptor1",
-                    Ok(RomfsInfo { kind: "descriptor1", containers: vec!["games/Game.nup".into()], image_len: 1 }),
+                    Ok(RomfsInfo {
+                        kind: "descriptor1",
+                        containers: vec!["games/Game.nup".into()],
+                        image_len: 1,
+                    }),
                     vec!["games/Game.nup"],
                 ),
                 ("unreadable", Err("no RomFS.img".into()), vec![]),
@@ -898,10 +954,15 @@ mod tests {
                     // as `ibuilder_export::plan`: the base RomFS goes as a reference (its container needed) when it is a DMROMFS2 image and no full image is embedded
                     let embedded = full_image && flags & EXPORT_NO_ROMFS == 0;
                     let reference = matches!(name, "descriptor1" | "descriptor2") && !embedded;
-                    let mut want: Vec<&str> = if reference { base_containers.clone() } else { vec![] };
+                    let mut want: Vec<&str> = if reference {
+                        base_containers.clone()
+                    } else {
+                        vec![]
+                    };
                     want.extend(aoc_want);
                     assert_eq!(
-                        required_containers(&dir, TID, full_image, flags, &info).expect("readable descriptors"),
+                        required_containers(&dir, TID, full_image, flags, &info)
+                            .expect("readable descriptors"),
                         want,
                         "{name} full_image={full_image} flags={flags:#x}"
                     );
@@ -926,7 +987,9 @@ mod tests {
         ) -> c_int {
             unsafe { fill(mode, mode_cap, "test-mode") };
             // Keep caller-supplied identifier if present, else use default
-            let got = unsafe { CStr::from_ptr(ident) }.to_string_lossy().into_owned();
+            let got = unsafe { CStr::from_ptr(ident) }
+                .to_string_lossy()
+                .into_owned();
             if got.is_empty() {
                 unsafe { fill(ident, ident_cap, "dev.ibuilder.app") };
             }

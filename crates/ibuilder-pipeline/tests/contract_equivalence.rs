@@ -88,7 +88,11 @@ fn put_seed(rng: &mut Rng, path: &Path, gz: bool, tag: u64) -> Vec<u8> {
     let known = *rng.pick(&[0, 1, 5, 30, data]);
     let g = *rng.pick(&[0, 0, 1, 3]);
     let text = seed_text(rng, data, known, g, tag);
-    let mut bytes = if gz { gzip(text.as_bytes()) } else { text.into_bytes() };
+    let mut bytes = if gz {
+        gzip(text.as_bytes())
+    } else {
+        text.into_bytes()
+    };
     match rng.below(40) {
         // a damaged gzip stream (the host reads no list)
         0 if gz => {
@@ -111,7 +115,9 @@ fn put_oversized(path: &Path) {
 }
 
 fn hex40(rng: &mut Rng) -> String {
-    (0..5).map(|_| format!("{:08x}", rng.next_u64() as u32)).collect()
+    (0..5)
+        .map(|_| format!("{:08x}", rng.next_u64() as u32))
+        .collect()
 }
 
 /// A git blob SHA-1 as the refresh records it (only its form is checked here)
@@ -119,7 +125,11 @@ fn blob_of(bytes: &[u8]) -> String {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
     h.update(bytes);
-    h.finalize().iter().take(20).map(|b| format!("{b:02x}")).collect()
+    h.finalize()
+        .iter()
+        .take(20)
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// What a drawn state holds, for the failure message
@@ -207,17 +217,33 @@ fn draw_refresh(rng: &mut Rng, fx: &Fx, pack: &Path, drawn: &mut Drawn) {
         // the pack's stamp: this blob already applied, another blob, or none
         if pack.is_dir() {
             match rng.below(4) {
-                0 => append_stamp(pack, name, &blob, &commit, rng.pick(&["applied", "same", "kept"])),
+                0 => append_stamp(
+                    pack,
+                    name,
+                    &blob,
+                    &commit,
+                    rng.pick(&["applied", "same", "kept"]),
+                ),
                 1 => append_stamp(pack, name, &hex40(rng), &commit, "applied"),
                 _ => {}
             }
         }
     }
-    let id = if rng.chance(1, 15) { "0100000000000000" } else { TID };
-    let commit_row = if rng.chance(1, 15) { "abc".to_string() } else { commit.clone() };
+    let id = if rng.chance(1, 15) {
+        "0100000000000000"
+    } else {
+        TID
+    };
+    let commit_row = if rng.chance(1, 15) {
+        "abc".to_string()
+    } else {
+        commit.clone()
+    };
     write(
         rdir.join("refresh.txt"),
-        format!("# refreshed\nid\t{id}\ncommit\t{commit_row}\ntree\t{tree}\nchecked_unix\t1\nchanged_unix\t1\n{files}"),
+        format!(
+            "# refreshed\nid\t{id}\ncommit\t{commit_row}\ntree\t{tree}\nchecked_unix\t1\nchanged_unix\t1\n{files}"
+        ),
     );
 }
 
@@ -235,7 +261,10 @@ fn draw_packs_root(rng: &mut Rng, fx: &mut Fx, drawn: &mut Drawn) {
         1 => fx.p("Bundle.app/ExportedGame/shaders"),
         _ => fx.ctx.docs.shaders(),
     };
-    drawn.note(format!("packs: {}", root.strip_prefix(fx.docs()).unwrap_or(&root).display()));
+    drawn.note(format!(
+        "packs: {}",
+        root.strip_prefix(fx.docs()).unwrap_or(&root).display()
+    ));
     fx.ctx.shader_packs = root;
 }
 
@@ -257,14 +286,26 @@ fn draw_pack(rng: &mut Rng, pack: &Path, ready: bool, drawn: &mut Drawn) {
             }
             _ => {
                 put_seed(rng, &pack.join(name), gz, 1 + gz as u64);
-                drawn.note(format!("pack/{name}: {:?} lines", seed_list_lines(&pack.join(name)).ok()));
+                drawn.note(format!(
+                    "pack/{name}: {:?} lines",
+                    seed_list_lines(&pack.join(name)).ok()
+                ));
             }
         }
     }
 }
 
 fn draw_config(rng: &mut Rng, fx: &mut Fx, drawn: &mut Drawn) {
-    let nowait = *rng.pick(&["", "", "", "pso_nowait=0\n", "pso_nowait=1\n", "pso_nowait= 1 \n", "pso_nowait=2\n", "pso_nowait=\n"]);
+    let nowait = *rng.pick(&[
+        "",
+        "",
+        "",
+        "pso_nowait=0\n",
+        "pso_nowait=1\n",
+        "pso_nowait= 1 \n",
+        "pso_nowait=2\n",
+        "pso_nowait=\n",
+    ]);
     if !nowait.is_empty() {
         drawn.note(nowait.trim());
     }
@@ -380,7 +421,11 @@ impl ShaderBackend for FakeShaders {
     fn layer_version(&self) -> String {
         self.layers.clone().unwrap_or_else(|| "-".into())
     }
-    fn split(&self, req: &SplitRequest<'_>, _log: &dyn ibuilder_pipeline::log::Log) -> ibuilder_pipeline::Result<SplitResult> {
+    fn split(
+        &self,
+        req: &SplitRequest<'_>,
+        _log: &dyn ibuilder_pipeline::log::Log,
+    ) -> ibuilder_pipeline::Result<SplitResult> {
         *self.splits.lock().unwrap() += 1;
         fs::create_dir_all(req.pkg_dir)?;
         fs::create_dir_all(req.tables_dir)?;
@@ -389,16 +434,28 @@ impl ShaderBackend for FakeShaders {
         for t in ["shader_facts.tsv", "shader_pairs.tsv", "pso_pairs.tsv"] {
             fs::write(req.tables_dir.join(t), "#\n")?;
         }
-        Ok(SplitResult { shaders: MAP_KEYS as usize, jobs_reused: 0, jobs_ran: 1 })
+        Ok(SplitResult {
+            shaders: MAP_KEYS as usize,
+            jobs_reused: 0,
+            jobs_ran: 1,
+        })
     }
-    fn build(&self, req: &BuildRequest<'_>, _p: &mut dyn FnMut(&str)) -> ibuilder_pipeline::Result<PathBuf> {
+    fn build(
+        &self,
+        req: &BuildRequest<'_>,
+        _p: &mut dyn FnMut(&str),
+    ) -> ibuilder_pipeline::Result<PathBuf> {
         *self.builds.lock().unwrap() += 1;
         fs::create_dir_all(req.out_dir.join("_work/profile").join(req.game_id))?;
         let img = req.out_dir.join(format!("b-{}.img", req.chain));
         fs::write(&img, b"image")?;
         Ok(img)
     }
-    fn live_translate(&self, _req: &LiveRequest<'_>, _l: &dyn ibuilder_pipeline::log::Log) -> ibuilder_pipeline::Result<LiveResult> {
+    fn live_translate(
+        &self,
+        _req: &LiveRequest<'_>,
+        _l: &dyn ibuilder_pipeline::log::Log,
+    ) -> ibuilder_pipeline::Result<LiveResult> {
         Ok(LiveResult::default())
     }
 }
@@ -426,7 +483,10 @@ fn world_before_build(rng: &mut Rng) -> Option<World> {
     }
     // stage 3 needs a profile table: the derived folder's game.tsv, or the bundle's
     if ibuilder_pipeline::profile::table_dir(&w.fx.ctx, TID).is_none() {
-        write(w.fx.ctx.docs.derived_dir(TID).join("game.tsv"), format!("title_id\t{TID}\n"));
+        write(
+            w.fx.ctx.docs.derived_dir(TID).join("game.tsv"),
+            format!("title_id\t{TID}\n"),
+        );
         w.drawn.note("derived/game.tsv added for the build");
     }
     Some(w)
@@ -436,7 +496,10 @@ fn build(w: &mut World) -> Result<(), String> {
     let _shaders = wire_build(&mut w.fx);
     match ibuilder_pipeline::shaders::build_shaders(&mut w.fx.ctx) {
         Ok(Some(_)) => Ok(()),
-        other => Err(format!("the build made no pack ({other:?}); state: {:?}", w.drawn.0)),
+        other => Err(format!(
+            "the build made no pack ({other:?}); state: {:?}",
+            w.drawn.0
+        )),
     }
 }
 
@@ -445,7 +508,9 @@ fn build(w: &mut World) -> Result<(), String> {
 /// against the shader keys of the map the SPLIT makes, which nothing knows before the split: that case is the next property's.
 #[test]
 fn pso_nowait_default_before_the_build_is_what_the_boot_sets_after_it() {
-    let _one = BUILD_ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let _one = BUILD_ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     prop_check("pso_nowait/before-build", 120, |rng, _seed| {
         let Some(mut w) = world_before_build(rng) else {
             return Ok(());
@@ -468,7 +533,9 @@ fn pso_nowait_default_before_the_build_is_what_the_boot_sets_after_it() {
 /// (`settings::sync_launcher_pso_nowait`, as `chain::ShadersStage` does), then the boot: the sheet says what the boot sets.
 #[test]
 fn the_sheet_after_stage_3_says_what_the_boot_sets() {
-    let _one = BUILD_ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let _one = BUILD_ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     prop_check("pso_nowait/after-stage-3", 120, |rng, _seed| {
         let Some(mut w) = world_before_build(rng) else {
             return Ok(());
@@ -477,12 +544,18 @@ fn the_sheet_after_stage_3_says_what_the_boot_sets() {
         let sheet = w.fx.ctx.docs.game_dir(TID).join("launcher.json");
         write(
             &sheet,
-            format!("{{\"catalogue\": \"x\", \"settings\": [{{\"env\": \"DM_FPS_TARGET\", \"default\": \"30\"}}, {{\"env\": \"DM_PSO_NOWAIT\", \"default\": \"{p_nowait}\"}}]}}"),
+            format!(
+                "{{\"catalogue\": \"x\", \"settings\": [{{\"env\": \"DM_FPS_TARGET\", \"default\": \"30\"}}, {{\"env\": \"DM_PSO_NOWAIT\", \"default\": \"{p_nowait}\"}}]}}"
+            ),
         );
         build(&mut w)?;
         ibuilder_pipeline::settings::sync_launcher_pso_nowait(&w.fx.ctx, TID);
-        let doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(&sheet).unwrap()).unwrap();
-        let shown = doc["settings"][1]["default"].as_str().unwrap_or("?").to_string();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&sheet).unwrap()).unwrap();
+        let shown = doc["settings"][1]["default"]
+            .as_str()
+            .unwrap_or("?")
+            .to_string();
         if doc["settings"][0]["default"] != "30" {
             return Err(format!("another row of the sheet changed: {doc}"));
         }
@@ -511,8 +584,15 @@ fn library_state_is_what_the_boot_finds() {
         let mut drawn = Drawn::default();
         let profile = fx.p("profile.tsv");
         write(&profile, format!("title_id\t{TID}\n"));
-        let chain_row = if rng.chance(1, 4) { String::new() } else { format!("shader_chain={CHAIN}\n") };
-        fx.ctx.cfg = Config::parse(&format!("profile={}\ndiag_host=0\n{chain_row}", profile.display()));
+        let chain_row = if rng.chance(1, 4) {
+            String::new()
+        } else {
+            format!("shader_chain={CHAIN}\n")
+        };
+        fx.ctx.cfg = Config::parse(&format!(
+            "profile={}\ndiag_host=0\n{chain_row}",
+            profile.display()
+        ));
         draw_packs_root(rng, &mut fx, &mut drawn);
         let pack = fx.ctx.shader_packs.join(TID);
         if rng.chance(2, 3) {
@@ -522,18 +602,37 @@ fn library_state_is_what_the_boot_finds() {
                 1 => write(pack.join("shader_map.tsv"), shader_map(0)),
                 _ => {}
             }
-            let lib = rng.pick(&[format!("b-{CHAIN}.img"), "b-0123456789ab.img".to_string(), format!("b-{CHAIN}"), String::new()]).clone();
+            let lib = rng
+                .pick(&[
+                    format!("b-{CHAIN}.img"),
+                    "b-0123456789ab.img".to_string(),
+                    format!("b-{CHAIN}"),
+                    String::new(),
+                ])
+                .clone();
             if !lib.is_empty() {
                 write(pack.join(&lib), "IMG");
                 drawn.note(format!("pack/{lib}"));
             }
         }
         if rng.chance(1, 3) {
-            let name = if rng.coin() { format!("{TID}.shaders.tar") } else { format!("{}.shaders.tar", TID.to_lowercase()) };
-            let chain = if rng.chance(3, 4) { CHAIN } else { "0123456789ab" };
+            let name = if rng.coin() {
+                format!("{TID}.shaders.tar")
+            } else {
+                format!("{}.shaders.tar", TID.to_lowercase())
+            };
+            let chain = if rng.chance(3, 4) {
+                CHAIN
+            } else {
+                "0123456789ab"
+            };
             let map = shader_map(MAP_KEYS);
             let lib = format!("b-{chain}.img");
-            make_pack(&fx.p(&name), TID, &[("shader_map.tsv", map.as_str()), (lib.as_str(), "IMG")]);
+            make_pack(
+                &fx.p(&name),
+                TID,
+                &[("shader_map.tsv", map.as_str()), (lib.as_str(), "IMG")],
+            );
             drawn.note(format!("Documents/{name} ({lib})"));
         }
         if fx.ctx.cfg.get("shader_chain").is_none() {
@@ -549,9 +648,18 @@ fn library_state_is_what_the_boot_finds() {
         let got = set_shader_pack(&fx.ctx);
         let chain = fx.ctx.cfg.get_or("shader_chain", "").to_string();
         let names: Vec<String> = fs::read_dir(&pack)
-            .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
             .unwrap_or_default();
-        let has_lib = names.iter().any(|n| n.starts_with("b-") && (chain.is_empty() || *n == format!("b-{chain}.img") || *n == format!("b-{chain}")));
+        let has_lib = names.iter().any(|n| {
+            n.starts_with("b-")
+                && (chain.is_empty()
+                    || *n == format!("b-{chain}.img")
+                    || *n == format!("b-{chain}"))
+        });
         let booted = got.is_some() && has_lib;
         let consistent = match state {
             LibraryState::Ready => booted,
@@ -561,7 +669,11 @@ fn library_state_is_what_the_boot_finds() {
         if !consistent {
             return Err(format!(
                 "library_state {state:?}; the boot installed {installed:?}, set_shader_pack {}, library of the host's chain {has_lib}; state: {:?}",
-                if got.is_some() { "used the pack" } else { "found none" },
+                if got.is_some() {
+                    "used the pack"
+                } else {
+                    "found none"
+                },
                 drawn.0
             ));
         }
@@ -578,20 +690,28 @@ fn library_state_is_what_the_boot_finds() {
 /// the AIR settings (per game, environment, app), a GL / Vulkan layer library, the inputs (RomFS, main, profile table), a `<id>.shaders.tar` waiting, an install a kill cut short.
 #[test]
 fn shaders_will_build_is_whether_the_build_translates() {
-    let _one = BUILD_ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let _one = BUILD_ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     prop_check("shaders_will_build", 400, |rng, _seed| {
         let mut fx = Fx::new();
         let mut d = Drawn::default();
         let profile = fx.p("profile.tsv");
         write(&profile, format!("title_id\t{TID}\n"));
-        let mut cfg = format!("profile={}\ndiag_host=0\nshader_free_gib=0\nshader_tables=0\n", profile.display());
+        let mut cfg = format!(
+            "profile={}\ndiag_host=0\nshader_free_gib=0\nshader_tables=0\n",
+            profile.display()
+        );
         if rng.chance(9, 10) {
             cfg.push_str(&format!("shader_chain={CHAIN}\n"));
         } else {
             d.note("no chain");
         }
         match rng.below(12) {
-            0 => { cfg.push_str("shader_build=0\n"); d.note("shader_build=0"); }
+            0 => {
+                cfg.push_str("shader_build=0\n");
+                d.note("shader_build=0");
+            }
             1 => cfg.push_str("shader_build=1\n"),
             _ => {}
         }
@@ -612,11 +732,21 @@ fn shaders_will_build_is_whether_the_build_translates() {
         } else {
             d.note("no main");
         }
-        cfg.push_str(&format!("romfs={}\nexe_dir={}\n", fx.p("extract/RomFS.img").display(), fx.p("extract/ExeFS").display()));
+        cfg.push_str(&format!(
+            "romfs={}\nexe_dir={}\n",
+            fx.p("extract/RomFS.img").display(),
+            fx.p("extract/ExeFS").display()
+        ));
         match rng.below(10) {
             0 => d.note("no profile table"),
-            1..=3 => write(fx.p(&format!("Bundle.app/dm/games/{TID}/game.tsv")), format!("title_id\t{TID}\n")),
-            _ => write(fx.ctx.docs.derived_dir(TID).join("game.tsv"), format!("title_id\t{TID}\n")),
+            1..=3 => write(
+                fx.p(&format!("Bundle.app/dm/games/{TID}/game.tsv")),
+                format!("title_id\t{TID}\n"),
+            ),
+            _ => write(
+                fx.ctx.docs.derived_dir(TID).join("game.tsv"),
+                format!("title_id\t{TID}\n"),
+            ),
         }
         fx.ctx.cfg = Config::parse(&cfg);
         fx.ctx.bundle = fx.p("Bundle.app");
@@ -627,12 +757,22 @@ fn shaders_will_build_is_whether_the_build_translates() {
         for i in 0..n_aoc {
             write(aoc.join(format!("{i}.img")), vec![0u8; 100 + i as usize]);
         }
-        let dlc_now = if n_aoc == 0 { "-".to_string() } else { (0..n_aoc).map(|i| format!("{i}:{}", 100 + i)).collect::<Vec<_>>().join(",") };
+        let dlc_now = if n_aoc == 0 {
+            "-".to_string()
+        } else {
+            (0..n_aoc)
+                .map(|i| format!("{i}:{}", 100 + i))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         // the AIR settings
         let air_vals = ["1", "0", "on", "off", "junk"];
         if rng.chance(1, 4) {
             let v = *rng.pick(&air_vals);
-            write(fx.ctx.docs.game_dir(TID).join("settings.tsv"), format!("air_emit\t{v}\n"));
+            write(
+                fx.ctx.docs.game_dir(TID).join("settings.tsv"),
+                format!("air_emit\t{v}\n"),
+            );
             d.note(format!("game air_emit {v}"));
         }
         if rng.chance(1, 4) {
@@ -642,7 +782,10 @@ fn shaders_will_build_is_whether_the_build_translates() {
         }
         if rng.chance(1, 4) {
             let v = *rng.pick(&air_vals);
-            write(fx.ctx.docs.app_settings(), format!("shader_air_emit\t{v}\n"));
+            write(
+                fx.ctx.docs.app_settings(),
+                format!("shader_air_emit\t{v}\n"),
+            );
             d.note(format!("app shader_air_emit {v}"));
         }
         let air_fp = rng.coin().then(|| "fp-now".to_string());
@@ -651,22 +794,50 @@ fn shaders_will_build_is_whether_the_build_translates() {
         let pack = fx.ctx.shader_packs.join(TID);
         if rng.chance(3, 4) {
             fs::create_dir_all(&pack).unwrap();
-            let lib = rng.pick(&[format!("b-{CHAIN}.img"), format!("b-{CHAIN}.img"), format!("b-{CHAIN}"), "b-0123456789ab.img".to_string(), String::new()]).clone();
+            let lib = rng
+                .pick(&[
+                    format!("b-{CHAIN}.img"),
+                    format!("b-{CHAIN}.img"),
+                    format!("b-{CHAIN}"),
+                    "b-0123456789ab.img".to_string(),
+                    String::new(),
+                ])
+                .clone();
             if !lib.is_empty() {
                 write(pack.join(&lib), "IMG");
                 d.note(format!("pack/{lib}"));
             }
             match rng.below(4) {
-                0 => { write(pack.join("shader_map.tsv"), shader_map(0)); d.note("map: header only"); }
+                0 => {
+                    write(pack.join("shader_map.tsv"), shader_map(0));
+                    d.note("map: header only");
+                }
                 1 => d.note("no map"),
                 _ => write(pack.join("shader_map.tsv"), shader_map(MAP_KEYS)),
             }
             if rng.chance(2, 3) {
                 let mut t = String::new();
-                t.push_str(rng.pick(&["made\ton this device, 2026\n", "made\ton this device, 2026\n", "made\ton a Mac, 2026\n", ""]));
-                t.push_str(rng.pick(&["split\tfakesplit\n", "split\tfakesplit\n", "split\toldsplit\n", ""]));
+                t.push_str(rng.pick(&[
+                    "made\ton this device, 2026\n",
+                    "made\ton this device, 2026\n",
+                    "made\ton a Mac, 2026\n",
+                    "",
+                ]));
+                t.push_str(rng.pick(&[
+                    "split\tfakesplit\n",
+                    "split\tfakesplit\n",
+                    "split\toldsplit\n",
+                    "",
+                ]));
                 if rng.coin() {
-                    t.push_str(&format!("dlc\t{}\n", if rng.chance(3, 4) { dlc_now.as_str() } else { "0:1" }));
+                    t.push_str(&format!(
+                        "dlc\t{}\n",
+                        if rng.chance(3, 4) {
+                            dlc_now.as_str()
+                        } else {
+                            "0:1"
+                        }
+                    ));
                 }
                 t.push_str(rng.pick(&["air_emit\t1\n", "air_emit\t0\n", ""]));
                 t.push_str(rng.pick(&["air_emit_fp\tfp-now\n", "air_emit_fp\tfp-old\n", ""]));
@@ -688,7 +859,14 @@ fn shaders_will_build_is_whether_the_build_translates() {
             d.note("<id>.old only");
         }
         if rng.chance(1, 6) {
-            let mut t = format!("the split found 0 shaders\n{}", rng.pick(&[format!("dlc {dlc_now}\n"), "dlc 0:1\n".to_string(), String::new()]));
+            let mut t = format!(
+                "the split found 0 shaders\n{}",
+                rng.pick(&[
+                    format!("dlc {dlc_now}\n"),
+                    "dlc 0:1\n".to_string(),
+                    String::new()
+                ])
+            );
             t.push_str(rng.pick(&["split fakesplit\n", "split oldsplit\n", ""]));
             t.push_str(rng.pick(&["layers lv2\n", ""]));
             d.note(format!(".none {t:?}"));
@@ -697,15 +875,32 @@ fn shaders_will_build_is_whether_the_build_translates() {
         // imported packs waiting: of this id (any name, any case) or another, a library of this chain or another, a map with rows or not, a `pack.txt` or not, refused or not
         for k in 0..*rng.pick(&[0, 0, 0, 0, 0, 1, 1, 2]) {
             let map = shader_map(*rng.pick(&[MAP_KEYS, MAP_KEYS, 0]));
-            let lib = rng.pick(&[format!("b-{CHAIN}.img"), format!("b-{CHAIN}.img"), format!("b-{CHAIN}/lib.metallib"), "b-0123456789ab.img".to_string()]).clone();
-            let txt = rng.pick(&["", "made\ton a Mac, 2026\n", "made\ton this device, 2026\nsplit\toldsplit\n", "made\ton this device, 2026\nsplit\tfakesplit\npartial\t1\n"]).to_string();
+            let lib = rng
+                .pick(&[
+                    format!("b-{CHAIN}.img"),
+                    format!("b-{CHAIN}.img"),
+                    format!("b-{CHAIN}/lib.metallib"),
+                    "b-0123456789ab.img".to_string(),
+                ])
+                .clone();
+            let txt = rng
+                .pick(&[
+                    "",
+                    "made\ton a Mac, 2026\n",
+                    "made\ton this device, 2026\nsplit\toldsplit\n",
+                    "made\ton this device, 2026\nsplit\tfakesplit\npartial\t1\n",
+                ])
+                .to_string();
             let mut files = vec![("shader_map.tsv", map.as_str()), (lib.as_str(), "IMG")];
             if !txt.is_empty() {
                 files.push(("pack.txt", txt.as_str()));
             }
             let lower = TID.to_lowercase();
             let top = *rng.pick(&[TID, TID, lower.as_str(), "0100000000000000", "not-an-id"]);
-            let names = [format!("{TID}.shaders.tar"), format!("import{k}.SHADERS.tar")];
+            let names = [
+                format!("{TID}.shaders.tar"),
+                format!("import{k}.SHADERS.tar"),
+            ];
             let name = rng.pick(&names).as_str();
             let path = fx.p(name);
             if rng.chance(1, 8) {
@@ -713,30 +908,50 @@ fn shaders_will_build_is_whether_the_build_translates() {
                 d.note(format!("{name}: refused"));
             } else {
                 make_pack(&path, top, &files);
-                d.note(format!("{name}: {top}/ {lib} map {} pack.txt {txt:?}", map.lines().count()));
+                d.note(format!(
+                    "{name}: {top}/ {lib} map {} pack.txt {txt:?}",
+                    map.lines().count()
+                ));
             }
         }
-        let shaders = Arc::new(FakeShaders { air_fp, layers, ..Default::default() });
+        let shaders = Arc::new(FakeShaders {
+            air_fp,
+            layers,
+            ..Default::default()
+        });
         fx.ctx.adapters.tools = Some(ibuilder_pipeline::mock::mock_tools());
         fx.ctx.adapters.shaders = Some(shaders.clone());
 
         let before = tree_listing(fx.docs());
         let will = ibuilder_pipeline::shaders::shaders_will_build(&fx.ctx);
         if tree_listing(fx.docs()) != before {
-            return Err(format!("shaders_will_build changed the state; state: {:?}", d.0));
+            return Err(format!(
+                "shaders_will_build changed the state; state: {:?}",
+                d.0
+            ));
         }
         let r = ibuilder_pipeline::shaders::do_shaders(&mut fx.ctx);
         let translated = *shaders.splits.lock().unwrap() + *shaders.builds.lock().unwrap() > 0;
         if will != translated {
             return Err(format!(
                 "shaders_will_build {will}, the build {} ({r:?}); state: {:?}",
-                if translated { "translated" } else { "did not translate" },
+                if translated {
+                    "translated"
+                } else {
+                    "did not translate"
+                },
                 d.0
             ));
         }
         // the fixed point: a library the build just made is one it would not make again
-        if translated && matches!(r, Ok(Some(_))) && ibuilder_pipeline::shaders::shaders_will_build(&fx.ctx) {
-            return Err(format!("after the build, shaders_will_build still says it would build; state: {:?}", d.0));
+        if translated
+            && matches!(r, Ok(Some(_)))
+            && ibuilder_pipeline::shaders::shaders_will_build(&fx.ctx)
+        {
+            return Err(format!(
+                "after the build, shaders_will_build still says it would build; state: {:?}",
+                d.0
+            ));
         }
         Ok(())
     });
@@ -751,12 +966,19 @@ fn ready_app_pack() -> World {
     fs::create_dir_all(&fx.ctx.bundle).unwrap();
     let profile = fx.p("profile.tsv");
     write(&profile, format!("title_id\t{TID}\n"));
-    fx.ctx.cfg = Config::parse(&format!("profile={}\ndiag_host=0\nshader_chain={CHAIN}\n", profile.display()));
+    fx.ctx.cfg = Config::parse(&format!(
+        "profile={}\ndiag_host=0\nshader_chain={CHAIN}\n",
+        profile.display()
+    ));
     fx.ctx.shader_packs = fx.ctx.docs.shaders();
     let pack = fx.ctx.shader_packs.join(TID);
     write(pack.join("shader_map.tsv"), shader_map(MAP_KEYS));
     write(pack.join(format!("b-{CHAIN}.img")), "IMG");
-    World { fx, pack, drawn: Drawn::default() }
+    World {
+        fx,
+        pack,
+        drawn: Drawn::default(),
+    }
 }
 
 fn big_list(tag: u64) -> String {
@@ -769,7 +991,10 @@ fn big_list(tag: u64) -> String {
 fn regression_an_oversized_first_source_is_not_replaced_by_the_next() {
     let w = ready_app_pack();
     put_oversized(&w.fx.ctx.docs.derived_dir(TID).join(SEED_TSV));
-    write(w.fx.ctx.bundle.join("dm/games").join(TID).join(SEED_TSV), big_list(1));
+    write(
+        w.fx.ctx.bundle.join("dm/games").join(TID).join(SEED_TSV),
+        big_list(1),
+    );
     let predicted = predict(&w.fx);
     let booted = boot_steps(&w.fx);
     assert_eq!(booted.1, None, "the boot reads no list");
@@ -781,7 +1006,10 @@ fn regression_an_oversized_first_source_is_not_replaced_by_the_next() {
 fn regression_a_folder_in_the_place_of_the_seed_blocks_the_copy() {
     let w = ready_app_pack();
     fs::create_dir_all(w.pack.join(SEED_TSV)).unwrap();
-    write(w.fx.ctx.bundle.join("dm/games").join(TID).join(SEED_TSV), big_list(2));
+    write(
+        w.fx.ctx.bundle.join("dm/games").join(TID).join(SEED_TSV),
+        big_list(2),
+    );
     let predicted = predict(&w.fx);
     let booted = boot_steps(&w.fx);
     assert_eq!(booted.1, None);
@@ -809,7 +1037,13 @@ fn regression_the_refresh_is_counted_merged() {
     let w = ready_app_pack();
     let mut rng = Rng::new(4);
     write(w.pack.join(SEED_TSV), seed_text(&mut rng, 3, 0, 3, 4));
-    let fresh = seed_text(&mut rng, PSO_NOWAIT_BIG_LIST_LINES - 1, PSO_NOWAIT_BIG_LIST_LINES - 1, 0, 5);
+    let fresh = seed_text(
+        &mut rng,
+        PSO_NOWAIT_BIG_LIST_LINES - 1,
+        PSO_NOWAIT_BIG_LIST_LINES - 1,
+        0,
+        5,
+    );
     let rdir = w.fx.ctx.docs.profiles_refresh().join(TID);
     write(rdir.join(SEED_TSV), &fresh);
     let (commit, tree) = (hex40(&mut rng), hex40(&mut rng));
@@ -823,7 +1057,11 @@ fn regression_the_refresh_is_counted_merged() {
     );
     let predicted = predict(&w.fx);
     let booted = boot_steps(&w.fx);
-    assert_eq!(booted.1, Some(PSO_NOWAIT_BIG_LIST_LINES + 2), "the refreshed rows and the pack's mesh rows");
+    assert_eq!(
+        booted.1,
+        Some(PSO_NOWAIT_BIG_LIST_LINES + 2),
+        "the refreshed rows and the pack's mesh rows"
+    );
     assert_eq!(predicted, booted);
 }
 
@@ -831,12 +1069,17 @@ fn regression_the_refresh_is_counted_merged() {
 /// boot reads (the predictor counted it)
 #[test]
 fn regression_before_the_build_the_old_folders_list_does_not_count() {
-    let _one = BUILD_ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let _one = BUILD_ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let mut w = ready_app_pack();
     fs::remove_file(w.pack.join(format!("b-{CHAIN}.img"))).unwrap();
     write(w.pack.join("shader_map.tsv"), shader_map(0));
     write(w.pack.join(SEED_TSV), big_list(6));
-    write(w.fx.ctx.docs.derived_dir(TID).join("game.tsv"), format!("title_id\t{TID}\n"));
+    write(
+        w.fx.ctx.docs.derived_dir(TID).join("game.tsv"),
+        format!("title_id\t{TID}\n"),
+    );
     let predicted = predict(&w.fx);
     build(&mut w).unwrap();
     let booted = boot_steps(&w.fx);
@@ -849,7 +1092,14 @@ fn regression_before_the_build_the_old_folders_list_does_not_count() {
 fn regression_a_waiting_tar_beside_a_ready_pack_is_what_the_player_sees() {
     let w = ready_app_pack();
     let map = shader_map(MAP_KEYS);
-    make_pack(&w.fx.p(&format!("{TID}.shaders.tar")), TID, &[("shader_map.tsv", map.as_str()), ("b-0123456789ab.img", "IMG")]);
+    make_pack(
+        &w.fx.p(&format!("{TID}.shaders.tar")),
+        TID,
+        &[
+            ("shader_map.tsv", map.as_str()),
+            ("b-0123456789ab.img", "IMG"),
+        ],
+    );
     assert_eq!(library_state(&w.fx.ctx, TID), LibraryState::TarWaiting);
 }
 
@@ -858,8 +1108,14 @@ fn stage3_world() -> (Fx, Arc<FakeShaders>) {
     let mut fx = Fx::new();
     let profile = fx.p("profile.tsv");
     write(&profile, format!("title_id\t{TID}\n"));
-    fx.ctx.cfg = Config::parse(&format!("profile={}\ndiag_host=0\nshader_chain={CHAIN}\n", profile.display()));
-    write(fx.ctx.docs.derived_dir(TID).join("game.tsv"), format!("title_id\t{TID}\n"));
+    fx.ctx.cfg = Config::parse(&format!(
+        "profile={}\ndiag_host=0\nshader_chain={CHAIN}\n",
+        profile.display()
+    ));
+    write(
+        fx.ctx.docs.derived_dir(TID).join("game.tsv"),
+        format!("title_id\t{TID}\n"),
+    );
     let s = wire_build(&mut fx);
     (fx, s)
 }
@@ -871,7 +1127,9 @@ fn translated(s: &FakeShaders) -> bool {
 /// `<id>.old` and no `<id>` (a kill between an install's two renames): stage 3 puts it back first and has nothing to build (the predictor saw no pack and said build)
 #[test]
 fn regression_a_pack_cut_short_in_its_install_is_put_back_not_rebuilt() {
-    let _one = BUILD_ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let _one = BUILD_ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let (mut fx, s) = stage3_world();
     let old = fx.ctx.shader_packs.join(format!("{TID}.old"));
     write(old.join(format!("b-{CHAIN}.img")), "IMG");
@@ -884,15 +1142,31 @@ fn regression_a_pack_cut_short_in_its_install_is_put_back_not_rebuilt() {
 /// A waiting tar is installed first: stage 3 builds iff the pack it installs lacks this chain's library (the predictor judged the pack in place)
 #[test]
 fn regression_a_waiting_tar_decides_whether_stage_3_builds() {
-    let _one = BUILD_ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
-    for (lib, builds) in [(format!("b-{CHAIN}.img"), false), ("b-0123456789ab.img".to_string(), true)] {
+    let _one = BUILD_ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    for (lib, builds) in [
+        (format!("b-{CHAIN}.img"), false),
+        ("b-0123456789ab.img".to_string(), true),
+    ] {
         let (mut fx, s) = stage3_world();
         let map = shader_map(MAP_KEYS);
-        make_pack(&fx.p("import.shaders.tar"), TID, &[("shader_map.tsv", map.as_str()), (lib.as_str(), "IMG")]);
+        make_pack(
+            &fx.p("import.shaders.tar"),
+            TID,
+            &[("shader_map.tsv", map.as_str()), (lib.as_str(), "IMG")],
+        );
         // no pack in place: with a library of this chain, only the tar keeps stage 3 from building
         let before = tree_listing(fx.docs());
-        assert_eq!(ibuilder_pipeline::shaders::shaders_will_build(&fx.ctx), builds, "{lib}");
-        assert!(tree_listing(fx.docs()) == before, "the predictor changed the state");
+        assert_eq!(
+            ibuilder_pipeline::shaders::shaders_will_build(&fx.ctx),
+            builds,
+            "{lib}"
+        );
+        assert!(
+            tree_listing(fx.docs()) == before,
+            "the predictor changed the state"
+        );
         ibuilder_pipeline::shaders::do_shaders(&mut fx.ctx).unwrap();
         assert_eq!(translated(&s), builds, "{lib}");
     }
@@ -902,14 +1176,22 @@ fn regression_a_waiting_tar_decides_whether_stage_3_builds() {
 /// it again (the predictor's layer branch skipped the AIR check and said nothing to build). Found by the 2,000-seed soak (seed 948).
 #[test]
 fn regression_a_layer_pack_stale_for_air_is_rebuilt() {
-    let _one = BUILD_ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let _one = BUILD_ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let (mut fx, _) = stage3_world();
-    let s = Arc::new(FakeShaders { layers: Some("lv2".into()), ..Default::default() });
+    let s = Arc::new(FakeShaders {
+        layers: Some("lv2".into()),
+        ..Default::default()
+    });
     fx.ctx.adapters.shaders = Some(s.clone());
     fx.env.set("IBUILDER_AIR_EMIT", "off");
     let pack = fx.ctx.shader_packs.join(TID);
     write(pack.join("vk/vk_shaders.tsv"), "x\n");
-    write(pack.join("pack.txt"), "made\ton this device, 2026\nsplit\tfakesplit\nair_emit\t1\nlayer\tvk lv2\n");
+    write(
+        pack.join("pack.txt"),
+        "made\ton this device, 2026\nsplit\tfakesplit\nair_emit\t1\nlayer\tvk lv2\n",
+    );
     assert!(ibuilder_pipeline::shaders::shaders_will_build(&fx.ctx));
     ibuilder_pipeline::shaders::do_shaders(&mut fx.ctx).unwrap();
     assert!(translated(&s));

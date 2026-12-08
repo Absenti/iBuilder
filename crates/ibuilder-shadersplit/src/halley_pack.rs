@@ -35,7 +35,11 @@ fn value(msg: impl Into<String>) -> Failure {
     Failure::Red(format!("ValueError: {}", msg.into()))
 }
 
-fn read_shader_entries(index: &[u8], data_size: usize, typed: bool) -> Result<Vec<(String, usize, usize)>, String> {
+fn read_shader_entries(
+    index: &[u8],
+    data_size: usize,
+    typed: bool,
+) -> Result<Vec<(String, usize, usize)>, String> {
     let mut pos = 0usize;
     let take = |pos: &mut usize, size: usize| -> Result<&[u8], String> {
         let Some(end) = pos.checked_add(size) else {
@@ -117,7 +121,10 @@ fn read_shader_entries(index: &[u8], data_size: usize, typed: bool) -> Result<Ve
     Ok(entries)
 }
 
-pub fn shader_entries(index: &[u8], data_size: usize) -> Result<Vec<(String, usize, usize)>, String> {
+pub fn shader_entries(
+    index: &[u8],
+    data_size: usize,
+) -> Result<Vec<(String, usize, usize)>, String> {
     match read_shader_entries(index, data_size, false) {
         Ok(v) => Ok(v),
         Err(legacy_err) => match read_shader_entries(index, data_size, true) {
@@ -310,11 +317,15 @@ pub fn shader_members(src: &dyn Source, main_path: &Path) -> Res<Vec<(String, Ve
     let mut out = Vec::with_capacity(entries.len());
     for (name, off, size) in entries {
         if off + size > data.len() {
-            return Err(value(format!("{name}: invalid Halley Switch shader record")));
+            return Err(value(format!(
+                "{name}: invalid Halley Switch shader record"
+            )));
         }
         let record = data[off..off + size].to_vec();
         if !is_shader_record(&record, size) {
-            return Err(value(format!("{name}: invalid Halley Switch shader record")));
+            return Err(value(format!(
+                "{name}: invalid Halley Switch shader record"
+            )));
         }
         out.push((name, record));
     }
@@ -355,7 +366,11 @@ fn run_inner(cx: &Ctx<'_>, job: &HalleyJob) -> Res<FileResult> {
         .map_err(|e| Failure::Red(format!("OSError: {e}")))?;
     let mut found: Vec<Shader> = Vec::new();
     for (name, record) in shader_members(&src, &job.main)? {
-        found.extend(bnsh_shaders(&record, 12, &format!("/{}/{name}", job.file.rel))?);
+        found.extend(bnsh_shaders(
+            &record,
+            12,
+            &format!("/{}/{name}", job.file.rel),
+        )?);
     }
     finish(cx, &job.file.rel, found, [], Trees::new())
 }

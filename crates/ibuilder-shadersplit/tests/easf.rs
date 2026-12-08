@@ -432,8 +432,9 @@ fn a_key_main_does_not_hold_or_an_lzma_archive_leaves_only_that_archive_out() {
     let r = run(&dir, &files, &main_text(true), 2, "o2");
     assert_eq!(r.shaders, 2, "{:?}", r.log);
     assert!(
-        r.log.iter().any(|l| l.starts_with("[RED]")
-            && l.contains("chunkzip: block 1:")),
+        r.log
+            .iter()
+            .any(|l| l.starts_with("[RED]") && l.contains("chunkzip: block 1:")),
         "{:?}",
         r.log
     );

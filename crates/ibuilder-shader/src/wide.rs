@@ -568,10 +568,10 @@ fn device_reference(src: &str) -> bool {
             if body == "T" {
                 let tail = &src[q + k + 1..];
                 let slice = &tail[..tail.floor_char_boundary(16.min(tail.len()))];
-                if let Some(rest) = slice.trim_start().strip_prefix("operator") {
-                    if rest.trim_start().starts_with('[') {
-                        continue;
-                    }
+                if let Some(rest) = slice.trim_start().strip_prefix("operator")
+                    && rest.trim_start().starts_with('[')
+                {
+                    continue;
                 }
             }
             return true;

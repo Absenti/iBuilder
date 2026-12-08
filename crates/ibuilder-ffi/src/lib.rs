@@ -1242,7 +1242,9 @@ pub unsafe extern "C" fn ibuilder_run_chain(h: *mut Ibuilder, config_path: *cons
             // the boot is over (its entry point returned, or the player quit): the host closes none of its DirectArchive mounts any more
             let n = direct::clear_mounts();
             if n > 0 {
-                ctx.chain_log.line(&format!("[gameapp] DirectArchive: {n} mount(s) the spent host left open were closed"));
+                ctx.chain_log.line(&format!(
+                    "[gameapp] DirectArchive: {n} mount(s) the spent host left open were closed"
+                ));
             }
         }
         let mut s = String::new();
@@ -1419,7 +1421,12 @@ pub unsafe extern "C" fn ibuilder_memory_fit(
             return E_BAD_ARG;
         }
         let mem = mem_source(documents_dir);
-        let fit = ibuilder_pipeline::memfit::assess_game(&Docs::new(&docs), Path::new(&bundle), &tid, &mem);
+        let fit = ibuilder_pipeline::memfit::assess_game(
+            &Docs::new(&docs),
+            Path::new(&bundle),
+            &tid,
+            &mem,
+        );
         // SAFETY: `buf` is valid for `cap` bytes.
         unsafe { fill(buf, cap, &fit.to_tsv()) }
     })
@@ -1650,7 +1657,13 @@ pub unsafe extern "C" fn ibuilder_framework_previous_engine(
             ibuilder_pipeline::previous_engine::HYPER_ABI_VERSION,
         );
         // SAFETY: forwarded contract.
-        unsafe { fill(buf, cap, &ibuilder_pipeline::previous_engine::verdict_text(&v)) }
+        unsafe {
+            fill(
+                buf,
+                cap,
+                &ibuilder_pipeline::previous_engine::verdict_text(&v),
+            )
+        }
     })
 }
 
@@ -1822,7 +1835,11 @@ pub unsafe extern "C" fn ibuilder_set_journal_context(
         // SAFETY: NUL-terminated by contract.
         let (docs, a, d) = unsafe { (cstr(documents_dir), cstr(app_version), cstr(device_model)) };
         let Some(docs) = docs else { return E_BAD_ARG };
-        state::set_journal_context(&Docs::new(&docs), &a.unwrap_or_default(), &d.unwrap_or_default());
+        state::set_journal_context(
+            &Docs::new(&docs),
+            &a.unwrap_or_default(),
+            &d.unwrap_or_default(),
+        );
         0
     })
 }
@@ -2582,7 +2599,10 @@ mod tests {
                 16,
             )
         };
-        assert_eq!(rc_skip, 0, "mode 1 (skip) must queue the shader immediately");
+        assert_eq!(
+            rc_skip, 0,
+            "mode 1 (skip) must queue the shader immediately"
+        );
         ibuilder_set_live_shaders_mode(-1);
         assert_eq!(q.effective_mode(), ibuilder_pipeline::live::LIVE_MODE_SKIP);
         sys::boot::set_live(None);
@@ -2591,7 +2611,10 @@ mod tests {
     #[test]
     fn set_build_options_populates_rust_config_without_setenv() {
         // SAFETY: null and undersized struct are rejected before dereferencing.
-        assert_eq!(unsafe { ibuilder_set_build_options(std::ptr::null()) }, E_BAD_ARG);
+        assert_eq!(
+            unsafe { ibuilder_set_build_options(std::ptr::null()) },
+            E_BAD_ARG
+        );
         let bad = IbuilderBuildOptions {
             struct_size: 4,
             romfs_source: 0,

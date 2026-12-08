@@ -7,11 +7,11 @@ use crate::error::{Failure, Res};
 use crate::glslc::*;
 use crate::image::Loc;
 use crate::nvn::*;
+use crate::red;
 use crate::scan_types::*;
 use crate::source::{MemSource, Source, contains_each};
 use crate::unity::{self, Trees, Val};
 use crate::zstd::{LZ4_FRAME_MAGIC, ZSTD_MAGIC};
-use crate::red;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A file to scan: the root it belongs to (the files of one version / DLC root), its path below it and where its bytes are
@@ -303,10 +303,14 @@ fn unity_compute(cx: &Ctx<'_>, x: &dyn Source, base: &str, trees: &mut Trees) ->
                     .map(Val::list)
                     .ok_or_else(|| Failure::Red("KeyError: 'kernels'".into()))?
                 {
-                    let mut kname = k.get("name").ok_or_else(|| Failure::Red("KeyError: 'name'".into()))?;
+                    let mut kname = k
+                        .get("name")
+                        .ok_or_else(|| Failure::Red("KeyError: 'name'".into()))?;
                     if let Val::Obj(_) = kname {
                         // Unity 5.5 FastPropertyName
-                        kname = kname.get("name").ok_or_else(|| Failure::Red("KeyError: 'name'".into()))?;
+                        kname = kname
+                            .get("name")
+                            .ok_or_else(|| Failure::Red("KeyError: 'name'".into()))?;
                     }
                     let kname = kname.str();
                     let variants: Vec<&Val<'_>> = if let Some(u) = k.get("uniqueVariants") {
@@ -1452,7 +1456,7 @@ fn scan_plain_big(
         || pre(4) == b"NDSR"
         || pre(4) == b"NARC"
         || pre(4) == b"NDVE"
-        || is_pacx4(&head[..])
+        || is_pacx4(head)
         || pre(8) == SUMO_MUX
         || pre(12) == crate::forge::ANVIL_CODE;
     // a SARC may hold Yaz0 or zstd members (6b352934)

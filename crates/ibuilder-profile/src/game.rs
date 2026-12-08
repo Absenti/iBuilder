@@ -938,7 +938,11 @@ mod tests {
             "{MIN}feedback_snap\t0123456789abcdef\ngpu_timestamps\tsegment\n"
         )))
         .unwrap();
-        assert!(r.text.contains("\nfeedback_snap\t0123456789abcdef\n"), "{}", r.text);
+        assert!(
+            r.text.contains("\nfeedback_snap\t0123456789abcdef\n"),
+            "{}",
+            r.text
+        );
         assert!(r.text.contains("\ngpu_timestamps\t1\n"), "{}", r.text);
 
         let sub = render_profile(&game(&format!("{MIN}gpu_timestamps\tsubmission\n"))).unwrap();

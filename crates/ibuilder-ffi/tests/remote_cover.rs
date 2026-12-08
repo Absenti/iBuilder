@@ -709,7 +709,13 @@ fn multi_ticket_cover_and_exefs_match_rights_id() {
 
     let icon = jpeg(12_000);
     let ctrl = control_with_key(&icon, good_key, rights_good);
-    let prog = program_with_key(b"NSO0_MATCHED_TIK", good_key, rights_good, testgen::TITLE, 1);
+    let prog = program_with_key(
+        b"NSO0_MATCHED_TIK",
+        good_key,
+        rights_good,
+        testgen::TITLE,
+        1,
+    );
 
     // Put the decoy ticket BEFORE the real ticket: matching by rights id must skip the decoy.
     let container = testgen::pfs0(&[
@@ -731,14 +737,16 @@ fn multi_ticket_cover_and_exefs_match_rights_id() {
     let _ = std::fs::remove_dir_all(&dir);
     let size = container.len() as u64;
     let c2 = container.clone();
-    let fetch: ibuilder_ffi::remote_cover::Fetch = Box::new(move |off, len| {
-        Ok(c2[off as usize..(off as usize + len).min(c2.len())].to_vec())
-    });
+    let fetch: ibuilder_ffi::remote_cover::Fetch =
+        Box::new(move |off, len| Ok(c2[off as usize..(off as usize + len).min(c2.len())].to_vec()));
     let rep =
         ibuilder_ffi::remote_cover::fetch_remote_exefs(size, "nsp", &keys, &dir, 1 << 20, fetch)
             .expect("fetch_remote_exefs should pick matching ticket");
     assert!(rep.files.contains(&"main".to_string()));
-    assert_eq!(std::fs::read(dir.join("ExeFS/main")).unwrap(), b"NSO0_MATCHED_TIK");
+    assert_eq!(
+        std::fs::read(dir.join("ExeFS/main")).unwrap(),
+        b"NSO0_MATCHED_TIK"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 
     // 3. Two tickets where NEITHER matches rights_id must NOT fall back to an arbitrary ticket.
@@ -748,7 +756,10 @@ fn multi_ticket_cover_and_exefs_match_rights_id() {
             "0100cccc000000000000000000000003.tik",
             make_ticket(enc_good, false),
         ),
-        ("control.nca", control_with_key(&icon, good_key, rights_decoy.map(|b| b ^ 0xFF))),
+        (
+            "control.nca",
+            control_with_key(&icon, good_key, rights_decoy.map(|b| b ^ 0xFF)),
+        ),
     ]);
     let (src, stats) = reader(unmatched, 4 << 20);
     match read_cover(src, &stats, "nsp", Some(&keys)) {
@@ -767,7 +778,10 @@ fn remote_exefs_refuses_personalized_ticket() {
     ];
     let prog = program_with_key(b"NSO0_PERS", key, rights, testgen::TITLE, 1);
     let container = testgen::pfs0(&[
-        ("0100dddd000000000000000000000004.tik", make_ticket(enc, true)),
+        (
+            "0100dddd000000000000000000000004.tik",
+            make_ticket(enc, true),
+        ),
         ("program.nca", prog),
     ]);
     let dir = std::env::temp_dir().join(format!("ibuilder-pers-tik-{}", std::process::id()));

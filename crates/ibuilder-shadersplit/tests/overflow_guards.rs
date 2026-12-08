@@ -154,7 +154,7 @@ fn module(patch_offset: u64) -> (Vec<u8>, Vec<u8>) {
     struct W(Vec<u8>);
     impl W {
         fn align(&mut self, a: usize) {
-            while self.0.len() % a != 0 {
+            while !self.0.len().is_multiple_of(a) {
                 self.0.push(0);
             }
         }
@@ -246,7 +246,11 @@ fn module(patch_offset: u64) -> (Vec<u8>, Vec<u8>) {
 #[test]
 fn relocation_patch_offset_that_wraps_is_refused() {
     let (m, code) = module(0);
-    assert_eq!(parse_module(&m, &code), Ok(()), "the hand-built module is valid");
+    assert_eq!(
+        parse_module(&m, &code),
+        Ok(()),
+        "the hand-built module is valid"
+    );
     let (m, code) = module(0xffff_ffff_ffff_fff0);
     assert!(parse_module(&m, &code).is_err());
 }

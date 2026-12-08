@@ -100,14 +100,19 @@ impl RemoteRangeCache {
                 let _ = fs::remove_file(&path);
                 continue;
             }
-            let Some(hex) = name.strip_prefix("blk_").and_then(|n| n.strip_suffix(".bin")) else {
+            let Some(hex) = name
+                .strip_prefix("blk_")
+                .and_then(|n| n.strip_suffix(".bin"))
+            else {
                 continue;
             };
             let Ok(meta) = entry.metadata() else { continue };
             if !meta.is_file() {
                 continue;
             }
-            let blk = u64::from_str_radix(hex, 16).ok().filter(|_| hex.len() == 16);
+            let blk = u64::from_str_radix(hex, 16)
+                .ok()
+                .filter(|_| hex.len() == 16);
             let expected = blk.and_then(|b| b.checked_mul(bsz)).and_then(|off| {
                 (off < self.total_size).then(|| (self.total_size - off).min(bsz) + 32)
             });
@@ -291,7 +296,9 @@ impl RemoteRangeCache {
             return Ok(got);
         }
         if let std::collections::hash_map::Entry::Vacant(e) = st.entries.entry(blk) {
-            let on_disk = fs::metadata(&p).map(|m| m.len()).unwrap_or(blk_len as u64 + 32);
+            let on_disk = fs::metadata(&p)
+                .map(|m| m.len())
+                .unwrap_or(blk_len as u64 + 32);
             e.insert((p, on_disk));
             st.order.push_back(blk);
             st.used_bytes += on_disk;
@@ -424,7 +431,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn small_cache(tag: &str, max_bytes: u64, total: u64, fresh: bool) -> (PathBuf, RemoteRangeCache) {
+    fn small_cache(
+        tag: &str,
+        max_bytes: u64,
+        total: u64,
+        fresh: bool,
+    ) -> (PathBuf, RemoteRangeCache) {
         let dir = std::env::temp_dir().join(format!("ib-rcache-{tag}-{}", std::process::id()));
         if fresh {
             let _ = fs::remove_dir_all(&dir);
@@ -468,13 +480,25 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        assert_eq!(on_disk.len(), 2, "le disque doit redescendre sous max_bytes: {on_disk:?}");
-        assert!(on_disk.iter().all(|n| n.starts_with("blk_")), "tmp orphelin laissé: {on_disk:?}");
+        assert_eq!(
+            on_disk.len(),
+            2,
+            "le disque doit redescendre sous max_bytes: {on_disk:?}"
+        );
+        assert!(
+            on_disk.iter().all(|n| n.starts_with("blk_")),
+            "tmp orphelin laissé: {on_disk:?}"
+        );
         // un bloc repris est servi sans retéléchargement
         let blk: u64 = u64::from_str_radix(&on_disk[0][4..20], 16).unwrap();
-        let no_fetch = |_: u64, _: usize| -> std::io::Result<Vec<u8>> { panic!("bloc repris retéléchargé") };
+        let no_fetch = |_: u64, _: usize| -> std::io::Result<Vec<u8>> {
+            panic!("bloc repris retéléchargé")
+        };
         cache.read_at(blk * 4096, &mut buf, no_fetch).unwrap();
-        assert_eq!(&buf[..], &data[blk as usize * 4096..(blk as usize + 1) * 4096]);
+        assert_eq!(
+            &buf[..],
+            &data[blk as usize * 4096..(blk as usize + 1) * 4096]
+        );
         assert_eq!(cache.stats().hits, 1);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -511,7 +535,10 @@ mod tests {
         let p = dir.join(format!("blk_{:016x}.bin", 0u64));
         fs::write(&p, b"short").unwrap();
         let fail = |_: u64, _: usize| -> std::io::Result<Vec<u8>> {
-            Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "coupé"))
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "coupé",
+            ))
         };
         assert!(cache.read_at(0, &mut buf, fail).is_err());
         let st = cache.state.lock().unwrap();
@@ -534,12 +561,21 @@ mod tests {
         assert_eq!(cache.read_at(0, &mut buf, fetch_ok).unwrap(), 4096);
         assert_eq!(&buf[..], &data[..4096]);
         let st = cache.state.lock().unwrap();
-        assert!(!st.entries.contains_key(&0), "entrée vers un fichier jamais écrit");
+        assert!(
+            !st.entries.contains_key(&0),
+            "entrée vers un fichier jamais écrit"
+        );
         assert_eq!(st.used_bytes, 0);
         drop(st);
         let leftovers = fs::read_dir(&dir)
             .unwrap()
-            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            })
             .count();
         assert_eq!(leftovers, 0);
         let _ = fs::remove_dir_all(&dir);

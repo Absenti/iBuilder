@@ -466,7 +466,10 @@ fn run_probe_boot(call: ProbeCall, log: &dyn Log) -> ProbeEnd {
             gave_up = true;
             break;
         };
-        st = BOOT_CV.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+        st = BOOT_CV
+            .wait_timeout(st, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
     st.active = false;
     let end = match st.returned {
@@ -765,12 +768,22 @@ impl DlopenBoot {
         }
         HOST.store(h, Ordering::Release); // the managed side may now ask it for the touch gamepad
         let mut do_reserve = RESERVE_LATER.swap(false, Ordering::SeqCst);
-        if !do_reserve && cfg!(target_os = "ios") && !EARLY_INIT_DECIDED.swap(true, Ordering::SeqCst) {
+        if !do_reserve
+            && cfg!(target_os = "ios")
+            && !EARLY_INIT_DECIDED.swap(true, Ordering::SeqCst)
+        {
             // The first boot right after a build made in this session: at launch there was nothing to boot, so early_init decided nothing. The decision is taken now, with the
             // ceiling measured at launch (now it would read lower: the build and the dlopen used memory).
             let at_launch = LAUNCH_CEILING.load(Ordering::SeqCst);
-            let ceiling = if at_launch > 0 { at_launch } else { sys::mem::available_bytes() };
-            do_reserve = matches!(vm::reserve_decision(true, ceiling), vm::ReserveWhen::AfterDlopen);
+            let ceiling = if at_launch > 0 {
+                at_launch
+            } else {
+                sys::mem::available_bytes()
+            };
+            do_reserve = matches!(
+                vm::reserve_decision(true, ceiling),
+                vm::ReserveWhen::AfterDlopen
+            );
             log.line(&format!(
                 "[gameapp] as-reserve: first boot after a build in this session, ceiling {:.2} GB at launch: {}",
                 ceiling as f64 / 1_073_741_824.0,
@@ -805,7 +818,13 @@ impl DlopenBoot {
         unsafe { register_fs_ops(&host_symbol, fs_ops(), log) };
         // Local multiplayer: the Wi-Fi discovery before the guest starts.
         // SAFETY: `host_symbol` returns null or the loaded host's function of that name.
-        unsafe { start_lan_play(&host_symbol, std::env::var("DM_NETWORK").ok().as_deref(), log) };
+        unsafe {
+            start_lan_play(
+                &host_symbol,
+                std::env::var("DM_NETWORK").ok().as_deref(),
+                log,
+            )
+        };
         // Shaders the game's library lacks, translated while it runs (paches/0008). A host without it draws without them, as before.
         let live_set = host_symbol("nvn_live_set");
         let live_ready = host_symbol("nvn_live_ready");
@@ -856,7 +875,10 @@ impl DlopenBoot {
             CString::new(req.profile.as_os_str().as_encoded_bytes()),
         ) else {
             log.line("[gameapp] dm_host_probe_boot: an argument has a NUL");
-            host_spent_after_boot(log, "its entry point could not be given the boot's arguments");
+            host_spent_after_boot(
+                log,
+                "its entry point could not be given the boot's arguments",
+            );
             redirect::restore_output();
             return (4, -1);
         };
@@ -922,7 +944,11 @@ mod tests {
     static RELEASE: AtomicBool = AtomicBool::new(false);
     static SEEN_THREAD: AtomicBool = AtomicBool::new(false);
 
-    unsafe extern "C" fn probe_returns_7(_: *const c_char, m: *const c_char, _: *const c_char) -> c_int {
+    unsafe extern "C" fn probe_returns_7(
+        _: *const c_char,
+        m: *const c_char,
+        _: *const c_char,
+    ) -> c_int {
         // SAFETY: the test passes NUL-terminated strings.
         let m = unsafe { CStr::from_ptr(m) }.to_string_lossy().into_owned();
         assert_eq!(m, "main sdk");
@@ -930,7 +956,11 @@ mod tests {
         7
     }
 
-    unsafe extern "C" fn probe_blocks(_: *const c_char, _: *const c_char, _: *const c_char) -> c_int {
+    unsafe extern "C" fn probe_blocks(
+        _: *const c_char,
+        _: *const c_char,
+        _: *const c_char,
+    ) -> c_int {
         while !RELEASE.load(Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -950,8 +980,14 @@ mod tests {
     fn the_host_entry_point_runs_on_its_own_thread_and_its_return_comes_back() {
         let _g = PROBE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let log = MemLog::new();
-        assert_eq!(run_probe_boot(call(probe_returns_7), &*log), ProbeEnd::Returned(7));
-        assert!(SEEN_THREAD.load(Ordering::SeqCst), "dm_host_probe_boot ran on the caller's thread");
+        assert_eq!(
+            run_probe_boot(call(probe_returns_7), &*log),
+            ProbeEnd::Returned(7)
+        );
+        assert!(
+            SEEN_THREAD.load(Ordering::SeqCst),
+            "dm_host_probe_boot ran on the caller's thread"
+        );
         assert!(!BOOT_STATE.lock().unwrap().active, "the wait is over");
     }
 
@@ -1004,7 +1040,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
-        assert!(!waiter.is_finished(), "the boot ended while the player's quit was still tearing the host down");
+        assert!(
+            !waiter.is_finished(),
+            "the boot ended while the player's quit was still tearing the host down"
+        );
         // the teardown is over
         {
             let mut st = BOOT_STATE.lock().unwrap();
@@ -1116,7 +1155,10 @@ mod tests {
             "{m}"
         );
         // a framework booted with its own engine: the marker names it, not the active OTA engine
-        assert_eq!(marker_host(&d, Some(crate::previous_engine::PREVIOUS_ENGINE_MARKER)), "previous");
+        assert_eq!(
+            marker_host(&d, Some(crate::previous_engine::PREVIOUS_ENGINE_MARKER)),
+            "previous"
+        );
         assert_eq!(marker_host(&d, None), sha);
         std::fs::write(d.join("engine/active"), "../../etc/passwd\n").unwrap();
         // A blocking directory at the legacy fixed temp name `.boot.marker.tmp` must not prevent host_marker_begin from writing atomically.

@@ -24,7 +24,9 @@ fn bzip2_and_lzma_roundtrip_python_vectors() {
     for _ in 0..10 {
         expected.extend_from_slice(b"HELLO\x00\x00\x00\x00\x00WORLD_AAAAAA_12345");
     }
-    let bz = unhex("425a68393141592653591993a8c6000059ce0070003e0026449080a00048295409804c0a950c8341e93b4c04dd3d4fc9aa6c9ba68ab44f13c4f1148a4588ca3d47c8a4651f8bb9229c28480cc9d46300");
+    let bz = unhex(
+        "425a68393141592653591993a8c6000059ce0070003e0026449080a00048295409804c0a950c8341e93b4c04dd3d4fc9aa6c9ba68ab44f13c4f1148a4588ca3d47c8a4651f8bb9229c28480cc9d46300",
+    );
     assert_eq!(bzip2::decompress(&bz).unwrap(), expected);
     assert!(bzip2::decompress(b"BZh9bad").is_err());
 
@@ -34,13 +36,7 @@ fn bzip2_and_lzma_roundtrip_python_vectors() {
     assert_eq!(dec.out, expected);
 }
 
-fn make_zip_entry(
-    name: &str,
-    method: u16,
-    payload: &[u8],
-    raw: &[u8],
-    zip64: bool,
-) -> Vec<u8> {
+fn make_zip_entry(name: &str, method: u16, payload: &[u8], raw: &[u8], zip64: bool) -> Vec<u8> {
     let crc = crc32fast::hash(raw);
     let mut out = Vec::new();
     // Local file header
@@ -114,7 +110,14 @@ fn make_zip_entry(
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&if zip64 { 0xffffu16 } else { 1u16 }.to_le_bytes());
     out.extend_from_slice(&if zip64 { 0xffffu16 } else { 1u16 }.to_le_bytes());
-    out.extend_from_slice(&if zip64 { 0xffff_ffffu32 } else { cd_size as u32 }.to_le_bytes());
+    out.extend_from_slice(
+        &if zip64 {
+            0xffff_ffffu32
+        } else {
+            cd_size as u32
+        }
+        .to_le_bytes(),
+    );
     out.extend_from_slice(&if zip64 { 0xffff_ffffu32 } else { cd_off as u32 }.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out
@@ -126,7 +129,9 @@ fn zip64_bzip2_and_lzma_members_decode() {
     for _ in 0..10 {
         expected.extend_from_slice(b"HELLO\x00\x00\x00\x00\x00WORLD_AAAAAA_12345");
     }
-    let bz = unhex("425a68393141592653591993a8c6000059ce0070003e0026449080a00048295409804c0a950c8341e93b4c04dd3d4fc9aa6c9ba68ab44f13c4f1148a4588ca3d47c8a4651f8bb9229c28480cc9d46300");
+    let bz = unhex(
+        "425a68393141592653591993a8c6000059ce0070003e0026449080a00048295409804c0a950c8341e93b4c04dd3d4fc9aa6c9ba68ab44f13c4f1148a4588ca3d47c8a4651f8bb9229c28480cc9d46300",
+    );
     let z64 = make_zip_entry("a.bin", 12, &bz, &expected, true);
     let src = MemSource(&z64);
     let ents = zip_entries(&src).unwrap();
@@ -134,7 +139,9 @@ fn zip64_bzip2_and_lzma_members_decode() {
 
     let mut lzma_zip_payload = vec![9, 0, 5, 0];
     lzma_zip_payload.extend_from_slice(&unhex("5d00008000"));
-    lzma_zip_payload.extend_from_slice(&unhex("00241145cf72c7f2b5001379f99425cfbba264191be327264128457eb7ffff13940000"));
+    lzma_zip_payload.extend_from_slice(&unhex(
+        "00241145cf72c7f2b5001379f99425cfbba264191be327264128457eb7ffff13940000",
+    ));
     let z_lzma = make_zip_entry("b.bin", 14, &lzma_zip_payload, &expected, false);
     let src2 = MemSource(&z_lzma);
     let ents2 = zip_entries(&src2).unwrap();
@@ -205,7 +212,19 @@ fn oodle_matrix_rejects_without_decoder_and_decodes_with_mock() {
     assert!(matches!(err, Failure::Unsupported(_)));
     assert!(is_oodle_error(&SplitError::Unsupported(err.to_string())));
     let dec = decoded_shaders(&uesh, "test.ushaderbytecode", Some(&mock)).unwrap();
-    assert_eq!(dec[0].1, vec![1 ^ 0x5A, 2 ^ 0x5A, 3 ^ 0x5A, 4 ^ 0x5A, 0x5A, 0x5A, 0x5A, 0x5A]);
+    assert_eq!(
+        dec[0].1,
+        vec![
+            1 ^ 0x5A,
+            2 ^ 0x5A,
+            3 ^ 0x5A,
+            4 ^ 0x5A,
+            0x5A,
+            0x5A,
+            0x5A,
+            0x5A
+        ]
+    );
 
     // 2. GFPAK compression 3
     let mut gfpak = Vec::new();
@@ -266,7 +285,9 @@ fn oodle_matrix_rejects_without_decoder_and_decodes_with_mock() {
     let vc_dec_err = vc::embedded(&vc_buf, "main", Some(&mock)).unwrap_err();
     assert_eq!(
         vc_dec_err,
-        Failure::Red(format!("ValueError: main#VC@0x0/{name}: invalid shader wrapper"))
+        Failure::Red(format!(
+            "ValueError: main#VC@0x0/{name}: invalid shader wrapper"
+        ))
     );
 }
 

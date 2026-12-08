@@ -693,7 +693,9 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
     let mut assemble_error: Option<String> = None;
     let t = Instant::now();
     let r = if let Some((fw, fl)) = ctx.preassembled.take() {
-        ctx.log("stage 4: framework already assembled and signed for Oodle shader extraction — reusing");
+        ctx.log(
+            "stage 4: framework already assembled and signed for Oodle shader extraction — reusing",
+        );
         crate::assemble::stamp_framework(ctx);
         Ok((fw, fl))
     } else {
@@ -1137,7 +1139,10 @@ mod tests {
                 _log: &dyn crate::log::Log,
             ) -> Result<Box<dyn OodleSession>> {
                 self.opens.fetch_add(1, Ordering::SeqCst);
-                assert!(framework.is_file(), "pre-assembly must write framework before Oodle open");
+                assert!(
+                    framework.is_file(),
+                    "pre-assembly must write framework before Oodle open"
+                );
                 // the screen's line while the game's decoder reads the shaders: stage 3, not the pre-assembly's stage 4
                 let docs = framework.parent().and_then(Path::parent).unwrap();
                 *self.stage_at_open.lock().unwrap() =
@@ -1154,7 +1159,11 @@ mod tests {
             fn split_version(&self) -> String {
                 "1".into()
             }
-            fn split(&self, req: &SplitRequest<'_>, _log: &dyn crate::log::Log) -> Result<SplitResult> {
+            fn split(
+                &self,
+                req: &SplitRequest<'_>,
+                _log: &dyn crate::log::Log,
+            ) -> Result<SplitResult> {
                 if req.oodle.is_none() {
                     return Err(PipelineError::failed("Oodle-compressed shader payload"));
                 }
@@ -1234,14 +1243,19 @@ mod tests {
             }));
             let mut ctx = Ctx::builder(d).bundle(&bundle).adapters(adapters).build();
             ctx.cfg.set("exe_dir", exefs.to_string_lossy());
-            ctx.cfg.set("extract_out", d.join("extract").to_string_lossy());
-            ctx.cfg.set("patched_dir", d.join("extract/rewrite").to_string_lossy());
-            ctx.cfg.set("romfs", d.join("extract/RomFS.img").to_string_lossy());
-            ctx.cfg.set("profile", d.join("profile.tsv").to_string_lossy());
+            ctx.cfg
+                .set("extract_out", d.join("extract").to_string_lossy());
+            ctx.cfg
+                .set("patched_dir", d.join("extract/rewrite").to_string_lossy());
+            ctx.cfg
+                .set("romfs", d.join("extract/RomFS.img").to_string_lossy());
+            ctx.cfg
+                .set("profile", d.join("profile.tsv").to_string_lossy());
             ctx.cfg.set("host_dylib", host.to_string_lossy());
             ctx.cfg.set(
                 "framework_out",
-                d.join("DmGameProbe.framework/DmGameProbe").to_string_lossy(),
+                d.join("DmGameProbe.framework/DmGameProbe")
+                    .to_string_lossy(),
             );
             ctx.cfg.set("modules", "main");
             ctx.cfg.set("app_build", "test-build");
@@ -1251,7 +1265,9 @@ mod tests {
             let rep = run_chain(&mut ctx);
             let stage = stage_at_open.lock().unwrap().clone();
             assert!(
-                stage.starts_with("stage 3/5: shaders: reading the game's shaders through its Oodle decoder"),
+                stage.starts_with(
+                    "stage 3/5: shaders: reading the game's shaders through its Oodle decoder"
+                ),
                 "the screen must be back on stage 3 once the pre-assembly is signed: {stage:?}"
             );
             (

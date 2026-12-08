@@ -283,13 +283,13 @@ fn ssa_writes_and_addr(
             let at = |i: usize| b.get(i).copied().unwrap_or(0);
             let end = if at(q) == b'=' && at(q + 1) != b'=' {
                 Some(q + 1)
-            } else if b"+-*/%&|^".contains(&at(q))
+            } else if (b"+-*/%&|^".contains(&at(q))
                 && at(q) != 0
                 && at(q + 1) == b'='
-                && at(q + 2) != b'='
+                && at(q + 2) != b'=')
+                || (at(q) == b'+' && at(q + 1) == b'+')
+                || (at(q) == b'-' && at(q + 1) == b'-')
             {
-                Some(q + 2)
-            } else if (at(q) == b'+' && at(q + 1) == b'+') || (at(q) == b'-' && at(q + 1) == b'-') {
                 Some(q + 2)
             } else {
                 None

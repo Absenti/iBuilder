@@ -33,7 +33,8 @@ pub fn overlaps(patches: &[&Patch]) -> Vec<Conflict> {
     }
     spans.sort_unstable();
     // pair (lower patch index, higher) -> (lowest offset, differing bytes)
-    let mut found: std::collections::BTreeMap<(usize, usize), (u64, u64)> = std::collections::BTreeMap::new();
+    let mut found: std::collections::BTreeMap<(usize, usize), (u64, u64)> =
+        std::collections::BTreeMap::new();
     for i in 0..spans.len() {
         let (s1, e1, p1, w1) = spans[i];
         for &(s2, e2, p2, w2) in &spans[i + 1..] {
@@ -46,11 +47,15 @@ pub fn overlaps(patches: &[&Patch]) -> Vec<Conflict> {
             let (lo, hi) = (s2.max(s1), e1.min(e2));
             let a = &patches[p1].writes[w1].1;
             let b = &patches[p2].writes[w2].1;
-            let diff = (lo..hi).filter(|&x| a[(x - s1) as usize] != b[(x - s2) as usize]).count() as u64;
+            let diff = (lo..hi)
+                .filter(|&x| a[(x - s1) as usize] != b[(x - s2) as usize])
+                .count() as u64;
             if diff == 0 {
                 continue;
             }
-            let first_diff = (lo..hi).find(|&x| a[(x - s1) as usize] != b[(x - s2) as usize]).unwrap_or(lo);
+            let first_diff = (lo..hi)
+                .find(|&x| a[(x - s1) as usize] != b[(x - s2) as usize])
+                .unwrap_or(lo);
             let key = (p1.min(p2), p1.max(p2));
             let e = found.entry(key).or_insert((first_diff, 0));
             e.0 = e.0.min(first_diff);
@@ -104,15 +109,31 @@ mod tests {
 
     #[test]
     fn overlapping_writes_with_different_bytes_are_a_conflict_in_application_order() {
-        let a = p("60fps", "exefs/main.pchtxt", "fps", vec![(0x1000, vec![1, 2, 3, 4])]);
-        let b = p("hud", "exefs/main.ips", "ips", vec![(0x1002, vec![9, 9, 9])]);
+        let a = p(
+            "60fps",
+            "exefs/main.pchtxt",
+            "fps",
+            vec![(0x1000, vec![1, 2, 3, 4])],
+        );
+        let b = p(
+            "hud",
+            "exefs/main.ips",
+            "ips",
+            vec![(0x1002, vec![9, 9, 9])],
+        );
         let c = overlaps(&[&a, &b]);
         assert_eq!(c.len(), 1);
-        assert_eq!((c[0].first_mod.as_str(), c[0].second_mod.as_str()), ("60fps", "hud"));
+        assert_eq!(
+            (c[0].first_mod.as_str(), c[0].second_mod.as_str()),
+            ("60fps", "hud")
+        );
         assert_eq!((c[0].at, c[0].bytes), (0x1002, 2));
         // the order is the application order, whatever the addresses
         let c = overlaps(&[&b, &a]);
-        assert_eq!((c[0].first_mod.as_str(), c[0].second_mod.as_str()), ("hud", "60fps"));
+        assert_eq!(
+            (c[0].first_mod.as_str(), c[0].second_mod.as_str()),
+            ("hud", "60fps")
+        );
     }
 
     #[test]
@@ -131,12 +152,25 @@ mod tests {
 
     #[test]
     fn a_pair_is_reported_once_with_its_lowest_offset_and_all_its_differing_bytes() {
-        let a = p("a", "f.ips", "ips", vec![(0x100, vec![1; 4]), (0x200, vec![1; 4])]);
-        let b = p("b", "g.ips", "ips", vec![(0x202, vec![2; 4]), (0x101, vec![2; 1])]);
+        let a = p(
+            "a",
+            "f.ips",
+            "ips",
+            vec![(0x100, vec![1; 4]), (0x200, vec![1; 4])],
+        );
+        let b = p(
+            "b",
+            "g.ips",
+            "ips",
+            vec![(0x202, vec![2; 4]), (0x101, vec![2; 1])],
+        );
         let c = overlaps(&[&a, &b]);
         assert_eq!(c.len(), 1);
         assert_eq!((c[0].at, c[0].bytes), (0x101, 3));
-        assert_eq!(report_rows("main", &c), vec!["main\ta\ta/f.ips [ips]\tb\tb/g.ips [ips]\t0x101\t3".to_string()]);
+        assert_eq!(
+            report_rows("main", &c),
+            vec!["main\ta\ta/f.ips [ips]\tb\tb/g.ips [ips]\t0x101\t3".to_string()]
+        );
     }
 
     #[test]

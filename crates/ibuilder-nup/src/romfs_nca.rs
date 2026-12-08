@@ -1487,7 +1487,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(r.identity.source.title_id, set.app);
-            assert_eq!(r.identity.source.update.as_deref(), Some(set.update.0.as_str()));
+            assert_eq!(
+                r.identity.source.update.as_deref(),
+                Some(set.update.0.as_str())
+            );
             let mount = Mount::open(&root, &r.sidecar, Arc::new(g::keys()), cfg()).unwrap();
             assert_eq!(mount.sidecar().title_id, set.app);
             let mut got = vec![0u8; mount.romfs().len() as usize];

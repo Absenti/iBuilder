@@ -1326,7 +1326,7 @@ fn derive_refuses_a_32_bit_program_by_name_not_with_a_dynamic_table_keyerror() {
     fs::create_dir_all(d.join("bundle/dm/games")).unwrap();
     fs::create_dir_all(d.join("bundle/dm/host")).unwrap();
     fs::create_dir_all(d.join("bundle/dm/gfx")).unwrap();
-    let mut cfg = DeriveConfig::new(&ex, &d.join("bundle"));
+    let mut cfg = DeriveConfig::new(&ex, d.join("bundle"));
     cfg.romfs = Some(manifest(&ex, &["/Data/a.dat\t1\t00"]));
     cfg.profile = Some(d.join("profile.tsv"));
     cfg.hooks = Some(HookSet::default());

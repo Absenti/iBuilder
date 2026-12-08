@@ -263,6 +263,8 @@ pub fn mask_a64_insn_live(insn: u32, adrp_live: &mut u32) -> (u32, u32) {
 
     let rn_has_adrp = rn < 31 && ((*adrp_live & (1u32 << rn)) != 0);
 
+    // One arm per instruction family, even where two families share a mask: the list reads as the A64 encoding table.
+    #[allow(clippy::if_same_then_else)]
     let mask = if (insn & 0x7C00_0000) == 0x1400_0000 {
         0xFC00_0000 // B / BL
     } else if (insn & 0xFF00_0010) == 0x5400_0000 {
@@ -281,11 +283,7 @@ pub fn mask_a64_insn_live(insn: u32, adrp_live: &mut u32) -> (u32, u32) {
         0xFFFF_FFFF
     };
 
-    if is_adrp {
-        if rd < 31 {
-            *adrp_live |= 1u32 << rd;
-        }
-    } else if rn_has_adrp && is_add_lo12 {
+    if is_adrp || (rn_has_adrp && is_add_lo12) {
         if rd < 31 {
             *adrp_live |= 1u32 << rd;
         }
@@ -320,14 +318,10 @@ fn read_u32_le(img: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes))
 }
 
-pub fn build_anchor(
-    image: &[u8],
-    offset: usize,
-    window_insns: usize,
-) -> Option<AnchorFingerprint> {
+pub fn build_anchor(image: &[u8], offset: usize, window_insns: usize) -> Option<AnchorFingerprint> {
     let aligned_len = image.len() & !3;
     let end_target = offset.checked_add(4)?;
-    if offset % 4 != 0 || end_target > aligned_len || window_insns == 0 {
+    if !offset.is_multiple_of(4) || end_target > aligned_len || window_insns == 0 {
         return None;
     }
     let window_bytes = window_insns.checked_mul(4)?;
@@ -395,17 +389,19 @@ pub fn find_anchor_matches(new_image: &[u8], fp: &AnchorFingerprint) -> Vec<usiz
         return Vec::new();
     }
     let words: Vec<u32> = new_image
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let limit = words.len() - n;
     let pivot = pick_pivot_index(&fp.pattern);
     let mut matches = Vec::new();
     for base in 0..=limit {
-        if let Some(piv) = pivot {
-            if words[base + piv] != fp.pattern[piv].0 {
-                continue;
-            }
+        if let Some(piv) = pivot
+            && words[base + piv] != fp.pattern[piv].0
+        {
+            continue;
         }
         if matches_at(&words, base, fp) {
             matches.push(base * 4 + fp.target_in_window);
@@ -491,7 +487,9 @@ pub fn relocate_cheats(
     // Single O(N) scan of `new_image` across all pending anchors.
     if !pendings.is_empty() && new_image.len() >= 4 {
         let img_words: Vec<u32> = new_image
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         let mut by_pivot: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
@@ -526,8 +524,7 @@ pub fn relocate_cheats(
             }
             for &p_idx in &fallback {
                 let p = &mut pendings[p_idx];
-                if idx + p.fp.pattern.len() <= img_words.len()
-                    && matches_at(&img_words, idx, &p.fp)
+                if idx + p.fp.pattern.len() <= img_words.len() && matches_at(&img_words, idx, &p.fp)
                 {
                     let target_off = idx * 4 + p.fp.target_in_window;
                     p.matches.push(target_off);
@@ -617,7 +614,10 @@ mod tests {
                 new_offset: 0x50
             }]
         );
-        assert_eq!(report.relocated_text, "[60 FPS]\n04000000 00000050 52800780\n");
+        assert_eq!(
+            report.relocated_text,
+            "[60 FPS]\n04000000 00000050 52800780\n"
+        );
     }
 
     #[test]
@@ -705,7 +705,11 @@ mod tests {
         assert_eq!(dirty, 0, "C3 write-to-static (0x80) must not dirty reg[0]");
 
         update_dirty_regs(&[0xC300_0010], &mut dirty);
-        assert_eq!(dirty, 1 << 0, "C3 read-from-static (0x01) must dirty reg[0]");
+        assert_eq!(
+            dirty,
+            1 << 0,
+            "C3 read-from-static (0x01) must dirty reg[0]"
+        );
 
         // End-to-end check: a preceding `640F0000` (I=0) must NOT block relocating a following Type 0 R=0,
         // whereas `C2000001` (restore reg[0]) and `C3000000` (load static 0 into reg[0]) MUST block it.

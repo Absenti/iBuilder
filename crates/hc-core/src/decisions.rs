@@ -43,7 +43,13 @@ pub struct Decision {
 fn clean(s: &str, max_chars: usize) -> String {
     let flat: String = s
         .chars()
-        .map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c })
+        .map(|c| {
+            if c == '\t' || c == '\n' || c == '\r' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     head(&flat, max_chars).trim().to_string()
 }
@@ -116,7 +122,10 @@ pub fn record(docs: &Path, at: i64, kind: &str, fields: &[(&str, &str)]) -> std:
     let decision = Decision {
         at,
         kind: kind.to_string(),
-        fields: fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        fields: fields
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
     };
     let line = decision.render();
     let path = path_in(docs);
@@ -136,7 +145,9 @@ pub fn record(docs: &Path, at: i64, kind: &str, fields: &[(&str, &str)]) -> std:
 pub fn read(docs: &Path) -> Vec<Decision> {
     let mut out = Vec::new();
     for p in [backup_in(docs), path_in(docs)] {
-        let Ok(text) = fs::read_to_string(&p) else { continue };
+        let Ok(text) = fs::read_to_string(&p) else {
+            continue;
+        };
         out.extend(text.lines().filter_map(Decision::parse));
     }
     out
@@ -158,7 +169,10 @@ mod tests {
         let d = Decision {
             at: 1_700_000_000,
             kind: "launch".into(),
-            fields: vec![("action".into(), "nothing".into()), ("why".into(), "previous run was interrupted".into())],
+            fields: vec![
+                ("action".into(), "nothing".into()),
+                ("why".into(), "previous run was interrupted".into()),
+            ],
         };
         let line = d.render();
         assert_eq!(line.matches('\t').count(), 3);
@@ -190,7 +204,9 @@ mod tests {
         let d = Decision {
             at: 1,
             kind: "launch".into(),
-            fields: (0..MAX_FIELDS * 2).map(|i| (format!("k{i}"), "v".to_string())).collect(),
+            fields: (0..MAX_FIELDS * 2)
+                .map(|i| (format!("k{i}"), "v".to_string()))
+                .collect(),
         };
         // `<at>` + kind, then one tab per kept field.
         assert_eq!(d.render().matches('\t').count(), 1 + MAX_FIELDS);
@@ -202,13 +218,28 @@ mod tests {
         let value = "x".repeat(MAX_FIELD_CHARS);
         // ~230 octets par ligne : de quoi tourner plusieurs fois.
         for i in 0..4_000 {
-            record(&docs, i, "launch", &[("action", "run"), ("why", &value), ("game", "Some Game")]).unwrap();
+            record(
+                &docs,
+                i,
+                "launch",
+                &[("action", "run"), ("why", &value), ("game", "Some Game")],
+            )
+            .unwrap();
         }
         let cur = fs::metadata(path_in(&docs)).unwrap().len();
         let prev = fs::metadata(backup_in(&docs)).map(|m| m.len()).unwrap_or(0);
         assert!(cur <= MAX_BYTES, "current file {} > cap {}", cur, MAX_BYTES);
-        assert!(prev <= MAX_BYTES, "previous file {} > cap {}", prev, MAX_BYTES);
-        assert!(cur + prev <= 2 * MAX_BYTES, "two files {} > 2x cap", cur + prev);
+        assert!(
+            prev <= MAX_BYTES,
+            "previous file {} > cap {}",
+            prev,
+            MAX_BYTES
+        );
+        assert!(
+            cur + prev <= 2 * MAX_BYTES,
+            "two files {} > 2x cap",
+            cur + prev
+        );
         // Le journal reste lisible et se termine par la dernière décision écrite.
         let all = read(&docs);
         assert!(!all.is_empty());

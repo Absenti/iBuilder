@@ -177,7 +177,14 @@ impl LzxState {
         v
     }
 
-    fn huffsym(&mut self, src: &[u8], table: &[u32], nbits: usize, maxsyms: usize, lens: &[u8]) -> Res<usize> {
+    fn huffsym(
+        &mut self,
+        src: &[u8],
+        table: &[u32],
+        nbits: usize,
+        maxsyms: usize,
+        lens: &[u8],
+    ) -> Res<usize> {
         if table.is_empty() {
             return Err(lzx_err("empty huffman table"));
         }
@@ -195,7 +202,10 @@ impl LzxState {
                 let bit = ((self.bb >> (self.bl - nbits - 1 - k)) & 1) as usize;
                 i = (i << 1) | bit;
                 k += 1;
-                i = *table.get(i).ok_or_else(|| lzx_err("huffman lookup out of range"))? as usize;
+                i = *table
+                    .get(i)
+                    .ok_or_else(|| lzx_err("huffman lookup out of range"))?
+                    as usize;
                 if i < maxsyms {
                     break;
                 }
@@ -290,7 +300,8 @@ impl LzxState {
                     self.bl = 0;
                 }
                 self.block_type = self.read(src, 3);
-                self.block_length = ((self.read(src, 16) as usize) << 8) | (self.read(src, 8) as usize);
+                self.block_length =
+                    ((self.read(src, 16) as usize) << 8) | (self.read(src, 8) as usize);
                 if self.block_length == 0 {
                     return Err(lzx_err("zero-length LZX block"));
                 }
@@ -346,7 +357,8 @@ impl LzxState {
                 if self.ip + this_run > src.len() {
                     return Err(lzx_err("the uncompressed block runs past the block"));
                 }
-                self.window[posn..posn + this_run].copy_from_slice(&src[self.ip..self.ip + this_run]);
+                self.window[posn..posn + this_run]
+                    .copy_from_slice(&src[self.ip..self.ip + this_run]);
                 self.ip += this_run;
                 posn += this_run;
             } else {
@@ -436,7 +448,8 @@ impl LzxState {
                     }
                     let msrc_u = msrc as usize;
                     if match_offset >= match_length && msrc_u + match_length <= self.window_size {
-                        self.window.copy_within(msrc_u..msrc_u + match_length, posn - match_length);
+                        self.window
+                            .copy_within(msrc_u..msrc_u + match_length, posn - match_length);
                     } else {
                         let dst = posn - match_length;
                         for i in 0..match_length {
@@ -499,7 +512,9 @@ pub fn xnb_lzx_decompress(body: &[u8], dec_size: usize, first_block: bool) -> Re
     let mut out = Vec::with_capacity(if first_block { 0x8000 } else { dec_size });
     let mut p = 0usize;
     while out.len() < dec_size {
-        let hi = *body.get(p).ok_or_else(|| lzx_err("truncated XNB LZX frame header"))?;
+        let hi = *body
+            .get(p)
+            .ok_or_else(|| lzx_err("truncated XNB LZX frame header"))?;
         p += 1;
         let (dst_size, src_size) = if hi == 0xFF {
             if p + 4 > body.len() {
@@ -510,7 +525,9 @@ pub fn xnb_lzx_decompress(body: &[u8], dec_size: usize, first_block: bool) -> Re
             p += 4;
             (d, s)
         } else {
-            let lo = *body.get(p).ok_or_else(|| lzx_err("truncated XNB LZX frame header"))?;
+            let lo = *body
+                .get(p)
+                .ok_or_else(|| lzx_err("truncated XNB LZX frame header"))?;
             p += 1;
             (0x8000usize, ((hi as usize) << 8) | (lo as usize))
         };

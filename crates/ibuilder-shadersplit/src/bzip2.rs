@@ -359,6 +359,6 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
         if bcrc != block_crc {
             return Err("bzip2: block CRC mismatch".into());
         }
-        stream_crc = ((stream_crc << 1) | (stream_crc >> 31)) ^ bcrc;
+        stream_crc = stream_crc.rotate_left(1) ^ bcrc;
     }
 }

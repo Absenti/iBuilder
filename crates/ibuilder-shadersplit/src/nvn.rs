@@ -168,7 +168,11 @@ pub fn bnsh_in(d: &[u8], label: &str, out: &mut Vec<Shader>) -> Res<()> {
 
 pub fn bahs_shaders(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<Shader>> {
     // 2b67b381: agl's .sharcfb shares the BAHS magic, but holds reflection and fallback data without NVN control sections
-    if label.ends_with(".sharcfb") && d.len() >= 0x20 && u32le(d, 8)? as usize == d.len() && !contains(d, &CTL_MAGIC) {
+    if label.ends_with(".sharcfb")
+        && d.len() >= 0x20
+        && u32le(d, 8)? as usize == d.len()
+        && !contains(d, &CTL_MAGIC)
+    {
         return Ok(vec![]);
     }
     field_ok(d, 0x18, 8, &format!("{label} BAHS header"))?;
@@ -593,7 +597,10 @@ pub fn needle_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
             // 2b67b381: an NVN1 control header gives its own length, which the stored span may exceed (SONIC FORCES: 0x80 bytes of trailing data in one record); an NVN2
             // section's own length is still the span
             let control_size = u32le(d, cc + own)? as usize;
-            if co != desc || !(cmin <= control_size && control_size <= cn) || (nvn2 && control_size != cn) {
+            if co != desc
+                || !(cmin <= control_size && control_size <= cn)
+                || (nvn2 && control_size != cn)
+            {
                 red!("{label} NEEDLE @{h:#x}: invalid control offset or control length at {s:#x}");
             }
             if ko < co + cn || kn == 0 || (co + cn).max(ko + kn) > end - s {

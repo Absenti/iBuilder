@@ -14,7 +14,7 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 const QOS_CLASS_BACKGROUND: u32 = 0x09;
 const QOS_CLASS_UTILITY: u32 = 0x11;
@@ -77,9 +77,7 @@ pub fn perf_core_count() -> usize {
 }
 
 fn cool_qos_class() -> u32 {
-    if cfg!(target_os = "macos") {
-        QOS_CLASS_USER_INITIATED
-    } else if THERMAL_STATE.load(Ordering::Relaxed) == 0 {
+    if cfg!(target_os = "macos") || THERMAL_STATE.load(Ordering::Relaxed) == 0 {
         QOS_CLASS_USER_INITIATED
     } else {
         QOS_CLASS_UTILITY

@@ -62,7 +62,10 @@ fn an_update_file_of_several_titles_is_paired_with_the_title_of_the_base() {
     .unwrap();
     let out = dir.join("out");
     let r = extract::extract_with_update(&base, &coll, &g::keys(), &out).unwrap();
-    assert_eq!(r.title_id, A, "the base's title, not the collection's other one");
+    assert_eq!(
+        r.title_id, A,
+        "the base's title, not the collection's other one"
+    );
     let m = r.merge.as_ref().expect("merged");
     assert_eq!(m.update, a.update.0, "A's own update");
     assert_eq!(m.base, a.base.0);
@@ -119,12 +122,19 @@ fn each_application_of_a_collection_is_read_with_its_own_update() {
     let c = Opened::open(&coll, &keys, &Options::default()).unwrap();
     for set in [&a, &b] {
         let opts = Options::default().for_title(Some(set.app));
-        assert!(extract::has_embedded_update_for(&coll, &keys, Some(set.app)));
+        assert!(extract::has_embedded_update_for(
+            &coll,
+            &keys,
+            Some(set.app)
+        ));
         let out = dir.join(format!("{:016X}", set.app));
         let r = extract::extract_with_update_with(&coll, &coll, &keys, &out, &opts).unwrap();
         assert_eq!(r.title_id, set.app);
         let m = r.merge.as_ref().unwrap();
-        assert_eq!((m.base.as_str(), m.update.as_str()), (set.base.0.as_str(), set.update.0.as_str()));
+        assert_eq!(
+            (m.base.as_str(), m.update.as_str()),
+            (set.base.0.as_str(), set.update.0.as_str())
+        );
         assert_eq!(r.version, Some(set.update_version));
         assert_eq!(romfs(&out), set.image, "{:016X}", set.app);
         assert_eq!(
@@ -155,7 +165,8 @@ fn each_application_of_a_collection_is_read_with_its_own_update() {
     let sub = A + 1;
     assert!(!extract::has_embedded_update_for(&coll, &keys, Some(sub)));
     let out = dir.join("sub");
-    let r = extract::extract_to_with(&coll, &keys, &out, &Options::default().for_title(Some(sub))).unwrap();
+    let r = extract::extract_to_with(&coll, &keys, &out, &Options::default().for_title(Some(sub)))
+        .unwrap();
     assert_eq!(r.title_id, sub);
     assert_eq!(r.program, a.sub.as_ref().unwrap().0);
     assert_eq!(r.version, Some(0x50000));
@@ -171,11 +182,17 @@ fn applications_lists_each_title_with_its_update_and_name() {
     let keys = g::keys();
     let c = Opened::open(&coll, &keys, &Options::default()).unwrap();
     let apps = extract::applications(&c, &keys, &Options::default());
-    assert_eq!(apps.iter().map(|x| x.title_id).collect::<Vec<_>>(), vec![A, B]);
+    assert_eq!(
+        apps.iter().map(|x| x.title_id).collect::<Vec<_>>(),
+        vec![A, B]
+    );
     let (la, lb) = (&apps[0], &apps[1]);
     assert_eq!(la.name.as_deref(), Some("Game A"));
     assert_eq!(lb.name.as_deref(), Some("Game B"));
-    assert_eq!((la.update_version, lb.update_version), (Some(0x50000), Some(0x30000)));
+    assert_eq!(
+        (la.update_version, lb.update_version),
+        (Some(0x50000), Some(0x30000))
+    );
     assert!(la.default && !lb.default);
     assert_eq!(la.base.as_deref(), Some(a.base.0.as_str()));
     assert_eq!(la.update.as_deref(), Some(a.update.0.as_str()));
@@ -201,16 +218,23 @@ fn an_unknown_title_is_refused_by_name() {
     let dir = tmp("unknown");
     let coll = collection(&dir, &a, &b);
     let opts = Options::default().for_title(Some(0x0100_0000_000C_0000));
-    let err = extract::extract_with_update_with(&coll, &coll, &g::keys(), &dir.join("o"), &opts).unwrap_err();
+    let err = extract::extract_with_update_with(&coll, &coll, &g::keys(), &dir.join("o"), &opts)
+        .unwrap_err();
     match &err {
-        Error::NoSuchTitle { title, applications } => {
+        Error::NoSuchTitle {
+            title,
+            applications,
+        } => {
             assert_eq!(*title, 0x0100_0000_000C_0000);
             assert_eq!(applications, &vec![A, B]);
         }
         e => panic!("{e}"),
     }
     let text = err.to_string();
-    assert!(text.contains("01000000000C0000") && text.contains("01000000000A0000"), "{text}");
+    assert!(
+        text.contains("01000000000C0000") && text.contains("01000000000A0000"),
+        "{text}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -223,7 +247,10 @@ fn a_container_of_one_application_reads_the_same_with_or_without_its_title() {
     std::fs::write(&one, g::pfs0_owned(&a.entries())).unwrap();
     let keys = g::keys();
     let c = Opened::open(&one, &keys, &Options::default()).unwrap();
-    assert_eq!(extract::default_application_id(&c, &keys, &Options::default()), None);
+    assert_eq!(
+        extract::default_application_id(&c, &keys, &Options::default()),
+        None
+    );
     let plain = extract::extract_with_update(&one, &one, &keys, &dir.join("plain")).unwrap();
     let named = extract::extract_with_update_with(
         &one,
@@ -233,7 +260,10 @@ fn a_container_of_one_application_reads_the_same_with_or_without_its_title() {
         &Options::default().for_title(Some(A)),
     )
     .unwrap();
-    assert_eq!((plain.title_id, &plain.program), (named.title_id, &named.program));
+    assert_eq!(
+        (plain.title_id, &plain.program),
+        (named.title_id, &named.program)
+    );
     assert_eq!(romfs(&dir.join("plain")), romfs(&dir.join("named")));
     assert_eq!(romfs(&dir.join("plain")), a.image);
     std::fs::remove_dir_all(&dir).ok();

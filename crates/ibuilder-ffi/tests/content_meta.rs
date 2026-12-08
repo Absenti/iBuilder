@@ -102,10 +102,22 @@ fn the_metas_of_a_container_through_the_c_abi() {
     assert!(rc > 0, "{text}");
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 4, "{text}");
-    assert!(lines[0].starts_with(&format!("{a_id:016X}\tapplication\t")), "{text}");
-    assert!(lines[1].starts_with(&format!("{b_id:016X}\tapplication\t")), "{text}");
-    assert!(lines[2].starts_with(&format!("{:016X}\tpatch\t", b_id | 0x800)), "{text}");
-    assert!(lines[3].starts_with(&format!("{:016X}\tpatch\t", a_id | 0x800)), "{text}");
+    assert!(
+        lines[0].starts_with(&format!("{a_id:016X}\tapplication\t")),
+        "{text}"
+    );
+    assert!(
+        lines[1].starts_with(&format!("{b_id:016X}\tapplication\t")),
+        "{text}"
+    );
+    assert!(
+        lines[2].starts_with(&format!("{:016X}\tpatch\t", b_id | 0x800)),
+        "{text}"
+    );
+    assert!(
+        lines[3].starts_with(&format!("{:016X}\tpatch\t", a_id | 0x800)),
+        "{text}"
+    );
 
     // not a container
     let junk = d.join("junk.nsp");

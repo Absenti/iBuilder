@@ -58,10 +58,7 @@ fn check_framework_slot(
     Ok(())
 }
 
-fn record_framework_slot(
-    slots: &mut Vec<(PathBuf, u64, [u8; 32])>,
-    id: (PathBuf, u64, [u8; 32]),
-) {
+fn record_framework_slot(slots: &mut Vec<(PathBuf, u64, [u8; 32])>, id: (PathBuf, u64, [u8; 32])) {
     if !slots.iter().any(|prev| prev.0 == id.0) {
         slots.push(id);
     }
@@ -164,7 +161,10 @@ pub fn load_copy(framework: &Path, digest: &[u8; 32]) -> std::io::Result<PathBuf
     let root = copy_root(framework)
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "the framework has no folder"))?;
     let (Some(bundle_name), Some(bin_name)) = (bundle.file_name(), framework.file_name()) else {
-        return Err(Error::new(ErrorKind::InvalidInput, "the framework path has no name"));
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "the framework path has no name",
+        ));
     };
     let src_len = std::fs::metadata(framework)?.len();
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
@@ -399,9 +399,9 @@ impl OodleProvider for InProcessOodleProvider {
         // SAFETY: symbol signatures match `hle_oodle.c` exports.
         let (open_fn, decode_fn, close_fn): (OpenFn, DecodeFn, CloseFn) = unsafe {
             (
-                std::mem::transmute(open_ptr),
-                std::mem::transmute(decode_ptr),
-                std::mem::transmute(close_ptr),
+                std::mem::transmute::<*mut libc::c_void, OpenFn>(open_ptr),
+                std::mem::transmute::<*mut libc::c_void, DecodeFn>(decode_ptr),
+                std::mem::transmute::<*mut libc::c_void, CloseFn>(close_ptr),
             )
         };
 
@@ -416,7 +416,10 @@ impl OodleProvider for InProcessOodleProvider {
             )
         };
         if rc != 0 {
-            let end = err_buf.iter().position(|&b| b == 0).unwrap_or(err_buf.len());
+            let end = err_buf
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(err_buf.len());
             let err = String::from_utf8_lossy(&err_buf[..end]).into_owned();
             // SAFETY: clean close of `handle` after failed open.
             unsafe { libc::dlclose(handle) };
@@ -438,8 +441,15 @@ impl OodleProvider for InProcessOodleProvider {
 mod tests {
     use super::*;
 
-    static FAKE_DECODE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    unsafe extern "C" fn fake_decode(_: *const c_void, _: i64, _: *mut c_void, raw: i64, _: c_int) -> i64 {
+    static FAKE_DECODE_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    unsafe extern "C" fn fake_decode(
+        _: *const c_void,
+        _: i64,
+        _: *mut c_void,
+        raw: i64,
+        _: c_int,
+    ) -> i64 {
         FAKE_DECODE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         raw
     }
@@ -448,19 +458,28 @@ mod tests {
     /// A damaged archive word asking for gigabytes is refused before anything is reserved; a size under the cap is decoded.
     #[test]
     fn a_decoded_size_past_the_cap_is_refused_before_it_is_reserved() {
-        let s = InProcessSession { handle: std::ptr::null_mut(), decode_fn: fake_decode, close_fn: fake_close };
+        let s = InProcessSession {
+            handle: std::ptr::null_mut(),
+            decode_fn: fake_decode,
+            close_fn: fake_close,
+        };
         let dec = s.decode_fn();
         let before = FAKE_DECODE_CALLS.load(std::sync::atomic::Ordering::SeqCst);
         let err = dec(&[1, 2, 3], MAX_OODLE_DECODED + 1, false).unwrap_err();
         assert!(err.contains("passes 1024 MiB"), "{err}");
-        assert_eq!(FAKE_DECODE_CALLS.load(std::sync::atomic::Ordering::SeqCst), before, "the decoder is not called");
+        assert_eq!(
+            FAKE_DECODE_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "the decoder is not called"
+        );
         assert_eq!(dec(&[1, 2, 3], 16, false).unwrap().len(), 16);
     }
 
     #[test]
     fn framework_slot_allows_same_binary_and_refuses_different_binary_at_same_path() {
         let p = PathBuf::from("/tmp/DmGameProbe.framework/DmGameProbe");
-        let p_copy = PathBuf::from("/tmp/.oodle-load/0202020202020202/DmGameProbe.framework/DmGameProbe");
+        let p_copy =
+            PathBuf::from("/tmp/.oodle-load/0202020202020202/DmGameProbe.framework/DmGameProbe");
         let a = (p.clone(), 128, [1u8; 32]);
         let b = (p, 128, [2u8; 32]);
         let b_copy = (p_copy, 128, [2u8; 32]);
@@ -496,12 +515,16 @@ mod tests {
         let a = load_copy(&fw, &digest_a).unwrap();
         assert_eq!(
             a,
-            d.path()
-                .join(format!(".oodle-load/{hex_a}/DmGameProbe.framework/DmGameProbe"))
+            d.path().join(format!(
+                ".oodle-load/{hex_a}/DmGameProbe.framework/DmGameProbe"
+            ))
         );
         assert_eq!(std::fs::read(&a).unwrap(), b"build A");
         let a_bundle = a.parent().unwrap();
-        assert_eq!(std::fs::read(a_bundle.join("Info.plist")).unwrap(), b"plist");
+        assert_eq!(
+            std::fs::read(a_bundle.join("Info.plist")).unwrap(),
+            b"plist"
+        );
         assert_eq!(
             std::fs::read(a_bundle.join("_CodeSignature/CodeResources")).unwrap(),
             b"res"
@@ -514,7 +537,9 @@ mod tests {
         assert_eq!(std::fs::metadata(&a_again).unwrap().ino(), ino_a);
 
         // Simulate a stale copy from a previous session (not in fwload) + A being live-mapped in this session.
-        let stale = d.path().join(".oodle-load/1111111111111111/DmGameProbe.framework");
+        let stale = d
+            .path()
+            .join(".oodle-load/1111111111111111/DmGameProbe.framework");
         std::fs::create_dir_all(&stale).unwrap();
         std::fs::write(stale.join("DmGameProbe"), b"stale").unwrap();
         super::super::fwload::record(super::super::fwload::identify(&a, Some(digest_a)).unwrap());
@@ -522,14 +547,24 @@ mod tests {
         std::fs::write(&fw, b"build B").unwrap();
         let digest_b = super::super::fwload::sha256_file(&fw).unwrap();
         let b = load_copy(&fw, &digest_b).unwrap();
-        assert_ne!(a, b, "another build, another path: dyld cannot return A's image");
+        assert_ne!(
+            a, b,
+            "another build, another path: dyld cannot return A's image"
+        );
         assert_eq!(std::fs::read(&b).unwrap(), b"build B");
         assert!(
             a.exists() && std::fs::metadata(&a).unwrap().ino() == ino_a,
             "a live-mapped copy from this session must not be unlinked under dyld"
         );
-        assert!(!stale.exists(), "a stale copy from a previous session must be pruned");
-        assert_eq!(std::fs::read(&fw).unwrap(), b"build B", "the framework itself is untouched");
+        assert!(
+            !stale.exists(),
+            "a stale copy from a previous session must be pruned"
+        );
+        assert_eq!(
+            std::fs::read(&fw).unwrap(),
+            b"build B",
+            "the framework itself is untouched"
+        );
 
         // prune_unused_copies keeps live A, removes unmapped B, and once session resets removes all of .oodle-load.
         prune_unused_copies(&fw);

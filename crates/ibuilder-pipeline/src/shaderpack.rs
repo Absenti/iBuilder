@@ -255,8 +255,8 @@ fn waiting_pack_tars(ctx: &Ctx) -> Vec<String> {
 
 /// The title id a waiting pack's members all sit under, or why the install refuses the whole pack (nothing is deleted on a refusal): what `install_shader_packs` checks before it unpacks.
 fn pack_tar_id(name: &str, path: &Path) -> Result<String, String> {
-    let members =
-        list_members(path).map_err(|e| format!("shader pack {name} could not be installed: {e}"))?;
+    let members = list_members(path)
+        .map_err(|e| format!("shader pack {name} could not be installed: {e}"))?;
     let mut tops: Vec<String> = members
         .iter()
         .map(|m| m.name.split('/').next().unwrap_or("").to_string())
@@ -292,7 +292,9 @@ fn pack_tar_id(name: &str, path: &Path) -> Result<String, String> {
             .bytes()
             .all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c)))
     {
-        return Err(format!("shader pack {name} refused: its folder '{tid}' is not a title id (make it with tools/make_shader_pack.sh)"));
+        return Err(format!(
+            "shader pack {name} refused: its folder '{tid}' is not a title id (make it with tools/make_shader_pack.sh)"
+        ));
     }
     Ok(tid)
 }
@@ -386,7 +388,11 @@ fn unpack_pack_tar(path: &Path, tid: &str, tmp: &Path, skeleton: bool) -> io::Re
 /// inside one `<id>/` folder; anything else refuses the whole pack (nothing is deleted on a refusal). Returns the ids installed.
 pub fn install_shader_packs(ctx: &Ctx) -> Vec<String> {
     let mut done = Vec::new();
-    if ctx.cfg.get_or(crate::previous_engine::PREVIOUS_ENGINE_CFG, "0") == "1" {
+    if ctx
+        .cfg
+        .get_or(crate::previous_engine::PREVIOUS_ENGINE_CFG, "0")
+        == "1"
+    {
         // a boot with the framework's own engine (`boot::boot_only`): a waiting pack is for a rebuild under this app's chain, and installing it would replace the only library that
         // engine reads (review of 16f4fa1, bug 4); it waits in Documents for that rebuild
         if !waiting_pack_tars(ctx).is_empty() {
@@ -536,11 +542,7 @@ fn top_up_in(ctx: &Ctx, tid: &str, pfs: &mut PackFs<'_>) -> Vec<String> {
     let mut build_inputs: Vec<&str> = Vec::new();
     let sources = crate::tsv::game_table_sources(&ctx.docs.profile_derived(), &ctx.bundle, tid);
     for name in PACK_INPUT_TABLES {
-        if matches!(
-            name,
-            crate::seedlist::SEED_GZ | crate::seedlist::SEED_TSV
-        ) && pfs.has_seed()
-        {
+        if matches!(name, crate::seedlist::SEED_GZ | crate::seedlist::SEED_TSV) && pfs.has_seed() {
             continue; // keep existing .tsv (for refresh_pack_tables census+merge) or .gz (never pull obsolete .tsv beside it)
         }
         if pfs.lstat(name).is_some() {
@@ -562,7 +564,10 @@ fn top_up_in(ctx: &Ctx, tid: &str, pfs: &mut PackFs<'_>) -> Vec<String> {
         match pfs.put(name, Planned::Copy(src), Put::exclusive()) {
             Ok(()) => {
                 if !pfs.dry
-                    && table_changes_the_build(name, &crate::seedlist::read_list_text(&pfs.pack.join(name)))
+                    && table_changes_the_build(
+                        name,
+                        &crate::seedlist::read_list_text(&pfs.pack.join(name)),
+                    )
                 {
                     build_inputs.push(name);
                 }
@@ -570,9 +575,10 @@ fn top_up_in(ctx: &Ctx, tid: &str, pfs: &mut PackFs<'_>) -> Vec<String> {
             }
             Err(e) => {
                 if e.kind() != io::ErrorKind::AlreadyExists {
-                    pfs.say(ctx, &format!(
-                        "shader pack: {name} of {tid} could not be added: {e}"
-                    ));
+                    pfs.say(
+                        ctx,
+                        &format!("shader pack: {name} of {tid} could not be added: {e}"),
+                    );
                 }
             }
         }
@@ -773,10 +779,8 @@ fn write_merged_manifest(new: &Path, old: &Path, to: &Path, gzip_out: bool) -> i
     }
     let file = fs::File::create(to)?;
     if gzip_out {
-        let mut gz = flate2::write::GzEncoder::new(
-            io::BufWriter::new(file),
-            flate2::Compression::default(),
-        );
+        let mut gz =
+            flate2::write::GzEncoder::new(io::BufWriter::new(file), flate2::Compression::default());
         copy_merged(new, old, &mut gz)?;
         gz.finish()?.flush()
     } else {
@@ -1075,9 +1079,15 @@ fn refresh_pack_tables(
                     continue;
                 }
             }
-            if pfs.put(name, Planned::Copy(src.clone()), Put::new_file(false)).is_ok() {
+            if pfs
+                .put(name, Planned::Copy(src.clone()), Put::new_file(false))
+                .is_ok()
+            {
                 if !pfs.dry
-                    && table_changes_the_build(name, &crate::seedlist::read_list_text(&pfs.pack.join(name)))
+                    && table_changes_the_build(
+                        name,
+                        &crate::seedlist::read_list_text(&pfs.pack.join(name)),
+                    )
                 {
                     build_inputs.push(name);
                 }
@@ -1169,7 +1179,9 @@ fn refresh_pack_tables(
 /// it ([`PackFs::built`]), then topped up.
 pub fn predicted_seed_lines(ctx: &Ctx, tid: &str) -> Option<u64> {
     if let Some(r) = crate::profile::pso_manifest_override(ctx) {
-        return r.ok().and_then(|p| crate::profile::seed_list_lines(&p).ok());
+        return r
+            .ok()
+            .and_then(|p| crate::profile::seed_list_lines(&p).ok());
     }
     let pack = ctx.shader_packs.join(tid);
     let smap = pack.join("shader_map.tsv");
@@ -1504,8 +1516,7 @@ pub fn air_emit_wanted_for(ctx: &Ctx, tid: Option<&str>) -> bool {
         .get("IBUILDER_AIR_EMIT")
         .and_then(|raw| parse_air_emit(&raw))
         .or_else(|| {
-            crate::env::rust_option("IBUILDER_AIR_EMIT")
-                .and_then(|raw| parse_air_emit(&raw))
+            crate::env::rust_option("IBUILDER_AIR_EMIT").and_then(|raw| parse_air_emit(&raw))
         })
     {
         return on;
@@ -1961,7 +1972,12 @@ mod stale_cache_tests {
             );
             fs::write(rdir.join("refresh.txt"), txt).unwrap();
         };
-        write_refresh_txt('a', crate::seedlist::SEED_GZ, big_unknown_gz.len() as u64, &blob_hex);
+        write_refresh_txt(
+            'a',
+            crate::seedlist::SEED_GZ,
+            big_unknown_gz.len() as u64,
+            &blob_hex,
+        );
 
         let pred_before = crate::profile::pso_nowait_default(&ctx, tid);
         top_up_pack(&ctx, tid, &pack);
@@ -1981,7 +1997,12 @@ mod stale_cache_tests {
         ));
         fs::write(rdir.join(crate::seedlist::SEED_GZ), &big_known_gz).unwrap();
         let blob_hex2 = hex_sha256(&big_known_gz);
-        write_refresh_txt('b', crate::seedlist::SEED_GZ, big_known_gz.len() as u64, &blob_hex2);
+        write_refresh_txt(
+            'b',
+            crate::seedlist::SEED_GZ,
+            big_known_gz.len() as u64,
+            &blob_hex2,
+        );
 
         let pred2 = crate::profile::pso_nowait_default(&ctx, tid);
         top_up_pack(&ctx, tid, &pack);
@@ -1993,7 +2014,12 @@ mod stale_cache_tests {
         // Case 3: SEED_TSV in refresh while SEED_GZ exists -> NOT stamped "kept"
         fs::write(rdir.join(crate::seedlist::SEED_TSV), &small_tsv).unwrap();
         let blob3 = hex_sha256(small_tsv.as_bytes());
-        write_refresh_txt('c', crate::seedlist::SEED_TSV, small_tsv.len() as u64, &blob3);
+        write_refresh_txt(
+            'c',
+            crate::seedlist::SEED_TSV,
+            small_tsv.len() as u64,
+            &blob3,
+        );
         top_up_pack(&ctx, tid, &pack);
         assert!(!read_stamp(&pack).contains_key(crate::seedlist::SEED_TSV));
 

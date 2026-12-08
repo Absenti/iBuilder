@@ -91,7 +91,9 @@ fn run() -> Result<(), CliError> {
         ));
     }
 
-    let key = pubkey.ok_or_else(|| Usage("--pubkey <64 hex> est requis (la clé publique de l'éditeur)".into()))?;
+    let key = pubkey.ok_or_else(|| {
+        Usage("--pubkey <64 hex> est requis (la clé publique de l'éditeur)".into())
+    })?;
 
     // La signature détachée, si fournie, doit être celle du pack (le pack reste la référence).
     let bytes =

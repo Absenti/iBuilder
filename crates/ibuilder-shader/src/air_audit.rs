@@ -119,10 +119,15 @@ pub struct AuditSummary {
 /// Reads and audits a single SPIR-V binary module.
 pub fn audit_spv_bytes(name: &str, data: &[u8]) -> Result<SpvShaderReport, String> {
     if data.len() < 20 || !data.len().is_multiple_of(4) {
-        return Err(format!("{name}: invalid SPIR-V byte length ({})", data.len()));
+        return Err(format!(
+            "{name}: invalid SPIR-V byte length ({})",
+            data.len()
+        ));
     }
     let words: Vec<u32> = data
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     if words[0] != SPIRV_MAGIC {
@@ -245,12 +250,9 @@ fn classify_spv(models: &[String], f: &SpvFeatures) -> EligibilityTier {
     if models.is_empty() || f.fp64 {
         return EligibilityTier::FallbackMetal;
     }
-    let has_unsupported_stage = models.iter().any(|m| {
-        !matches!(
-            m.as_str(),
-            "Vertex" | "Fragment" | "GLCompute"
-        )
-    });
+    let has_unsupported_stage = models
+        .iter()
+        .any(|m| !matches!(m.as_str(), "Vertex" | "Fragment" | "GLCompute"));
     if has_unsupported_stage {
         return EligibilityTier::FallbackMetal;
     }
@@ -409,7 +411,10 @@ pub fn read_dmromfs1_metal_entries(path: &Path) -> Result<Vec<(String, String)>,
         || ioff as u128 + isz as u128 > len as u128
         || (n as u128) * 24 > isz as u128
     {
-        return Err(format!("{}: invalid DMROMFS1 header bounds", path.display()));
+        return Err(format!(
+            "{}: invalid DMROMFS1 header bounds",
+            path.display()
+        ));
     }
 
     let mut index = vec![0u8; isz as usize];
@@ -438,8 +443,8 @@ pub fn read_dmromfs1_metal_entries(path: &Path) -> Result<Vec<(String, String)>,
         {
             return Err(format!("{}: corrupt entry {i}", path.display()));
         }
-        let name = String::from_utf8_lossy(&index[pool + name_at..pool + name_at + name_len])
-            .into_owned();
+        let name =
+            String::from_utf8_lossy(&index[pool + name_at..pool + name_at + name_len]).into_owned();
         if !name.ends_with(".metal") {
             continue;
         }
@@ -582,7 +587,7 @@ impl AuditSummary {
 
         s.push_str("## SPIR-V — Fonctionnalités détectées\n\n");
         let mut feat_vec: Vec<_> = feat_counts.into_iter().collect();
-        feat_vec.sort_by(|a, b| b.1.cmp(&a.1));
+        feat_vec.sort_by_key(|e| std::cmp::Reverse(e.1));
         for (k, n) in feat_vec {
             s.push_str(&format!("- `{k}` : {n} ({:.1}%)\n", pct(n, total)));
         }
@@ -590,7 +595,7 @@ impl AuditSummary {
 
         s.push_str(&format!("## SPIR-V — Top {top_n} opcodes\n\n"));
         let mut ops: Vec<_> = op_totals.into_iter().collect();
-        ops.sort_by(|a, b| b.1.cmp(&a.1));
+        ops.sort_by_key(|e| std::cmp::Reverse(e.1));
         for (op, cnt) in ops.into_iter().take(top_n) {
             s.push_str(&format!("- `{}` ({op}) : {cnt}\n", spv_opcode_name(op)));
         }
@@ -632,7 +637,10 @@ impl AuditSummary {
                 ("int8/int16", r.features.int16_or_8),
                 ("int64", r.features.int64_types),
                 ("spvUnsafeArray", r.features.spv_unsafe_array),
-                ("spvDescriptorSetBuffer", r.features.spv_descriptor_set_buffer),
+                (
+                    "spvDescriptorSetBuffer",
+                    r.features.spv_descriptor_set_buffer,
+                ),
                 ("threadgroup", r.features.threadgroup_mem),
                 ("discard_fragment", r.features.discard_fragment),
                 ("simd_groups", r.features.simd_groups),
@@ -687,17 +695,21 @@ impl AuditSummary {
 
         s.push_str("## Metal — Fréquence des fonctionnalités\n\n");
         let mut fv: Vec<_> = feat_counts.into_iter().collect();
-        fv.sort_by(|a, b| b.1.cmp(&a.1));
+        fv.sort_by_key(|e| std::cmp::Reverse(e.1));
         for (k, n) in fv {
             s.push_str(&format!("- `{k}` : {n} ({:.1}%)\n", pct(n, total)));
         }
         s.push('\n');
 
         let mut by_size = self.msl_reports.clone();
-        by_size.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        by_size.sort_by_key(|r| std::cmp::Reverse(r.bytes));
         s.push_str(&format!("## Metal — Top {top_n} plus gros shaders\n\n"));
         for r in by_size.into_iter().take(top_n) {
-            let risk = if r.bytes >= (1 << 20) { " [>=1 Mio]" } else { "" };
+            let risk = if r.bytes >= (1 << 20) {
+                " [>=1 Mio]"
+            } else {
+                ""
+            };
             s.push_str(&format!(
                 "- `{}` ({}, {:.1} Ko, {} lignes){risk}\n",
                 r.name,
@@ -712,7 +724,7 @@ impl AuditSummary {
 
     pub fn to_json(&self, top_n: usize) -> Value {
         let mut by_size = self.msl_reports.clone();
-        by_size.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        by_size.sort_by_key(|r| std::cmp::Reverse(r.bytes));
         let top_msl: Vec<Value> = by_size
             .into_iter()
             .take(top_n)

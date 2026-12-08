@@ -158,7 +158,10 @@ pub fn apf_entries(src: &dyn Source, label: &str) -> Res<Vec<Entry>> {
         // 2b67b381: a non-empty entry lies in [header, size) without overlapping the directory [at, at + dlen)
         let dend = at + dlen;
         if csz != 0
-            && (off < HEADER as u64 || off > size || csz > size - off || (off < dend && at < off + csz))
+            && (off < HEADER as u64
+                || off > size
+                || csz > size - off
+                || (off < dend && at < off + csz))
         {
             red!(
                 "{label}/{name}: its {csz:#x} stored bytes at {off:#x} lie outside the APF data ({HEADER:#x}..{size:#x}, directory {at:#x}..{dend:#x})"
@@ -189,7 +192,8 @@ pub fn apf_shaders(cx: &Ctx<'_>, src: &dyn Source, rel: &str, out: &mut Vec<Shad
     let mut other: BTreeMap<u16, usize> = BTreeMap::new();
     // 2b67b381 (apf_shaders_f): an entry with neither length is skipped, a compression this reader does not know is counted before anything is read, and a span (offset, length,
     // stored length, compression) already read is not read again
-    let mut seen: std::collections::HashSet<(u64, usize, usize, u16)> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<(u64, usize, usize, u16)> =
+        std::collections::HashSet::new();
     for e in apf_entries(src, &label)? {
         if e.size == 0 && e.stored == 0 {
             continue;

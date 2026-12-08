@@ -1154,8 +1154,18 @@ fn a_broken_certificate_still_fails_and_an_identity_signs_as_before() {
     assert_eq!(signer.adhoc_calls.load(Ordering::SeqCst), 0);
     let stamp = fs::read_to_string(c.fx.p("gameapp.framework")).unwrap();
     let engine_line = |l: &str| l.starts_with("shader_chain=") || l.starts_with("hyper_abi=");
-    assert_eq!(stamp.lines().filter(|l| !engine_line(l)).count(), 4, "{stamp}");
-    assert!(stamp.ends_with(&format!("hyper_abi={}\n", ibuilder_pipeline::previous_engine::HYPER_ABI_VERSION)), "{stamp}");
+    assert_eq!(
+        stamp.lines().filter(|l| !engine_line(l)).count(),
+        4,
+        "{stamp}"
+    );
+    assert!(
+        stamp.ends_with(&format!(
+            "hyper_abi={}\n",
+            ibuilder_pipeline::previous_engine::HYPER_ABI_VERSION
+        )),
+        "{stamp}"
+    );
     assert!(!stamp.contains("signature="));
     assert!(!c.fx.log.contains("sign ad hoc"));
     assert_eq!(

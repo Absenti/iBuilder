@@ -741,7 +741,8 @@ mod tests {
         // G-4.2: `{Master}` blocks are section boundaries in `split_cheat_sections`,
         // kept when they have no failed site (even with only non-address opcodes),
         // relocated when they contain Main-relative sites, and never merged with adjacent `[toggle]` sections.
-        let text = "{Master Code}\n40000000 00000000 00000001\n[60 FPS]\n04000000 00000030 52800780\n";
+        let text =
+            "{Master Code}\n40000000 00000000 00000001\n[60 FPS]\n04000000 00000030 52800780\n";
         let parts = split_cheat_sections(text);
         assert_eq!(
             parts,

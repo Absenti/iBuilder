@@ -362,7 +362,8 @@ impl PackCas {
             let clen_u64 = u64::from_le_bytes(rem[14 + dlen..14 + dlen + 8].try_into().unwrap());
             let total = (14 + dlen + 8)
                 .checked_add(
-                    usize::try_from(clen_u64).map_err(|_| PackError::Corrupt("delta length overflow"))?,
+                    usize::try_from(clen_u64)
+                        .map_err(|_| PackError::Corrupt("delta length overflow"))?,
                 )
                 .ok_or(PackError::Corrupt("delta record overflow"))?;
             if total as u64 > MAX_RECORD_BYTES || total > rem.len() {
@@ -546,13 +547,16 @@ impl PackCas {
         let compressed = pack_frame(&payload)?;
         let record = encode_record(digest, &compressed);
         let now = self.now();
-        let new_has_tables =
-            entry_can_supply_tables(meta, files.iter().map(|(n, _)| n.as_str()));
+        let new_has_tables = entry_can_supply_tables(meta, files.iter().map(|(n, _)| n.as_str()));
         let mut st = self.inner.lock().unwrap();
-        if let Some((existing_offset, existing_total_len)) = st.entries.get(digest).map(|e| (e.offset, e.total_len)) {
+        if let Some((existing_offset, existing_total_len)) =
+            st.entries.get(digest).map(|e| (e.offset, e.total_len))
+        {
             let keep_existing = if !new_has_tables {
                 true
-            } else if existing_total_len >= REC_FIXED as u64 && existing_total_len <= MAX_RECORD_BYTES {
+            } else if existing_total_len >= REC_FIXED as u64
+                && existing_total_len <= MAX_RECORD_BYTES
+            {
                 let mut raw = vec![0u8; existing_total_len as usize];
                 if st.file.read_exact_at(&mut raw, existing_offset).is_ok()
                     && let Ok((old_meta, old_files)) = decode_record(digest, &raw)
@@ -1595,14 +1599,22 @@ mod tests {
         for i in 0..4u32 {
             let d = format!("{i:064x}");
             cas_a
-                .put(&d, &meta(), &[("shader.metal".into(), format!("s{i}").into_bytes())])
+                .put(
+                    &d,
+                    &meta(),
+                    &[("shader.metal".into(), format!("s{i}").into_bytes())],
+                )
                 .unwrap();
         }
         // Device B already has shaders 0 and 1.
         for i in 0..2u32 {
             let d = format!("{i:064x}");
             cas_b
-                .put(&d, &meta(), &[("shader.metal".into(), format!("s{i}").into_bytes())])
+                .put(
+                    &d,
+                    &meta(),
+                    &[("shader.metal".into(), format!("s{i}").into_bytes())],
+                )
                 .unwrap();
         }
 
@@ -1639,7 +1651,11 @@ mod tests {
         for i in 0..3u32 {
             let d = format!("{i:064x}");
             cas_a
-                .put(&d, &meta(), &[("shader.metal".into(), format!("s{i}").into_bytes())])
+                .put(
+                    &d,
+                    &meta(),
+                    &[("shader.metal".into(), format!("s{i}").into_bytes())],
+                )
                 .unwrap();
         }
         let delta_file = dir_a.join("delta.pack");
@@ -1690,7 +1706,9 @@ mod tests {
         let cas_a = PackCas::open(&dir_a, "chain1").unwrap();
         for i in 0..20u32 {
             let d = format!("{i:064x}");
-            let body: Vec<u8> = (0..4096u32).map(|j| (j.wrapping_mul(2654435761).wrapping_add(i) >> 13) as u8).collect();
+            let body: Vec<u8> = (0..4096u32)
+                .map(|j| (j.wrapping_mul(2654435761).wrapping_add(i) >> 13) as u8)
+                .collect();
             cas_a.put(&d, &meta(), &[("s.metal".into(), body)]).unwrap();
         }
         let delta_file = dir_a.join("delta.pack");
@@ -1714,7 +1732,11 @@ mod tests {
             .unwrap();
 
         let bad_delta = dir.join("bad.pack");
-        fs::write(&bad_delta, b"DMSBCASP\x01\x00\x00\x00\x04\x00abcd\x05\x00\x00\x00\x00\x00\x00\x00corru").unwrap();
+        fs::write(
+            &bad_delta,
+            b"DMSBCASP\x01\x00\x00\x00\x04\x00abcd\x05\x00\x00\x00\x00\x00\x00\x00corru",
+        )
+        .unwrap();
         assert!(cas.import_delta(&bad_delta).is_err());
         assert_eq!(cas.len(), 1);
         assert!(cas.get(&d0).unwrap().is_some());

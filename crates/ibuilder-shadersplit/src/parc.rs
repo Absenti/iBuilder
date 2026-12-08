@@ -232,15 +232,19 @@ pub fn parc_shaders(data: &[u8], label: &str) -> Res<Vec<Shader>> {
     if !data.starts_with(b"GSFX4") {
         return glslc_shaders(data, label, true, &[]);
     }
-    if data.len() < 0x50 || u32::from_le_bytes(data[0x0c..0x10].try_into().unwrap()) as usize != data.len() {
+    if data.len() < 0x50
+        || u32::from_le_bytes(data[0x0c..0x10].try_into().unwrap()) as usize != data.len()
+    {
         red!("{label}: invalid GSFX4 size");
     }
     let mut stages: Vec<(St, Shader)> = Vec::new();
     let mut seen: BTreeMap<St, ()> = BTreeMap::new();
     let mut end = 0x50usize;
     for i in 0..4 {
-        let start = u32::from_le_bytes(data[0x30 + i * 8..0x34 + i * 8].try_into().unwrap()) as usize;
-        let size = u32::from_le_bytes(data[0x34 + i * 8..0x38 + i * 8].try_into().unwrap()) as usize;
+        let start =
+            u32::from_le_bytes(data[0x30 + i * 8..0x34 + i * 8].try_into().unwrap()) as usize;
+        let size =
+            u32::from_le_bytes(data[0x34 + i * 8..0x38 + i * 8].try_into().unwrap()) as usize;
         if size == 0 {
             continue;
         }

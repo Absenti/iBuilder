@@ -631,7 +631,10 @@ fn identity_signing_receives_rewritten_framework_plist_and_seals_whole_bundle() 
         "missing seal must fail explicitly: {err}"
     );
     let left: Vec<_> = fs::read_dir(&f2.out).unwrap().collect();
-    assert!(left.is_empty(), "no partial IPA must be left on missing seal");
+    assert!(
+        left.is_empty(),
+        "no partial IPA must be left on missing seal"
+    );
 }
 
 struct Refuse;

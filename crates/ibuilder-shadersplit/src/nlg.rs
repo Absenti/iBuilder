@@ -1,6 +1,7 @@
 //! Next Level Games archives (`.dict` + `.data` / `.patch`):
 //! - Revision 1 (Luigi's Mansion 3): `nlg_dict`, `nlg_walk`, `nlg_patch_section`, `nlg_shaders`
 //! - Revision 4 (Mario Strikers: Battle League): `zstd_frame_len`, `nlg4_unzs`, `nlg4_programs`, `nlg4_place`, `nlg4_shaders`
+//!
 //! Ported from `dm/gfx/tools/shader_split.py`.
 
 use crate::bytes::*;
@@ -149,7 +150,10 @@ fn nlg_patch_section(
             .ok_or_else(|| Failure::Red("NLG patch cursor overflow".into()))?
             & !(al - 1);
         if cur.saturating_add(n) > buf.len() {
-            red!("NLG patch write out of bounds ({cur:#x}+{n:#x} > {:#x})", buf.len());
+            red!(
+                "NLG patch write out of bounds ({cur:#x}+{n:#x} > {:#x})",
+                buf.len()
+            );
         }
         if src >= old.len() {
             let b_off = src - old.len();
@@ -264,21 +268,19 @@ pub fn nlg_shaders(
     };
 
     for (v, &(_top, secs)) in dict.recs.iter().enumerate() {
-        let need_var = dict
-            .chunks
-            .get(v)
-            .is_some_and(|c| files.contains_key(&c.3));
-        let need_secs = secs
-            .iter()
-            .filter(|&&c| c != 0)
-            .all(|&c| dict.chunks.get(c as usize).is_some_and(|ch| files.contains_key(&ch.3)));
+        let need_var = dict.chunks.get(v).is_some_and(|c| files.contains_key(&c.3));
+        let need_secs = secs.iter().filter(|&&c| c != 0).all(|&c| {
+            dict.chunks
+                .get(c as usize)
+                .is_some_and(|ch| files.contains_key(&ch.3))
+        });
         if !need_var || !need_secs {
             continue;
         }
 
         let mut sec_map: HashMap<usize, Vec<u8>> = HashMap::new();
-        let live: Vec<usize>;
-        if v < 64 && ((mask >> v) & 1) != 0 {
+
+        let live: Vec<usize> = if v < 64 && ((mask >> v) & 1) != 0 {
             let p = patch.as_ref().unwrap();
             let patched_idx = (mask & ((1u64 << v) - 1)).count_ones() as usize;
             let rec_off = 0x18 + 0xd0 * patched_idx;
@@ -324,7 +326,7 @@ pub fn nlg_shaders(
                     sec_map.insert(s, rebuilt);
                 }
             }
-            live = lv;
+            lv
         } else {
             let mut lv = Vec::new();
             for (s, &ci) in secs.iter().enumerate() {
@@ -334,8 +336,8 @@ pub fn nlg_shaders(
                     sec_map.insert(s, data);
                 }
             }
-            live = lv;
-        }
+            lv
+        };
 
         let ctl_secs: Vec<usize> = live
             .iter()
@@ -376,7 +378,12 @@ pub fn nlg_shaders(
                         ok = false;
                         break;
                     }
-                    found.push(Shader::new(format!("{label}#NLG{v}:{c}@0x{:x}", i * n), st, ctl, cd));
+                    found.push(Shader::new(
+                        format!("{label}#NLG{v}:{c}@0x{:x}", i * n),
+                        st,
+                        ctl,
+                        cd,
+                    ));
                     p += ln;
                     i += 1;
                 }
@@ -617,8 +624,16 @@ fn nlg4_shaders(
         if progs.is_empty() {
             red!("{label}: the patch body has no shader table");
         }
-        let nc: Vec<usize> = progs.iter().filter(|p| p.3 >= ctl_old).map(|p| p.3 - ctl_old).collect();
-        let nk: Vec<usize> = progs.iter().filter(|p| p.1 >= code_old).map(|p| p.1 - code_old).collect();
+        let nc: Vec<usize> = progs
+            .iter()
+            .filter(|p| p.3 >= ctl_old)
+            .map(|p| p.3 - ctl_old)
+            .collect();
+        let nk: Vec<usize> = progs
+            .iter()
+            .filter(|p| p.1 >= code_old)
+            .map(|p| p.1 - code_old)
+            .collect();
         cs1 = if nc.is_empty() {
             0
         } else {

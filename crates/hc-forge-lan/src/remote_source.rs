@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::remote_cache::{RemoteCacheStats, RemoteCacheConfig, RemoteRangeCache};
+use crate::remote_cache::{RemoteCacheConfig, RemoteCacheStats, RemoteRangeCache};
 
 /// Une source de plages : le disque d'un Mac, un NAS en SFTP, une socket LAN.
 pub trait RangeSource: Send + Sync {
@@ -125,7 +125,11 @@ impl RemoteImage {
             },
             source.len(),
         )?;
-        let learned = read_learned(&cfg.learn_path, source.len(), cfg.block_size.max(4096) as u64);
+        let learned = read_learned(
+            &cfg.learn_path,
+            source.len(),
+            cfg.block_size.max(4096) as u64,
+        );
         Ok(RemoteImage {
             cache,
             source,
@@ -178,7 +182,11 @@ impl RemoteImage {
                         format!(
                             "lecture distante à 0x{off:x}+0x{:x} : {e}{}",
                             buf.len(),
-                            if timed_out { " (échéance dépassée)" } else { "" }
+                            if timed_out {
+                                " (échéance dépassée)"
+                            } else {
+                                ""
+                            }
                         ),
                     )),
                 }
@@ -269,8 +277,14 @@ impl RemoteImage {
 
     /// Blocs appris, du plus lu au moins lu.
     pub fn learned(&self) -> Vec<(u64, u32)> {
-        let mut v: Vec<(u64, u32)> =
-            self.learned.lock().unwrap().blocks.iter().map(|(k, c)| (*k, *c)).collect();
+        let mut v: Vec<(u64, u32)> = self
+            .learned
+            .lock()
+            .unwrap()
+            .blocks
+            .iter()
+            .map(|(k, c)| (*k, *c))
+            .collect();
         v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         v
     }
@@ -436,13 +450,21 @@ mod tests {
         let data = image("slow");
         let mut c = cfg(&d);
         c.per_block = Duration::from_millis(20);
-        let src = Arc::new(Src { data: data.clone(), delay: Duration::from_millis(120), fail: false });
+        let src = Arc::new(Src {
+            data: data.clone(),
+            delay: Duration::from_millis(120),
+            fail: false,
+        });
         let img = RemoteImage::mount(c, src).unwrap();
         let t0 = Instant::now();
         let mut buf = vec![0u8; 4096];
         let e = img.read_at(0, &mut buf).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
-        assert!(t0.elapsed() < Duration::from_millis(400), "a attendu {:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < Duration::from_millis(400),
+            "a attendu {:?}",
+            t0.elapsed()
+        );
         assert_eq!(img.stats().timeouts, 1);
     }
 
@@ -454,7 +476,11 @@ mod tests {
         fs::write(&mirror, &data).unwrap();
         let mut c = cfg(&d);
         c.fallback = Some(mirror);
-        let src = Arc::new(Src { data: data.clone(), delay: Duration::ZERO, fail: true });
+        let src = Arc::new(Src {
+            data: data.clone(),
+            delay: Duration::ZERO,
+            fail: true,
+        });
         let img = RemoteImage::mount(c, src).unwrap();
         let mut buf = vec![0u8; 8192];
         assert_eq!(img.read_at(4096, &mut buf).unwrap(), 8192);
@@ -466,7 +492,11 @@ mod tests {
     fn a_cut_without_a_mirror_is_an_error_not_a_panic() {
         let d = dir("cut2");
         let data = image("cut2");
-        let src = Arc::new(Src { data: data.clone(), delay: Duration::ZERO, fail: true });
+        let src = Arc::new(Src {
+            data: data.clone(),
+            delay: Duration::ZERO,
+            fail: true,
+        });
         let img = RemoteImage::mount(cfg(&d), src).unwrap();
         let mut buf = vec![0u8; 4096];
         let e = img.read_at(0, &mut buf).unwrap_err();
@@ -478,7 +508,11 @@ mod tests {
     fn a_corrupt_cached_block_is_refetched_instead_of_served() {
         let d = dir("rot");
         let data = image("rot");
-        let src = Arc::new(Src { data: data.clone(), delay: Duration::ZERO, fail: false });
+        let src = Arc::new(Src {
+            data: data.clone(),
+            delay: Duration::ZERO,
+            fail: false,
+        });
         let img = RemoteImage::mount(cfg(&d), src).unwrap();
         let mut buf = vec![0u8; 4096];
         img.read_at(0, &mut buf).unwrap();
@@ -490,7 +524,11 @@ mod tests {
         fs::write(&blk, &bytes).unwrap();
         let mut again = vec![0u8; 4096];
         assert_eq!(img.read_at(0, &mut again).unwrap(), 4096);
-        assert_eq!(again, &data[..4096], "le bloc corrompu ne doit pas atteindre le jeu");
+        assert_eq!(
+            again,
+            &data[..4096],
+            "le bloc corrompu ne doit pas atteindre le jeu"
+        );
         assert_eq!(img.stats().cache.corrupt, 1);
     }
 
@@ -498,7 +536,11 @@ mod tests {
     fn the_cache_stays_under_its_cap_while_pinned_blocks_survive() {
         let d = dir("cap");
         let data = image("cap");
-        let src = Arc::new(Src { data: data.clone(), delay: Duration::ZERO, fail: false });
+        let src = Arc::new(Src {
+            data: data.clone(),
+            delay: Duration::ZERO,
+            fail: false,
+        });
         let img = RemoteImage::mount(cfg(&d), src).unwrap();
         let mut buf = vec![0u8; 4096];
         img.read_at(0, &mut buf).unwrap();
@@ -521,7 +563,11 @@ mod tests {
     fn learned_blocks_are_remembered_and_prefetched_within_a_budget() {
         let d = dir("learn");
         let data = image("learn");
-        let src = Arc::new(Src { data: data.clone(), delay: Duration::ZERO, fail: false });
+        let src = Arc::new(Src {
+            data: data.clone(),
+            delay: Duration::ZERO,
+            fail: false,
+        });
         let img = RemoteImage::mount(cfg(&d), src.clone()).unwrap();
         let mut buf = vec![0u8; 4096];
         for i in 3..6u64 {
@@ -532,7 +578,14 @@ mod tests {
         drop(img);
 
         // remontage : les extents sont relus du disque, puis préchargés dans le budget
-        let img2 = RemoteImage::mount(RemoteConfig { learn_path: d.join("learned.tsv"), ..cfg(&d) }, src).unwrap();
+        let img2 = RemoteImage::mount(
+            RemoteConfig {
+                learn_path: d.join("learned.tsv"),
+                ..cfg(&d)
+            },
+            src,
+        )
+        .unwrap();
         assert_eq!(img2.learned().len(), 3);
         let spent = img2.prefetch(2 * 4096);
         assert!(spent <= 2 * 4096, "préchargement {spent} hors budget");
@@ -543,7 +596,11 @@ mod tests {
     fn learned_extents_are_not_rewritten_on_every_read() {
         let d = dir("learn-lazy");
         let data = image("learn-lazy");
-        let src = Arc::new(Src { data, delay: Duration::ZERO, fail: false });
+        let src = Arc::new(Src {
+            data,
+            delay: Duration::ZERO,
+            fail: false,
+        });
         let c = cfg(&d);
         let path = c.learn_path.clone();
         let img = RemoteImage::mount(c, src).unwrap();
@@ -566,9 +623,16 @@ mod tests {
         let d = dir("learn-huge");
         let data = image("learn-huge");
         let c = cfg(&d);
-        fs::write(&c.learn_path, format!("{}\t9\n{}\t8\n99\t7\n3\t1\n", u64::MAX, u64::MAX / 4096 + 1))
-            .unwrap();
-        let src = Arc::new(Src { data, delay: Duration::ZERO, fail: false });
+        fs::write(
+            &c.learn_path,
+            format!("{}\t9\n{}\t8\n99\t7\n3\t1\n", u64::MAX, u64::MAX / 4096 + 1),
+        )
+        .unwrap();
+        let src = Arc::new(Src {
+            data,
+            delay: Duration::ZERO,
+            fail: false,
+        });
         let img = RemoteImage::mount(c, src).unwrap();
         // seuls les blocs dans l'image survivent (99 * 4096 dépasse les 8 blocs de l'image)
         assert_eq!(img.learned(), vec![(3, 1)]);

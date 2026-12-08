@@ -109,11 +109,15 @@ pub fn real_adapters(identifier: &str) -> Adapters {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        a.oodle = Some(Arc::new(ibuilder_pipeline::sys::oodle::InProcessOodleProvider));
+        a.oodle = Some(Arc::new(
+            ibuilder_pipeline::sys::oodle::InProcessOodleProvider,
+        ));
     }
     #[cfg(target_os = "macos")]
     {
-        a.oodle = Some(Arc::new(crate::oodle_mac::MacDmHostOodleProvider::new(None)));
+        a.oodle = Some(Arc::new(crate::oodle_mac::MacDmHostOodleProvider::new(
+            None,
+        )));
     }
     let _ = identifier;
     a
@@ -284,9 +288,7 @@ impl Rewriter for RustRewriter {
                 )
             })
             .unwrap_or(false);
-        let target_aspect = req
-            .target_aspect
-            .and_then(parse_widescreen_aspect);
+        let target_aspect = req.target_aspect.and_then(parse_widescreen_aspect);
         let opts = ibuilder_rewrite::Options {
             workers: req.jobs.max(1),
             game: tid,
@@ -717,12 +719,14 @@ fn application_lines(apps: &[hc_vfs::extract::Application], title: Option<u64>) 
                 a.title_id,
                 a.name.as_deref().unwrap_or("(no name)"),
                 ver(a.version),
-                a.update_version
-                    .map(ver)
-                    .unwrap_or_else(|| "none".into()),
+                a.update_version.map(ver).unwrap_or_else(|| "none".into()),
                 programs,
                 if built {
-                    if title.is_some() { "  <- built (--title)" } else { "  <- built (default)" }
+                    if title.is_some() {
+                        "  <- built (--title)"
+                    } else {
+                        "  <- built (default)"
+                    }
                 } else {
                     ""
                 }
@@ -768,8 +772,8 @@ pub fn list_titles(container: &Path, keys: Option<&Path>) -> std::result::Result
             std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".switch").join("prod.keys"))
         })
         .ok_or("no prod.keys: pass --keys")?;
-    let text = std::fs::read_to_string(&keys_path)
-        .map_err(|e| format!("{}: {e}", keys_path.display()))?;
+    let text =
+        std::fs::read_to_string(&keys_path).map_err(|e| format!("{}: {e}", keys_path.display()))?;
     let keys = hc_keys::Keys::parse(&text).map_err(|e| format!("{}: {e}", keys_path.display()))?;
     let quiet = Options::default();
     let c = Opened::open(container, &keys, &quiet)
@@ -781,11 +785,7 @@ pub fn list_titles(container: &Path, keys: Option<&Path>) -> std::result::Result
             container.display()
         ));
     }
-    let mut out = format!(
-        "{}: {} application(s)\n",
-        container.display(),
-        apps.len()
-    );
+    let mut out = format!("{}: {} application(s)\n", container.display(), apps.len());
     for l in application_lines(&apps, None) {
         out.push_str(&l);
         out.push('\n');
@@ -911,9 +911,8 @@ impl NspReader for RustNsp {
         // a container of several applications (a collection's SuperNSP): each one listed, the one built named (hc_vfs::extract::applications)
         log_applications(v, &path, &keys, title);
         if update.is_none() && extract::has_embedded_update_for(&path, &keys, title) {
-            v.log.line(&format!(
-                "nsp: SuperXCI update auto-detected inside {name}"
-            ));
+            v.log
+                .line(&format!("nsp: SuperXCI update auto-detected inside {name}"));
             update = Some(path.clone());
         }
         // 3. the read itself: the crate logs each step of its walk through `say`
@@ -1127,9 +1126,9 @@ fn stage_dlc(
             .filter(|a| a.application == title)
             .collect();
         if !mine.is_empty() {
-            let all_valid = mine
-                .iter()
-                .all(|a| a.romfs_error.is_none() && a.title_id > base && a.title_id - base <= dlc::MAX_INDEX);
+            let all_valid = mine.iter().all(|a| {
+                a.romfs_error.is_none() && a.title_id > base && a.title_id - base <= dlc::MAX_INDEX
+            });
             let name = container
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -1320,7 +1319,15 @@ mod dlc_tests {
         ibuilder_pipeline::chain::load_config(&mut ctx, Some(&path));
         let v = ctx.view();
         let say = |l: &str| log.line(l);
-        let r = stage_dlc(&v, keys, &docs.join("extract"), &docs.join("none.nsp"), g::TITLE, direct, &say);
+        let r = stage_dlc(
+            &v,
+            keys,
+            &docs.join("extract"),
+            &docs.join("none.nsp"),
+            g::TITLE,
+            direct,
+            &say,
+        );
         (r, log)
     }
 

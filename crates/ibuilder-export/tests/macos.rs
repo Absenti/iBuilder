@@ -231,7 +231,8 @@ fn p12_mode_signs_through_the_identity() {
     let app = out.join("Payload").join(APP);
     let seal_xml = fs::read_to_string(app.join("_CodeSignature/CodeResources")).unwrap();
     assert!(
-        seal_xml.contains("<key>symlink</key>") && seal_xml.contains("<string>HyperBuild.plist</string>"),
+        seal_xml.contains("<key>symlink</key>")
+            && seal_xml.contains("<string>HyperBuild.plist</string>"),
         "identity CodeResources must seal symlinks as symlink entries: {seal_xml}"
     );
     for rel in [

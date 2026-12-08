@@ -503,7 +503,9 @@ struct AirOutputCounts {
 
 /// Counts `.metallib` vs `.metal` fallback across every shader in the finished library (both freshly translated
 /// misses and CAS/cache hits), so `air_emitted + air_fallback == ok` even after a resumed or cached build.
-fn count_air_outputs<'a>(entries: impl IntoIterator<Item = &'a [(String, u64, u64)]>) -> AirOutputCounts {
+fn count_air_outputs<'a>(
+    entries: impl IntoIterator<Item = &'a [(String, u64, u64)]>,
+) -> AirOutputCounts {
     let mut c = AirOutputCounts::default();
     for files in entries {
         let mut has_core = false;
@@ -900,40 +902,37 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) {
             locs: &sh.locs,
         };
         let need_tables = sh.o.tables && sh.o.keys.is_none();
-        let direct_inputs: Option<(
-            std::borrow::Cow<'_, [u8]>,
-            std::borrow::Cow<'_, [u8]>,
-            std::borrow::Cow<'_, [u8]>,
-        )> = if sh.o.air_emit && !sh.mesh_vs_keys.contains(key) {
-            if let (Some(item), Some(code)) = (&mem_item, &mem_code) {
-                Some((
-                    std::borrow::Cow::Borrowed(item.spv.as_slice()),
-                    std::borrow::Cow::Borrowed(item.res_json.as_slice()),
-                    std::borrow::Cow::Borrowed(code.as_slice()),
-                ))
-            } else if let (Ok(spv_b), Ok(res_b)) = (
-                std::fs::read(&spv),
-                std::fs::read(b.dir.join(format!("{key}.res.json"))),
-            ) {
-                let code_b = std::fs::read(b.dir.join(format!("{key}.bin")))
-                    .or_else(|_| {
-                        job.get("code")
-                            .and_then(|v| v.as_str())
-                            .map(std::fs::read)
-                            .unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into()))
-                    })
-                    .unwrap_or_default();
-                Some((
-                    std::borrow::Cow::Owned(spv_b),
-                    std::borrow::Cow::Owned(res_b),
-                    std::borrow::Cow::Owned(code_b),
-                ))
+        let direct_inputs: Option<DirectInputs<'_>> =
+            if sh.o.air_emit && !sh.mesh_vs_keys.contains(key) {
+                if let (Some(item), Some(code)) = (&mem_item, &mem_code) {
+                    Some((
+                        std::borrow::Cow::Borrowed(item.spv.as_slice()),
+                        std::borrow::Cow::Borrowed(item.res_json.as_slice()),
+                        std::borrow::Cow::Borrowed(code.as_slice()),
+                    ))
+                } else if let (Ok(spv_b), Ok(res_b)) = (
+                    std::fs::read(&spv),
+                    std::fs::read(b.dir.join(format!("{key}.res.json"))),
+                ) {
+                    let code_b = std::fs::read(b.dir.join(format!("{key}.bin")))
+                        .or_else(|_| {
+                            job.get("code")
+                                .and_then(|v| v.as_str())
+                                .map(std::fs::read)
+                                .unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into()))
+                        })
+                        .unwrap_or_default();
+                    Some((
+                        std::borrow::Cow::Owned(spv_b),
+                        std::borrow::Cow::Owned(res_b),
+                        std::borrow::Cow::Owned(code_b),
+                    ))
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
         let direct_hit = if let Some((spv_b, res_b, code_b)) = &direct_inputs
             && let Some(plan) = sh.env.finisher.try_direct_air(
                 key,
@@ -1538,8 +1537,7 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         return Err(stopped_build(o, &store, &tmp));
     }
     let tables_wanted = o.tables && o.keys.is_none() && !is_partial;
-    let (stored, locs_map, hits) =
-        collect_cache_hits(&keys, looked, tables_wanted, &mesh_vs_keys);
+    let (stored, locs_map, hits) = collect_cache_hits(&keys, looked, tables_wanted, &mesh_vs_keys);
     progress.step("cache check", keys.len(), keys.len(), true);
     let hit_set: BTreeSet<&String> = hits.iter().collect();
     let misses: Vec<String> = keys
@@ -1738,7 +1736,7 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
     let mut entries: Vec<(&String, &Arc<Stored>)> = stored.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     let mut files: Vec<(String, Source)> = Vec::new();
-    let precomputed_origins = collect_precomputed_origins(&entries, &shared.digests);
+    let precomputed_origins = collect_precomputed_origins(&entries, shared.digests);
     let mut total_names = 0usize;
     for (_, st) in &entries {
         for (n, off, len) in &st.files {
@@ -2152,16 +2150,26 @@ fn air_ineligible_reason(
     None
 }
 
+/// The three inputs of the direct SPIR-V → AIR path, borrowed when they can be.
+type DirectInputs<'a> = (
+    std::borrow::Cow<'a, [u8]>,
+    std::borrow::Cow<'a, [u8]>,
+    std::borrow::Cow<'a, [u8]>,
+);
+
+/// What the cache gave: stored entries by key, their tables by key, and the keys still to build.
+type CacheHits = (
+    HashMap<String, Arc<Stored>>,
+    HashMap<String, BTreeSet<u32>>,
+    Vec<String>,
+);
+
 fn collect_cache_hits(
     keys: &[String],
     looked: Vec<Option<Stored>>,
     tables_wanted: bool,
     mesh_vs_keys: &HashSet<String>,
-) -> (
-    HashMap<String, Arc<Stored>>,
-    HashMap<String, BTreeSet<u32>>,
-    Vec<String>,
-) {
+) -> CacheHits {
     let mut stored: HashMap<String, Arc<Stored>> = HashMap::new();
     let mut locs_map: HashMap<String, BTreeSet<u32>> = HashMap::new();
     let mut hits: Vec<String> = Vec::new();
@@ -2170,7 +2178,11 @@ fn collect_cache_hits(
             if mesh_vs_keys.contains(k) {
                 let m_name = format!("{k}_b.metal");
                 let s_name = format!("{k}_b.meshsrc");
-                if !st.files.iter().any(|(n, _, _)| n == &m_name || n == &s_name) {
+                if !st
+                    .files
+                    .iter()
+                    .any(|(n, _, _)| n == &m_name || n == &s_name)
+                {
                     continue;
                 }
             }
@@ -2474,7 +2486,10 @@ fn try_emit_air_direct(
 /// A hull or domain shader's tessellation facts in the reflection (finish/tess.rs `to_j`): `Err` is the fallback reason when
 /// they are missing or the MSL path could not rewrite the shape either (`tess.unsupported`: its source is then SPIRV-Cross's
 /// own tessellation stage, which the engine cannot run)
-fn tess_refl<'a>(stage: &str, refl: Option<&'a Value>) -> Result<&'a serde_json::Map<String, Value>, String> {
+fn tess_refl<'a>(
+    stage: &str,
+    refl: Option<&'a Value>,
+) -> Result<&'a serde_json::Map<String, Value>, String> {
     let Some(t) = refl.and_then(|r| r.get("tess")).and_then(|v| v.as_object()) else {
         return Err(format!("{stage}:no_tess_refl"));
     };
@@ -2503,7 +2518,11 @@ fn tess_lower_for_air(stage: &str, spv: &[u8], refl: Option<&Value>) -> Result<V
         }
         Ok(low)
     } else {
-        let Some(md) = t.get("md").and_then(|v| v.as_u64()).and_then(|m| u32::try_from(m).ok()) else {
+        let Some(md) = t
+            .get("md")
+            .and_then(|v| v.as_u64())
+            .and_then(|m| u32::try_from(m).ok())
+        else {
             return Err("ds:md".into());
         };
         ibuilder_air::tess::lower_domain(spv, md)
@@ -2657,7 +2676,7 @@ fn try_emit_air_for_shader(
                     expected_argbuf0_slots,
                     argbuf0_layout.as_deref(),
                     outputs,
-                    side_fallbacks.as_deref_mut(),
+                    side_fallbacks,
                 );
             }
             Ok(())
@@ -2919,7 +2938,7 @@ fn try_emit_air_ps_side(
                     }
                 }
             }
-        } else if let Some(sf) = side_fallbacks.as_deref_mut() {
+        } else if let Some(sf) = side_fallbacks {
             sf.push(if !calls_ok {
                 "side_bf:bad_calls".into()
             } else {
@@ -3573,7 +3592,8 @@ mod order_tests {
     #[test]
     fn air_emits_c2_texture_arrays_at_the_reflection_slots() {
         use serde_json::json;
-        let cases: [(&str, &[u8], &str, &str, Option<i64>); 2] = [
+        type Case<'a> = (&'a str, &'a [u8], &'a str, &'a str, Option<i64>);
+        let cases: [Case; 2] = [
             (
                 "lm3c2a",
                 include_bytes!("../../ibuilder-air/tests/fixtures/c2_array/lm3_ps.spv"),
@@ -3982,7 +4002,7 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
         b.extend(ins(14, &[0, 1])); // OpMemoryModel Logical GLSL450
         b.extend(ins(15, &[4, 1, 0x6E69_616D, 0, 7])); // OpEntryPoint Fragment %1 "main" %7
         b.extend(ins(16, &[1, 7])); // OpExecutionMode %1 OriginUpperLeft
-        b.extend(ins(5, &[7, 0x305F_6D])); // OpName %7 "m_0"
+        b.extend(ins(5, &[7, 0x0030_5F6D])); // OpName %7 "m_0"
         b.extend(ins(71, &[7, 30, 0])); // Location 0
         b.extend(ins(19, &[2])); // void
         b.extend(ins(22, &[4, 32])); // float
@@ -4100,16 +4120,14 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
             .unwrap();
         let hit = store.lookup(digest).expect("cached entry must be found");
         let keys = vec!["fedcba9876543210".to_string()];
-        let (stored, _, hits) =
-            collect_cache_hits(&keys, vec![Some(hit)], true, &HashSet::new());
+        let (stored, _, hits) = collect_cache_hits(&keys, vec![Some(hit)], true, &HashSet::new());
         assert!(
             hits.is_empty() && stored.is_empty(),
             "metallib-only entry with tables=false must be treated as a cache miss when tables are wanted"
         );
         // When tables are not wanted (e.g. partial/single-key build), the entry still hits.
         let hit2 = store.lookup(digest).unwrap();
-        let (_, _, hits2) =
-            collect_cache_hits(&keys, vec![Some(hit2)], false, &HashSet::new());
+        let (_, _, hits2) = collect_cache_hits(&keys, vec![Some(hit2)], false, &HashSet::new());
         assert_eq!(hits2, keys);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4150,10 +4168,8 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
         //    must still locate the VS MSL source (not report "missing a library"), and
         //    collect_precomputed_origins must skip the entry so b-<chain>.img (which omits .meshsrc)
         //    never seeds an incomplete mesh_vs cache entry.
-        let dir = std::env::temp_dir().join(format!(
-            "ibuilder_mesh_vs_air_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ibuilder_mesh_vs_air_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store::open(&dir.join("cache"), "test-chain", &dir.join("stage")).unwrap();
         let meta = Meta {
@@ -4199,7 +4215,10 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
         stored_map.insert(gk.clone(), Arc::clone(&st_g));
         let mut pairs = BTreeSet::new();
         pairs.insert((vk.clone(), gk.clone()));
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
         let (_, stats) = build_mesh_libs(
             &stored_map,
             &pairs,
@@ -4209,7 +4228,8 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
             &|_| {},
         );
         assert_eq!(
-            stats.missing, 0,
+            stats.missing,
+            0,
             "mesh_one must read _b.meshsrc when _b.metal was replaced by _b.metallib; got: {}",
             stats.line()
         );

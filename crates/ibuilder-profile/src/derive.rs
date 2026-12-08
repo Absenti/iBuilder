@@ -686,7 +686,12 @@ fn main_build_id(exefs: &Path) -> Option<String> {
     std::fs::File::open(exefs.join("main"))
         .and_then(|mut f| f.read_exact(&mut head))
         .ok()?;
-    (&head[..4] == b"NSO0").then(|| head[0x40..0x50].iter().map(|b| format!("{b:02x}")).collect())
+    (&head[..4] == b"NSO0").then(|| {
+        head[0x40..0x50]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    })
 }
 
 /// The `main=<build ID>` values of a table's `build` rows (none for a table whose rows do not read, or name no main).
@@ -872,17 +877,33 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let tsv = dir.join("game.tsv");
 
-        std::fs::write(&tsv, "# Provisional game profile\n# heap check (this device): mem_alias 0x40000000\n").unwrap();
-        assert!(!has_device_derived(&dir), "provisional table is handled by provisional path");
+        std::fs::write(
+            &tsv,
+            "# Provisional game profile\n# heap check (this device): mem_alias 0x40000000\n",
+        )
+        .unwrap();
+        assert!(
+            !has_device_derived(&dir),
+            "provisional table is handled by provisional path"
+        );
 
         std::fs::write(&tsv, "# Game profile\nmem_alias\t0x10000000\n").unwrap();
-        assert!(!has_device_derived(&dir), "unedited orphan copy must not shadow registered table");
+        assert!(
+            !has_device_derived(&dir),
+            "unedited orphan copy must not shadow registered table"
+        );
 
         std::fs::write(&tsv, "# Game profile\nmem_alias\t0x40000000\n# heap check (this device): mem_alias 0x40000000\n").unwrap();
-        assert!(has_device_derived(&dir), "heap-check override must be preserved on rebuild");
+        assert!(
+            has_device_derived(&dir),
+            "heap-check override must be preserved on rebuild"
+        );
 
         std::fs::write(&tsv, "# Game profile\nmem_reserve\t0x200000000\n# first boot heap (this device): mem_reserve 0x200000000\n").unwrap();
-        assert!(has_device_derived(&dir), "first-boot-heap override must be preserved on rebuild");
+        assert!(
+            has_device_derived(&dir),
+            "first-boot-heap override must be preserved on rebuild"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

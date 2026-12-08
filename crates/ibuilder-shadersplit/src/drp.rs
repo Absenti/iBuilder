@@ -82,7 +82,10 @@ pub fn shader_members(src: &dyn Source) -> Res<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::new();
     let mut offset = HEADER_SIZE;
     for _ in 0..count {
-        if offset.checked_add(HEADER_SIZE).is_none_or(|e| e > data.len()) {
+        if offset
+            .checked_add(HEADER_SIZE)
+            .is_none_or(|e| e > data.len())
+        {
             return Err(value("truncated DRP entry"));
         }
         let name_bytes = &data[offset..offset + 0x40];

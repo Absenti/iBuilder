@@ -109,10 +109,7 @@ fn a_framework_loaded_by_the_oodle_decoder_is_recorded_even_when_its_open_fails(
     let session2 = InProcessOodleProvider
         .open(&fw, &flat, "main", &*log)
         .expect("second open of the same rebuilt framework must succeed");
-    assert_eq!(
-        (session2.decode_fn())(b"xyz", 3, false).unwrap(),
-        b"xyz"
-    );
+    assert_eq!((session2.decode_fn())(b"xyz", 3, false).unwrap(), b"xyz");
     drop(session2);
     assert_eq!(
         std::fs::metadata(&copy).unwrap().ino(),

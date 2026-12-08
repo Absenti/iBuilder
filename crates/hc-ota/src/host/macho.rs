@@ -394,8 +394,13 @@ mod tests {
         }
         assert_eq!(dag_bomb.len(), offsets[layers]);
         dag_bomb.extend_from_slice(&[2, 0, 0, 0]); // terminal leaf, no children
-        assert!(dag_bomb.len() <= 200, "compact bomb size: {}", dag_bomb.len());
-        let err = walk_trie(&dag_bomb).expect_err("acyclic DAG bomb must be rejected by push budget");
+        assert!(
+            dag_bomb.len() <= 200,
+            "compact bomb size: {}",
+            dag_bomb.len()
+        );
+        let err =
+            walk_trie(&dag_bomb).expect_err("acyclic DAG bomb must be rejected by push budget");
         assert!(err.contains("cyclique") || err.contains("grand"), "{err}");
     }
 

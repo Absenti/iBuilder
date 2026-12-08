@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const F32_16_9_A: u32 = 0x3FE3_8E39; // 1.7777778f
 const F32_16_9_B: u32 = 0x3FE3_8E38; // 1.7777777f
-const F32_9_16: u32 = 0x3F10_0000;   // 0.5625f
+const F32_9_16: u32 = 0x3F10_0000; // 0.5625f
 const F64_16_9: u64 = 0x3FFC_71C7_1C71_C71C; // 16.0 / 9.0
 const F64_9_16: u64 = 0x3FE2_0000_0000_0000; // 9.0 / 16.0
 
@@ -109,9 +109,7 @@ fn collect_candidate_refs(
         }
         if is_call(insn) {
             // Caller-saved X0..X18 and X30
-            for r in 0..=18 {
-                adrp_page[r] = None;
-            }
+            adrp_page[..=18].fill(None);
             adrp_page[30] = None;
             pc += 4;
             continue;
@@ -145,36 +143,35 @@ fn collect_candidate_refs(
             0xB940_0000 | 0xF940_0000 | 0xBD40_0000 | 0xFD40_0000
         ) {
             let rn = ((insn >> 5) & 0x1F) as usize;
-            if rn < 31 {
-                if let Some(page) = adrp_page[rn] {
-                    let scale = if (insn & 0x4000_0000) != 0 { 8 } else { 4 };
-                    let imm12 = ((insn >> 10) & 0xFFF) as u64;
-                    target = page.checked_add(imm12 * scale);
-                }
+            if rn < 31
+                && let Some(page) = adrp_page[rn]
+            {
+                let scale = if (insn & 0x4000_0000) != 0 { 8 } else { 4 };
+                let imm12 = ((insn >> 10) & 0xFFF) as u64;
+                target = page.checked_add(imm12 * scale);
             }
         } else if (insn & 0xFF80_0000) == 0x9100_0000 {
             let rn = ((insn >> 5) & 0x1F) as usize;
             let rd = (insn & 0x1F) as usize;
-            if rn < 31 {
-                if let Some(page) = adrp_page[rn] {
-                    let shift = ((insn >> 22) & 1) * 12;
-                    let imm12 = (((insn >> 10) & 0xFFF) as u64) << shift;
-                    if let Some(ea) = page.checked_add(imm12) {
-                        target = Some(ea);
-                        if rd < 31 {
-                            forwarded_add = Some((rd, ea));
-                        }
+            if rn < 31
+                && let Some(page) = adrp_page[rn]
+            {
+                let shift = ((insn >> 22) & 1) * 12;
+                let imm12 = (((insn >> 10) & 0xFFF) as u64) << shift;
+                if let Some(ea) = page.checked_add(imm12) {
+                    target = Some(ea);
+                    if rd < 31 {
+                        forwarded_add = Some((rd, ea));
                     }
                 }
             }
         }
 
-        if let Some(ea) = target {
-            if let Ok(ea_usize) = usize::try_from(ea) {
-                if candidates.contains(&ea_usize) {
-                    refs.entry(ea_usize).or_default().push(pc);
-                }
-            }
+        if let Some(ea) = target
+            && let Ok(ea_usize) = usize::try_from(ea)
+            && candidates.contains(&ea_usize)
+        {
+            refs.entry(ea_usize).or_default().push(pc);
         }
 
         if let Some((rd, ea)) = forwarded_add {
@@ -182,9 +179,9 @@ fn collect_candidate_refs(
         } else {
             let wmask = written_gp_mask(insn);
             if wmask != 0 {
-                for r in 0..31 {
+                for (r, page) in adrp_page.iter_mut().enumerate().take(31) {
                     if (wmask & (1u32 << r)) != 0 {
-                        adrp_page[r] = None;
+                        *page = None;
                     }
                 }
             }

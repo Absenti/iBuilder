@@ -1046,7 +1046,11 @@ mod tests {
         assert!(notes.is_empty(), "unexpected notes: {notes:?}");
 
         // corrupt gzip is rejected cleanly instead of ignored
-        fs::write(dir.join("pso_manifest.tsv.gz"), &gz_bytes[..gz_bytes.len().min(8)]).unwrap();
+        fs::write(
+            dir.join("pso_manifest.tsv.gz"),
+            &gz_bytes[..gz_bytes.len().min(8)],
+        )
+        .unwrap();
         assert!(validate_dir(&dir, "0100C07018CA6000", &known).is_err());
 
         let _ = fs::remove_dir_all(&dir);
@@ -1064,12 +1068,21 @@ mod tests {
                 continue;
             }
             let id = entry.file_name().to_string_lossy().into_owned();
-            assert!(is_title_id(&id), "invalid title ID dir in app/game-tables: {id}");
+            assert!(
+                is_title_id(&id),
+                "invalid title ID dir in app/game-tables: {id}"
+            );
             let notes = validate_dir(&path, &id, &known)
                 .unwrap_or_else(|e| panic!("app/game-tables/{id} failed schema validation: {e}"));
-            assert!(notes.is_empty(), "app/game-tables/{id} has unexpected notes: {notes:?}");
+            assert!(
+                notes.is_empty(),
+                "app/game-tables/{id} has unexpected notes: {notes:?}"
+            );
             checked += 1;
         }
-        assert!(checked >= 19, "expected at least 19 game-table override dirs, checked {checked}");
+        assert!(
+            checked >= 19,
+            "expected at least 19 game-table override dirs, checked {checked}"
+        );
     }
 }

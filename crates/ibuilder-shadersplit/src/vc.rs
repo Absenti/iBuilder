@@ -269,7 +269,13 @@ fn run(cx: &Ctx<'_>, job: &VcJob) -> Res<FileResult> {
         .loc
         .open()
         .map_err(|e| Failure::Red(format!("OSError: {e}")))?;
-    let found = shaders(&src, job.start, job.end, &format!("/{}", job.file.rel), cx.oodle)?;
+    let found = shaders(
+        &src,
+        job.start,
+        job.end,
+        &format!("/{}", job.file.rel),
+        cx.oodle,
+    )?;
     let mut r = finish(cx, &job.file.rel, found, std::iter::empty(), Trees::new())?;
     r.pairs.clear(); // `return rel, uniq_keys(found), set(), trees`: no variation pairs
     Ok(r)

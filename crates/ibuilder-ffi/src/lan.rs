@@ -51,7 +51,9 @@ impl CancelBridge {
                 handle = Some(std::thread::spawn(move || {
                     while !st.load(Ordering::Relaxed) {
                         // SAFETY: `cancel` stays valid until `drop` has joined this thread.
-                        if unsafe { AtomicI32::from_ptr(addr as *mut i32) }.load(Ordering::Relaxed) != 0 {
+                        if unsafe { AtomicI32::from_ptr(addr as *mut i32) }.load(Ordering::Relaxed)
+                            != 0
+                        {
                             f.store(true, Ordering::Relaxed);
                             break;
                         }
@@ -187,7 +189,14 @@ pub unsafe extern "C" fn ibuilder_lan_download(
 ) -> c_int {
     // SAFETY: same contract as ibuilder_lan_download_cancellable with NULL cancel.
     unsafe {
-        ibuilder_lan_download_cancellable(addr, title_id, dest_dir, std::ptr::null_mut(), out_path, cap)
+        ibuilder_lan_download_cancellable(
+            addr,
+            title_id,
+            dest_dir,
+            std::ptr::null_mut(),
+            out_path,
+            cap,
+        )
     }
 }
 

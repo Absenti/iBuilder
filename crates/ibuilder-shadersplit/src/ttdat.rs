@@ -188,7 +188,12 @@ pub fn entries(path: &str, src: &dyn Source) -> Result<Option<Vec<Entry>>, Strin
     let hashes_size = hash_size * count;
     range(32, strings, length, "CC4 name strings")?;
     range(names_at, 12 * names + 8, length, "CC4 name records")?;
-    range(files_at, 16 * count + hashes_size, length, "CC4 files and hashes")?;
+    range(
+        files_at,
+        16 * count + hashes_size,
+        length,
+        "CC4 files and hashes",
+    )?;
     let data = src
         .read(offset, length as usize)
         .map_err(|e| format!("OSError: {e}"))?;
@@ -333,7 +338,11 @@ fn inflate_rfpk(data: &[u8], size: usize, name: &str) -> Res<Vec<u8>> {
             if pos + 3 > data.len() {
                 return Err(value(format!("{name}: truncated RFPK command")));
             }
-            let (hi, lo, extra) = (data[pos] as usize, data[pos + 1] as usize, data[pos + 2] as usize);
+            let (hi, lo, extra) = (
+                data[pos] as usize,
+                data[pos + 1] as usize,
+                data[pos + 2] as usize,
+            );
             literal = ((op >> 3) & 3) as usize;
             match_len = (((op & 7) as usize) << 7) + extra + 5;
             distance = (hi << 8) + lo + 1;
@@ -368,7 +377,9 @@ fn inflate_rfpk(data: &[u8], size: usize, name: &str) -> Res<Vec<u8>> {
         }
     }
     if out.len() != size {
-        return Err(value(format!("{name}: RFPK output disagrees with chunk length")));
+        return Err(value(format!(
+            "{name}: RFPK output disagrees with chunk length"
+        )));
     }
     Ok(out)
 }
@@ -459,7 +470,10 @@ pub fn programs(data: &[u8], label: &str) -> Res<Vec<Shader>> {
 /// skipped, and a control section that is cut short or has no unique code area is passed over instead of failing (stray control magic in assets that are no shaders); every headerless
 /// compute neighbour then needs an EXIT
 pub fn programs_strict(data: &[u8], label: &str, strict: bool) -> Res<Vec<Shader>> {
-    if !strict && !crate::bytes::contains(data, &crate::ctl::GLSLC_MAGIC) && !crate::bytes::contains(data, &CTL_MAGIC) {
+    if !strict
+        && !crate::bytes::contains(data, &crate::ctl::GLSLC_MAGIC)
+        && !crate::bytes::contains(data, &CTL_MAGIC)
+    {
         return Ok(vec![]);
     }
     let mut glslc_ranges: Vec<(usize, usize)> = Vec::new();

@@ -114,8 +114,7 @@ pub fn bundle_payload(d: &[u8]) -> Option<&[u8]> {
     }
     let head = sl(d, 0, d.len().min(256));
     let start = find(head, b"UnityFS\0", 1)?;
-    let (fmt, size, csz, usz, flags, p) =
-        bundle_header(sl(d, start, start.saturating_add(128)))?;
+    let (fmt, size, csz, usz, flags, p) = bundle_header(sl(d, start, start.saturating_add(128)))?;
     if !(6..=8).contains(&fmt) || size <= p as i64 {
         return None;
     }
@@ -185,7 +184,9 @@ pub fn bundle_files(d: &[u8]) -> Res<Vec<(String, Vec<u8>)>> {
         .into_iter()
         .map(|(off, sz, name)| {
             let a = (off.max(0) as usize).min(out.len());
-            let b = (off.saturating_add(sz).max(0) as usize).min(out.len()).max(a);
+            let b = (off.saturating_add(sz).max(0) as usize)
+                .min(out.len())
+                .max(a);
             (name, out[a..b].to_vec())
         })
         .collect())
@@ -1402,29 +1403,33 @@ mod tests {
 
     #[test]
     fn bundle_payload_accepts_prefixed_with_padding_and_rejects_bad() {
-        assert_eq!(bundle_payload(b"UnityFS\0rest"), Some(&b"UnityFS\0rest"[..]));
+        assert_eq!(
+            bundle_payload(b"UnityFS\0rest"),
+            Some(&b"UnityFS\0rest"[..])
+        );
 
-        let make_prefixed = |prefix_len: usize, fmt: u32, size_override: Option<i64>, pad: &[u8]| {
-            let mut inner = Vec::new();
-            inner.extend_from_slice(b"UnityFS\0");
-            inner.extend_from_slice(&fmt.to_be_bytes());
-            inner.extend_from_slice(b"5.x.x\0");
-            inner.extend_from_slice(b"2022.3.0f1\0");
-            let hdr_end = ((inner.len() + 20) + 15) & !15;
-            let body_len = 32usize;
-            let total_size = size_override.unwrap_or((hdr_end + body_len) as i64);
-            inner.extend_from_slice(&total_size.to_be_bytes());
-            inner.extend_from_slice(&16u32.to_be_bytes()); // csz
-            inner.extend_from_slice(&24u32.to_be_bytes()); // usz
-            inner.extend_from_slice(&2u32.to_be_bytes()); // flags (lz4)
-            inner.resize(hdr_end + body_len, 0xAA);
-            let mut full = vec![0x11u8; prefix_len];
-            let start = full.len();
-            full.extend_from_slice(&inner);
-            let end = full.len();
-            full.extend_from_slice(pad);
-            (full, start, end)
-        };
+        let make_prefixed =
+            |prefix_len: usize, fmt: u32, size_override: Option<i64>, pad: &[u8]| {
+                let mut inner = Vec::new();
+                inner.extend_from_slice(b"UnityFS\0");
+                inner.extend_from_slice(&fmt.to_be_bytes());
+                inner.extend_from_slice(b"5.x.x\0");
+                inner.extend_from_slice(b"2022.3.0f1\0");
+                let hdr_end = ((inner.len() + 20) + 15) & !15;
+                let body_len = 32usize;
+                let total_size = size_override.unwrap_or((hdr_end + body_len) as i64);
+                inner.extend_from_slice(&total_size.to_be_bytes());
+                inner.extend_from_slice(&16u32.to_be_bytes()); // csz
+                inner.extend_from_slice(&24u32.to_be_bytes()); // usz
+                inner.extend_from_slice(&2u32.to_be_bytes()); // flags (lz4)
+                inner.resize(hdr_end + body_len, 0xAA);
+                let mut full = vec![0x11u8; prefix_len];
+                let start = full.len();
+                full.extend_from_slice(&inner);
+                let end = full.len();
+                full.extend_from_slice(pad);
+                (full, start, end)
+            };
 
         let (ok, s, e) = make_prefixed(64, 7, None, &[0, 0]);
         assert_eq!(bundle_payload(&ok), Some(&ok[s..e]));
@@ -1447,13 +1452,22 @@ mod tests {
         // cap check were absent, because `lz4_flex::block::decompress_into` succeeds into an oversized buffer.
         let valid_lz4 = lz4_flex::block::compress(&[0x42u8; 16]);
         let err_lz4 = lz4(&valid_lz4, too_big).unwrap_err().to_string();
-        assert!(err_lz4.contains(&want), "expected cap error, got: {err_lz4}");
+        assert!(
+            err_lz4.contains(&want),
+            "expected cap error, got: {err_lz4}"
+        );
         let err_raw = decomp(&[0u8; 16], too_big, 0).unwrap_err().to_string();
-        assert!(err_raw.contains(&want), "expected cap error, got: {err_raw}");
+        assert!(
+            err_raw.contains(&want),
+            "expected cap error, got: {err_raw}"
+        );
         let err_lzma = decomp(&[0x5d, 0, 0, 0x10, 0, 0], too_big, 1)
             .unwrap_err()
             .to_string();
-        assert!(err_lzma.contains(&want), "expected cap error, got: {err_lzma}");
+        assert!(
+            err_lzma.contains(&want),
+            "expected cap error, got: {err_lzma}"
+        );
         let err_k2 = decomp(&valid_lz4, too_big, 2).unwrap_err().to_string();
         assert!(err_k2.contains(&want), "expected cap error, got: {err_k2}");
         let err_k3 = decomp(&valid_lz4, too_big, 3).unwrap_err().to_string();

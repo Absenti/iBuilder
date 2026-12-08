@@ -55,11 +55,7 @@ pub type ShaderSection = (String, Vec<u8>, Vec<u8>);
 
 /// Read shader libraries through the TAFS index and its version 22 resource collections.
 /// Returns `Ok(None)` for files outside this format and `Ok(Some(vec![]))` for continuation parts.
-pub fn shader_sections(
-    cx: &Ctx<'_>,
-    f: &FileRef,
-    label: &str,
-) -> Res<Option<Vec<ShaderSection>>> {
+pub fn shader_sections(cx: &Ctx<'_>, f: &FileRef, label: &str) -> Res<Option<Vec<ShaderSection>>> {
     let Some((stem, current_part, suffix)) = split_tiger_part(&f.rel) else {
         return Ok(None);
     };
@@ -177,7 +173,8 @@ fn library_locations(
                         || shader_part >= files.len()
                         || shader_offset > sizes[shader_part]
                         || stored == 0
-                        || (stored as u64) > (MAX_LIBRARY as u64).min(sizes[shader_part] - shader_offset)
+                        || (stored as u64)
+                            > (MAX_LIBRARY as u64).min(sizes[shader_part] - shader_offset)
                     {
                         red!(
                             "{label}: invalid Tiger shader library {:#x} at {location:#x} ({stored:#x} bytes)",
@@ -230,8 +227,9 @@ pub fn cdrm(data: &[u8], label: &str) -> Res<Vec<u8>> {
         }
         let slice = &data[at..at + stored];
         let block: Vec<u8> = if kind == 2 {
-            let dec = crate::zlibx::decompress(slice, Some(size + 1))
-                .map_err(|e| Failure::Red(format!("{label}: invalid CDRM zlib block {index}: {e}")))?;
+            let dec = crate::zlibx::decompress(slice, Some(size + 1)).map_err(|e| {
+                Failure::Red(format!("{label}: invalid CDRM zlib block {index}: {e}"))
+            })?;
             if !dec.eof || dec.used != slice.len() {
                 red!("{label}: incomplete or overlong CDRM zlib block {index}");
             }

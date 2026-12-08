@@ -168,10 +168,7 @@ fn run_stage1(container: &Path, keys: &Path, out: &Path, want_romfs: u64) {
 #[test]
 #[ignore = "heavy: needs the real .nsp fixture and a prod.keys (IBUILDER_NSP / IBUILDER_PROD_KEYS), ~2.5 GB written"]
 fn grizzy_nsp_stage1() {
-    let (Some(nsp), Some(keys)) = (
-        fixture("IBUILDER_NSP"),
-        fixture("IBUILDER_PROD_KEYS"),
-    ) else {
+    let (Some(nsp), Some(keys)) = (fixture("IBUILDER_NSP"), fixture("IBUILDER_PROD_KEYS")) else {
         ibuilder_testkit::skip("set IBUILDER_NSP (a .nsp) and IBUILDER_PROD_KEYS (a prod.keys)");
         return;
     };
@@ -182,10 +179,7 @@ fn grizzy_nsp_stage1() {
 #[test]
 #[ignore = "heavy: needs the real .xci fixture and a prod.keys (IBUILDER_XCI / IBUILDER_PROD_KEYS), ~7.2 GB written"]
 fn mk8d_xci_stage1() {
-    let (Some(xci), Some(keys)) = (
-        fixture("IBUILDER_XCI"),
-        fixture("IBUILDER_PROD_KEYS"),
-    ) else {
+    let (Some(xci), Some(keys)) = (fixture("IBUILDER_XCI"), fixture("IBUILDER_PROD_KEYS")) else {
         ibuilder_testkit::skip("set IBUILDER_XCI (a .xci) and IBUILDER_PROD_KEYS (a prod.keys)");
         return;
     };
@@ -197,10 +191,7 @@ fn mk8d_xci_stage1() {
 #[test]
 #[ignore = "heavy: needs the real .nsp fixture (IBUILDER_NSP); ~2.5 GB written"]
 fn grizzy_nsp_through_the_chain() {
-    let (Some(nsp), Some(keys)) = (
-        fixture("IBUILDER_NSP"),
-        fixture("IBUILDER_PROD_KEYS"),
-    ) else {
+    let (Some(nsp), Some(keys)) = (fixture("IBUILDER_NSP"), fixture("IBUILDER_PROD_KEYS")) else {
         ibuilder_testkit::skip("set IBUILDER_NSP and IBUILDER_PROD_KEYS");
         return;
     };
@@ -355,16 +346,32 @@ fn a_collection_builds_the_title_asked_with_its_own_update() {
         if let Some(t) = title {
             ctx.cfg.set("nsp_title", format!("{t:016X}"));
         }
-        let r = NspStage.run(&mut ctx).expect("stage 1 reads the collection");
+        let r = NspStage
+            .run(&mut ctx)
+            .expect("stage 1 reads the collection");
         assert!(matches!(r, StageOutcome::Done), "{r:?}");
         let text = log.text();
         assert!(
-            log.any(|l| l.starts_with(&format!("nsp: title {:016X}, version {}.0.0", set.app, set.update_version >> 16))),
+            log.any(|l| l.starts_with(&format!(
+                "nsp: title {:016X}, version {}.0.0",
+                set.app,
+                set.update_version >> 16
+            ))),
             "{text}"
         );
-        assert!(log.any(|l| l.contains("SuperXCI update auto-detected")), "{text}");
-        assert!(log.any(|l| l == "nsp: 2 applications in this container" || l.starts_with("nsp: 2 applications in this container (")), "{text}");
-        assert_eq!(std::fs::read(out.join("control.nacp")).unwrap(), g::nacp_named(&set.name));
+        assert!(
+            log.any(|l| l.contains("SuperXCI update auto-detected")),
+            "{text}"
+        );
+        assert!(
+            log.any(|l| l == "nsp: 2 applications in this container"
+                || l.starts_with("nsp: 2 applications in this container (")),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read(out.join("control.nacp")).unwrap(),
+            g::nacp_named(&set.name)
+        );
         assert_eq!(
             std::fs::read(out.join("ExeFS/main")).unwrap(),
             format!("MAIN-{}", set.name).into_bytes(),
@@ -372,7 +379,12 @@ fn a_collection_builds_the_title_asked_with_its_own_update() {
         );
         let img = std::fs::read(out.join("RomFS.img")).unwrap();
         assert_eq!(&img[..8], b"DMROMFS1");
-        assert_eq!(&img[32..32 + set.image.len()], &set.image[..], "{:016X}", set.app);
+        assert_eq!(
+            &img[32..32 + set.image.len()],
+            &set.image[..],
+            "{:016X}",
+            set.app
+        );
     }
     // a title the container does not hold is refused by name
     let out = dir.join("out-unknown");
@@ -382,5 +394,8 @@ fn a_collection_builds_the_title_asked_with_its_own_update() {
         Err(PipelineError::Failed(m)) => m,
         r => panic!("{r:?}"),
     };
-    assert!(msg.contains("01000000000C0000") && msg.contains("01000000000A0000"), "{msg}");
+    assert!(
+        msg.contains("01000000000C0000") && msg.contains("01000000000A0000"),
+        "{msg}"
+    );
 }

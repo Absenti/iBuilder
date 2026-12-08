@@ -10,6 +10,25 @@ pub struct CodesignP12 {
     keychain: PathBuf,
     identity: String,
     entitlements: Option<PathBuf>,
+    /// the user keychain search list before the import, put back on drop
+    search_list: Vec<String>,
+}
+
+/// The user keychain search list (`security list-keychains -d user`), one path per entry.
+fn search_list() -> Vec<String> {
+    run(Command::new("security").args(["list-keychains", "-d", "user"]))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().trim_matches('"').to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn set_search_list(list: &[String]) {
+    let _ = Command::new("security")
+        .args(["list-keychains", "-d", "user", "-s"])
+        .args(list)
+        .output();
 }
 
 fn run(cmd: &mut Command) -> Result<String, String> {
@@ -62,8 +81,15 @@ impl CodesignP12 {
             "pw",
             &kc,
         ]));
+        // `codesign --keychain` alone does not find the identity on a fresh CI runner ("no identity found"): the keychain
+        // must also be in the user search list. The previous list is put back when the signer is dropped.
+        let previous = search_list();
+        let mut with_kc = vec![kc.clone()];
+        with_kc.extend(previous.iter().filter(|p| **p != kc).cloned());
+        set_search_list(&with_kc);
         let listing =
-            run(Command::new("security").args(["find-identity", "-p", "codesigning", &kc]))?;
+            run(Command::new("security").args(["find-identity", "-p", "codesigning", &kc]))
+                .inspect_err(|_| set_search_list(&previous))?;
         let hash = listing
             .lines()
             .find_map(|l| {
@@ -71,12 +97,16 @@ impl CodesignP12 {
                     .nth(1)
                     .filter(|h| h.len() == 40 && h.chars().all(|c| c.is_ascii_hexdigit()))
             })
-            .ok_or_else(|| format!("no signing identity in the .p12: {listing}"))?
+            .ok_or_else(|| {
+                set_search_list(&previous);
+                format!("no signing identity in the .p12: {listing}")
+            })?
             .to_string();
         Ok(CodesignP12 {
             keychain,
             identity: hash,
             entitlements,
+            search_list: previous,
         })
     }
 }
@@ -84,6 +114,7 @@ impl CodesignP12 {
 impl Drop for CodesignP12 {
     /// The throwaway keychain (and the certificate in it) goes with the signer.
     fn drop(&mut self) {
+        set_search_list(&self.search_list);
         let _ = Command::new("security")
             .arg("delete-keychain")
             .arg(&self.keychain)

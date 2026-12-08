@@ -58,7 +58,11 @@ fn sample_game_source(root: &std::path::Path) -> PeerGameSource {
     }
 }
 
-fn spawn_server(src: &PeerGameSource, code: &str, max_attempts: usize) -> hc_forge_lan::PeerServerHandle {
+fn spawn_server(
+    src: &PeerGameSource,
+    code: &str,
+    max_attempts: usize,
+) -> hc_forge_lan::PeerServerHandle {
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let opts = PeerServerOptions {
         max_failed_attempts: max_attempts,
@@ -193,7 +197,10 @@ where
     (addr, handle)
 }
 
-fn forward_one_record(src: &mut TcpStream, dst: &mut TcpStream) -> Option<([u8; RECORD_HEADER_LEN], Vec<u8>)> {
+fn forward_one_record(
+    src: &mut TcpStream,
+    dst: &mut TcpStream,
+) -> Option<([u8; RECORD_HEADER_LEN], Vec<u8>)> {
     let (hdr, _, _, _, payload) = read_raw_record(src, 2 * 1024 * 1024).ok()?;
     dst.write_all(&hdr).ok()?;
     dst.write_all(&payload).ok()?;
@@ -233,8 +240,7 @@ fn replay_attack_is_rejected() {
         assert_eq!(n, 0, "server must close connection on replayed AEAD record");
     });
 
-    let mut client =
-        PeerClient::connect(proxy_addr, code, PeerClientOptions::default()).unwrap();
+    let mut client = PeerClient::connect(proxy_addr, code, PeerClientOptions::default()).unwrap();
     let (tid, items) = client.list_artifacts().unwrap();
     assert_eq!(tid, "0100CAFE00001000");
     assert_eq!(items.len(), 5);
@@ -244,7 +250,10 @@ fn replay_attack_is_rejected() {
         .list_artifacts()
         .expect_err("replayed frame must break the session");
     assert!(
-        matches!(err, Error::Closed | Error::AuthenticationFailed(_) | Error::Io(_)),
+        matches!(
+            err,
+            Error::Closed | Error::AuthenticationFailed(_) | Error::Io(_)
+        ),
         "unexpected error: {err:?}"
     );
 
@@ -384,7 +393,9 @@ fn guesses_in_flight_count_against_the_lockout() {
     let dir = TempDir::new("ibfl2-in-flight");
     let src = sample_game_source(&dir.path().join("iphone"));
     let srv = spawn_server(&src, "123456", 2);
-    let held: Vec<TcpStream> = (0..2).map(|_| send_client_hello(srv.local_addr())).collect();
+    let held: Vec<TcpStream> = (0..2)
+        .map(|_| send_client_hello(srv.local_addr()))
+        .collect();
     thread::sleep(Duration::from_millis(100));
     let third = PeerClient::connect(srv.local_addr(), "123456", PeerClientOptions::default())
         .expect_err("no third guess while two are in flight");
@@ -467,7 +478,9 @@ fn a_peer_sending_more_than_the_listed_size_is_stopped_and_leaves_no_part() {
     });
     let mut client = PeerClient::connect(addr, "246810", PeerClientOptions::default()).unwrap();
     let dest = dir.path().join("ipad");
-    let err = client.receive_all(&dest).expect_err("oversized file must be refused");
+    let err = client
+        .receive_all(&dest)
+        .expect_err("oversized file must be refused");
     assert!(err.to_string().contains("more than the 10 bytes"), "{err}");
     drop(client);
     peer.join().unwrap();
@@ -485,7 +498,12 @@ fn a_transfer_cut_midway_leaves_no_part() {
     });
     let mut client = PeerClient::connect(addr, "135790", PeerClientOptions::default()).unwrap();
     let dest = dir.path().join("ipad");
-    client.receive_all(&dest).expect_err("a cut connection must fail");
+    client
+        .receive_all(&dest)
+        .expect_err("a cut connection must fail");
     peer.join().unwrap();
-    assert!(!dest.join("saves/.save.bin.part").exists(), ".part left behind");
+    assert!(
+        !dest.join("saves/.save.bin.part").exists(),
+        ".part left behind"
+    );
 }

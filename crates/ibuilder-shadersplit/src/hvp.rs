@@ -23,18 +23,24 @@ pub fn hvp_shaders(src: &dyn Source, label: &str) -> Res<Vec<Shader>> {
     }
     let count = u32le(&hdr, 8)? as u64;
     let name_size = u32le(&hdr, 16)? as u64;
-    let Some(index_end) = (HEADER_SIZE as u64)
-        .checked_add(name_size)
-        .and_then(|n| count.checked_mul(ENTRY_SIZE as u64).and_then(|m| n.checked_add(m)))
-    else {
+    let Some(index_end) = (HEADER_SIZE as u64).checked_add(name_size).and_then(|n| {
+        count
+            .checked_mul(ENTRY_SIZE as u64)
+            .and_then(|m| n.checked_add(m))
+    }) else {
         red!("{label}: HVP index runs past the archive");
     };
     if index_end > end {
         red!("{label}: HVP index runs past the archive");
     }
-    let names = src.read(HEADER_SIZE as u64, name_size as usize).map_err(ioerr)?;
+    let names = src
+        .read(HEADER_SIZE as u64, name_size as usize)
+        .map_err(ioerr)?;
     let index = src
-        .read(HEADER_SIZE as u64 + name_size, (count as usize) * ENTRY_SIZE)
+        .read(
+            HEADER_SIZE as u64 + name_size,
+            (count as usize) * ENTRY_SIZE,
+        )
         .map_err(ioerr)?;
 
     let mut found = Vec::new();
@@ -47,7 +53,10 @@ pub fn hvp_shaders(src: &dyn Source, label: &str) -> Res<Vec<Shader>> {
         let name_at = u32le(row, 16)? as usize;
         let offset = u32le(row, 20)? as u64;
         let stored = u32le(row, 24)? as u64;
-        let Some(rel_end) = names.get(name_at..).and_then(|s| s.iter().position(|&b| b == 0)) else {
+        let Some(rel_end) = names
+            .get(name_at..)
+            .and_then(|s| s.iter().position(|&b| b == 0))
+        else {
             red!("{label}: invalid HVP name offset {name_at:#x}");
         };
         let name = &names[name_at..name_at + rel_end];
@@ -57,7 +66,12 @@ pub fn hvp_shaders(src: &dyn Source, label: &str) -> Res<Vec<Shader>> {
         let name_str = std::str::from_utf8(name)
             .map_err(|e| Failure::Red(format!("UnicodeDecodeError: {e}")))?;
         let where_str = format!("{label}#HVP@{offset:#x}/{name_str}");
-        if !(index_end <= offset && 0 < stored && stored <= end - offset && 0 < size && size < (1 << 28)) {
+        if !(index_end <= offset
+            && 0 < stored
+            && stored <= end - offset
+            && 0 < size
+            && size < (1 << 28))
+        {
             red!("{where_str}: invalid HVP effect size or location");
         }
         let mut body = src.read(offset, stored as usize).map_err(ioerr)?;
@@ -65,7 +79,9 @@ pub fn hvp_shaders(src: &dyn Source, label: &str) -> Res<Vec<Shader>> {
             let mut decoded = vec![0u8; size];
             let (rc, written) = crate::forge::lzo1x_decompress_safe(&body, &mut decoded);
             if rc != 0 || written != size {
-                red!("ValueError: LZO1X decompression failed ({rc}, got {written} of {size} bytes)");
+                red!(
+                    "ValueError: LZO1X decompression failed ({rc}, got {written} of {size} bytes)"
+                );
             }
             body = decoded;
         }

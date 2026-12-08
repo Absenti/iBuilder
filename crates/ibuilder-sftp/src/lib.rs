@@ -435,10 +435,17 @@ pub fn test(login: &Login<'_>, folder: &str) -> Result<(usize, String)> {
 pub fn list_dirs(login: &Login<'_>, folder: &str) -> Result<(Vec<String>, String)> {
     runtime()?.block_on(async {
         let (h, sftp) = session(login).await?;
-        let root = tokio::time::timeout(STEP_TIMEOUT, sftp.canonicalize(if folder.trim().is_empty() { "." } else { folder.trim() }))
-            .await
-            .map_err(|_| Error::Timeout("dossier"))?
-            .map_err(sftp_err)?;
+        let root = tokio::time::timeout(
+            STEP_TIMEOUT,
+            sftp.canonicalize(if folder.trim().is_empty() {
+                "."
+            } else {
+                folder.trim()
+            }),
+        )
+        .await
+        .map_err(|_| Error::Timeout("dossier"))?
+        .map_err(sftp_err)?;
         let top = tokio::time::timeout(STEP_TIMEOUT, sftp.read_dir(root.as_str()))
             .await
             .map_err(|_| Error::Timeout("liste"))?
@@ -463,7 +470,9 @@ pub fn list_dirs(login: &Login<'_>, folder: &str) -> Result<(Vec<String>, String
         }
         dirs.sort();
         let _ = sftp.close().await;
-        let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+        let _ = h
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await;
         Ok((dirs, root))
     })
 }

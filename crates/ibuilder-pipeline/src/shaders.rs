@@ -585,10 +585,7 @@ pub fn shaders_will_build(ctx: &Ctx) -> bool {
     let have = list_names(&pack)
         .iter()
         .any(|n| *n == format!("b-{chain}.img") || *n == format!("b-{chain}"));
-    if !stale
-        && have
-        && map_has_rows(&pack.join("shader_map.tsv"))
-        && partial_pack(&pack).is_none()
+    if !stale && have && map_has_rows(&pack.join("shader_map.tsv")) && partial_pack(&pack).is_none()
     {
         return false;
     }
@@ -1474,7 +1471,9 @@ fn build_shaders_with_mode(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Optio
                     let provider = ctx.adapters.oodle.clone().unwrap();
                     ctx.log("stage 3 shaders: Oodle-compressed shaders detected — opening game's own Oodle decoder");
                     let modules_csv = ctx.cfg.modules().join(" ");
-                    let session_res: Result<Box<dyn crate::adapters::OodleSession>> = if provider.needs_framework() {
+                    let session_res: Result<Box<dyn crate::adapters::OodleSession>> = if provider
+                        .needs_framework()
+                    {
                         // G-5.1: assemble and sign without stamping gameapp.framework yet — stage 3 has not finished
                         match crate::assemble::do_assemble_unstamped(ctx) {
                             Ok((fw, flat)) => {
@@ -1485,7 +1484,9 @@ fn build_shaders_with_mode(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Optio
                                     &ctx.docs,
                                     3,
                                     5,
-                                    &format!("shaders: reading the game's shaders through its Oodle decoder ({tid})"),
+                                    &format!(
+                                        "shaders: reading the game's shaders through its Oodle decoder ({tid})"
+                                    ),
                                     Some(&*ctx.log),
                                 );
                                 if ctx.export_only {
@@ -1507,7 +1508,8 @@ fn build_shaders_with_mode(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Optio
                     };
                     match session_res {
                         Ok(session) => {
-                            let res = backend.split(&make_req(Some(session.decode_fn())), &split_log);
+                            let res =
+                                backend.split(&make_req(Some(session.decode_fn())), &split_log);
                             drop(session);
                             res
                         }
@@ -1865,7 +1867,9 @@ fn build_shaders_with_mode(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Optio
             txt.push_str(&format!("air_emit_fp\t{fp}\n"));
         }
         if let Some((emitted, fallback, top)) = &air_summary {
-            txt.push_str(&format!("air_emitted\t{emitted}\nair_fallback\t{fallback}\n"));
+            txt.push_str(&format!(
+                "air_emitted\t{emitted}\nair_fallback\t{fallback}\n"
+            ));
             if let Some(t) = top {
                 txt.push_str(&format!("air_fallback_top\t{t}\n"));
             }
@@ -1883,8 +1887,13 @@ fn build_shaders_with_mode(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Optio
             // every reason a shader stayed `.metal` (the build's `air_fallback.tsv`): what the app's AIR report sends. A build that
             // translated nothing (all from the cache) counted nothing: the previous pack's file still says it
             let fresh = out.join(AIR_FALLBACK_TSV);
-            let counted_nothing = read_text(&fresh).is_ok_and(|t| t.contains("\n# translated\t0\n"));
-            let from = if counted_nothing && is_file(&pack.join(AIR_FALLBACK_TSV)) { pack.join(AIR_FALLBACK_TSV) } else { fresh };
+            let counted_nothing =
+                read_text(&fresh).is_ok_and(|t| t.contains("\n# translated\t0\n"));
+            let from = if counted_nothing && is_file(&pack.join(AIR_FALLBACK_TSV)) {
+                pack.join(AIR_FALLBACK_TSV)
+            } else {
+                fresh
+            };
             if is_file(&from) {
                 let _ = fs::copy(&from, tmp.join(AIR_FALLBACK_TSV));
             }
@@ -1923,7 +1932,10 @@ fn build_shaders_with_mode(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Optio
             if chain_cache_bytes > 0 {
                 ctx.log(&format!("shader cache: {} removed after the build ({} freed, many small files): shader_cache_keep=1 keeps it", dir.display(), gib_text(chain_cache_bytes as f64)));
             } else {
-                ctx.log(&format!("shader cache: {} removed after the build: shader_cache_keep=1 keeps it", dir.display()));
+                ctx.log(&format!(
+                    "shader cache: {} removed after the build: shader_cache_keep=1 keeps it",
+                    dir.display()
+                ));
             }
         }
     } else {
@@ -1988,7 +2000,11 @@ pub(crate) fn install_pack(tmp: &Path, pack: &Path) -> std::io::Result<()> {
 /// The folder that is `pack` once `recover_pack` has run (read-only): `<id>.old` when it is there and `<id>` is not, else `pack`.
 fn recovered_pack(pack: &Path) -> PathBuf {
     let old = with_ext(pack, ".old");
-    if exists(&old) && !exists(pack) { old } else { pack.to_path_buf() }
+    if exists(&old) && !exists(pack) {
+        old
+    } else {
+        pack.to_path_buf()
+    }
 }
 
 /// What an install that a kill cut short left behind (review r4 §4.1). `install_pack` moves the old pack aside (`<id>.old`) before it renames the new one into place: a kill between the two
@@ -2288,7 +2304,10 @@ pub fn learn_shaders(
     fs::create_dir_all(&dest)?;
     fs::create_dir_all(&raw)?;
     if learned_air_emit(&dest).is_none() {
-        fs::write(dest.join(LEARNED_AIR_EMIT), if air_emit { "1\n" } else { "0\n" })?;
+        fs::write(
+            dest.join(LEARNED_AIR_EMIT),
+            if air_emit { "1\n" } else { "0\n" },
+        )?;
     }
     for (name, data) in &r.files {
         let tmp = dest.join(format!(".{name}.part"));

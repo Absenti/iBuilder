@@ -116,7 +116,11 @@ impl Log for FileLog {
             let (f, buf, seen_gen) = &mut *g;
             let trim_gen = crate::logwindow::trim_generation();
             if trim_gen != *seen_gen {
-                if let Ok(nf) = OpenOptions::new().create(true).append(true).open(&self.path) {
+                if let Ok(nf) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)
+                {
                     *f = nf;
                     #[cfg(unix)]
                     if self.reinstall_signal_logger {

@@ -662,7 +662,13 @@ impl Solver {
         }
     }
 
-    fn presolve_batch(&mut self, rw: &Rw, start_idx: usize, batch_funcs: &[(i64, i64)], batch_ins: &[Vec<Ins>]) {
+    fn presolve_batch(
+        &mut self,
+        rw: &Rw,
+        start_idx: usize,
+        batch_funcs: &[(i64, i64)],
+        batch_ins: &[Vec<Ins>],
+    ) {
         if rayon::current_num_threads() < 2 {
             return;
         }
@@ -679,7 +685,10 @@ impl Solver {
             return;
         }
         let img = &rw.img.b[..];
-        let args: Vec<SolveArgs> = cand.iter().map(|&(_, (fa, fb))| self.args(rw, fa, fb)).collect();
+        let args: Vec<SolveArgs> = cand
+            .iter()
+            .map(|&(_, (fa, fb))| self.args(rw, fa, fb))
+            .collect();
         let empty = PySet::new();
         let out: Vec<Result<Solved, String>> = cand
             .par_iter()

@@ -125,7 +125,11 @@ impl Sc {
         }
     }
     fn mask(self) -> u64 {
-        if self == Sc::Bool { 1 } else { (1u64 << self.width()) - 1 }
+        if self == Sc::Bool {
+            1
+        } else {
+            (1u64 << self.width()) - 1
+        }
     }
 }
 
@@ -152,11 +156,24 @@ impl Ty {
         self.s.width() * u32::from(self.n)
     }
     fn name(self) -> String {
-        if self.n == 1 { self.s.name().to_string() } else { format!("v{}{}", self.n, self.s.name()) }
+        if self.n == 1 {
+            self.s.name().to_string()
+        } else {
+            format!("v{}{}", self.n, self.s.name())
+        }
     }
 }
 
-const ALL_SC: [Sc; 8] = [Sc::U8, Sc::I8, Sc::U16, Sc::I16, Sc::F16, Sc::U32, Sc::I32, Sc::F32];
+const ALL_SC: [Sc; 8] = [
+    Sc::U8,
+    Sc::I8,
+    Sc::U16,
+    Sc::I16,
+    Sc::F16,
+    Sc::U32,
+    Sc::I32,
+    Sc::F32,
+];
 
 // ---- Program ----------------------------------------------------------------------------------------------------
 
@@ -182,12 +199,20 @@ pub enum Kind {
     /// Constant lanes (bits, zero-extended).
     Const(Vec<u64>),
     /// Core instruction: `<result type> <result> <arg ids...> <literal words...>`.
-    Core { op: u16, args: Vec<usize>, lits: Vec<u32> },
+    Core {
+        op: u16,
+        args: Vec<usize>,
+        lits: Vec<u32>,
+    },
     /// GLSL.std.450 instruction.
     Glsl { ext: u32, args: Vec<usize> },
     /// Member `member` of a two-member struct result (`OpIAddCarry`, `OpISubBorrow`, `OpUMulExtended`,
     /// `OpSMulExtended`).
-    StructPart { op: u16, args: Vec<usize>, member: u32 },
+    StructPart {
+        op: u16,
+        args: Vec<usize>,
+        member: u32,
+    },
     /// `cond ? a : b` through an `OpSelectionMerge` diamond and an `OpPhi`.
     Phi { args: Vec<usize> },
 }
@@ -206,15 +231,19 @@ impl Node {
     pub fn args(&self) -> &[usize] {
         match &self.kind {
             Kind::Leaf(_) | Kind::Const(_) => &[],
-            Kind::Core { args, .. } | Kind::Glsl { args, .. } | Kind::StructPart { args, .. } | Kind::Phi { args } => args,
+            Kind::Core { args, .. }
+            | Kind::Glsl { args, .. }
+            | Kind::StructPart { args, .. }
+            | Kind::Phi { args } => args,
         }
     }
     fn args_mut(&mut self) -> Option<&mut Vec<usize>> {
         match &mut self.kind {
             Kind::Leaf(_) | Kind::Const(_) => None,
-            Kind::Core { args, .. } | Kind::Glsl { args, .. } | Kind::StructPart { args, .. } | Kind::Phi { args } => {
-                Some(args)
-            }
+            Kind::Core { args, .. }
+            | Kind::Glsl { args, .. }
+            | Kind::StructPart { args, .. }
+            | Kind::Phi { args } => Some(args),
         }
     }
 }
@@ -230,7 +259,13 @@ impl Program {
         let args: Vec<String> = n.args().iter().map(|a| format!("n{a}")).collect();
         let extra = match &n.kind {
             Kind::Leaf(w) => format!(" words {w:?}"),
-            Kind::Const(l) => format!(" {}", l.iter().map(|&b| fmt_lane(n.ty.s, b)).collect::<Vec<_>>().join(", ")),
+            Kind::Const(l) => format!(
+                " {}",
+                l.iter()
+                    .map(|&b| fmt_lane(n.ty.s, b))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Kind::Core { lits, .. } if !lits.is_empty() => format!(" lits {lits:?}"),
             Kind::StructPart { member, .. } => format!(" member {member}"),
             _ => String::new(),
@@ -248,14 +283,38 @@ impl Program {
 // ---- Value generation -------------------------------------------------------------------------------------------
 
 const F32_EDGE: &[u32] = &[
-    0x0000_0000, 0x8000_0000, 0x3f80_0000, 0xbf80_0000, 0x3f00_0000, 0x4000_0000, 0x0000_0001, 0x8000_0001,
-    0x007f_ffff, 0x0080_0000, 0x7f7f_ffff, 0xff7f_ffff, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0xffc0_0001,
-    0x7fa0_0001, 0x4049_0fdb, 0x4b80_0000, 0x4f00_0000, 0xcf00_0000, 0x4f80_0000, 0x3dcc_cccd, 0x3eaa_aaab,
-    0x3fc0_0000, 0xbfc0_0000, 0x4020_0000, 0x3f7f_ffff,
+    0x0000_0000,
+    0x8000_0000,
+    0x3f80_0000,
+    0xbf80_0000,
+    0x3f00_0000,
+    0x4000_0000,
+    0x0000_0001,
+    0x8000_0001,
+    0x007f_ffff,
+    0x0080_0000,
+    0x7f7f_ffff,
+    0xff7f_ffff,
+    0x7f80_0000,
+    0xff80_0000,
+    0x7fc0_0000,
+    0xffc0_0001,
+    0x7fa0_0001,
+    0x4049_0fdb,
+    0x4b80_0000,
+    0x4f00_0000,
+    0xcf00_0000,
+    0x4f80_0000,
+    0x3dcc_cccd,
+    0x3eaa_aaab,
+    0x3fc0_0000,
+    0xbfc0_0000,
+    0x4020_0000,
+    0x3f7f_ffff,
 ];
 const F16_EDGE: &[u16] = &[
-    0x0000, 0x8000, 0x3c00, 0xbc00, 0x3800, 0x4000, 0x0001, 0x8001, 0x03ff, 0x0400, 0x7bff, 0xfbff, 0x7c00, 0xfc00,
-    0x7e00, 0xfe01, 0x7d01, 0x4248, 0x3e00, 0xbe00, 0x3bff, 0x5bf8, 0x6400,
+    0x0000, 0x8000, 0x3c00, 0xbc00, 0x3800, 0x4000, 0x0001, 0x8001, 0x03ff, 0x0400, 0x7bff, 0xfbff,
+    0x7c00, 0xfc00, 0x7e00, 0xfe01, 0x7d01, 0x4248, 0x3e00, 0xbe00, 0x3bff, 0x5bf8, 0x6400,
 ];
 
 fn random_f32_bits(rng: &mut Rng) -> u32 {
@@ -319,17 +378,40 @@ fn random_bits(rng: &mut Rng, s: Sc) -> u64 {
 fn random_input_word(rng: &mut Rng) -> u32 {
     match rng.below(7) {
         0 | 1 => random_f32_bits(rng),
-        2 => u32::from(random_f16_bits(rng)) | if rng.pct(50) { 0 } else { (rng.next_u64() as u32) << 16 },
+        2 => {
+            u32::from(random_f16_bits(rng))
+                | if rng.pct(50) {
+                    0
+                } else {
+                    (rng.next_u64() as u32) << 16
+                }
+        }
         3 => random_int_bits(rng, 32) as u32,
-        4 => random_int_bits(rng, 16) as u32 | if rng.pct(50) { 0 } else { (rng.next_u64() as u32) << 16 },
-        5 => random_int_bits(rng, 8) as u32 | if rng.pct(50) { 0 } else { (rng.next_u64() as u32) << 8 },
+        4 => {
+            random_int_bits(rng, 16) as u32
+                | if rng.pct(50) {
+                    0
+                } else {
+                    (rng.next_u64() as u32) << 16
+                }
+        }
+        5 => {
+            random_int_bits(rng, 8) as u32
+                | if rng.pct(50) {
+                    0
+                } else {
+                    (rng.next_u64() as u32) << 8
+                }
+        }
         _ => rng.next_u64() as u32,
     }
 }
 
 pub fn random_inputs(seed: u64) -> Vec<u32> {
     let mut rng = Rng::new(seed ^ 0x5eed_da7a);
-    (0..THREADS * IN_WORDS).map(|_| random_input_word(&mut rng)).collect()
+    (0..THREADS * IN_WORDS)
+        .map(|_| random_input_word(&mut rng))
+        .collect()
 }
 
 // ---- Generator --------------------------------------------------------------------------------------------------
@@ -402,18 +484,81 @@ enum G {
 }
 
 const GENS: &[G] = &[
-    G::IArith, G::IArith, G::UDivMod, G::SDivRemMod, G::SNegate, G::Shift, G::Shift, G::Bitwise, G::Not,
-    G::BitFieldInsert, G::BitFieldExtract, G::BitReverse, G::BitCount, G::IntConvert, G::IntConvert, G::FToI,
-    G::StructPart, G::GlslIntUnary, G::GlslIntMinMax, G::GlslIntClamp, G::GlslFind, G::GlslPack, G::FArith, G::FArith,
-    G::FArith, G::FRemMod, G::FNegate, G::IToF, G::FConvert, G::Quantize, G::Dot, G::VectorTimesScalar,
-    G::GlslFUnary, G::GlslFUnary, G::GlslFTrans, G::GlslFTrans, G::GlslFBinary, G::GlslFMinMax, G::GlslFClamp,
-    G::GlslFMix, G::GlslSmoothStep, G::GlslFma, G::GlslLdexp, G::GlslLength, G::GlslCross, G::GlslNormalize,
-    G::GlslFaceForward, G::GlslReflect, G::GlslRefract, G::GlslUnpack, G::ICompare, G::ICompare, G::FCompare,
-    G::FCompare, G::IsNanInf, G::Logical, G::LogicalNot, G::AnyAll, G::Bitcast, G::Bitcast, G::Select, G::Phi,
-    G::CopyObject, G::Extract, G::Construct, G::Shuffle, G::Insert, G::ExtractDynamic, G::InsertDynamic,
+    G::IArith,
+    G::IArith,
+    G::UDivMod,
+    G::SDivRemMod,
+    G::SNegate,
+    G::Shift,
+    G::Shift,
+    G::Bitwise,
+    G::Not,
+    G::BitFieldInsert,
+    G::BitFieldExtract,
+    G::BitReverse,
+    G::BitCount,
+    G::IntConvert,
+    G::IntConvert,
+    G::FToI,
+    G::StructPart,
+    G::GlslIntUnary,
+    G::GlslIntMinMax,
+    G::GlslIntClamp,
+    G::GlslFind,
+    G::GlslPack,
+    G::FArith,
+    G::FArith,
+    G::FArith,
+    G::FRemMod,
+    G::FNegate,
+    G::IToF,
+    G::FConvert,
+    G::Quantize,
+    G::Dot,
+    G::VectorTimesScalar,
+    G::GlslFUnary,
+    G::GlslFUnary,
+    G::GlslFTrans,
+    G::GlslFTrans,
+    G::GlslFBinary,
+    G::GlslFMinMax,
+    G::GlslFClamp,
+    G::GlslFMix,
+    G::GlslSmoothStep,
+    G::GlslFma,
+    G::GlslLdexp,
+    G::GlslLength,
+    G::GlslCross,
+    G::GlslNormalize,
+    G::GlslFaceForward,
+    G::GlslReflect,
+    G::GlslRefract,
+    G::GlslUnpack,
+    G::ICompare,
+    G::ICompare,
+    G::FCompare,
+    G::FCompare,
+    G::IsNanInf,
+    G::Logical,
+    G::LogicalNot,
+    G::AnyAll,
+    G::Bitcast,
+    G::Bitcast,
+    G::Select,
+    G::Phi,
+    G::CopyObject,
+    G::Extract,
+    G::Construct,
+    G::Shuffle,
+    G::Insert,
+    G::ExtractDynamic,
+    G::InsertDynamic,
 ];
 
-const TRANS_TOL: Tol = Tol::Approx { rel: 1.0 / 512.0, abs: 1.0 / 4096.0 };
+const TRANS_TOL: Tol = Tol::Approx {
+    rel: 1.0 / 512.0,
+    abs: 1.0 / 4096.0,
+};
 
 struct Gen {
     rng: Rng,
@@ -424,12 +569,35 @@ struct Gen {
 impl Gen {
     fn push(&mut self, ty: Ty, kind: Kind, tol: Tol, name: &'static str) -> usize {
         let i = self.prog.nodes.len();
-        self.prog.nodes.push(Node { ty, kind, tol, name, sanitizer: false });
+        self.prog.nodes.push(Node {
+            ty,
+            kind,
+            tol,
+            name,
+            sanitizer: false,
+        });
         self.by_ty.entry(ty).or_default().push(i);
         i
     }
-    fn core(&mut self, ty: Ty, opc: u16, args: Vec<usize>, lits: Vec<u32>, tol: Tol, name: &'static str) -> usize {
-        self.push(ty, Kind::Core { op: opc, args, lits }, tol, name)
+    fn core(
+        &mut self,
+        ty: Ty,
+        opc: u16,
+        args: Vec<usize>,
+        lits: Vec<u32>,
+        tol: Tol,
+        name: &'static str,
+    ) -> usize {
+        self.push(
+            ty,
+            Kind::Core {
+                op: opc,
+                args,
+                lits,
+            },
+            tol,
+            name,
+        )
     }
     fn glsl(&mut self, ty: Ty, ext: u32, args: Vec<usize>, tol: Tol, name: &'static str) -> usize {
         self.push(ty, Kind::Glsl { ext, args }, tol, name)
@@ -443,19 +611,39 @@ impl Gen {
         self.push(ty, Kind::Leaf(words), Tol::Move, "Leaf")
     }
     fn constant(&mut self, ty: Ty) -> usize {
-        let lanes = (0..ty.n).map(|_| random_bits(&mut self.rng, ty.s)).collect();
+        let lanes = (0..ty.n)
+            .map(|_| random_bits(&mut self.rng, ty.s))
+            .collect();
         self.push(ty, Kind::Const(lanes), Tol::Move, "Const")
     }
     fn splat(&mut self, ty: Ty, bits: u64) -> usize {
-        self.push(ty, Kind::Const(vec![bits & ty.s.mask(); ty.n as usize]), Tol::Move, "Const")
+        self.push(
+            ty,
+            Kind::Const(vec![bits & ty.s.mask(); ty.n as usize]),
+            Tol::Move,
+            "Const",
+        )
     }
     fn splat_f(&mut self, ty: Ty, v: f64) -> usize {
-        let bits = if ty.s == Sc::F16 { u64::from(f32_to_f16_bits(v as f32)) } else { u64::from((v as f32).to_bits()) };
+        let bits = if ty.s == Sc::F16 {
+            u64::from(f32_to_f16_bits(v as f32))
+        } else {
+            u64::from((v as f32).to_bits())
+        };
         self.splat(ty, bits)
     }
 
     fn rand_int(&mut self) -> Sc {
-        self.rng.pick(&[Sc::U8, Sc::I8, Sc::U16, Sc::I16, Sc::U32, Sc::I32, Sc::U32, Sc::I32])
+        self.rng.pick(&[
+            Sc::U8,
+            Sc::I8,
+            Sc::U16,
+            Sc::I16,
+            Sc::U32,
+            Sc::I32,
+            Sc::U32,
+            Sc::I32,
+        ])
     }
     fn rand_float(&mut self) -> Sc {
         if self.rng.pct(70) { Sc::F32 } else { Sc::F16 }
@@ -467,7 +655,11 @@ impl Gen {
         self.rng.pick(&[1, 1, 2, 3, 4])
     }
     fn rand_ty(&mut self) -> Ty {
-        let s = if self.rng.pct(8) { Sc::Bool } else { self.rng.pick(&ALL_SC) };
+        let s = if self.rng.pct(8) {
+            Sc::Bool
+        } else {
+            self.rng.pick(&ALL_SC)
+        };
         Ty::new(s, self.rand_n())
     }
 
@@ -481,7 +673,11 @@ impl Gen {
             return self.rng.pick(&v);
         }
         if depth == 0 || self.prog.nodes.len() >= MAX_NODES || self.rng.pct(12) {
-            return if self.rng.pct(20) { self.constant(ty) } else { self.leaf(ty) };
+            return if self.rng.pct(20) {
+                self.constant(ty)
+            } else {
+                self.leaf(ty)
+            };
         }
         for _ in 0..24 {
             let g = self.rng.pick(GENS);
@@ -502,27 +698,69 @@ impl Gen {
         let (aty, dty) = (self.prog.nodes[a].ty, self.prog.nodes[d].ty);
         let bty = Self::bool_of(dty);
         let zero = self.splat(dty, 0);
-        let mut bad = self.core(bty, op::OpIEqual, vec![d, zero], vec![], Tol::Exact, "IEqual");
+        let mut bad = self.core(
+            bty,
+            op::OpIEqual,
+            vec![d, zero],
+            vec![],
+            Tol::Exact,
+            "IEqual",
+        );
         self.san(bad);
         if signed_div {
             let min = self.splat(aty, 1u64 << (aty.s.width() - 1));
             let m1 = self.splat(dty, u64::MAX);
-            let is_min = self.core(bty, op::OpIEqual, vec![a, min], vec![], Tol::Exact, "IEqual");
+            let is_min = self.core(
+                bty,
+                op::OpIEqual,
+                vec![a, min],
+                vec![],
+                Tol::Exact,
+                "IEqual",
+            );
             let is_m1 = self.core(bty, op::OpIEqual, vec![d, m1], vec![], Tol::Exact, "IEqual");
-            let both = self.core(bty, op::OpLogicalAnd, vec![is_min, is_m1], vec![], Tol::Exact, "LogicalAnd");
-            bad = self.core(bty, op::OpLogicalOr, vec![bad, both], vec![], Tol::Exact, "LogicalOr");
+            let both = self.core(
+                bty,
+                op::OpLogicalAnd,
+                vec![is_min, is_m1],
+                vec![],
+                Tol::Exact,
+                "LogicalAnd",
+            );
+            bad = self.core(
+                bty,
+                op::OpLogicalOr,
+                vec![bad, both],
+                vec![],
+                Tol::Exact,
+                "LogicalOr",
+            );
             for i in [is_min, is_m1, both, bad] {
                 self.san(i);
             }
         }
         let one = self.splat(dty, 1);
-        let r = self.core(dty, op::OpSelect, vec![bad, one, d], vec![], Tol::Move, "Select");
+        let r = self.core(
+            dty,
+            op::OpSelect,
+            vec![bad, one, d],
+            vec![],
+            Tol::Move,
+            "Select",
+        );
         self.san(r)
     }
     fn san_and(&mut self, x: usize, mask: u64) -> usize {
         let ty = self.prog.nodes[x].ty;
         let m = self.splat(ty, mask);
-        let r = self.core(ty, op::OpBitwiseAnd, vec![x, m], vec![], Tol::Exact, "BitwiseAnd");
+        let r = self.core(
+            ty,
+            op::OpBitwiseAnd,
+            vec![x, m],
+            vec![],
+            Tol::Exact,
+            "BitwiseAnd",
+        );
         self.san(r)
     }
     /// Scalar u32 index in [0, n).
@@ -548,21 +786,74 @@ impl Gen {
     /// `cmp(a, b) ? (a, b) : (b, a)`.
     fn san_order(&mut self, a: usize, b: usize, cmp: u16) -> (usize, usize) {
         let ty = self.prog.nodes[a].ty;
-        let le = self.core(Self::bool_of(ty), cmp, vec![a, b], vec![], Tol::Exact, "Compare");
+        let le = self.core(
+            Self::bool_of(ty),
+            cmp,
+            vec![a, b],
+            vec![],
+            Tol::Exact,
+            "Compare",
+        );
         self.san(le);
-        let lo = self.core(ty, op::OpSelect, vec![le, a, b], vec![], Tol::Move, "Select");
-        let hi = self.core(ty, op::OpSelect, vec![le, b, a], vec![], Tol::Move, "Select");
+        let lo = self.core(
+            ty,
+            op::OpSelect,
+            vec![le, a, b],
+            vec![],
+            Tol::Move,
+            "Select",
+        );
+        let hi = self.core(
+            ty,
+            op::OpSelect,
+            vec![le, b, a],
+            vec![],
+            Tol::Move,
+            "Select",
+        );
         (self.san(lo), self.san(hi))
     }
     /// Float in the open interval (lo, hi), else `fallback`.
     fn san_frange(&mut self, x: usize, lo: f64, hi: f64, fallback: f64) -> usize {
         let ty = self.prog.nodes[x].ty;
         let bty = Self::bool_of(ty);
-        let (clo, chi, cfb) = (self.splat_f(ty, lo), self.splat_f(ty, hi), self.splat_f(ty, fallback));
-        let gt = self.core(bty, op::OpFOrdGreaterThan, vec![x, clo], vec![], Tol::Exact, "FOrdGreaterThan");
-        let lt = self.core(bty, op::OpFOrdLessThan, vec![x, chi], vec![], Tol::Exact, "FOrdLessThan");
-        let ok = self.core(bty, op::OpLogicalAnd, vec![gt, lt], vec![], Tol::Exact, "LogicalAnd");
-        let r = self.core(ty, op::OpSelect, vec![ok, x, cfb], vec![], Tol::Move, "Select");
+        let (clo, chi, cfb) = (
+            self.splat_f(ty, lo),
+            self.splat_f(ty, hi),
+            self.splat_f(ty, fallback),
+        );
+        let gt = self.core(
+            bty,
+            op::OpFOrdGreaterThan,
+            vec![x, clo],
+            vec![],
+            Tol::Exact,
+            "FOrdGreaterThan",
+        );
+        let lt = self.core(
+            bty,
+            op::OpFOrdLessThan,
+            vec![x, chi],
+            vec![],
+            Tol::Exact,
+            "FOrdLessThan",
+        );
+        let ok = self.core(
+            bty,
+            op::OpLogicalAnd,
+            vec![gt, lt],
+            vec![],
+            Tol::Exact,
+            "LogicalAnd",
+        );
+        let r = self.core(
+            ty,
+            op::OpSelect,
+            vec![ok, x, cfb],
+            vec![],
+            Tol::Move,
+            "Select",
+        );
         for i in [gt, lt, ok] {
             self.san(i);
         }
@@ -571,14 +862,50 @@ impl Gen {
     /// Components with lo < |x| < hi, else 1 (geometric functions: no overflow, no zero vector).
     fn san_geom(&mut self, x: usize) -> usize {
         let ty = self.prog.nodes[x].ty;
-        let (lo, hi) = if ty.s == Sc::F16 { (1.0 / 64.0, 64.0) } else { (1.0 / 4096.0, 4096.0) };
+        let (lo, hi) = if ty.s == Sc::F16 {
+            (1.0 / 64.0, 64.0)
+        } else {
+            (1.0 / 4096.0, 4096.0)
+        };
         let bty = Self::bool_of(ty);
         let a = self.glsl(ty, glsl::FAbs, vec![x], Tol::Exact, "FAbs");
-        let (clo, chi, one) = (self.splat_f(ty, lo), self.splat_f(ty, hi), self.splat_f(ty, 1.0));
-        let gt = self.core(bty, op::OpFOrdGreaterThan, vec![a, clo], vec![], Tol::Exact, "FOrdGreaterThan");
-        let lt = self.core(bty, op::OpFOrdLessThan, vec![a, chi], vec![], Tol::Exact, "FOrdLessThan");
-        let ok = self.core(bty, op::OpLogicalAnd, vec![gt, lt], vec![], Tol::Exact, "LogicalAnd");
-        let r = self.core(ty, op::OpSelect, vec![ok, x, one], vec![], Tol::Move, "Select");
+        let (clo, chi, one) = (
+            self.splat_f(ty, lo),
+            self.splat_f(ty, hi),
+            self.splat_f(ty, 1.0),
+        );
+        let gt = self.core(
+            bty,
+            op::OpFOrdGreaterThan,
+            vec![a, clo],
+            vec![],
+            Tol::Exact,
+            "FOrdGreaterThan",
+        );
+        let lt = self.core(
+            bty,
+            op::OpFOrdLessThan,
+            vec![a, chi],
+            vec![],
+            Tol::Exact,
+            "FOrdLessThan",
+        );
+        let ok = self.core(
+            bty,
+            op::OpLogicalAnd,
+            vec![gt, lt],
+            vec![],
+            Tol::Exact,
+            "LogicalAnd",
+        );
+        let r = self.core(
+            ty,
+            op::OpSelect,
+            vec![ok, x, one],
+            vec![],
+            Tol::Move,
+            "Select",
+        );
         for i in [a, gt, lt, ok] {
             self.san(i);
         }
@@ -615,25 +942,40 @@ impl Gen {
                 self.core(ty, opc, vec![a, b], vec![], Tol::Exact, op_name(opc))
             }
             G::SNegate if int => {
-                let a = { let t = ty.with(self.rand_sign(w)); self.value(t, d) };
+                let a = {
+                    let t = ty.with(self.rand_sign(w));
+                    self.value(t, d)
+                };
                 self.core(ty, op::OpSNegate, vec![a], vec![], Tol::Exact, "SNegate")
             }
             G::Shift if int => {
-                let opc = self.rng.pick(&[op::OpShiftLeftLogical, op::OpShiftRightLogical, op::OpShiftRightArithmetic]);
-                let base = { let t = ty.with(self.rand_sign(w)); self.value(t, d) };
+                let opc = self.rng.pick(&[
+                    op::OpShiftLeftLogical,
+                    op::OpShiftRightLogical,
+                    op::OpShiftRightArithmetic,
+                ]);
+                let base = {
+                    let t = ty.with(self.rand_sign(w));
+                    self.value(t, d)
+                };
                 let sty = ty.with(self.rand_int());
                 let sh = self.value(sty, d);
                 let sh = self.san_and(sh, u64::from(w - 1));
                 self.core(ty, opc, vec![base, sh], vec![], Tol::Exact, op_name(opc))
             }
             G::Bitwise if int => {
-                let opc = self.rng.pick(&[op::OpBitwiseAnd, op::OpBitwiseOr, op::OpBitwiseXor]);
+                let opc = self
+                    .rng
+                    .pick(&[op::OpBitwiseAnd, op::OpBitwiseOr, op::OpBitwiseXor]);
                 let (ta, tb) = (ty.with(self.rand_sign(w)), ty.with(self.rand_sign(w)));
                 let (a, b) = (self.value(ta, d), self.value(tb, d));
                 self.core(ty, opc, vec![a, b], vec![], Tol::Exact, op_name(opc))
             }
             G::Not if int => {
-                let a = { let t = ty.with(self.rand_sign(w)); self.value(t, d) };
+                let a = {
+                    let t = ty.with(self.rand_sign(w));
+                    self.value(t, d)
+                };
                 self.core(ty, op::OpNot, vec![a], vec![], Tol::Exact, "Not")
             }
             G::BitFieldInsert if int => {
@@ -641,10 +983,19 @@ impl Gen {
                 let ins = self.value(ty, d);
                 let (o, c) = (self.value(u32s, d), self.value(u32s, d));
                 let (o, c) = self.san_bitfield(o, c, w);
-                self.core(ty, op::OpBitFieldInsert, vec![base, ins, o, c], vec![], Tol::Exact, "BitFieldInsert")
+                self.core(
+                    ty,
+                    op::OpBitFieldInsert,
+                    vec![base, ins, o, c],
+                    vec![],
+                    Tol::Exact,
+                    "BitFieldInsert",
+                )
             }
             G::BitFieldExtract if int => {
-                let opc = self.rng.pick(&[op::OpBitFieldSExtract, op::OpBitFieldUExtract]);
+                let opc = self
+                    .rng
+                    .pick(&[op::OpBitFieldSExtract, op::OpBitFieldUExtract]);
                 let base = self.value(ty, d);
                 let (o, c) = (self.value(u32s, d), self.value(u32s, d));
                 let (o, c) = self.san_bitfield(o, c, w);
@@ -652,15 +1003,33 @@ impl Gen {
             }
             G::BitReverse if int => {
                 let a = self.value(ty, d);
-                self.core(ty, op::OpBitReverse, vec![a], vec![], Tol::Exact, "BitReverse")
+                self.core(
+                    ty,
+                    op::OpBitReverse,
+                    vec![a],
+                    vec![],
+                    Tol::Exact,
+                    "BitReverse",
+                )
             }
             G::BitCount if int => {
-                let a = { let t = ty.with(self.rand_sign(w)); self.value(t, d) };
+                let a = {
+                    let t = ty.with(self.rand_sign(w));
+                    self.value(t, d)
+                };
                 self.core(ty, op::OpBitCount, vec![a], vec![], Tol::Exact, "BitCount")
             }
             G::IntConvert if int => {
-                let sw = self.rng.pick(&[8u32, 16, 32].into_iter().filter(|&x| x != w).collect::<Vec<_>>());
-                let a = { let t = ty.with(self.rand_sign(sw)); self.value(t, d) };
+                let sw = self.rng.pick(
+                    &[8u32, 16, 32]
+                        .into_iter()
+                        .filter(|&x| x != w)
+                        .collect::<Vec<_>>(),
+                );
+                let a = {
+                    let t = ty.with(self.rand_sign(sw));
+                    self.value(t, d)
+                };
                 if !s.signed() && self.rng.pct(50) {
                     self.core(ty, op::OpUConvert, vec![a], vec![], Tol::Exact, "UConvert")
                 } else {
@@ -676,25 +1045,59 @@ impl Gen {
                 } else {
                     (-(2f64.powi(w as i32 - 1)) - 1.0, 2f64.powi(w as i32 - 1))
                 };
-                let lim = if fty.s == Sc::F16 { 65504.0 } else { f64::from(f32::MAX) };
+                let lim = if fty.s == Sc::F16 {
+                    65504.0
+                } else {
+                    f64::from(f32::MAX)
+                };
                 let x = self.san_frange(x, lo.max(-lim), hi.min(lim), 0.0);
                 if unsigned {
-                    self.core(ty, op::OpConvertFToU, vec![x], vec![], Tol::Exact, "ConvertFToU")
+                    self.core(
+                        ty,
+                        op::OpConvertFToU,
+                        vec![x],
+                        vec![],
+                        Tol::Exact,
+                        "ConvertFToU",
+                    )
                 } else {
-                    self.core(ty, op::OpConvertFToS, vec![x], vec![], Tol::Exact, "ConvertFToS")
+                    self.core(
+                        ty,
+                        op::OpConvertFToS,
+                        vec![x],
+                        vec![],
+                        Tol::Exact,
+                        "ConvertFToS",
+                    )
                 }
             }
             G::StructPart if int => {
-                let opc = self.rng.pick(&[op::OpIAddCarry, op::OpISubBorrow, op::OpUMulExtended, op::OpSMulExtended]);
+                let opc = self.rng.pick(&[
+                    op::OpIAddCarry,
+                    op::OpISubBorrow,
+                    op::OpUMulExtended,
+                    op::OpSMulExtended,
+                ]);
                 if opc != op::OpSMulExtended && s.signed() {
                     return None;
                 }
                 let (a, b) = (self.value(ty, d), self.value(ty, d));
                 let member = self.rng.below(2) as u32;
-                self.push(ty, Kind::StructPart { op: opc, args: vec![a, b], member }, Tol::Exact, op_name(opc))
+                self.push(
+                    ty,
+                    Kind::StructPart {
+                        op: opc,
+                        args: vec![a, b],
+                        member,
+                    },
+                    Tol::Exact,
+                    op_name(opc),
+                )
             }
             G::GlslIntUnary if int => {
-                let (ext, name) = self.rng.pick(&[(glsl::SAbs, "SAbs"), (glsl::SSign, "SSign")]);
+                let (ext, name) = self
+                    .rng
+                    .pick(&[(glsl::SAbs, "SAbs"), (glsl::SSign, "SSign")]);
                 let a = self.value(ty, d);
                 self.glsl(ty, ext, vec![a], Tol::Exact, name)
             }
@@ -726,7 +1129,10 @@ impl Gen {
                     (glsl::FindSMsb, "FindSMsb"),
                     (glsl::FindUMsb, "FindUMsb"),
                 ]);
-                let a = { let t = ty.with(self.rand_sign(32)); self.value(t, d) };
+                let a = {
+                    let t = ty.with(self.rand_sign(32));
+                    self.value(t, d)
+                };
                 self.glsl(ty, ext, vec![a], Tol::Exact, name)
             }
             G::GlslPack if int && w == 32 && n == 1 => {
@@ -741,9 +1147,15 @@ impl Gen {
                 self.glsl(ty, ext, vec![v], Tol::Exact, name)
             }
             G::FArith if fl => {
-                let opc = self.rng.pick(&[op::OpFAdd, op::OpFSub, op::OpFMul, op::OpFDiv]);
+                let opc = self
+                    .rng
+                    .pick(&[op::OpFAdd, op::OpFSub, op::OpFMul, op::OpFDiv]);
                 let (a, b) = (self.value(ty, d), self.value(ty, d));
-                let tol = if opc == op::OpFDiv { Tol::Ulps(4) } else { Tol::Ulps(2) };
+                let tol = if opc == op::OpFDiv {
+                    Tol::Ulps(4)
+                } else {
+                    Tol::Ulps(2)
+                };
                 self.core(ty, opc, vec![a, b], vec![], tol, op_name(opc))
             }
             G::FRemMod if fl => {
@@ -758,7 +1170,11 @@ impl Gen {
             G::IToF if fl => {
                 let ity = ty.with(self.rand_int());
                 let a = self.value(ity, d);
-                let opc = if self.rng.pct(50) { op::OpConvertSToF } else { op::OpConvertUToF };
+                let opc = if self.rng.pct(50) {
+                    op::OpConvertSToF
+                } else {
+                    op::OpConvertUToF
+                };
                 self.core(ty, opc, vec![a], vec![], Tol::Exact, op_name(opc))
             }
             G::FConvert if fl => {
@@ -767,7 +1183,14 @@ impl Gen {
             }
             G::Quantize if s == Sc::F32 => {
                 let a = self.value(ty, d);
-                self.core(ty, op::OpQuantizeToF16, vec![a], vec![], Tol::Exact, "QuantizeToF16")
+                self.core(
+                    ty,
+                    op::OpQuantizeToF16,
+                    vec![a],
+                    vec![],
+                    Tol::Exact,
+                    "QuantizeToF16",
+                )
             }
             G::Dot if fl && n == 1 => {
                 let vty = Ty::new(s, 2 + self.rng.below(3) as u8);
@@ -776,7 +1199,14 @@ impl Gen {
             }
             G::VectorTimesScalar if fl && n > 1 => {
                 let (a, b) = (self.value(ty, d), self.value(ty.elem(), d));
-                self.core(ty, op::OpVectorTimesScalar, vec![a, b], vec![], Tol::Ulps(2), "VectorTimesScalar")
+                self.core(
+                    ty,
+                    op::OpVectorTimesScalar,
+                    vec![a, b],
+                    vec![],
+                    Tol::Ulps(2),
+                    "VectorTimesScalar",
+                )
             }
             G::GlslFUnary if fl => {
                 let (ext, name, tol) = self.rng.pick(&[
@@ -838,7 +1268,11 @@ impl Gen {
                 self.glsl(ty, ext, vec![a, b], Tol::Exact, name)
             }
             G::GlslFClamp if fl => {
-                let (ext, name) = if self.rng.pct(50) { (glsl::FClamp, "FClamp") } else { (glsl::NClamp, "NClamp") };
+                let (ext, name) = if self.rng.pct(50) {
+                    (glsl::FClamp, "FClamp")
+                } else {
+                    (glsl::NClamp, "NClamp")
+                };
                 let x = self.value(ty, d);
                 let (a, b) = (self.value(ty, d), self.value(ty, d));
                 let (lo, hi) = self.san_order(a, b, op::OpFOrdLessThanEqual);
@@ -850,7 +1284,13 @@ impl Gen {
             }
             G::GlslSmoothStep if fl => {
                 let (e0, e1, x) = (self.value(ty, d), self.value(ty, d), self.value(ty, d));
-                self.glsl(ty, glsl::SmoothStep, vec![e0, e1, x], TRANS_TOL, "SmoothStep")
+                self.glsl(
+                    ty,
+                    glsl::SmoothStep,
+                    vec![e0, e1, x],
+                    TRANS_TOL,
+                    "SmoothStep",
+                )
             }
             G::GlslFma if fl => {
                 let (a, b, c) = (self.value(ty, d), self.value(ty, d), self.value(ty, d));
@@ -858,7 +1298,10 @@ impl Gen {
             }
             G::GlslLdexp if fl => {
                 let x = self.value(ty, d);
-                let e = { let t = ty.with(self.rand_int()); self.value(t, d) };
+                let e = {
+                    let t = ty.with(self.rand_int());
+                    self.value(t, d)
+                };
                 self.glsl(ty, glsl::Ldexp, vec![x, e], Tol::Exact, "Ldexp")
             }
             G::GlslLength if fl && n == 1 => {
@@ -887,7 +1330,13 @@ impl Gen {
             G::GlslFaceForward if fl => {
                 let (nn, i, nr) = (self.value(ty, d), self.value(ty, d), self.value(ty, d));
                 let (nn, i, nr) = (self.san_geom(nn), self.san_geom(i), self.san_geom(nr));
-                self.glsl(ty, glsl::FaceForward, vec![nn, i, nr], Tol::Exact, "FaceForward")
+                self.glsl(
+                    ty,
+                    glsl::FaceForward,
+                    vec![nn, i, nr],
+                    Tol::Exact,
+                    "FaceForward",
+                )
             }
             G::GlslReflect if fl => {
                 let (i, nn) = (self.value(ty, d), self.value(ty, d));
@@ -909,9 +1358,15 @@ impl Gen {
                         (glsl::UnpackHalf2x16, "UnpackHalf2x16"),
                     ])
                 } else {
-                    self.rng.pick(&[(glsl::UnpackSnorm4x8, "UnpackSnorm4x8"), (glsl::UnpackUnorm4x8, "UnpackUnorm4x8")])
+                    self.rng.pick(&[
+                        (glsl::UnpackSnorm4x8, "UnpackSnorm4x8"),
+                        (glsl::UnpackUnorm4x8, "UnpackUnorm4x8"),
+                    ])
                 };
-                let p = { let t = Ty::scalar(self.rand_sign(32)); self.value(t, d) };
+                let p = {
+                    let t = Ty::scalar(self.rand_sign(32));
+                    self.value(t, d)
+                };
                 self.glsl(ty, ext, vec![p], Tol::Exact, name)
             }
             G::ICompare if s == Sc::Bool => {
@@ -928,7 +1383,10 @@ impl Gen {
                     op::OpSLessThanEqual,
                 ]);
                 let iw = self.rand_int().width();
-                let (ta, tb) = (Ty::new(self.rand_sign(iw), n), Ty::new(self.rand_sign(iw), n));
+                let (ta, tb) = (
+                    Ty::new(self.rand_sign(iw), n),
+                    Ty::new(self.rand_sign(iw), n),
+                );
                 let (a, b) = (self.value(ta, d), self.value(tb, d));
                 self.core(ty, opc, vec![a, b], vec![], Tol::Exact, op_name(opc))
             }
@@ -952,22 +1410,48 @@ impl Gen {
                 self.core(ty, opc, vec![a, b], vec![], Tol::Exact, op_name(opc))
             }
             G::IsNanInf if s == Sc::Bool => {
-                let opc = if self.rng.pct(50) { op::OpIsNan } else { op::OpIsInf };
-                let a = { let t = Ty::new(self.rand_float(), n); self.value(t, d) };
+                let opc = if self.rng.pct(50) {
+                    op::OpIsNan
+                } else {
+                    op::OpIsInf
+                };
+                let a = {
+                    let t = Ty::new(self.rand_float(), n);
+                    self.value(t, d)
+                };
                 self.core(ty, opc, vec![a], vec![], Tol::Exact, op_name(opc))
             }
             G::Logical if s == Sc::Bool => {
-                let opc = self.rng.pick(&[op::OpLogicalAnd, op::OpLogicalOr, op::OpLogicalEqual, op::OpLogicalNotEqual]);
+                let opc = self.rng.pick(&[
+                    op::OpLogicalAnd,
+                    op::OpLogicalOr,
+                    op::OpLogicalEqual,
+                    op::OpLogicalNotEqual,
+                ]);
                 let (a, b) = (self.value(ty, d), self.value(ty, d));
                 self.core(ty, opc, vec![a, b], vec![], Tol::Exact, op_name(opc))
             }
             G::LogicalNot if s == Sc::Bool => {
                 let a = self.value(ty, d);
-                self.core(ty, op::OpLogicalNot, vec![a], vec![], Tol::Exact, "LogicalNot")
+                self.core(
+                    ty,
+                    op::OpLogicalNot,
+                    vec![a],
+                    vec![],
+                    Tol::Exact,
+                    "LogicalNot",
+                )
             }
             G::AnyAll if s == Sc::Bool && n == 1 => {
-                let opc = if self.rng.pct(50) { op::OpAny } else { op::OpAll };
-                let a = { let t = Ty::new(Sc::Bool, 2 + self.rng.below(3) as u8); self.value(t, d) };
+                let opc = if self.rng.pct(50) {
+                    op::OpAny
+                } else {
+                    op::OpAll
+                };
+                let a = {
+                    let t = Ty::new(Sc::Bool, 2 + self.rng.below(3) as u8);
+                    self.value(t, d)
+                };
                 self.core(ty, opc, vec![a], vec![], Tol::Exact, op_name(opc))
             }
             G::Bitcast if s != Sc::Bool => {
@@ -995,52 +1479,114 @@ impl Gen {
             G::Phi => {
                 let c = self.value(Ty::scalar(Sc::Bool), d);
                 let (a, b) = (self.value(ty, d), self.value(ty, d));
-                self.push(ty, Kind::Phi { args: vec![c, a, b] }, Tol::Move, "Phi")
+                self.push(
+                    ty,
+                    Kind::Phi {
+                        args: vec![c, a, b],
+                    },
+                    Tol::Move,
+                    "Phi",
+                )
             }
             G::CopyObject => {
                 let a = self.value(ty, d);
-                self.core(ty, op::OpCopyObject, vec![a], vec![], Tol::Move, "CopyObject")
+                self.core(
+                    ty,
+                    op::OpCopyObject,
+                    vec![a],
+                    vec![],
+                    Tol::Move,
+                    "CopyObject",
+                )
             }
             G::Extract if n == 1 => {
                 let vn = 2 + self.rng.below(3) as u8;
                 let v = self.value(Ty::new(s, vn), d);
                 let idx = self.rng.below(vn as usize) as u32;
-                self.core(ty, op::OpCompositeExtract, vec![v], vec![idx], Tol::Move, "CompositeExtract")
+                self.core(
+                    ty,
+                    op::OpCompositeExtract,
+                    vec![v],
+                    vec![idx],
+                    Tol::Move,
+                    "CompositeExtract",
+                )
             }
             G::Construct if n > 1 => {
                 let mut parts = Vec::new();
                 let mut left = n;
                 while left > 0 {
-                    let k = if left >= 2 && self.rng.pct(35) { 2 + self.rng.below(left as usize - 1) as u8 } else { 1 };
+                    let k = if left >= 2 && self.rng.pct(35) {
+                        2 + self.rng.below(left as usize - 1) as u8
+                    } else {
+                        1
+                    };
                     let k = if k == n { 1 } else { k };
                     parts.push(self.value(Ty::new(s, k), d));
                     left -= k;
                 }
-                self.core(ty, op::OpCompositeConstruct, parts, vec![], Tol::Move, "CompositeConstruct")
+                self.core(
+                    ty,
+                    op::OpCompositeConstruct,
+                    parts,
+                    vec![],
+                    Tol::Move,
+                    "CompositeConstruct",
+                )
             }
             G::Shuffle if n > 1 => {
                 let (n1, n2) = (2 + self.rng.below(3) as u8, 2 + self.rng.below(3) as u8);
                 let (a, b) = (self.value(Ty::new(s, n1), d), self.value(Ty::new(s, n2), d));
-                let lits = (0..n).map(|_| self.rng.below(usize::from(n1 + n2)) as u32).collect();
-                self.core(ty, op::OpVectorShuffle, vec![a, b], lits, Tol::Move, "VectorShuffle")
+                let lits = (0..n)
+                    .map(|_| self.rng.below(usize::from(n1 + n2)) as u32)
+                    .collect();
+                self.core(
+                    ty,
+                    op::OpVectorShuffle,
+                    vec![a, b],
+                    lits,
+                    Tol::Move,
+                    "VectorShuffle",
+                )
             }
             G::Insert if n > 1 => {
                 let (obj, comp) = (self.value(ty.elem(), d), self.value(ty, d));
                 let idx = self.rng.below(n as usize) as u32;
-                self.core(ty, op::OpCompositeInsert, vec![obj, comp], vec![idx], Tol::Move, "CompositeInsert")
+                self.core(
+                    ty,
+                    op::OpCompositeInsert,
+                    vec![obj, comp],
+                    vec![idx],
+                    Tol::Move,
+                    "CompositeInsert",
+                )
             }
             G::ExtractDynamic if n == 1 => {
                 let vn = 2 + self.rng.below(3) as u8;
                 let v = self.value(Ty::new(s, vn), d);
                 let i = self.value(u32s, d);
                 let i = self.san_index(i, vn);
-                self.core(ty, op::OpVectorExtractDynamic, vec![v, i], vec![], Tol::Move, "VectorExtractDynamic")
+                self.core(
+                    ty,
+                    op::OpVectorExtractDynamic,
+                    vec![v, i],
+                    vec![],
+                    Tol::Move,
+                    "VectorExtractDynamic",
+                )
             }
             G::InsertDynamic if n > 1 => {
                 let (v, obj) = (self.value(ty, d), self.value(ty.elem(), d));
                 let i = self.value(u32s, d);
                 let i = self.san_index(i, n);
-                self.core(ty, op::OpVectorInsertDynamic, vec![v, obj, i], vec![], Tol::Move, "VectorInsertDynamic")
+                self.core(
+                    ty,
+                    op::OpVectorInsertDynamic,
+                    vec![v, obj, i],
+                    vec![],
+                    Tol::Move,
+                    "VectorInsertDynamic",
+                )
             }
             _ => return None,
         })
@@ -1056,7 +1602,11 @@ fn op_name(opc: u16) -> &'static str {
 
 /// The program for `seed`.
 pub fn generate(seed: u64) -> Program {
-    let mut g = Gen { rng: Rng::new(seed), prog: Program::default(), by_ty: HashMap::new() };
+    let mut g = Gen {
+        rng: Rng::new(seed),
+        prog: Program::default(),
+        by_ty: HashMap::new(),
+    };
     let roots = 2 + g.rng.below(5);
     for _ in 0..roots {
         let ty = g.rand_ty();
@@ -1100,10 +1650,14 @@ fn ins(out: &mut Vec<u32>, opc: u16, operands: &[u32]) {
 fn str_words(s: &str) -> Vec<u32> {
     let mut b = s.as_bytes().to_vec();
     b.push(0);
-    while b.len() % 4 != 0 {
+    while !b.len().is_multiple_of(4) {
         b.push(0);
     }
-    b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }
 
 impl Emitter {
@@ -1207,7 +1761,15 @@ impl Emitter {
         let ty = self.ty(TyKey::Val(t));
         let id = self.id();
         if s == Sc::Bool {
-            ins(&mut self.globals, if bits != 0 { op::OpConstantTrue } else { op::OpConstantFalse }, &[ty, id]);
+            ins(
+                &mut self.globals,
+                if bits != 0 {
+                    op::OpConstantTrue
+                } else {
+                    op::OpConstantFalse
+                },
+                &[ty, id],
+            );
         } else {
             // Narrow literals: signed integers are sign-extended to the word, everything else zero-extended.
             let word = if s.signed() && s.width() < 32 && bits >> (s.width() - 1) & 1 == 1 {
@@ -1329,7 +1891,11 @@ pub fn emit(prog: &Program) -> (Vec<u32>, Layout) {
                         let idx = e.id();
                         ins(&mut e.body, op::OpIAdd, &[u32t, idx, base_in, k]);
                         let p = e.id();
-                        ins(&mut e.body, op::OpAccessChain, &[ptr_u32, p, in_var, zero, idx]);
+                        ins(
+                            &mut e.body,
+                            op::OpAccessChain,
+                            &[ptr_u32, p, in_var, zero, idx],
+                        );
                         let w = e.id();
                         ins(&mut e.body, op::OpLoad, &[u32t, w, p]);
                         word_ids.insert(wi, w);
@@ -1348,7 +1914,11 @@ pub fn emit(prog: &Program) -> (Vec<u32>, Layout) {
                 }
             }
             Kind::Const(lanes) => e.const_of(t, lanes),
-            Kind::Core { op: opc, args, lits } => {
+            Kind::Core {
+                op: opc,
+                args,
+                lits,
+            } => {
                 let id = e.id();
                 let mut w = vec![tid, id];
                 w.extend(args.iter().map(|&a| ids[a]));
@@ -1363,25 +1933,41 @@ pub fn emit(prog: &Program) -> (Vec<u32>, Layout) {
                 ins(&mut e.body, op::OpExtInst, &w);
                 id
             }
-            Kind::StructPart { op: opc, args, member } => {
+            Kind::StructPart {
+                op: opc,
+                args,
+                member,
+            } => {
                 let st = e.ty(TyKey::Struct2(t));
                 let sid = e.id();
                 ins(&mut e.body, *opc, &[st, sid, ids[args[0]], ids[args[1]]]);
                 let id = e.id();
-                ins(&mut e.body, op::OpCompositeExtract, &[tid, id, sid, *member]);
+                ins(
+                    &mut e.body,
+                    op::OpCompositeExtract,
+                    &[tid, id, sid, *member],
+                );
                 id
             }
             Kind::Phi { args } => {
                 let (lt, lf, lm) = (e.id(), e.id(), e.id());
                 ins(&mut e.body, op::OpSelectionMerge, &[lm, 0]);
-                ins(&mut e.body, op::OpBranchConditional, &[ids[args[0]], lt, lf]);
+                ins(
+                    &mut e.body,
+                    op::OpBranchConditional,
+                    &[ids[args[0]], lt, lf],
+                );
                 ins(&mut e.body, op::OpLabel, &[lt]);
                 ins(&mut e.body, op::OpBranch, &[lm]);
                 ins(&mut e.body, op::OpLabel, &[lf]);
                 ins(&mut e.body, op::OpBranch, &[lm]);
                 ins(&mut e.body, op::OpLabel, &[lm]);
                 let id = e.id();
-                ins(&mut e.body, op::OpPhi, &[tid, id, ids[args[1]], lt, ids[args[2]], lf]);
+                ins(
+                    &mut e.body,
+                    op::OpPhi,
+                    &[tid, id, ids[args[1]], lt, ids[args[2]], lf],
+                );
                 id
             }
         };
@@ -1396,7 +1982,11 @@ pub fn emit(prog: &Program) -> (Vec<u32>, Layout) {
             } else {
                 let et = e.ty(TyKey::Val(t.elem()));
                 let x = e.id();
-                ins(&mut e.body, op::OpCompositeExtract, &[et, x, ids[i], u32::from(lane)]);
+                ins(
+                    &mut e.body,
+                    op::OpCompositeExtract,
+                    &[et, x, ids[i], u32::from(lane)],
+                );
                 x
             };
             let word = lane_to_word(&mut e, v, t.s);
@@ -1404,7 +1994,11 @@ pub fn emit(prog: &Program) -> (Vec<u32>, Layout) {
             let idx = e.id();
             ins(&mut e.body, op::OpIAdd, &[u32t, idx, base_out, k]);
             let p = e.id();
-            ins(&mut e.body, op::OpAccessChain, &[ptr_u32, p, out_var, zero, idx]);
+            ins(
+                &mut e.body,
+                op::OpAccessChain,
+                &[ptr_u32, p, out_var, zero, idx],
+            );
             ins(&mut e.body, op::OpStore, &[p, word]);
         }
     }
@@ -1423,13 +2017,23 @@ pub fn emit(prog: &Program) -> (Vec<u32>, Layout) {
     ep.extend(str_words("main"));
     ep.push(gid_var);
     ins(&mut out, op::OpEntryPoint, &ep);
-    ins(&mut out, op::OpExecutionMode, &[main, 17, THREADS as u32, 1, 1]);
+    ins(
+        &mut out,
+        op::OpExecutionMode,
+        &[main, 17, THREADS as u32, 1, 1],
+    );
     out.extend_from_slice(&e.decorations);
     out.extend_from_slice(&e.globals);
     ins(&mut out, op::OpFunction, &[void, main, 0, void_fn]);
     out.extend_from_slice(&e.body);
     out[3] = e.bound;
-    (out, Layout { first_word, words_per_thread })
+    (
+        out,
+        Layout {
+            first_word,
+            words_per_thread,
+        },
+    )
 }
 
 fn word_to_lane(e: &mut Emitter, w: u32, s: Sc) -> u32 {
@@ -1572,16 +2176,28 @@ fn fmt_lane(s: Sc, bits: u64) -> String {
 }
 
 fn min_normal(s: Sc) -> f64 {
-    if s == Sc::F16 { 2f64.powi(-14) } else { 2f64.powi(-126) }
+    if s == Sc::F16 {
+        2f64.powi(-14)
+    } else {
+        2f64.powi(-126)
+    }
 }
 
 fn max_finite(s: Sc) -> f64 {
-    if s == Sc::F16 { 65504.0 } else { f64::from(f32::MAX) }
+    if s == Sc::F16 {
+        65504.0
+    } else {
+        f64::from(f32::MAX)
+    }
 }
 
 /// `x` with a denormal flushed to a zero of the same sign, as the GPU may do.
 fn flush_denormal(s: Sc, x: f64) -> f64 {
-    if x != 0.0 && x.abs() < min_normal(s) { 0.0f64.copysign(x) } else { x }
+    if x != 0.0 && x.abs() < min_normal(s) {
+        0.0f64.copysign(x)
+    } else {
+        x
+    }
 }
 
 /// The lane bits of `v` rounded to nearest-even in the lane type (f16 without double rounding through f32).
@@ -1600,7 +2216,10 @@ fn float_bits(s: Sc, v: f64) -> u64 {
         .copied()
         .filter(|&c| c & 0x7c00 != 0x7c00 && (c & 0x8000) == (h & 0x8000))
         .min_by(|&a, &b| {
-            let (da, db) = ((f64::from(f16_to_f32(a)) - v).abs(), (f64::from(f16_to_f32(b)) - v).abs());
+            let (da, db) = (
+                (f64::from(f16_to_f32(a)) - v).abs(),
+                (f64::from(f16_to_f32(b)) - v).abs(),
+            );
             da.partial_cmp(&db).unwrap().then((a & 1).cmp(&(b & 1)))
         })
         .unwrap_or(h);
@@ -1608,7 +2227,11 @@ fn float_bits(s: Sc, v: f64) -> u64 {
 }
 
 fn ulp(s: Sc, x: f64) -> f64 {
-    let (mant, min_sub) = if s == Sc::F16 { (10, 2f64.powi(-24)) } else { (23, 2f64.powi(-149)) };
+    let (mant, min_sub) = if s == Sc::F16 {
+        (10, 2f64.powi(-24))
+    } else {
+        (23, 2f64.powi(-149))
+    };
     let a = x.abs();
     if !a.is_finite() || a < min_normal(s) {
         return min_sub;
@@ -1641,7 +2264,9 @@ fn float_ok(tol: Tol, s: Sc, a: u64, b: u64, scale: f64) -> bool {
         // One side rounds past the largest finite value: fine for approximate operations near overflow.
         let other = if x.is_infinite() { y } else { x };
         let inf = if x.is_infinite() { x } else { y };
-        return other.is_finite() && other.signum() == inf.signum() && other.abs() >= max_finite(s) / 2.0;
+        return other.is_finite()
+            && other.signum() == inf.signum()
+            && other.abs() >= max_finite(s) / 2.0;
     }
     let mag = x.abs().max(y.abs()).max(scale);
     let diff = (fx - fy).abs();
@@ -1667,12 +2292,22 @@ pub fn cpu_eval(prog: &Program, i: usize, args: &[Vec<u64>]) -> Option<Vec<u64>>
     let mask = t.s.mask();
     let n = t.n as usize;
     let aty = |k: usize| prog.nodes[node.args()[k]].ty;
-    let lanes = |f: &dyn Fn(usize) -> Option<u64>| -> Option<Vec<u64>> { (0..n).map(|l| f(l).map(|v| v & mask)).collect() };
+    let lanes = |f: &dyn Fn(usize) -> Option<u64>| -> Option<Vec<u64>> {
+        (0..n).map(|l| f(l).map(|v| v & mask)).collect()
+    };
     let fbool = |b: bool| u64::from(b);
     match &node.kind {
         Kind::Leaf(_) | Kind::Const(_) => None,
-        Kind::Phi { .. } => lanes(&|l| Some(if args[0][0] != 0 { args[1][l] } else { args[2][l] })),
-        Kind::StructPart { op: opc, member, .. } => {
+        Kind::Phi { .. } => lanes(&|l| {
+            Some(if args[0][0] != 0 {
+                args[1][l]
+            } else {
+                args[2][l]
+            })
+        }),
+        Kind::StructPart {
+            op: opc, member, ..
+        } => {
             let (a, b) = (&args[0], &args[1]);
             lanes(&|l| {
                 let (x, y) = (a[l], b[l]);
@@ -1702,16 +2337,32 @@ pub fn cpu_eval(prog: &Program, i: usize, args: &[Vec<u64>]) -> Option<Vec<u64>>
                 glsl::SMin => lanes(&|l| Some(sext(a(0, l), w).min(sext(a(1, l), w)) as u64)),
                 glsl::SMax => lanes(&|l| Some(sext(a(0, l), w).max(sext(a(1, l), w)) as u64)),
                 glsl::UClamp => lanes(&|l| Some(a(0, l).max(a(1, l)).min(a(2, l)))),
-                glsl::SClamp => lanes(&|l| Some(sext(a(0, l), w).max(sext(a(1, l), w)).min(sext(a(2, l), w)) as u64)),
-                glsl::FindILsb => lanes(&|l| Some(if a(0, l) == 0 { u64::MAX } else { u64::from(a(0, l).trailing_zeros()) })),
+                glsl::SClamp => lanes(&|l| {
+                    Some(sext(a(0, l), w).max(sext(a(1, l), w)).min(sext(a(2, l), w)) as u64)
+                }),
+                glsl::FindILsb => lanes(&|l| {
+                    Some(if a(0, l) == 0 {
+                        u64::MAX
+                    } else {
+                        u64::from(a(0, l).trailing_zeros())
+                    })
+                }),
                 glsl::FindUMsb => lanes(&|l| {
                     let v = a(0, l);
-                    Some(if v == 0 { u64::MAX } else { u64::from(63 - v.leading_zeros()) })
+                    Some(if v == 0 {
+                        u64::MAX
+                    } else {
+                        u64::from(63 - v.leading_zeros())
+                    })
                 }),
                 glsl::FindSMsb => lanes(&|l| {
                     let v = sext(a(0, l), 32);
                     let u = if v < 0 { !v as u64 } else { v as u64 } & 0xffff_ffff;
-                    Some(if u == 0 { u64::MAX } else { u64::from(63 - u.leading_zeros()) })
+                    Some(if u == 0 {
+                        u64::MAX
+                    } else {
+                        u64::from(63 - u.leading_zeros())
+                    })
                 }),
                 glsl::FAbs if t.s.is_float() => lanes(&|l| Some(a(0, l) & (mask >> 1))),
                 // Step(edge, x) = x < edge ? 0 : 1 (a NaN operand makes the comparison false: 1).
@@ -1742,24 +2393,38 @@ pub fn cpu_eval(prog: &Program, i: usize, args: &[Vec<u64>]) -> Option<Vec<u64>>
                 op::OpSMod => lanes(&|l| {
                     let (x, y) = (sa(0, l), sa(1, l));
                     let r = x.checked_rem(y)?;
-                    Some((if r != 0 && (r < 0) != (y < 0) { r + y } else { r }) as u64)
+                    Some(
+                        (if r != 0 && (r < 0) != (y < 0) {
+                            r + y
+                        } else {
+                            r
+                        }) as u64,
+                    )
                 }),
                 op::OpSNegate => lanes(&|l| Some(a(0, l).wrapping_neg())),
                 op::OpNot => lanes(&|l| Some(!a(0, l))),
                 op::OpBitwiseAnd => lanes(&|l| Some(a(0, l) & a(1, l))),
                 op::OpBitwiseOr => lanes(&|l| Some(a(0, l) | a(1, l))),
                 op::OpBitwiseXor => lanes(&|l| Some(a(0, l) ^ a(1, l))),
-                op::OpShiftLeftLogical => lanes(&|l| (a(1, l) < u64::from(w)).then(|| a(0, l) << a(1, l))),
-                op::OpShiftRightLogical => lanes(&|l| (a(1, l) < u64::from(w)).then(|| a(0, l) >> a(1, l))),
-                op::OpShiftRightArithmetic => {
-                    lanes(&|l| (a(1, l) < u64::from(w)).then(|| (sext(a(0, l), w) >> a(1, l)) as u64))
+                op::OpShiftLeftLogical => {
+                    lanes(&|l| (a(1, l) < u64::from(w)).then(|| a(0, l) << a(1, l)))
                 }
+                op::OpShiftRightLogical => {
+                    lanes(&|l| (a(1, l) < u64::from(w)).then(|| a(0, l) >> a(1, l)))
+                }
+                op::OpShiftRightArithmetic => lanes(&|l| {
+                    (a(1, l) < u64::from(w)).then(|| (sext(a(0, l), w) >> a(1, l)) as u64)
+                }),
                 op::OpBitFieldInsert => lanes(&|l| {
                     let (off, cnt) = (args[2][0], args[3][0]);
                     if off + cnt > u64::from(w) {
                         return None;
                     }
-                    let m = if cnt == 64 { u64::MAX } else { ((1u64 << cnt) - 1) << off };
+                    let m = if cnt == 64 {
+                        u64::MAX
+                    } else {
+                        ((1u64 << cnt) - 1) << off
+                    };
                     Some((a(0, l) & !m) | ((a(1, l) << off) & m))
                 }),
                 op::OpBitFieldUExtract | op::OpBitFieldSExtract => lanes(&|l| {
@@ -1771,7 +2436,11 @@ pub fn cpu_eval(prog: &Program, i: usize, args: &[Vec<u64>]) -> Option<Vec<u64>>
                         return Some(0);
                     }
                     let v = (a(0, l) >> off) & ((1u64 << cnt) - 1);
-                    Some(if opc == op::OpBitFieldSExtract { sext(v, cnt as u32) as u64 } else { v })
+                    Some(if opc == op::OpBitFieldSExtract {
+                        sext(v, cnt as u32) as u64
+                    } else {
+                        v
+                    })
                 }),
                 op::OpBitReverse => lanes(&|l| Some(a(0, l).reverse_bits() >> (64 - w))),
                 op::OpBitCount => lanes(&|l| Some(u64::from(a(0, l).count_ones()))),
@@ -1787,7 +2456,9 @@ pub fn cpu_eval(prog: &Program, i: usize, args: &[Vec<u64>]) -> Option<Vec<u64>>
                     (v >= -lim && v < lim).then_some(v as i64 as u64)
                 }),
                 op::OpIEqual | op::OpLogicalEqual => lanes(&|l| Some(fbool(a(0, l) == a(1, l)))),
-                op::OpINotEqual | op::OpLogicalNotEqual => lanes(&|l| Some(fbool(a(0, l) != a(1, l)))),
+                op::OpINotEqual | op::OpLogicalNotEqual => {
+                    lanes(&|l| Some(fbool(a(0, l) != a(1, l))))
+                }
                 op::OpUGreaterThan => lanes(&|l| Some(fbool(a(0, l) > a(1, l)))),
                 op::OpUGreaterThanEqual => lanes(&|l| Some(fbool(a(0, l) >= a(1, l)))),
                 op::OpULessThan => lanes(&|l| Some(fbool(a(0, l) < a(1, l)))),
@@ -1845,7 +2516,11 @@ pub fn cpu_eval(prog: &Program, i: usize, args: &[Vec<u64>]) -> Option<Vec<u64>>
                 }),
                 op::OpFNegate => lanes(&|l| Some(a(0, l) ^ (1u64 << (w - 1)))),
                 op::OpSelect => lanes(&|l| {
-                    let c = if aty(0).n == 1 { args[0][0] } else { args[0][l] };
+                    let c = if aty(0).n == 1 {
+                        args[0][0]
+                    } else {
+                        args[0][l]
+                    };
                     Some(if c != 0 { a(1, l) } else { a(2, l) })
                 }),
                 op::OpCopyObject => lanes(&|l| Some(a(0, l))),
@@ -1859,7 +2534,13 @@ pub fn cpu_eval(prog: &Program, i: usize, args: &[Vec<u64>]) -> Option<Vec<u64>>
                     lanes(&|l| Some((bits >> (l as u32 * w)) as u64))
                 }
                 op::OpCompositeExtract => Some(vec![args[0][lits[0] as usize]]),
-                op::OpCompositeInsert => lanes(&|l| Some(if l == lits[0] as usize { args[0][0] } else { a(1, l) })),
+                op::OpCompositeInsert => lanes(&|l| {
+                    Some(if l == lits[0] as usize {
+                        args[0][0]
+                    } else {
+                        a(1, l)
+                    })
+                }),
                 op::OpCompositeConstruct => {
                     let all: Vec<u64> = args.iter().flatten().copied().collect();
                     (all.len() == n).then_some(all)
@@ -1871,7 +2552,11 @@ pub fn cpu_eval(prog: &Program, i: usize, args: &[Vec<u64>]) -> Option<Vec<u64>>
                 op::OpVectorExtractDynamic => args[0].get(args[1][0] as usize).map(|&v| vec![v]),
                 op::OpVectorInsertDynamic => {
                     let i = args[2][0] as usize;
-                    (i < n).then(|| (0..n).map(|l| if l == i { args[1][0] } else { args[0][l] }).collect())
+                    (i < n).then(|| {
+                        (0..n)
+                            .map(|l| if l == i { args[1][0] } else { args[0][l] })
+                            .collect()
+                    })
                 }
                 _ => None,
             }
@@ -1883,7 +2568,14 @@ pub fn cpu_eval(prog: &Program, i: usize, args: &[Vec<u64>]) -> Option<Vec<u64>>
 /// arguments flushed when `flush`, zero arguments given the sign of `zero` unless it is NaN), or `None` when not
 /// modelled. It arbitrates a divergence between ours and the
 /// reference: the side within the node's tolerance of it is right.
-pub fn host_float(prog: &Program, i: usize, args: &[Vec<u64>], lane: usize, flush: bool, zero: f64) -> Option<f64> {
+pub fn host_float(
+    prog: &Program,
+    i: usize,
+    args: &[Vec<u64>],
+    lane: usize,
+    flush: bool,
+    zero: f64,
+) -> Option<f64> {
     let node = &prog.nodes[i];
     let s = node.ty.s;
     if !s.is_float() {
@@ -1897,7 +2589,11 @@ pub fn host_float(prog: &Program, i: usize, args: &[Vec<u64>], lane: usize, flus
         }
         // `zero` (+0.0 or -0.0) replaces float zero operands: without SignedZeroInfNanPreserve the sign of a zero
         // may be ignored (NaN `zero` keeps them).
-        if v == 0.0 && aty(k).s.is_float() && !zero.is_nan() { zero } else { v }
+        if v == 0.0 && aty(k).s.is_float() && !zero.is_nan() {
+            zero
+        } else {
+            v
+        }
     };
     // Lane `lane` of argument k (scalars broadcast).
     let f = |k: usize| get(k, if aty(k).n == 1 { 0 } else { lane });
@@ -1910,7 +2606,13 @@ pub fn host_float(prog: &Program, i: usize, args: &[Vec<u64>], lane: usize, flus
             glsl::Trunc => f(0).trunc(),
             glsl::FSign => {
                 let x = f(0);
-                if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
+                if x > 0.0 {
+                    1.0
+                } else if x < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                }
             }
             glsl::Floor => f(0).floor(),
             glsl::Ceil => f(0).ceil(),
@@ -1949,7 +2651,11 @@ pub fn host_float(prog: &Program, i: usize, args: &[Vec<u64>], lane: usize, flus
             glsl::Ldexp => {
                 let et = aty(1);
                 let bits = args[1][if et.n == 1 { 0 } else { lane }];
-                let e = if et.s.signed() { sext(bits, et.s.width()) } else { bits as i64 };
+                let e = if et.s.signed() {
+                    sext(bits, et.s.width())
+                } else {
+                    bits as i64
+                };
                 f(0) * 2f64.powi(e.clamp(-2000, 2000) as i32)
             }
             glsl::Length => dot(&all(0), &all(0)).sqrt(),
@@ -1964,13 +2670,21 @@ pub fn host_float(prog: &Program, i: usize, args: &[Vec<u64>], lane: usize, flus
             }
             glsl::Normalize => f(0) / dot(&all(0), &all(0)).sqrt(),
             glsl::FaceForward => {
-                if dot(&all(2), &all(1)) < 0.0 { f(0) } else { -f(0) }
+                if dot(&all(2), &all(1)) < 0.0 {
+                    f(0)
+                } else {
+                    -f(0)
+                }
             }
             glsl::Reflect => f(0) - 2.0 * dot(&all(1), &all(0)) * f(1),
             glsl::Refract => {
                 let (d, eta) = (dot(&all(1), &all(0)), get(2, 0));
                 let k = 1.0 - eta * eta * (1.0 - d * d);
-                if k < 0.0 { 0.0 } else { eta * f(0) - (eta * d + k.sqrt()) * f(1) }
+                if k < 0.0 {
+                    0.0
+                } else {
+                    eta * f(0) - (eta * d + k.sqrt()) * f(1)
+                }
             }
             _ => return None,
         },
@@ -1982,7 +2696,11 @@ pub fn host_float(prog: &Program, i: usize, args: &[Vec<u64>], lane: usize, flus
             op::OpFRem => frem(f(0), f(1)),
             op::OpFMod => {
                 let r = frem(f(0), f(1));
-                if r != 0.0 && (r < 0.0) != (f(1) < 0.0) { r + f(1) } else { r }
+                if r != 0.0 && (r < 0.0) != (f(1) < 0.0) {
+                    r + f(1)
+                } else {
+                    r
+                }
             }
             op::OpDot => dot(&all(0), &all(1)),
             op::OpConvertSToF => sext(args[0][lane], aty(0).s.width()) as f64,
@@ -2027,8 +2745,7 @@ fn int_undefined(prog: &Program, i: usize, args: &[Vec<u64>], lane: usize, opc: 
     }
 }
 
-const INTERMEDIATE_OVERFLOW: &str =
-    "a product or partial sum overflows the type (Vulkan: precision inherited from the component operations)";
+const INTERMEDIATE_OVERFLOW: &str = "a product or partial sum overflows the type (Vulkan: precision inherited from the component operations)";
 
 /// Whether a product or partial sum of a dot-product-shaped operation (Dot, Length, Distance, Normalize, Reflect,
 /// Refract, FaceForward, Cross) or of FMix's `x * (1 - a) + y * a` leaves the type's finite range.
@@ -2063,7 +2780,9 @@ fn intermediate_overflow(prog: &Program, i: usize, args: &[Vec<u64>], flush: boo
             glsl::Reflect | glsl::Refract => {
                 let (iv, nv) = (vals(0), vals(1));
                 let d: f64 = iv.iter().zip(&nv).map(|(a, b)| a * b).sum();
-                dot_over(&nv, &iv) || nv.iter().any(|n| (2.0 * d * n).abs() > max) || (d * d).abs() > max
+                dot_over(&nv, &iv)
+                    || nv.iter().any(|n| (2.0 * d * n).abs() > max)
+                    || (d * d).abs() > max
             }
             glsl::FaceForward => dot_over(&vals(2), &vals(1)),
             glsl::Cross => {
@@ -2086,19 +2805,35 @@ fn intermediate_overflow(prog: &Program, i: usize, args: &[Vec<u64>], flush: boo
 
 /// Why SPIR-V or GLSL.std.450 leaves this lane's result undefined or implementation-defined, if it does (`args`: the
 /// argument lanes both sides agree on). A divergent lane with a reason is excluded, not reported.
-pub fn spec_exclusion(prog: &Program, i: usize, args: &[Vec<u64>], lane: usize) -> Option<&'static str> {
+pub fn spec_exclusion(
+    prog: &Program,
+    i: usize,
+    args: &[Vec<u64>],
+    lane: usize,
+) -> Option<&'static str> {
     // A domain rule applies to the operands the GPU really used: as given, or with denormals flushed.
-    spec_exclusion_as(prog, i, args, lane, false).or_else(|| spec_exclusion_as(prog, i, args, lane, true))
+    spec_exclusion_as(prog, i, args, lane, false)
+        .or_else(|| spec_exclusion_as(prog, i, args, lane, true))
 }
 
-fn spec_exclusion_as(prog: &Program, i: usize, args: &[Vec<u64>], lane: usize, flush: bool) -> Option<&'static str> {
+fn spec_exclusion_as(
+    prog: &Program,
+    i: usize,
+    args: &[Vec<u64>],
+    lane: usize,
+    flush: bool,
+) -> Option<&'static str> {
     let node = &prog.nodes[i];
     let s = node.ty.s;
     let arg_f = |k: usize| -> f64 {
         let at = prog.nodes[node.args()[k]].ty;
         let l = if at.n == 1 { 0 } else { lane };
         let v = lane_f64(at.s, args[k][l]);
-        if flush && at.s.is_float() { flush_denormal(at.s, v) } else { v }
+        if flush && at.s.is_float() {
+            flush_denormal(at.s, v)
+        } else {
+            v
+        }
     };
     let any_nan = |ks: &[usize]| ks.iter().any(|&k| arg_f(k).is_nan());
     match &node.kind {
@@ -2106,9 +2841,17 @@ fn spec_exclusion_as(prog: &Program, i: usize, args: &[Vec<u64>], lane: usize, f
             // "Which operand is the result is undefined if one of the operands is a NaN."
             glsl::FMin | glsl::FMax if any_nan(&[0, 1]) => Some("FMin/FMax with a NaN operand"),
             glsl::FClamp if any_nan(&[0, 1, 2]) => Some("FClamp with a NaN operand"),
-            glsl::FClamp | glsl::NClamp if arg_f(1) > arg_f(2) => Some("clamp with minVal > maxVal"),
-            glsl::SmoothStep if !(arg_f(0) < arg_f(1)) => Some("SmoothStep with edge0 >= edge1"),
-            glsl::Pow if arg_f(0) < 0.0 || (arg_f(0) == 0.0 && arg_f(1) <= 0.0) => Some("Pow with x < 0, or x = 0 and y <= 0"),
+            glsl::FClamp | glsl::NClamp if arg_f(1) > arg_f(2) => {
+                Some("clamp with minVal > maxVal")
+            }
+            glsl::SmoothStep
+                if arg_f(0).partial_cmp(&arg_f(1)) != Some(std::cmp::Ordering::Less) =>
+            {
+                Some("SmoothStep with edge0 >= edge1")
+            }
+            glsl::Pow if arg_f(0) < 0.0 || (arg_f(0) == 0.0 && arg_f(1) <= 0.0) => {
+                Some("Pow with x < 0, or x = 0 and y <= 0")
+            }
             glsl::Log | glsl::Log2 if arg_f(0) < 0.0 => Some("Log of x < 0"),
             glsl::Sqrt if arg_f(0) < 0.0 => Some("Sqrt of x < 0"),
             glsl::InverseSqrt if arg_f(0) <= 0.0 => Some("InverseSqrt of x <= 0"),
@@ -2116,12 +2859,20 @@ fn spec_exclusion_as(prog: &Program, i: usize, args: &[Vec<u64>], lane: usize, f
             glsl::Acosh if arg_f(0) < 1.0 => Some("Acosh with x < 1"),
             glsl::Atanh if arg_f(0).abs() >= 1.0 => Some("Atanh with |x| >= 1"),
             glsl::Atan2 if arg_f(0) == 0.0 && arg_f(1) == 0.0 => Some("Atan2(0, 0)"),
-            glsl::Length | glsl::Distance | glsl::Normalize | glsl::Reflect | glsl::FaceForward | glsl::Cross | glsl::FMix
+            glsl::Length
+            | glsl::Distance
+            | glsl::Normalize
+            | glsl::Reflect
+            | glsl::FaceForward
+            | glsl::Cross
+            | glsl::FMix
                 if intermediate_overflow(prog, i, args, flush) =>
             {
                 Some(INTERMEDIATE_OVERFLOW)
             }
-            glsl::Refract if intermediate_overflow(prog, i, args, flush) => Some(INTERMEDIATE_OVERFLOW),
+            glsl::Refract if intermediate_overflow(prog, i, args, flush) => {
+                Some(INTERMEDIATE_OVERFLOW)
+            }
             glsl::FaceForward => {
                 // The sign of dot(Nref, I) picks the result: undecidable when it is within rounding of 0.
                 let at = prog.nodes[node.args()[1]].ty;
@@ -2148,27 +2899,44 @@ fn spec_exclusion_as(prog: &Program, i: usize, args: &[Vec<u64>], lane: usize, f
                 let dot: f64 = (0..at.n as usize).map(|l| fv(0, l) * fv(1, l)).sum();
                 let eta = lane_f64(prog.nodes[node.args()[2]].ty.s, args[2][0]);
                 let t = eta * eta * (1.0 - dot * dot);
-                (dot * dot > max_finite(s) || t.abs() > max_finite(s)).then_some("Refract whose k overflows the type")
+                (dot * dot > max_finite(s) || t.abs() > max_finite(s))
+                    .then_some("Refract whose k overflows the type")
             }
             glsl::Ldexp => {
                 // The exponent is read with its declared signedness.
                 let at = prog.nodes[node.args()[1]].ty;
                 let bits = args[1][if at.n == 1 { 0 } else { lane }];
-                let e = if at.s.signed() { sext(bits, at.s.width()) } else { bits as i64 };
+                let e = if at.s.signed() {
+                    sext(bits, at.s.width())
+                } else {
+                    bits as i64
+                };
                 if e > 128 {
                     // "If exp is greater than +128 (single precision) ... the value returned is undefined."
                     return Some("Ldexp with exp > 128");
                 }
                 let v = arg_f(0) * 2f64.powi(e.clamp(-2000, 2000) as i32);
-                (arg_f(0).is_finite() && !(v.abs() <= max_finite(s))).then_some("Ldexp result too large to represent")
+                (arg_f(0).is_finite()
+                    && !matches!(
+                        v.abs().partial_cmp(&max_finite(s)),
+                        Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                    ))
+                .then_some("Ldexp result too large to represent")
             }
             _ => None,
         },
-        Kind::Core { op: op::OpDot, .. } if intermediate_overflow(prog, i, args, flush) => Some(INTERMEDIATE_OVERFLOW),
+        Kind::Core { op: op::OpDot, .. } if intermediate_overflow(prog, i, args, flush) => {
+            Some(INTERMEDIATE_OVERFLOW)
+        }
         // Integer and conversion domains the generator's sanitizers normally keep (a Metal defect upstream can
         // defeat a sanitizer, e.g. a wrong UMod feeding a bit-field count).
-        Kind::Core { op: opc, .. } if int_undefined(prog, i, args, lane, *opc) => Some("integer operation outside its defined domain"),
-        Kind::Core { op: op::OpFRem | op::OpFMod, .. } => {
+        Kind::Core { op: opc, .. } if int_undefined(prog, i, args, lane, *opc) => {
+            Some("integer operation outside its defined domain")
+        }
+        Kind::Core {
+            op: op::OpFRem | op::OpFMod,
+            ..
+        } => {
             let (x, y) = (arg_f(0), arg_f(1));
             let digits = if s == Sc::F16 { 11 } else { 24 };
             if flush_denormal(s, y) == 0.0 {
@@ -2182,7 +2950,13 @@ fn spec_exclusion_as(prog: &Program, i: usize, args: &[Vec<u64>], lane: usize, f
                 // The same when rounding the quotient (computed in float, also for half) crosses an integer.
                 let q = x / y;
                 let qr = f64::from(q as f32);
-                let int = |v: f64| if matches!(node.kind, Kind::Core { op: op::OpFMod, .. }) { v.floor() } else { v.trunc() };
+                let int = |v: f64| {
+                    if matches!(node.kind, Kind::Core { op: op::OpFMod, .. }) {
+                        v.floor()
+                    } else {
+                        v.trunc()
+                    }
+                };
                 (int(q) != int(qr)).then_some("FRem/FMod whose rounded quotient crosses an integer")
             }
         }
@@ -2195,7 +2969,12 @@ fn spec_exclusion_as(prog: &Program, i: usize, args: &[Vec<u64>], lane: usize, f
 /// External tools the fuzzer needs, or why it cannot run.
 pub fn tools_available() -> Result<(), String> {
     for tool in ["spirv-val", "spirv-cross"] {
-        let ok = Command::new(tool).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
+        let ok = Command::new(tool)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok();
         if !ok {
             return Err(format!("{tool} is not installed"));
         }
@@ -2203,7 +2982,8 @@ pub fn tools_available() -> Result<(), String> {
     // A tiny run proves the Metal device works.
     let msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void main0(device const uint* s [[buffer(0)]], \
                device uint* d [[buffer(1)]], uint g [[thread_position_in_grid]]) { d[g] = s[g] + 1; }\n";
-    let out = crate::oracle_run_compute_words(None, Some(msl), MslMathMode::Relaxed, &[41; 64], 64, 64)?;
+    let out =
+        crate::oracle_run_compute_words(None, Some(msl), MslMathMode::Relaxed, &[41; 64], 64, 64)?;
     if out[0] != 42 {
         return Err("Metal device returned a wrong value for the probe kernel".into());
     }
@@ -2222,12 +3002,18 @@ fn pipe(tool: &str, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
     let mut stdin = child.stdin.take().expect("stdin");
     let data = input.to_vec();
     let writer = std::thread::spawn(move || stdin.write_all(&data));
-    let out = child.wait_with_output().map_err(|e| format!("{tool}: {e}"))?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("{tool}: {e}"))?;
     let _ = writer.join();
     if out.status.success() {
         Ok(out.stdout)
     } else {
-        Err(format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout)))
+        Err(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        ))
     }
 }
 
@@ -2236,8 +3022,18 @@ pub fn spirv_val(spv: &[u8]) -> Result<(), String> {
 }
 
 pub fn reference_msl(spv: &[u8]) -> Result<String, String> {
-    pipe("spirv-cross", &["-", "--msl", "--msl-version", "30100", "--msl-decoration-binding"], spv)
-        .map(|o| String::from_utf8_lossy(&o).into_owned())
+    pipe(
+        "spirv-cross",
+        &[
+            "-",
+            "--msl",
+            "--msl-version",
+            "30100",
+            "--msl-decoration-binding",
+        ],
+        spv,
+    )
+    .map(|o| String::from_utf8_lossy(&o).into_owned())
 }
 
 pub fn translate(spv: &[u8]) -> Result<Vec<u8>, (i32, String)> {
@@ -2302,14 +3098,16 @@ impl Outcome {
     /// A finding: a translator divergence, a translator error on valid input, a load failure, or a generator bug.
     pub fn failed(&self) -> bool {
         !self.mismatches.is_empty()
-            || matches!(self.status, Status::Invalid(_) | Status::TranslatorError(..) | Status::RunError(_))
+            || matches!(
+                self.status,
+                Status::Invalid(_) | Status::TranslatorError(..) | Status::RunError(_)
+            )
     }
 }
 
 /// Runs `prog` over `input` both ways and compares node by node.
 pub fn run_program(seed: u64, prog: &Program, input: &[u32]) -> (Outcome, Option<Evidence>) {
-    let mut outcome =
-        Outcome {
+    let mut outcome = Outcome {
         seed,
         status: Status::Ok,
         mismatches: Vec::new(),
@@ -2342,12 +3140,26 @@ pub fn run_program(seed: u64, prog: &Program, input: &[u32]) -> (Outcome, Option
     let out_words = layout.words_per_thread * THREADS;
     // The Metal compiler service can drop its XPC connection under load: retry those, not real failures.
     let run = |lib: Option<&[u8]>, msl: Option<&str>| {
-        let mut r = crate::oracle_run_compute_words(lib, msl, MslMathMode::Relaxed, input, out_words, THREADS);
+        let mut r = crate::oracle_run_compute_words(
+            lib,
+            msl,
+            MslMathMode::Relaxed,
+            input,
+            out_words,
+            THREADS,
+        );
         for attempt in 0..5 {
             match &r {
                 Err(e) if e.contains("XPC_ERROR") => {
                     std::thread::sleep(std::time::Duration::from_millis(250 << attempt));
-                    r = crate::oracle_run_compute_words(lib, msl, MslMathMode::Relaxed, input, out_words, THREADS);
+                    r = crate::oracle_run_compute_words(
+                        lib,
+                        msl,
+                        MslMathMode::Relaxed,
+                        input,
+                        out_words,
+                        THREADS,
+                    );
                 }
                 _ => break,
             }
@@ -2375,7 +3187,16 @@ pub fn run_program(seed: u64, prog: &Program, input: &[u32]) -> (Outcome, Option
     // Without a reference, ours is still judged by the exact host model (`compare` with `has_reference` false).
     let has_reference = refv.is_some();
     let reference = refv.unwrap_or_else(|| ours.clone());
-    let ev = Evidence { spv, lib, msl, ours, reference, has_reference, layout, input: input.to_vec() };
+    let ev = Evidence {
+        spv,
+        lib,
+        msl,
+        ours,
+        reference,
+        has_reference,
+        layout,
+        input: input.to_vec(),
+    };
     compare(prog, &ev, &mut outcome);
     if let Some(e) = no_ref {
         outcome.status = Status::NoReference(e);
@@ -2412,11 +3233,25 @@ fn expected_leaf(prog: &Program, i: usize, input: &[u32], thread: usize) -> Opti
                 .iter()
                 .map(|&wi| {
                     let w = u64::from(input[thread * IN_WORDS + wi as usize]);
-                    if node.ty.s == Sc::Bool { u64::from(w != 0) } else { w & node.ty.s.mask() }
+                    if node.ty.s == Sc::Bool {
+                        u64::from(w != 0)
+                    } else {
+                        w & node.ty.s.mask()
+                    }
                 })
                 .collect(),
         ),
-        Kind::Const(l) => Some(l.iter().map(|&b| if node.ty.s == Sc::Bool { u64::from(b != 0) } else { b }).collect()),
+        Kind::Const(l) => Some(
+            l.iter()
+                .map(|&b| {
+                    if node.ty.s == Sc::Bool {
+                        u64::from(b != 0)
+                    } else {
+                        b
+                    }
+                })
+                .collect(),
+        ),
         _ => None,
     }
 }
@@ -2427,12 +3262,18 @@ fn error_scale(prog: &Program, i: usize, args: &[Vec<u64>]) -> f64 {
     let node = &prog.nodes[i];
     let fvals = |k: usize| -> Vec<f64> {
         let at = prog.nodes[node.args()[k]].ty;
-        args[k].iter().map(|&b| lane_f64(at.s, b)).filter(|v| v.is_finite()).collect()
+        args[k]
+            .iter()
+            .map(|&b| lane_f64(at.s, b))
+            .filter(|v| v.is_finite())
+            .collect()
     };
     let max_abs = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
     if let Kind::Glsl { ext, .. } = node.kind {
         match ext {
-            glsl::FMix => return (max_abs(&fvals(0)) + max_abs(&fvals(1))) * (1.0 + max_abs(&fvals(2))),
+            glsl::FMix => {
+                return (max_abs(&fvals(0)) + max_abs(&fvals(1))) * (1.0 + max_abs(&fvals(2)));
+            }
             // I - 2 dot(N, I) N: judged on the size of the product.
             glsl::Reflect => {
                 let (i, nn) = (max_abs(&fvals(0)), max_abs(&fvals(1)));
@@ -2449,7 +3290,9 @@ fn error_scale(prog: &Program, i: usize, args: &[Vec<u64>]) -> f64 {
                 // is off by up to sqrt(2 ulp(1)); `scale` enters the tolerance times 1/512.
                 let s = node.ty.s;
                 let sqrt_err = (2.0 * ulp(s, 1.0)).sqrt() * (1.0 + eta) * nn * 512.0;
-                return eta * i + (eta * dot + (1.0 + eta * eta * dot * dot).sqrt()) * nn + sqrt_err;
+                return eta * i
+                    + (eta * dot + (1.0 + eta * eta * dot * dot).sqrt()) * nn
+                    + sqrt_err;
             }
             _ => {}
         }
@@ -2463,33 +3306,53 @@ fn error_scale(prog: &Program, i: usize, args: &[Vec<u64>]) -> f64 {
         .fold(0.0f64, f64::max)
 }
 
-const FROM_UNDEFINED: &str = "operand derived from an undefined result (the compiler may assume it away)";
+const FROM_UNDEFINED: &str =
+    "operand derived from an undefined result (the compiler may assume it away)";
 
 /// Per result lane of node `i`: whether an operand lane it reads is undefined (`undefined`, filled for earlier nodes).
 /// Elementwise operands taint their own lane, scalar and reshaped (dot, shuffle, extract...) operands every lane, and
 /// select / phi only through the condition and the operand they pick.
-fn undefined_operands(prog: &Program, i: usize, args: &[Vec<u64>], undefined: &[Vec<Vec<bool>>], th: usize) -> Vec<bool> {
+fn undefined_operands(
+    prog: &Program,
+    i: usize,
+    args: &[Vec<u64>],
+    undefined: &[Vec<Vec<bool>>],
+    th: usize,
+) -> Vec<bool> {
     let node = &prog.nodes[i];
     let n = node.ty.n as usize;
     let u = |k: usize, l: usize| -> bool {
         let a = node.args()[k];
         let ul = &undefined[a][th];
-        if prog.nodes[a].ty.n as usize == n && n > 1 { ul[l] } else { ul.iter().any(|&b| b) }
+        if prog.nodes[a].ty.n as usize == n && n > 1 {
+            ul[l]
+        } else {
+            ul.iter().any(|&b| b)
+        }
     };
     match &node.kind {
-        Kind::Core { op: op::OpSelect, .. } => (0..n)
+        Kind::Core {
+            op: op::OpSelect, ..
+        } => (0..n)
             .map(|l| {
-                let cl = if prog.nodes[node.args()[0]].ty.n == 1 { 0 } else { l };
+                let cl = if prog.nodes[node.args()[0]].ty.n == 1 {
+                    0
+                } else {
+                    l
+                };
                 u(0, l) || if args[0][cl] != 0 { u(1, l) } else { u(2, l) }
             })
             .collect(),
-        Kind::Phi { .. } => (0..n).map(|l| u(0, l) || if args[0][0] != 0 { u(1, l) } else { u(2, l) }).collect(),
-        _ => (0..n).map(|l| (0..node.args().len()).any(|k| u(k, l))).collect(),
+        Kind::Phi { .. } => (0..n)
+            .map(|l| u(0, l) || if args[0][0] != 0 { u(1, l) } else { u(2, l) })
+            .collect(),
+        _ => (0..n)
+            .map(|l| (0..node.args().len()).any(|k| u(k, l)))
+            .collect(),
     }
 }
 
-const NONFINITE_EXCLUSION: &str =
-    "NaN/Inf operand of an approximate float operation (no SignedZeroInfNanPreserve: Vulkan lets both sides assume none)";
+const NONFINITE_EXCLUSION: &str = "NaN/Inf operand of an approximate float operation (no SignedZeroInfNanPreserve: Vulkan lets both sides assume none)";
 
 /// Whether a float operand lane feeding result lane `lane` is NaN or infinite. Without the SignedZeroInfNanPreserve
 /// execution mode Vulkan lets an implementation assume operands are neither, so for an operation without an exact host
@@ -2502,7 +3365,11 @@ fn nonfinite_operand(prog: &Program, i: usize, args: &[Vec<u64>], lane: usize) -
             return false;
         }
         let nonfinite = |b: u64| !lane_f64(at.s, b).is_finite();
-        if at.n == node.ty.n && at.n > 1 { nonfinite(args[k][lane]) } else { args[k].iter().any(|&b| nonfinite(b)) }
+        if at.n == node.ty.n && at.n > 1 {
+            nonfinite(args[k][lane])
+        } else {
+            args[k].iter().any(|&b| nonfinite(b))
+        }
     })
 }
 
@@ -2529,8 +3396,11 @@ fn compare(prog: &Program, ev: &Evidence, outcome: &mut Outcome) {
             let r = ev.lanes(&ev.reference, i, th, t.n);
             same[i][th] = o == r;
             let args_same = node.args().iter().all(|&a| same[a][th]);
-            let args: Vec<Vec<u64>> =
-                node.args().iter().map(|&a| ev.lanes(&ev.ours, a, th, prog.nodes[a].ty.n)).collect();
+            let args: Vec<Vec<u64>> = node
+                .args()
+                .iter()
+                .map(|&a| ev.lanes(&ev.ours, a, th, prog.nodes[a].ty.n))
+                .collect();
             let from_undefined = undefined_operands(prog, i, &args, &undefined, th);
             undefined[i][th] = (0..t.n as usize)
                 .map(|l| from_undefined[l] || spec_exclusion(prog, i, &args, l).is_some())
@@ -2563,8 +3433,19 @@ fn compare(prog: &Program, ev: &Evidence, outcome: &mut Outcome) {
                 match c {
                     Some(c) => {
                         // Exact models: integers / bools / data movement bit for bit, float results as values.
-                        let cok = |x: u64| if t.s.is_float() { float_ok(Tol::Exact, t.s, x, c, 0.0) } else { x == c };
-                        if !cok(o[lane]) && ev.has_reference && args_same && o[lane] == r[lane] && !from_undefined[lane] {
+                        let cok = |x: u64| {
+                            if t.s.is_float() {
+                                float_ok(Tol::Exact, t.s, x, c, 0.0)
+                            } else {
+                                x == c
+                            }
+                        };
+                        if !cok(o[lane])
+                            && ev.has_reference
+                            && args_same
+                            && o[lane] == r[lane]
+                            && !from_undefined[lane]
+                        {
                             // SPIRV-Cross's MSL computes the same wrong bits: the Metal compiler, not the translator
                             // (kept apart, and saved for triage: a workaround may still be wanted).
                             platform.push(Mismatch {
@@ -2578,12 +3459,20 @@ fn compare(prog: &Program, ev: &Evidence, outcome: &mut Outcome) {
                             });
                         } else if !cok(o[lane]) {
                             record("ours/cpu", Some(c));
-                        } else if ev.has_reference && args_same && !cok(r[lane]) && !undefined[i][th][lane] {
+                        } else if ev.has_reference
+                            && args_same
+                            && !cok(r[lane])
+                            && !undefined[i][th][lane]
+                        {
                             *outcome.reference_defects.entry(node.name).or_default() += 1;
                         }
                     }
                     None => {
-                        let ok = if t.s.is_float() { float_ok(node.tol, t.s, o[lane], r[lane], scale) } else { o[lane] == r[lane] };
+                        let ok = if t.s.is_float() {
+                            float_ok(node.tol, t.s, o[lane], r[lane], scale)
+                        } else {
+                            o[lane] == r[lane]
+                        };
                         if !ok {
                             // Arbitrate with the f64 host value (operands as given or flushed): the side within the
                             // node's tolerance of it is right.
@@ -2593,7 +3482,9 @@ fn compare(prog: &Program, ev: &Evidence, outcome: &mut Outcome) {
                                 .filter_map(|(fl, z)| host_float(prog, i, &args, lane, fl, z))
                                 .map(|h| float_bits(t.s, h))
                                 .collect();
-                            let near = |x: u64| hosts.iter().any(|&h| float_ok(node.tol, t.s, x, h, scale));
+                            let near = |x: u64| {
+                                hosts.iter().any(|&h| float_ok(node.tol, t.s, x, h, scale))
+                            };
                             if nonfinite_operand(prog, i, &args, lane) {
                                 *outcome.excluded.entry(NONFINITE_EXCLUSION).or_default() += 1;
                             } else if hosts.is_empty() {
@@ -2622,7 +3513,13 @@ pub struct ProgBuilder {
 
 impl ProgBuilder {
     fn push(&mut self, ty: Ty, kind: Kind, tol: Tol, name: &'static str) -> usize {
-        self.prog.nodes.push(Node { ty, kind, tol, name, sanitizer: false });
+        self.prog.nodes.push(Node {
+            ty,
+            kind,
+            tol,
+            name,
+            sanitizer: false,
+        });
         self.prog.nodes.len() - 1
     }
     /// Lanes read from input words `words` (one per lane, low bits).
@@ -2633,32 +3530,99 @@ impl ProgBuilder {
     pub fn konst(&mut self, ty: Ty, lanes: &[u64]) -> usize {
         self.push(ty, Kind::Const(lanes.to_vec()), Tol::Move, "Const")
     }
-    pub fn core(&mut self, ty: Ty, opc: u16, args: &[usize], tol: Tol, name: &'static str) -> usize {
-        self.push(ty, Kind::Core { op: opc, args: args.to_vec(), lits: Vec::new() }, tol, name)
+    pub fn core(
+        &mut self,
+        ty: Ty,
+        opc: u16,
+        args: &[usize],
+        tol: Tol,
+        name: &'static str,
+    ) -> usize {
+        self.push(
+            ty,
+            Kind::Core {
+                op: opc,
+                args: args.to_vec(),
+                lits: Vec::new(),
+            },
+            tol,
+            name,
+        )
     }
-    pub fn glsl(&mut self, ty: Ty, ext: u32, args: &[usize], tol: Tol, name: &'static str) -> usize {
-        self.push(ty, Kind::Glsl { ext, args: args.to_vec() }, tol, name)
+    pub fn glsl(
+        &mut self,
+        ty: Ty,
+        ext: u32,
+        args: &[usize],
+        tol: Tol,
+        name: &'static str,
+    ) -> usize {
+        self.push(
+            ty,
+            Kind::Glsl {
+                ext,
+                args: args.to_vec(),
+            },
+            tol,
+            name,
+        )
     }
-    pub fn part(&mut self, ty: Ty, opc: u16, args: &[usize], member: u32, name: &'static str) -> usize {
-        self.push(ty, Kind::StructPart { op: opc, args: args.to_vec(), member }, Tol::Exact, name)
+    pub fn part(
+        &mut self,
+        ty: Ty,
+        opc: u16,
+        args: &[usize],
+        member: u32,
+        name: &'static str,
+    ) -> usize {
+        self.push(
+            ty,
+            Kind::StructPart {
+                op: opc,
+                args: args.to_vec(),
+                member,
+            },
+            Tol::Exact,
+            name,
+        )
     }
 }
 
 /// Translates and runs `prog` on `input` (THREADS * IN_WORDS words) with this crate only, then checks every lane
 /// against the host models (`cpu_eval` exactly, `host_float` within the node's tolerance), skipping lanes SPIR-V
 /// leaves undefined. `Ok(None)` when the GPU is unavailable; `Ok(Some(violations))` otherwise.
-pub fn check_ours_against_models(prog: &Program, input: &[u32]) -> Result<Option<Vec<String>>, String> {
-    assert_eq!(input.len(), THREADS * IN_WORDS, "input must hold THREADS * IN_WORDS words");
+pub fn check_ours_against_models(
+    prog: &Program,
+    input: &[u32],
+) -> Result<Option<Vec<String>>, String> {
+    assert_eq!(
+        input.len(),
+        THREADS * IN_WORDS,
+        "input must hold THREADS * IN_WORDS words"
+    );
     let (words, layout) = emit(prog);
     let spv = words_to_bytes(&words);
-    if let Ok(Err(e)) = Command::new("spirv-val").arg("--version").output().map(|_| spirv_val(&spv)) {
+    if let Ok(Err(e)) = Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .map(|_| spirv_val(&spv))
+    {
         return Err(format!("generated module is invalid: {e}"));
     }
     let lib = translate(&spv).map_err(|(rc, e)| format!("translate failed ({rc}): {e}"))?;
     let out_words = layout.words_per_thread * THREADS;
-    let ours = match crate::oracle_run_compute_words(Some(&lib), None, MslMathMode::Relaxed, input, out_words, THREADS) {
+    let ours = match crate::oracle_run_compute_words(
+        Some(&lib),
+        None,
+        MslMathMode::Relaxed,
+        input,
+        out_words,
+        THREADS,
+    ) {
         Ok(v) => v,
-        Err(e) if e.contains("no Metal device") || e.contains("MTLCreateSystemDefaultDevice") => return Ok(None),
+        Err(e) if e.contains("no Metal device") || e.contains("MTLCreateSystemDefaultDevice") => {
+            return Ok(None);
+        }
         Err(e) => return Err(e),
     };
     let ev = Evidence {
@@ -2678,8 +3642,11 @@ pub fn check_ours_against_models(prog: &Program, input: &[u32]) -> Result<Option
         let t = node.ty;
         for th in 0..THREADS {
             let o = ev.lanes(&ev.ours, i, th, t.n);
-            let args: Vec<Vec<u64>> =
-                node.args().iter().map(|&a| ev.lanes(&ev.ours, a, th, prog.nodes[a].ty.n)).collect();
+            let args: Vec<Vec<u64>> = node
+                .args()
+                .iter()
+                .map(|&a| ev.lanes(&ev.ours, a, th, prog.nodes[a].ty.n))
+                .collect();
             let from_undefined = undefined_operands(prog, i, &args, &undefined, th);
             undefined[i][th] = (0..t.n as usize)
                 .map(|l| from_undefined[l] || spec_exclusion(prog, i, &args, l).is_some())
@@ -2687,11 +3654,17 @@ pub fn check_ours_against_models(prog: &Program, input: &[u32]) -> Result<Option
             let cpu = expected_leaf(prog, i, &ev.input, th).or_else(|| cpu_eval(prog, i, &args));
             let scale = error_scale(prog, i, &args);
             for lane in 0..t.n as usize {
-                if undefined[i][th][lane] || (cpu.is_none() && nonfinite_operand(prog, i, &args, lane)) {
+                if undefined[i][th][lane]
+                    || (cpu.is_none() && nonfinite_operand(prog, i, &args, lane))
+                {
                     continue;
                 }
                 let model = if let Some(c) = &cpu {
-                    let ok = if t.s.is_float() { float_ok(Tol::Exact, t.s, o[lane], c[lane], 0.0) } else { o[lane] == c[lane] };
+                    let ok = if t.s.is_float() {
+                        float_ok(Tol::Exact, t.s, o[lane], c[lane], 0.0)
+                    } else {
+                        o[lane] == c[lane]
+                    };
                     (!ok).then_some(c[lane])
                 } else {
                     let hosts: Vec<u64> = [false, true]
@@ -2700,8 +3673,11 @@ pub fn check_ours_against_models(prog: &Program, input: &[u32]) -> Result<Option
                         .filter_map(|(fl, z)| host_float(prog, i, &args, lane, fl, z))
                         .map(|h| float_bits(t.s, h))
                         .collect();
-                    (!hosts.is_empty() && !hosts.iter().any(|&h| float_ok(node.tol, t.s, o[lane], h, scale)))
-                        .then(|| hosts[0])
+                    (!hosts.is_empty()
+                        && !hosts
+                            .iter()
+                            .any(|&h| float_ok(node.tol, t.s, o[lane], h, scale)))
+                    .then(|| hosts[0])
                 };
                 if let Some(m) = model {
                     let argv: Vec<String> = node
@@ -2710,7 +3686,13 @@ pub fn check_ours_against_models(prog: &Program, input: &[u32]) -> Result<Option
                         .zip(&args)
                         .map(|(&a, v)| {
                             let at = prog.nodes[a].ty;
-                            format!("[{}]", v.iter().map(|&b| fmt_lane(at.s, b)).collect::<Vec<_>>().join(", "))
+                            format!(
+                                "[{}]",
+                                v.iter()
+                                    .map(|&b| fmt_lane(at.s, b))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
                         })
                         .collect();
                     bad.push(format!(
@@ -2738,18 +3720,42 @@ pub fn run_case(seed: u64) -> (Program, Outcome, Option<Evidence>) {
 /// Every node's lanes for `thread` on both sides (and the host model's), for triage.
 pub fn dump(seed: u64, thread: usize) -> String {
     let (prog, o, ev) = run_case(seed);
-    let mut s = format!("seed {seed}: {:?}, {} mismatches\n", o.status, o.mismatches.len());
+    let mut s = format!(
+        "seed {seed}: {:?}, {} mismatches\n",
+        o.status,
+        o.mismatches.len()
+    );
     let Some(ev) = ev else { return s };
     for (i, node) in prog.nodes.iter().enumerate() {
         let f = |side: &[u32]| {
-            ev.lanes(side, i, thread, node.ty.n).iter().map(|&b| fmt_lane(node.ty.s, b)).collect::<Vec<_>>().join(", ")
+            ev.lanes(side, i, thread, node.ty.n)
+                .iter()
+                .map(|&b| fmt_lane(node.ty.s, b))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
-        let args: Vec<Vec<u64>> =
-            node.args().iter().map(|&a| ev.lanes(&ev.ours, a, thread, prog.nodes[a].ty.n)).collect();
+        let args: Vec<Vec<u64>> = node
+            .args()
+            .iter()
+            .map(|&a| ev.lanes(&ev.ours, a, thread, prog.nodes[a].ty.n))
+            .collect();
         let cpu = expected_leaf(&prog, i, &ev.input, thread).or_else(|| cpu_eval(&prog, i, &args));
-        let _ = writeln!(s, "{}\n    ours [{}]\n    ref  [{}]", prog.describe_node(i), f(&ev.ours), f(&ev.reference));
+        let _ = writeln!(
+            s,
+            "{}\n    ours [{}]\n    ref  [{}]",
+            prog.describe_node(i),
+            f(&ev.ours),
+            f(&ev.reference)
+        );
         if let Some(c) = cpu {
-            let _ = writeln!(s, "    cpu  [{}]", c.iter().map(|&b| fmt_lane(node.ty.s, b)).collect::<Vec<_>>().join(", "));
+            let _ = writeln!(
+                s,
+                "    cpu  [{}]",
+                c.iter()
+                    .map(|&b| fmt_lane(node.ty.s, b))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
     }
     s
@@ -2776,7 +3782,13 @@ pub fn isolate(prog: &Program, ev: &Evidence, i: usize, threads: &[usize]) -> (P
         }
         next_word += u16::from(at.n);
         new_args.push(p.nodes.len());
-        p.nodes.push(Node { ty: at, kind: Kind::Leaf(words), tol: Tol::Move, name: "Leaf", sanitizer: false });
+        p.nodes.push(Node {
+            ty: at,
+            kind: Kind::Leaf(words),
+            tol: Tol::Move,
+            name: "Leaf",
+            sanitizer: false,
+        });
     }
     let mut n = node.clone();
     if let Some(args) = n.args_mut() {
@@ -2804,7 +3816,13 @@ fn without(prog: &Program, k: usize) -> Program {
 
 /// Deletes every node it can (nodes nothing uses, one at a time) while node `target` still shows a mismatch of the
 /// same kind on the same input: the smallest program in which the divergence keeps its context.
-pub fn shrink(seed: u64, prog: &Program, input: &[u32], target: usize, what: &str) -> (Program, usize) {
+pub fn shrink(
+    seed: u64,
+    prog: &Program,
+    input: &[u32],
+    target: usize,
+    what: &str,
+) -> (Program, usize) {
     let mut cur = prog.clone();
     let mut t = target;
     loop {
@@ -2818,7 +3836,11 @@ pub fn shrink(seed: u64, prog: &Program, input: &[u32], target: usize, what: &st
             let cand = without(&cur, k);
             let nt = if k < t { t - 1 } else { t };
             let (o, _) = run_program(seed, &cand, input);
-            if o.mismatches.iter().chain(&o.platform).any(|m| m.node == nt && m.what == what) {
+            if o.mismatches
+                .iter()
+                .chain(&o.platform)
+                .any(|m| m.node == nt && m.what == what)
+            {
                 cur = cand;
                 t = nt;
                 changed = true;
@@ -2839,11 +3861,19 @@ fn report(prog: &Program, ev: Option<&Evidence>, o: &Outcome) -> String {
     let Some(ev) = ev else { return s };
     for m in o.mismatches.iter().chain(&o.platform).take(32) {
         let node = &prog.nodes[m.node];
-        let _ = writeln!(s, "mismatch ({}) at node {} thread {} lane {}:", m.what, m.node, m.thread, m.lane);
+        let _ = writeln!(
+            s,
+            "mismatch ({}) at node {} thread {} lane {}:",
+            m.what, m.node, m.thread, m.lane
+        );
         let _ = writeln!(s, "  {}", prog.describe_node(m.node));
         for &a in node.args() {
             let at = prog.nodes[a].ty;
-            let v: Vec<String> = ev.lanes(&ev.ours, a, m.thread, at.n).iter().map(|&b| fmt_lane(at.s, b)).collect();
+            let v: Vec<String> = ev
+                .lanes(&ev.ours, a, m.thread, at.n)
+                .iter()
+                .map(|&b| fmt_lane(at.s, b))
+                .collect();
             let _ = writeln!(s, "    n{a} = [{}]", v.join(", "));
         }
         let _ = writeln!(
@@ -2859,10 +3889,18 @@ fn report(prog: &Program, ev: Option<&Evidence>, o: &Outcome) -> String {
 
 /// Writes a failing case under `dir`: the full case, and (for a divergence) the culprit node alone when it still
 /// diverges in isolation.
-pub fn save_failure(dir: &Path, prog: &Program, o: &Outcome, ev: Option<&Evidence>) -> std::io::Result<PathBuf> {
+pub fn save_failure(
+    dir: &Path,
+    prog: &Program,
+    o: &Outcome,
+    ev: Option<&Evidence>,
+) -> std::io::Result<PathBuf> {
     let first = o.mismatches.first().or(o.platform.first());
     let tag = match (first, &o.status) {
-        (Some(m), _) if o.mismatches.is_empty() => format!("platform-seed{}-n{}-{}", o.seed, m.node, prog.nodes[m.node].name),
+        (Some(m), _) if o.mismatches.is_empty() => format!(
+            "platform-seed{}-n{}-{}",
+            o.seed, m.node, prog.nodes[m.node].name
+        ),
         (Some(m), _) => format!("seed{}-n{}-{}", o.seed, m.node, prog.nodes[m.node].name),
         (None, Status::Invalid(_)) => format!("seed{}-invalid", o.seed),
         (None, _) => format!("seed{}-error", o.seed),
@@ -2881,8 +3919,13 @@ pub fn save_failure(dir: &Path, prog: &Program, o: &Outcome, ev: Option<&Evidenc
         std::fs::write(d.join("ours.metallib"), &ev.lib)?;
         if let Some(m) = first {
             let threads: Vec<usize> = {
-                let mut t: Vec<usize> =
-                    o.mismatches.iter().chain(&o.platform).filter(|x| x.node == m.node).map(|x| x.thread).collect();
+                let mut t: Vec<usize> = o
+                    .mismatches
+                    .iter()
+                    .chain(&o.platform)
+                    .filter(|x| x.node == m.node)
+                    .map(|x| x.thread)
+                    .collect();
                 t.dedup();
                 t
             };
@@ -2906,7 +3949,10 @@ pub fn save_failure(dir: &Path, prog: &Program, o: &Outcome, ev: Option<&Evidenc
                 // Context matters: shrink the whole program around the culprit instead.
                 let (small, _) = shrink(o.seed, prog, &ev.input, m.node, m.what);
                 let (so, sev) = run_program(o.seed, &small, &ev.input);
-                std::fs::write(d.join("shrunk-report.txt"), report(&small, sev.as_ref(), &so))?;
+                std::fs::write(
+                    d.join("shrunk-report.txt"),
+                    report(&small, sev.as_ref(), &so),
+                )?;
                 let (sw, _) = emit(&small);
                 let sspv = words_to_bytes(&sw);
                 std::fs::write(d.join("shrunk.spv"), &sspv)?;
@@ -2944,7 +3990,12 @@ pub struct Summary {
 }
 
 /// Runs seeds `seeds` on `jobs` threads; failing cases go under `out_dir` when given.
-pub fn campaign(seeds: std::ops::Range<u64>, jobs: usize, out_dir: Option<&Path>, verbose: bool) -> Summary {
+pub fn campaign(
+    seeds: std::ops::Range<u64>,
+    jobs: usize,
+    out_dir: Option<&Path>,
+    verbose: bool,
+) -> Summary {
     let next = std::sync::atomic::AtomicU64::new(seeds.start);
     let summary = std::sync::Mutex::new(Summary::default());
     std::thread::scope(|sc| {
@@ -3027,13 +4078,18 @@ pub fn campaign(seeds: std::ops::Range<u64>, jobs: usize, out_dir: Option<&Path>
         .failed
         .iter()
         .copied()
-        .filter(|&seed| s.failures.iter().any(|f| f.starts_with(&format!("seed {seed}:")) && f.contains("XPC_ERROR")))
+        .filter(|&seed| {
+            s.failures
+                .iter()
+                .any(|f| f.starts_with(&format!("seed {seed}:")) && f.contains("XPC_ERROR"))
+        })
         .collect();
     for seed in transient {
         let (_, o, _) = run_case(seed);
         if !o.failed() {
             s.failed.retain(|&x| x != seed);
-            s.failures.retain(|f| !f.starts_with(&format!("seed {seed}:")));
+            s.failures
+                .retain(|f| !f.starts_with(&format!("seed {seed}:")));
             if matches!(o.status, Status::Ok) && o.platform.is_empty() {
                 s.ok += 1;
             }
@@ -3108,7 +4164,10 @@ pub struct ExtendedOutcome {
 impl ExtendedOutcome {
     pub fn failed(&self) -> bool {
         !self.mismatches.is_empty()
-            || matches!(self.status, Status::Invalid(_) | Status::TranslatorError(..) | Status::RunError(_))
+            || matches!(
+                self.status,
+                Status::Invalid(_) | Status::TranslatorError(..) | Status::RunError(_)
+            )
     }
 }
 
@@ -3171,7 +4230,11 @@ fn words_match(cmp: SlotCmp, a: u32, b: u32) -> bool {
             if !fa.is_finite() || !fb.is_finite() {
                 return false;
             }
-            let tol = if max_ulps == 0 { Tol::Exact } else { Tol::Ulps(max_ulps) };
+            let tol = if max_ulps == 0 {
+                Tol::Exact
+            } else {
+                Tol::Ulps(max_ulps)
+            };
             float_ok(tol, Sc::F32, u64::from(a), u64::from(b), 1.0)
         }
     }
@@ -3187,21 +4250,31 @@ pub fn parse_msl_argbuf0_layout(msl: &str) -> Result<(Vec<crate::ArgSlot>, u32),
     let mut slots = Vec::new();
     let mut end = 0u32;
     for line in body.lines() {
-        let Some((decl, rest)) = line.trim().split_once(" [[id(") else { continue };
+        let Some((decl, rest)) = line.trim().split_once(" [[id(") else {
+            continue;
+        };
         let aid: u32 = rest
             .split(')')
             .next()
             .ok_or_else(|| "bad [[id(...)]]".to_string())?
             .parse()
             .map_err(|e| format!("bad arg_id: {e}"))?;
-        let (ty, name) = decl.rsplit_once(' ').ok_or_else(|| format!("bad argbuf member: {decl}"))?;
+        let (ty, name) = decl
+            .rsplit_once(' ')
+            .ok_or_else(|| format!("bad argbuf member: {decl}"))?;
         let n: u32 = ty
             .strip_prefix("array<")
             .and_then(|t| t.strip_suffix('>'))
             .and_then(|t| t.rsplit_once(", "))
-            .map_or(Ok(0u32), |(_, n)| n.parse().map_err(|e| format!("bad array length: {e}")))?;
+            .map_or(Ok(0u32), |(_, n)| {
+                n.parse().map_err(|e| format!("bad array length: {e}"))
+            })?;
         end = end.max(aid + n.max(1));
-        slots.push(crate::ArgSlot { name: name.to_string(), arg_id: aid, n });
+        slots.push(crate::ArgSlot {
+            name: name.to_string(),
+            arg_id: aid,
+            n,
+        });
     }
     Ok((slots, end))
 }
@@ -3279,7 +4352,9 @@ fn run_oracle_tex_arrays(
         if rc == 0 {
             return Ok(out);
         }
-        let msg = unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();
+        let msg = unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
         if msg.contains("XPC_ERROR") && attempt < 4 {
             std::thread::sleep(std::time::Duration::from_millis(250 << attempt));
             continue;
@@ -3357,7 +4432,11 @@ impl SpvMod {
         m.t_void = m.id();
         ins(&mut m.types_consts_vars, op::OpTypeVoid, &[m.t_void]);
         m.t_fn = m.id();
-        ins(&mut m.types_consts_vars, op::OpTypeFunction, &[m.t_fn, m.t_void]);
+        ins(
+            &mut m.types_consts_vars,
+            op::OpTypeFunction,
+            &[m.t_fn, m.t_void],
+        );
         m.t_bool = m.id();
         ins(&mut m.types_consts_vars, op::OpTypeBool, &[m.t_bool]);
         m.t_u32 = m.id();
@@ -3367,27 +4446,71 @@ impl SpvMod {
         m.t_f32 = m.id();
         ins(&mut m.types_consts_vars, op::OpTypeFloat, &[m.t_f32, 32]);
         m.t_uvec2 = m.id();
-        ins(&mut m.types_consts_vars, op::OpTypeVector, &[m.t_uvec2, m.t_u32, 2]);
+        ins(
+            &mut m.types_consts_vars,
+            op::OpTypeVector,
+            &[m.t_uvec2, m.t_u32, 2],
+        );
         m.t_uvec3 = m.id();
-        ins(&mut m.types_consts_vars, op::OpTypeVector, &[m.t_uvec3, m.t_u32, 3]);
+        ins(
+            &mut m.types_consts_vars,
+            op::OpTypeVector,
+            &[m.t_uvec3, m.t_u32, 3],
+        );
         m.t_uvec4 = m.id();
-        ins(&mut m.types_consts_vars, op::OpTypeVector, &[m.t_uvec4, m.t_u32, 4]);
+        ins(
+            &mut m.types_consts_vars,
+            op::OpTypeVector,
+            &[m.t_uvec4, m.t_u32, 4],
+        );
         m.t_ivec2 = m.id();
-        ins(&mut m.types_consts_vars, op::OpTypeVector, &[m.t_ivec2, m.t_i32, 2]);
+        ins(
+            &mut m.types_consts_vars,
+            op::OpTypeVector,
+            &[m.t_ivec2, m.t_i32, 2],
+        );
         m.t_ivec3 = m.id();
-        ins(&mut m.types_consts_vars, op::OpTypeVector, &[m.t_ivec3, m.t_i32, 3]);
+        ins(
+            &mut m.types_consts_vars,
+            op::OpTypeVector,
+            &[m.t_ivec3, m.t_i32, 3],
+        );
         m.t_vec2 = m.id();
-        ins(&mut m.types_consts_vars, op::OpTypeVector, &[m.t_vec2, m.t_f32, 2]);
+        ins(
+            &mut m.types_consts_vars,
+            op::OpTypeVector,
+            &[m.t_vec2, m.t_f32, 2],
+        );
         m.t_vec3 = m.id();
-        ins(&mut m.types_consts_vars, op::OpTypeVector, &[m.t_vec3, m.t_f32, 3]);
+        ins(
+            &mut m.types_consts_vars,
+            op::OpTypeVector,
+            &[m.t_vec3, m.t_f32, 3],
+        );
         m.t_vec4 = m.id();
-        ins(&mut m.types_consts_vars, op::OpTypeVector, &[m.t_vec4, m.t_f32, 4]);
+        ins(
+            &mut m.types_consts_vars,
+            op::OpTypeVector,
+            &[m.t_vec4, m.t_f32, 4],
+        );
         m.t_bvec2 = m.id();
-        ins(&mut m.types_consts_vars, op::OpTypeVector, &[m.t_bvec2, m.t_bool, 2]);
+        ins(
+            &mut m.types_consts_vars,
+            op::OpTypeVector,
+            &[m.t_bvec2, m.t_bool, 2],
+        );
         m.c_true = m.id();
-        ins(&mut m.types_consts_vars, op::OpConstantTrue, &[m.t_bool, m.c_true]);
+        ins(
+            &mut m.types_consts_vars,
+            op::OpConstantTrue,
+            &[m.t_bool, m.c_true],
+        );
         m.c_false = m.id();
-        ins(&mut m.types_consts_vars, op::OpConstantFalse, &[m.t_bool, m.c_false]);
+        ins(
+            &mut m.types_consts_vars,
+            op::OpConstantFalse,
+            &[m.t_bool, m.c_false],
+        );
         m
     }
     fn id(&mut self) -> u32 {
@@ -3415,7 +4538,11 @@ impl SpvMod {
             return id;
         }
         let id = self.id();
-        ins(&mut self.types_consts_vars, op::OpConstant, &[self.t_u32, id, v]);
+        ins(
+            &mut self.types_consts_vars,
+            op::OpConstant,
+            &[self.t_u32, id, v],
+        );
         self.u32_consts.insert(v, id);
         id
     }
@@ -3424,7 +4551,11 @@ impl SpvMod {
             return id;
         }
         let id = self.id();
-        ins(&mut self.types_consts_vars, op::OpConstant, &[self.t_i32, id, v as u32]);
+        ins(
+            &mut self.types_consts_vars,
+            op::OpConstant,
+            &[self.t_i32, id, v as u32],
+        );
         self.i32_consts.insert(v, id);
         id
     }
@@ -3434,7 +4565,11 @@ impl SpvMod {
             return id;
         }
         let id = self.id();
-        ins(&mut self.types_consts_vars, op::OpConstant, &[self.t_f32, id, bits]);
+        ins(
+            &mut self.types_consts_vars,
+            op::OpConstant,
+            &[self.t_f32, id, bits],
+        );
         self.f32_consts.insert(bits, id);
         id
     }
@@ -3442,12 +4577,20 @@ impl SpvMod {
         let cx = self.ci32(x);
         let cy = self.ci32(y);
         let id = self.id();
-        ins(&mut self.types_consts_vars, op::OpConstantComposite, &[self.t_ivec2, id, cx, cy]);
+        ins(
+            &mut self.types_consts_vars,
+            op::OpConstantComposite,
+            &[self.t_ivec2, id, cx, cy],
+        );
         id
     }
     fn ptr_ty(&mut self, storage_class: u32, pointee: u32) -> u32 {
         let id = self.id();
-        ins(&mut self.types_consts_vars, op::OpTypePointer, &[id, storage_class, pointee]);
+        ins(
+            &mut self.types_consts_vars,
+            op::OpTypePointer,
+            &[id, storage_class, pointee],
+        );
         id
     }
     fn add_builtin_in(&mut self, ty: u32, builtin: u32) -> u32 {
@@ -3468,11 +4611,19 @@ impl SpvMod {
         ep.extend(str_words("main0"));
         ep.extend(&self.interfaces);
         ins(&mut out, op::OpEntryPoint, &ep);
-        ins(&mut out, op::OpExecutionMode, &[self.main_id, 17, THREADS as u32, 1, 1]); // LocalSize 64 1 1
+        ins(
+            &mut out,
+            op::OpExecutionMode,
+            &[self.main_id, 17, THREADS as u32, 1, 1],
+        ); // LocalSize 64 1 1
         out.extend(&self.names);
         out.extend(&self.decorations);
         out.extend(&self.types_consts_vars);
-        ins(&mut out, op::OpFunction, &[self.t_void, self.main_id, 0, self.t_fn]);
+        ins(
+            &mut out,
+            op::OpFunction,
+            &[self.t_void, self.main_id, 0, self.t_fn],
+        );
         out.extend(&self.body);
         ins(&mut out, op::OpReturn, &[]);
         ins(&mut out, op::OpFunctionEnd, &[]);
@@ -3545,50 +4696,90 @@ fn generate_argbuf_tex_case(seed: u64) -> ArgbufTexCase {
     // Uniform block `cp_c0` at binding 0: struct { uvec4[64] }
     let c64 = m.cu32(THREADS as u32);
     let t_ubo_arr = m.id();
-    ins(&mut m.types_consts_vars, op::OpTypeArray, &[t_ubo_arr, m.t_uvec4, c64]);
+    ins(
+        &mut m.types_consts_vars,
+        op::OpTypeArray,
+        &[t_ubo_arr, m.t_uvec4, c64],
+    );
     m.dec(t_ubo_arr, &[6, 16]); // ArrayStride 16
     let t_ubo_blk = m.id();
-    ins(&mut m.types_consts_vars, op::OpTypeStruct, &[t_ubo_blk, t_ubo_arr]);
+    ins(
+        &mut m.types_consts_vars,
+        op::OpTypeStruct,
+        &[t_ubo_blk, t_ubo_arr],
+    );
     m.dec(t_ubo_blk, &[2]); // Block
     m.mdec(t_ubo_blk, 0, &[35, 0]); // Offset 0
     let t_ptr_ubo_blk = m.ptr_ty(2, t_ubo_blk); // Uniform
     let t_ptr_ubo_v4 = m.ptr_ty(2, m.t_uvec4);
     let ubo_var = m.id();
-    ins(&mut m.types_consts_vars, op::OpVariable, &[t_ptr_ubo_blk, ubo_var, 2]);
+    ins(
+        &mut m.types_consts_vars,
+        op::OpVariable,
+        &[t_ptr_ubo_blk, ubo_var, 2],
+    );
     m.name(ubo_var, "cp_c0");
     m.dec(ubo_var, &[34, 0]);
     m.dec(ubo_var, &[33, 0]);
 
     // StorageBuffer `cp_s0` at binding 1: struct { u32[] }
     let t_rt_u32 = m.id();
-    ins(&mut m.types_consts_vars, op::OpTypeRuntimeArray, &[t_rt_u32, m.t_u32]);
+    ins(
+        &mut m.types_consts_vars,
+        op::OpTypeRuntimeArray,
+        &[t_rt_u32, m.t_u32],
+    );
     m.dec(t_rt_u32, &[6, 4]); // ArrayStride 4
     let t_out_blk = m.id();
-    ins(&mut m.types_consts_vars, op::OpTypeStruct, &[t_out_blk, t_rt_u32]);
+    ins(
+        &mut m.types_consts_vars,
+        op::OpTypeStruct,
+        &[t_out_blk, t_rt_u32],
+    );
     m.dec(t_out_blk, &[2]); // Block
     m.mdec(t_out_blk, 0, &[35, 0]); // Offset 0
     let t_ptr_sb_blk = m.ptr_ty(12, t_out_blk); // StorageBuffer
     let t_ptr_sb_u32 = m.ptr_ty(12, m.t_u32);
     let out_var = m.id();
-    ins(&mut m.types_consts_vars, op::OpVariable, &[t_ptr_sb_blk, out_var, 12]);
+    ins(
+        &mut m.types_consts_vars,
+        op::OpVariable,
+        &[t_ptr_sb_blk, out_var, 12],
+    );
     m.name(out_var, "cp_s0");
     m.dec(out_var, &[34, 0]);
     m.dec(out_var, &[33, 1]);
 
     // Color 2DArray sampled image (binding 2): `cp_t2da_0`
     let t_img_c = m.id();
-    ins(&mut m.types_consts_vars, op::OpTypeImage, &[t_img_c, m.t_f32, 1, 0, 1, 0, 1, 0]);
+    ins(
+        &mut m.types_consts_vars,
+        op::OpTypeImage,
+        &[t_img_c, m.t_f32, 1, 0, 1, 0, 1, 0],
+    );
     let t_simg_c = m.id();
-    ins(&mut m.types_consts_vars, op::OpTypeSampledImage, &[t_simg_c, t_img_c]);
+    ins(
+        &mut m.types_consts_vars,
+        op::OpTypeSampledImage,
+        &[t_simg_c, t_img_c],
+    );
     let t_ptr_simg_c = m.ptr_ty(0, t_simg_c); // UniformConstant
     let color_var = if n_color == 1 {
         let v = m.id();
-        ins(&mut m.types_consts_vars, op::OpVariable, &[t_ptr_simg_c, v, 0]);
+        ins(
+            &mut m.types_consts_vars,
+            op::OpVariable,
+            &[t_ptr_simg_c, v, 0],
+        );
         v
     } else {
         let cn = m.cu32(n_color);
         let t_arr = m.id();
-        ins(&mut m.types_consts_vars, op::OpTypeArray, &[t_arr, t_simg_c, cn]);
+        ins(
+            &mut m.types_consts_vars,
+            op::OpTypeArray,
+            &[t_arr, t_simg_c, cn],
+        );
         let t_ptr_arr = m.ptr_ty(0, t_arr);
         let v = m.id();
         ins(&mut m.types_consts_vars, op::OpVariable, &[t_ptr_arr, v, 0]);
@@ -3600,18 +4791,34 @@ fn generate_argbuf_tex_case(seed: u64) -> ArgbufTexCase {
 
     // Depth 2DArray sampled image (binding 3): `cp_t2das_0`
     let t_img_d = m.id();
-    ins(&mut m.types_consts_vars, op::OpTypeImage, &[t_img_d, m.t_f32, 1, 1, 1, 0, 1, 0]);
+    ins(
+        &mut m.types_consts_vars,
+        op::OpTypeImage,
+        &[t_img_d, m.t_f32, 1, 1, 1, 0, 1, 0],
+    );
     let t_simg_d = m.id();
-    ins(&mut m.types_consts_vars, op::OpTypeSampledImage, &[t_simg_d, t_img_d]);
+    ins(
+        &mut m.types_consts_vars,
+        op::OpTypeSampledImage,
+        &[t_simg_d, t_img_d],
+    );
     let t_ptr_simg_d = m.ptr_ty(0, t_simg_d);
     let depth_var = if n_depth == 1 {
         let v = m.id();
-        ins(&mut m.types_consts_vars, op::OpVariable, &[t_ptr_simg_d, v, 0]);
+        ins(
+            &mut m.types_consts_vars,
+            op::OpVariable,
+            &[t_ptr_simg_d, v, 0],
+        );
         v
     } else {
         let dn = m.cu32(n_depth);
         let t_arr = m.id();
-        ins(&mut m.types_consts_vars, op::OpTypeArray, &[t_arr, t_simg_d, dn]);
+        ins(
+            &mut m.types_consts_vars,
+            op::OpTypeArray,
+            &[t_arr, t_simg_d, dn],
+        );
         let t_ptr_arr = m.ptr_ty(0, t_arr);
         let v = m.id();
         ins(&mut m.types_consts_vars, op::OpVariable, &[t_ptr_arr, v, 0]);
@@ -3632,21 +4839,45 @@ fn generate_argbuf_tex_case(seed: u64) -> ArgbufTexCase {
     let gid_v = m.id();
     ins(&mut m.body, op::OpLoad, &[m.t_uvec3, gid_v, gid_var]);
     let gid = m.id();
-    ins(&mut m.body, op::OpCompositeExtract, &[m.t_u32, gid, gid_v, 0]);
+    ins(
+        &mut m.body,
+        op::OpCompositeExtract,
+        &[m.t_u32, gid, gid_v, 0],
+    );
 
     let p_param = m.id();
-    ins(&mut m.body, op::OpAccessChain, &[t_ptr_ubo_v4, p_param, ubo_var, c0_u, gid]);
+    ins(
+        &mut m.body,
+        op::OpAccessChain,
+        &[t_ptr_ubo_v4, p_param, ubo_var, c0_u, gid],
+    );
     let param = m.id();
     ins(&mut m.body, op::OpLoad, &[m.t_uvec4, param, p_param]);
 
     let color_idx_dyn = m.id();
-    ins(&mut m.body, op::OpCompositeExtract, &[m.t_u32, color_idx_dyn, param, 0]);
+    ins(
+        &mut m.body,
+        op::OpCompositeExtract,
+        &[m.t_u32, color_idx_dyn, param, 0],
+    );
     let depth_idx_dyn = m.id();
-    ins(&mut m.body, op::OpCompositeExtract, &[m.t_u32, depth_idx_dyn, param, 1]);
+    ins(
+        &mut m.body,
+        op::OpCompositeExtract,
+        &[m.t_u32, depth_idx_dyn, param, 1],
+    );
     let layer_u = m.id();
-    ins(&mut m.body, op::OpCompositeExtract, &[m.t_u32, layer_u, param, 2]);
+    ins(
+        &mut m.body,
+        op::OpCompositeExtract,
+        &[m.t_u32, layer_u, param, 2],
+    );
     let dref_u = m.id();
-    ins(&mut m.body, op::OpCompositeExtract, &[m.t_u32, dref_u, param, 3]);
+    ins(
+        &mut m.body,
+        op::OpCompositeExtract,
+        &[m.t_u32, dref_u, param, 3],
+    );
 
     let layer_i = m.id();
     ins(&mut m.body, op::OpBitcast, &[m.t_i32, layer_i, layer_u]);
@@ -3660,9 +4891,17 @@ fn generate_argbuf_tex_case(seed: u64) -> ArgbufTexCase {
         let p = if n_color == 1 {
             color_var
         } else {
-            let idx = if use_const { m.cu32(const_k % n_color) } else { color_idx_dyn };
+            let idx = if use_const {
+                m.cu32(const_k % n_color)
+            } else {
+                color_idx_dyn
+            };
             let ptr = m.id();
-            ins(&mut m.body, op::OpAccessChain, &[t_ptr_simg_c, ptr, color_var, idx]);
+            ins(
+                &mut m.body,
+                op::OpAccessChain,
+                &[t_ptr_simg_c, ptr, color_var, idx],
+            );
             ptr
         };
         let v = m.id();
@@ -3673,9 +4912,17 @@ fn generate_argbuf_tex_case(seed: u64) -> ArgbufTexCase {
         let p = if n_depth == 1 {
             depth_var
         } else {
-            let idx = if use_const { m.cu32(const_k % n_depth) } else { depth_idx_dyn };
+            let idx = if use_const {
+                m.cu32(const_k % n_depth)
+            } else {
+                depth_idx_dyn
+            };
             let ptr = m.id();
-            ins(&mut m.body, op::OpAccessChain, &[t_ptr_simg_d, ptr, depth_var, idx]);
+            ins(
+                &mut m.body,
+                op::OpAccessChain,
+                &[t_ptr_simg_d, ptr, depth_var, idx],
+            );
             ptr
         };
         let v = m.id();
@@ -3703,7 +4950,11 @@ fn generate_argbuf_tex_case(seed: u64) -> ArgbufTexCase {
         let u_coord = m.cf32([0.5f32, 0.25, 0.75, 0.0, 1.0][rng.below(5)]);
         let v_coord = m.cf32([0.5f32, 0.25, 0.75, 0.0, 1.0][rng.below(5)]);
         let coord_f3 = m.id();
-        ins(&mut m.body, op::OpCompositeConstruct, &[m.t_vec3, coord_f3, u_coord, v_coord, layer_f]);
+        ins(
+            &mut m.body,
+            op::OpCompositeConstruct,
+            &[m.t_vec3, coord_f3, u_coord, v_coord, layer_f],
+        );
 
         match kind {
             0 => {
@@ -3712,9 +4963,17 @@ fn generate_argbuf_tex_case(seed: u64) -> ArgbufTexCase {
                 let res = m.id();
                 if with_offset {
                     let off = m.civec2(dx, dy);
-                    ins(&mut m.body, op::OpImageSampleExplicitLod, &[m.t_vec4, res, si, coord_f3, 0x2 | 0x8, c0_f, off]);
+                    ins(
+                        &mut m.body,
+                        op::OpImageSampleExplicitLod,
+                        &[m.t_vec4, res, si, coord_f3, 0x2 | 0x8, c0_f, off],
+                    );
                 } else {
-                    ins(&mut m.body, op::OpImageSampleExplicitLod, &[m.t_vec4, res, si, coord_f3, 0x2, c0_f]);
+                    ins(
+                        &mut m.body,
+                        op::OpImageSampleExplicitLod,
+                        &[m.t_vec4, res, si, coord_f3, 0x2, c0_f],
+                    );
                 }
                 for c in 0..4u32 {
                     let f = m.id();
@@ -3733,16 +4992,30 @@ fn generate_argbuf_tex_case(seed: u64) -> ArgbufTexCase {
                 let res = m.id();
                 if with_offset {
                     let off = m.civec2(dx, dy);
-                    ins(&mut m.body, op::OpImageSampleDrefExplicitLod, &[m.t_f32, res, si, coord_f3, dref_f, 0x2 | 0x8, c0_f, off]);
+                    ins(
+                        &mut m.body,
+                        op::OpImageSampleDrefExplicitLod,
+                        &[m.t_f32, res, si, coord_f3, dref_f, 0x2 | 0x8, c0_f, off],
+                    );
                 } else {
-                    ins(&mut m.body, op::OpImageSampleDrefExplicitLod, &[m.t_f32, res, si, coord_f3, dref_f, 0x2, c0_f]);
+                    ins(
+                        &mut m.body,
+                        op::OpImageSampleDrefExplicitLod,
+                        &[m.t_f32, res, si, coord_f3, dref_f, 0x2, c0_f],
+                    );
                 }
                 let w = m.id();
                 ins(&mut m.body, op::OpBitcast, &[m.t_u32, w, res]);
-                out_ids.push((w, SlotMeta {
-                    label: format!("op{op_i}:SampleDrefExplicitLod(n={n_depth},dyn={},off={with_offset})", !use_const && n_depth > 1),
-                    cmp: SlotCmp::Float(1),
-                }));
+                out_ids.push((
+                    w,
+                    SlotMeta {
+                        label: format!(
+                            "op{op_i}:SampleDrefExplicitLod(n={n_depth},dyn={},off={with_offset})",
+                            !use_const && n_depth > 1
+                        ),
+                        cmp: SlotCmp::Float(1),
+                    },
+                ));
             }
             2 => {
                 // OpImageFetch (color 2DArray via OpImage)
@@ -3750,24 +5023,42 @@ fn generate_argbuf_tex_case(seed: u64) -> ArgbufTexCase {
                 let img = m.id();
                 ins(&mut m.body, op::OpImage, &[t_img_c, img, si]);
                 let ic = m.id();
-                ins(&mut m.body, op::OpCompositeConstruct, &[m.t_ivec3, ic, c0_i, c0_i, layer_i]);
+                ins(
+                    &mut m.body,
+                    op::OpCompositeConstruct,
+                    &[m.t_ivec3, ic, c0_i, c0_i, layer_i],
+                );
                 let res = m.id();
                 // Keep offset (0, 0) for 1x1 fetch so coordinates stay in-bounds (OOB fetch is undefined in SPIR-V).
                 if with_offset {
                     let off0 = m.civec2(0, 0);
-                    ins(&mut m.body, op::OpImageFetch, &[m.t_vec4, res, img, ic, 0x2 | 0x8, c0_i, off0]);
+                    ins(
+                        &mut m.body,
+                        op::OpImageFetch,
+                        &[m.t_vec4, res, img, ic, 0x2 | 0x8, c0_i, off0],
+                    );
                 } else {
-                    ins(&mut m.body, op::OpImageFetch, &[m.t_vec4, res, img, ic, 0x2, c0_i]);
+                    ins(
+                        &mut m.body,
+                        op::OpImageFetch,
+                        &[m.t_vec4, res, img, ic, 0x2, c0_i],
+                    );
                 }
                 for c in 0..4u32 {
                     let f = m.id();
                     ins(&mut m.body, op::OpCompositeExtract, &[m.t_f32, f, res, c]);
                     let w = m.id();
                     ins(&mut m.body, op::OpBitcast, &[m.t_u32, w, f]);
-                    out_ids.push((w, SlotMeta {
-                        label: format!("op{op_i}:ImageFetch(n={n_color},dyn={},off={with_offset}).c{c}", !use_const && n_color > 1),
-                        cmp: SlotCmp::Exact,
-                    }));
+                    out_ids.push((
+                        w,
+                        SlotMeta {
+                            label: format!(
+                                "op{op_i}:ImageFetch(n={n_color},dyn={},off={with_offset}).c{c}",
+                                !use_const && n_color > 1
+                            ),
+                            cmp: SlotCmp::Exact,
+                        },
+                    ));
                 }
             }
             3 => {
@@ -3778,9 +5069,17 @@ fn generate_argbuf_tex_case(seed: u64) -> ArgbufTexCase {
                 let res = m.id();
                 if with_offset {
                     let off = m.civec2(dx, dy);
-                    ins(&mut m.body, op::OpImageGather, &[m.t_vec4, res, si, coord_f3, comp, 0x8, off]);
+                    ins(
+                        &mut m.body,
+                        op::OpImageGather,
+                        &[m.t_vec4, res, si, coord_f3, comp, 0x8, off],
+                    );
                 } else {
-                    ins(&mut m.body, op::OpImageGather, &[m.t_vec4, res, si, coord_f3, comp]);
+                    ins(
+                        &mut m.body,
+                        op::OpImageGather,
+                        &[m.t_vec4, res, si, coord_f3, comp],
+                    );
                 }
                 for c in 0..4u32 {
                     let f = m.id();
@@ -3799,9 +5098,17 @@ fn generate_argbuf_tex_case(seed: u64) -> ArgbufTexCase {
                 let res = m.id();
                 if with_offset {
                     let off = m.civec2(dx, dy);
-                    ins(&mut m.body, op::OpImageDrefGather, &[m.t_vec4, res, si, coord_f3, dref_f, 0x8, off]);
+                    ins(
+                        &mut m.body,
+                        op::OpImageDrefGather,
+                        &[m.t_vec4, res, si, coord_f3, dref_f, 0x8, off],
+                    );
                 } else {
-                    ins(&mut m.body, op::OpImageDrefGather, &[m.t_vec4, res, si, coord_f3, dref_f]);
+                    ins(
+                        &mut m.body,
+                        op::OpImageDrefGather,
+                        &[m.t_vec4, res, si, coord_f3, dref_f],
+                    );
                 }
                 for c in 0..4u32 {
                     let f = m.id();
@@ -3820,14 +5127,24 @@ fn generate_argbuf_tex_case(seed: u64) -> ArgbufTexCase {
                 let img = m.id();
                 ins(&mut m.body, op::OpImage, &[t_img_c, img, si]);
                 let sz = m.id();
-                ins(&mut m.body, op::OpImageQuerySizeLod, &[m.t_uvec3, sz, img, c0_i]);
+                ins(
+                    &mut m.body,
+                    op::OpImageQuerySizeLod,
+                    &[m.t_uvec3, sz, img, c0_i],
+                );
                 for c in 0..3u32 {
                     let w = m.id();
                     ins(&mut m.body, op::OpCompositeExtract, &[m.t_u32, w, sz, c]);
-                    out_ids.push((w, SlotMeta {
-                        label: format!("op{op_i}:ImageQuerySizeLod(n={n_color},dyn={}).c{c}", !use_const && n_color > 1),
-                        cmp: SlotCmp::Exact,
-                    }));
+                    out_ids.push((
+                        w,
+                        SlotMeta {
+                            label: format!(
+                                "op{op_i}:ImageQuerySizeLod(n={n_color},dyn={}).c{c}",
+                                !use_const && n_color > 1
+                            ),
+                            cmp: SlotCmp::Exact,
+                        },
+                    ));
                 }
             }
             _ => {
@@ -3846,10 +5163,13 @@ fn generate_argbuf_tex_case(seed: u64) -> ArgbufTexCase {
                 };
                 let lv = m.id();
                 ins(&mut m.body, op::OpImageQueryLevels, &[m.t_u32, lv, img]);
-                out_ids.push((lv, SlotMeta {
-                    label: format!("op{op_i}:ImageQueryLevels(depth={is_depth})"),
-                    cmp: SlotCmp::Exact,
-                }));
+                out_ids.push((
+                    lv,
+                    SlotMeta {
+                        label: format!("op{op_i}:ImageQueryLevels(depth={is_depth})"),
+                        cmp: SlotCmp::Exact,
+                    },
+                ));
             }
         }
     }
@@ -3865,7 +5185,11 @@ fn generate_argbuf_tex_case(seed: u64) -> ArgbufTexCase {
         let idx = m.id();
         ins(&mut m.body, op::OpIAdd, &[m.t_u32, idx, base, off]);
         let ptr = m.id();
-        ins(&mut m.body, op::OpAccessChain, &[t_ptr_sb_u32, ptr, out_var, c0_u, idx]);
+        ins(
+            &mut m.body,
+            op::OpAccessChain,
+            &[t_ptr_sb_u32, ptr, out_var, c0_u, idx],
+        );
         ins(&mut m.body, op::OpStore, &[ptr, val_id]);
     }
 
@@ -3902,7 +5226,14 @@ fn run_argbuf_tex_case(seed: u64) -> ExtendedOutcome {
     }
     let msl = match pipe(
         "spirv-cross",
-        &["-", "--msl", "--msl-version", "30200", "--msl-argument-buffers", "--msl-texture-buffer-native"],
+        &[
+            "-",
+            "--msl",
+            "--msl-version",
+            "30200",
+            "--msl-argument-buffers",
+            "--msl-texture-buffer-native",
+        ],
         &out.spv,
     ) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
@@ -3935,7 +5266,12 @@ fn run_argbuf_tex_case(seed: u64) -> ExtendedOutcome {
         find_id("cp_t2das_0Smplr"),
     ) {
         (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f)) => (a, b, c, d, e, f),
-        (Err(e), ..) | (_, Err(e), ..) | (_, _, Err(e), ..) | (_, _, _, Err(e), ..) | (_, _, _, _, Err(e), _) | (_, _, _, _, _, Err(e)) => {
+        (Err(e), ..)
+        | (_, Err(e), ..)
+        | (_, _, Err(e), ..)
+        | (_, _, _, Err(e), ..)
+        | (_, _, _, _, Err(e), _)
+        | (_, _, _, _, _, Err(e)) => {
             out.status = Status::NoReference(e);
             return out;
         }
@@ -3984,14 +5320,30 @@ fn run_argbuf_tex_case(seed: u64) -> ExtendedOutcome {
             },
         ];
         let out_words = case.slots.len() * THREADS;
-        let ref_v = match run_oracle_tex_arrays(None, Some(&out.msl), &arrays, ubo_id, &case.ubo_bytes, out_id, out_words) {
+        let ref_v = match run_oracle_tex_arrays(
+            None,
+            Some(&out.msl),
+            &arrays,
+            ubo_id,
+            &case.ubo_bytes,
+            out_id,
+            out_words,
+        ) {
             Ok(v) => v,
             Err(e) => {
                 out.status = Status::NoReference(format!("reference MSL: {e}"));
                 return out;
             }
         };
-        let our_v = match run_oracle_tex_arrays(Some(&out.lib), None, &arrays, ubo_id, &case.ubo_bytes, out_id, out_words) {
+        let our_v = match run_oracle_tex_arrays(
+            Some(&out.lib),
+            None,
+            &arrays,
+            ubo_id,
+            &case.ubo_bytes,
+            out_id,
+            out_words,
+        ) {
             Ok(v) => v,
             Err(e) => {
                 out.status = Status::RunError(e);
@@ -4000,12 +5352,12 @@ fn run_argbuf_tex_case(seed: u64) -> ExtendedOutcome {
         };
         let n_slots = case.slots.len();
         for th in 0..THREADS {
-            for s in 0..n_slots {
+            for (s, slot) in case.slots.iter().enumerate() {
                 let idx = th * n_slots + s;
-                if !words_match(case.slots[s].cmp, our_v[idx], ref_v[idx]) {
+                if !words_match(slot.cmp, our_v[idx], ref_v[idx]) {
                     out.mismatches.push(ExtendedMismatch {
                         slot: s,
-                        label: case.slots[s].label.clone(),
+                        label: slot.label.clone(),
                         thread: th,
                         ours: our_v[idx],
                         reference: ref_v[idx],
@@ -4048,33 +5400,57 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
 
     // StorageBuffer runtime array type
     let t_rt_u32 = m.id();
-    ins(&mut m.types_consts_vars, op::OpTypeRuntimeArray, &[t_rt_u32, m.t_u32]);
+    ins(
+        &mut m.types_consts_vars,
+        op::OpTypeRuntimeArray,
+        &[t_rt_u32, m.t_u32],
+    );
     m.dec(t_rt_u32, &[6, 4]);
     let t_blk = m.id();
-    ins(&mut m.types_consts_vars, op::OpTypeStruct, &[t_blk, t_rt_u32]);
+    ins(
+        &mut m.types_consts_vars,
+        op::OpTypeStruct,
+        &[t_blk, t_rt_u32],
+    );
     m.dec(t_blk, &[2]);
     m.mdec(t_blk, 0, &[35, 0]);
     let t_ptr_sb_blk = m.ptr_ty(12, t_blk);
     let t_ptr_sb_u32 = m.ptr_ty(12, m.t_u32);
 
     let src_var = m.id();
-    ins(&mut m.types_consts_vars, op::OpVariable, &[t_ptr_sb_blk, src_var, 12]);
+    ins(
+        &mut m.types_consts_vars,
+        op::OpVariable,
+        &[t_ptr_sb_blk, src_var, 12],
+    );
     m.dec(src_var, &[34, 0]);
     m.dec(src_var, &[33, 0]);
 
     let dst_var = m.id();
-    ins(&mut m.types_consts_vars, op::OpVariable, &[t_ptr_sb_blk, dst_var, 12]);
+    ins(
+        &mut m.types_consts_vars,
+        op::OpVariable,
+        &[t_ptr_sb_blk, dst_var, 12],
+    );
     m.dec(dst_var, &[34, 0]);
     m.dec(dst_var, &[33, 1]);
 
     // Workgroup memory array: u32[96] (0..64 per-thread, 64..96 shared reduction slots)
     let c96 = m.cu32(96);
     let t_wg_arr = m.id();
-    ins(&mut m.types_consts_vars, op::OpTypeArray, &[t_wg_arr, m.t_u32, c96]);
+    ins(
+        &mut m.types_consts_vars,
+        op::OpTypeArray,
+        &[t_wg_arr, m.t_u32, c96],
+    );
     let t_ptr_wg_arr = m.ptr_ty(4, t_wg_arr); // Workgroup
     let t_ptr_wg_u32 = m.ptr_ty(4, m.t_u32);
     let wg_var = m.id();
-    ins(&mut m.types_consts_vars, op::OpVariable, &[t_ptr_wg_arr, wg_var, 4]);
+    ins(
+        &mut m.types_consts_vars,
+        op::OpVariable,
+        &[t_ptr_wg_arr, wg_var, 4],
+    );
 
     let entry_bb = m.id();
     ins(&mut m.body, op::OpLabel, &[entry_bb]);
@@ -4093,7 +5469,11 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
     let gid_v = m.id();
     ins(&mut m.body, op::OpLoad, &[m.t_uvec3, gid_v, gid_var]);
     let gid = m.id();
-    ins(&mut m.body, op::OpCompositeExtract, &[m.t_u32, gid, gid_v, 0]);
+    ins(
+        &mut m.body,
+        op::OpCompositeExtract,
+        &[m.t_u32, gid, gid_v, 0],
+    );
     let lane = m.id();
     ins(&mut m.body, op::OpLoad, &[m.t_u32, lane, sg_lane_var]);
     let sg_size = m.id();
@@ -4101,14 +5481,22 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
 
     // Load 6 per-thread input words from src
     let in_base = m.id();
-    ins(&mut m.body, op::OpIMul, &[m.t_u32, in_base, gid, c_in_stride]);
+    ins(
+        &mut m.body,
+        op::OpIMul,
+        &[m.t_u32, in_base, gid, c_in_stride],
+    );
     let mut in_u = Vec::with_capacity(6);
     for k in 0..6u32 {
         let ck = m.cu32(k);
         let idx = m.id();
         ins(&mut m.body, op::OpIAdd, &[m.t_u32, idx, in_base, ck]);
         let ptr = m.id();
-        ins(&mut m.body, op::OpAccessChain, &[t_ptr_sb_u32, ptr, src_var, c0_u, idx]);
+        ins(
+            &mut m.body,
+            op::OpAccessChain,
+            &[t_ptr_sb_u32, ptr, src_var, c0_u, idx],
+        );
         let val = m.id();
         ins(&mut m.body, op::OpLoad, &[m.t_u32, val, ptr]);
         in_u.push(val);
@@ -4119,9 +5507,9 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
     let c_128_i = m.ci32(128);
     let c_16_f = m.cf32(16.0);
     let mut in_f = Vec::with_capacity(2);
-    for k in 0..2 {
+    for &u in &in_u[..2] {
         let masked = m.id();
-        ins(&mut m.body, op::OpBitwiseAnd, &[m.t_u32, masked, in_u[k], c_ff]);
+        ins(&mut m.body, op::OpBitwiseAnd, &[m.t_u32, masked, u, c_ff]);
         let as_i = m.id();
         ins(&mut m.body, op::OpBitcast, &[m.t_i32, as_i, masked]);
         let shifted = m.id();
@@ -4137,60 +5525,118 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
     let push_bool = |m: &mut SpvMod, b: u32, label: String, out: &mut Vec<(u32, SlotMeta)>| {
         let w = m.id();
         ins(&mut m.body, op::OpSelect, &[m.t_u32, w, b, c1_u, c0_u]);
-        out.push((w, SlotMeta { label, cmp: SlotCmp::Exact }));
+        out.push((
+            w,
+            SlotMeta {
+                label,
+                cmp: SlotCmp::Exact,
+            },
+        ));
     };
 
     // ---- Part 1: Subgroup ops (`OpGroupNonUniform*`) ----
     let pred_mask = m.cu32(1u32 << (rng.below(16) as u32));
     let pred_bits = m.id();
-    ins(&mut m.body, op::OpBitwiseAnd, &[m.t_u32, pred_bits, in_u[0], pred_mask]);
+    ins(
+        &mut m.body,
+        op::OpBitwiseAnd,
+        &[m.t_u32, pred_bits, in_u[0], pred_mask],
+    );
     let pred0 = m.id();
-    ins(&mut m.body, op::OpINotEqual, &[m.t_bool, pred0, pred_bits, c0_u]);
+    ins(
+        &mut m.body,
+        op::OpINotEqual,
+        &[m.t_bool, pred0, pred_bits, c0_u],
+    );
 
     let pred_k = m.cu32(rng.below(32) as u32);
     let pred1 = m.id();
-    ins(&mut m.body, op::OpUGreaterThanEqual, &[m.t_bool, pred1, lane, pred_k]);
+    ins(
+        &mut m.body,
+        op::OpUGreaterThanEqual,
+        &[m.t_bool, pred1, lane, pred_k],
+    );
 
     // Always emit Elect + Ballot (and BallotBitExtract/BitCount/FindLSB/FindMSB)
     let elect = m.id();
-    ins(&mut m.body, op::OpGroupNonUniformElect, &[m.t_bool, elect, c3_u]);
+    ins(
+        &mut m.body,
+        op::OpGroupNonUniformElect,
+        &[m.t_bool, elect, c3_u],
+    );
     push_bool(&mut m, elect, "sg:Elect".into(), &mut out_ids);
 
     let ballot = m.id();
-    ins(&mut m.body, op::OpGroupNonUniformBallot, &[m.t_uvec4, ballot, c3_u, pred0]);
+    ins(
+        &mut m.body,
+        op::OpGroupNonUniformBallot,
+        &[m.t_uvec4, ballot, c3_u, pred0],
+    );
     let bal_x = m.id();
-    ins(&mut m.body, op::OpCompositeExtract, &[m.t_u32, bal_x, ballot, 0]);
+    ins(
+        &mut m.body,
+        op::OpCompositeExtract,
+        &[m.t_u32, bal_x, ballot, 0],
+    );
     let bal_y = m.id();
-    ins(&mut m.body, op::OpCompositeExtract, &[m.t_u32, bal_y, ballot, 1]);
-    out_ids.push((bal_x, SlotMeta { label: "sg:Ballot.x".into(), cmp: SlotCmp::Exact }));
-    out_ids.push((bal_y, SlotMeta { label: "sg:Ballot.y".into(), cmp: SlotCmp::Exact }));
+    ins(
+        &mut m.body,
+        op::OpCompositeExtract,
+        &[m.t_u32, bal_y, ballot, 1],
+    );
+    out_ids.push((
+        bal_x,
+        SlotMeta {
+            label: "sg:Ballot.x".into(),
+            cmp: SlotCmp::Exact,
+        },
+    ));
+    out_ids.push((
+        bal_y,
+        SlotMeta {
+            label: "sg:Ballot.y".into(),
+            cmp: SlotCmp::Exact,
+        },
+    ));
 
     // Ensure non-zero ballot for FindLSB/FindMSB (set bit 0 on word 0)
     let nz_x = m.id();
     ins(&mut m.body, op::OpBitwiseOr, &[m.t_u32, nz_x, bal_x, c1_u]);
     let ballot_nz = m.id();
-    ins(&mut m.body, op::OpCompositeInsert, &[m.t_uvec4, ballot_nz, nz_x, ballot, 0]);
+    ins(
+        &mut m.body,
+        op::OpCompositeInsert,
+        &[m.t_uvec4, ballot_nz, nz_x, ballot, 0],
+    );
 
     let n_sg_ops = 8 + rng.below(6);
     for op_i in 0..n_sg_ops {
         let pick = match op_i {
-            0 => 0,  // All/Any
-            1 => 1,  // AllEqual
-            2 => 2,  // BallotBitExtract / BitCount / FindLSB / FindMSB
-            3 => 3,  // Broadcast / BroadcastFirst
-            4 => 4,  // Shuffle / ShuffleXor
-            5 => 5,  // ShuffleUp / ShuffleDown
-            6 => 6,  // QuadBroadcast / QuadSwap
-            7 => 7,  // Int/Bitwise Reduce/Scan
+            0 => 0, // All/Any
+            1 => 1, // AllEqual
+            2 => 2, // BallotBitExtract / BitCount / FindLSB / FindMSB
+            3 => 3, // Broadcast / BroadcastFirst
+            4 => 4, // Shuffle / ShuffleXor
+            5 => 5, // ShuffleUp / ShuffleDown
+            6 => 6, // QuadBroadcast / QuadSwap
+            7 => 7, // Int/Bitwise Reduce/Scan
             _ => rng.below(10),
         };
         match pick {
             0 => {
                 let p = if rng.pct(50) { pred0 } else { pred1 };
-                let opc = if rng.pct(50) { op::OpGroupNonUniformAll } else { op::OpGroupNonUniformAny };
+                let opc = if rng.pct(50) {
+                    op::OpGroupNonUniformAll
+                } else {
+                    op::OpGroupNonUniformAny
+                };
                 let r = m.id();
                 ins(&mut m.body, opc, &[m.t_bool, r, c3_u, p]);
-                let tag = if opc == op::OpGroupNonUniformAll { "All" } else { "Any" };
+                let tag = if opc == op::OpGroupNonUniformAll {
+                    "All"
+                } else {
+                    "Any"
+                };
                 push_bool(&mut m, r, format!("sg{op_i}:{tag}"), &mut out_ids);
             }
             1 => {
@@ -4200,18 +5646,34 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
                 let r = m.id();
                 let tag = match mode {
                     0 => {
-                        let v = if uniform_val { m.cu32(0x1234_5678) } else { in_u[1] };
-                        ins(&mut m.body, op::OpGroupNonUniformAllEqual, &[m.t_bool, r, c3_u, v]);
+                        let v = if uniform_val {
+                            m.cu32(0x1234_5678)
+                        } else {
+                            in_u[1]
+                        };
+                        ins(
+                            &mut m.body,
+                            op::OpGroupNonUniformAllEqual,
+                            &[m.t_bool, r, c3_u, v],
+                        );
                         "AllEqual(u32)"
                     }
                     1 => {
                         let v = if uniform_val { m.cf32(3.5) } else { in_f[0] };
-                        ins(&mut m.body, op::OpGroupNonUniformAllEqual, &[m.t_bool, r, c3_u, v]);
+                        ins(
+                            &mut m.body,
+                            op::OpGroupNonUniformAllEqual,
+                            &[m.t_bool, r, c3_u, v],
+                        );
                         "AllEqual(f32)"
                     }
                     2 => {
                         let v = if uniform_val { m.c_true } else { pred0 };
-                        ins(&mut m.body, op::OpGroupNonUniformAllEqual, &[m.t_bool, r, c3_u, v]);
+                        ins(
+                            &mut m.body,
+                            op::OpGroupNonUniformAllEqual,
+                            &[m.t_bool, r, c3_u, v],
+                        );
                         "AllEqual(bool)"
                     }
                     _ => {
@@ -4219,7 +5681,11 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
                         let b = if uniform_val { m.cu32(9) } else { in_u[1] };
                         let v = m.id();
                         ins(&mut m.body, op::OpCompositeConstruct, &[m.t_uvec2, v, a, b]);
-                        ins(&mut m.body, op::OpGroupNonUniformAllEqual, &[m.t_bool, r, c3_u, v]);
+                        ins(
+                            &mut m.body,
+                            op::OpGroupNonUniformAllEqual,
+                            &[m.t_bool, r, c3_u, v],
+                        );
                         "AllEqual(uvec2)"
                     }
                 };
@@ -4228,26 +5694,69 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
             2 => {
                 match rng.below(4) {
                     0 => {
-                        let idx = if rng.pct(50) { lane } else { m.cu32(rng.below(32) as u32) };
+                        let idx = if rng.pct(50) {
+                            lane
+                        } else {
+                            m.cu32(rng.below(32) as u32)
+                        };
                         let r = m.id();
-                        ins(&mut m.body, op::OpGroupNonUniformBallotBitExtract, &[m.t_bool, r, c3_u, ballot, idx]);
-                        push_bool(&mut m, r, format!("sg{op_i}:BallotBitExtract"), &mut out_ids);
+                        ins(
+                            &mut m.body,
+                            op::OpGroupNonUniformBallotBitExtract,
+                            &[m.t_bool, r, c3_u, ballot, idx],
+                        );
+                        push_bool(
+                            &mut m,
+                            r,
+                            format!("sg{op_i}:BallotBitExtract"),
+                            &mut out_ids,
+                        );
                     }
                     1 => {
                         let gop = [0u32, 1, 2][rng.below(3)]; // Reduce, InclusiveScan, ExclusiveScan
                         let r = m.id();
-                        ins(&mut m.body, op::OpGroupNonUniformBallotBitCount, &[m.t_u32, r, c3_u, gop, ballot]);
-                        out_ids.push((r, SlotMeta { label: format!("sg{op_i}:BallotBitCount(gop={gop})"), cmp: SlotCmp::Exact }));
+                        ins(
+                            &mut m.body,
+                            op::OpGroupNonUniformBallotBitCount,
+                            &[m.t_u32, r, c3_u, gop, ballot],
+                        );
+                        out_ids.push((
+                            r,
+                            SlotMeta {
+                                label: format!("sg{op_i}:BallotBitCount(gop={gop})"),
+                                cmp: SlotCmp::Exact,
+                            },
+                        ));
                     }
                     2 => {
                         let r = m.id();
-                        ins(&mut m.body, op::OpGroupNonUniformBallotFindLSB, &[m.t_u32, r, c3_u, ballot_nz]);
-                        out_ids.push((r, SlotMeta { label: format!("sg{op_i}:BallotFindLSB"), cmp: SlotCmp::Exact }));
+                        ins(
+                            &mut m.body,
+                            op::OpGroupNonUniformBallotFindLSB,
+                            &[m.t_u32, r, c3_u, ballot_nz],
+                        );
+                        out_ids.push((
+                            r,
+                            SlotMeta {
+                                label: format!("sg{op_i}:BallotFindLSB"),
+                                cmp: SlotCmp::Exact,
+                            },
+                        ));
                     }
                     _ => {
                         let r = m.id();
-                        ins(&mut m.body, op::OpGroupNonUniformBallotFindMSB, &[m.t_u32, r, c3_u, ballot_nz]);
-                        out_ids.push((r, SlotMeta { label: format!("sg{op_i}:BallotFindMSB"), cmp: SlotCmp::Exact }));
+                        ins(
+                            &mut m.body,
+                            op::OpGroupNonUniformBallotFindMSB,
+                            &[m.t_u32, r, c3_u, ballot_nz],
+                        );
+                        out_ids.push((
+                            r,
+                            SlotMeta {
+                                label: format!("sg{op_i}:BallotFindMSB"),
+                                cmp: SlotCmp::Exact,
+                            },
+                        ));
                     }
                 }
             }
@@ -4258,47 +5767,106 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
                     0 => {
                         let r = m.id();
                         if first {
-                            ins(&mut m.body, op::OpGroupNonUniformBroadcastFirst, &[m.t_u32, r, c3_u, in_u[1]]);
+                            ins(
+                                &mut m.body,
+                                op::OpGroupNonUniformBroadcastFirst,
+                                &[m.t_u32, r, c3_u, in_u[1]],
+                            );
                         } else {
-                            ins(&mut m.body, op::OpGroupNonUniformBroadcast, &[m.t_u32, r, c3_u, in_u[1], src_lane]);
+                            ins(
+                                &mut m.body,
+                                op::OpGroupNonUniformBroadcast,
+                                &[m.t_u32, r, c3_u, in_u[1], src_lane],
+                            );
                         }
-                        out_ids.push((r, SlotMeta { label: format!("sg{op_i}:Broadcast(first={first},u32)"), cmp: SlotCmp::Exact }));
+                        out_ids.push((
+                            r,
+                            SlotMeta {
+                                label: format!("sg{op_i}:Broadcast(first={first},u32)"),
+                                cmp: SlotCmp::Exact,
+                            },
+                        ));
                     }
                     1 => {
                         let r = m.id();
                         if first {
-                            ins(&mut m.body, op::OpGroupNonUniformBroadcastFirst, &[m.t_f32, r, c3_u, in_f[0]]);
+                            ins(
+                                &mut m.body,
+                                op::OpGroupNonUniformBroadcastFirst,
+                                &[m.t_f32, r, c3_u, in_f[0]],
+                            );
                         } else {
-                            ins(&mut m.body, op::OpGroupNonUniformBroadcast, &[m.t_f32, r, c3_u, in_f[0], src_lane]);
+                            ins(
+                                &mut m.body,
+                                op::OpGroupNonUniformBroadcast,
+                                &[m.t_f32, r, c3_u, in_f[0], src_lane],
+                            );
                         }
                         let w = m.id();
                         ins(&mut m.body, op::OpBitcast, &[m.t_u32, w, r]);
-                        out_ids.push((w, SlotMeta { label: format!("sg{op_i}:Broadcast(first={first},f32)"), cmp: SlotCmp::Exact }));
+                        out_ids.push((
+                            w,
+                            SlotMeta {
+                                label: format!("sg{op_i}:Broadcast(first={first},f32)"),
+                                cmp: SlotCmp::Exact,
+                            },
+                        ));
                     }
                     _ => {
                         let r = m.id();
                         if first {
-                            ins(&mut m.body, op::OpGroupNonUniformBroadcastFirst, &[m.t_bool, r, c3_u, pred0]);
+                            ins(
+                                &mut m.body,
+                                op::OpGroupNonUniformBroadcastFirst,
+                                &[m.t_bool, r, c3_u, pred0],
+                            );
                         } else {
-                            ins(&mut m.body, op::OpGroupNonUniformBroadcast, &[m.t_bool, r, c3_u, pred0, src_lane]);
+                            ins(
+                                &mut m.body,
+                                op::OpGroupNonUniformBroadcast,
+                                &[m.t_bool, r, c3_u, pred0, src_lane],
+                            );
                         }
-                        push_bool(&mut m, r, format!("sg{op_i}:Broadcast(first={first},bool)"), &mut out_ids);
+                        push_bool(
+                            &mut m,
+                            r,
+                            format!("sg{op_i}:Broadcast(first={first},bool)"),
+                            &mut out_ids,
+                        );
                     }
                 }
             }
             4 => {
                 let is_xor = rng.pct(50);
                 let arg = m.id();
-                ins(&mut m.body, op::OpBitwiseAnd, &[m.t_u32, arg, in_u[2], c31_u]);
-                let opc = if is_xor { op::OpGroupNonUniformShuffleXor } else { op::OpGroupNonUniformShuffle };
+                ins(
+                    &mut m.body,
+                    op::OpBitwiseAnd,
+                    &[m.t_u32, arg, in_u[2], c31_u],
+                );
+                let opc = if is_xor {
+                    op::OpGroupNonUniformShuffleXor
+                } else {
+                    op::OpGroupNonUniformShuffle
+                };
                 let tag = if is_xor { "ShuffleXor" } else { "Shuffle" };
                 if rng.pct(50) {
                     let r = m.id();
                     ins(&mut m.body, opc, &[m.t_u32, r, c3_u, in_u[0], arg]);
-                    out_ids.push((r, SlotMeta { label: format!("sg{op_i}:{tag}(u32)"), cmp: SlotCmp::Exact }));
+                    out_ids.push((
+                        r,
+                        SlotMeta {
+                            label: format!("sg{op_i}:{tag}(u32)"),
+                            cmp: SlotCmp::Exact,
+                        },
+                    ));
                 } else {
                     let v = m.id();
-                    ins(&mut m.body, op::OpCompositeConstruct, &[m.t_vec2, v, in_f[0], in_f[1]]);
+                    ins(
+                        &mut m.body,
+                        op::OpCompositeConstruct,
+                        &[m.t_vec2, v, in_f[0], in_f[1]],
+                    );
                     let r = m.id();
                     ins(&mut m.body, opc, &[m.t_vec2, r, c3_u, v, arg]);
                     for c in 0..2u32 {
@@ -4306,7 +5874,13 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
                         ins(&mut m.body, op::OpCompositeExtract, &[m.t_f32, e, r, c]);
                         let w = m.id();
                         ins(&mut m.body, op::OpBitcast, &[m.t_u32, w, e]);
-                        out_ids.push((w, SlotMeta { label: format!("sg{op_i}:{tag}(vec2).c{c}"), cmp: SlotCmp::Exact }));
+                        out_ids.push((
+                            w,
+                            SlotMeta {
+                                label: format!("sg{op_i}:{tag}(vec2).c{c}"),
+                                cmp: SlotCmp::Exact,
+                            },
+                        ));
                     }
                 }
             }
@@ -4314,13 +5888,21 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
                 let is_up = rng.pct(50);
                 let delta_v = 1 + (rng.below(7) as u32);
                 let delta = m.cu32(delta_v);
-                let opc = if is_up { op::OpGroupNonUniformShuffleUp } else { op::OpGroupNonUniformShuffleDown };
+                let opc = if is_up {
+                    op::OpGroupNonUniformShuffleUp
+                } else {
+                    op::OpGroupNonUniformShuffleDown
+                };
                 let raw = m.id();
                 ins(&mut m.body, opc, &[m.t_u32, raw, c3_u, in_u[1], delta]);
                 // Mask out-of-bounds lanes to 0 so undefined lanes never cause false mismatches.
                 let valid = if is_up {
                     let b = m.id();
-                    ins(&mut m.body, op::OpUGreaterThanEqual, &[m.t_bool, b, lane, delta]);
+                    ins(
+                        &mut m.body,
+                        op::OpUGreaterThanEqual,
+                        &[m.t_bool, b, lane, delta],
+                    );
                     b
                 } else {
                     let sum = m.id();
@@ -4330,29 +5912,63 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
                     b
                 };
                 let masked = m.id();
-                ins(&mut m.body, op::OpSelect, &[m.t_u32, masked, valid, raw, c0_u]);
+                ins(
+                    &mut m.body,
+                    op::OpSelect,
+                    &[m.t_u32, masked, valid, raw, c0_u],
+                );
                 let tag = if is_up { "ShuffleUp" } else { "ShuffleDown" };
-                out_ids.push((masked, SlotMeta { label: format!("sg{op_i}:{tag}(d={delta_v})"), cmp: SlotCmp::Exact }));
+                out_ids.push((
+                    masked,
+                    SlotMeta {
+                        label: format!("sg{op_i}:{tag}(d={delta_v})"),
+                        cmp: SlotCmp::Exact,
+                    },
+                ));
             }
             6 => {
                 if rng.pct(50) {
                     let qidx = rng.below(4) as u32;
                     let cq = m.cu32(qidx);
                     let r = m.id();
-                    ins(&mut m.body, op::OpGroupNonUniformQuadBroadcast, &[m.t_u32, r, c3_u, in_u[0], cq]);
-                    out_ids.push((r, SlotMeta { label: format!("sg{op_i}:QuadBroadcast(q={qidx})"), cmp: SlotCmp::Exact }));
+                    ins(
+                        &mut m.body,
+                        op::OpGroupNonUniformQuadBroadcast,
+                        &[m.t_u32, r, c3_u, in_u[0], cq],
+                    );
+                    out_ids.push((
+                        r,
+                        SlotMeta {
+                            label: format!("sg{op_i}:QuadBroadcast(q={qidx})"),
+                            cmp: SlotCmp::Exact,
+                        },
+                    ));
                 } else {
                     let dir = rng.below(3) as u32;
                     let cd = m.cu32(dir);
                     let r = m.id();
-                    ins(&mut m.body, op::OpGroupNonUniformQuadSwap, &[m.t_u32, r, c3_u, in_u[1], cd]);
-                    out_ids.push((r, SlotMeta { label: format!("sg{op_i}:QuadSwap(dir={dir})"), cmp: SlotCmp::Exact }));
+                    ins(
+                        &mut m.body,
+                        op::OpGroupNonUniformQuadSwap,
+                        &[m.t_u32, r, c3_u, in_u[1], cd],
+                    );
+                    out_ids.push((
+                        r,
+                        SlotMeta {
+                            label: format!("sg{op_i}:QuadSwap(dir={dir})"),
+                            cmp: SlotCmp::Exact,
+                        },
+                    ));
                 }
             }
             7 => {
                 // Integer / Bitwise subgroup reductions & scans (ibuilder-air supports scans on IAdd/IMul and reduce on all).
                 let which = rng.below(9);
-                let gop = if which <= 1 { [0u32, 1, 2][rng.below(3)] } else { 0 };
+                let gop = if which <= 1 {
+                    [0u32, 1, 2][rng.below(3)]
+                } else {
+                    0
+                };
                 let (opc, signed, name) = match which {
                     0 => (op::OpGroupNonUniformIAdd, false, "IAdd"),
                     1 => (op::OpGroupNonUniformIMul, false, "IMul"),
@@ -4377,12 +5993,22 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
                     ins(&mut m.body, opc, &[m.t_u32, r, c3_u, gop, in_u[which % 4]]);
                     r
                 };
-                out_ids.push((w, SlotMeta { label: format!("sg{op_i}:{name}(gop={gop})"), cmp: SlotCmp::Exact }));
+                out_ids.push((
+                    w,
+                    SlotMeta {
+                        label: format!("sg{op_i}:{name}(gop={gop})"),
+                        cmp: SlotCmp::Exact,
+                    },
+                ));
             }
             8 => {
                 // Float subgroup reductions & scans (ibuilder-air supports scans on FAdd/FMul and reduce on FMin/FMax).
                 let which = rng.below(4);
-                let gop = if which <= 1 { [0u32, 1, 2][rng.below(3)] } else { 0 };
+                let gop = if which <= 1 {
+                    [0u32, 1, 2][rng.below(3)]
+                } else {
+                    0
+                };
                 let (opc, name, ulps) = match which {
                     0 => (op::OpGroupNonUniformFAdd, "FAdd", 8),
                     1 => (op::OpGroupNonUniformFMul, "FMul", 16),
@@ -4405,7 +6031,13 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
                 ins(&mut m.body, opc, &[m.t_f32, r, c3_u, gop, val]);
                 let w = m.id();
                 ins(&mut m.body, op::OpBitcast, &[m.t_u32, w, r]);
-                out_ids.push((w, SlotMeta { label: format!("sg{op_i}:{name}(gop={gop})"), cmp: SlotCmp::Float(ulps) }));
+                out_ids.push((
+                    w,
+                    SlotMeta {
+                        label: format!("sg{op_i}:{name}(gop={gop})"),
+                        cmp: SlotCmp::Float(ulps),
+                    },
+                ));
             }
             _ => {
                 // Logical subgroup reductions (Reduce)
@@ -4419,7 +6051,12 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
                 let p = if rng.pct(50) { pred0 } else { pred1 };
                 let r = m.id();
                 ins(&mut m.body, opc, &[m.t_bool, r, c3_u, gop, p]);
-                push_bool(&mut m, r, format!("sg{op_i}:{name}(gop={gop})"), &mut out_ids);
+                push_bool(
+                    &mut m,
+                    r,
+                    format!("sg{op_i}:{name}(gop={gop})"),
+                    &mut out_ids,
+                );
             }
         }
     }
@@ -4433,16 +6070,36 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
     let scratch_base_u = (THREADS * MAX_SLOTS_PER_THREAD) as u32;
     let c_scratch_base = m.cu32(scratch_base_u);
     let dev_my_idx = m.id();
-    ins(&mut m.body, op::OpIAdd, &[m.t_u32, dev_my_idx, c_scratch_base, gid]);
+    ins(
+        &mut m.body,
+        op::OpIAdd,
+        &[m.t_u32, dev_my_idx, c_scratch_base, gid],
+    );
     let dev_my_ptr = m.id();
-    ins(&mut m.body, op::OpAccessChain, &[t_ptr_sb_u32, dev_my_ptr, dst_var, c0_u, dev_my_idx]);
+    ins(
+        &mut m.body,
+        op::OpAccessChain,
+        &[t_ptr_sb_u32, dev_my_ptr, dst_var, c0_u, dev_my_idx],
+    );
 
     let wg_my_ptr = m.id();
-    ins(&mut m.body, op::OpAccessChain, &[t_ptr_wg_u32, wg_my_ptr, wg_var, gid]);
+    ins(
+        &mut m.body,
+        op::OpAccessChain,
+        &[t_ptr_wg_u32, wg_my_ptr, wg_var, gid],
+    );
 
     // Initialize per-thread atomic slots on both device and workgroup memory
-    ins(&mut m.body, op::OpAtomicStore, &[dev_my_ptr, c_dev_scope, c_relaxed, in_u[0]]);
-    ins(&mut m.body, op::OpAtomicStore, &[wg_my_ptr, c2_u, c_relaxed, in_u[1]]);
+    ins(
+        &mut m.body,
+        op::OpAtomicStore,
+        &[dev_my_ptr, c_dev_scope, c_relaxed, in_u[0]],
+    );
+    ins(
+        &mut m.body,
+        op::OpAtomicStore,
+        &[wg_my_ptr, c2_u, c_relaxed, in_u[1]],
+    );
 
     // Initialize 8 shared reduction slots (indices 64..72) by thread 0 (via AtomicStore in branch or all threads
     // writing the identical initial constant before a barrier — all threads writing the same constant is uniform!).
@@ -4461,19 +6118,35 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
     for s in 0..8u32 {
         let wi = m.cu32(64 + s);
         let wp = m.id();
-        ins(&mut m.body, op::OpAccessChain, &[t_ptr_wg_u32, wp, wg_var, wi]);
+        ins(
+            &mut m.body,
+            op::OpAccessChain,
+            &[t_ptr_wg_u32, wp, wg_var, wi],
+        );
         wg_shared_ptrs.push(wp);
 
         let di = m.cu32(scratch_base_u + 64 + s);
         let dp = m.id();
-        ins(&mut m.body, op::OpAccessChain, &[t_ptr_sb_u32, dp, dst_var, c0_u, di]);
+        ins(
+            &mut m.body,
+            op::OpAccessChain,
+            &[t_ptr_sb_u32, dp, dst_var, c0_u, di],
+        );
         dev_shared_ptrs.push(dp);
 
         let ci = m.cu32(init_consts[s as usize]);
         ins(&mut m.body, op::OpAtomicStore, &[wp, c2_u, c_relaxed, ci]);
-        ins(&mut m.body, op::OpAtomicStore, &[dp, c_dev_scope, c_relaxed, ci]);
+        ins(
+            &mut m.body,
+            op::OpAtomicStore,
+            &[dp, c_dev_scope, c_relaxed, ci],
+        );
     }
-    ins(&mut m.body, op::OpControlBarrier, &[c2_u, c2_u, c_barrier_sem]);
+    ins(
+        &mut m.body,
+        op::OpControlBarrier,
+        &[c2_u, c2_u, c_barrier_sem],
+    );
 
     // Pattern A: deterministic per-thread RMW + CAS + Load/Store on BOTH device & workgroup memory
     let rmw_ops: &[(u16, &str)] = &[
@@ -4496,11 +6169,31 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
         let (opc, name) = rmw_ops[rng.below(rmw_ops.len())];
         let arg = in_u[(step + 2) % 6];
         let old = m.id();
-        ins(&mut m.body, opc, &[m.t_u32, old, ptr, scope, c_relaxed, arg]);
+        ins(
+            &mut m.body,
+            opc,
+            &[m.t_u32, old, ptr, scope, c_relaxed, arg],
+        );
         let after = m.id();
-        ins(&mut m.body, op::OpAtomicLoad, &[m.t_u32, after, ptr, scope, c_relaxed]);
-        out_ids.push((old, SlotMeta { label: format!("at{step}:{space}:{name}.old"), cmp: SlotCmp::Exact }));
-        out_ids.push((after, SlotMeta { label: format!("at{step}:{space}:{name}.after"), cmp: SlotCmp::Exact }));
+        ins(
+            &mut m.body,
+            op::OpAtomicLoad,
+            &[m.t_u32, after, ptr, scope, c_relaxed],
+        );
+        out_ids.push((
+            old,
+            SlotMeta {
+                label: format!("at{step}:{space}:{name}.old"),
+                cmp: SlotCmp::Exact,
+            },
+        ));
+        out_ids.push((
+            after,
+            SlotMeta {
+                label: format!("at{step}:{space}:{name}.after"),
+                cmp: SlotCmp::Exact,
+            },
+        ));
     }
 
     // Pattern A2: AtomicCompareExchange (both matching and non-matching comparator!) on device & workgroup
@@ -4510,24 +6203,76 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
             let scope = if on_wg { c2_u } else { c_dev_scope };
             let space = if on_wg { "wg" } else { "dev" };
             let cur = m.id();
-            ins(&mut m.body, op::OpAtomicLoad, &[m.t_u32, cur, ptr, scope, c_relaxed]);
+            ins(
+                &mut m.body,
+                op::OpAtomicLoad,
+                &[m.t_u32, cur, ptr, scope, c_relaxed],
+            );
             // Non-matching CAS: comparator = cur ^ 1 -> must NOT swap, must return cur
             let wrong_cmp = m.id();
-            ins(&mut m.body, op::OpBitwiseXor, &[m.t_u32, wrong_cmp, cur, c1_u]);
+            ins(
+                &mut m.body,
+                op::OpBitwiseXor,
+                &[m.t_u32, wrong_cmp, cur, c1_u],
+            );
             let cas_miss = m.id();
-            ins(&mut m.body, op::OpAtomicCompareExchange, &[m.t_u32, cas_miss, ptr, scope, c_relaxed, c_relaxed, in_u[4], wrong_cmp]);
+            ins(
+                &mut m.body,
+                op::OpAtomicCompareExchange,
+                &[
+                    m.t_u32, cas_miss, ptr, scope, c_relaxed, c_relaxed, in_u[4], wrong_cmp,
+                ],
+            );
             let after_miss = m.id();
-            ins(&mut m.body, op::OpAtomicLoad, &[m.t_u32, after_miss, ptr, scope, c_relaxed]);
+            ins(
+                &mut m.body,
+                op::OpAtomicLoad,
+                &[m.t_u32, after_miss, ptr, scope, c_relaxed],
+            );
             // Matching CAS: comparator = cur -> MUST swap to in_u[5], must return cur
             let cas_hit = m.id();
-            ins(&mut m.body, op::OpAtomicCompareExchange, &[m.t_u32, cas_hit, ptr, scope, c_relaxed, c_relaxed, in_u[5], cur]);
+            ins(
+                &mut m.body,
+                op::OpAtomicCompareExchange,
+                &[
+                    m.t_u32, cas_hit, ptr, scope, c_relaxed, c_relaxed, in_u[5], cur,
+                ],
+            );
             let after_hit = m.id();
-            ins(&mut m.body, op::OpAtomicLoad, &[m.t_u32, after_hit, ptr, scope, c_relaxed]);
+            ins(
+                &mut m.body,
+                op::OpAtomicLoad,
+                &[m.t_u32, after_hit, ptr, scope, c_relaxed],
+            );
 
-            out_ids.push((cas_miss, SlotMeta { label: format!("cas{ci}:{space}:miss.ret"), cmp: SlotCmp::Exact }));
-            out_ids.push((after_miss, SlotMeta { label: format!("cas{ci}:{space}:miss.mem"), cmp: SlotCmp::Exact }));
-            out_ids.push((cas_hit, SlotMeta { label: format!("cas{ci}:{space}:hit.ret"), cmp: SlotCmp::Exact }));
-            out_ids.push((after_hit, SlotMeta { label: format!("cas{ci}:{space}:hit.mem"), cmp: SlotCmp::Exact }));
+            out_ids.push((
+                cas_miss,
+                SlotMeta {
+                    label: format!("cas{ci}:{space}:miss.ret"),
+                    cmp: SlotCmp::Exact,
+                },
+            ));
+            out_ids.push((
+                after_miss,
+                SlotMeta {
+                    label: format!("cas{ci}:{space}:miss.mem"),
+                    cmp: SlotCmp::Exact,
+                },
+            ));
+            out_ids.push((
+                cas_hit,
+                SlotMeta {
+                    label: format!("cas{ci}:{space}:hit.ret"),
+                    cmp: SlotCmp::Exact,
+                },
+            ));
+            out_ids.push((
+                after_hit,
+                SlotMeta {
+                    label: format!("cas{ci}:{space}:hit.mem"),
+                    cmp: SlotCmp::Exact,
+                },
+            ));
         }
     }
 
@@ -4547,18 +6292,40 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
         let idx = (rng.below(shared_ops.len()) + k) % shared_ops.len();
         let (opc, name, slot_i) = shared_ops[idx];
         let on_wg = (k % 2) == 0;
-        let ptr = if on_wg { wg_shared_ptrs[slot_i] } else { dev_shared_ptrs[slot_i] };
+        let ptr = if on_wg {
+            wg_shared_ptrs[slot_i]
+        } else {
+            dev_shared_ptrs[slot_i]
+        };
         let scope = if on_wg { c2_u } else { c_dev_scope };
         let space = if on_wg { "wg" } else { "dev" };
         let _old = m.id();
-        ins(&mut m.body, opc, &[m.t_u32, _old, ptr, scope, c_relaxed, in_u[k % 6]]);
+        ins(
+            &mut m.body,
+            opc,
+            &[m.t_u32, _old, ptr, scope, c_relaxed, in_u[k % 6]],
+        );
         chosen_shared.push((ptr, scope, format!("shared{k}:{space}:{name}")));
     }
-    ins(&mut m.body, op::OpControlBarrier, &[c2_u, c2_u, c_barrier_sem]);
+    ins(
+        &mut m.body,
+        op::OpControlBarrier,
+        &[c2_u, c2_u, c_barrier_sem],
+    );
     for (ptr, scope, label) in chosen_shared {
         let final_v = m.id();
-        ins(&mut m.body, op::OpAtomicLoad, &[m.t_u32, final_v, ptr, scope, c_relaxed]);
-        out_ids.push((final_v, SlotMeta { label, cmp: SlotCmp::Exact }));
+        ins(
+            &mut m.body,
+            op::OpAtomicLoad,
+            &[m.t_u32, final_v, ptr, scope, c_relaxed],
+        );
+        out_ids.push((
+            final_v,
+            SlotMeta {
+                label,
+                cmp: SlotCmp::Exact,
+            },
+        ));
     }
 
     // Pattern C: Cross-thread partner handoff via workgroup memory + barrier
@@ -4566,16 +6333,46 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
     let sum_g = m.id();
     ins(&mut m.body, op::OpIAdd, &[m.t_u32, sum_g, gid, shift]);
     let partner = m.id();
-    ins(&mut m.body, op::OpBitwiseAnd, &[m.t_u32, partner, sum_g, c63_u]);
+    ins(
+        &mut m.body,
+        op::OpBitwiseAnd,
+        &[m.t_u32, partner, sum_g, c63_u],
+    );
     let wg_partner_ptr = m.id();
-    ins(&mut m.body, op::OpAccessChain, &[t_ptr_wg_u32, wg_partner_ptr, wg_var, partner]);
-    ins(&mut m.body, op::OpAtomicStore, &[wg_partner_ptr, c2_u, c_relaxed, in_u[3]]);
-    ins(&mut m.body, op::OpControlBarrier, &[c2_u, c2_u, c_barrier_sem]);
+    ins(
+        &mut m.body,
+        op::OpAccessChain,
+        &[t_ptr_wg_u32, wg_partner_ptr, wg_var, partner],
+    );
+    ins(
+        &mut m.body,
+        op::OpAtomicStore,
+        &[wg_partner_ptr, c2_u, c_relaxed, in_u[3]],
+    );
+    ins(
+        &mut m.body,
+        op::OpControlBarrier,
+        &[c2_u, c2_u, c_barrier_sem],
+    );
     let handoff = m.id();
-    ins(&mut m.body, op::OpAtomicExchange, &[m.t_u32, handoff, wg_my_ptr, c2_u, c_relaxed, in_u[2]]);
-    out_ids.push((handoff, SlotMeta { label: "wg:handoff:Exchange".into(), cmp: SlotCmp::Exact }));
+    ins(
+        &mut m.body,
+        op::OpAtomicExchange,
+        &[m.t_u32, handoff, wg_my_ptr, c2_u, c_relaxed, in_u[2]],
+    );
+    out_ids.push((
+        handoff,
+        SlotMeta {
+            label: "wg:handoff:Exchange".into(),
+            cmp: SlotCmp::Exact,
+        },
+    ));
 
-    assert!(out_ids.len() <= MAX_SLOTS_PER_THREAD, "exceeded MAX_SLOTS_PER_THREAD: {}", out_ids.len());
+    assert!(
+        out_ids.len() <= MAX_SLOTS_PER_THREAD,
+        "exceeded MAX_SLOTS_PER_THREAD: {}",
+        out_ids.len()
+    );
 
     // Write every recorded op output into `dst[gid * n_slots + slot]`
     let n_slots = out_ids.len();
@@ -4587,7 +6384,11 @@ fn generate_atomics_subgroups_case(seed: u64, include_cas: bool) -> AtomicsSubgr
         let idx = m.id();
         ins(&mut m.body, op::OpIAdd, &[m.t_u32, idx, out_base, off]);
         let ptr = m.id();
-        ins(&mut m.body, op::OpAccessChain, &[t_ptr_sb_u32, ptr, dst_var, c0_u, idx]);
+        ins(
+            &mut m.body,
+            op::OpAccessChain,
+            &[t_ptr_sb_u32, ptr, dst_var, c0_u, idx],
+        );
         ins(&mut m.body, op::OpStore, &[ptr, val_id]);
     }
 
@@ -4683,12 +6484,12 @@ fn run_atomics_subgroups_case(seed: u64, include_cas: bool) -> ExtendedOutcome {
         };
         let n_slots = case.slots.len();
         for th in 0..THREADS {
-            for s in 0..n_slots {
+            for (s, slot) in case.slots.iter().enumerate() {
                 let idx = th * n_slots + s;
-                if !words_match(case.slots[s].cmp, our_v[idx], ref_v[idx]) {
+                if !words_match(slot.cmp, our_v[idx], ref_v[idx]) {
                     out.mismatches.push(ExtendedMismatch {
                         slot: s,
-                        label: case.slots[s].label.clone(),
+                        label: slot.label.clone(),
                         thread: th,
                         ours: our_v[idx],
                         reference: ref_v[idx],
@@ -4722,7 +6523,13 @@ pub fn save_extended_failure(dir: &Path, o: &ExtendedOutcome) -> std::io::Result
             let safe: String = m
                 .label
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
                 .take(48)
                 .collect();
             format!("{}-seed{}-s{}-{safe}", o.suite.as_str(), o.seed, m.slot)
@@ -4884,9 +6691,11 @@ struct spvDescriptorSetBuffer0
         }
         for seed in 0..8u64 {
             let a = generate_argbuf_tex_case(seed);
-            spirv_val(&a.spv).unwrap_or_else(|e| panic!("argbuf-tex seed {seed} invalid SPIR-V: {e}"));
+            spirv_val(&a.spv)
+                .unwrap_or_else(|e| panic!("argbuf-tex seed {seed} invalid SPIR-V: {e}"));
             let b = generate_atomics_subgroups_case(seed, true);
-            spirv_val(&b.spv).unwrap_or_else(|e| panic!("atomics-subgroups seed {seed} invalid SPIR-V: {e}"));
+            spirv_val(&b.spv)
+                .unwrap_or_else(|e| panic!("atomics-subgroups seed {seed} invalid SPIR-V: {e}"));
         }
     }
 

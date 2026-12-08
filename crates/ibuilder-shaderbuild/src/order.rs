@@ -347,7 +347,8 @@ mod tests {
         {
             use std::io::Write;
             let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-            z.write_all(&std::fs::read(d.join("man.tsv")).unwrap()).unwrap();
+            z.write_all(&std::fs::read(d.join("man.tsv")).unwrap())
+                .unwrap();
             std::fs::write(d.join("man.tsv.gz"), z.finish().unwrap()).unwrap();
             let g = Priority::from_tables(&d.join("seen.tsv"), &d.join("man.tsv.gz")).unwrap();
             assert_eq!(g.class_of(&hex('7')), 1);

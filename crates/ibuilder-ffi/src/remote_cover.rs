@@ -535,7 +535,9 @@ pub fn fetch_remote_exefs(
     let xts = Xts::new(header_key);
     let all = parts(&rf)?;
     let mut saw_program = false;
-    let mut best: Option<((bool, u8, u8, u64, u64), &Part, Header, nca::Section)> = None;
+    // (rank key, part, header, section) of the best program NCA so far
+    type Best<'p> = ((bool, u8, u8, u64, u64), &'p Part, Header, nca::Section);
+    let mut best: Option<Best> = None;
     for p in all
         .iter()
         .filter(|p| p.name.to_ascii_lowercase().ends_with(".nca"))
@@ -558,7 +560,13 @@ pub fn fetch_remote_exefs(
                 h.romfs_section().is_some_and(|s| s.encryption == 4)
                     || (h.title_id & 0xFFF) == 0x800,
             );
-            let rank = (key_ok, is_patch, h.proper_generation(), exefs.size(), p.size);
+            let rank = (
+                key_ok,
+                is_patch,
+                h.proper_generation(),
+                exefs.size(),
+                p.size,
+            );
             if best.as_ref().is_none_or(|(r, _, _, _)| rank > *r) {
                 best = Some((rank, p, h, exefs));
             }

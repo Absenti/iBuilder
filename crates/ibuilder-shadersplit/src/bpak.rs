@@ -22,11 +22,7 @@ pub fn bpak_shaders(src: &dyn Source, label: &str) -> Res<Vec<Shader>> {
     let Some(index_start) = size.checked_sub(index_size) else {
         red!("{label}: invalid BPAK shader archive header or index bounds");
     };
-    if &header[..16] != BPAK_SHADER
-        || index_start < 24
-        || count == 0
-        || count > index_size / 30
-    {
+    if &header[..16] != BPAK_SHADER || index_start < 24 || count == 0 || count > index_size / 30 {
         red!("{label}: invalid BPAK shader archive header or index bounds");
     }
     let index = src.read(index_start, index_size as usize).map_err(ioerr)?;
@@ -68,7 +64,9 @@ pub fn bpak_shaders(src: &dyn Source, label: &str) -> Res<Vec<Shader>> {
         let mut data = vec![0u8; init_cap];
         match lz4_flex::block::decompress_into(&compressed, &mut data) {
             Ok(n) => data.truncate(n),
-            Err(lz4_flex::block::DecompressError::OutputTooSmall { .. }) if init_cap < raw_usize => {
+            Err(lz4_flex::block::DecompressError::OutputTooSmall { .. })
+                if init_cap < raw_usize =>
+            {
                 data.resize(raw_usize, 0);
                 match lz4_flex::block::decompress_into(&compressed, &mut data) {
                     Ok(n) => data.truncate(n),
@@ -146,7 +144,8 @@ mod tests {
         let src = MemSource(&img);
         let err = bpak_shaders(&src, "huge.bpak").unwrap_err();
         assert!(
-            err.to_string().contains("invalid BPAK shader member range or length"),
+            err.to_string()
+                .contains("invalid BPAK shader member range or length"),
             "expected BPAK range/length error before allocating raw, got: {err}"
         );
     }

@@ -953,21 +953,31 @@ mod tests {
     #[test]
     fn read_header_refuses_file_lengths_that_wrap_to_the_size() {
         let d = tmp("wrap");
-        let meta = Meta { c1: vec![], cb: None, tables: false, locs: vec![] };
+        let meta = Meta {
+            c1: vec![],
+            cb: None,
+            tables: false,
+            locs: vec![],
+        };
         let files = vec![("a".to_string(), vec![]), ("b".to_string(), vec![])];
         let mut b = encode(&meta, &files);
         let hdr = b.len() as u64;
-        assert!(b.len() > 0 && {
-            let p = d.join("ok");
-            fs::write(&p, &b).unwrap();
-            read_header(&p).is_some()
-        });
+        assert!(
+            !b.is_empty() && {
+                let p = d.join("ok");
+                fs::write(&p, &b).unwrap();
+                read_header(&p).is_some()
+            }
+        );
         let n = b.len();
         b[n - 8..].copy_from_slice(&hdr.to_le_bytes());
         b[n - 8 - 11..n - 11].copy_from_slice(&0u64.wrapping_sub(hdr).to_le_bytes());
         let p = d.join("wrapped");
         fs::write(&p, &b).unwrap();
-        assert!(read_header(&p).is_none(), "wrapped lengths must not pass the size check");
+        assert!(
+            read_header(&p).is_none(),
+            "wrapped lengths must not pass the size check"
+        );
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1190,7 +1200,11 @@ mod tests {
     #[test]
     fn commit_upgrades_tableless_metallib_only_entry_in_both_plain_and_pack_caches() {
         for use_pack in [false, true] {
-            let d = tmp(if use_pack { "upgrade_pack" } else { "upgrade_plain" });
+            let d = tmp(if use_pack {
+                "upgrade_pack"
+            } else {
+                "upgrade_plain"
+            });
             let digest = "cc".to_string() + &"7".repeat(62);
             let meta_no_tables = Meta {
                 tables: false,

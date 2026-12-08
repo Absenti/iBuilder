@@ -81,8 +81,7 @@ pub fn generate_pairing_code() -> Result<String> {
     let limit: u32 = (u32::MAX / 1_000_000) * 1_000_000;
     loop {
         let mut buf = [0u8; 4];
-        getrandom::fill(&mut buf)
-            .map_err(|e| Error::Protocol(format!("OS RNG failed: {e}")))?;
+        getrandom::fill(&mut buf).map_err(|e| Error::Protocol(format!("OS RNG failed: {e}")))?;
         let n = u32::from_le_bytes(buf);
         if n < limit {
             return Ok(format!("{:06}", n % 1_000_000));
@@ -219,7 +218,12 @@ fn compute_confirm_mac(key: &[u8; 32], label: &[u8], transcript_hash: &[u8; 32])
 }
 
 /// Encodes a 24-byte `IBFL0002` outer header.
-pub fn encode_record_header(rec_type: RecordType, flags: u8, seq: u64, len: u32) -> [u8; RECORD_HEADER_LEN] {
+pub fn encode_record_header(
+    rec_type: RecordType,
+    flags: u8,
+    seq: u64,
+    len: u32,
+) -> [u8; RECORD_HEADER_LEN] {
     let mut h = [0u8; RECORD_HEADER_LEN];
     h[0..8].copy_from_slice(&MAGIC_V2);
     h[8] = rec_type as u8;
@@ -370,13 +374,11 @@ impl SecureChannel {
         let server_nonce: [u8; 16] = payload[32..48].try_into().unwrap();
         let got_server_mac: [u8; 32] = payload[48..80].try_into().unwrap();
 
-        let pb_point = CompressedRistretto(pb_bytes)
-            .decompress()
-            .ok_or_else(|| {
-                w.zeroize();
-                x.zeroize();
-                Error::AuthenticationFailed("invalid server Ristretto point".into())
-            })?;
+        let pb_point = CompressedRistretto(pb_bytes).decompress().ok_or_else(|| {
+            w.zeroize();
+            x.zeroize();
+            Error::AuthenticationFailed("invalid server Ristretto point".into())
+        })?;
 
         let k_point = (pb_point - generator_n() * w) * x;
         let keys = derive_session_keys(
@@ -390,16 +392,22 @@ impl SecureChannel {
         w.zeroize();
         x.zeroize();
 
-        let expected_server_mac =
-            compute_confirm_mac(&keys.confirm_s2c, b"IBFL0002-server-confirm", &keys.transcript_hash);
+        let expected_server_mac = compute_confirm_mac(
+            &keys.confirm_s2c,
+            b"IBFL0002-server-confirm",
+            &keys.transcript_hash,
+        );
         if got_server_mac.ct_eq(&expected_server_mac).unwrap_u8() != 1 {
             return Err(Error::AuthenticationFailed(
                 "server key confirmation failed (wrong code or MITM)".into(),
             ));
         }
 
-        let client_mac =
-            compute_confirm_mac(&keys.confirm_c2s, b"IBFL0002-client-confirm", &keys.transcript_hash);
+        let client_mac = compute_confirm_mac(
+            &keys.confirm_c2s,
+            b"IBFL0002-client-confirm",
+            &keys.transcript_hash,
+        );
         write_raw_record(stream, RecordType::PakeClientConfirm, 0, 1, &client_mac)?;
 
         Ok(SecureChannel {
@@ -483,8 +491,11 @@ impl SecureChannel {
         w.zeroize();
         y.zeroize();
 
-        let server_mac =
-            compute_confirm_mac(&keys.confirm_s2c, b"IBFL0002-server-confirm", &keys.transcript_hash);
+        let server_mac = compute_confirm_mac(
+            &keys.confirm_s2c,
+            b"IBFL0002-server-confirm",
+            &keys.transcript_hash,
+        );
         let mut srv_hello = Vec::with_capacity(80);
         srv_hello.extend_from_slice(&pb_bytes);
         srv_hello.extend_from_slice(&server_nonce);
@@ -501,8 +512,11 @@ impl SecureChannel {
                 "missing or malformed client key confirmation".into(),
             ));
         }
-        let expected_client_mac =
-            compute_confirm_mac(&keys.confirm_c2s, b"IBFL0002-client-confirm", &keys.transcript_hash);
+        let expected_client_mac = compute_confirm_mac(
+            &keys.confirm_c2s,
+            b"IBFL0002-client-confirm",
+            &keys.transcript_hash,
+        );
         if c_payload.as_slice().ct_eq(&expected_client_mac).unwrap_u8() != 1 {
             return Err(Error::AuthenticationFailed(
                 "client key confirmation failed (wrong code or MITM)".into(),

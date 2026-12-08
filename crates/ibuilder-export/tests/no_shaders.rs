@@ -169,20 +169,24 @@ fn sparse_dmromfs2_aoc_image_is_packed_as_sparse_and_full_omits_containers() {
     let rep = run(&r).unwrap();
     let z = Zip::open(&rep.ipa);
     let man = manifest_of(&z);
+    assert!(z.entries.contains_key(&format!(
+        "{APP}ExportedGame/aoc-sparse/games/{TID}/aoc/1.img.sparse"
+    )));
+    assert!(!z.entries.contains_key(&format!(
+        "{APP}ExportedGame/documents/games/{TID}/aoc/1.img.sparse"
+    )));
+    assert!(!z.entries.contains_key(&format!(
+        "{APP}ExportedGame/documents/games/{TID}/aoc/1.img"
+    )));
     assert!(
-        z.entries
-            .contains_key(&format!("{APP}ExportedGame/aoc-sparse/games/{TID}/aoc/1.img.sparse"))
+        man.lines()
+            .any(|l| l == format!("aoc_sparse\tgames/{TID}/aoc/1.img:33554432:33554304")),
+        "{man}"
     );
     assert!(
-        !z.entries
-            .contains_key(&format!("{APP}ExportedGame/documents/games/{TID}/aoc/1.img.sparse"))
+        man.lines().any(|l| l == "containers\tgames/Grizzy.nsp"),
+        "{man}"
     );
-    assert!(
-        !z.entries
-            .contains_key(&format!("{APP}ExportedGame/documents/games/{TID}/aoc/1.img"))
-    );
-    assert!(man.lines().any(|l| l == format!("aoc_sparse\tgames/{TID}/aoc/1.img:33554432:33554304")), "{man}");
-    assert!(man.lines().any(|l| l == "containers\tgames/Grizzy.nsp"), "{man}");
 
     // Also verify `absent` (no RomFS.img) with sparse AOC preserves aoc_sparse + containers
     let mut r_abs = request(&f, true);
@@ -192,15 +196,26 @@ fn sparse_dmromfs2_aoc_image_is_packed_as_sparse_and_full_omits_containers() {
     let z_abs = Zip::open(&rep_abs.ipa);
     let man_abs = manifest_of(&z_abs);
     assert!(man_abs.lines().any(|l| l == "romfs\tabsent"), "{man_abs}");
-    assert!(man_abs.lines().any(|l| l == format!("aoc_sparse\tgames/{TID}/aoc/1.img:33554432:33554304")), "{man_abs}");
-    assert!(man_abs.lines().any(|l| l == "containers\tgames/Grizzy.nsp"), "{man_abs}");
+    assert!(
+        man_abs
+            .lines()
+            .any(|l| l == format!("aoc_sparse\tgames/{TID}/aoc/1.img:33554432:33554304")),
+        "{man_abs}"
+    );
+    assert!(
+        man_abs.lines().any(|l| l == "containers\tgames/Grizzy.nsp"),
+        "{man_abs}"
+    );
 
     // Without AOC sparse and with Romfs::Full, containers must NOT be emitted
     fs::remove_dir_all(&aoc).unwrap();
     let rep2 = run(&r).unwrap();
     let z2 = Zip::open(&rep2.ipa);
     let man2 = manifest_of(&z2);
-    assert!(!man2.lines().any(|l| l.starts_with("containers\t")), "{man2}");
+    assert!(
+        !man2.lines().any(|l| l.starts_with("containers\t")),
+        "{man2}"
+    );
 }
 
 #[test]

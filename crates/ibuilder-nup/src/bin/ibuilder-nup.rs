@@ -404,7 +404,9 @@ fn extract_romfs(
 
     if exefs_too {
         let exefs_dir = out.join("exefs");
-        if let Err(e) = ibuilder_nup::extract::exefs(n, &n.packages[ki], &exefs_dir, &Options::default()) {
+        if let Err(e) =
+            ibuilder_nup::extract::exefs(n, &n.packages[ki], &exefs_dir, &Options::default())
+        {
             eprintln!("[RED] exefs: {e}");
             return 1;
         }
@@ -430,14 +432,7 @@ fn extract_romfs(
             continue;
         }
         if let Err(e) = walk_romfs_prefix(
-            n,
-            root,
-            "",
-            &romfs_dir,
-            prefixes,
-            &cancel,
-            &mut files,
-            &mut bytes,
+            n, root, "", &romfs_dir, prefixes, &cancel, &mut files, &mut bytes,
         ) {
             eprintln!("[RED] extract-romfs: {e}");
             return 1;
@@ -495,7 +490,8 @@ fn walk_romfs_prefix(
             if want_file {
                 let dst = out_root.join(&rel);
                 if let Some(parent) = dst.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("{}: {e}", parent.display()))?;
                 }
                 let mut f =
                     std::fs::File::create(&dst).map_err(|e| format!("{}: {e}", dst.display()))?;

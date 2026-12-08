@@ -1140,8 +1140,10 @@ impl Rw<'_> {
         if self.name != "main" || !(aspect.is_finite() && aspect > 0.0) {
             return;
         }
-        let sites =
-            crate::detect::aspect_ratio::detect_aspect_sites(&self.img.b, self.text_end.max(0) as usize);
+        let sites = crate::detect::aspect_ratio::detect_aspect_sites(
+            &self.img.b,
+            self.text_end.max(0) as usize,
+        );
         if sites.is_empty() {
             return;
         }

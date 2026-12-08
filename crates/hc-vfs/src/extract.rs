@@ -242,7 +242,10 @@ pub enum Error {
     Bad(String),
     /// [`Options::title`] names a title no programme NCA of the container(s) carries; `applications`
     /// are the ones its base CNMTs list.
-    NoSuchTitle { title: u64, applications: Vec<u64> },
+    NoSuchTitle {
+        title: u64,
+        applications: Vec<u64>,
+    },
 }
 
 impl fmt::Display for Error {
@@ -1000,7 +1003,10 @@ impl<'a> SectionReader<'a> {
         } else {
             span
         };
-        if base.checked_add(read_span as u64).is_none_or(|end| end > self.section.size()) {
+        if base
+            .checked_add(read_span as u64)
+            .is_none_or(|end| end > self.section.size())
+        {
             return Err(Error::Bad(format!(
                 "lecture de 0x{rel:x}+0x{len:x} hors de la section ({} octets)",
                 self.section.size()
@@ -1033,7 +1039,10 @@ impl<'a> SectionReader<'a> {
             } else {
                 span
             };
-            if base.checked_add(read_span as u64).is_none_or(|end| end > self.section.size()) {
+            if base
+                .checked_add(read_span as u64)
+                .is_none_or(|end| end > self.section.size())
+            {
                 return Err(Error::Bad(format!(
                     "lecture de 0x{at:x}+0x{n:x} hors de la section ({} octets)",
                     self.section.size()
@@ -1788,7 +1797,10 @@ fn romfs_facts<'a>(
     // both are self-contained by construction, whatever the section's physical size.
     let fits = image.compressed()
         || image.sparse()
-        || image.base.checked_add(image.len).is_some_and(|end| end <= section.size());
+        || image
+            .base
+            .checked_add(image.len)
+            .is_some_and(|end| end <= section.size());
     let complete = fits && tables.1 <= image.len;
     Ok(RomFacts {
         image,
@@ -3056,7 +3068,8 @@ pub fn applications(c: &Opened, keys: &Keys, opts: &Options<'_>) -> Vec<Applicat
                 .filter(|m| m.kind == 0x81 && m.title == app)
                 .collect();
             let listed = |n: &NcaEntry, metas: &[&Cnmt]| {
-                content_id(&n.r.name).is_some_and(|id| metas.iter().any(|m| m.contents.contains(&id)))
+                content_id(&n.r.name)
+                    .is_some_and(|id| metas.iter().any(|m| m.contents.contains(&id)))
             };
             let programs = src
                 .ncas
@@ -5105,10 +5118,10 @@ mod tests {
     fn a_base_range_in_the_base_hash_levels_is_accepted() {
         let exefs = pfs0(&[("main", b"MAIN-V22".to_vec())]);
         let entries = vec![
-            (0u64, 0u64, 0u32),     // virtual hash pad <- the base's own hash levels
-            (0x1000, 0x1000, 0),    // image start <- base data
-            (0x1200, 0, 1),         // data.bin's 8 bytes <- update's payload at 0
-            (0x1208, 0x1208, 0),    // the rest <- base
+            (0u64, 0u64, 0u32),  // virtual hash pad <- the base's own hash levels
+            (0x1000, 0x1000, 0), // image start <- base data
+            (0x1200, 0, 1),      // data.bin's 8 bytes <- update's payload at 0
+            (0x1208, 0x1208, 0), // the rest <- base
         ];
         let (base, update, image) = pair_with_entries(exefs.clone(), exefs, entries);
         let dir = tmpdir("merge-hash-base");
@@ -5117,7 +5130,10 @@ mod tests {
         let out = dir.join("merged");
         let report = extract_with_update(&nsp, &nsp, &keys(), &out).unwrap();
         let merge = report.merge.as_ref().expect("fusion");
-        assert_eq!(merge.from_update, 8, "only data.bin's bytes from the update");
+        assert_eq!(
+            merge.from_update, 8,
+            "only data.bin's bytes from the update"
+        );
         assert_eq!(fs::read(out.join(ROMFS_IMG)).unwrap(), image);
         fs::remove_dir_all(&dir).ok();
     }
@@ -6854,7 +6870,9 @@ mod xts_tail_tests {
     fn xts_read_bytes_and_copy_range_decrypt_non_16_aligned_tails() {
         let key = [0x42u8; 32];
         let xts = Xts::new(&key);
-        let plain: Vec<u8> = (0..0x400usize).map(|i| (i.wrapping_mul(37) ^ 0xA5) as u8).collect();
+        let plain: Vec<u8> = (0..0x400usize)
+            .map(|i| (i.wrapping_mul(37) ^ 0xA5) as u8)
+            .collect();
         let mut cipher = plain.clone();
         xts.encrypt(0, &mut cipher);
 
@@ -6877,10 +6895,18 @@ mod xts_tail_tests {
 
         for &(rel, len) in &[(0u64, 5usize), (3, 17), (15, 29), (0x1F5, 33), (0x200, 1)] {
             let got = reader.read_bytes(rel, len).unwrap();
-            assert_eq!(got, &plain[rel as usize..rel as usize + len], "read_bytes({rel}, {len})");
+            assert_eq!(
+                got,
+                &plain[rel as usize..rel as usize + len],
+                "read_bytes({rel}, {len})"
+            );
             let mut streamed = Vec::new();
             reader.copy_range(rel, len as u64, &mut streamed).unwrap();
-            assert_eq!(streamed, &plain[rel as usize..rel as usize + len], "copy_range({rel}, {len})");
+            assert_eq!(
+                streamed,
+                &plain[rel as usize..rel as usize + len],
+                "copy_range({rel}, {len})"
+            );
         }
         let _ = std::fs::remove_file(&path);
     }
@@ -6890,7 +6916,13 @@ mod xts_tail_tests {
         let path = std::env::temp_dir().join(format!("hc-vfs-g2-wrap-{}.bin", std::process::id()));
         std::fs::write(&path, vec![0u8; 0x400]).unwrap();
         let f = File::open(&path).unwrap();
-        let section = Section { index: 0, start_block: 0, end_block: 2, fs_type: 1, encryption: 1 };
+        let section = Section {
+            index: 0,
+            start_block: 0,
+            end_block: 2,
+            fs_type: 1,
+            encryption: 1,
+        };
         let reader = SectionReader {
             reads: Reads::File(&f),
             nca: 0,

@@ -162,8 +162,7 @@ fn install_live_prep_hook() {
                         }
                         let heat_state = LIVE_HEAT_STATE.load(Ordering::Relaxed).clamp(0, 3) as u8;
                         let thermal_state = cached_thermal.0.max(heat_state);
-                        let low_perf =
-                            cached_thermal.1 || LIVE_LOW_PERF.load(Ordering::Relaxed);
+                        let low_perf = cached_thermal.1 || LIVE_LOW_PERF.load(Ordering::Relaxed);
                         let gentle = LIVE_COOLING.load(Ordering::Relaxed)
                             || ibuilder_pipeline::env::rust_option("IBUILDER_BUILD_GENTLE")
                                 .as_deref()

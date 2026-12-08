@@ -736,10 +736,16 @@ impl Plan {
         for it in &self.items {
             *counts.entry(it.group).or_insert(0) += 1;
         }
-        self.groups = [Group::Played, Group::Seen, Group::Seed, Group::Learned, Group::Rest]
-            .into_iter()
-            .filter_map(|g| counts.get(&g).map(|n| (g, *n)))
-            .collect();
+        self.groups = [
+            Group::Played,
+            Group::Seen,
+            Group::Seed,
+            Group::Learned,
+            Group::Rest,
+        ]
+        .into_iter()
+        .filter_map(|g| counts.get(&g).map(|n| (g, *n)))
+        .collect();
     }
 }
 
@@ -1750,9 +1756,7 @@ fn worker(sh: Arc<Shared>, id: usize) {
         }
         // Nothing left to take: every worker leaves, whatever the pause or the heat say and whether it is idle or not. A worker kept idle by the heat (`id >= allowed`) used to wait for a list the
         // others had already finished, and the run never ended; a pause after the last library was taken held the run the same way. (The cap is not looked at here: `start` cut the list to it.)
-        if sh.next.load(Ordering::Relaxed) >= total
-            && sh.retry_queue.lock().unwrap().is_empty()
-        {
+        if sh.next.load(Ordering::Relaxed) >= total && sh.retry_queue.lock().unwrap().is_empty() {
             if sh.in_flight.load(Ordering::Acquire) > 0 {
                 nap(&sh, 20);
                 continue;
@@ -1874,7 +1878,11 @@ fn worker(sh: Arc<Shared>, id: usize) {
         }
         let prior_ok = prior.as_ref().is_some_and(|(d, ms)| *d == dg && *ms >= 0);
         let prev_ok = {
-            let map = if it.boot { &sh.boot_digests } else { &sh.digests };
+            let map = if it.boot {
+                &sh.boot_digests
+            } else {
+                &sh.digests
+            };
             map.lock().unwrap().get(&dg).copied()
         };
         if let Some(ok) = prev_ok
@@ -1895,7 +1903,11 @@ fn worker(sh: Arc<Shared>, id: usize) {
         }
         match sh.compiler.compile(&it.name, &bytes, sh.cfg.flags) {
             Ok(ms) => {
-                let map = if it.boot { &sh.boot_digests } else { &sh.digests };
+                let map = if it.boot {
+                    &sh.boot_digests
+                } else {
+                    &sh.digests
+                };
                 map.lock().unwrap().insert(dg.clone(), true);
                 sh.compiled.fetch_add(1, Ordering::Relaxed);
                 if ms <= HIT_MS {
@@ -1934,7 +1946,11 @@ fn worker(sh: Arc<Shared>, id: usize) {
                         wait
                     ));
                 }
-                let map = if it.boot { &sh.boot_digests } else { &sh.digests };
+                let map = if it.boot {
+                    &sh.boot_digests
+                } else {
+                    &sh.digests
+                };
                 map.lock().unwrap().entry(dg.clone()).or_insert(false);
                 // Marked failed for this stamp (a `-1` row: a resume does not try it again) and the run goes on to the next library.
                 if sh.failed.fetch_add(1, Ordering::Relaxed) < 3 {
@@ -2010,8 +2026,18 @@ pub fn prepared_count(docs: &Path, tid: &str, chain: &str, size_level: bool, sta
 
 /// [`prepared_count`] limited to the libraries of `items` (a plan's): a pack that is partly `.metallib` (the AIR compiler, or a rebuild) keeps the state rows of sources it no longer has,
 /// which must not count as prepared.
-pub fn prepared_count_in(docs: &Path, tid: &str, chain: &str, size_level: bool, stamp: &str, items: &[Item]) -> usize {
-    let p = docs.join("games").join(tid.to_ascii_uppercase()).join("prepare.tsv");
+pub fn prepared_count_in(
+    docs: &Path,
+    tid: &str,
+    chain: &str,
+    size_level: bool,
+    stamp: &str,
+    items: &[Item],
+) -> usize {
+    let p = docs
+        .join("games")
+        .join(tid.to_ascii_uppercase())
+        .join("prepare.tsv");
     let state = parse_state(&read_text(&p), &state_header(chain, size_level, stamp));
     items
         .iter()
@@ -2423,13 +2449,23 @@ mod tests {
         let d = tmp("deleted");
         let (docs, shaders) = game(&d, &[("0001_b.metal", "// ms=5\nkernel 1".into())], &[]);
         let folder = docs.join("games/0100AAAA00000000");
-        assert!(plan(&docs, &shaders, "0100AAAA00000000", "cc").nothing.is_none());
+        assert!(
+            plan(&docs, &shaders, "0100AAAA00000000", "cc")
+                .nothing
+                .is_none()
+        );
         fs::remove_dir_all(&folder).unwrap();
         let p = plan(&docs, &shaders, "0100aaaa00000000", "cc");
         let why = p.nothing.as_deref().unwrap_or_default();
-        assert!(why.contains("plus dans la bibliothèque") && why.contains("games/0100AAAA00000000"), "{why}");
+        assert!(
+            why.contains("plus dans la bibliothèque") && why.contains("games/0100AAAA00000000"),
+            "{why}"
+        );
         assert!(p.items.is_empty());
-        assert!(!folder.exists(), "planning a deleted game must not create games/<ID>/");
+        assert!(
+            !folder.exists(),
+            "planning a deleted game must not create games/<ID>/"
+        );
     }
 
     #[test]
@@ -3106,10 +3142,7 @@ mod tests {
             "0000000000000022_bx.metal".into(),
             "0000000000000022_bf.metal".into(),
         ];
-        let played: Vec<String> = vec![
-            "0000000000000011_b".into(),
-            "0000000000000022_b".into(),
-        ];
+        let played: Vec<String> = vec!["0000000000000011_b".into(), "0000000000000022_b".into()];
         let ordered = order_libraries(&packed, &[], &played, &[], &[]);
         assert_eq!(
             ordered,
@@ -3125,7 +3158,11 @@ mod tests {
         let set: HashSet<String> = ["0000000000000011_b".into()].into_iter().collect();
         let front = compute_first(ordered, &set, |(n, _)| n.as_str());
         assert_eq!(
-            front.iter().take(3).map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            front
+                .iter()
+                .take(3)
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>(),
             vec![
                 "0000000000000011_b.metal",
                 "0000000000000011_bv.metal",
@@ -3965,7 +4002,11 @@ mod tests {
         fs::create_dir_all(docs.join("games/0100AAAA00000000")).unwrap();
         fs::write(folder.join("0001_b.metallib"), b"MTLB").unwrap();
         fs::write(folder.join("0002_b.metallib"), b"MTLB").unwrap();
-        fs::write(folder.join("0003_b.metal"), b"fragment float4 main0() { return 0; }").unwrap();
+        fs::write(
+            folder.join("0003_b.metal"),
+            b"fragment float4 main0() { return 0; }",
+        )
+        .unwrap();
         let p = plan(&docs, &shaders, "0100AAAA00000000", "cc");
         assert!(p.nothing.is_none());
         let names: Vec<&str> = p.items.iter().map(|it| it.name.as_str()).collect();
@@ -3974,10 +4015,24 @@ mod tests {
         fs::create_dir_all(&game).unwrap();
         let hdr = state_header("cc", true, "stamp1");
         // rows of sources the pack no longer has (now .metallib) are not prepared libraries of this plan
-        fs::write(game.join("prepare.tsv"), format!("{hdr}\n0001_b.metal\t0\t12\n0002_b.metal\t0\t15\n")).unwrap();
-        assert_eq!(prepared_count_in(&docs, "0100AAAA00000000", "cc", true, "stamp1", &p.items), 0);
-        fs::write(game.join("prepare.tsv"), format!("{hdr}\n0001_b.metal\t0\t12\n0003_b.metal\t0\t15\n")).unwrap();
-        assert_eq!(prepared_count_in(&docs, "0100AAAA00000000", "cc", true, "stamp1", &p.items), 1);
+        fs::write(
+            game.join("prepare.tsv"),
+            format!("{hdr}\n0001_b.metal\t0\t12\n0002_b.metal\t0\t15\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared_count_in(&docs, "0100AAAA00000000", "cc", true, "stamp1", &p.items),
+            0
+        );
+        fs::write(
+            game.join("prepare.tsv"),
+            format!("{hdr}\n0001_b.metal\t0\t12\n0003_b.metal\t0\t15\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared_count_in(&docs, "0100AAAA00000000", "cc", true, "stamp1", &p.items),
+            1
+        );
     }
 
     #[test]
@@ -3990,10 +4045,18 @@ mod tests {
         fs::create_dir_all(&folder).unwrap();
         fs::create_dir_all(docs.join("games/0100BBBB00000000")).unwrap();
         for k in ["0000000000000001", "0000000000000002"] {
-            fs::write(folder.join(format!("{k}_b.metal")), b"fragment float4 main0() { return 0; }").unwrap();
+            fs::write(
+                folder.join(format!("{k}_b.metal")),
+                b"fragment float4 main0() { return 0; }",
+            )
+            .unwrap();
         }
         for k in ["000000000000000c", "000000000000000d"] {
-            fs::write(folder.join(format!("{k}_b.metal")), b"kernel void main0() {}").unwrap();
+            fs::write(
+                folder.join(format!("{k}_b.metal")),
+                b"kernel void main0() {}",
+            )
+            .unwrap();
         }
         fs::write(pack.join("shader_seen.tsv"), "0000000000000001\n").unwrap();
         fs::write(
@@ -4008,7 +4071,10 @@ mod tests {
         p.restrict_to_start();
         let mut names: Vec<&str> = p.items.iter().map(|it| it.name.as_str()).collect();
         names.sort();
-        assert_eq!(names, vec!["0000000000000001_b.metal", "000000000000000c_b.metal"]);
+        assert_eq!(
+            names,
+            vec!["0000000000000001_b.metal", "000000000000000c_b.metal"]
+        );
         assert!(p.items.iter().all(|it| it.boot));
         assert_eq!(p.start_count(), 2);
         assert_eq!(p.groups.iter().map(|(_, n)| *n).sum::<usize>(), 2);
@@ -4036,7 +4102,11 @@ mod tests {
         assert_eq!(j2.wait(Duration::from_secs(30)), Some(RunState::Done));
         j2.join();
         let order2 = fake2.order.lock().unwrap().clone();
-        assert_eq!(order2.len(), 8, "all 8 libraries compiled (5 rest + 3 boot refreshed at tail)");
+        assert_eq!(
+            order2.len(),
+            8,
+            "all 8 libraries compiled (5 rest + 3 boot refreshed at tail)"
+        );
         assert_eq!(
             &order2[5..],
             &[
@@ -4215,7 +4285,10 @@ mod tests {
             &[
                 ("0000000000000001_b.metal", shared.clone()),
                 ("0000000000000002_b.metal", shared),
-                ("0000000000000003_b.metal", "fragment float4 main0() { return 3; }".to_string()),
+                (
+                    "0000000000000003_b.metal",
+                    "fragment float4 main0() { return 3; }".to_string(),
+                ),
             ],
             &[("shader_seen.tsv", "0000000000000001\n0000000000000002\n")],
         );
@@ -4308,7 +4381,11 @@ mod tests {
         // Mixed pack: 2 .metallib + 1 .metal
         fs::write(folder.join("aaaa000000000001_b.metallib"), b"MTLB").unwrap();
         fs::write(folder.join("aaaa000000000002_b.metallib"), b"MTLB").unwrap();
-        fs::write(folder.join("aaaa000000000003_b.metal"), b"fragment float4 main0() { return 1; }").unwrap();
+        fs::write(
+            folder.join("aaaa000000000003_b.metal"),
+            b"fragment float4 main0() { return 1; }",
+        )
+        .unwrap();
         let p = plan(&docs, &shaders, tid, "cc");
         assert_eq!(p.air_count, 2);
         assert_eq!(p.in_pack, 1);
@@ -4329,8 +4406,14 @@ mod tests {
         let (docs, shaders) = game(
             &d,
             &[
-                ("0000000000000001.metal", "fragment float4 a() { return 1; }".into()),
-                ("0000000000000002.metal", "fragment float4 b() { return 2; }".into()),
+                (
+                    "0000000000000001.metal",
+                    "fragment float4 a() { return 1; }".into(),
+                ),
+                (
+                    "0000000000000002.metal",
+                    "fragment float4 b() { return 2; }".into(),
+                ),
             ],
             &[],
         );
@@ -4396,7 +4479,10 @@ mod tests {
         assert_eq!(snap.compiled, 2);
         let calls = comp.calls.lock().unwrap();
         assert_eq!(
-            calls.iter().filter(|n| n.as_str() == "0000000000000001.metal").count(),
+            calls
+                .iter()
+                .filter(|n| n.as_str() == "0000000000000001.metal")
+                .count(),
             2,
             "worker 0 must drain retried item after worker 1 hits XPC death"
         );

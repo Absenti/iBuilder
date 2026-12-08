@@ -57,7 +57,9 @@ const OP_MAX_FIXED: u64 = 17;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn take<'a>(p: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8]> {
-    let end = at.checked_add(n).ok_or_else(|| Error::bad("IBDELTA1: offset overflow"))?;
+    let end = at
+        .checked_add(n)
+        .ok_or_else(|| Error::bad("IBDELTA1: offset overflow"))?;
     let s = p
         .get(*at..end)
         .ok_or_else(|| Error::bad("IBDELTA1: patch tronqué"))?;
@@ -72,7 +74,9 @@ fn u32_at(p: &[u8], at: &mut usize) -> Result<u32> {
 
 fn u64_at(p: &[u8], at: &mut usize) -> Result<u64> {
     let b = take(p, at, 8)?;
-    Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    Ok(u64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
 }
 
 /// Lit exactement `N` octets du patch ; une fin prématurée est un patch tronqué.
@@ -94,7 +98,10 @@ fn read_into(r: &mut impl Read, b: &mut [u8]) -> Result<()> {
 
 /// Ouvre `patch_path`, lit et vérifie son en-tête contre la taille **signée** : rien de ce que le
 /// patch annonce n'est alloué avant que l'en-tête soit validé.
-fn open_patch(patch_path: &Path, expected_len: u64) -> Result<(std::fs::File, [u8; HEADER], Delta)> {
+fn open_patch(
+    patch_path: &Path,
+    expected_len: u64,
+) -> Result<(std::fs::File, [u8; HEADER], Delta)> {
     let mut f = std::fs::File::open(patch_path)
         .map_err(|e| Error::io(patch_path.display().to_string(), e))?;
     let mut hdr = [0u8; HEADER];
@@ -139,7 +146,11 @@ impl Delta {
                 "IBDELTA1: {ops} opérations hors du plafond {MAX_OPS}"
             )));
         }
-        Ok(Delta { out_len, out_sha, ops })
+        Ok(Delta {
+            out_len,
+            out_sha,
+            ops,
+        })
     }
 
     /// Applique le patch à `base` et vérifie le résultat **avant** de le rendre.
@@ -164,9 +175,7 @@ impl Delta {
                         )));
                     }
                     if out.len() as u64 + len > self.out_len {
-                        return Err(Error::bad(
-                            "IBDELTA1: copie au-delà de la sortie annoncée",
-                        ));
+                        return Err(Error::bad("IBDELTA1: copie au-delà de la sortie annoncée"));
                     }
                     out.extend_from_slice(&base[off as usize..end as usize]);
                 }
@@ -236,8 +245,8 @@ impl Delta {
                 "IBDELTA1: patch au-delà du plafond {cap} de son en-tête"
             )));
         }
-        let base = std::fs::read(base_path)
-            .map_err(|e| Error::io(base_path.display().to_string(), e))?;
+        let base =
+            std::fs::read(base_path).map_err(|e| Error::io(base_path.display().to_string(), e))?;
         let out = d.apply(&base, &patch)?;
         if crate::hex::hex_lower(&sha256(&out)) != expected_sha256.to_ascii_lowercase() {
             return Err(Error::bad(
@@ -278,7 +287,11 @@ impl Delta {
             loop {
                 let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let tmp = out_path.with_extension(format!("delta-{}-{seq}", std::process::id()));
-                match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)
+                {
                     Ok(f) => break (tmp, f),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 => {
                         attempt += 1;
@@ -319,7 +332,9 @@ impl Delta {
                     if end > base_len {
                         return Err(fail(
                             &tmp,
-                            format!("IBDELTA1: copie {off}+{len} hors des {base_len} octets de base"),
+                            format!(
+                                "IBDELTA1: copie {off}+{len} hors des {base_len} octets de base"
+                            ),
                         ));
                     }
                     if written + len > d.out_len {
@@ -372,7 +387,10 @@ impl Delta {
         if written != d.out_len {
             return Err(fail(
                 &tmp,
-                format!("IBDELTA1: {written} octets produits, {} annoncés", d.out_len),
+                format!(
+                    "IBDELTA1: {written} octets produits, {} annoncés",
+                    d.out_len
+                ),
             ));
         }
         if crate::hex::hex_lower(&hasher.finalize()) != expected_sha256.to_ascii_lowercase() {
@@ -399,7 +417,8 @@ pub fn create(base: &[u8], target: &[u8]) -> Result<Vec<u8>> {
         return Err(Error::bad("IBDELTA1: cible au-delà du plafond"));
     }
     // index des blocs de la base par empreinte
-    let mut index: std::collections::HashMap<[u8; 32], Vec<usize>> = std::collections::HashMap::new();
+    let mut index: std::collections::HashMap<[u8; 32], Vec<usize>> =
+        std::collections::HashMap::new();
     let mut off = 0usize;
     while off < base.len() {
         let end = (off + BLOCK).min(base.len());
@@ -495,7 +514,10 @@ mod tests {
             target.len()
         );
         assert_eq!(Delta::parse(&patch).unwrap().out_len, target.len() as u64);
-        assert_eq!(Delta::parse(&patch).unwrap().apply(&base, &patch).unwrap(), target);
+        assert_eq!(
+            Delta::parse(&patch).unwrap().apply(&base, &patch).unwrap(),
+            target
+        );
     }
 
     #[test]
@@ -503,7 +525,10 @@ mod tests {
         let base = noise(300_000, 1);
         let target = noise(200_000, 2);
         let patch = create(&base, &target).unwrap();
-        assert_eq!(Delta::parse(&patch).unwrap().apply(&base, &patch).unwrap(), target);
+        assert_eq!(
+            Delta::parse(&patch).unwrap().apply(&base, &patch).unwrap(),
+            target
+        );
     }
 
     #[test]
@@ -653,7 +678,11 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().contains("delta-"))
             .collect();
-        assert!(temps.is_empty(), "{:?}", temps.iter().map(|e| e.file_name()).collect::<Vec<_>>());
+        assert!(
+            temps.is_empty(),
+            "{:?}",
+            temps.iter().map(|e| e.file_name()).collect::<Vec<_>>()
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -719,7 +748,9 @@ mod tests {
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.contains("delta-") && !n.ends_with(&format!("delta-{}", std::process::id())))
+            .filter(|n| {
+                n.contains("delta-") && !n.ends_with(&format!("delta-{}", std::process::id()))
+            })
             .collect();
         assert!(temps.is_empty(), "{temps:?}");
         let _ = std::fs::remove_dir_all(&dir);

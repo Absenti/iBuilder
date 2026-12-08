@@ -449,6 +449,7 @@ impl Merged<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // one borrowed handle per input of the split context
 fn make_cx<'a>(
     prof: &'a Profile,
     zstd: &'a dyn Zstd,
@@ -686,7 +687,14 @@ pub fn split(
             Some(e) => Some(e.loc.open().and_then(|s| s.read_all()).map_err(io)?),
             None => None,
         };
-        let bl_label = format!("/{}{bl_path}", if tag.is_empty() { String::new() } else { format!("{tag}/") });
+        let bl_label = format!(
+            "/{}{bl_path}",
+            if tag.is_empty() {
+                String::new()
+            } else {
+                format!("{tag}/")
+            }
+        );
         let root = root_paths.len();
         root_paths.push(romfs.to_path_buf());
         root_names.push(tag.clone());
@@ -829,7 +837,9 @@ pub fn split(
                     (!below.contains('/')).then(|| below.to_string())
                 };
                 let before = found.len();
-                for (nm, sh) in crate::uepak::archives(&mine, &tag_of, zstd, mainnso, &top, opts.oodle)? {
+                for (nm, sh) in
+                    crate::uepak::archives(&mine, &tag_of, zstd, mainnso, &top, opts.oodle)?
+                {
                     found.extend(
                         crate::uepak::ue_shaders(&sh, &format!("/ue_shaders/{nm}"))
                             .map_err(rerr)?,
@@ -1123,7 +1133,16 @@ pub fn split(
         .collect();
     let scan_batch =
         |job: &Work, borrowed: &Trees, zd: &HashMap<u32, Vec<u8>>| -> Result<Results, String> {
-            let cx = make_cx(&prof, zstd, common.as_ref(), borrowed, zd, log, &findex, opts.oodle);
+            let cx = make_cx(
+                &prof,
+                zstd,
+                common.as_ref(),
+                borrowed,
+                zd,
+                log,
+                &findex,
+                opts.oodle,
+            );
             match job {
                 Work::Batch(b) => {
                     let mut out = Vec::with_capacity(b.files.len());
@@ -1430,7 +1449,9 @@ pub fn split(
         }
         CarveMode::Fallback(lim) => {
             let run_only: Option<Option<&HashSet<(usize, String)>>> = if !romfs_found_any {
-                log("carve: no known RomFS shader format matched — falling back to byte-level detection");
+                log(
+                    "carve: no known RomFS shader format matched — falling back to byte-level detection",
+                );
                 Some(None)
             } else if !unreadable_files.is_empty() {
                 log(&format!(
@@ -1528,19 +1549,22 @@ pub fn split(
         .collect();
     let mut sp: BTreeSet<(String, String)> = BTreeSet::new();
     let mut cover: Vec<String> = Vec::new();
-    let read_ps_inputs =
-        |spill: &mut Spill, k: &String, s: &Held, prefix: &mut Vec<u8>| -> Result<(String, BTreeSet<u32>), SplitError> {
-            spill.read_ctl_prefix(s.at, 8, prefix).map_err(io)?;
-            let nvn2 = s.at.nctl as usize >= crate::ctl::NVN2_KEY_CTL
-                && prefix.len() == 8
-                && prefix[..4] == crate::ctl::CTL_MAGIC
-                && prefix[4..8] == [0xc9, 0, 0, 0];
-            spill
-                .read_code_prefix(s.at, crate::scan::PS_INPUTS_PREFIX, prefix)
-                .map_err(io)?;
-            let set = crate::scan::ps_inputs_pub(nvn2, prefix).map_err(|e| red(e.to_string()))?;
-            Ok((k.clone(), set))
-        };
+    let read_ps_inputs = |spill: &mut Spill,
+                          k: &String,
+                          s: &Held,
+                          prefix: &mut Vec<u8>|
+     -> Result<(String, BTreeSet<u32>), SplitError> {
+        spill.read_ctl_prefix(s.at, 8, prefix).map_err(io)?;
+        let nvn2 = s.at.nctl as usize >= crate::ctl::NVN2_KEY_CTL
+            && prefix.len() == 8
+            && prefix[..4] == crate::ctl::CTL_MAGIC
+            && prefix[4..8] == [0xc9, 0, 0, 0];
+        spill
+            .read_code_prefix(s.at, crate::scan::PS_INPUTS_PREFIX, prefix)
+            .map_err(io)?;
+        let set = crate::scan::ps_inputs_pub(nvn2, prefix).map_err(|e| red(e.to_string()))?;
+        Ok((k.clone(), set))
+    };
     let mut prefix: Vec<u8> = Vec::new();
     if !single.is_empty() {
         let mut ins: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
@@ -1736,28 +1760,16 @@ pub fn split(
             "Snowdrop shader objects",
             any(&|w| w.contains("#SNOWDROP@")),
         ),
-        (
-            "Liquid Engine shaders",
-            any(&|w| w.contains("#LIQUID@")),
-        ),
-        (
-            "Saber shader caches",
-            any(&|w| w.contains("#SDC@")),
-        ),
+        ("Liquid Engine shaders", any(&|w| w.contains("#LIQUID@"))),
+        ("Saber shader caches", any(&|w| w.contains("#SDC@"))),
         ("Larian BSHD", any(&|w| w.contains("#BSHD#"))),
         ("Needle", any(&|w| w.contains("#NEEDLE@"))),
-        (
-            "Visual Concepts ZIP shaders",
-            any(&|w| w.contains("#VC@")),
-        ),
+        ("Visual Concepts ZIP shaders", any(&|w| w.contains("#VC@"))),
         (
             "Unreal Engine shader code archives",
             any(&|w| w.contains("#UE")),
         ),
-        (
-            "Media.Vision NXSH",
-            any(&|w| w.contains("#NXSH@")),
-        ),
+        ("Media.Vision NXSH", any(&|w| w.contains("#NXSH@"))),
         ("Telltale effect packs", any(&|w| w.contains("#TTFX@"))),
     ]
     .iter()
@@ -2138,7 +2150,8 @@ mod run_pool_tests {
         let logs = logs.into_inner().unwrap();
         assert_eq!(seen, vec![0, 1, 2]);
         assert!(
-            logs.iter().any(|l| l == "progress: 1/3" || l == "progress: 2/3"),
+            logs.iter()
+                .any(|l| l == "progress: 1/3" || l == "progress: 2/3"),
             "expected intermediate progress log after >500ms job, got {logs:?}"
         );
         assert_eq!(logs.last().map(String::as_str), Some("progress: 3/3"));

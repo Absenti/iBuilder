@@ -171,7 +171,11 @@ fn a_row_the_player_set_env_txt_and_the_environment_win() {
     assert_eq!(set.get("DM_RENDER_SCALE"), None);
     assert_eq!(fx.env.get("DM_RENDER_SCALE").as_deref(), Some("0.75"));
     assert_eq!(fx.env.get("DM_LOW_MEMORY").as_deref(), Some("1"));
-    assert_eq!(fx.env.get("DM_NVN_LOD_BIAS"), None, "not part of the profile");
+    assert_eq!(
+        fx.env.get("DM_NVN_LOD_BIAS"),
+        None,
+        "not part of the profile"
+    );
     assert_eq!(fx.env.get("DM_PSO_PREBUILD").as_deref(), Some("0"));
     assert_eq!(fx.env.get("DM_PSO_PREPARE_TAIL").as_deref(), Some("1"));
     assert_eq!(fx.env.get("DM_PSO_TAIL_QOS").as_deref(), Some("background"));

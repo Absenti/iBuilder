@@ -446,7 +446,10 @@ mod tests {
         let key_off = rewrite_key(&ctx_plain, &src, "").unwrap().unwrap();
         let sub_key_off = rewrite_key(&ctx_plain, &sub, "").unwrap().unwrap();
 
-        let settings_path = ctx_plain.docs.game_dir("0100123456789000").join("settings.tsv");
+        let settings_path = ctx_plain
+            .docs
+            .game_dir("0100123456789000")
+            .join("settings.tsv");
         write(&settings_path, "fps\t60\nwidescreen_aspect\t16:10\n");
         assert_eq!(widescreen_aspect(&ctx_plain).as_deref(), Some("1.600000"));
         let key_16_10 = rewrite_key(&ctx_plain, &src, "").unwrap().unwrap();
@@ -459,32 +462,56 @@ mod tests {
 
         let ctx_spaced = Ctx::builder(d.path())
             .config(cfg.clone())
-            .env(Arc::new(MapEnv::with(&[("IBUILDER_WIDESCREEN_ASPECT", "16 : 10")])))
+            .env(Arc::new(MapEnv::with(&[(
+                "IBUILDER_WIDESCREEN_ASPECT",
+                "16 : 10",
+            )])))
             .build();
         assert_eq!(widescreen_aspect(&ctx_spaced).as_deref(), Some("1.600000"));
-        assert_eq!(rewrite_key(&ctx_spaced, &src, "").unwrap().unwrap(), key_16_10);
+        assert_eq!(
+            rewrite_key(&ctx_spaced, &src, "").unwrap().unwrap(),
+            key_16_10
+        );
 
         let ctx_env = Ctx::builder(d.path())
             .config(cfg.clone())
-            .env(Arc::new(MapEnv::with(&[("IBUILDER_WIDESCREEN_ASPECT", "21:9")])))
+            .env(Arc::new(MapEnv::with(&[(
+                "IBUILDER_WIDESCREEN_ASPECT",
+                "21:9",
+            )])))
             .build();
         assert_eq!(widescreen_aspect(&ctx_env).as_deref(), Some("2.333333"));
         let key_21_9 = rewrite_key(&ctx_env, &src, "").unwrap().unwrap();
         assert_ne!(key_21_9, key_16_10);
-        assert_eq!(rewrite_key(&ctx_env, &sub, "").unwrap().unwrap(), sub_key_off);
+        assert_eq!(
+            rewrite_key(&ctx_env, &sub, "").unwrap().unwrap(),
+            sub_key_off
+        );
 
         let ctx_env_off = Ctx::builder(d.path())
             .config(cfg.clone())
-            .env(Arc::new(MapEnv::with(&[("IBUILDER_WIDESCREEN_ASPECT", "off")])))
+            .env(Arc::new(MapEnv::with(&[(
+                "IBUILDER_WIDESCREEN_ASPECT",
+                "off",
+            )])))
             .build();
         assert_eq!(widescreen_aspect(&ctx_env_off), None);
-        assert_eq!(rewrite_key(&ctx_env_off, &src, "").unwrap().unwrap(), key_off);
+        assert_eq!(
+            rewrite_key(&ctx_env_off, &src, "").unwrap().unwrap(),
+            key_off
+        );
 
         let ctx_env_bad = Ctx::builder(d.path())
             .config(cfg)
-            .env(Arc::new(MapEnv::with(&[("IBUILDER_WIDESCREEN_ASPECT", "bogus")])))
+            .env(Arc::new(MapEnv::with(&[(
+                "IBUILDER_WIDESCREEN_ASPECT",
+                "bogus",
+            )])))
             .build();
         assert_eq!(widescreen_aspect(&ctx_env_bad), None);
-        assert_eq!(rewrite_key(&ctx_env_bad, &src, "").unwrap().unwrap(), key_off);
+        assert_eq!(
+            rewrite_key(&ctx_env_bad, &src, "").unwrap().unwrap(),
+            key_off
+        );
     }
 }

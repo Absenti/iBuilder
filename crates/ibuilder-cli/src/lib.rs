@@ -279,7 +279,10 @@ pub fn make_config(a: &CliArgs) -> Config {
     make_config_with_env(a, |k| std::env::var_os(k))
 }
 
-fn make_config_with_env(a: &CliArgs, env_get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Config {
+fn make_config_with_env(
+    a: &CliArgs,
+    env_get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Config {
     let out = &a.out;
     let extract = out.join("extract");
     let mut c = Config::new();
@@ -348,7 +351,11 @@ fn make_config_with_env(a: &CliArgs, env_get: impl Fn(&str) -> Option<std::ffi::
         let keys = a
             .keys
             .clone()
-            .or_else(|| env_get("IBUILDER_PROD_KEYS").filter(|v| !v.is_empty()).map(PathBuf::from))
+            .or_else(|| {
+                env_get("IBUILDER_PROD_KEYS")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
             .or_else(|| {
                 let home = env_get("HOME").filter(|v| !v.is_empty())?;
                 let p = PathBuf::from(home).join(".switch").join("prod.keys");
@@ -695,10 +702,17 @@ pub fn replay_decisions_report(text: &str) -> (String, usize) {
                 "not replayable (no facts recorded)".to_string()
             }
         };
-        let from = if r.app.is_empty() && r.device.is_empty() { String::new() } else { format!("  [{} {}]", r.app, r.device) };
+        let from = if r.app.is_empty() && r.device.is_empty() {
+            String::new()
+        } else {
+            format!("  [{} {}]", r.app, r.device)
+        };
         out.push_str(&format!("{}  {:<13} {verdict}{from}\n", r.at, r.recorded));
     }
-    out.push_str(&format!("{} launch line(s): {same} same, {differ} differ, {old} not replayable\n", lines.len()));
+    out.push_str(&format!(
+        "{} launch line(s): {same} same, {differ} differ, {old} not replayable\n",
+        lines.len()
+    ));
     (out, differ)
 }
 
@@ -741,7 +755,10 @@ mod tests {
             "HOME" => Some(root.as_os_str().to_os_string()),
             _ => None,
         });
-        assert_eq!(c_home.get("keys"), Some(home_keys_canon.to_string_lossy().as_ref()));
+        assert_eq!(
+            c_home.get("keys"),
+            Some(home_keys_canon.to_string_lossy().as_ref())
+        );
 
         let c_empty_env = make_config_with_env(&base_args, |k| match k {
             "HOME" => Some(root.as_os_str().to_os_string()),
@@ -762,7 +779,10 @@ mod tests {
             "IBUILDER_PROD_KEYS" => Some(env_keys.as_os_str().to_os_string()),
             _ => None,
         });
-        assert_eq!(c_env.get("keys"), Some(env_keys_canon.to_string_lossy().as_ref()));
+        assert_eq!(
+            c_env.get("keys"),
+            Some(env_keys_canon.to_string_lossy().as_ref())
+        );
 
         let explicit_keys = root.join("explicit.keys");
         fs::write(&explicit_keys, "# placeholder\n").unwrap();

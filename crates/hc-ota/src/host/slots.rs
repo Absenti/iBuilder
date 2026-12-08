@@ -1087,7 +1087,11 @@ impl Store {
         let _g = lock();
         let active = self.active();
         if active == BUNDLED {
-            self.decide(now, "engine", &[("use", "bundled"), ("why", "no OTA engine is active")]);
+            self.decide(
+                now,
+                "engine",
+                &[("use", "bundled"), ("why", "no OTA engine is active")],
+            );
             return Resolved {
                 path: None,
                 sha: None,
@@ -1148,7 +1152,11 @@ impl Store {
                 let _ = self.save(&st);
                 // Use the verified target actually selected by fall_back (or bundled if set_active failed), never re-read a stale active pointer to the rejected host.
                 let chosen = rb.to.clone();
-                let to = if rb.to == BUNDLED { "bundled".to_string() } else { short(&rb.to).to_string() };
+                let to = if rb.to == BUNDLED {
+                    "bundled".to_string()
+                } else {
+                    short(&rb.to).to_string()
+                };
                 self.decide(
                     now,
                     "engine",
@@ -1343,14 +1351,27 @@ impl Store {
         }
         let _ = self.save(&st);
         let host_short = short(&host);
-        let rollback = out.rollback.as_ref().map(|r| r.kind.clone()).unwrap_or_default();
+        let rollback = out
+            .rollback
+            .as_ref()
+            .map(|r| r.kind.clone())
+            .unwrap_or_default();
         self.decide(
             now,
             "engine",
             &[
                 ("run", "reconciled"),
                 ("engine", host_short),
-                ("outcome", if out.confirmed.is_some() { "confirmed" } else if out.rollback.is_some() { "rolled back" } else { "kept" }),
+                (
+                    "outcome",
+                    if out.confirmed.is_some() {
+                        "confirmed"
+                    } else if out.rollback.is_some() {
+                        "rolled back"
+                    } else {
+                        "kept"
+                    },
+                ),
                 ("why", rollback.as_str()),
                 ("note", out.note.as_str()),
             ],
@@ -1567,14 +1588,18 @@ mod tests {
         assert!(r.confirmed.is_none() && r.rollback.is_none(), "{r:?}");
         let st = s.load();
         let i = st.find(&sha).unwrap();
-        assert_eq!((st.entries[i].status, st.entries[i].abnormal), (Status::Pending, 1));
+        assert_eq!(
+            (st.entries[i].status, st.entries[i].abnormal),
+            (Status::Pending, 1)
+        );
         marker("returned-error");
         let r = s.reconcile(0, &app(), &trust, 20);
         assert!(r.rollback.is_some(), "two error returns in a row: {r:?}");
         // the value written before this fix still reads as a clean end
         let other = "e".repeat(64);
         let mut st = s.load();
-        st.entries.push(seed_slot(&s, &other, b"OTHER_HOST", "pub", Status::Pending));
+        st.entries
+            .push(seed_slot(&s, &other, b"OTHER_HOST", "pub", Status::Pending));
         s.save(&st).unwrap();
         fs::write(
             s.root().join(MARKER_FILE),

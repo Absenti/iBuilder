@@ -247,7 +247,10 @@ pub fn unsized_frame<'a>(cx: &Ctx<'_>, d: &'a [u8], wh: &str) -> Res<std::borrow
 // ---- PACx 403 / 405 ---------------------------------------------------------------------------------------------------------------
 
 /// `PACX4_ROOTS`: a PACx 4 archive's magic → its root's magic (a PACx 402 header in 403; in 405 a 405 header with a zero signature, 2b67b381)
-pub const PACX4_ROOTS: [(&[u8], &[u8]); 2] = [(b"PACx403L", b"PACx402L"), (b"PACx405L", b"\0\0\0\0405L")];
+pub const PACX4_ROOTS: [(&[u8], &[u8]); 2] = [
+    (b"PACx403L", b"PACx402L"),
+    (b"PACx405L", b"\x00\x00\x00\x00405L"),
+];
 
 /// `bytes(d[:8]) in PACX4_ROOTS`
 pub fn is_pacx4(d: &[u8]) -> bool {
@@ -296,7 +299,7 @@ fn pacx4_unchunk(
 pub fn pacx4_parts(d: &[u8], label: &str) -> Res<Vec<(String, Vec<u8>)>> {
     let magic = sl(d, 0, 8);
     let Some(&(_, root_magic)) = PACX4_ROOTS.iter().find(|(m, _)| *m == magic) else {
-        red!("KeyError: {}", crate::casc::py_bytes_repr(magic));   // PACX4_ROOTS[d[:8]]
+        red!("KeyError: {}", crate::casc::py_bytes_repr(magic)); // PACX4_ROOTS[d[:8]]
     };
     let wh = format!("{label}: PACx {}", String::from_utf8_lossy(&magic[4..7]));
     let root_version = String::from_utf8_lossy(&root_magic[4..7]).into_owned();
@@ -329,7 +332,12 @@ pub fn pacx4_parts(d: &[u8], label: &str) -> Res<Vec<(String, Vec<u8>)>> {
     if !contains(&root, b"Shader") {
         return Ok(vec![]); // the type tree names no shader type
     }
-    let rh = span(&root, 0x10, 8, &format!("{label}: PACx {root_version} root header"))?;
+    let rh = span(
+        &root,
+        0x10,
+        8,
+        &format!("{label}: PACx {root_version} root header"),
+    )?;
     let (trees, info) = (u32le(rh, 0)? as usize, u32le(rh, 4)? as usize);
     let mut out = vec![("root".to_string(), root.clone())];
     if info == 0 {
@@ -351,7 +359,7 @@ pub fn pacx4_parts(d: &[u8], label: &str) -> Res<Vec<(String, Vec<u8>)>> {
         ),
     };
     let mut blocks = Vec::new();
-    for b in te.chunks_exact(0x20) {
+    for b in te.as_chunks::<0x20>().0 {
         blocks.push((
             u64le(b, 0)? as usize,
             u32le(b, 8)? as usize,
@@ -1702,7 +1710,14 @@ pub fn d11_pack_shaders(
     let mut spans: Vec<(usize, usize, usize, usize, usize, u32)> = seen
         .iter()
         .map(|(&(off, size, stored), &(k, h))| {
-            (off, off + if stored != 0 { stored } else { size }, size, stored, k, h)
+            (
+                off,
+                off + if stored != 0 { stored } else { size },
+                size,
+                stored,
+                k,
+                h,
+            )
         })
         .collect();
     spans.sort();
@@ -1710,7 +1725,9 @@ pub fn d11_pack_shaders(
     for (i, &(off, stop, size, stored, k, h)) in spans.iter().enumerate() {
         if stored == 0 {
             if (off as i64) < end {
-                red!("{label}: member {k} ({h:08x}) at {off:#x} overlaps member {end_k} ending at {end:#x}");
+                red!(
+                    "{label}: member {k} ({h:08x}) at {off:#x} overlaps member {end_k} ending at {end:#x}"
+                );
             }
             if i + 1 < spans.len() && stop > spans[i + 1].0 {
                 red!(
@@ -1937,7 +1954,8 @@ fn snowdrop_lz4_block(
         pos += 1;
         let literals = lz4_seq_len(d, &mut pos, (token >> 4) as usize)?;
         let remaining = size - out.len();
-        if pos.checked_add(literals).is_none_or(|e| e > d.len()) || (literals > remaining && !prefix)
+        if pos.checked_add(literals).is_none_or(|e| e > d.len())
+            || (literals > remaining && !prefix)
         {
             return Err("literal run exceeds the block");
         }
@@ -2096,7 +2114,9 @@ pub const UE3_TAG: [u8; 4] = [0xc1, 0x83, 0x2a, 0x9e];
 /// Whole-file compression starts with the 128 KiB chunk size (Arkham City).
 pub const UE3_WRAPPED: [u8; 8] = [0xc1, 0x83, 0x2a, 0x9e, 0x00, 0x00, 0x02, 0x00];
 const UE3_LZ4_PACKAGE: [u8; 8] = [0xc1, 0x83, 0x2a, 0x9e, 0xd7, 0x02, 0x4e, 0x00];
-const UE3_DNBC_CACHE: [u8; 12] = [b'B', b'M', b'S', b'G', 0xd7, 0x02, 0x00, 0x00, 0x4e, 0x00, 0x00, 0x00];
+const UE3_DNBC_CACHE: [u8; 12] = [
+    b'B', b'M', b'S', b'G', 0xd7, 0x02, 0x00, 0x00, 0x4e, 0x00, 0x00, 0x00,
+];
 
 pub fn ue3_chunk_start(d: &[u8]) -> Option<usize> {
     if starts(d, &UE3_WRAPPED) {
@@ -2181,9 +2201,7 @@ pub fn ue3_body(
             let decoded: std::borrow::Cow<'_, [u8]> = if c == u {
                 std::borrow::Cow::Borrowed(blk)
             } else if use_lz4 {
-                std::borrow::Cow::Owned(
-                    lz4_block_exact(blk, u as usize).map_err(Failure::Red)?,
-                )
+                std::borrow::Cow::Owned(lz4_block_exact(blk, u as usize).map_err(Failure::Red)?)
             } else if zlib_header(blk) {
                 std::borrow::Cow::Owned(inflate::zlib_decompress(blk).map_err(zerr)?)
             } else if i == 0 && k == 0 && u <= 0x20000 {
@@ -2192,22 +2210,18 @@ pub fn ue3_body(
                 {
                     std::borrow::Cow::Owned(cand)
                 } else if let Some(dec) = oodle {
-                    std::borrow::Cow::Owned(
-                        dec.decode(blk, u as usize, false).map_err(|e| {
-                            Failure::Red(format!("{label} chunk at {i:#x} block {k} Oodle: {e}"))
-                        })?,
-                    )
+                    std::borrow::Cow::Owned(dec.decode(blk, u as usize, false).map_err(|e| {
+                        Failure::Red(format!("{label} chunk at {i:#x} block {k} Oodle: {e}"))
+                    })?)
                 } else {
                     unsupported!(
                         "Oodle block in an Unreal Engine 3 package ({label} chunk at {i:#x} block {k}: the game's own decoder in the Mac host)"
                     );
                 }
             } else if let Some(dec) = oodle {
-                std::borrow::Cow::Owned(
-                    dec.decode(blk, u as usize, false).map_err(|e| {
-                        Failure::Red(format!("{label} chunk at {i:#x} block {k} Oodle: {e}"))
-                    })?,
-                )
+                std::borrow::Cow::Owned(dec.decode(blk, u as usize, false).map_err(|e| {
+                    Failure::Red(format!("{label} chunk at {i:#x} block {k} Oodle: {e}"))
+                })?)
             } else {
                 unsupported!(
                     "Oodle block in an Unreal Engine 3 package ({label} chunk at {i:#x} block {k}: the game's own decoder in the Mac host)"
@@ -2464,16 +2478,16 @@ pub fn ue3_compact_build(region: &[u8], meta: &[u8]) -> Option<(Vec<u8>, Vec<u8>
     let data_end = c1_off + a256(ku);
     let (mod1_off, code_total) = if gu != 0 {
         let mo = data_end + mod_header as usize;
-        put32(
-            &mut ctl,
-            0x748,
-            &[mod_header, csz, x0, mo as u32, gsz, x1],
-        );
+        put32(&mut ctl, 0x748, &[mod_header, csz, x0, mo as u32, gsz, x1]);
         (mo, a256(mo + gu))
     } else {
         (0, data_end)
     };
-    put32(&mut ctl, 0x6f8, &[csz, ksz, c1_off as u32, code_total as u32]);
+    put32(
+        &mut ctl,
+        0x6f8,
+        &[csz, ksz, c1_off as u32, code_total as u32],
+    );
     put32(
         &mut ctl,
         0x714,

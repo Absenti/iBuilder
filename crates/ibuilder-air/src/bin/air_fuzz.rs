@@ -37,8 +37,15 @@ fn main() {
                     Some("default") => ibuilder_air::MslMathMode::Default,
                     _ => ibuilder_air::MslMathMode::Relaxed,
                 };
-                let out = ibuilder_air::oracle_run_compute_words(None, Some(&msl), mode, &input, words * 64, 64)
-                    .expect("run");
+                let out = ibuilder_air::oracle_run_compute_words(
+                    None,
+                    Some(&msl),
+                    mode,
+                    &input,
+                    words * 64,
+                    64,
+                )
+                .expect("run");
                 for (i, w) in out[..words].iter().enumerate() {
                     println!("{i}: {w:#x}");
                 }
@@ -48,11 +55,16 @@ fn main() {
                 // --dump SEED[:THREAD]: every node's values on both sides, for triage.
                 let v = val();
                 let (seed, th) = v.split_once(':').unwrap_or((&v, "0"));
-                print!("{}", difffuzz::dump(seed.parse().expect("seed"), th.parse().expect("thread")));
+                print!(
+                    "{}",
+                    difffuzz::dump(seed.parse().expect("seed"), th.parse().expect("thread"))
+                );
                 return;
             }
             "-h" | "--help" => {
-                println!("air_fuzz [--suite core|argbuf-tex|atomics-subgroups|all] [--skip-cas] [--start S] [--count N] [--jobs J] [--out DIR]");
+                println!(
+                    "air_fuzz [--suite core|argbuf-tex|atomics-subgroups|all] [--skip-cas] [--start S] [--count N] [--jobs J] [--out DIR]"
+                );
                 return;
             }
             other => panic!("unknown argument {other}"),
@@ -110,7 +122,14 @@ fn main() {
                 any_failed = true;
             }
         } else {
-            let s = difffuzz::campaign_extended_opts(st, start..start + count, jobs, Some(&out), true, !skip_cas);
+            let s = difffuzz::campaign_extended_opts(
+                st,
+                start..start + count,
+                jobs,
+                Some(&out),
+                true,
+                !skip_cas,
+            );
             println!(
                 "air_fuzz[{}]: seeds {start}..{} in {:.1}s: {} cases, {} compared clean, {} failed, {} unsupported, {} without reference, {} ops",
                 st.as_str(),

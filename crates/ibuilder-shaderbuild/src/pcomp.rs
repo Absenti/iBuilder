@@ -122,10 +122,10 @@ fn has_mrt_color_attr(masked: &str) -> bool {
             let after = &masked[abs + "color(".len()..];
             if let Some(close) = after.find(')') {
                 let num = after[..close].trim();
-                if let Ok(n) = num.parse::<u32>() {
-                    if n > 0 {
-                        return true;
-                    }
+                if let Ok(n) = num.parse::<u32>()
+                    && n > 0
+                {
+                    return true;
                 }
             }
         }
@@ -289,10 +289,10 @@ fn used_texture_slots(masked_params: &str) -> BTreeSet<u32> {
     let mut start = 0;
     while let Some(pos) = masked_params[start..].find("texture(") {
         let abs = start + pos + "texture(".len();
-        if let Some(close) = masked_params[abs..].find(')') {
-            if let Ok(n) = masked_params[abs..abs + close].trim().parse::<u32>() {
-                used.insert(n);
-            }
+        if let Some(close) = masked_params[abs..].find(')')
+            && let Ok(n) = masked_params[abs..abs + close].trim().parse::<u32>()
+        {
+            used.insert(n);
         }
         start = abs;
     }
@@ -348,7 +348,10 @@ pub fn compose_compute_msl(fs_msl: &str, info: &PassInfo) -> Result<String, Inel
             let before_attr = pt.split("[[").next().unwrap_or("").trim();
             let tokens: Vec<&str> = before_attr.split_whitespace().collect();
             if tokens.len() >= 2 {
-                stage_in_decl = Some((tokens[tokens.len() - 2].to_string(), tokens[tokens.len() - 1].to_string()));
+                stage_in_decl = Some((
+                    tokens[tokens.len() - 2].to_string(),
+                    tokens[tokens.len() - 1].to_string(),
+                ));
             }
         } else if pt.contains("position") && pt.contains("[[") {
             // Standalone [[position]] parameter is synthesized from pcomp_gid if referenced; drop from kernel sig.
@@ -357,7 +360,8 @@ pub fn compose_compute_msl(fs_msl: &str, info: &PassInfo) -> Result<String, Inel
         }
     }
 
-    let out_slot = pick_free_texture_slot(&used_texture_slots(&masked[open_paren + 1..close_paren]));
+    let out_slot =
+        pick_free_texture_slot(&used_texture_slots(&masked[open_paren + 1..close_paren]));
     kept_params.push(format!(
         "texture2d<float, access::write> pcomp_out [[texture({out_slot})]]"
     ));
@@ -426,16 +430,18 @@ fn rewrite_returns_masked(raw_body: &str, masked_body: &str) -> String {
         if masked_body[i..].starts_with("return") {
             let left_ok = i == 0 || !is_ident_char(bytes[i - 1]);
             let after = i + "return".len();
-            let right_ok = after < bytes.len() && (bytes[after].is_ascii_whitespace() || bytes[after] == b'(');
-            if left_ok && right_ok {
-                if let Some(semi_rel) = masked_body[after..].find(';') {
-                    let expr = raw_body[after..after + semi_rel].trim();
-                    out.push_str(&format!(
-                        "{{ if (pcomp_in_bounds) pcomp_out.write(float4({expr}), pcomp_gid); return; }}"
-                    ));
-                    i = after + semi_rel + 1;
-                    continue;
-                }
+            let right_ok =
+                after < bytes.len() && (bytes[after].is_ascii_whitespace() || bytes[after] == b'(');
+            if left_ok
+                && right_ok
+                && let Some(semi_rel) = masked_body[after..].find(';')
+            {
+                let expr = raw_body[after..after + semi_rel].trim();
+                out.push_str(&format!(
+                    "{{ if (pcomp_in_bounds) pcomp_out.write(float4({expr}), pcomp_gid); return; }}"
+                ));
+                i = after + semi_rel + 1;
+                continue;
             }
         }
         let ch = raw_body[i..].chars().next().unwrap();
@@ -552,27 +558,29 @@ fragment float4 fs_grad(V in [[stage_in]], texture2d<float> t [[texture(0)]], sa
         assert!(msl2.contains("pcomp_dfdx("));
         assert!(msl2.contains("pcomp_dfdy("));
 
-        if let Ok(out) = Command::new("xcrun").args(["--sdk", "iphoneos", "--find", "metal"]).output() {
-            if out.status.success() {
-                for (tag, src) in [("plain", &msl1), ("deriv", &msl2)] {
-                    let p = std::env::temp_dir().join(format!("pcomp_test_{tag}.metal"));
-                    let air = std::env::temp_dir().join(format!("pcomp_test_{tag}.air"));
-                    std::fs::write(&p, src).unwrap();
-                    let res = Command::new("xcrun")
-                        .args(["-sdk", "iphoneos", "metal", "-c"])
-                        .arg(&p)
-                        .arg("-o")
-                        .arg(&air)
-                        .output()
-                        .unwrap();
-                    let _ = std::fs::remove_file(&p);
-                    let _ = std::fs::remove_file(&air);
-                    assert!(
-                        res.status.success(),
-                        "xcrun metal failed for {tag}: {}",
-                        String::from_utf8_lossy(&res.stderr)
-                    );
-                }
+        if let Ok(out) = Command::new("xcrun")
+            .args(["--sdk", "iphoneos", "--find", "metal"])
+            .output()
+            && out.status.success()
+        {
+            for (tag, src) in [("plain", &msl1), ("deriv", &msl2)] {
+                let p = std::env::temp_dir().join(format!("pcomp_test_{tag}.metal"));
+                let air = std::env::temp_dir().join(format!("pcomp_test_{tag}.air"));
+                std::fs::write(&p, src).unwrap();
+                let res = Command::new("xcrun")
+                    .args(["-sdk", "iphoneos", "metal", "-c"])
+                    .arg(&p)
+                    .arg("-o")
+                    .arg(&air)
+                    .output()
+                    .unwrap();
+                let _ = std::fs::remove_file(&p);
+                let _ = std::fs::remove_file(&air);
+                assert!(
+                    res.status.success(),
+                    "xcrun metal failed for {tag}: {}",
+                    String::from_utf8_lossy(&res.stderr)
+                );
             }
         }
     }
@@ -581,20 +589,50 @@ fragment float4 fs_grad(V in [[stage_in]], texture2d<float> t [[texture(0)]], sa
     fn rejects_ineligible_passes_matrix() {
         let bad_vs = "vertex float4 vs(float4 p [[stage_in]]) { return p; }";
         let ok_fs = "fragment float4 fs(V in [[stage_in]]) { return float4(1); }";
-        assert_eq!(check_eligibility(bad_vs, ok_fs), Err(IneligibleReason::VertexUsesStageIn));
+        assert_eq!(
+            check_eligibility(bad_vs, ok_fs),
+            Err(IneligibleReason::VertexUsesStageIn)
+        );
 
         let no_vid_vs = "vertex float4 vs() { return float4(0); }";
-        assert_eq!(check_eligibility(no_vid_vs, ok_fs), Err(IneligibleReason::VertexMissingVertexId));
+        assert_eq!(
+            check_eligibility(no_vid_vs, ok_fs),
+            Err(IneligibleReason::VertexMissingVertexId)
+        );
 
         let cases = [
-            ("fragment float4 fs() { discard_fragment(); return float4(0); }", IneligibleReason::FragmentUsesDiscard),
-            ("struct O { float4 a [[color(0)]]; float4 b [[color(3)]]; }; fragment O fs() { return {}; }", IneligibleReason::FragmentMultipleColorOutputs),
-            ("struct O { float4 a [[color(0)]]; float d [[depth(any)]]; }; fragment O fs() { return {}; }", IneligibleReason::FragmentWritesDepth),
-            ("fragment float4 fs(texture2d_ms<float> t [[texture(0)]]) { return float4(0); }", IneligibleReason::FragmentUsesMsaaTexture),
-            ("fragment float4 fs(device atomic_uint *a [[buffer(0)]]) { return float4(0); }", IneligibleReason::FragmentUsesAtomics),
-            ("fragment float4 fs(texture2d<float, access::read_write> t [[texture(0)]]) { return float4(0); }", IneligibleReason::FragmentUsesReadWriteTexture),
-            ("fragment float4 fs(bool ff [[front_facing]]) { return float4(0); }", IneligibleReason::FragmentUsesUnsupportedBuiltin),
-            ("struct S { float4 c [[color(0)]]; }; fragment S fs() { return {}; }", IneligibleReason::UnsupportedReturnType),
+            (
+                "fragment float4 fs() { discard_fragment(); return float4(0); }",
+                IneligibleReason::FragmentUsesDiscard,
+            ),
+            (
+                "struct O { float4 a [[color(0)]]; float4 b [[color(3)]]; }; fragment O fs() { return {}; }",
+                IneligibleReason::FragmentMultipleColorOutputs,
+            ),
+            (
+                "struct O { float4 a [[color(0)]]; float d [[depth(any)]]; }; fragment O fs() { return {}; }",
+                IneligibleReason::FragmentWritesDepth,
+            ),
+            (
+                "fragment float4 fs(texture2d_ms<float> t [[texture(0)]]) { return float4(0); }",
+                IneligibleReason::FragmentUsesMsaaTexture,
+            ),
+            (
+                "fragment float4 fs(device atomic_uint *a [[buffer(0)]]) { return float4(0); }",
+                IneligibleReason::FragmentUsesAtomics,
+            ),
+            (
+                "fragment float4 fs(texture2d<float, access::read_write> t [[texture(0)]]) { return float4(0); }",
+                IneligibleReason::FragmentUsesReadWriteTexture,
+            ),
+            (
+                "fragment float4 fs(bool ff [[front_facing]]) { return float4(0); }",
+                IneligibleReason::FragmentUsesUnsupportedBuiltin,
+            ),
+            (
+                "struct S { float4 c [[color(0)]]; }; fragment S fs() { return {}; }",
+                IneligibleReason::UnsupportedReturnType,
+            ),
         ];
         for (fs, want) in cases {
             assert_eq!(check_eligibility(FULLSCREEN_VS, fs), Err(want));

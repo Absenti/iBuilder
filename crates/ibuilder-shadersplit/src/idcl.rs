@@ -106,8 +106,7 @@ pub fn shaders(path: &str, src: &dyn Source) -> Result<Vec<Entry>, String> {
     let dir_bytes = count.checked_mul(ENTRY_SIZE);
     let dir_end = dir_bytes.and_then(|n| directory.checked_add(n));
     let refs = id_count.checked_mul(4).and_then(|n| ids.checked_add(n));
-    let refs_end = refs
-        .and_then(|r| ref_count.checked_mul(8).and_then(|n| r.checked_add(n)));
+    let refs_end = refs.and_then(|r| ref_count.checked_mul(8).and_then(|n| r.checked_add(n)));
     let limit = data.min(total);
     let bounds_ok = match (dir_end, refs, refs_end) {
         (Some(de), Some(r), Some(re)) => {
@@ -145,7 +144,9 @@ pub fn shaders(path: &str, src: &dyn Source) -> Result<Vec<Entry>, String> {
         .and_then(|n| n.checked_mul(8))
         .ok_or_else(|| format!("{path}: IDCL string offsets outside the name table"))?;
     if string_base > names_len as u64 {
-        return Err(format!("{path}: IDCL string offsets outside the name table"));
+        return Err(format!(
+            "{path}: IDCL string offsets outside the name table"
+        ));
     }
     let string_base = string_base as usize;
     let string_at = |index: u64| -> Result<usize, String> {
@@ -197,10 +198,7 @@ pub fn shaders(path: &str, src: &dyn Source) -> Result<Vec<Entry>, String> {
         let begin = u64le_at(&dir_buf, off + 0x38);
         let stored = u64le_at(&dir_buf, off + 0x40);
         let size = u64le_at(&dir_buf, off + 0x48);
-        if !(data <= begin && begin <= total)
-            || stored == 0
-            || stored > total - begin
-            || size == 0
+        if !(data <= begin && begin <= total) || stored == 0 || stored > total - begin || size == 0
         {
             return Err(format!(
                 "{path}: IDCL shader {name}: invalid payload range or size"
@@ -223,7 +221,12 @@ pub fn jobs(files: &[FileRef]) -> Vec<IdclJob> {
     let mut out = Vec::new();
     for f in files {
         let label = format!("/{}", f.rel);
-        match f.loc.open().map_err(|e| format!("{e}")).and_then(|s| shaders(&label, &s)) {
+        match f
+            .loc
+            .open()
+            .map_err(|e| format!("{e}"))
+            .and_then(|s| shaders(&label, &s))
+        {
             Ok(es) => archives.push((f, es)),
             Err(e) => out.push(IdclJob {
                 file: f.clone(),

@@ -765,31 +765,53 @@ fn orphan_derived_game_tsv_identical_to_bundle_is_pruned_at_boot() {
 
     // 2. Orphan copy alone (no siblings): both game.tsv and the empty folder are removed.
     let mut fx2 = Fx::new();
-    write(fx2.ctx.bundle.join(format!("dm/games/{SP}/game.tsv")), &base_table);
-    write(fx2.p(&format!("profile-derived/{SP}/game.tsv")), &base_table);
+    write(
+        fx2.ctx.bundle.join(format!("dm/games/{SP}/game.tsv")),
+        &base_table,
+    );
+    write(
+        fx2.p(&format!("profile-derived/{SP}/game.tsv")),
+        &base_table,
+    );
     fx2.profile(&format!("title_id\t{SP}\n"));
     prepare_boot(&fx2.ctx);
     assert!(!fx2.p(&format!("profile-derived/{SP}")).exists());
 
     // 3. Derived table carrying a `# heap check` signal is NEVER deleted (neither when it differs nor if identical).
-    let with_signal = format!("{base_table}# heap check (this device): mem_alias 0x50000000: OOM\n");
+    let with_signal =
+        format!("{base_table}# heap check (this device): mem_alias 0x50000000: OOM\n");
     let mut fx3 = Fx::new();
-    write(fx3.ctx.bundle.join(format!("dm/games/{SP}/game.tsv")), &base_table);
-    write(fx3.p(&format!("profile-derived/{SP}/game.tsv")), &with_signal);
+    write(
+        fx3.ctx.bundle.join(format!("dm/games/{SP}/game.tsv")),
+        &base_table,
+    );
+    write(
+        fx3.p(&format!("profile-derived/{SP}/game.tsv")),
+        &with_signal,
+    );
     fx3.profile(&format!("title_id\t{SP}\n"));
     prepare_boot(&fx3.ctx);
     assert!(fx3.p(&format!("profile-derived/{SP}/game.tsv")).is_file());
 
     let mut fx3b = Fx::new();
-    write(fx3b.ctx.bundle.join(format!("dm/games/{SP}/game.tsv")), &with_signal);
-    write(fx3b.p(&format!("profile-derived/{SP}/game.tsv")), &with_signal);
+    write(
+        fx3b.ctx.bundle.join(format!("dm/games/{SP}/game.tsv")),
+        &with_signal,
+    );
+    write(
+        fx3b.p(&format!("profile-derived/{SP}/game.tsv")),
+        &with_signal,
+    );
     fx3b.profile(&format!("title_id\t{SP}\n"));
     prepare_boot(&fx3b.ctx);
     assert!(fx3b.p(&format!("profile-derived/{SP}/game.tsv")).is_file());
 
     // 4. Game unknown to the bundle: derived game.tsv is NEVER deleted.
     let mut fx4 = Fx::new();
-    write(fx4.p(&format!("profile-derived/{SP}/game.tsv")), &base_table);
+    write(
+        fx4.p(&format!("profile-derived/{SP}/game.tsv")),
+        &base_table,
+    );
     fx4.profile(&format!("title_id\t{SP}\n"));
     prepare_boot(&fx4.ctx);
     assert!(fx4.p(&format!("profile-derived/{SP}/game.tsv")).is_file());
@@ -2111,7 +2133,7 @@ fn an_existing_pack_gets_the_registered_games_missing_tables_and_nothing_else() 
     fx.ctx.bundle = fx.p("");
     fx.profile(&format!("title_id\t{TID}\n"));
     fx.set_cfg("shader_chain", "19d183a2b462");
-    write(&fx.ctx.docs.app_settings(), "shader_air_emit\t0\n");
+    write(fx.ctx.docs.app_settings(), "shader_air_emit\t0\n");
     let pack = installed_pack(&fx);
     bundle_game(
         &fx,
@@ -2514,7 +2536,7 @@ fn stage_3_finding_the_library_already_there_tops_the_pack_up_too() {
     fx.ctx.bundle = fx.p("");
     fx.profile(&format!("title_id\t{TID}\n"));
     fx.set_cfg("shader_chain", "19d183a2b462");
-    write(&fx.ctx.docs.app_settings(), "shader_air_emit\t0\n");
+    write(fx.ctx.docs.app_settings(), "shader_air_emit\t0\n");
     let pack = installed_pack(&fx);
     bundle_game(&fx, &[("pso_manifest.tsv", "S\tk\tv\n")]);
     assert_eq!(

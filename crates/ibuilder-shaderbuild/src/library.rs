@@ -242,9 +242,9 @@ pub type PrecomputedOrigins = HashMap<String, Arc<(String, String, Vec<String>)>
 impl Source {
     pub fn len(&self) -> u64 {
         match self {
-            Source::Range { len, .. } | Source::Packed { len, .. } | Source::PackCas { len, .. } => {
-                *len
-            }
+            Source::Range { len, .. }
+            | Source::Packed { len, .. }
+            | Source::PackCas { len, .. } => *len,
             Source::Bytes(b) => b.len() as u64,
         }
     }
@@ -465,7 +465,9 @@ pub fn write_image_with_origins(
                         }
                     }
                 }
-                if let Some((d, meta, names)) = shader_of(&origins, &by_name, precomputed, src, name) {
+                if let Some((d, meta, names)) =
+                    shader_of(&origins, &by_name, precomputed, src, name)
+                {
                     placed
                         .entry(d)
                         .or_insert_with(|| (meta, names, Vec::new()))
@@ -529,15 +531,15 @@ fn read_source_bytes(name: &str, src: &Source) -> std::io::Result<Vec<u8>> {
             name: entry_name,
             ..
         } => {
-            let (_, entry_files) = pack
-                .get(digest)
-                .map_err(std::io::Error::from)?
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("pack entry missing for {name}"),
-                    )
-                })?;
+            let (_, entry_files) =
+                pack.get(digest)
+                    .map_err(std::io::Error::from)?
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("pack entry missing for {name}"),
+                        )
+                    })?;
             entry_files
                 .into_iter()
                 .find(|(n, _)| n == entry_name)
@@ -654,12 +656,14 @@ pub fn write_image_dedup_with_origins(
                 .collect();
             let unpacked_pack: Vec<HashMap<String, Vec<u8>>> = unpacked_pack
                 .into_iter()
-                .collect::<std::io::Result<Vec<_>>>()?;
+                .collect::<std::io::Result<Vec<_>>>(
+            )?;
             let unpacked_packed: Vec<Vec<u8>> = unpacked_packed
                 .into_iter()
                 .collect::<std::io::Result<Vec<_>>>()?;
 
-            let prepared: Vec<std::io::Result<(Option<Vec<u8>>, [u8; 32])>> = chunk
+            type Prepared = (Option<Vec<u8>>, [u8; 32]);
+            let prepared: Vec<std::io::Result<Prepared>> = chunk
                 .par_iter()
                 .map(|(name, src)| match src {
                     Source::PackCas {

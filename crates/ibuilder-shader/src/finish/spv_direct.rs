@@ -192,7 +192,7 @@ impl Default for SpvType {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 struct Decos {
     location: i32,
     builtin: i32,
@@ -204,8 +204,9 @@ struct Decos {
     member_builtins: HashMap<u32, i32>,
 }
 
-impl Decos {
-    fn new() -> Self {
+impl Default for Decos {
+    /// -1 = « not decorated » for location, builtin and binding
+    fn default() -> Self {
         Self {
             location: -1,
             builtin: -1,
@@ -467,7 +468,9 @@ pub fn try_direct_air_plan(
         return None;
     }
     let words: Vec<u32> = spv
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     if words[0] != 0x0723_0203 {
@@ -618,7 +621,7 @@ pub fn try_direct_air_plan(
                 }
             }
             OP_DECORATE if iv.words.len() >= 3 => {
-                let d = decos.entry(iv.words[1]).or_insert_with(Decos::new);
+                let d = decos.entry(iv.words[1]).or_default();
                 match iv.words[2] {
                     DEC_LOCATION if iv.words.len() >= 4 => d.location = iv.words[3] as i32,
                     DEC_BUILTIN if iv.words.len() >= 4 => d.builtin = iv.words[3] as i32,
@@ -633,7 +636,7 @@ pub fn try_direct_air_plan(
             OP_MEMBER_DECORATE if iv.words.len() >= 5 && iv.words[3] == DEC_BUILTIN => {
                 decos
                     .entry(iv.words[1])
-                    .or_insert_with(Decos::new)
+                    .or_default()
                     .member_builtins
                     .insert(iv.words[2], iv.words[4] as i32);
             }
@@ -887,21 +890,22 @@ pub fn try_direct_air_plan(
                         if gv.storage_class == SC_UNIFORM && is_c_bank_name(&gv.name).is_some() {
                             return None;
                         }
-                        if gv.storage_class == SC_UNIFORM_CONSTANT && gv.set == 0 {
-                            if let Some(pt) = types.get(&gv.pointee_type_id) {
-                                match pt.kind {
-                                    TypeKind::Image => {
-                                        id_to_tex_var.insert(res_id, ptr_id);
-                                    }
-                                    TypeKind::Sampler => {
-                                        id_to_smp_var.insert(res_id, ptr_id);
-                                    }
-                                    TypeKind::SampledImage => {
-                                        id_to_tex_var.insert(res_id, ptr_id);
-                                        id_to_smp_var.insert(res_id, ptr_id);
-                                    }
-                                    _ => {}
+                        if gv.storage_class == SC_UNIFORM_CONSTANT
+                            && gv.set == 0
+                            && let Some(pt) = types.get(&gv.pointee_type_id)
+                        {
+                            match pt.kind {
+                                TypeKind::Image => {
+                                    id_to_tex_var.insert(res_id, ptr_id);
                                 }
+                                TypeKind::Sampler => {
+                                    id_to_smp_var.insert(res_id, ptr_id);
+                                }
+                                TypeKind::SampledImage => {
+                                    id_to_tex_var.insert(res_id, ptr_id);
+                                    id_to_smp_var.insert(res_id, ptr_id);
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -924,9 +928,7 @@ pub fn try_direct_air_plan(
                                 if base_id != root_id || iv.words.len() < 6 {
                                     return None;
                                 }
-                                let Some(&m_idx) = consts.get(&iv.words[4]) else {
-                                    return None;
-                                };
+                                let &m_idx = consts.get(&iv.words[4])?;
                                 if m_idx == 0 {
                                     let Some(&arr_idx) = consts.get(&iv.words[5]) else {
                                         // Dynamic index in c0/c1/c2 or cbuf when need_tables
@@ -978,7 +980,8 @@ pub fn try_direct_air_plan(
                 | OP_IMAGE_SAMPLE_EXPLICIT_LOD
                 | OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD
                 | OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD
-                    if iv.words.len() >= 5 => {
+                    if iv.words.len() >= 5 =>
+                {
                     let si_id = iv.words[3];
                     if let (Some(&tv_id), Some(&sv_id)) =
                         (id_to_tex_var.get(&si_id), id_to_smp_var.get(&si_id))
@@ -1094,13 +1097,11 @@ pub fn try_direct_air_plan(
                 }
                 outputs.push(v);
             }
-            SC_UNIFORM | SC_STORAGE_BUFFER | SC_UNIFORM_CONSTANT => {
-                if live_vars.contains(&v.id) {
-                    if v.set != 0 {
-                        return None;
-                    }
-                    resources.push(v);
+            SC_UNIFORM | SC_STORAGE_BUFFER | SC_UNIFORM_CONSTANT if live_vars.contains(&v.id) => {
+                if v.set != 0 {
+                    return None;
                 }
+                resources.push(v);
             }
             _ => {}
         }
@@ -1782,10 +1783,10 @@ mod tests {
     fn push_str_words(out: &mut Vec<u32>, s: &str) {
         let mut bytes = s.as_bytes().to_vec();
         bytes.push(0);
-        while bytes.len() % 4 != 0 {
+        while !bytes.len().is_multiple_of(4) {
             bytes.push(0);
         }
-        for c in bytes.chunks_exact(4) {
+        for c in bytes.as_chunks::<4>().0 {
             out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
         }
     }

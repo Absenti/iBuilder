@@ -329,7 +329,11 @@ fn air_counts_include_cas_cache_hits_on_resumed_build() {
     assert_eq!((r1.cache_hit, r1.cache_miss), (0, 8));
     assert_eq!((r1.air_emitted, r1.air_fallback), (4, 4));
     assert_eq!(r1.air_emitted + r1.air_fallback, r1.shaders);
-    assert!(log1.iter().any(|l| l.contains("air emit: 4 .metallib") && l.contains("4 .metal fallback")), "{log1:?}");
+    assert!(
+        log1.iter()
+            .any(|l| l.contains("air emit: 4 .metallib") && l.contains("4 .metal fallback")),
+        "{log1:?}"
+    );
 
     // Build 2: 100% cache hit -> air_emitted + air_fallback must still match shaders (not 0 + 0)
     let mut o2 = options(&root, "out2", &cas);
@@ -339,7 +343,11 @@ fn air_counts_include_cas_cache_hits_on_resumed_build() {
     assert_eq!((r2.cache_hit, r2.cache_miss), (8, 0));
     assert_eq!((r2.air_emitted, r2.air_fallback), (4, 4));
     assert_eq!(r2.air_emitted + r2.air_fallback, r2.shaders);
-    assert!(log2.iter().any(|l| l.contains("air emit: 4 .metallib") && l.contains("4 .metal fallback")), "{log2:?}");
+    assert!(
+        log2.iter()
+            .any(|l| l.contains("air emit: 4 .metallib") && l.contains("4 .metal fallback")),
+        "{log2:?}"
+    );
 
     // Build 3: resumed/grown build (8 cache hits + 2 new misses: 1 .metallib + 1 .metal) -> 5 + 5 == 10
     write_game(&root, 10, &[], &[]);
@@ -350,7 +358,11 @@ fn air_counts_include_cas_cache_hits_on_resumed_build() {
     assert_eq!((r3.cache_hit, r3.cache_miss), (8, 2));
     assert_eq!((r3.air_emitted, r3.air_fallback), (5, 5));
     assert_eq!(r3.air_emitted + r3.air_fallback, r3.shaders);
-    assert!(log3.iter().any(|l| l.contains("air emit: 5 .metallib") && l.contains("5 .metal fallback")), "{log3:?}");
+    assert!(
+        log3.iter()
+            .any(|l| l.contains("air emit: 5 .metallib") && l.contains("5 .metal fallback")),
+        "{log3:?}"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

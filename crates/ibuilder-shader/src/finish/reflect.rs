@@ -500,7 +500,9 @@ pub fn decode_ubo_tex(name: &str) -> Option<((i64, i64), UboS)> {
 
 /// `decode_ubo_samp_id(name)` (nxnative 100a5f2, 22dd3354): scalar handle type 2 (Ryujinx's SeparateSamplerId: texture word OR (sampler ID << 20)) -> (the texture's
 /// (uniform slot, byte offset), or None for a texture in c2; the sampler ID's (uniform slot, byte offset))
-pub fn decode_ubo_samp_id(name: &str) -> Option<(Option<(i64, i64)>, (i64, i64))> {
+pub type UboSlot = (i64, i64);
+
+pub fn decode_ubo_samp_id(name: &str) -> Option<(Option<UboSlot>, UboSlot)> {
     let m = RE_UBO_SAMP_ID.captures(name)?;
     let (slots, h) = (dec(&m[1]), hex(&m[2]));
     let (tb, sb) = (slots & 0xffff, (slots >> 16) - 1);
@@ -1137,7 +1139,8 @@ pub fn reflect(key: &str, stage: &str, msl: &str, res: &Value) -> Result<Vec<J>,
                 // i128 like Python's integers: a huge negative `cb_offset` must not overflow `o - bs`.
                 (Some(o), Some(bs))
                     if 0 <= o as i128 - bs as i128
-                        && (o as i128 - bs as i128) < (abi::C0_ROW * abi::C0_SSBO_SLOTS) as i128
+                        && (o as i128 - bs as i128)
+                            < (abi::C0_ROW * abi::C0_SSBO_SLOTS) as i128
                         && (o as i128 - bs as i128) % abi::C0_ROW as i128 == 0 =>
                 {
                     J::Int((o - bs) / abi::C0_ROW)

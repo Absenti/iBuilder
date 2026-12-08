@@ -262,7 +262,10 @@ fn with_the_defaults_pack_txt_records_no_minify_or_dedup_and_with_them_it_does()
     for off in ["msl_minify", "lib_dedup", "partial"] {
         assert!(!t.contains(off), "{off} is off by default: {t}");
     }
-    assert!(t.contains("single_file_cas\t1\n"), "single_file_cas is on by default: {t}");
+    assert!(
+        t.contains("single_file_cas\t1\n"),
+        "single_file_cas is on by default: {t}"
+    );
     assert!(fx.log.lines().iter().all(|l| !l.contains("PARTIAL")));
 
     let mut fx = fixture();
@@ -340,21 +343,22 @@ fn boot_only_boots_playable_packs_without_exefs_across_partial_and_stale_variant
             }
             Case::StaleAir => {
                 // Pack built without AIR, now user toggled AIR on.
-                write(
-                    fx.ctx.docs.app_settings(),
-                    "shader_air_emit\t1\n",
-                );
+                write(fx.ctx.docs.app_settings(), "shader_air_emit\t1\n");
             }
             Case::StaleDlc => {
                 // Pack recorded DLC "-", now DLC is different in pack.txt.
                 let txt_path = pack.join("pack.txt");
-                let t = fs::read_to_string(&txt_path).unwrap().replace("dlc\t-\n", "dlc\tdeadbeef\n");
+                let t = fs::read_to_string(&txt_path)
+                    .unwrap()
+                    .replace("dlc\t-\n", "dlc\tdeadbeef\n");
                 write(&txt_path, t);
             }
             Case::StaleSplit => {
                 // Pack was built by an older split version.
                 let txt_path = pack.join("pack.txt");
-                let t = fs::read_to_string(&txt_path).unwrap().replace("split\tstubsplit\n", "split\toldsplit\n");
+                let t = fs::read_to_string(&txt_path)
+                    .unwrap()
+                    .replace("split\tstubsplit\n", "split\toldsplit\n");
                 write(&txt_path, t);
             }
         }
@@ -362,8 +366,15 @@ fn boot_only_boots_playable_packs_without_exefs_across_partial_and_stale_variant
         let rc = ibuilder_pipeline::boot::boot_only(&mut fx.ctx);
         assert_eq!(rc, 0, "boot_only failed: {:?}", fx.log.lines());
         assert_eq!(boot.calls(), 1, "guest must boot");
-        assert_eq!(stub.builds.load(Ordering::SeqCst), 1, "no rebuild attempted");
-        assert!(pack.join(format!("b-{CHAIN}.img")).is_file(), "pack preserved");
+        assert_eq!(
+            stub.builds.load(Ordering::SeqCst),
+            1,
+            "no rebuild attempted"
+        );
+        assert!(
+            pack.join(format!("b-{CHAIN}.img")).is_file(),
+            "pack preserved"
+        );
     }
 
     // Without any library and without ExeFS/main, boot_only still refuses with RC_NO_SHADER_LIBRARY.
@@ -388,8 +399,14 @@ fn will_build_shaders_predicts_completion_for_partial_pack_when_inputs_exist() {
     write(fx.ctx.docs.app_settings(), "fast_boot_shaders\t1\n");
     with_stub(&mut fx, true);
     build_shaders_on_device(&mut fx.ctx).expect("partial");
-    assert!(shaders_will_build(&fx.ctx), "partial pack with inputs will rebuild to complete");
+    assert!(
+        shaders_will_build(&fx.ctx),
+        "partial pack with inputs will rebuild to complete"
+    );
     with_stub(&mut fx, false);
     build_shaders_on_device(&mut fx.ctx).expect("complete");
-    assert!(!shaders_will_build(&fx.ctx), "completed pack will not rebuild");
+    assert!(
+        !shaders_will_build(&fx.ctx),
+        "completed pack will not rebuild"
+    );
 }

@@ -263,13 +263,20 @@ fn learned_shaders_of_the_other_translator_mode_are_dropped_and_translated_again
         code: vec![2; 4],
     };
     // learned in play under a .metal library
-    write(pack.join("pack.txt"), "made\ton this device, 2026\nair_emit\t0\n");
+    write(
+        pack.join("pack.txt"),
+        "made\ton this device, 2026\nair_emit\t0\n",
+    );
     let keys = ["00000000000000a1", "00000000000000a2"];
     for k in keys {
         learn_shaders(&lc, &[entry(k)], STID, CHAIN, &pack, &*fx.log).expect("translated");
     }
     let dest = learned_dir(&fx.ctx.docs, STID, CHAIN);
-    assert_eq!(learned_air_emit(&dest), Some(false), "the folder records its mode");
+    assert_eq!(
+        learned_air_emit(&dest),
+        Some(false),
+        "the folder records its mode"
+    );
     assert_eq!(learned_keys(&fx.ctx.docs, STID, CHAIN).len(), 2);
 
     // same mode: nothing is dropped, nothing translated again
@@ -278,9 +285,16 @@ fn learned_shaders_of_the_other_translator_mode_are_dropped_and_translated_again
     assert_eq!(rec.lives.lock().unwrap().len(), before);
 
     // the library is rebuilt as AIR: the .metal outputs go and every shader learned in play is translated again, as AIR
-    write(pack.join("pack.txt"), "made\ton this device, 2026\nair_emit\t1\n");
+    write(
+        pack.join("pack.txt"),
+        "made\ton this device, 2026\nair_emit\t1\n",
+    );
     assert_eq!(relearn_shaders(&lc, STID, CHAIN, &pack), 2);
-    assert_eq!(learned_air_emit(&dest), Some(true), "the folder now records AIR");
+    assert_eq!(
+        learned_air_emit(&dest),
+        Some(true),
+        "the folder now records AIR"
+    );
     assert_eq!(learned_keys(&fx.ctx.docs, STID, CHAIN).len(), 2);
     assert_eq!(rec.lives.lock().unwrap().last().copied(), Some(true));
 
@@ -301,6 +315,9 @@ fn the_process_environment_is_heard_when_the_run_has_none() {
     fx.env.set("IBUILDER_AIR_EMIT", "1");
     let run_wins = air_emit_wanted(&fx.ctx);
     unsafe { std::env::remove_var("IBUILDER_AIR_EMIT") };
-    assert!(!heard, "the Mac CLI's process variable is heard (its run env is empty)");
+    assert!(
+        !heard,
+        "the Mac CLI's process variable is heard (its run env is empty)"
+    );
     assert!(run_wins, "the run's own environment comes first");
 }

@@ -97,12 +97,16 @@ mod tests {
 
     #[test]
     fn rejects_bad_dict_and_corrupt_streams() {
-        assert!(decompress(&[], 0, 14, DEFAULT_FLAGS)
-            .unwrap_err()
-            .contains("dict_size_log2"));
-        assert!(decompress(&[], 0, 30, DEFAULT_FLAGS)
-            .unwrap_err()
-            .contains("dict_size_log2"));
+        assert!(
+            decompress(&[], 0, 14, DEFAULT_FLAGS)
+                .unwrap_err()
+                .contains("dict_size_log2")
+        );
+        assert!(
+            decompress(&[], 0, 30, DEFAULT_FLAGS)
+                .unwrap_err()
+                .contains("dict_size_log2")
+        );
         // 0-byte output with valid empty zlib-wrapped or raw stream fails cleanly
         let err = decompress(&[0x78, 0x9c, 0x00], 16, 15, DEFAULT_FLAGS).unwrap_err();
         assert!(err.contains("LZHAM decompression failed"), "got: {err}");

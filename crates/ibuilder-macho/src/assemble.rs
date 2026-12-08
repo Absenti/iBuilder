@@ -1495,7 +1495,11 @@ mod tests {
             .iter()
             .find(|s| s.name == "__LINKEDIT")
             .unwrap();
-        assert!(le.filesize > 0x4000, "expected __LINKEDIT filesize ({:#x}) to cross page boundary", le.filesize);
+        assert!(
+            le.filesize > 0x4000,
+            "expected __LINKEDIT filesize ({:#x}) to cross page boundary",
+            le.filesize
+        );
         assert_eq!(le.vmsize, align(le.filesize, PG));
     }
 

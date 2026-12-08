@@ -206,11 +206,9 @@ unsafe extern "C" fn romfs_read_safe_bounce(
             let avail = ibuilder_pipeline::sys::mem::available_bytes();
             if avail > 0 {
                 let romfs = m.romfs();
-                let cap = hc_vfs::direct::adaptive_cache_blocks(
-                    avail,
-                    romfs.block_bytes() as usize,
-                )
-                .min(max_cache_blocks);
+                let cap =
+                    hc_vfs::direct::adaptive_cache_blocks(avail, romfs.block_bytes() as usize)
+                        .min(max_cache_blocks);
                 romfs.set_cache_cap(cap);
             }
         }

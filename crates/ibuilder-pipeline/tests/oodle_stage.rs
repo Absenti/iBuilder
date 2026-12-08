@@ -6,8 +6,8 @@ use ibuilder_pipeline::error::{PipelineError, Result};
 use ibuilder_pipeline::log::Log;
 use ibuilder_pipeline::mock::mock_adapters;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 struct CountingAssembler {
     calls: Arc<AtomicUsize>,
@@ -115,7 +115,13 @@ fn setup_ctx(
     tag: &str,
     need_oodle: bool,
     export_only_signer: bool,
-) -> (PathBuf, Ctx, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicBool>) {
+) -> (
+    PathBuf,
+    Ctx,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    Arc<AtomicBool>,
+) {
     let dir = std::env::temp_dir().join(format!("ib-oodle-stage-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let exefs = dir.join("extract/ExeFS");
@@ -155,7 +161,8 @@ fn setup_ctx(
     cfg.set("host_dylib", host.to_string_lossy());
     cfg.set(
         "framework_out",
-        dir.join("DmGameProbe.framework/DmGameProbe").to_string_lossy(),
+        dir.join("DmGameProbe.framework/DmGameProbe")
+            .to_string_lossy(),
     );
     cfg.set("profile", dir.join("profile.tsv").to_string_lossy());
     cfg.set("modules", "main sdk");

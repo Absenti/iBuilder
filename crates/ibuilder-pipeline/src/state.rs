@@ -751,14 +751,27 @@ impl LaunchInputs {
 
     /// The true facts joined by `+` (`-` for none): `args+args_ok`.
     pub fn encode(&self) -> String {
-        let on: Vec<&str> = self.flags().iter().filter(|(_, v)| *v).map(|(k, _)| *k).collect();
-        if on.is_empty() { "-".into() } else { on.join("+") }
+        let on: Vec<&str> = self
+            .flags()
+            .iter()
+            .filter(|(_, v)| *v)
+            .map(|(k, _)| *k)
+            .collect();
+        if on.is_empty() {
+            "-".into()
+        } else {
+            on.join("+")
+        }
     }
 
     /// The reverse of [`encode`](Self::encode); `None` for a name this code does not know (a journal of another version: not replayed, never guessed).
     pub fn decode(text: &str) -> Option<LaunchInputs> {
         let mut i = LaunchInputs::default();
-        for name in text.trim().split('+').filter(|n| !n.is_empty() && *n != "-") {
+        for name in text
+            .trim()
+            .split('+')
+            .filter(|n| !n.is_empty() && *n != "-")
+        {
             let f = match name {
                 "interrupted" => &mut i.interrupted,
                 "args" => &mut i.args,
@@ -786,7 +799,11 @@ pub fn launch_kind(i: &LaunchInputs) -> &'static str {
     } else if i.args {
         if i.args_ok { "Run" } else { "Nothing" }
     } else if i.cont {
-        if i.cont_game { "ContinueBuild" } else { "Nothing" }
+        if i.cont_game {
+            "ContinueBuild"
+        } else {
+            "Nothing"
+        }
     } else if i.boot && i.boot_read && !i.dist && i.fw_fresh && !i.export_only && !i.attempted {
         "BootOnly"
     } else {
@@ -840,11 +857,18 @@ pub fn replay_journal(text: &str) -> Vec<Replayed> {
         .filter_map(hc_core::decisions::Decision::parse)
         .filter(|d| d.kind == "launch")
         .map(|d| {
-            let get = |k: &str| d.fields.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+            let get = |k: &str| {
+                d.fields
+                    .iter()
+                    .find(|(key, _)| key == k)
+                    .map(|(_, v)| v.clone())
+            };
             Replayed {
                 at: d.at,
                 recorded: get("kind").unwrap_or_default(),
-                replayed: get("in").and_then(|t| LaunchInputs::decode(&t)).map(|i| launch_kind(&i)),
+                replayed: get("in")
+                    .and_then(|t| LaunchInputs::decode(&t))
+                    .map(|i| launch_kind(&i)),
                 app: get("app").unwrap_or_default(),
                 device: get("device").unwrap_or_default(),
             }
@@ -927,8 +951,10 @@ pub fn decide_launch(docs: &Docs, facts: &LaunchFacts<'_>) -> LaunchPlan {
                 facts.current_framework_id,
             );
             inputs.fw_fresh = fw == FrameworkState::Fresh;
-            inputs.export_only = parse_framework_stamp(stamp.as_deref()).is_some_and(|s| s.export_only);
-            inputs.attempted = classify_boot_request(true, Some(&req)) == BootRequestState::Attempted;
+            inputs.export_only =
+                parse_framework_stamp(stamp.as_deref()).is_some_and(|s| s.export_only);
+            inputs.attempted =
+                classify_boot_request(true, Some(&req)) == BootRequestState::Attempted;
             if facts.cannot_run_here {
                 // A distribution certificate: the boot would be refused at the dlopen ("file system sandbox blocked mmap()"), and starting it at every launch was the "iBuilder starts again" loop (2026-11-18).
                 let _ = fs::remove_file(docs.boot_only());
@@ -1909,7 +1935,7 @@ mod tests {
 #[cfg(test)]
 mod decision_journal_tests {
     use super::*;
-    use crate::testutil::{write, TempDir};
+    use crate::testutil::{TempDir, write};
 
     #[test]
     fn a_killed_run_and_the_launch_after_it_both_leave_a_line() {
@@ -1945,18 +1971,76 @@ mod decision_journal_tests {
     fn the_inputs_survive_the_journal_and_replay_to_the_same_decision() {
         for i in [
             LaunchInputs::default(),
-            LaunchInputs { args: true, args_ok: true, ..Default::default() },
-            LaunchInputs { interrupted: true, args: true, ..Default::default() },
-            LaunchInputs { boot: true, boot_read: true, fw_fresh: true, ..Default::default() },
-            LaunchInputs { boot: true, boot_read: true, fw_fresh: true, attempted: true, dist: true, ..Default::default() },
-            LaunchInputs { cont: true, cont_game: true, ..Default::default() },
+            LaunchInputs {
+                args: true,
+                args_ok: true,
+                ..Default::default()
+            },
+            LaunchInputs {
+                interrupted: true,
+                args: true,
+                ..Default::default()
+            },
+            LaunchInputs {
+                boot: true,
+                boot_read: true,
+                fw_fresh: true,
+                ..Default::default()
+            },
+            LaunchInputs {
+                boot: true,
+                boot_read: true,
+                fw_fresh: true,
+                attempted: true,
+                dist: true,
+                ..Default::default()
+            },
+            LaunchInputs {
+                cont: true,
+                cont_game: true,
+                ..Default::default()
+            },
         ] {
-            assert_eq!(LaunchInputs::decode(&i.encode()), Some(i.clone()), "{}", i.encode());
+            assert_eq!(
+                LaunchInputs::decode(&i.encode()),
+                Some(i.clone()),
+                "{}",
+                i.encode()
+            );
         }
-        assert_eq!(LaunchInputs::decode("args+from_the_future"), None, "an unknown fact is not guessed");
-        assert_eq!(launch_kind(&LaunchInputs { boot: true, boot_read: true, fw_fresh: true, ..Default::default() }), "BootOnly");
-        assert_eq!(launch_kind(&LaunchInputs { boot: true, boot_read: true, fw_fresh: true, export_only: true, ..Default::default() }), "Nothing");
-        assert_eq!(launch_kind(&LaunchInputs { interrupted: true, args: true, args_ok: true, ..Default::default() }), "Nothing");
+        assert_eq!(
+            LaunchInputs::decode("args+from_the_future"),
+            None,
+            "an unknown fact is not guessed"
+        );
+        assert_eq!(
+            launch_kind(&LaunchInputs {
+                boot: true,
+                boot_read: true,
+                fw_fresh: true,
+                ..Default::default()
+            }),
+            "BootOnly"
+        );
+        assert_eq!(
+            launch_kind(&LaunchInputs {
+                boot: true,
+                boot_read: true,
+                fw_fresh: true,
+                export_only: true,
+                ..Default::default()
+            }),
+            "Nothing"
+        );
+        assert_eq!(
+            launch_kind(&LaunchInputs {
+                interrupted: true,
+                args: true,
+                args_ok: true,
+                ..Default::default()
+            }),
+            "Nothing"
+        );
     }
 
     #[test]
@@ -1965,7 +2049,13 @@ mod decision_journal_tests {
         let docs = Docs::new(d.path());
         let fw = d.join("DmGameProbe.framework/DmGameProbe");
         let flat = d.join("extract/flat");
-        let f = LaunchFacts { current_build: "B", current_framework_id: "", cannot_run_here: false, framework: &fw, flat: &flat };
+        let f = LaunchFacts {
+            current_build: "B",
+            current_framework_id: "",
+            cannot_run_here: false,
+            framework: &fw,
+            flat: &flat,
+        };
         // a launch with nothing to do, then one after a kill, then one with an unreadable request
         decide_launch(&docs, &f);
         write(docs.running(), "started 2026-01-01\n");

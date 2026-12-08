@@ -1990,11 +1990,23 @@ fn the_cli_makes_keys_prints_fingerprints_and_packs_with_the_publisher_key() {
 /// report has exactly the contract's symbols.
 #[test]
 fn the_host_surface_report_reads_the_export_trie_of_the_dylib() {
-    let b = synth_dylib(2, &["dm_front_set_layer", "mtl_low_latency_set", "dm_not_asked"], CHAIN, 7);
+    let b = synth_dylib(
+        2,
+        &["dm_front_set_layer", "mtl_low_latency_set", "dm_not_asked"],
+        CHAIN,
+        7,
+    );
     let img = hc_ota::host::inspect(&b).expect("a dylib");
     let rows = hc_ota::host::surface::report(&img.exports);
     assert_eq!(rows.len(), hc_ota::host::surface::contract().len());
-    let exported: Vec<&str> = rows.iter().filter(|r| r.exported).map(|r| r.symbol.as_str()).collect();
+    let exported: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.exported)
+        .map(|r| r.symbol.as_str())
+        .collect();
     assert_eq!(exported, vec!["dm_front_set_layer", "mtl_low_latency_set"]);
-    assert!(rows.iter().any(|r| r.symbol == "dm_front_set_picture_fit" && r.live && !r.exported));
+    assert!(
+        rows.iter()
+            .any(|r| r.symbol == "dm_front_set_picture_fit" && r.live && !r.exported)
+    );
 }

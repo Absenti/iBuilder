@@ -1338,8 +1338,17 @@ mod tests {
 
         let p = write_tmp("solid-interleaved", &container);
         let mut f = File::open(&p).unwrap();
-        let ncz_a = Ncz::open_with(&f, 0, entry_a.len() as u64, "a.ncz", Envelope::Pfs0, false).unwrap();
-        let ncz_b = Ncz::open_with(&f, b_off, entry_b.len() as u64, "b.ncz", Envelope::Pfs0, false).unwrap();
+        let ncz_a =
+            Ncz::open_with(&f, 0, entry_a.len() as u64, "a.ncz", Envelope::Pfs0, false).unwrap();
+        let ncz_b = Ncz::open_with(
+            &f,
+            b_off,
+            entry_b.len() as u64,
+            "b.ncz",
+            Envelope::Pfs0,
+            false,
+        )
+        .unwrap();
 
         // Separate reads (baseline).
         let mut sep_a = vec![0u8; body_a.len()];
@@ -1350,21 +1359,38 @@ mod tests {
         assert_eq!(sep_b, body_b);
 
         // Fresh handles on the SAME container File, read interleaved across the whole streams.
-        let ncz_a2 = Ncz::open_with(&f, 0, entry_a.len() as u64, "a.ncz", Envelope::Pfs0, false).unwrap();
-        let ncz_b2 = Ncz::open_with(&f, b_off, entry_b.len() as u64, "b.ncz", Envelope::Pfs0, false).unwrap();
+        let ncz_a2 =
+            Ncz::open_with(&f, 0, entry_a.len() as u64, "a.ncz", Envelope::Pfs0, false).unwrap();
+        let ncz_b2 = Ncz::open_with(
+            &f,
+            b_off,
+            entry_b.len() as u64,
+            "b.ncz",
+            Envelope::Pfs0,
+            false,
+        )
+        .unwrap();
         let mut got_a = vec![0u8; body_a.len()];
         let mut got_b = vec![0u8; body_b.len()];
         let step = 300_000usize;
         let mut off = 0usize;
         while off < body_a.len() {
             let n = step.min(body_a.len() - off);
-            ncz_a2.read_at(0x4000 + off as u64, &mut got_a[off..off + n]).unwrap();
-            ncz_b2.read_at(0x4000 + off as u64, &mut got_b[off..off + n]).unwrap();
+            ncz_a2
+                .read_at(0x4000 + off as u64, &mut got_a[off..off + n])
+                .unwrap();
+            ncz_b2
+                .read_at(0x4000 + off as u64, &mut got_b[off..off + n])
+                .unwrap();
             off += n;
         }
         assert_eq!(got_a, sep_a);
         assert_eq!(got_b, sep_b);
-        assert_eq!(f.stream_position().unwrap(), 0, "container seek cursor must not move");
+        assert_eq!(
+            f.stream_position().unwrap(),
+            0,
+            "container seek cursor must not move"
+        );
 
         std::fs::remove_file(&p).ok();
     }

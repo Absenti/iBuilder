@@ -51,10 +51,11 @@ pub fn module_order_key(name: &str) -> (u8, u32, &str) {
     } else if lower == "main" {
         (1, 0, name)
     } else if let Some(rest) = lower.strip_prefix("subsdk") {
-        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(idx) = rest.parse::<u32>() {
-                return (2, idx, name);
-            }
+        if !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(idx) = rest.parse::<u32>()
+        {
+            return (2, idx, name);
         }
         (4, 0, name)
     } else if lower == "sdk" {
@@ -115,7 +116,7 @@ impl ModuleLayout {
 }
 
 fn encode_direct_branch(src_va: u64, dst_va: u64, link: bool) -> Option<u32> {
-    if src_va % 4 != 0 || dst_va % 4 != 0 {
+    if !src_va.is_multiple_of(4) || !dst_va.is_multiple_of(4) {
         return None;
     }
     let delta = (dst_va as i128) - (src_va as i128);
@@ -149,7 +150,7 @@ pub fn resolve_branch(
     link: bool,
     veneer_va: u64,
 ) -> Result<BranchResolution> {
-    if src_va % 4 != 0 || dst_va % 4 != 0 || veneer_va % 4 != 0 {
+    if !src_va.is_multiple_of(4) || !dst_va.is_multiple_of(4) || !veneer_va.is_multiple_of(4) {
         return Err(ModsError::Mod(
             "xmod branch addresses must be 4-byte aligned".into(),
         ));
@@ -157,7 +158,7 @@ pub fn resolve_branch(
     if let Some(insn) = encode_direct_branch(src_va, dst_va, link) {
         return Ok(BranchResolution::Direct { insn });
     }
-    if veneer_va % 8 != 0 {
+    if !veneer_va.is_multiple_of(8) {
         return Err(ModsError::Mod(format!(
             "xmod veneer at {veneer_va:#x} must be 8-byte aligned for LDR X16, #8"
         )));
@@ -225,23 +226,38 @@ mod tests {
     #[test]
     fn canonical_module_order_and_4k_alignment() {
         let layout = ModuleLayout::compute(
-            0x7100_0000_00,
+            0x71_0000_0000,
             vec![
-                ModuleSpec { name: "sdk".into(), image_size: 0x1000 },
-                ModuleSpec { name: "subsdk10".into(), image_size: 0x1200 },
-                ModuleSpec { name: "subsdk2".into(), image_size: 0x2000 },
-                ModuleSpec { name: "main".into(), image_size: 0x3500 },
-                ModuleSpec { name: "rtld".into(), image_size: 0x800 },
+                ModuleSpec {
+                    name: "sdk".into(),
+                    image_size: 0x1000,
+                },
+                ModuleSpec {
+                    name: "subsdk10".into(),
+                    image_size: 0x1200,
+                },
+                ModuleSpec {
+                    name: "subsdk2".into(),
+                    image_size: 0x2000,
+                },
+                ModuleSpec {
+                    name: "main".into(),
+                    image_size: 0x3500,
+                },
+                ModuleSpec {
+                    name: "rtld".into(),
+                    image_size: 0x800,
+                },
             ],
         )
         .unwrap();
         let names: Vec<&str> = layout.modules.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, vec!["rtld", "main", "subsdk2", "subsdk10", "sdk"]);
-        assert_eq!(layout.modules[0].base_va, 0x7100_0000_00);
+        assert_eq!(layout.modules[0].base_va, 0x71_0000_0000);
         assert_eq!(layout.modules[0].size, 0x1000);
-        assert_eq!(layout.modules[1].base_va, 0x7100_0010_00);
+        assert_eq!(layout.modules[1].base_va, 0x71_0000_1000);
         assert_eq!(layout.modules[1].size, 0x4000);
-        assert_eq!(layout.va_of("subsdk2", 0x100), Some(0x7100_0051_00));
+        assert_eq!(layout.va_of("subsdk2", 0x100), Some(0x71_0000_5100));
         // Out-of-bounds offset must not alias into next module
         assert_eq!(layout.va_of("main", 0x4000), None);
         // Non-numeric subsdk suffix goes after sdk
@@ -251,8 +267,14 @@ mod tests {
             ModuleLayout::compute(
                 0x1000,
                 vec![
-                    ModuleSpec { name: "main".into(), image_size: 0x1000 },
-                    ModuleSpec { name: "MAIN".into(), image_size: 0x1000 },
+                    ModuleSpec {
+                        name: "main".into(),
+                        image_size: 0x1000
+                    },
+                    ModuleSpec {
+                        name: "MAIN".into(),
+                        image_size: 0x1000
+                    },
                 ]
             )
             .is_err()
@@ -292,15 +314,35 @@ mod tests {
     #[test]
     fn detects_overlapping_writes() {
         let ok = vec![
-            ModuleWrite { module: "main".into(), offset: 0x100, bytes: vec![0; 4] },
-            ModuleWrite { module: "main".into(), offset: 0x104, bytes: vec![0; 4] },
-            ModuleWrite { module: "sdk".into(), offset: 0x100, bytes: vec![0; 8] },
+            ModuleWrite {
+                module: "main".into(),
+                offset: 0x100,
+                bytes: vec![0; 4],
+            },
+            ModuleWrite {
+                module: "main".into(),
+                offset: 0x104,
+                bytes: vec![0; 4],
+            },
+            ModuleWrite {
+                module: "sdk".into(),
+                offset: 0x100,
+                bytes: vec![0; 8],
+            },
         ];
         assert!(validate_non_overlapping(&ok).is_ok());
 
         let bad = vec![
-            ModuleWrite { module: "main".into(), offset: 0x100, bytes: vec![0; 8] },
-            ModuleWrite { module: "MAIN".into(), offset: 0x104, bytes: vec![0; 4] },
+            ModuleWrite {
+                module: "main".into(),
+                offset: 0x100,
+                bytes: vec![0; 8],
+            },
+            ModuleWrite {
+                module: "MAIN".into(),
+                offset: 0x104,
+                bytes: vec![0; 4],
+            },
         ];
         assert!(validate_non_overlapping(&bad).is_err());
     }

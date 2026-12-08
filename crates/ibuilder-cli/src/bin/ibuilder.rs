@@ -158,7 +158,9 @@ fn parse_title(v: &str) -> Result<u64, String> {
     let h = v.trim().trim_start_matches("0x").trim_start_matches("0X");
     match u64::from_str_radix(h, 16) {
         Ok(t) if t != 0 && h.len() <= 16 => Ok(t),
-        _ => Err(format!("--title needs a title id in hex (e.g. 010047F01AA10000), got {v}")),
+        _ => Err(format!(
+            "--title needs a title id in hex (e.g. 010047F01AA10000), got {v}"
+        )),
     }
 }
 
@@ -198,7 +200,9 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("air-census") {
         let paths: Vec<std::path::PathBuf> = std::env::args().skip(2).map(Into::into).collect();
         if paths.is_empty() {
-            eprintln!("usage: ibuilder air-census <air_fallback.tsv | pipeline.stages.log | folder>...");
+            eprintln!(
+                "usage: ibuilder air-census <air_fallback.tsv | pipeline.stages.log | folder>..."
+            );
             return ExitCode::from(2);
         }
         let mut sources = Vec::new();
@@ -223,7 +227,9 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("replay-decisions") {
         let files: Vec<String> = std::env::args().skip(2).collect();
         if files.is_empty() {
-            eprintln!("usage: ibuilder replay-decisions gameapp.decisions.tsv.1 gameapp.decisions.tsv");
+            eprintln!(
+                "usage: ibuilder replay-decisions gameapp.decisions.tsv.1 gameapp.decisions.tsv"
+            );
             return ExitCode::from(2);
         }
         let mut texts = Vec::with_capacity(files.len());

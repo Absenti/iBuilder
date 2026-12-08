@@ -74,12 +74,16 @@ fn build_config_slot() -> &'static Mutex<Option<BuildConfig>> {
 
 /// Set the process-wide typed Rust build options (called from Swift before starting a build).
 pub fn set_build_config(cfg: BuildConfig) {
-    *build_config_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(cfg);
+    *build_config_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(cfg);
 }
 
 /// Clear the typed build options (returns to `std::env` fallback; used in tests).
 pub fn clear_build_config() {
-    *build_config_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *build_config_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Current typed build options, if the host app registered them via FFI.
@@ -185,7 +189,9 @@ fn restore_boot_env_where(which: impl Fn(&str) -> bool) -> usize {
     let taken: Vec<(String, Option<String>)> = {
         let mut b = BEFORE_BOOT.lock().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<String> = b.keys().filter(|k| which(k)).cloned().collect();
-        keys.into_iter().filter_map(|k| b.remove_entry(&k)).collect()
+        keys.into_iter()
+            .filter_map(|k| b.remove_entry(&k))
+            .collect()
     };
     for (k, v) in &taken {
         match v {

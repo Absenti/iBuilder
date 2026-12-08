@@ -16,7 +16,10 @@ pub fn shader_members(data: &[u8], label: &str, zstd: &dyn Zstd) -> Res<Vec<(Str
     let where_str = format!("{label} VFS3");
     field_ok(data, 12, 4, &where_str)?;
     let nfolders = u32le(data, 12)? as usize;
-    let Some(files_at_hdr) = nfolders.checked_mul(28).and_then(|n| 16usize.checked_add(n)) else {
+    let Some(files_at_hdr) = nfolders
+        .checked_mul(28)
+        .and_then(|n| 16usize.checked_add(n))
+    else {
         red!("{where_str}: invalid table offsets");
     };
     field_ok(data, files_at_hdr, 4, &where_str)?;
@@ -33,7 +36,10 @@ pub fn shader_members(data: &[u8], label: &str, zstd: &dyn Zstd) -> Res<Vec<(Str
     let dicts_at = u64le(data, files_end + 8)? as usize;
     let names_at = u64le(data, files_end + 16)? as usize;
     let payload = (files_end + 24 + 15) & !15;
-    if !(payload <= chunks_at && chunks_at < dicts_at && dicts_at < names_at && names_at < data.len())
+    if !(payload <= chunks_at
+        && chunks_at < dicts_at
+        && dicts_at < names_at
+        && names_at < data.len())
     {
         red!("{where_str}: invalid table offsets");
     }
@@ -66,7 +72,11 @@ pub fn shader_members(data: &[u8], label: &str, zstd: &dyn Zstd) -> Res<Vec<(Str
 
     field_ok(data, chunks_at, 4, &where_str)?;
     let chunk_bytes = u32le(data, chunks_at)? as usize;
-    if chunks_at.checked_add(4).and_then(|x| x.checked_add(chunk_bytes)) != Some(dicts_at) {
+    if chunks_at
+        .checked_add(4)
+        .and_then(|x| x.checked_add(chunk_bytes))
+        != Some(dicts_at)
+    {
         red!("{where_str}: chunk table does not end at the dictionary table");
     }
     let mut chunks: HashMap<usize, (usize, usize)> = HashMap::new();
@@ -132,7 +142,12 @@ pub fn shader_members(data: &[u8], label: &str, zstd: &dyn Zstd) -> Res<Vec<(Str
         let Some(at0) = payload.checked_add(off) else {
             red!("{where_str}{name}: invalid shader asset range");
         };
-        if stored == 0 || stored > decoded || decoded > MAX_SHADER || at0 > chunks_at || stored > chunks_at - at0 {
+        if stored == 0
+            || stored > decoded
+            || decoded > MAX_SHADER
+            || at0 > chunks_at
+            || stored > chunks_at - at0
+        {
             red!("{where_str}{name}: invalid shader asset range");
         }
         if stored == decoded {
@@ -194,7 +209,10 @@ pub fn shader_members(data: &[u8], label: &str, zstd: &dyn Zstd) -> Res<Vec<(Str
         out.push((name, body));
     }
     if !names.is_empty() {
-        red!("{where_str}: missing records for {} shader assets", names.len());
+        red!(
+            "{where_str}: missing records for {} shader assets",
+            names.len()
+        );
     }
     Ok(out)
 }

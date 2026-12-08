@@ -8,11 +8,11 @@
 //! them, and the first LZHAM member a job reads ends the split ([`Failure::Unsupported`]), as an Oodle member does, instead of giving the game fewer shaders than it has.
 
 use crate::error::{Failure, Res, SplitError};
+use crate::red;
 use crate::scan::{FileRef, finish};
 use crate::scan_types::{Ctx, FileResult};
 use crate::source::Source;
 use crate::unity::Trees;
-use crate::red;
 use std::collections::HashSet;
 
 pub const HEADER_SIZE: u64 = 16;
@@ -173,8 +173,9 @@ pub fn read(src: &dyn Source, e: &Entry, label: &str) -> Res<Vec<u8>> {
     }
     if flags == FLAG_LZHAM {
         let _ = label;
-        let data = ibuilder_lzham::decompress(&raw, decoded as usize, 15, ibuilder_lzham::DEFAULT_FLAGS)
-            .map_err(|e| Failure::Red(format!("entry {idx}: {e}")))?;
+        let data =
+            ibuilder_lzham::decompress(&raw, decoded as usize, 15, ibuilder_lzham::DEFAULT_FLAGS)
+                .map_err(|e| Failure::Red(format!("entry {idx}: {e}")))?;
         if data.len() as u64 != decoded {
             return Err(Failure::Red(format!(
                 "entry {idx}: LZHAM decoded {:#x} bytes, expected {decoded:#x}",

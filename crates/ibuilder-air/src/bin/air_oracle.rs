@@ -39,7 +39,13 @@ fn main() -> ExitCode {
         let ci = inspect_metallib(&cs).unwrap();
         println!(
             "PASS {label} containers: VS={}B (VATT={} VATY={}) | PS={}B (CNST={}) | CS={}B (os={:#x})",
-            vi.total_bytes, vi.has_vatt, vi.has_vaty, pi.total_bytes, pi.has_cnst, ci.total_bytes, ci.os_byte
+            vi.total_bytes,
+            vi.has_vatt,
+            vi.has_vaty,
+            pi.total_bytes,
+            pi.has_cnst,
+            ci.total_bytes,
+            ci.os_byte
         );
     }
 

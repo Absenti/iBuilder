@@ -34,8 +34,7 @@ impl ShaderMemoryGate {
         mem: Arc<dyn MemSource>,
         log: Arc<dyn Log>,
         thermal: Option<Arc<ThermalGate>>,
-        #[allow(dead_code)]
-    clock: Arc<dyn Clock>,
+        #[allow(dead_code)] clock: Arc<dyn Clock>,
     ) -> ShaderMemoryGate {
         ShaderMemoryGate {
             mem,
@@ -109,8 +108,10 @@ impl ShaderMemoryGate {
                 }
                 if say.is_none() {
                     if self.clock.is_real() {
-                        let (_guard, _) =
-                            self.cv.wait_timeout(st, Duration::from_millis(250)).unwrap();
+                        let (_guard, _) = self
+                            .cv
+                            .wait_timeout(st, Duration::from_millis(250))
+                            .unwrap();
                     } else {
                         drop(st);
                         self.clock.sleep(0.25);

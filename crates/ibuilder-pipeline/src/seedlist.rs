@@ -24,9 +24,11 @@ pub fn seed_in(dir: &Path) -> PathBuf {
 
 /// The folder holds a seed list in either form.
 pub fn has_seed(dir: &Path) -> bool {
-    [SEED_GZ, SEED_TSV]
-        .iter()
-        .any(|n| fs::metadata(dir.join(n)).map(|m| m.is_file()).unwrap_or(false))
+    [SEED_GZ, SEED_TSV].iter().any(|n| {
+        fs::metadata(dir.join(n))
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+    })
 }
 
 fn is_gzip(head: &[u8]) -> bool {

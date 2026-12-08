@@ -36,7 +36,11 @@ pub fn fingerprint_short(fp: &str) -> String {
     if h.chars().count() < 20 {
         return fp.to_string();
     }
-    format!("{PREFIX}{}…{}", crate::text::head(h, 8), crate::text::tail(h, 8))
+    format!(
+        "{PREFIX}{}…{}",
+        crate::text::head(h, 8),
+        crate::text::tail(h, 8)
+    )
 }
 
 /// L'empreinte entière, par groupes de 8 hexadécimaux (pour la lire à voix haute ou la comparer à l'œil).

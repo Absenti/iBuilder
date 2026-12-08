@@ -680,7 +680,8 @@ impl PeerClient {
     }
 
     pub fn list_artifacts(&mut self) -> Result<(String, Vec<PeerArtifact>)> {
-        self.channel.send_encrypted(&mut self.stream, &[OP_LIST_REQ])?;
+        self.channel
+            .send_encrypted(&mut self.stream, &[OP_LIST_REQ])?;
         let resp = self.channel.recv_encrypted(&mut self.stream)?;
         decode_list_response(&resp)
     }
@@ -794,7 +795,8 @@ impl PeerClient {
 
 /// True when `chunk` more bytes after `got` would go past the listed `size`.
 fn exceeds_size_after(got: u64, chunk: usize, size: u64) -> bool {
-    got.checked_add(chunk as u64).is_none_or(|total| total > size)
+    got.checked_add(chunk as u64)
+        .is_none_or(|total| total > size)
 }
 
 #[cfg(test)]
@@ -829,7 +831,8 @@ mod tests {
             title_id: "0100CAFE00001000".into(),
             files,
         };
-        let err = encode_list_response(&src).expect_err("a list past MAX_FRAME_PAYLOAD must be refused");
+        let err =
+            encode_list_response(&src).expect_err("a list past MAX_FRAME_PAYLOAD must be refused");
         assert!(err.to_string().contains("file list too large"), "{err}");
     }
 }

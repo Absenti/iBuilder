@@ -2440,7 +2440,9 @@ pub fn archives(
                 if !ft.encrypted || LEGACY_FOOTER.contains(&ft.version) {
                     continue;
                 }
-                let Ok((back, _)) = magic_back(&src) else { continue };
+                let Ok((back, _)) = magic_back(&src) else {
+                    continue;
+                };
                 let size = src.len();
                 if size < back + 17 {
                     continue;
@@ -2518,14 +2520,14 @@ pub fn archives(
                     &oodle,
                     oodle_dec,
                 )
-                    .map_err(|e| match e {
-                        UeErr::Value(m) if m.ends_with("the container is encrypted and no key was given") => {
-                            SplitError::Red(format!(
-                                "{m} (no pak index with the same encryption GUID)"
-                            ))
-                        }
-                        e => ue(e),
-                    })?;
+                .map_err(|e| match e {
+                    UeErr::Value(m)
+                        if m.ends_with("the container is encrypted and no key was given") =>
+                    {
+                        SplitError::Red(format!("{m} (no pak index with the same encryption GUID)"))
+                    }
+                    e => ue(e),
+                })?;
                 by_name.insert(name, sh);
             }
         }

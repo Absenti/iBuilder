@@ -177,15 +177,12 @@ impl ThermalGate {
     }
 
     fn env_flag(&self, key: &str) -> bool {
-        self.env
-            .get()
-            .and_then(|e| e.get(key))
-            .is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "on" | "yes"
-                )
-            })
+        self.env.get().and_then(|e| e.get(key)).is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
     }
 
     /// Progressive worker cap when adaptive thermal throttling is enabled, or 1 in gentle mode:
@@ -323,10 +320,7 @@ mod tests {
 
     #[test]
     fn gentle_mode_caps_workers_paces_and_pauses_at_serious_heat() {
-        let dir = std::env::temp_dir().join(format!(
-            "ibuilder-gentle-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("ibuilder-gentle-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let thermal_path = dir.join("gameapp.thermal");
         fs::write(&thermal_path, "2 0\n").unwrap();
@@ -334,7 +328,11 @@ mod tests {
             t: AtomicU64::new(0.0f64.to_bits()),
             thermal_path: thermal_path.clone(),
         });
-        let gate_thermal = Arc::new(ThermalGate::new(&thermal_path, Arc::new(NullLog), clock.clone()));
+        let gate_thermal = Arc::new(ThermalGate::new(
+            &thermal_path,
+            Arc::new(NullLog),
+            clock.clone(),
+        ));
         gate_thermal.set_poll(0.0);
         gate_thermal.set_env(Arc::new(MapEnv::with(&[("IBUILDER_BUILD_GENTLE", "1")])));
 

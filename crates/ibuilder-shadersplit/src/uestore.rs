@@ -873,7 +873,25 @@ mod tests {
             b
         };
         assert!(Toc::parse("t.utoc", "t.utoc", &make(2, 0, 0, 0), None, &|_| None).is_err());
-        assert!(Toc::parse("t.utoc", "t.utoc", &make(u32::MAX, 4096, 0, 0), None, &|_| None).is_err());
-        assert!(Toc::parse("t.utoc", "t.utoc", &make(1, 4096, 1_000_000, 32), None, &|_| None).is_err());
+        assert!(
+            Toc::parse(
+                "t.utoc",
+                "t.utoc",
+                &make(u32::MAX, 4096, 0, 0),
+                None,
+                &|_| None
+            )
+            .is_err()
+        );
+        assert!(
+            Toc::parse(
+                "t.utoc",
+                "t.utoc",
+                &make(1, 4096, 1_000_000, 32),
+                None,
+                &|_| None
+            )
+            .is_err()
+        );
     }
 }

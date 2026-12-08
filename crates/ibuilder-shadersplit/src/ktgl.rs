@@ -31,9 +31,9 @@ pub fn ktgl_databin_shaders(src: &dyn Source, label: &str) -> Res<Vec<Shader>> {
     // Read the index section (from start..end); offsets inside are file-relative (`start` = 0x20).
     let idx = src.read(start, length as usize).map_err(ioerr)?;
     let idx_at = |file_off: usize, n: usize, wh: &str| -> Res<&[u8]> {
-        let rel = file_off.checked_sub(start as usize).ok_or_else(|| {
-            Failure::Red(format!("{wh}: invalid databin record offset"))
-        })?;
+        let rel = file_off
+            .checked_sub(start as usize)
+            .ok_or_else(|| Failure::Red(format!("{wh}: invalid databin record offset")))?;
         field_ok(&idx, rel, n, wh)?;
         Ok(&idx[rel..rel + n])
     };
@@ -96,7 +96,9 @@ pub fn ktgl_databin_shaders(src: &dyn Source, label: &str) -> Res<Vec<Shader>> {
         }
         let at = payload.checked_add(offset);
         let invalid_range = stored_size == 0
-            || at.and_then(|a| a.checked_add(stored_size)).is_none_or(|e| e > total_len);
+            || at
+                .and_then(|a| a.checked_add(stored_size))
+                .is_none_or(|e| e > total_len);
         if invalid_range {
             if field_offset != 0 {
                 // Compact external record pointing into a `rom:/...` name after an 0xff*8 sentinel.
@@ -133,7 +135,9 @@ pub fn ktgl_databin_shaders(src: &dyn Source, label: &str) -> Res<Vec<Shader>> {
             }
             src.read(at, stored_size as usize).map_err(ioerr)?
         } else {
-            let probe = src.read(at, (stored_size as usize).min(256)).map_err(ioerr)?;
+            let probe = src
+                .read(at, (stored_size as usize).min(256))
+                .map_err(ioerr)?;
             let head = match crate::inflate::run(&probe, crate::inflate::Wrap::Zlib, Some(8)) {
                 Ok(z) => z.out,
                 Err(_) => match crate::zlibx::decompress(&probe, Some(8)) {

@@ -33,7 +33,9 @@ impl Zstd for Ruzstd {
     }
 }
 
-fn cached_dict(raw: &[u8]) -> Result<std::sync::Arc<zstd::dict::DecoderDictionary<'static>>, String> {
+fn cached_dict(
+    raw: &[u8],
+) -> Result<std::sync::Arc<zstd::dict::DecoderDictionary<'static>>, String> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
     if raw.len() < 8 {
@@ -94,8 +96,10 @@ impl Ruzstd {
                 if slot.is_none() {
                     *slot = zstd::bulk::Decompressor::new().ok();
                 }
-                slot.as_mut()
-                    .map(|d| d.decompress(data, sz as usize).map_err(|e| format!("zstd: {e}")))
+                slot.as_mut().map(|d| {
+                    d.decompress(data, sz as usize)
+                        .map_err(|e| format!("zstd: {e}"))
+                })
             });
             if let Some(res) = fast {
                 return res;
@@ -127,11 +131,10 @@ impl Ruzstd {
                 rest = &rest[8 + n..];
             } else {
                 let mut dec = match &prep_dict {
-                    Some(d) => zstd::stream::read::Decoder::with_prepared_dictionary(
-                        &mut rest,
-                        d.as_ref(),
-                    )
-                    .map_err(|e| format!("zstd: {e}"))?,
+                    Some(d) => {
+                        zstd::stream::read::Decoder::with_prepared_dictionary(&mut rest, d.as_ref())
+                            .map_err(|e| format!("zstd: {e}"))?
+                    }
                     None => zstd::stream::read::Decoder::with_buffer(&mut rest)
                         .map_err(|e| format!("zstd: {e}"))?,
                 };

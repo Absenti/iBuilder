@@ -325,9 +325,7 @@ fn identity_without_a_certificate_fails_with_the_reason_and_leaves_nothing() {
         why.contains("aucun certificat dans le Keychain") && why.contains("Réglages › Certificat"),
         "{why}"
     );
-    assert!(
-        !f.out.exists() || std::fs::read_dir(&f.out).unwrap().count() == 0
-    );
+    assert!(!f.out.exists() || std::fs::read_dir(&f.out).unwrap().count() == 0);
     // identity asked, no signer given
     o.sign = None;
     assert_eq!(
@@ -424,9 +422,7 @@ fn cancel_persists_across_full_image_and_ipa_until_reset() {
     let rc_ipa = unsafe { ibuilder_export_ipa(&o, buf.as_mut_ptr(), 512) };
     assert_eq!(rc_ipa, -4);
     assert!(text(&buf).contains("annulé"), "{}", text(&buf));
-    assert!(
-        !f.out.exists() || std::fs::read_dir(&f.out).unwrap().count() == 0
-    );
+    assert!(!f.out.exists() || std::fs::read_dir(&f.out).unwrap().count() == 0);
 
     // Explicit session reset allows the next export to succeed.
     ibuilder_export_reset_cancel();
@@ -456,7 +452,10 @@ fn full_image_reports_progress_callback() {
     let keys_path = f.root.join("prod.keys");
     std::fs::write(&keys_path, hc_vfs::testgen::keys_text()).unwrap();
     let keys_c = cs(keys_path.to_str().unwrap());
-    assert_eq!(unsafe { ibuilder_ffi::direct::ibuilder_direct_set_keys(keys_c.as_ptr()) }, 0);
+    assert_eq!(
+        unsafe { ibuilder_ffi::direct::ibuilder_direct_set_keys(keys_c.as_ptr()) },
+        0
+    );
 
     // Write a real DMSRC002 descriptor under docs/extract/RomFS.img(.src).
     let img_desc = f.docs.join("extract/RomFS.img");
@@ -526,7 +525,11 @@ fn full_image_refuses_what_is_not_a_descriptor() {
 /// exported app would not know where to read the game), and the shared fixture only writes a placeholder.
 fn sparse_fixture(name: &str) -> Fixture {
     let f = fixture(name, "sparse");
-    std::fs::write(f.docs.join("extract/RomFS.img.src"), sidecar2("games/Grizzy.nsp")).unwrap();
+    std::fs::write(
+        f.docs.join("extract/RomFS.img.src"),
+        sidecar2("games/Grizzy.nsp"),
+    )
+    .unwrap();
     f
 }
 

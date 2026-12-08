@@ -105,19 +105,15 @@ fn parse_stages_log(text: &str) -> Vec<(String, String, String, usize)> {
                 }
             }
         } else if let Some(rest) = line.strip_prefix("air side fallbacks: ") {
-            if let (Some(a), Some(b)) = (rest.find('('), rest.rfind(')')) {
-                if a < b {
-                    for (r, n) in parse_list(&rest[a + 1..b]) {
-                        pending.push(("side".into(), r, n));
-                    }
+            if let (Some(a), Some(b)) = (rest.find('('), rest.rfind(')'))
+                && a < b
+            {
+                for (r, n) in parse_list(&rest[a + 1..b]) {
+                    pending.push(("side".into(), r, n));
                 }
             }
         } else if let Some(rest) = line.strip_prefix("stage 3 shaders: Documents/shaders/") {
-            let tid = rest
-                .split(|c: char| c == ' ' || c == '/')
-                .next()
-                .unwrap_or("?")
-                .to_string();
+            let tid = rest.split([' ', '/']).next().unwrap_or("?").to_string();
             for (k, r, n) in pending.drain(..) {
                 done.push((tid.clone(), k, r, n));
             }

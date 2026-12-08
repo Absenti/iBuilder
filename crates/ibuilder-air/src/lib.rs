@@ -792,7 +792,9 @@ pub fn translate_spirv_rc(
         return Err((-1, msg));
     }
     let words: Vec<u32> = spv_bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let entry_c = CString::new(opts.entry_name.as_str())
@@ -813,7 +815,10 @@ pub fn translate_spirv_rc(
         | (u32::from(opts.enable_zsnap) << 10)
         | (u32::from(opts.enable_atomic_fadd) << 11);
     let (layer_from_loc, layer_from_comp) = match opts.vs_layer_from {
-        Some((loc, comp)) => (i32::try_from(loc).map_err(|_| (-1, "vs_layer_from loc overflow".to_string()))?, u32::from(comp)),
+        Some((loc, comp)) => (
+            i32::try_from(loc).map_err(|_| (-1, "vs_layer_from loc overflow".to_string()))?,
+            u32::from(comp),
+        ),
         None => (-1, 0),
     };
     let expected_slots = opts
@@ -873,7 +878,9 @@ fn spv_bytes_to_words(spv_bytes: &[u8]) -> Result<Vec<u32>, String> {
         return Err(format!("invalid SPIR-V byte length ({})", spv_bytes.len()));
     }
     Ok(spv_bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect())
 }
@@ -1326,7 +1333,10 @@ pub fn oracle_run_compute_words(
     if rc == 0 {
         Ok(out)
     } else {
-        Err(format!("run_compute_words rc={rc}: {}", cstr_lossy(&mut err)))
+        Err(format!(
+            "run_compute_words rc={rc}: {}",
+            cstr_lossy(&mut err)
+        ))
     }
 }
 
@@ -1353,7 +1363,11 @@ pub struct OracleTexture<'a> {
 /// Runs a translated compute `.metallib` whose `main0` reads `tex` at `[[texture(0)]]` and writes words to
 /// `[[buffer(0)]]` (zero-filled before the run), as one 64-thread group; returns `out_words` words of it.
 #[cfg(target_os = "macos")]
-pub fn oracle_run_compute_texture(metallib: &[u8], tex: &OracleTexture<'_>, out_words: usize) -> Result<Vec<u32>, String> {
+pub fn oracle_run_compute_texture(
+    metallib: &[u8],
+    tex: &OracleTexture<'_>,
+    out_words: usize,
+) -> Result<Vec<u32>, String> {
     let slices = match tex.tex_type {
         5 => 6,
         3 | 7 => tex.depth_or_layers.max(0) as usize,
@@ -1361,7 +1375,10 @@ pub fn oracle_run_compute_texture(metallib: &[u8], tex: &OracleTexture<'_>, out_
     };
     let need = tex.width.max(0) as usize * tex.height.max(0) as usize * slices * tex.texel_bytes;
     if tex.texels.len() < need {
-        return Err(format!("run_compute_texture: {} texel bytes, the texture needs {need}", tex.texels.len()));
+        return Err(format!(
+            "run_compute_texture: {} texel bytes, the texture needs {need}",
+            tex.texels.len()
+        ));
     }
     let mut out = vec![0u32; out_words];
     let mut err = [0 as std::ffi::c_char; 1024];
@@ -1387,7 +1404,10 @@ pub fn oracle_run_compute_texture(metallib: &[u8], tex: &OracleTexture<'_>, out_
     if rc == 0 {
         Ok(out)
     } else {
-        Err(format!("run_compute_texture rc={rc}: {}", cstr_lossy(&mut err)))
+        Err(format!(
+            "run_compute_texture rc={rc}: {}",
+            cstr_lossy(&mut err)
+        ))
     }
 }
 
@@ -1513,7 +1533,11 @@ pub struct OracleTessBuf {
 #[derive(Debug, Clone, Copy)]
 pub enum OracleTessRun {
     /// `groups` threadgroups of `threads` threads, `tg_mem` bytes of threadgroup memory at index 0
-    Kernel { groups: u32, threads: u32, tg_mem: u32 },
+    Kernel {
+        groups: u32,
+        threads: u32,
+        tg_mem: u32,
+    },
     /// `vertices` vertices of one instance, rasterization off
     Vertex { vertices: u32 },
 }
@@ -1551,7 +1575,11 @@ pub fn oracle_run_tess(
         })
         .collect();
     let (vertex, count, threads, tg_mem) = match run {
-        OracleTessRun::Kernel { groups, threads, tg_mem } => (0, groups, threads, tg_mem),
+        OracleTessRun::Kernel {
+            groups,
+            threads,
+            tg_mem,
+        } => (0, groups, threads, tg_mem),
         OracleTessRun::Vertex { vertices } => (1, vertices, 1, 0),
     };
     let mut err = [0 as std::ffi::c_char; 1024];
@@ -1640,8 +1668,10 @@ mod tests {
         while !b.len().is_multiple_of(4) {
             b.push(0);
         }
-        b.chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect()
     }
 
@@ -2317,7 +2347,12 @@ mod tests {
         w.extend(spv_ins(248, &[4]));
         w.extend(spv_ins(253, &[]));
         w.extend(spv_ins(56, &[]));
-        expect_translate_err(&spv_to_bytes(&w), &TranslateOptions::default(), 2, "unsupported");
+        expect_translate_err(
+            &spv_to_bytes(&w),
+            &TranslateOptions::default(),
+            2,
+            "unsupported",
+        );
     }
 
     /// Declarations shared by the shape matrices below (ids 12..39 of [`tiny_compute_module`], Float16 + Int16).
@@ -2359,34 +2394,146 @@ mod tests {
     fn result_type_mismatches_are_malformed() {
         let opts = TranslateOptions::default();
         let bad: &[(&str, Vec<u32>, &str)] = &[
-            ("Dot f16 -> f32", spv_ins(148, &[13, 41, 36, 36]), "OpDot Result type"),
-            ("Dot v2f32 -> i32", spv_ins(148, &[12, 41, 34, 34]), "OpDot Result type"),
-            ("ShiftLeftLogical i32 -> i16", spv_ins(196, &[14, 41, 30, 30]), "shift Result type"),
-            ("ShiftRightArithmetic v2i32 -> i32", spv_ins(195, &[12, 41, 32, 32]), "shift Result type"),
-            ("ShiftRightLogical i16 >> i32 -> i32", spv_ins(194, &[12, 41, 33, 30]), "shift Result type"),
-            ("IAdd i32 -> i16", spv_ins(128, &[14, 41, 30, 30]), "binary opcode 128 Result type"),
-            ("IAdd i32 + i16", spv_ins(128, &[12, 41, 30, 33]), "operand types differ"),
-            ("FMul f32 -> f16", spv_ins(133, &[20, 41, 31, 31]), "binary opcode 133 Result type"),
-            ("SNegate i32 -> i16", spv_ins(126, &[14, 41, 30]), "OpSNegate Result type"),
-            ("FNegate f32 -> f16", spv_ins(127, &[20, 41, 31]), "OpFNegate Result type"),
-            ("Not i32 -> i16", spv_ins(200, &[14, 41, 30]), "OpNot Result type"),
-            ("IsNan f32 -> i32", spv_ins(156, &[12, 41, 31]), "OpIsNan Result type"),
-            ("IsInf v2f32 -> bool", spv_ins(157, &[17, 41, 34]), "OpIsInf Result type"),
-            ("SignBitSet f32 -> v2bool", spv_ins(160, &[18, 41, 31]), "OpSignBitSet Result type"),
-            ("IEqual i32 -> i32", spv_ins(170, &[12, 41, 30, 30]), "comparison opcode 170 Result type"),
-            ("IEqual i32 vs i16", spv_ins(170, &[17, 41, 30, 33]), "operand types differ"),
-            ("FOrdLessThan v2f32 -> bool", spv_ins(184, &[17, 41, 34, 34]), "comparison opcode 184 Result type"),
-            ("Any v2bool -> v2bool", spv_ins(154, &[18, 41, 38]), "OpAny Result type"),
-            ("UMulExtended u32 -> {i16, i16}", spv_ins(151, &[22, 41, 39, 39]), "OpUMulExtended Result type"),
-            ("SMulExtended i32 -> i32", spv_ins(152, &[12, 41, 30, 30]), "OpSMulExtended Result type"),
-            ("IAddCarry u32 -> {i16, i16}", spv_ins(149, &[22, 41, 39, 39]), "OpIAddCarry Result type"),
-            ("BitReverse i32 -> i16", spv_ins(204, &[14, 41, 30]), "OpBitReverse Result type"),
-            ("BitFieldUExtract i32 -> i16", spv_ins(203, &[14, 41, 30, 30, 30]), "OpBitFieldUExtract Result type"),
-            ("BitFieldSExtract i16 -> i32", spv_ins(202, &[12, 41, 33, 30, 30]), "OpBitFieldSExtract Result type"),
-            ("BitFieldInsert Insert i16 into i32", spv_ins(201, &[12, 41, 30, 33, 30, 30]), "Insert type must match"),
-            ("Select i32 -> i16", spv_ins(169, &[14, 41, 37, 30, 30]), "OpSelect Result type"),
-            ("Select i32 / i16 objects", spv_ins(169, &[12, 41, 37, 30, 33]), "object types differ"),
-            ("Select v2bool condition, scalar objects", spv_ins(169, &[12, 41, 38, 30, 30]), "Condition"),
+            (
+                "Dot f16 -> f32",
+                spv_ins(148, &[13, 41, 36, 36]),
+                "OpDot Result type",
+            ),
+            (
+                "Dot v2f32 -> i32",
+                spv_ins(148, &[12, 41, 34, 34]),
+                "OpDot Result type",
+            ),
+            (
+                "ShiftLeftLogical i32 -> i16",
+                spv_ins(196, &[14, 41, 30, 30]),
+                "shift Result type",
+            ),
+            (
+                "ShiftRightArithmetic v2i32 -> i32",
+                spv_ins(195, &[12, 41, 32, 32]),
+                "shift Result type",
+            ),
+            (
+                "ShiftRightLogical i16 >> i32 -> i32",
+                spv_ins(194, &[12, 41, 33, 30]),
+                "shift Result type",
+            ),
+            (
+                "IAdd i32 -> i16",
+                spv_ins(128, &[14, 41, 30, 30]),
+                "binary opcode 128 Result type",
+            ),
+            (
+                "IAdd i32 + i16",
+                spv_ins(128, &[12, 41, 30, 33]),
+                "operand types differ",
+            ),
+            (
+                "FMul f32 -> f16",
+                spv_ins(133, &[20, 41, 31, 31]),
+                "binary opcode 133 Result type",
+            ),
+            (
+                "SNegate i32 -> i16",
+                spv_ins(126, &[14, 41, 30]),
+                "OpSNegate Result type",
+            ),
+            (
+                "FNegate f32 -> f16",
+                spv_ins(127, &[20, 41, 31]),
+                "OpFNegate Result type",
+            ),
+            (
+                "Not i32 -> i16",
+                spv_ins(200, &[14, 41, 30]),
+                "OpNot Result type",
+            ),
+            (
+                "IsNan f32 -> i32",
+                spv_ins(156, &[12, 41, 31]),
+                "OpIsNan Result type",
+            ),
+            (
+                "IsInf v2f32 -> bool",
+                spv_ins(157, &[17, 41, 34]),
+                "OpIsInf Result type",
+            ),
+            (
+                "SignBitSet f32 -> v2bool",
+                spv_ins(160, &[18, 41, 31]),
+                "OpSignBitSet Result type",
+            ),
+            (
+                "IEqual i32 -> i32",
+                spv_ins(170, &[12, 41, 30, 30]),
+                "comparison opcode 170 Result type",
+            ),
+            (
+                "IEqual i32 vs i16",
+                spv_ins(170, &[17, 41, 30, 33]),
+                "operand types differ",
+            ),
+            (
+                "FOrdLessThan v2f32 -> bool",
+                spv_ins(184, &[17, 41, 34, 34]),
+                "comparison opcode 184 Result type",
+            ),
+            (
+                "Any v2bool -> v2bool",
+                spv_ins(154, &[18, 41, 38]),
+                "OpAny Result type",
+            ),
+            (
+                "UMulExtended u32 -> {i16, i16}",
+                spv_ins(151, &[22, 41, 39, 39]),
+                "OpUMulExtended Result type",
+            ),
+            (
+                "SMulExtended i32 -> i32",
+                spv_ins(152, &[12, 41, 30, 30]),
+                "OpSMulExtended Result type",
+            ),
+            (
+                "IAddCarry u32 -> {i16, i16}",
+                spv_ins(149, &[22, 41, 39, 39]),
+                "OpIAddCarry Result type",
+            ),
+            (
+                "BitReverse i32 -> i16",
+                spv_ins(204, &[14, 41, 30]),
+                "OpBitReverse Result type",
+            ),
+            (
+                "BitFieldUExtract i32 -> i16",
+                spv_ins(203, &[14, 41, 30, 30, 30]),
+                "OpBitFieldUExtract Result type",
+            ),
+            (
+                "BitFieldSExtract i16 -> i32",
+                spv_ins(202, &[12, 41, 33, 30, 30]),
+                "OpBitFieldSExtract Result type",
+            ),
+            (
+                "BitFieldInsert Insert i16 into i32",
+                spv_ins(201, &[12, 41, 30, 33, 30, 30]),
+                "Insert type must match",
+            ),
+            (
+                "Select i32 -> i16",
+                spv_ins(169, &[14, 41, 37, 30, 30]),
+                "OpSelect Result type",
+            ),
+            (
+                "Select i32 / i16 objects",
+                spv_ins(169, &[12, 41, 37, 30, 33]),
+                "object types differ",
+            ),
+            (
+                "Select v2bool condition, scalar objects",
+                spv_ins(169, &[12, 41, 38, 30, 30]),
+                "Condition",
+            ),
         ];
         for (what, ins, msg) in bad {
             let spv = shape_matrix_module(std::slice::from_ref(ins));
@@ -2398,26 +2545,54 @@ mod tests {
                 Ok(_) => panic!("{what}: translated"),
                 Err((rc, err)) => {
                     assert_eq!(rc, 3, "{what}: {err}");
-                    assert!(err.contains(msg), "{what}: {err:?} does not contain {msg:?}");
+                    assert!(
+                        err.contains(msg),
+                        "{what}: {err:?} does not contain {msg:?}"
+                    );
                 }
             }
         }
         let good: &[(&str, Vec<u32>)] = &[
             ("Dot f16 -> f16", spv_ins(148, &[20, 41, 36, 36])),
-            ("ShiftLeftLogical i16 << i32 -> i16", spv_ins(196, &[14, 41, 33, 30])),
-            ("ShiftRightLogical i32 >> i16 -> i32", spv_ins(194, &[12, 41, 30, 33])),
-            ("IAdd u32 + u32 -> i32 (signedness may differ)", spv_ins(128, &[12, 41, 39, 39])),
+            (
+                "ShiftLeftLogical i16 << i32 -> i16",
+                spv_ins(196, &[14, 41, 33, 30]),
+            ),
+            (
+                "ShiftRightLogical i32 >> i16 -> i32",
+                spv_ins(194, &[12, 41, 30, 33]),
+            ),
+            (
+                "IAdd u32 + u32 -> i32 (signedness may differ)",
+                spv_ins(128, &[12, 41, 39, 39]),
+            ),
             ("IsInf v2f32 -> v2bool", spv_ins(157, &[18, 41, 34])),
             ("IEqual i32 -> bool", spv_ins(170, &[17, 41, 30, 30])),
-            ("FOrdLessThan v2f32 -> v2bool", spv_ins(184, &[18, 41, 34, 34])),
+            (
+                "FOrdLessThan v2f32 -> v2bool",
+                spv_ins(184, &[18, 41, 34, 34]),
+            ),
             ("Any v2bool -> bool", spv_ins(154, &[17, 41, 38])),
-            ("UMulExtended u32 -> {u32, u32}", spv_ins(151, &[24, 41, 39, 39])),
-            ("SMulExtended i32 -> {i32, i32}", spv_ins(152, &[16, 41, 30, 30])),
-            ("BitFieldSExtract i16 -> i16", spv_ins(202, &[14, 41, 33, 30, 30])),
-            ("Select v2bool condition, v2i32 objects", spv_ins(169, &[15, 41, 38, 32, 32])),
+            (
+                "UMulExtended u32 -> {u32, u32}",
+                spv_ins(151, &[24, 41, 39, 39]),
+            ),
+            (
+                "SMulExtended i32 -> {i32, i32}",
+                spv_ins(152, &[16, 41, 30, 30]),
+            ),
+            (
+                "BitFieldSExtract i16 -> i16",
+                spv_ins(202, &[14, 41, 33, 30, 30]),
+            ),
+            (
+                "Select v2bool condition, v2i32 objects",
+                spv_ins(169, &[15, 41, 38, 32, 32]),
+            ),
         ];
         for (what, ins) in good {
-            translate_spirv(&shape_matrix_module(std::slice::from_ref(ins)), &opts).unwrap_or_else(|e| panic!("{what}: {e}"));
+            translate_spirv(&shape_matrix_module(std::slice::from_ref(ins)), &opts)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
         }
     }
 
@@ -2427,9 +2602,18 @@ mod tests {
     fn undefined_operand_ids_are_malformed_for_every_op() {
         const U: u32 = 59; // within the id bound, never defined
         let cases: &[(&str, Vec<u32>)] = &[
-            ("BitFieldInsert Base", spv_ins(201, &[12, 41, U, 30, 30, 30])),
-            ("BitFieldInsert Count", spv_ins(201, &[12, 41, 30, 30, 30, U])),
-            ("BitFieldSExtract Offset", spv_ins(202, &[12, 41, 30, U, 30])),
+            (
+                "BitFieldInsert Base",
+                spv_ins(201, &[12, 41, U, 30, 30, 30]),
+            ),
+            (
+                "BitFieldInsert Count",
+                spv_ins(201, &[12, 41, 30, 30, 30, U]),
+            ),
+            (
+                "BitFieldSExtract Offset",
+                spv_ins(202, &[12, 41, 30, U, 30]),
+            ),
             ("BitFieldUExtract Base", spv_ins(203, &[12, 41, U, 30, 30])),
             ("BitReverse", spv_ins(204, &[12, 41, U])),
             ("BitCount", spv_ins(205, &[12, 41, U])),
@@ -2465,14 +2649,14 @@ mod tests {
     #[test]
     fn derivative_opcodes_lower_to_their_own_intrinsic() {
         let cases: [(u16, &str); 9] = [
-            (207, "air.dfdx."), // OpDPdx
-            (208, "air.dfdy."), // OpDPdy
+            (207, "air.dfdx."),   // OpDPdx
+            (208, "air.dfdy."),   // OpDPdy
             (209, "air.fwidth."), // OpFwidth
-            (210, "air.dfdx."), // OpDPdxFine
-            (211, "air.dfdy."), // OpDPdyFine
+            (210, "air.dfdx."),   // OpDPdxFine
+            (211, "air.dfdy."),   // OpDPdyFine
             (212, "air.fwidth."), // OpFwidthFine
-            (213, "air.dfdx."), // OpDPdxCoarse
-            (214, "air.dfdy."), // OpDPdyCoarse
+            (213, "air.dfdx."),   // OpDPdxCoarse
+            (214, "air.dfdy."),   // OpDPdyCoarse
             (215, "air.fwidth."), // OpFwidthCoarse
         ];
         let families = ["air.dfdx.", "air.dfdy.", "air.fwidth."];
@@ -2504,7 +2688,11 @@ mod tests {
                 .unwrap_or_else(|e| panic!("opcode {op}: {e}"));
             for fam in families {
                 let has = lib.windows(fam.len()).any(|s| s == fam.as_bytes());
-                assert_eq!(has, fam == want, "opcode {op}: {fam} present = {has}, expected only {want}");
+                assert_eq!(
+                    has,
+                    fam == want,
+                    "opcode {op}: {fam} present = {has}, expected only {want}"
+                );
             }
             #[cfg(target_os = "macos")]
             oracle_verify_pso(&lib, "main0", None).unwrap_or_else(|e| panic!("opcode {op}: {e}"));
@@ -2519,7 +2707,12 @@ mod tests {
         // compute_kernel_spv: GLCompute %2 "main" %5 (gid Input variable); %12 is the u32 type.
         let base = compute_kernel_spv(&[], &[], &[], 44);
         let with_entry_point = |ep: Vec<u32>| -> Vec<u8> {
-            let words: Vec<u32> = base.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+            let words: Vec<u32> = base
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
             let mut out = words[..5].to_vec();
             let mut i = 5;
             while i < words.len() {
@@ -2534,29 +2727,65 @@ mod tests {
             spv_to_bytes(&out)
         };
         let opts = TranslateOptions::default();
-        assert!(translate_spirv(&with_entry_point(spv_entry_point(5, 2, "main", &[5])), &opts).is_ok());
+        assert!(
+            translate_spirv(
+                &with_entry_point(spv_entry_point(5, 2, "main", &[5])),
+                &opts
+            )
+            .is_ok()
+        );
 
         let main = spv_str_words("main"); // "main" + NUL word
         let ins = |ops: Vec<u32>| spv_ins(15, &ops);
         let cases: [(&str, Vec<u32>, &str); 6] = [
-            ("interface id before the name", ins([vec![5, 2, 5], main.clone()].concat()), "interface id"),
-            ("name without NUL", ins(vec![5, 2, main[0]]), "NUL-terminated"),
-            ("non-zero bytes after the NUL", ins(vec![5, 2, main[0], 0x0000_4100]), "NUL-terminated"),
-            ("interface id 0", ins([vec![5, 2], main.clone(), vec![0]].concat()), "interface id 0 out of range"),
-            ("interface id is a type", ins([vec![5, 2], main.clone(), vec![12]].concat()), "not a module-scope OpVariable"),
-            ("function id out of range", ins([vec![5, 999], main.clone(), vec![5]].concat()), "function id out of range"),
+            (
+                "interface id before the name",
+                ins([vec![5, 2, 5], main.clone()].concat()),
+                "interface id",
+            ),
+            (
+                "name without NUL",
+                ins(vec![5, 2, main[0]]),
+                "NUL-terminated",
+            ),
+            (
+                "non-zero bytes after the NUL",
+                ins(vec![5, 2, main[0], 0x0000_4100]),
+                "NUL-terminated",
+            ),
+            (
+                "interface id 0",
+                ins([vec![5, 2], main.clone(), vec![0]].concat()),
+                "interface id 0 out of range",
+            ),
+            (
+                "interface id is a type",
+                ins([vec![5, 2], main.clone(), vec![12]].concat()),
+                "not a module-scope OpVariable",
+            ),
+            (
+                "function id out of range",
+                ins([vec![5, 999], main.clone(), vec![5]].concat()),
+                "function id out of range",
+            ),
         ];
         for (what, ep, msg) in cases {
             let spv = with_entry_point(ep);
             // Deliberately invalid SPIR-V: the unchecked entry point is used, and spirv-val must agree it is malformed.
             if let Some(verdict) = spirv_val(&spv) {
-                assert!(verdict.is_err(), "{what}: spirv-val accepts the malformed module");
+                assert!(
+                    verdict.is_err(),
+                    "{what}: spirv-val accepts the malformed module"
+                );
             }
             match super::translate_spirv_rc(&spv, &opts) {
                 Ok(_) => panic!("{what}: translated"),
                 Err((rc, err)) => {
                     assert_eq!(rc, 3, "{what}: {err}");
-                    assert!(err.contains(msg), "{what}: {err:?} does not contain {msg:?}");
+                    assert!(
+                        err.contains(msg),
+                        "{what}: {err:?} does not contain {msg:?}"
+                    );
                 }
             }
         }
@@ -3607,14 +3836,22 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
             spv_to_bytes(&w)
         };
         let has = |lib: &[u8], s: &str| lib.windows(s.len()).any(|x| x == s.as_bytes());
-        let opts = TranslateOptions { binding_mode: BindingMode::Direct, ..Default::default() };
+        let opts = TranslateOptions {
+            binding_mode: BindingMode::Direct,
+            ..Default::default()
+        };
         let lib = translate_spirv(&build(Some(16), Some(17)), &opts).unwrap(); // Centroid, Sample
         assert!(has(&lib, "air.centroid") && has(&lib, "air.sample") && has(&lib, "air.center"));
         let plain = translate_spirv(&build(None, None), &opts).unwrap();
         assert!(!has(&plain, "air.centroid") && !has(&plain, "air.sample"));
         #[cfg(target_os = "macos")]
         {
-            let mac = TranslateOptions { platform: TargetPlatform::MacOS, min_major: 14, min_minor: 0, ..opts.clone() };
+            let mac = TranslateOptions {
+                platform: TargetPlatform::MacOS,
+                min_major: 14,
+                min_minor: 0,
+                ..opts.clone()
+            };
             let lib = translate_spirv(&build(Some(16), Some(17)), &mac).unwrap();
             oracle_verify_pso(&lib, "main0", None).unwrap();
         }
@@ -3626,20 +3863,26 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
     /// types (one Metal function constant index has one type).
     #[test]
     fn shapes_metal_refuses_are_refused_with_status_2() {
-        let opts = TranslateOptions { binding_mode: BindingMode::Direct, ..Default::default() };
+        let opts = TranslateOptions {
+            binding_mode: BindingMode::Direct,
+            ..Default::default()
+        };
         // shared bool flag = true;
         let wg_bool = tiny_compute_module(
             &[],
             &[
-                spv_ins(20, &[12]),         // bool
-                spv_ins(32, &[13, 4, 12]),  // ptr Workgroup bool
-                spv_ins(41, &[12, 15]),     // true
-                spv_ins(59, &[13, 14, 4]),  // var Workgroup
+                spv_ins(20, &[12]),        // bool
+                spv_ins(32, &[13, 4, 12]), // ptr Workgroup bool
+                spv_ins(41, &[12, 15]),    // true
+                spv_ins(59, &[13, 14, 4]), // var Workgroup
             ],
             &[spv_ins(62, &[14, 15])],
         );
         let (rc, msg) = translate_spirv_rc(&wg_bool, &opts).unwrap_err();
-        assert_eq!((rc, msg.as_str()), (2, "bool in threadgroup memory not supported"));
+        assert_eq!(
+            (rc, msg.as_str()),
+            (2, "bool in threadgroup memory not supported")
+        );
         // OpDecorate %16 SpecId 0 (bool) and %17 SpecId 0 (uint)
         let spec_clash = {
             let mut w = vec![0x0723_0203u32, 0x0001_0000, 0, 30, 0];
@@ -3662,7 +3905,10 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
             spv_to_bytes(&w)
         };
         let (rc, msg) = translate_spirv_rc(&spec_clash, &opts).unwrap_err();
-        assert_eq!((rc, msg.as_str()), (2, "spec constants share SpecId 0 with different types"));
+        assert_eq!(
+            (rc, msg.as_str()),
+            (2, "spec constants share SpecId 0 with different types")
+        );
     }
 
     /// Debug and non-semantic SPIR-V instructions (`OpString`, `OpSource`, `OpModuleProcessed`, `OpLine`, `OpNoLine`, and
@@ -3674,10 +3920,14 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         let str_words = |s: &str| -> Vec<u32> {
             let mut b = s.as_bytes().to_vec();
             b.push(0);
-            while b.len() % 4 != 0 {
+            while !b.len().is_multiple_of(4) {
                 b.push(0);
             }
-            b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect()
         };
         w.extend(spv_ins(17, &[1])); // OpCapability Shader
         // OpExtension "SPV_KHR_non_semantic_info"
@@ -3713,8 +3963,12 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         w.extend(spv_ins(253, &[])); // OpReturn
         w.extend(spv_ins(56, &[])); // OpFunctionEnd
         let spv = spv_to_bytes(&w);
-        let opts = TranslateOptions { binding_mode: BindingMode::Direct, ..Default::default() };
-        let lib = translate_spirv(&spv, &opts).expect("debug/non-semantic instructions must be ignored");
+        let opts = TranslateOptions {
+            binding_mode: BindingMode::Direct,
+            ..Default::default()
+        };
+        let lib =
+            translate_spirv(&spv, &opts).expect("debug/non-semantic instructions must be ignored");
         #[cfg(target_os = "macos")]
         oracle_verify_pso(&lib, "main0", None).expect("PSO must accept translated module");
     }
@@ -3768,7 +4022,10 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         w.extend(spv_ins(253, &[])); // OpReturn
         w.extend(spv_ins(56, &[])); // OpFunctionEnd
         let spv = spv_to_bytes(&w);
-        let opts = TranslateOptions { binding_mode: BindingMode::Direct, ..Default::default() };
+        let opts = TranslateOptions {
+            binding_mode: BindingMode::Direct,
+            ..Default::default()
+        };
         let lib = translate_spirv(&spv, &opts).expect("function-body OpUndef must translate");
         #[cfg(target_os = "macos")]
         oracle_verify_pso(&lib, "main0", None).expect("PSO must accept function-body OpUndef");
@@ -3781,8 +4038,14 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
     /// - UBO/SSBO descriptor arrays in ArgumentBuffer mode (leaving texture/sampler descriptor arrays intact).
     #[test]
     fn unsupported_stage_io_xfb_and_buffer_arrays_are_refused_with_status_2() {
-        let direct = TranslateOptions { binding_mode: BindingMode::Direct, ..Default::default() };
-        let argbuf = TranslateOptions { binding_mode: BindingMode::ArgumentBuffer, ..Default::default() };
+        let direct = TranslateOptions {
+            binding_mode: BindingMode::Direct,
+            ..Default::default()
+        };
+        let argbuf = TranslateOptions {
+            binding_mode: BindingMode::ArgumentBuffer,
+            ..Default::default()
+        };
 
         // 3a (i): vertex shader with matrix-typed attribute input
         let vs_mat_in = {
@@ -3810,7 +4073,10 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
             spv_to_bytes(&w)
         };
         let (rc, msg) = translate_spirv_rc(&vs_mat_in, &direct).unwrap_err();
-        assert_eq!((rc, msg.as_str()), (2, "matrix-typed stage input not supported"));
+        assert_eq!(
+            (rc, msg.as_str()),
+            (2, "matrix-typed stage input not supported")
+        );
 
         // 3a (ii): fragment shader with array-typed non-builtin stage_in
         let fs_arr_in = {
@@ -3841,7 +4107,10 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
             spv_to_bytes(&w)
         };
         let (rc, msg) = translate_spirv_rc(&fs_arr_in, &direct).unwrap_err();
-        assert_eq!((rc, msg.as_str()), (2, "array-typed stage input not supported"));
+        assert_eq!(
+            (rc, msg.as_str()),
+            (2, "array-typed stage input not supported")
+        );
 
         // 3b: two stage inputs on the same Location via Component packing
         let vs_dup_in_loc = {
@@ -3873,7 +4142,13 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
             spv_to_bytes(&w)
         };
         let (rc, msg) = translate_spirv_rc(&vs_dup_in_loc, &direct).unwrap_err();
-        assert_eq!((rc, msg.as_str()), (2, "duplicate stage input location (Component packing not supported)"));
+        assert_eq!(
+            (rc, msg.as_str()),
+            (
+                2,
+                "duplicate stage input location (Component packing not supported)"
+            )
+        );
 
         // 3b (ii): two stage outputs on the same Location via Component packing
         let fs_dup_out_loc = {
@@ -3901,7 +4176,13 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
             spv_to_bytes(&w)
         };
         let (rc, msg) = translate_spirv_rc(&fs_dup_out_loc, &direct).unwrap_err();
-        assert_eq!((rc, msg.as_str()), (2, "duplicate stage output location (Component packing not supported)"));
+        assert_eq!(
+            (rc, msg.as_str()),
+            (
+                2,
+                "duplicate stage output location (Component packing not supported)"
+            )
+        );
 
         // 3c (i): OpExecutionMode Xfb
         let vs_xfb = {
@@ -3930,7 +4211,10 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
             spv_to_bytes(&w)
         };
         let (rc, msg) = translate_spirv_rc(&vs_xfb, &direct).unwrap_err();
-        assert_eq!((rc, msg.as_str()), (2, "OpExecutionMode Xfb (TransformFeedback) not supported"));
+        assert_eq!(
+            (rc, msg.as_str()),
+            (2, "OpExecutionMode Xfb (TransformFeedback) not supported")
+        );
 
         // 3c (ii): vertex shader with no BuiltIn Position output
         let vs_no_pos = {
@@ -3954,7 +4238,13 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
             spv_to_bytes(&w)
         };
         let (rc, msg) = translate_spirv_rc(&vs_no_pos, &direct).unwrap_err();
-        assert_eq!((rc, msg.as_str()), (2, "vertex shader without BuiltIn Position output not supported"));
+        assert_eq!(
+            (rc, msg.as_str()),
+            (
+                2,
+                "vertex shader without BuiltIn Position output not supported"
+            )
+        );
 
         // 3d: UBO descriptor array in ArgumentBuffer mode (OpTypeArray of Block struct in Uniform)
         let cs_ubo_arr = {
@@ -3986,7 +4276,13 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
             spv_to_bytes(&w)
         };
         let (rc, msg) = translate_spirv_rc(&cs_ubo_arr, &argbuf).unwrap_err();
-        assert_eq!((rc, msg.as_str()), (2, "UBO/SSBO descriptor arrays not supported in ArgumentBuffer mode"));
+        assert_eq!(
+            (rc, msg.as_str()),
+            (
+                2,
+                "UBO/SSBO descriptor arrays not supported in ArgumentBuffer mode"
+            )
+        );
     }
 
     /// `OpSpecConstantComposite` whose elements include `OpSpecConstant` (e.g. `WorkgroupSize = uvec3(spec_x, 1, 1)` or
@@ -4055,8 +4351,12 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         w.extend(spv_ins(253, &[]));
         w.extend(spv_ins(56, &[]));
         let spv = spv_to_bytes(&w);
-        let opts = TranslateOptions { binding_mode: BindingMode::Direct, ..Default::default() };
-        let lib = translate_spirv(&spv, &opts).expect("OpSpecConstantComposite with spec elements must translate");
+        let opts = TranslateOptions {
+            binding_mode: BindingMode::Direct,
+            ..Default::default()
+        };
+        let lib = translate_spirv(&spv, &opts)
+            .expect("OpSpecConstantComposite with spec elements must translate");
         #[cfg(target_os = "macos")]
         oracle_verify_pso(&lib, "main0", None).expect("PSO must accept OpSpecConstantComposite");
     }
@@ -4130,14 +4430,24 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         w.extend(spv_ins(253, &[]));
         w.extend(spv_ins(56, &[]));
         let spv = spv_to_bytes(&w);
-        let opts = TranslateOptions { binding_mode: BindingMode::Direct, ..Default::default() };
+        let opts = TranslateOptions {
+            binding_mode: BindingMode::Direct,
+            ..Default::default()
+        };
         let lib = translate_spirv(&spv, &opts).expect("OpTranspose must translate");
         #[cfg(target_os = "macos")]
         {
             oracle_verify_pso(&lib, "main0", None).expect("PSO must accept OpTranspose");
-            let inp: Vec<u32> = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0].iter().map(|v| v.to_bits()).collect();
-            let got = oracle_run_compute_words(Some(&lib), None, MslMathMode::Default, &inp, 6, 64).expect("GPU run failed");
-            let expected: Vec<u32> = [1.0f32, 4.0, 2.0, 5.0, 3.0, 6.0].iter().map(|v| v.to_bits()).collect();
+            let inp: Vec<u32> = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let got = oracle_run_compute_words(Some(&lib), None, MslMathMode::Default, &inp, 6, 64)
+                .expect("GPU run failed");
+            let expected: Vec<u32> = [1.0f32, 4.0, 2.0, 5.0, 3.0, 6.0]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
             assert_eq!(got, expected);
         }
     }
@@ -4236,21 +4546,30 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         w.extend(spv_ins(253, &[]));
         w.extend(spv_ins(56, &[]));
         let spv = spv_to_bytes(&w);
-        let opts = TranslateOptions { binding_mode: BindingMode::Direct, ..Default::default() };
+        let opts = TranslateOptions {
+            binding_mode: BindingMode::Direct,
+            ..Default::default()
+        };
         let lib = translate_spirv(&spv, &opts).expect("MatrixStride + RowMajor must translate");
         #[cfg(target_os = "macos")]
         {
-            oracle_verify_pso(&lib, "main0", None).expect("PSO must accept MatrixStride + RowMajor");
+            oracle_verify_pso(&lib, "main0", None)
+                .expect("PSO must accept MatrixStride + RowMajor");
             let raw_floats: [f32; 20] = [
                 10.0, 20.0, -99.0, -99.0, // mat2x2 col0 + pad
                 30.0, 40.0, -99.0, -99.0, // mat2x2 col1 + pad
-                1.0,  4.0,  -99.0, -99.0, // row-major mat2x3 row0 + pad
-                2.0,  5.0,  -99.0, -99.0, // row-major mat2x3 row1 + pad
-                3.0,  6.0,  -99.0, -99.0, // row-major mat2x3 row2 + pad
+                1.0, 4.0, -99.0, -99.0, // row-major mat2x3 row0 + pad
+                2.0, 5.0, -99.0, -99.0, // row-major mat2x3 row1 + pad
+                3.0, 6.0, -99.0, -99.0, // row-major mat2x3 row2 + pad
             ];
             let inp: Vec<u32> = raw_floats.iter().map(|v| v.to_bits()).collect();
-            let got = oracle_run_compute_words(Some(&lib), None, MslMathMode::Default, &inp, 10, 64).expect("GPU run failed");
-            let expected: Vec<u32> = [10.0f32, 20.0, 30.0, 40.0, 1.0, 2.0, 3.0, 4.0, 6.0, 5.0].iter().map(|v| v.to_bits()).collect();
+            let got =
+                oracle_run_compute_words(Some(&lib), None, MslMathMode::Default, &inp, 10, 64)
+                    .expect("GPU run failed");
+            let expected: Vec<u32> = [10.0f32, 20.0, 30.0, 40.0, 1.0, 2.0, 3.0, 4.0, 6.0, 5.0]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
             assert_eq!(got, expected);
         }
     }
@@ -4268,16 +4587,27 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         }
         let _reset = Reset;
         let spv = tiny_compute_module(&[], &[], &[]);
-        let opts = TranslateOptions { binding_mode: BindingMode::Direct, ..Default::default() };
+        let opts = TranslateOptions {
+            binding_mode: BindingMode::Direct,
+            ..Default::default()
+        };
         // 1 µs: spent before the first pass starts, whatever the machine
         set_thread_translate_budget(Some(std::time::Duration::from_nanos(1)));
         let (rc, msg) = translate_spirv_rc(&spv, &opts).unwrap_err();
         assert_eq!((rc, msg.as_str()), (2, "translation budget exceeded"));
-        let other = std::thread::spawn(move || super::translate_spirv(&tiny_compute_module(&[], &[], &[]), &TranslateOptions {
-            binding_mode: BindingMode::Direct,
-            ..Default::default()
-        }));
-        assert!(other.join().unwrap().is_ok(), "another thread keeps the default budget");
+        let other = std::thread::spawn(move || {
+            super::translate_spirv(
+                &tiny_compute_module(&[], &[], &[]),
+                &TranslateOptions {
+                    binding_mode: BindingMode::Direct,
+                    ..Default::default()
+                },
+            )
+        });
+        assert!(
+            other.join().unwrap().is_ok(),
+            "another thread keeps the default budget"
+        );
         set_thread_translate_budget(None);
         assert!(translate_spirv(&spv, &opts).is_ok(), "no budget");
         reset_thread_translate_budget();
@@ -4337,28 +4667,46 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
             spv_to_bytes(&w)
         };
         let has = |lib: &[u8], s: &str| lib.windows(s.len()).any(|x| x == s.as_bytes());
-        let opts = TranslateOptions { binding_mode: BindingMode::Direct, ..Default::default() };
+        let opts = TranslateOptions {
+            binding_mode: BindingMode::Direct,
+            ..Default::default()
+        };
         for with_sid in [false, true] {
-            let lib = translate_spirv(&build(with_sid), &opts).unwrap_or_else(|e| panic!("with_sid={with_sid}: {e}"));
-            assert!(has(&lib, "air.get_sample_position.v2f32") && has(&lib, "air.sample_id"), "with_sid={with_sid}");
+            let lib = translate_spirv(&build(with_sid), &opts)
+                .unwrap_or_else(|e| panic!("with_sid={with_sid}: {e}"));
+            assert!(
+                has(&lib, "air.get_sample_position.v2f32") && has(&lib, "air.sample_id"),
+                "with_sid={with_sid}"
+            );
             #[cfg(target_os = "macos")]
             {
-                let mac = TranslateOptions { platform: TargetPlatform::MacOS, min_major: 14, min_minor: 0, ..opts.clone() };
+                let mac = TranslateOptions {
+                    platform: TargetPlatform::MacOS,
+                    min_major: 14,
+                    min_minor: 0,
+                    ..opts.clone()
+                };
                 let lib = translate_spirv(&build(with_sid), &mac).unwrap();
-                oracle_verify_pso(&lib, "main0", None).unwrap_or_else(|e| panic!("with_sid={with_sid}: {e}"));
+                oracle_verify_pso(&lib, "main0", None)
+                    .unwrap_or_else(|e| panic!("with_sid={with_sid}: {e}"));
             }
         }
     }
 
     // Shapes the public SPIR-V corpora (LunarG SPIRV-Database: naga, ANGLE) showed the translator got wrong. Each fixture is
     // `tests/fixtures/layout/<name>.spvasm` assembled with `spirv-as --target-env vulkan1.1`.
-    const LAYOUT_PADDED_STRUCT_CS: &[u8] = include_bytes!("../tests/fixtures/layout/padded_struct_cs.spv");
-    const LAYOUT_IMAGE_PARAM_CS: &[u8] = include_bytes!("../tests/fixtures/layout/image_param_cs.spv");
+    const LAYOUT_PADDED_STRUCT_CS: &[u8] =
+        include_bytes!("../tests/fixtures/layout/padded_struct_cs.spv");
+    const LAYOUT_IMAGE_PARAM_CS: &[u8] =
+        include_bytes!("../tests/fixtures/layout/image_param_cs.spv");
     const LAYOUT_PC_DIRECT_FS: &[u8] = include_bytes!("../tests/fixtures/layout/pc_direct_fs.spv");
     const LAYOUT_DUAL_SRC_FS: &[u8] = include_bytes!("../tests/fixtures/layout/dual_src_fs.spv");
-    const LAYOUT_COPY_OBJECT_CS: &[u8] = include_bytes!("../tests/fixtures/layout/copy_object_cs.spv");
-    const LAYOUT_SAMPLED_IMAGE_PARAM_CS: &[u8] = include_bytes!("../tests/fixtures/layout/sampled_image_param_cs.spv");
-    const LAYOUT_ARRAY_LENGTH_CS: &[u8] = include_bytes!("../tests/fixtures/layout/array_length_cs.spv");
+    const LAYOUT_COPY_OBJECT_CS: &[u8] =
+        include_bytes!("../tests/fixtures/layout/copy_object_cs.spv");
+    const LAYOUT_SAMPLED_IMAGE_PARAM_CS: &[u8] =
+        include_bytes!("../tests/fixtures/layout/sampled_image_param_cs.spv");
+    const LAYOUT_ARRAY_LENGTH_CS: &[u8] =
+        include_bytes!("../tests/fixtures/layout/array_length_cs.spv");
 
     fn mac_direct_opts() -> TranslateOptions {
         TranslateOptions {
@@ -4380,7 +4728,9 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         #[cfg(target_os = "macos")]
         {
             let input: Vec<u32> = (0..64u32).map(|t| 1000 * t + 3).collect();
-            let out = oracle_run_compute_words(Some(&lib), None, MslMathMode::Relaxed, &input, 256, 64).unwrap();
+            let out =
+                oracle_run_compute_words(Some(&lib), None, MslMathMode::Relaxed, &input, 256, 64)
+                    .unwrap();
             for (t, &x) in input.iter().enumerate() {
                 let want = [x + 10 * (x + 1) + 100 * (x + 3), x + 1, 865, 8];
                 assert_eq!(out[4 * t..4 * t + 4], want, "thread {t}");
@@ -4396,7 +4746,9 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         #[cfg(target_os = "macos")]
         {
             let input: Vec<u32> = (0..64u32).map(|t| 1000 * t + 3).collect();
-            let out = oracle_run_compute_words(Some(&lib), None, MslMathMode::Relaxed, &input, 256, 64).unwrap();
+            let out =
+                oracle_run_compute_words(Some(&lib), None, MslMathMode::Relaxed, &input, 256, 64)
+                    .unwrap();
             for (t, &x) in input.iter().enumerate() {
                 let want = [x + 1, x + 3, x + 1, x];
                 assert_eq!(out[4 * t..4 * t + 4], want, "thread {t}");
@@ -4413,7 +4765,9 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         #[cfg(target_os = "macos")]
         {
             let (w, h) = (4u32, 2u32);
-            let texels: Vec<u8> = (0..w * h).flat_map(|i| (0x1000 + i).to_le_bytes()).collect();
+            let texels: Vec<u8> = (0..w * h)
+                .flat_map(|i| (0x1000 + i).to_le_bytes())
+                .collect();
             let tex = OracleTexture {
                 tex_type: 2,      // MTLTextureType2D
                 pixel_format: 53, // MTLPixelFormatR32Uint
@@ -4427,7 +4781,11 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
             let out = oracle_run_compute_texture(&lib, &tex, 256).unwrap();
             for t in 0..64u32 {
                 let want = [w, h, 0x1000 + t % w, 7];
-                assert_eq!(out[(4 * t) as usize..(4 * t + 4) as usize], want, "thread {t}");
+                assert_eq!(
+                    out[(4 * t) as usize..(4 * t + 4) as usize],
+                    want,
+                    "thread {t}"
+                );
             }
         }
     }
@@ -4440,7 +4798,9 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         #[cfg(target_os = "macos")]
         {
             let (w, h) = (4u32, 2u32);
-            let texels: Vec<u8> = (0..w * h).flat_map(|i| (0x2000 + i).to_le_bytes()).collect();
+            let texels: Vec<u8> = (0..w * h)
+                .flat_map(|i| (0x2000 + i).to_le_bytes())
+                .collect();
             let tex = OracleTexture {
                 tex_type: 2,      // MTLTextureType2D
                 pixel_format: 53, // MTLPixelFormatR32Uint
@@ -4454,7 +4814,11 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
             let out = oracle_run_compute_texture(&lib, &tex, 256).unwrap();
             for t in 0..64u32 {
                 let want = [w, h, 0x2000 + t % w, 0x2000 + t % w];
-                assert_eq!(out[(4 * t) as usize..(4 * t + 4) as usize], want, "thread {t}");
+                assert_eq!(
+                    out[(4 * t) as usize..(4 * t + 4) as usize],
+                    want,
+                    "thread {t}"
+                );
             }
         }
     }
@@ -4466,23 +4830,55 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
     #[test]
     fn array_length_is_refused_without_an_engine_size_table() {
         for mode in [BindingMode::ArgumentBuffer, BindingMode::Direct] {
-            let opts = TranslateOptions { binding_mode: mode, ..mac_direct_opts() };
-            expect_translate_err(LAYOUT_ARRAY_LENGTH_CS, &opts, 2, "OpArrayLength not supported");
+            let opts = TranslateOptions {
+                binding_mode: mode,
+                ..mac_direct_opts()
+            };
+            expect_translate_err(
+                LAYOUT_ARRAY_LENGTH_CS,
+                &opts,
+                2,
+                "OpArrayLength not supported",
+            );
         }
         // The same module with `n = in.hdr` in place of the opcode translates: the refusal is OpArrayLength's, not the
         // runtime array's or the buffer layout's.
-        let mut words: Vec<u32> =
-            LAYOUT_ARRAY_LENGTH_CS.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-        let at = words.iter().position(|&w| w == 0x0005_0044).expect("OpArrayLength");
+        let mut words: Vec<u32> = LAYOUT_ARRAY_LENGTH_CS
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let at = words
+            .iter()
+            .position(|&w| w == 0x0005_0044)
+            .expect("OpArrayLength");
         let (rt, rid, base) = (words[at + 1], words[at + 2], words[at + 3]);
         // `%pout = OpAccessChain %ptr_sbuint %out %uint_0 %t` lends its pointer type and constant 0
-        let ac = words.iter().position(|&w| w == 0x0006_0041).expect("OpAccessChain");
+        let ac = words
+            .iter()
+            .position(|&w| w == 0x0006_0041)
+            .expect("OpAccessChain");
         let (ptr_ty, uint_0) = (words[ac + 1], words[ac + 4]);
         let hdr = words[3]; // a fresh id: the bound
         words[3] += 1;
         // OpArrayLength %uint %n %in 1 -> %hdr = OpAccessChain %ptr_sbuint %in %uint_0 ; %n = OpLoad %uint %hdr
-        words.splice(at..at + 5, [0x0005_0041, ptr_ty, hdr, base, uint_0, 0x0004_003d, rt, rid, hdr]);
-        let lib = translate_spirv(&spv_to_bytes(&words), &mac_direct_opts()).expect("the module without OpArrayLength");
+        words.splice(
+            at..at + 5,
+            [
+                0x0005_0041,
+                ptr_ty,
+                hdr,
+                base,
+                uint_0,
+                0x0004_003d,
+                rt,
+                rid,
+                hdr,
+            ],
+        );
+        let lib = translate_spirv(&spv_to_bytes(&words), &mac_direct_opts())
+            .expect("the module without OpArrayLength");
         #[cfg(target_os = "macos")]
         oracle_verify_pso(&lib, "main0", None).unwrap();
         let _ = lib;
@@ -4508,8 +4904,12 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         oracle_verify_pso(&lib, "main0", None).unwrap();
         let _ = lib;
         // OpDecorate %c1 Index 1 -> Index 2
-        let mut words: Vec<u32> =
-            LAYOUT_DUAL_SRC_FS.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let mut words: Vec<u32> = LAYOUT_DUAL_SRC_FS
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
         let at = words
             .windows(4)
             .position(|w| w[0] == 0x0004_0047 && w[2] == 32 && w[3] == 1)
@@ -4550,12 +4950,20 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         w.extend(spv_ins(253, &[])); // ret
         w.extend(spv_ins(56, &[])); // fn end
         let spv = spv_to_bytes(&w);
-        let opts = TranslateOptions { binding_mode: BindingMode::Direct, ..Default::default() };
+        let opts = TranslateOptions {
+            binding_mode: BindingMode::Direct,
+            ..Default::default()
+        };
         let lib = translate_spirv(&spv, &opts).unwrap();
         assert!(lib.windows(15).any(|x| x == b"air.base_vertex"));
         #[cfg(target_os = "macos")]
         {
-            let mac = TranslateOptions { platform: TargetPlatform::MacOS, min_major: 14, min_minor: 0, ..opts.clone() };
+            let mac = TranslateOptions {
+                platform: TargetPlatform::MacOS,
+                min_major: 14,
+                min_minor: 0,
+                ..opts.clone()
+            };
             let lib = translate_spirv(&spv, &mac).unwrap();
             oracle_verify_pso(&lib, "main0", None).unwrap();
         }
@@ -4784,7 +5192,9 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         let mut ins = String::from("    float4 o [[user(locn0)]];\n");
         ins.push_str(extra_in);
         for k in 0..n {
-            ins.push_str(&format!("    float gl_ClipDistance_{k} [[user(clip{k})]];\n"));
+            ins.push_str(&format!(
+                "    float gl_ClipDistance_{k} [[user(clip{k})]];\n"
+            ));
         }
         format!(
             "#include <metal_stdlib>\nusing namespace metal;\nstruct main0_out {{ float4 c [[color(0)]]; }};\n\
@@ -4803,7 +5213,11 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
     ) -> Result<Vec<u8>, (i32, String)> {
         let ps_c = CString::new(ps_msl).unwrap();
         let (lib, entry_c, msl_c) = match vs {
-            Ok((lib, entry)) => (Some(lib), CString::new(entry).unwrap(), CString::new("").unwrap()),
+            Ok((lib, entry)) => (
+                Some(lib),
+                CString::new(entry).unwrap(),
+                CString::new("").unwrap(),
+            ),
             Err(msl) => (None, CString::new("").unwrap(), CString::new(msl).unwrap()),
         };
         let mut px = vec![0u8; (size * size * 4) as usize];
@@ -4824,7 +5238,11 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
                 err.len(),
             )
         };
-        if rc == 0 { Ok(px) } else { Err((rc, cstr_lossy(&mut err))) }
+        if rc == 0 {
+            Ok(px)
+        } else {
+            Err((rc, cstr_lossy(&mut err)))
+        }
     }
 
     #[test]
@@ -4837,7 +5255,9 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
                 for written in [&all[..], &[0][..], &[n - 1][..]] {
                     let spv = clip_distance_vs_module(n, in_block, written);
                     for (gs, discard) in [(false, false), (true, false), (false, true)] {
-                        let what = format!("n={n} in_block={in_block} written={written:?} gs={gs} discard={discard}");
+                        let what = format!(
+                            "n={n} in_block={in_block} written={written:?} gs={gs} discard={discard}"
+                        );
                         let lib = translate_spirv(
                             &spv,
                             &TranslateOptions {
@@ -4854,7 +5274,11 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
                         .unwrap_or_else(|e| panic!("{what}: {e}"));
                         let s = inspect_metallib(&lib).unwrap_or_else(|e| panic!("{what}: {e}"));
                         // main0, main0_z, and main0_gs / main0_discard when asked for
-                        assert_eq!(s.function_count, 2 + u32::from(gs) + u32::from(discard), "{what}");
+                        assert_eq!(
+                            s.function_count,
+                            2 + u32::from(gs) + u32::from(discard),
+                            "{what}"
+                        );
                     }
                 }
             }
@@ -4866,14 +5290,27 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         // 9 clip distances: more than Metal's `[[clip_distance]] [N]` allows (8, Maxwell's count too). Refused, so
         // the shader stays on its MSL, rather than producing a library Metal rejects at pipeline creation
         let base = clip_distance_vs_module(2, false, &[0]);
-        let words: Vec<u32> = base.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let words: Vec<u32> = base
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
         // float[2] -> float[9]: patch the `OpConstant %u32 %15 2` literal
         let mut nine = words.clone();
-        let at = nine.windows(4).position(|x| x == [(4 << 16) | 43, 14, 15, 2]).unwrap();
+        let at = nine
+            .windows(4)
+            .position(|x| x == [(4 << 16) | 43, 14, 15, 2])
+            .unwrap();
         nine[at + 3] = 9;
         let err = translate_spirv(
             &spv_to_bytes(&nine),
-            &TranslateOptions { platform: TargetPlatform::MacOS, min_major: 14, min_minor: 0, ..Default::default() },
+            &TranslateOptions {
+                platform: TargetPlatform::MacOS,
+                min_major: 14,
+                min_minor: 0,
+                ..Default::default()
+            },
         )
         .unwrap_err();
         assert!(err.contains("unsupported ClipDistance type"), "{err}");
@@ -4884,7 +5321,11 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
     fn vs_clip_distance_links_with_msl_pixel_shader_reading_clip_varyings() {
         // An AIR vertex function must link with the MSL path's pixel shader, which reads gl_ClipDistance as the
         // `user(clipK)` varyings SPIRV-Cross adds next to `[[clip_distance]] [N]`
-        let tri = [[-1.0f32, -1.0, 0.0, 1.0], [3.0, -1.0, 0.0, 1.0], [-1.0, 3.0, 0.0, 1.0]];
+        let tri = [
+            [-1.0f32, -1.0, 0.0, 1.0],
+            [3.0, -1.0, 0.0, 1.0],
+            [-1.0, 3.0, 0.0, 1.0],
+        ];
         for n in 1..=8u32 {
             let all: Vec<u32> = (0..n).collect();
             for in_block in [true, false] {
@@ -4899,7 +5340,9 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
                     },
                 )
                 .unwrap();
-                let sum: String = (0..n).map(|k| format!(" + in.gl_ClipDistance_{k}")).collect();
+                let sum: String = (0..n)
+                    .map(|k| format!(" + in.gl_ClipDistance_{k}"))
+                    .collect();
                 let ps = clip_distance_ps_msl(n, "", &format!("out.c = in.o * (0.0{sum});"));
                 for entry in ["main0", "main0_z"] {
                     oracle_verify_pso(&lib, entry, None).unwrap();
@@ -4912,12 +5355,19 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         // check above is a real one
         let lib = translate_spirv(
             &clip_distance_vs_module(2, true, &[0, 1]),
-            &TranslateOptions { platform: TargetPlatform::MacOS, min_major: 14, min_minor: 0, ..Default::default() },
+            &TranslateOptions {
+                platform: TargetPlatform::MacOS,
+                min_major: 14,
+                min_minor: 0,
+                ..Default::default()
+            },
         )
         .unwrap();
         let ps3 = clip_distance_ps_msl(3, "", "out.c = float4(in.gl_ClipDistance_2);");
         let e = render_pixels(Ok((&lib, "main0")), &ps3, &tri, 8).unwrap_err();
-        assert_eq!(e.0, 3, "{e:?}");
+        // 3 = the pipeline does not link (Apple GPUs). The virtual GPU of the CI's macOS runners links it and fails when it
+        // runs (4): the mismatch is still refused.
+        assert!(matches!(e.0, 3 | 4), "{e:?}");
     }
 
     #[cfg(target_os = "macos")]
@@ -4964,7 +5414,8 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
             .unwrap();
             for entry in ["main0", "main0_z"] {
                 let what = format!("in_block={in_block} {entry}");
-                let got = render_pixels(Ok((&lib, entry)), &ps, &quad, SIZE).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                let got = render_pixels(Ok((&lib, entry)), &ps, &quad, SIZE)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
                 for y in 0..SIZE {
                     for x in 0..SIZE {
                         let i = ((y * SIZE + x) * 4) as usize;
@@ -4975,7 +5426,10 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
                         } else {
                             let g = (ndc_x * 255.0).round() as i32;
                             assert!(
-                                p[0] == 255 && (p[1] as i32 - g).abs() <= 1 && (127..=128).contains(&p[2]) && p[3] == 255,
+                                p[0] == 255
+                                    && (p[1] as i32 - g).abs() <= 1
+                                    && (127..=128).contains(&p[2])
+                                    && p[3] == 255,
                                 "{what}: ({x}, {y}) = {p:?}, want [255, {g}, 128, 255]"
                             );
                         }
@@ -5015,7 +5469,14 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
         let mut err = [0 as std::ffi::c_char; 512];
         // SAFETY: all pointers are valid for the call
         let rc = unsafe {
-            ibuilder_air_oracle_verify_gs(lib.as_ptr(), lib.len(), entry_c.as_ptr(), expected.as_ptr(), err.as_mut_ptr(), err.len())
+            ibuilder_air_oracle_verify_gs(
+                lib.as_ptr(),
+                lib.len(),
+                entry_c.as_ptr(),
+                expected.as_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
         };
         assert_eq!(rc, 0, "verify_gs failed: {}", cstr_lossy(&mut err));
     }
@@ -5870,7 +6331,12 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
     fn a_sampled_texture_buffer_takes_no_sampler_slot_like_the_msl() {
         const BUF_SPV: &[u8] = include_bytes!("../tests/fixtures/argbuf_buffer/buffer.spv");
         const BUF_MSL: &str = include_str!("../tests/fixtures/argbuf_buffer/buffer.metal");
-        let slots = [("cp_t_cb3_10", 0), ("cp_t_cb3_14", 1), ("cp_t_cb3_14Smplr", 2), ("cp_i0", 3)];
+        let slots = [
+            ("cp_t_cb3_10", 0),
+            ("cp_t_cb3_14", 1),
+            ("cp_t_cb3_14Smplr", 2),
+            ("cp_i0", 3),
+        ];
         let opts = |platform| TranslateOptions {
             expected_argbuf0_slots: Some(4),
             ..order_opts(platform, &slots)
@@ -5905,7 +6371,12 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
     fn an_array_of_sampled_texture_buffers_takes_no_sampler_slots_like_the_msl() {
         const ARR_SPV: &[u8] = include_bytes!("../tests/fixtures/argbuf_buffer/buffer_array.spv");
         const ARR_MSL: &str = include_str!("../tests/fixtures/argbuf_buffer/buffer_array.metal");
-        let slots = [("cp_t_cb3_10", 0), ("cp_t_cb3_14", 2), ("cp_t_cb3_14Smplr", 3), ("cp_i0", 4)];
+        let slots = [
+            ("cp_t_cb3_10", 0),
+            ("cp_t_cb3_14", 2),
+            ("cp_t_cb3_14Smplr", 3),
+            ("cp_i0", 4),
+        ];
         let opts = |platform| TranslateOptions {
             expected_argbuf0_slots: Some(5),
             ..order_opts(platform, &slots)
@@ -5992,7 +6463,9 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         let mut slots = Vec::new();
         let mut end = 0;
         for line in body.lines() {
-            let Some((decl, rest)) = line.trim().split_once(" [[id(") else { continue };
+            let Some((decl, rest)) = line.trim().split_once(" [[id(") else {
+                continue;
+            };
             let aid: u32 = rest.split(')').next().unwrap().parse().unwrap();
             let (ty, name) = decl.rsplit_once(' ').unwrap();
             let n = ty
@@ -6001,7 +6474,11 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                 .and_then(|t| t.rsplit_once(", "))
                 .map_or(0, |(_, n)| n.parse().unwrap());
             end = end.max(aid + n.max(1));
-            slots.push(ArgSlot { name: name.to_string(), arg_id: aid, n });
+            slots.push(ArgSlot {
+                name: name.to_string(),
+                arg_id: aid,
+                n,
+            });
         }
         (slots, end)
     }
@@ -6028,13 +6505,22 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
     fn c2_texture_arrays_translate_to_the_msl_layout() {
         let (lm3, lm3_slots) = msl_argbuf0_layout(C2A_LM3_MSL);
         assert_eq!(
-            lm3.iter().map(|s| (s.name.as_str(), s.arg_id, s.n)).collect::<Vec<_>>(),
-            vec![("fp_c2", 0, 0), ("fp_c3", 1, 0), ("fp_t2das_cb2_0", 2, 301), ("fp_t2das_cb2_0Smplr", 303, 301)]
+            lm3.iter()
+                .map(|s| (s.name.as_str(), s.arg_id, s.n))
+                .collect::<Vec<_>>(),
+            vec![
+                ("fp_c2", 0, 0),
+                ("fp_c3", 1, 0),
+                ("fp_t2das_cb2_0", 2, 301),
+                ("fp_t2das_cb2_0Smplr", 303, 301)
+            ]
         );
         assert_eq!(lm3_slots, 604);
         let (fc, fc_slots) = msl_argbuf0_layout(C2A_FC_MSL);
         assert_eq!(
-            fc.iter().map(|s| (s.name.as_str(), s.arg_id, s.n)).collect::<Vec<_>>(),
+            fc.iter()
+                .map(|s| (s.name.as_str(), s.arg_id, s.n))
+                .collect::<Vec<_>>(),
             vec![
                 ("fp_c2", 0, 0),
                 ("fp_t2d_cb196610_10570000", 1, 301),
@@ -6049,12 +6535,16 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         ] {
             spirv_val_if_available(what, spv);
             for platform in [TargetPlatform::IOS, TargetPlatform::MacOS] {
-                translate_spirv(spv, &c2a_opts(platform, msl)).unwrap_or_else(|e| panic!("{what}: {e}"));
+                translate_spirv(spv, &c2a_opts(platform, msl))
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
             }
             // a sampler array one slot off its texture array, or a wrong element count, is refused (the MSL is kept)
             let mut o = c2a_opts(TargetPlatform::IOS, msl);
             let layout = o.argbuf0_layout.as_mut().unwrap();
-            let smp = layout.iter().position(|s| s.name.ends_with("Smplr")).unwrap();
+            let smp = layout
+                .iter()
+                .position(|s| s.name.ends_with("Smplr"))
+                .unwrap();
             layout[smp].arg_id += 1;
             o.expected_argbuf0_slots = o.expected_argbuf0_slots.map(|n| n + 1);
             let e = translate_spirv(spv, &o).unwrap_err();
@@ -6062,7 +6552,10 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             let mut o = c2a_opts(TargetPlatform::IOS, msl);
             o.argbuf0_layout.as_mut().unwrap()[smp].n = 32;
             let e = translate_spirv(spv, &o).unwrap_err();
-            assert!(e.contains("argbuf0") && e.contains("elements"), "{what}: {e}");
+            assert!(
+                e.contains("argbuf0") && e.contains("elements"),
+                "{what}: {e}"
+            );
             // Direct binding has no array of textures (and the MSL path never binds one directly: its 301 samplers
             // exceed Metal's 16 sampler slots): refused, not mistranslated
             let direct = TranslateOptions {
@@ -6072,10 +6565,16 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                 ..c2a_opts(TargetPlatform::IOS, msl)
             };
             let e = translate_spirv(spv, &direct).unwrap_err();
-            assert!(e.contains("descriptor arrays require ArgumentBuffer binding mode"), "{what}: {e}");
+            assert!(
+                e.contains("descriptor arrays require ArgumentBuffer binding mode"),
+                "{what}: {e}"
+            );
         }
         // the pixel shaders' side library (`_bx`: alpha test, logic op, typed main0_u) keeps the same layout
-        for (what, spv, msl) in [("lm3_ps", C2A_LM3_SPV, C2A_LM3_MSL), ("fc_ps", C2A_FC_SPV, C2A_FC_MSL)] {
+        for (what, spv, msl) in [
+            ("lm3_ps", C2A_LM3_SPV, C2A_LM3_MSL),
+            ("fc_ps", C2A_FC_SPV, C2A_FC_MSL),
+        ] {
             let o = c2a_opts(TargetPlatform::IOS, msl);
             translate_ps_bx(
                 spv,
@@ -6095,7 +6594,10 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
     #[cfg(target_os = "macos")]
     #[test]
     fn c2_texture_arrays_pass_metal_pso() {
-        for (what, spv, msl) in [("lm3_ps", C2A_LM3_SPV, C2A_LM3_MSL), ("fc_ps", C2A_FC_SPV, C2A_FC_MSL)] {
+        for (what, spv, msl) in [
+            ("lm3_ps", C2A_LM3_SPV, C2A_LM3_MSL),
+            ("fc_ps", C2A_FC_SPV, C2A_FC_MSL),
+        ] {
             let o = c2a_opts(TargetPlatform::MacOS, msl);
             let bytes = o.expected_argbuf0_slots.unwrap() * 8;
             let lib = translate_spirv(spv, &o).unwrap();
@@ -6116,7 +6618,8 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             )
             .unwrap();
             for entry in ["main0_a", "main0_l", "main0_u"] {
-                oracle_verify_pso(&bx, entry, Some(bytes)).unwrap_or_else(|e| panic!("{what} {entry}: {e}"));
+                oracle_verify_pso(&bx, entry, Some(bytes))
+                    .unwrap_or_else(|e| panic!("{what} {entry}: {e}"));
             }
         }
         // the compute shader of the GPU oracle: the encoder's length is the MSL's slot count
@@ -6129,10 +6632,15 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
     #[cfg(target_os = "macos")]
     #[test]
     fn c2_texture_array_ids_match_the_msl_on_the_gpu() {
-        let lib = translate_spirv(C2A_CS_SPV, &c2a_opts(TargetPlatform::MacOS, C2A_CS_MSL)).unwrap();
+        let lib =
+            translate_spirv(C2A_CS_SPV, &c2a_opts(TargetPlatform::MacOS, C2A_CS_MSL)).unwrap();
         let air = argbuf0_ids(Some(&lib), None);
         let msl = argbuf0_ids(None, Some(C2A_CS_MSL));
-        let want = |v: &[(&str, u32)]| v.iter().map(|(n, i)| (n.to_string(), *i)).collect::<Vec<_>>();
+        let want = |v: &[(&str, u32)]| {
+            v.iter()
+                .map(|(n, i)| (n.to_string(), *i))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
             msl,
             want(&[
@@ -6148,7 +6656,10 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                 ("cp_t2das_cb2_0[]", 301),
             ])
         );
-        assert_eq!(air, msl, "AIR argument buffer ids / array lengths differ from the MSL's");
+        assert_eq!(
+            air, msl,
+            "AIR argument buffer ids / array lengths differ from the MSL's"
+        );
     }
 
     /// The GPU oracle: 301 distinct textures in each array (an RGBA32Float 2D array and a Depth32Float 2D array, two
@@ -6185,7 +6696,11 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             let (k, l) = (elem(t / 2), (t / 2) & 1);
             let off = (k as i32) * 8 - 0x80;
             let d = depth(k, l);
-            let r = if t % 2 == 0 { d } else { f32::from_bits(d.to_bits() + 1) };
+            let r = if t % 2 == 0 {
+                d
+            } else {
+                f32::from_bits(d.to_bits() + 1)
+            };
             for w in [off as u32, (l as f32).to_bits(), r.to_bits(), 0] {
                 ubo.extend_from_slice(&w.to_le_bytes());
             }
@@ -6240,11 +6755,18 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             assert_eq!(rc, 0, "oracle: {}", cstr_lossy(&mut err));
             out
         };
-        let lib = translate_spirv(C2A_CS_SPV, &c2a_opts(TargetPlatform::MacOS, C2A_CS_MSL)).unwrap();
+        let lib =
+            translate_spirv(C2A_CS_SPV, &c2a_opts(TargetPlatform::MacOS, C2A_CS_MSL)).unwrap();
         let air = run(Some(&lib), None);
         let msl = run(None, Some(C2A_CS_MSL));
-        assert_eq!(msl, want, "the MSL path does not read what the oracle expects (the oracle itself is wrong)");
-        assert_eq!(air, want, "the AIR does not select the runtime element the MSL does");
+        assert_eq!(
+            msl, want,
+            "the MSL path does not read what the oracle expects (the oracle itself is wrong)"
+        );
+        assert_eq!(
+            air, want,
+            "the AIR does not select the runtime element the MSL does"
+        );
     }
 
     /// malformed SPIR-V the reviewer's fuzz inputs reduce to: each one must be an Err, never a crash
@@ -6578,7 +7100,10 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         // Unsupported scope (4 = Invocation) must fail cleanly
         let mut bad = w.clone();
         let bad_scope = spv_ins(43, &[12, 13, 4]);
-        let pos = bad.windows(3).position(|s| s == [0x0004_002B, 12, 13]).unwrap();
+        let pos = bad
+            .windows(3)
+            .position(|s| s == [0x0004_002B, 12, 13])
+            .unwrap();
         bad[pos + 3] = 4;
         let _ = bad_scope;
         let err = translate_spirv(&spv_to_bytes(&bad), &TranslateOptions::default()).unwrap_err();
@@ -6614,7 +7139,14 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
     }
 
     impl ImgDim {
-        const ALL: [ImgDim; 6] = [ImgDim::D1, ImgDim::D2, ImgDim::D2Array, ImgDim::D3, ImgDim::Cube, ImgDim::Buffer];
+        const ALL: [ImgDim; 6] = [
+            ImgDim::D1,
+            ImgDim::D2,
+            ImgDim::D2Array,
+            ImgDim::D3,
+            ImgDim::Cube,
+            ImgDim::Buffer,
+        ];
         /// width, height, layers / depth / faces
         fn extent(self) -> (u32, u32, u32) {
             match self {
@@ -6719,9 +7251,14 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                 },
                 TexelT::F32 => match k {
                     1 => 0x8000_0000, // -0.0
-                    _ => ((k as f32 - 37.5) * 1750.25 * if k.is_multiple_of(3) { -1.0 } else { 1.0 }).to_bits(),
+                    _ => {
+                        ((k as f32 - 37.5) * 1750.25 * if k.is_multiple_of(3) { -1.0 } else { 1.0 })
+                            .to_bits()
+                    }
                 },
-                TexelT::F16 => u32::from(crate::difffuzz::f32_to_f16_bits((k as f32 - 20.0) * 0.375)),
+                TexelT::F16 => {
+                    u32::from(crate::difffuzz::f32_to_f16_bits((k as f32 - 20.0) * 0.375))
+                }
             }
         }
         fn texel_bytes_all(&self) -> Vec<u8> {
@@ -6843,9 +7380,28 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         let arrayed = u32::from(matches!(case.dim, ImgDim::D2Array | ImgDim::D2MsArray));
         let ms = u32::from(matches!(case.dim, ImgDim::D2Ms | ImgDim::D2MsArray));
         let sampled = if case.storage { 2 } else { 1 };
-        g.extend(spv_ins(25, &[img_ty, texel_scalar, case.dim.spv_dim(), 0, arrayed, ms, sampled, case.spv_format()]));
+        g.extend(spv_ins(
+            25,
+            &[
+                img_ty,
+                texel_scalar,
+                case.dim.spv_dim(),
+                0,
+                arrayed,
+                ms,
+                sampled,
+                case.spv_format(),
+            ],
+        ));
         g.extend(spv_ins(32, &[ptr_uc_img, 0, img_ty]));
-        for (cid, v) in [(c_n, case.dim.texels()), (c_w, w), (c_h, h), (c_wh, w * h), (c_4, 4), (c_0u, 0)] {
+        for (cid, v) in [
+            (c_n, case.dim.texels()),
+            (c_w, w),
+            (c_h, h),
+            (c_wh, w * h),
+            (c_4, 4),
+            (c_0u, 0),
+        ] {
             g.extend(spv_ins(43, &[u32t, cid, v]));
         }
         g.extend(spv_ins(43, &[i32t, c_0i, 0]));
@@ -6962,7 +7518,13 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                         if !storage && lanes != 4 {
                             continue; // OpImageFetch returns a 4-component vector (the spec's rule)
                         }
-                        v.push(ImgReadCase { dim, storage, texel, lanes, one_channel: false });
+                        v.push(ImgReadCase {
+                            dim,
+                            storage,
+                            texel,
+                            lanes,
+                            one_channel: false,
+                        });
                     }
                 }
             }
@@ -6971,7 +7533,13 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         for dim in [ImgDim::D2, ImgDim::D2Array, ImgDim::Buffer] {
             for texel in [TexelT::U32, TexelT::S32, TexelT::F32] {
                 for lanes in [4, 1] {
-                    v.push(ImgReadCase { dim, storage: true, texel, lanes, one_channel: true });
+                    v.push(ImgReadCase {
+                        dim,
+                        storage: true,
+                        texel,
+                        lanes,
+                        one_channel: true,
+                    });
                 }
             }
         }
@@ -7017,7 +7585,8 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                     TexelT::S32 => ".s.v4i32",
                 };
                 assert!(
-                    lib.windows(b"air.read_texture_".len()).any(|s| s == b"air.read_texture_")
+                    lib.windows(b"air.read_texture_".len())
+                        .any(|s| s == b"air.read_texture_")
                         && lib.windows(sfx.len()).any(|s| s == sfx.as_bytes()),
                     "{case:?}: no air.read_texture_*{sfx} in the library"
                 );
@@ -7030,7 +7599,11 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                         pixel_format: case.mtl_format(),
                         width: w as i32,
                         height: h as i32,
-                        depth_or_layers: if case.dim == ImgDim::Cube { 1 } else { l as i32 },
+                        depth_or_layers: if case.dim == ImgDim::Cube {
+                            1
+                        } else {
+                            l as i32
+                        },
                         read_write: case.storage,
                         texel_bytes: case.texel_bytes(),
                         texels: &texels,
@@ -7040,7 +7613,11 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                     for th in 0..64u32 {
                         let i = th % case.dim.texels();
                         for c in 0..4u32 {
-                            let want = if c < case.lanes { case.expected_word(i, c) } else { 0 };
+                            let want = if c < case.lanes {
+                                case.expected_word(i, c)
+                            } else {
+                                0
+                            };
                             let got = out[(th * 4 + c) as usize];
                             assert_eq!(
                                 got, want,
@@ -7062,7 +7639,10 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
     #[cfg(target_os = "macos")]
     #[test]
     fn op_image_read_integer_texels_pass_pso_in_argument_buffer_mode() {
-        for case in image_read_cases().iter().filter(|c| c.lanes == 4 && c.texel != TexelT::F32) {
+        for case in image_read_cases()
+            .iter()
+            .filter(|c| c.lanes == 4 && c.texel != TexelT::F32)
+        {
             let spv = image_read_module(case, false);
             let lib = translate_spirv(
                 &spv,
@@ -7084,12 +7664,22 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
     fn op_image_fetch_multisampled_every_texel_type() {
         for dim in [ImgDim::D2Ms, ImgDim::D2MsArray] {
             for texel in [TexelT::U32, TexelT::S32, TexelT::F32, TexelT::F16] {
-                let case = ImgReadCase { dim, storage: false, texel, lanes: 4, one_channel: false };
+                let case = ImgReadCase {
+                    dim,
+                    storage: false,
+                    texel,
+                    lanes: 4,
+                    one_channel: false,
+                };
                 let lib = translate_spirv(&image_read_module(&case, false), &image_read_opts())
                     .unwrap_or_else(|e| panic!("{case:?}: {e}"));
                 let name = format!(
                     "air.read_texture_2d_ms{}.{}",
-                    if dim == ImgDim::D2MsArray { "_array" } else { "" },
+                    if dim == ImgDim::D2MsArray {
+                        "_array"
+                    } else {
+                        ""
+                    },
                     match texel {
                         TexelT::F32 => "v4f32",
                         TexelT::F16 => "v4f16",
@@ -7097,7 +7687,10 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                         TexelT::S32 => "s.v4i32",
                     }
                 );
-                assert!(lib.windows(name.len()).any(|s| s == name.as_bytes()), "{case:?}: no {name}");
+                assert!(
+                    lib.windows(name.len()).any(|s| s == name.as_bytes()),
+                    "{case:?}: no {name}"
+                );
                 #[cfg(target_os = "macos")]
                 oracle_verify_pso(&lib, "main0", None).unwrap_or_else(|e| panic!("{case:?}: {e}"));
             }
@@ -7108,10 +7701,21 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
     /// whose Sampled Type Metal has no texture of is refused where it is declared (status 2).
     #[test]
     fn op_image_read_texel_mismatch_and_unsupported_sampled_type_fail_cleanly() {
-        let case = ImgReadCase { dim: ImgDim::D2, storage: true, texel: TexelT::U32, lanes: 4, one_channel: false };
+        let case = ImgReadCase {
+            dim: ImgDim::D2,
+            storage: true,
+            texel: TexelT::U32,
+            lanes: 4,
+            one_channel: false,
+        };
         let good = image_read_module(&case, false);
         // the uint4 result type -> float4: find `OpTypeVector %res %u32 4` and point it at f32 (the id after i32)
-        let mut words: Vec<u32> = good.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let mut words: Vec<u32> = good
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
         let u32t = {
             let p = words.iter().position(|&w| w == 0x0004_0015).unwrap(); // OpTypeInt (first: u32)
             words[p + 1]
@@ -7129,7 +7733,10 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         // invalid on purpose (the result is not the image's Sampled Type): no spirv-val gate
         match super::translate_spirv_rc(&bad, &image_read_opts()) {
             Err((3, e)) => assert!(e.contains("does not match the image's Sampled Type"), "{e}"),
-            other => panic!("float read of a uint image: expected status 3, got {:?}", other.map(|l| l.len())),
+            other => panic!(
+                "float read of a uint image: expected status 3, got {:?}",
+                other.map(|l| l.len())
+            ),
         }
 
         // a 64-bit integer image (SPV_EXT_shader_image_int64): Metal has no such texture
@@ -7160,7 +7767,12 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         w.extend(spv_ins(98, &[13, 22, 21, 19])); // OpImageRead
         w.extend(spv_ins(253, &[]));
         w.extend(spv_ins(56, &[]));
-        expect_translate_err(&spv_to_bytes(&w), &image_read_opts(), 2, "unsupported image Sampled Type");
+        expect_translate_err(
+            &spv_to_bytes(&w),
+            &image_read_opts(),
+            2,
+            "unsupported image Sampled Type",
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -7434,7 +8046,8 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
 
         // Deliberately not valid SPIR-V (no spirv-val): OpImageFetch with a vec2 result and a vec3 coordinate checks the
         // translator tolerates oversized coordinates and narrower results, so it calls the unchecked entry point.
-        let res = super::translate_spirv(&spv_to_bytes(&w), &opts).expect("fragment image ops should translate");
+        let res = super::translate_spirv(&spv_to_bytes(&w), &opts)
+            .expect("fragment image ops should translate");
         #[cfg(target_os = "macos")]
         oracle_verify_pso(&res, "main0", None).expect("fragment image ops PSO must verify");
 
@@ -7456,7 +8069,8 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         c.extend(spv_ins(253, &[]));
         c.extend(spv_ins(56, &[]));
 
-        let cres = translate_spirv(&spv_to_bytes(&c), &opts).expect("compute barrier should translate");
+        let cres =
+            translate_spirv(&spv_to_bytes(&c), &opts).expect("compute barrier should translate");
         #[cfg(target_os = "macos")]
         oracle_verify_pso(&cres, "main0", None).expect("compute barrier PSO must verify");
     }
@@ -7605,7 +8219,8 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         w.extend(spv_ins(253, &[]));
         w.extend(spv_ins(56, &[]));
 
-        let res = translate_spirv(&spv_to_bytes(&w), &opts).expect("oversized sample coord should translate");
+        let res = translate_spirv(&spv_to_bytes(&w), &opts)
+            .expect("oversized sample coord should translate");
         #[cfg(target_os = "macos")]
         oracle_verify_pso(&res, "main0", None).expect("oversized sample coord PSO must verify");
     }
@@ -7617,7 +8232,13 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             ..TranslateOptions::default()
         };
         // Helper to build a fragment shader with one image and custom body
-        let frag_with_img = |dim: u32, depth: u32, arrayed: u32, ms: u32, sampled: u32, body: &[Vec<u32>]| -> Vec<u8> {
+        let frag_with_img = |dim: u32,
+                             depth: u32,
+                             arrayed: u32,
+                             ms: u32,
+                             sampled: u32,
+                             body: &[Vec<u32>]|
+         -> Vec<u8> {
             let mut w = vec![0x0723_0203u32, 0x0001_0000, 0, 80, 0];
             w.extend(spv_ins(17, &[1])); // Shader
             w.extend(spv_ins(17, &[9])); // Float16
@@ -7741,7 +8362,8 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         c.extend(spv_ins(253, &[]));
         c.extend(spv_ins(56, &[]));
 
-        let res = translate_spirv(&spv_to_bytes(&c), &opts).expect("direct storage image write should translate");
+        let res = translate_spirv(&spv_to_bytes(&c), &opts)
+            .expect("direct storage image write should translate");
         #[cfg(target_os = "macos")]
         oracle_verify_pso(&res, "main0", None).expect("direct storage image write PSO must verify");
     }
@@ -7845,7 +8467,11 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                 },
             )
             .unwrap();
-            assert!(air_lib.windows(b"air.base_instance".len()).any(|s| s == b"air.base_instance"));
+            assert!(
+                air_lib
+                    .windows(b"air.base_instance".len())
+                    .any(|s| s == b"air.base_instance")
+            );
             oracle_verify_pso(&air_lib, "main0", None).unwrap();
             oracle_verify_pso(&air_lib, "main0_z", None).unwrap();
         }
@@ -7937,7 +8563,11 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             .unwrap();
             let info = inspect_metallib(&air_lib).unwrap();
             assert!(info.has_cnst, "KK3 dm_mwa3_fc CNST tag expected");
-            assert!(air_lib.windows(b"air.max_work_group_size".len()).any(|s| s == b"air.max_work_group_size"));
+            assert!(
+                air_lib
+                    .windows(b"air.max_work_group_size".len())
+                    .any(|s| s == b"air.max_work_group_size")
+            );
             oracle_verify_pso(&air_lib, "main0", None).unwrap();
         }
     }
@@ -7991,14 +8621,28 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             assert_eq!(info.function_count, 5);
             oracle_verify_pso(&air_lib, "main0", None).unwrap();
             oracle_verify_pso(&air_lib, "main0_z", None).unwrap();
-            assert!(air_lib.windows(b"air.render_target_array_index".len()).any(|s| s == b"air.render_target_array_index"));
+            assert!(
+                air_lib
+                    .windows(b"air.render_target_array_index".len())
+                    .any(|s| s == b"air.render_target_array_index")
+            );
             assert!(air_lib.windows(b"main0_l".len()).any(|s| s == b"main0_l"));
             assert!(air_lib.windows(b"main0_lz".len()).any(|s| s == b"main0_lz"));
             let l_err = oracle_verify_pso(&air_lib, "main0_l", None).unwrap_err();
-            assert!(l_err.contains("inputPrimitiveTopology"), "unexpected main0_l error: {l_err}");
+            assert!(
+                l_err.contains("inputPrimitiveTopology"),
+                "unexpected main0_l error: {l_err}"
+            );
             let lz_err = oracle_verify_pso(&air_lib, "main0_lz", None).unwrap_err();
-            assert!(lz_err.contains("inputPrimitiveTopology"), "unexpected main0_lz error: {lz_err}");
-            assert!(air_lib.windows(b"main0_discard".len()).any(|s| s == b"main0_discard"));
+            assert!(
+                lz_err.contains("inputPrimitiveTopology"),
+                "unexpected main0_lz error: {lz_err}"
+            );
+            assert!(
+                air_lib
+                    .windows(b"main0_discard".len())
+                    .any(|s| s == b"main0_discard")
+            );
         }
 
         // 2. Compute: enable_loop_guard (both non-barrier while loop and barrier loop)
@@ -8046,7 +8690,11 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                 },
             )
             .unwrap();
-            assert!(air_lib.windows(b"air.atomic.global.min.u.i32".len()).any(|s| s == b"air.atomic.global.min.u.i32"));
+            assert!(
+                air_lib
+                    .windows(b"air.atomic.global.min.u.i32".len())
+                    .any(|s| s == b"air.atomic.global.min.u.i32")
+            );
             oracle_verify_pso(&air_lib, "main0", None).unwrap();
         }
 
@@ -8187,10 +8835,26 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             w.extend(spv_ins(253, &[]));
             w.extend(spv_ins(56, &[]));
             let air_lib = translate_spirv(&spv_to_bytes(&w), &mac_opts).unwrap();
-            assert!(air_lib.windows(b"air.atomic.global.xchg.i32".len()).any(|s| s == b"air.atomic.global.xchg.i32"));
-            assert!(air_lib.windows(b"air.atomic.global.cmpxchg.weak.i32".len()).any(|s| s == b"air.atomic.global.cmpxchg.weak.i32"));
-            assert!(air_lib.windows(b"air.atomic.global.add.f32".len()).any(|s| s == b"air.atomic.global.add.f32"));
-            assert!(air_lib.windows(b"air.atomic_fetch_add_explicit_texture_2d.u.v4i32".len()).any(|s| s == b"air.atomic_fetch_add_explicit_texture_2d.u.v4i32"));
+            assert!(
+                air_lib
+                    .windows(b"air.atomic.global.xchg.i32".len())
+                    .any(|s| s == b"air.atomic.global.xchg.i32")
+            );
+            assert!(
+                air_lib
+                    .windows(b"air.atomic.global.cmpxchg.weak.i32".len())
+                    .any(|s| s == b"air.atomic.global.cmpxchg.weak.i32")
+            );
+            assert!(
+                air_lib
+                    .windows(b"air.atomic.global.add.f32".len())
+                    .any(|s| s == b"air.atomic.global.add.f32")
+            );
+            assert!(
+                air_lib
+                    .windows(b"air.atomic_fetch_add_explicit_texture_2d.u.v4i32".len())
+                    .any(|s| s == b"air.atomic_fetch_add_explicit_texture_2d.u.v4i32")
+            );
             oracle_verify_pso(&air_lib, "main0", None).unwrap();
         }
 
@@ -8301,7 +8965,10 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                     w.extend(spv_ins(44, &[13, bx + 2, bx, bx + 1]));
                     co_elems.push(bx + 2);
                 }
-                w.extend(spv_ins(44, &[16, 55, co_elems[0], co_elems[1], co_elems[2], co_elems[3]]));
+                w.extend(spv_ins(
+                    44,
+                    &[16, 55, co_elems[0], co_elems[1], co_elems[2], co_elems[3]],
+                ));
                 w.extend(spv_ins(54, &[10, 2, 0, 11]));
                 w.extend(spv_ins(248, &[60]));
                 w.extend(spv_ins(61, &[20, 61, 4]));
@@ -8314,10 +8981,18 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                 w
             };
             // 2x2 quad (0,1),(1,1),(1,0),(0,0)
-            let lib_q = translate_spirv(&spv_to_bytes(&make_gather_co([(0, 1), (1, 1), (1, 0), (0, 0)])), &mac_opts).unwrap();
+            let lib_q = translate_spirv(
+                &spv_to_bytes(&make_gather_co([(0, 1), (1, 1), (1, 0), (0, 0)])),
+                &mac_opts,
+            )
+            .unwrap();
             oracle_verify_pso(&lib_q, "main0", None).unwrap();
             // Non-quad general offsets
-            let lib_g = translate_spirv(&spv_to_bytes(&make_gather_co([(-1, 0), (2, 0), (0, -1), (0, 2)])), &mac_opts).unwrap();
+            let lib_g = translate_spirv(
+                &spv_to_bytes(&make_gather_co([(-1, 0), (2, 0), (0, -1), (0, 2)])),
+                &mac_opts,
+            )
+            .unwrap();
             oracle_verify_pso(&lib_g, "main0", None).unwrap();
 
             // Dynamic runtime Offset (mask 0x10) on OpImageGather + OpImageSampleExplicitLod
@@ -8626,7 +9301,10 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             w.extend(spv_ins(253, &[]));
             w.extend(spv_ins(56, &[]));
             let lib = translate_spirv(&spv_to_bytes(&w), &mac_zsnap).unwrap();
-            assert!(lib.windows(b"air.fwidth.f32".len()).any(|s| s == b"air.fwidth.f32"));
+            assert!(
+                lib.windows(b"air.fwidth.f32".len())
+                    .any(|s| s == b"air.fwidth.f32")
+            );
             oracle_verify_pso(&lib, "main0", None).unwrap();
 
             // Fail-closed: enable_zsnap on shader without compare returns Err
@@ -8691,8 +9369,14 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             w.extend(spv_ins(253, &[]));
             w.extend(spv_ins(56, &[]));
             let lib = translate_spirv(&spv_to_bytes(&w), &mac_fadd).unwrap();
-            assert!(lib.windows(b"dm_atomic_add_f32".len()).any(|s| s == b"dm_atomic_add_f32"));
-            assert!(lib.windows(b"air.atomic.global.add.f32".len()).any(|s| s == b"air.atomic.global.add.f32"));
+            assert!(
+                lib.windows(b"dm_atomic_add_f32".len())
+                    .any(|s| s == b"dm_atomic_add_f32")
+            );
+            assert!(
+                lib.windows(b"air.atomic.global.add.f32".len())
+                    .any(|s| s == b"air.atomic.global.add.f32")
+            );
             oracle_verify_pso(&lib, "main0", None).unwrap();
 
             // Fail-closed: enable_atomic_fadd on shader without float-add CAS returns Err
@@ -8784,9 +9468,18 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             w.extend(spv_ins(253, &[]));
             w.extend(spv_ins(56, &[]));
             let lib = translate_spirv(&spv_to_bytes(&w), &mac_opts).unwrap();
-            assert!(lib.windows(b"air.primitive_id".len()).any(|s| s == b"air.primitive_id"));
-            assert!(lib.windows(b"air.viewport_array_index".len()).any(|s| s == b"air.viewport_array_index"));
-            assert!(lib.windows(b"air.barycentric_coord".len()).any(|s| s == b"air.barycentric_coord"));
+            assert!(
+                lib.windows(b"air.primitive_id".len())
+                    .any(|s| s == b"air.primitive_id")
+            );
+            assert!(
+                lib.windows(b"air.viewport_array_index".len())
+                    .any(|s| s == b"air.viewport_array_index")
+            );
+            assert!(
+                lib.windows(b"air.barycentric_coord".len())
+                    .any(|s| s == b"air.barycentric_coord")
+            );
             oracle_verify_pso(&lib, "main0", None).unwrap();
         }
 
@@ -8841,11 +9534,26 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             // Deliberately not valid SPIR-V (no spirv-val): OpImageFetch on a Cube image is outside the spec ("Dim cannot be
             // Cube"); the translator accepts it as a lenient extension, which this checks.
             let lib = super::translate_spirv(&spv_to_bytes(&w), &mac_opts).unwrap();
-            assert!(lib.windows(b"air.read_depth_2d.f32".len()).any(|s| s == b"air.read_depth_2d.f32"));
-            assert!(lib.windows(b"air.read_texture_cube.v4f32".len()).any(|s| s == b"air.read_texture_cube.v4f32"));
-            assert!(lib.windows(b"air.write_texture_1d.v4f32".len()).any(|s| s == b"air.write_texture_1d.v4f32"));
-            assert!(lib.windows(b"air.write_texture_buffer_1d.v4f32".len()).any(|s| s == b"air.write_texture_buffer_1d.v4f32"));
-            assert!(lib.windows(b"air.write_texture_cube.v4f32".len()).any(|s| s == b"air.write_texture_cube.v4f32"));
+            assert!(
+                lib.windows(b"air.read_depth_2d.f32".len())
+                    .any(|s| s == b"air.read_depth_2d.f32")
+            );
+            assert!(
+                lib.windows(b"air.read_texture_cube.v4f32".len())
+                    .any(|s| s == b"air.read_texture_cube.v4f32")
+            );
+            assert!(
+                lib.windows(b"air.write_texture_1d.v4f32".len())
+                    .any(|s| s == b"air.write_texture_1d.v4f32")
+            );
+            assert!(
+                lib.windows(b"air.write_texture_buffer_1d.v4f32".len())
+                    .any(|s| s == b"air.write_texture_buffer_1d.v4f32")
+            );
+            assert!(
+                lib.windows(b"air.write_texture_cube.v4f32".len())
+                    .any(|s| s == b"air.write_texture_cube.v4f32")
+            );
             oracle_verify_pso(&lib, "main0", None).unwrap();
         }
 
@@ -8965,7 +9673,10 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             w.extend(spv_ins(253, &[]));
             w.extend(spv_ins(56, &[]));
             let lib = translate_spirv(&spv_to_bytes(&w), &mac_opts).unwrap();
-            assert!(lib.windows(b"air.read_depth_2d_ms.f32".len()).any(|s| s == b"air.read_depth_2d_ms.f32"));
+            assert!(
+                lib.windows(b"air.read_depth_2d_ms.f32".len())
+                    .any(|s| s == b"air.read_depth_2d_ms.f32")
+            );
             oracle_verify_pso(&lib, "main0", None).unwrap();
         }
 
@@ -9116,7 +9827,10 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             w.extend(spv_ins(253, &[]));
             w.extend(spv_ins(56, &[]));
             let err = translate_spirv(&spv_to_bytes(&w), &mac_opts).unwrap_err();
-            assert!(err.contains("signed atomic min/max on unsigned storage image"), "unexpected err: {err}");
+            assert!(
+                err.contains("signed atomic min/max on unsigned storage image"),
+                "unexpected err: {err}"
+            );
         }
     }
 
@@ -9169,8 +9883,14 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             w.extend(spv_ins(56, &[]));
             let lib = translate_spirv(&spv_to_bytes(&w), &mac_opts).unwrap();
             assert!(!lib.windows(b"air.fast_".len()).any(|s| s == b"air.fast_"));
-            assert!(lib.windows(b"air.floor.f16".len()).any(|s| s == b"air.floor.f16"));
-            assert!(lib.windows(b"air.fabs.f16".len()).any(|s| s == b"air.fabs.f16"));
+            assert!(
+                lib.windows(b"air.floor.f16".len())
+                    .any(|s| s == b"air.floor.f16")
+            );
+            assert!(
+                lib.windows(b"air.fabs.f16".len())
+                    .any(|s| s == b"air.fabs.f16")
+            );
             oracle_verify_pso(&lib, "main0", None).unwrap();
         }
 
@@ -9365,7 +10085,8 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             w.extend(spv_ins(248, &[40]));
             w.extend(spv_ins(253, &[]));
             w.extend(spv_ins(56, &[]));
-            let lib = translate_spirv(&spv_to_bytes(&w), &mac_opts).expect("RowMajor matrix layout must translate");
+            let lib = translate_spirv(&spv_to_bytes(&w), &mac_opts)
+                .expect("RowMajor matrix layout must translate");
             #[cfg(target_os = "macos")]
             oracle_verify_pso(&lib, "main0", None).unwrap();
         }
@@ -9601,16 +10322,26 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                 w.extend(spv_ins(12, &[13, nid, 1, ext, acc]));
                 acc = nid;
             }
-            let atan2_h = next_id; next_id += 1;
-            let ldexp_h = next_id; next_id += 1;
-            let len_h = next_id; next_id += 1;
-            let dist_h = next_id; next_id += 1;
-            let cross_h = next_id; next_id += 1;
-            let norm_h = next_id; next_id += 1;
-            let ff_h = next_id; next_id += 1;
-            let refl_h = next_id; next_id += 1;
-            let refr_h = next_id; next_id += 1;
-            let sum_h = next_id; next_id += 1;
+            let atan2_h = next_id;
+            next_id += 1;
+            let ldexp_h = next_id;
+            next_id += 1;
+            let len_h = next_id;
+            next_id += 1;
+            let dist_h = next_id;
+            next_id += 1;
+            let cross_h = next_id;
+            next_id += 1;
+            let norm_h = next_id;
+            next_id += 1;
+            let ff_h = next_id;
+            next_id += 1;
+            let refl_h = next_id;
+            next_id += 1;
+            let refr_h = next_id;
+            next_id += 1;
+            let sum_h = next_id;
+            next_id += 1;
             let sum_h2 = next_id;
 
             w.extend(spv_ins(12, &[13, atan2_h, 1, 25, acc, 33]));
@@ -10321,7 +11052,12 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                     f32::from_bits(min_normal.to_bits() - 1),
                     -6.1e-5,
                 ],
-                [round_up_edge, -round_up_edge, f32::from_bits(round_up_edge.to_bits() - 1), -f32::from_bits(min_normal.to_bits() - 1)],
+                [
+                    round_up_edge,
+                    -round_up_edge,
+                    f32::from_bits(round_up_edge.to_bits() - 1),
+                    -f32::from_bits(min_normal.to_bits() - 1),
+                ],
                 [1.0e-8, -1.0e-8, -0.0, 0.0],
                 [65504.0, 1.0e5, -1.0e5, 0.1],
                 [f32::INFINITY, f32::NEG_INFINITY, 65519.0, 65520.0],
@@ -10337,7 +11073,13 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         };
         let spv = compute_kernel_spv(&[], &[], &[spv_ins(116, &[17, 100, 44])], 100);
         let got = run_kernel("quantize_to_f16", &spv, &input);
-        check_vs_fn("quantize_to_f16 (host)", &input, &got, |v| v.map(model), [Tol::BITS; 4]);
+        check_vs_fn(
+            "quantize_to_f16 (host)",
+            &input,
+            &got,
+            |v| v.map(model),
+            [Tol::BITS; 4],
+        );
         // NaN inputs (quiet, signaling, negative, with payload) stay NaN; payloads may change, so any NaN matches.
         let nans = [[
             f32::NAN,
@@ -10346,7 +11088,13 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             f32::from_bits(0xffc0_1234),
         ]];
         let got = run_kernel("quantize_to_f16_nan", &spv, &nans);
-        check_vs_fn("quantize_to_f16 NaN", &nans, &got, |v| v.map(model), [Tol::EQ; 4]);
+        check_vs_fn(
+            "quantize_to_f16 NaN",
+            &nans,
+            &got,
+            |v| v.map(model),
+            [Tol::EQ; 4],
+        );
     }
 
     /// Bit-field ops: Count == 0 at Offset == width (and the other full-width shift shapes) on constant and dynamic
@@ -10583,7 +11331,7 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             spv_ins(80, &[29, 110, 108, 109]), // u16x2(y, z)
             spv_ins(113, &[26, 111, 104]),
             spv_ins(113, &[26, 112, 101]),
-            spv_ins(80, &[29, 113, 111, 112]),          // u16x2(w, x)
+            spv_ins(80, &[29, 113, 111, 112]), // u16x2(w, x)
             spv_ins(201, &[29, 114, 110, 113, 62, 63]), // Insert(u16x2, u16x2, 3, 7)
             spv_ins(81, &[26, 115, 114, 1]),
             spv_ins(113, &[12, 116, 115]),
@@ -10591,8 +11339,8 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             spv_ins(194, &[12, 117, 101, 64]), // u32 x >> u64 20 (Shift wider than Base)
             spv_ins(112, &[15, 122, 117]),
             spv_ins(113, &[28, 118, 102]),
-            spv_ins(80, &[19, 123, 105, 118]),          // u8x2(x, y)
-            spv_ins(202, &[19, 124, 123, 65, 66]),      // SExtract(u8x2, 1, 6)
+            spv_ins(80, &[19, 123, 105, 118]),     // u8x2(x, y)
+            spv_ins(202, &[19, 124, 123, 65, 66]), // SExtract(u8x2, 1, 6)
             spv_ins(81, &[28, 125, 124, 0]),
             spv_ins(114, &[13, 126, 125]), // sign-extend to i32
             spv_ins(111, &[15, 127, 126]),
@@ -10845,7 +11593,13 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                 3,
                 "Length Result has 4 component(s), expected 1",
             ),
-            (36, 17, &[31], 2, "unsupported GLSL.std.450 opcode 36 (ModfStruct)"),
+            (
+                36,
+                17,
+                &[31],
+                2,
+                "unsupported GLSL.std.450 opcode 36 (ModfStruct)",
+            ),
             (99, 13, &[31], 3, "undefined GLSL.std.450 opcode 99"),
         ];
         for (ext_op, rty_id, ops, code, msg) in cases {
@@ -10938,7 +11692,8 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         );
         // OpUMulExtended(151) on u16 translates (8/16/32-bit are lowered; see the differential-fuzzer regressions for
         // values); on f32 -> malformed (3)
-        translate_spirv(&core(&[spv_ins(151, &[19, 41, 34, 34])]), &opts).expect("OpUMulExtended on u16 translates");
+        translate_spirv(&core(&[spv_ins(151, &[19, 41, 34, 34])]), &opts)
+            .expect("OpUMulExtended on u16 translates");
         expect_translate_err(
             &core(&[spv_ins(151, &[16, 41, 31, 31])]),
             &opts,
@@ -11133,8 +11888,21 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
 
     /// Prefixes of the generated enumerant names (`build.rs`'s `ENUM_KINDS`, plus opcodes and GLSL.std.450).
     const GENERATED_PREFIXES: &[&str] = &[
-        "SC_", "Dec_", "BI_", "EM_", "EMode_", "Dim_", "Scope_", "GroupOp_", "Cap_", "ImgOp_", "MemSem_", "ImgFmt_",
-        "AM_", "MM_", "GLSLstd450",
+        "SC_",
+        "Dec_",
+        "BI_",
+        "EM_",
+        "EMode_",
+        "Dim_",
+        "Scope_",
+        "GroupOp_",
+        "Cap_",
+        "ImgOp_",
+        "MemSem_",
+        "ImgFmt_",
+        "AM_",
+        "MM_",
+        "GLSLstd450",
     ];
 
     fn is_opcode_ident(t: &str) -> bool {
@@ -11157,7 +11925,8 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
 
         // 1. No definition of a SPIR-V number: no `enum Spv...` / `enum GLSLstd450`, no `<generated name> = <digit>`.
         for (pos, t) in &idents {
-            let generated = is_opcode_ident(t) || GENERATED_PREFIXES.iter().any(|p| t.starts_with(p));
+            let generated =
+                is_opcode_ident(t) || GENERATED_PREFIXES.iter().any(|p| t.starts_with(p));
             if !generated {
                 continue;
             }
@@ -11186,7 +11955,10 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         let mut named_ops = std::collections::BTreeSet::new();
         for (_, t) in &idents {
             if is_opcode_ident(t) {
-                assert!(grammar_ops.contains_key(t), "spv_to_air.cpp names {t}, which the SPIR-V grammar does not have");
+                assert!(
+                    grammar_ops.contains_key(t),
+                    "spv_to_air.cpp names {t}, which the SPIR-V grammar does not have"
+                );
                 named_ops.insert(*t);
             } else if let Some(n) = t.strip_prefix("GLSLstd450") {
                 assert!(
@@ -11195,7 +11967,11 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                 );
             }
         }
-        assert!(named_ops.len() > 150, "only {} opcodes found: is the scan broken?", named_ops.len());
+        assert!(
+            named_ops.len() > 150,
+            "only {} opcodes found: is the scan broken?",
+            named_ops.len()
+        );
         for (name, num) in OPCODES {
             assert!(
                 GENERATED_HEADER.contains(&format!("\n  {name} = {num},\n")),
@@ -11226,8 +12002,14 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         }
 
         // 4. Independent check against the Khronos C headers when SPIRV-Headers is installed.
-        for dir in ["/opt/homebrew/include/spirv/unified1", "/usr/local/include/spirv/unified1", "/usr/include/spirv/unified1"] {
-            let Ok(h) = std::fs::read_to_string(format!("{dir}/spirv.h")) else { continue };
+        for dir in [
+            "/opt/homebrew/include/spirv/unified1",
+            "/usr/local/include/spirv/unified1",
+            "/usr/include/spirv/unified1",
+        ] {
+            let Ok(h) = std::fs::read_to_string(format!("{dir}/spirv.h")) else {
+                continue;
+            };
             let mut khronos = HashMap::new();
             for line in h.lines() {
                 let l = line.trim();
@@ -11243,13 +12025,20 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             }
             for op in &named_ops {
                 if let Some(&n) = khronos.get(*op) {
-                    assert_eq!(u32::from(grammar_ops[op]), n, "{op}: vendored grammar and {dir}/spirv.h disagree");
+                    assert_eq!(
+                        u32::from(grammar_ops[op]),
+                        n,
+                        "{op}: vendored grammar and {dir}/spirv.h disagree"
+                    );
                 }
             }
             if let Ok(g) = std::fs::read_to_string(format!("{dir}/GLSL.std.450.h")) {
                 for (name, num) in GLSL_STD_450 {
                     let want = format!("GLSLstd450{name} = {num},");
-                    assert!(g.contains(&want), "{dir}/GLSL.std.450.h does not have {want}");
+                    assert!(
+                        g.contains(&want),
+                        "{dir}/GLSL.std.450.h does not have {want}"
+                    );
                 }
             }
             break;
@@ -11311,11 +12100,24 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             spv_to_bytes(&c)
         };
         // (instruction name, opcode, fixed operands, image-operand mask, operand ids for the mask)
-        let cases: &[(&str, u16, &[u32], u32, &[u32])] = &[
-            ("OpImageSampleExplicitLod", 88, &[13, 50, 43, 33], 0x2, &[32]), // Lod
-            ("OpImageSampleExplicitLod", 88, &[13, 50, 43, 33], 0x6 & !0x2, &[33, 33]), // Grad (2 words)
+        type Case<'a> = (&'a str, u16, &'a [u32], u32, &'a [u32]);
+        let cases: &[Case] = &[
+            (
+                "OpImageSampleExplicitLod",
+                88,
+                &[13, 50, 43, 33],
+                0x2,
+                &[32],
+            ), // Lod
+            (
+                "OpImageSampleExplicitLod",
+                88,
+                &[13, 50, 43, 33],
+                0x6 & !0x2,
+                &[33, 33],
+            ), // Grad (2 words)
             ("OpImageFetch", 95, &[13, 50, 41, 31], 0x2 | 0x8, &[30, 31]), // Lod + ConstOffset
-            ("OpImageGather", 96, &[13, 50, 43, 33, 30], 0x8, &[31]),       // ConstOffset
+            ("OpImageGather", 96, &[13, 50, 43, 33, 30], 0x8, &[31]),      // ConstOffset
         ];
         for &(what, op, fixed, mask, ids) in cases {
             let mk = |ids: &[u32]| {
@@ -11333,8 +12135,13 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             let long = mk(&long_ids);
             for (shape, spv) in [("short", short), ("long", long)] {
                 match super::translate_spirv_rc(&spv, &opts) {
-                    Err((3, e)) => assert!(e.contains("image operands need"), "{what} {shape}: {e}"),
-                    other => panic!("{what} mask {mask:#x} {shape}: expected status 3, got {:?}", other.map(|_| ())),
+                    Err((3, e)) => {
+                        assert!(e.contains("image operands need"), "{what} {shape}: {e}")
+                    }
+                    other => panic!(
+                        "{what} mask {mask:#x} {shape}: expected status 3, got {:?}",
+                        other.map(|_| ())
+                    ),
                 }
             }
         }
@@ -11342,16 +12149,28 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         translate_spirv(&image_module(&spv_ins(99, &[44, 31, 35])), &opts).unwrap();
         for bad in [vec![44, 31, 35, 0x2], vec![44, 31, 35, 0, 30]] {
             match super::translate_spirv_rc(&image_module(&spv_ins(99, &bad)), &opts) {
-                Err((3, e)) => assert!(e.contains("image operands need"), "OpImageWrite {bad:?}: {e}"),
-                other => panic!("OpImageWrite {bad:?}: expected status 3, got {:?}", other.map(|_| ())),
+                Err((3, e)) => assert!(
+                    e.contains("image operands need"),
+                    "OpImageWrite {bad:?}: {e}"
+                ),
+                other => panic!(
+                    "OpImageWrite {bad:?}: expected status 3, got {:?}",
+                    other.map(|_| ())
+                ),
             }
         }
 
         // *ExplicitLod whose mask carries neither Lod nor Grad: a layout the grammar allows and the spec does not.
         for op in [88u16, 92] {
-            match super::translate_spirv_rc(&image_module(&spv_ins(op, &[13, 50, 43, 33, 0])), &opts) {
+            match super::translate_spirv_rc(
+                &image_module(&spv_ins(op, &[13, 50, 43, 33, 0])),
+                &opts,
+            ) {
                 Err((3, e)) => assert!(e.contains("neither Lod nor Grad"), "opcode {op}: {e}"),
-                other => panic!("opcode {op} without Lod/Grad: expected status 3, got {:?}", other.map(|_| ())),
+                other => panic!(
+                    "opcode {op} without Lod/Grad: expected status 3, got {:?}",
+                    other.map(|_| ())
+                ),
             }
         }
 
@@ -11389,7 +12208,9 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
     #[cfg(target_os = "macos")]
     fn fuzz_input(f: impl Fn(usize, usize) -> u32) -> Vec<u32> {
         use crate::difffuzz::{IN_WORDS, THREADS};
-        (0..THREADS * IN_WORDS).map(|k| f(k / IN_WORDS, k % IN_WORDS)).collect()
+        (0..THREADS * IN_WORDS)
+            .map(|k| f(k / IN_WORDS, k % IN_WORDS))
+            .collect()
     }
 
     /// Runs a pinned regression program with this crate only and asserts every lane matches the host models.
@@ -11397,7 +12218,12 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
     fn assert_fuzz_regression(what: &str, prog: &crate::difffuzz::Program, input: &[u32]) {
         match crate::difffuzz::check_ours_against_models(prog, input) {
             Ok(None) => ibuilder_testkit::skip("no Metal device"),
-            Ok(Some(bad)) => assert!(bad.is_empty(), "{what}: {} lane(s) off the model, first:\n{}", bad.len(), bad[..bad.len().min(6)].join("\n")),
+            Ok(Some(bad)) => assert!(
+                bad.is_empty(),
+                "{what}: {} lane(s) off the model, first:\n{}",
+                bad.len(),
+                bad[..bad.len().min(6)].join("\n")
+            ),
             Err(e) => panic!("{what}: {e}"),
         }
     }
@@ -11405,7 +12231,8 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
     /// Deterministic hash of (thread, word), for varied regression inputs.
     #[cfg(target_os = "macos")]
     fn mix(t: usize, w: usize) -> u32 {
-        let mut x = (t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (w as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let mut x = (t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (w as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         x ^= x >> 31;
         x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
         (x ^ (x >> 29)) as u32
@@ -11420,7 +12247,14 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         // 0x531c). Logical and arithmetic, 8 and 16 bit, vector and scalar, amounts from the input.
         use crate::difffuzz::{ProgBuilder, Sc, Tol, Ty};
         use crate::spirv_grammar::op;
-        for (sc, n) in [(Sc::U16, 2u8), (Sc::U16, 4), (Sc::I16, 3), (Sc::U16, 1), (Sc::U8, 4), (Sc::I8, 2)] {
+        for (sc, n) in [
+            (Sc::U16, 2u8),
+            (Sc::U16, 4),
+            (Sc::I16, 3),
+            (Sc::U16, 1),
+            (Sc::U8, 4),
+            (Sc::I8, 2),
+        ] {
             for opc in [op::OpShiftRightLogical, op::OpShiftRightArithmetic] {
                 let mut b = ProgBuilder::default();
                 let ty = Ty::new(sc, n);
@@ -11429,12 +12263,33 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                 let a = b.core(ty, op::OpSConvert, &[a], Tol::Exact, "SConvert");
                 let amt_words: Vec<u16> = (8..8 + n as u16).collect();
                 let s8 = b.leaf(Ty::new(Sc::U8, n), &amt_words);
-                let s32 = b.core(Ty::new(Sc::U32, n), op::OpUConvert, &[s8], Tol::Exact, "UConvert");
-                let mask = b.konst(Ty::new(Sc::U32, n), &vec![u64::from(sc.width() - 1); n as usize]);
-                let s = b.core(Ty::new(Sc::U32, n), op::OpBitwiseAnd, &[s32, mask], Tol::Exact, "BitwiseAnd");
+                let s32 = b.core(
+                    Ty::new(Sc::U32, n),
+                    op::OpUConvert,
+                    &[s8],
+                    Tol::Exact,
+                    "UConvert",
+                );
+                let mask = b.konst(
+                    Ty::new(Sc::U32, n),
+                    &vec![u64::from(sc.width() - 1); n as usize],
+                );
+                let s = b.core(
+                    Ty::new(Sc::U32, n),
+                    op::OpBitwiseAnd,
+                    &[s32, mask],
+                    Tol::Exact,
+                    "BitwiseAnd",
+                );
                 b.core(ty, opc, &[a, s], Tol::Exact, "Shift");
                 // Words with garbage above the lane width (sign-extended negatives and random high halves).
-                let input = fuzz_input(|t, w| if w < 8 { mix(t, w) | 0x8000_8080 } else { (t + w) as u32 });
+                let input = fuzz_input(|t, w| {
+                    if w < 8 {
+                        mix(t, w) | 0x8000_8080
+                    } else {
+                        (t + w) as u32
+                    }
+                });
                 assert_fuzz_regression(&format!("{sc:?}x{n} shift {opc}"), &b.prog, &input);
             }
         }
@@ -11461,7 +12316,7 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                 let four = b.konst(Ty::scalar(Sc::I32), &[4]);
                 let neg = b.core(u, op::OpSNegate, &[four], Tol::Exact, "SNegate");
                 b.core(u, opc, &[neg, d], Tol::Exact, "Div");
-                let input = fuzz_input(|t, w| mix(t, w));
+                let input = fuzz_input(mix);
                 assert_fuzz_regression(&format!("{opc} {dividend:#x}"), &b.prog, &input);
             }
         }
@@ -11469,10 +12324,14 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
 
     #[cfg(target_os = "macos")]
     #[test]
+    #[allow(clippy::excessive_precision)] // exact binary values (f16 / f32 bit patterns), written in full
     fn difffuzz_regressions_glsl_float_functions() {
         use crate::difffuzz::{ProgBuilder, Sc, Tol, Ty};
         use crate::spirv_grammar::{glsl, op};
-        const APPROX: Tol = Tol::Approx { rel: 1.0 / 512.0, abs: 1.0 / 4096.0 };
+        const APPROX: Tol = Tol::Approx {
+            rel: 1.0 / 512.0,
+            abs: 1.0 / 4096.0,
+        };
         let f = Ty::scalar(Sc::F32);
         fn f_words(v: &[f32]) -> impl Fn(usize, usize) -> u32 + '_ {
             move |t, w| v[(t + w) % v.len()].to_bits()
@@ -11495,17 +12354,34 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             assert_fuzz_regression("Atan2(y, -0)", &b.prog, &fuzz_input(f_words(&v)));
         }
         // FMix: x + a (y - x) overflowed where the spec's x (1 - a) + y a does not.
-        for (sc, x, y, a) in [(Sc::F32, -f32::MAX, f32::MAX, 2f32.powi(-100)), (Sc::F16, 64544.0, 1.0263671875, 1.0263671875)] {
+        for (sc, x, y, a) in [
+            (Sc::F32, -f32::MAX, f32::MAX, 2f32.powi(-100)),
+            (Sc::F16, 64544.0, 1.0263671875, 1.0263671875),
+        ] {
             let mut b = ProgBuilder::default();
             let ty = Ty::scalar(sc);
-            let bits = |v: f32| if sc == Sc::F16 { u64::from(crate::difffuzz::f32_to_f16_bits(v)) } else { u64::from(v.to_bits()) };
-            let (cx, cy, ca) = (b.konst(ty, &[bits(x)]), b.konst(ty, &[bits(y)]), b.konst(ty, &[bits(a)]));
+            let bits = |v: f32| {
+                if sc == Sc::F16 {
+                    u64::from(crate::difffuzz::f32_to_f16_bits(v))
+                } else {
+                    u64::from(v.to_bits())
+                }
+            };
+            let (cx, cy, ca) = (
+                b.konst(ty, &[bits(x)]),
+                b.konst(ty, &[bits(y)]),
+                b.konst(ty, &[bits(a)]),
+            );
             // Through a select on the input so the compiler cannot fold the constants.
             let k = b.leaf(Ty::scalar(Sc::Bool), &[0]);
             let xs = b.core(ty, op::OpSelect, &[k, cx, cy], Tol::Move, "Select");
             let ys = b.core(ty, op::OpSelect, &[k, cy, cx], Tol::Move, "Select");
             b.glsl(ty, glsl::FMix, &[xs, ys, ca], Tol::Ulps(8), "FMix");
-            assert_fuzz_regression(&format!("FMix {sc:?}"), &b.prog, &fuzz_input(|t, _| (t % 2) as u32));
+            assert_fuzz_regression(
+                &format!("FMix {sc:?}"),
+                &b.prog,
+                &fuzz_input(|t, _| (t % 2) as u32),
+            );
         }
         // Ldexp with an unsigned 8-bit exponent of 128: +128, not -128.
         {
@@ -11513,20 +12389,33 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             let x = b.leaf(f, &[0]);
             let e = b.leaf(Ty::scalar(Sc::U8), &[1]);
             b.glsl(f, glsl::Ldexp, &[x, e], Tol::Exact, "Ldexp");
-            let input = fuzz_input(|t, w| if w == 0 { [0.5f32, 0.25, 0.75, 1e-3][t % 4].to_bits() } else { [128, 127, 100, 1][t % 4] });
+            let input = fuzz_input(|t, w| {
+                if w == 0 {
+                    [0.5f32, 0.25, 0.75, 1e-3][t % 4].to_bits()
+                } else {
+                    [128, 127, 100, 1][t % 4]
+                }
+            });
             assert_fuzz_regression("Ldexp(x, u8 128)", &b.prog, &input);
         }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
+    #[allow(clippy::excessive_precision)] // exact binary values (f16 / f32 bit patterns), written in full
     fn difffuzz_regressions_frem_fmod() {
         // Half FRem / FMod went through a half quotient (1.539 rem 0.00962 gave 0, FMod(65504, -47584) gave -inf), and
         // FMod divided with a reciprocal (FMod(x, x) gave x).
-        use crate::difffuzz::{f32_to_f16_bits, ProgBuilder, Sc, Tol, Ty};
+        use crate::difffuzz::{ProgBuilder, Sc, Tol, Ty, f32_to_f16_bits};
         use crate::spirv_grammar::op;
-        let cases: [(f32, f32); 6] =
-            [(1.5390625, 0.00962066650390625), (65504.0, -47584.0), (-133.75, -133.75), (15.1484375, 2.5), (-7.0, 3.0), (0.3, 0.1)];
+        let cases: [(f32, f32); 6] = [
+            (1.5390625, 0.00962066650390625),
+            (65504.0, -47584.0),
+            (-133.75, -133.75),
+            (15.1484375, 2.5),
+            (-7.0, 3.0),
+            (0.3, 0.1),
+        ];
         for sc in [Sc::F16, Sc::F32] {
             for opc in [op::OpFRem, op::OpFMod] {
                 let mut b = ProgBuilder::default();
@@ -11536,11 +12425,19 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                 b.core(ty, opc, &[x, y], Tol::Ulps(4), "Rem");
                 // FMod(x, x) over many x must be 0.
                 b.core(ty, opc, &[x, x], Tol::Ulps(4), "RemSelf");
-                let bits = |v: f32| if sc == Sc::F16 { u32::from(f32_to_f16_bits(v)) } else { v.to_bits() };
+                let bits = |v: f32| {
+                    if sc == Sc::F16 {
+                        u32::from(f32_to_f16_bits(v))
+                    } else {
+                        v.to_bits()
+                    }
+                };
                 let input = fuzz_input(|t, w| {
                     let (a, c) = cases[t % cases.len()];
                     if t >= cases.len() && w == 0 {
-                        return bits(f32::from_bits(0x3f80_0000 + (mix(t, 0) & 0x007f_ffff)) * (t as f32));
+                        return bits(
+                            f32::from_bits(0x3f80_0000 + (mix(t, 0) & 0x007f_ffff)) * (t as f32),
+                        );
                     }
                     bits(if w == 0 { a } else { c })
                 });
@@ -11557,7 +12454,11 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
         use crate::spirv_grammar::op;
         for sc in [Sc::U8, Sc::I8, Sc::U16, Sc::I16] {
             for n in [1u8, 3] {
-                let opc = if sc.signed() { op::OpSMulExtended } else { op::OpUMulExtended };
+                let opc = if sc.signed() {
+                    op::OpSMulExtended
+                } else {
+                    op::OpUMulExtended
+                };
                 let mut b = ProgBuilder::default();
                 let ty = Ty::new(sc, n);
                 let words: Vec<u16> = (0..n as u16).collect();
@@ -11582,8 +12483,16 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             return;
         }
         let s = crate::difffuzz::campaign(0..50, 4, None, false);
-        assert!(s.failed.is_empty(), "differential fuzzer findings (rerun with scripts/air-fuzz.sh):\n{}", s.failures.join("\n"));
-        assert!(s.ok >= 40, "only {} of 50 cases compared clean: {s:?}", s.ok);
+        assert!(
+            s.failed.is_empty(),
+            "differential fuzzer findings (rerun with scripts/air-fuzz.sh):\n{}",
+            s.failures.join("\n")
+        );
+        assert!(
+            s.ok >= 40,
+            "only {} of 50 cases compared clean: {s:?}",
+            s.ok
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -11647,12 +12556,18 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                 binding_mode: BindingMode::Direct,
                 ..Default::default()
             };
-            let lib = translate_spirv(&spv_to_bytes(&w), &opts).expect("OpSpecConstant defaults must translate");
+            let lib = translate_spirv(&spv_to_bytes(&w), &opts)
+                .expect("OpSpecConstant defaults must translate");
             // oracle_run_compute_words runs with default empty MTLFunctionConstantValues -> must read SPIR-V defaults!
-            let out = oracle_run_compute_words(Some(&lib), None, MslMathMode::Default, &[0u32; 4], 4, 1)
-                .expect("GPU run with unspecialized optional spec constants must succeed");
+            let out =
+                oracle_run_compute_words(Some(&lib), None, MslMathMode::Default, &[0u32; 4], 4, 1)
+                    .expect("GPU run with unspecialized optional spec constants must succeed");
             assert_eq!(out[0], 42, "uint OpSpecConstant default must be 42");
-            assert_eq!(out[1], 3.5f32.to_bits(), "float OpSpecConstant default must be 3.5");
+            assert_eq!(
+                out[1],
+                3.5f32.to_bits(),
+                "float OpSpecConstant default must be 3.5"
+            );
             assert_eq!(out[2], 99, "bool OpSpecConstantTrue default must be true");
         }
 
@@ -11696,10 +12611,26 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
                 binding_mode: BindingMode::ArgumentBuffer,
                 enable_border_emu: true,
                 argbuf0_layout: Some(vec![
-                    ArgSlot { name: "fp_t0".into(), arg_id: 0, n: 0 },
-                    ArgSlot { name: "fp_t0Smplr".into(), arg_id: 1, n: 0 },
-                    ArgSlot { name: "fp_t0Smplr_w".into(), arg_id: 2, n: 0 },
-                    ArgSlot { name: "dm_border".into(), arg_id: 3, n: 0 },
+                    ArgSlot {
+                        name: "fp_t0".into(),
+                        arg_id: 0,
+                        n: 0,
+                    },
+                    ArgSlot {
+                        name: "fp_t0Smplr".into(),
+                        arg_id: 1,
+                        n: 0,
+                    },
+                    ArgSlot {
+                        name: "fp_t0Smplr_w".into(),
+                        arg_id: 2,
+                        n: 0,
+                    },
+                    ArgSlot {
+                        name: "dm_border".into(),
+                        arg_id: 3,
+                        n: 0,
+                    },
                 ]),
                 expected_argbuf0_slots: Some(4),
                 ..Default::default()
@@ -11927,9 +12858,21 @@ kernel void main0(device float4 *src [[buffer(0)]], device float4 *dst [[buffer(
             min_minor: 0,
             binding_mode: BindingMode::ArgumentBuffer,
             argbuf0_layout: Some(vec![
-                ArgSlot { name: "cp_s0".into(), arg_id: 0, n: 0 },
-                ArgSlot { name: "cp_t_cb0_40000000".into(), arg_id: 1, n: 0 },
-                ArgSlot { name: "cp_i_cb0_40000000".into(), arg_id: 2, n: 0 },
+                ArgSlot {
+                    name: "cp_s0".into(),
+                    arg_id: 0,
+                    n: 0,
+                },
+                ArgSlot {
+                    name: "cp_t_cb0_40000000".into(),
+                    arg_id: 1,
+                    n: 0,
+                },
+                ArgSlot {
+                    name: "cp_i_cb0_40000000".into(),
+                    arg_id: 2,
+                    n: 0,
+                },
             ]),
             expected_argbuf0_slots: Some(3),
             ..Default::default()
@@ -11968,16 +12911,22 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
         let mut w_row = w.clone();
         let needle = spv_str_words("cp_t_cb0_40000000");
         let repl = spv_str_words("cp_t_cb0_40000001");
-        if let Some(pos) = w_row.windows(needle.len()).position(|s| s == needle.as_slice()) {
+        if let Some(pos) = w_row
+            .windows(needle.len())
+            .position(|s| s == needle.as_slice())
+        {
             w_row[pos..pos + repl.len()].copy_from_slice(&repl);
         }
-        let err = translate_spirv(&spv_to_bytes(&w_row), &TranslateOptions {
-            platform: TargetPlatform::MacOS,
-            min_major: 14,
-            min_minor: 0,
-            binding_mode: BindingMode::ArgumentBuffer,
-            ..Default::default()
-        })
+        let err = translate_spirv(
+            &spv_to_bytes(&w_row),
+            &TranslateOptions {
+                platform: TargetPlatform::MacOS,
+                min_major: 14,
+                min_minor: 0,
+                binding_mode: BindingMode::ArgumentBuffer,
+                ..Default::default()
+            },
+        )
         .unwrap_err();
         assert!(err.contains("row-fetch pool"), "unexpected err: {err}");
     }
@@ -12261,8 +13210,9 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
         #[cfg(target_os = "macos")]
         {
             let input = vec![0u32; 64];
-            let out = oracle_run_compute_words(Some(&lib), None, MslMathMode::Relaxed, &input, 48, 64)
-                .expect("dmsh_shared_store compute shader must run on Metal GPU");
+            let out =
+                oracle_run_compute_words(Some(&lib), None, MslMathMode::Relaxed, &input, 48, 64)
+                    .expect("dmsh_shared_store compute shader must run on Metal GPU");
             for i in 0..16u32 {
                 let b0 = 0x10 + 4 * i;
                 let want8 = b0 | ((b0 + 1) << 8) | ((b0 + 2) << 16) | ((b0 + 3) << 24);
@@ -12277,7 +13227,11 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
                 assert_eq!(out[(32 + i) as usize], want_dev8, "device store8 word {i}");
                 let h0 = 0x7000 + 2 * i;
                 let want_dev16 = h0 | ((h0 + 1) << 16);
-                assert_eq!(out[(40 + i) as usize], want_dev16, "device store16 word {i}");
+                assert_eq!(
+                    out[(40 + i) as usize],
+                    want_dev16,
+                    "device store16 word {i}"
+                );
             }
         }
     }
@@ -12353,7 +13307,10 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
 
             let lib = translate_spirv(&spv_to_bytes(&w), &mac_zsnap)
                 .expect("hoisted FragCoord.z compared after texture read must match dm_zsnap");
-            assert!(lib.windows(b"air.fwidth.f32".len()).any(|s| s == b"air.fwidth.f32"));
+            assert!(
+                lib.windows(b"air.fwidth.f32".len())
+                    .any(|s| s == b"air.fwidth.f32")
+            );
             #[cfg(target_os = "macos")]
             oracle_verify_pso(&lib, "main0", None).unwrap();
         }
@@ -12405,7 +13362,10 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
 
             let lib = translate_spirv(&spv_to_bytes(&w), &mac_zsnap)
                 .expect("R32_UINT depth fetch bitcast to f32 must match dm_zsnap");
-            assert!(lib.windows(b"air.fwidth.f32".len()).any(|s| s == b"air.fwidth.f32"));
+            assert!(
+                lib.windows(b"air.fwidth.f32".len())
+                    .any(|s| s == b"air.fwidth.f32")
+            );
             #[cfg(target_os = "macos")]
             oracle_verify_pso(&lib, "main0", None).unwrap();
         }
@@ -12932,8 +13892,9 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
         #[cfg(target_os = "macos")]
         {
             let input = vec![0u32; 64];
-            let out = oracle_run_compute_words(Some(&lib), None, MslMathMode::Relaxed, &input, 40, 64)
-                .expect("2-arg dmsh_shared_store must run on Metal GPU");
+            let out =
+                oracle_run_compute_words(Some(&lib), None, MslMathMode::Relaxed, &input, 40, 64)
+                    .expect("2-arg dmsh_shared_store must run on Metal GPU");
             for i in 0..16u32 {
                 let b0 = 0x20 + 4 * i;
                 let want8 = b0 | ((b0 + 1) << 8) | ((b0 + 2) << 16) | ((b0 + 3) << 24);
@@ -12945,14 +13906,24 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
             for i in 0..8u32 {
                 let h0 = 0x7000 + 2 * i;
                 let want_dev16 = h0 | ((h0 + 1) << 16);
-                assert_eq!(out[(32 + i) as usize], want_dev16, "2-arg device store16 word {i}");
+                assert_eq!(
+                    out[(32 + i) as usize],
+                    want_dev16,
+                    "2-arg device store16 word {i}"
+                );
             }
         }
         // Fail-closed: ambiguous (2 Workgroup globals in body) and empty (0 globals in body)
         let err_amb = translate_spirv(&build_spv(true, false), &mac_direct_opts()).unwrap_err();
-        assert!(err_amb.contains("dmsh_shared_store"), "expected dmsh_shared_store rejection on ambiguous globals, got: {err_amb}");
+        assert!(
+            err_amb.contains("dmsh_shared_store"),
+            "expected dmsh_shared_store rejection on ambiguous globals, got: {err_amb}"
+        );
         let err_empty = translate_spirv(&build_spv(false, true), &mac_direct_opts()).unwrap_err();
-        assert!(err_empty.contains("dmsh_shared_store"), "expected dmsh_shared_store rejection on missing global, got: {err_empty}");
+        assert!(
+            err_empty.contains("dmsh_shared_store"),
+            "expected dmsh_shared_store rejection on missing global, got: {err_empty}"
+        );
     }
 
     /// Real SPIR-V form of the 64 Hogwarts `dm_zsnap` shaders (e.g. 043851ac39edeb54 / 37ef90343000a8f4):

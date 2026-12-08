@@ -137,8 +137,7 @@ pub fn write_sidecar_within(
         out.extend_from_slice(&s.len.to_le_bytes());
         out.extend_from_slice(&s.src_off.to_le_bytes());
     }
-    hc_core::util::write_atomic(path, &out)
-        .map_err(|e| crate::error::Error::Msg(e.to_string()))?;
+    hc_core::util::write_atomic(path, &out).map_err(|e| crate::error::Error::Msg(e.to_string()))?;
     Ok(())
 }
 

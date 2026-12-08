@@ -651,11 +651,7 @@ fn cli_pack_then_verify_accepts_then_refuses_one_altered_byte() {
     assert!(t.join("faux.ibota.sig").is_file());
 
     // 1) vérification nominale, avec la clé de l'éditeur
-    let ok = verify_cmd()
-        .arg("--pack")
-        .arg(&pack)
-        .output()
-        .unwrap();
+    let ok = verify_cmd().arg("--pack").arg(&pack).output().unwrap();
     let stdout = String::from_utf8_lossy(&ok.stdout);
     assert!(
         ok.status.success(),
@@ -672,11 +668,7 @@ fn cli_pack_then_verify_accepts_then_refuses_one_altered_byte() {
     let last = bytes.len() - 1;
     bytes[last] ^= 0x01;
     fs::write(&pack, &bytes).unwrap();
-    let bad = verify_cmd()
-        .arg("--pack")
-        .arg(&pack)
-        .output()
-        .unwrap();
+    let bad = verify_cmd().arg("--pack").arg(&pack).output().unwrap();
     assert!(!bad.status.success(), "un octet modifié doit être refusé");
     assert_eq!(bad.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&bad.stderr);

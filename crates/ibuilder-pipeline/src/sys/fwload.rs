@@ -111,7 +111,9 @@ pub fn record(id: FwId) {
 pub fn is_loaded_under(dir: &Path) -> bool {
     let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
-    loaded.iter().any(|l| l.path.starts_with(&canon) || l.path.starts_with(dir))
+    loaded
+        .iter()
+        .any(|l| l.path.starts_with(&canon) || l.path.starts_with(dir))
 }
 
 #[cfg(test)]

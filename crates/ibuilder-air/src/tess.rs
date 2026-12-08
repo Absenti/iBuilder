@@ -84,7 +84,9 @@ fn str_words(s: &str) -> Vec<u32> {
     while !b.len().is_multiple_of(4) {
         b.push(0);
     }
-    b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    b.chunks(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }
 
 fn decode_str(w: &[u32]) -> String {
@@ -122,11 +124,17 @@ impl Module {
         if bytes.len() < 20 || !bytes.len().is_multiple_of(4) {
             return Err("spv:length".into());
         }
-        let w: Vec<u32> = bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let w: Vec<u32> = bytes
+            .chunks(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
         if w[0] != 0x0723_0203 {
             return Err("spv:magic".into());
         }
-        let mut m = Module { header: [w[0], w[1], w[2], w[3], w[4]], ..Default::default() };
+        let mut m = Module {
+            header: [w[0], w[1], w[2], w[3], w[4]],
+            ..Default::default()
+        };
         let mut i = 5;
         let mut cur: Option<Vec<Vec<u32>>> = None;
         while i < w.len() {
@@ -151,10 +159,20 @@ impl Module {
                 op::OpMemoryModel => m.memmodel.push(x),
                 op::OpEntryPoint => m.entries.push(x),
                 op::OpExecutionMode | op::OpExecutionModeId => m.modes.push(x),
-                op::OpString | op::OpSourceExtension | op::OpSource | op::OpSourceContinued | op::OpName
-                | op::OpMemberName | op::OpModuleProcessed => m.debug.push(x),
-                op::OpDecorate | op::OpMemberDecorate | op::OpDecorationGroup | op::OpGroupDecorate
-                | op::OpGroupMemberDecorate | op::OpDecorateId | op::OpDecorateString
+                op::OpString
+                | op::OpSourceExtension
+                | op::OpSource
+                | op::OpSourceContinued
+                | op::OpName
+                | op::OpMemberName
+                | op::OpModuleProcessed => m.debug.push(x),
+                op::OpDecorate
+                | op::OpMemberDecorate
+                | op::OpDecorationGroup
+                | op::OpGroupDecorate
+                | op::OpGroupMemberDecorate
+                | op::OpDecorateId
+                | op::OpDecorateString
                 | op::OpMemberDecorateString => m.annos.push(x),
                 op::OpFunction => cur = Some(vec![x]),
                 _ => m.globals.push(x),
@@ -168,7 +186,17 @@ impl Module {
 
     fn words(&self) -> Vec<u32> {
         let mut v = self.header.to_vec();
-        for s in [&self.caps, &self.exts, &self.imports, &self.memmodel, &self.entries, &self.modes, &self.debug, &self.annos, &self.globals] {
+        for s in [
+            &self.caps,
+            &self.exts,
+            &self.imports,
+            &self.memmodel,
+            &self.entries,
+            &self.modes,
+            &self.debug,
+            &self.annos,
+            &self.globals,
+        ] {
             for x in s {
                 v.extend_from_slice(x);
             }
@@ -200,14 +228,17 @@ impl Module {
     }
 
     fn constant(&mut self, ty: u32, value: u32) -> u32 {
-        if let Some(x) = self.globals.iter().find(|x| opc(x) == op::OpConstant && x.len() == 4 && x[1] == ty && x[3] == value) {
+        if let Some(x) = self
+            .globals
+            .iter()
+            .find(|x| opc(x) == op::OpConstant && x.len() == 4 && x[1] == ty && x[3] == value)
+        {
             return x[2];
         }
         let id = self.id();
         self.globals.push(ins(op::OpConstant, &[ty, id, value]));
         id
     }
-
 
     fn t_u32(&mut self) -> u32 {
         self.intern(op::OpTypeInt, &[32, 0])
@@ -242,20 +273,30 @@ impl Module {
     }
 
     /// A buffer variable `{ elem member[] }` (runtime array of `stride` bytes) bound directly at `[[buffer(binding)]]`
-    fn direct_array(&mut self, name: &str, elem: u32, stride: u32, binding: u32, read_only: bool) -> u32 {
+    fn direct_array(
+        &mut self,
+        name: &str,
+        elem: u32,
+        stride: u32,
+        binding: u32,
+        read_only: bool,
+    ) -> u32 {
         let arr = self.id();
         self.globals.push(ins(op::OpTypeRuntimeArray, &[arr, elem]));
         self.decorate(arr, deco::ArrayStride, &[stride]);
         let st = self.id();
         self.globals.push(ins(op::OpTypeStruct, &[st, arr]));
         self.decorate(st, deco::Block, &[]);
-        self.annos.push(ins(op::OpMemberDecorate, &[st, 0, deco::Offset, 0]));
+        self.annos
+            .push(ins(op::OpMemberDecorate, &[st, 0, deco::Offset, 0]));
         if read_only {
-            self.annos.push(ins(op::OpMemberDecorate, &[st, 0, deco::NonWritable]));
+            self.annos
+                .push(ins(op::OpMemberDecorate, &[st, 0, deco::NonWritable]));
         }
         let pt = self.t_ptr(sc::StorageBuffer, st);
         let v = self.id();
-        self.globals.push(ins(op::OpVariable, &[pt, v, sc::StorageBuffer]));
+        self.globals
+            .push(ins(op::OpVariable, &[pt, v, sc::StorageBuffer]));
         self.decorate(v, deco::DescriptorSet, &[DIRECT_SET]);
         self.decorate(v, deco::Binding, &[binding]);
         if read_only {
@@ -273,11 +314,15 @@ impl Module {
         self.globals.push(ins(op::OpTypeStruct, &v));
         self.decorate(st, deco::Block, &[]);
         for (k, m) in members.iter().enumerate() {
-            self.annos.push(ins(op::OpMemberDecorate, &[st, k as u32, deco::Offset, m.1]));
+            self.annos.push(ins(
+                op::OpMemberDecorate,
+                &[st, k as u32, deco::Offset, m.1],
+            ));
         }
         let pt = self.t_ptr(sc::Uniform, st);
         let var = self.id();
-        self.globals.push(ins(op::OpVariable, &[pt, var, sc::Uniform]));
+        self.globals
+            .push(ins(op::OpVariable, &[pt, var, sc::Uniform]));
         self.decorate(var, deco::DescriptorSet, &[DIRECT_SET]);
         self.decorate(var, deco::Binding, &[binding]);
         self.name(var, name);
@@ -287,7 +332,8 @@ impl Module {
     fn private_var(&mut self, ty: u32, name: &str) -> u32 {
         let pt = self.t_ptr(sc::Private, ty);
         let v = self.id();
-        self.globals.push(ins(op::OpVariable, &[pt, v, sc::Private]));
+        self.globals
+            .push(ins(op::OpVariable, &[pt, v, sc::Private]));
         self.name(v, name);
         v
     }
@@ -314,7 +360,11 @@ impl Module {
     }
 
     fn glsl_import(&mut self) -> u32 {
-        if let Some(x) = self.imports.iter().find(|x| decode_str(&x[2..]) == "GLSL.std.450") {
+        if let Some(x) = self
+            .imports
+            .iter()
+            .find(|x| decode_str(&x[2..]) == "GLSL.std.450")
+        {
             return x[1];
         }
         let id = self.id();
@@ -325,7 +375,9 @@ impl Module {
     }
 
     fn global(&self, id: u32) -> Option<&Vec<u32>> {
-        self.globals.iter().find(|x| x.len() > 1 && result_id(x) == Some(id))
+        self.globals
+            .iter()
+            .find(|x| x.len() > 1 && result_id(x) == Some(id))
     }
 }
 
@@ -335,10 +387,24 @@ fn result_id(x: &[u32]) -> Option<u32> {
         x.get(2).copied()
     } else if matches!(
         o,
-        op::OpTypeVoid | op::OpTypeBool | op::OpTypeInt | op::OpTypeFloat | op::OpTypeVector | op::OpTypeMatrix
-            | op::OpTypeImage | op::OpTypeSampler | op::OpTypeSampledImage | op::OpTypeArray | op::OpTypeRuntimeArray
-            | op::OpTypeStruct | op::OpTypePointer | op::OpTypeFunction | op::OpLabel | op::OpExtInstImport
-            | op::OpString | op::OpDecorationGroup
+        op::OpTypeVoid
+            | op::OpTypeBool
+            | op::OpTypeInt
+            | op::OpTypeFloat
+            | op::OpTypeVector
+            | op::OpTypeMatrix
+            | op::OpTypeImage
+            | op::OpTypeSampler
+            | op::OpTypeSampledImage
+            | op::OpTypeArray
+            | op::OpTypeRuntimeArray
+            | op::OpTypeStruct
+            | op::OpTypePointer
+            | op::OpTypeFunction
+            | op::OpLabel
+            | op::OpExtInstImport
+            | op::OpString
+            | op::OpDecorationGroup
     ) {
         x.get(1).copied()
     } else {
@@ -398,11 +464,25 @@ struct Num {
 fn num_type(m: &Module, t: u32) -> Option<Num> {
     let x = m.global(t)?;
     match opc(x) {
-        op::OpTypeFloat if x[2] == 32 => Some(Num { ty: t, n: 1, float: true, signed: false }),
-        op::OpTypeInt if x[2] == 32 => Some(Num { ty: t, n: 1, float: false, signed: x[3] == 1 }),
+        op::OpTypeFloat if x[2] == 32 => Some(Num {
+            ty: t,
+            n: 1,
+            float: true,
+            signed: false,
+        }),
+        op::OpTypeInt if x[2] == 32 => Some(Num {
+            ty: t,
+            n: 1,
+            float: false,
+            signed: x[3] == 1,
+        }),
         op::OpTypeVector => {
             let c = num_type(m, x[2])?;
-            (c.n == 1 && (2..=4).contains(&x[3])).then_some(Num { ty: t, n: x[3], ..c })
+            (c.n == 1 && (2..=4).contains(&x[3])).then_some(Num {
+                ty: t,
+                n: x[3],
+                ..c
+            })
         }
         _ => None,
     }
@@ -499,7 +579,13 @@ impl Low {
                 id_ty.insert(x[2], x[1]);
             }
         }
-        Ok(Low { m, d, id_ty, io: HashMap::new(), stage })
+        Ok(Low {
+            m,
+            d,
+            id_ty,
+            io: HashMap::new(),
+            stage,
+        })
     }
 
     fn entry_fn(&self) -> u32 {
@@ -559,11 +645,13 @@ impl Low {
             },
         };
         let rest = match io {
-            Io::PerVertexIn { pos_member } | Io::PerVertexOut { pos_member } => match rest.split_first() {
-                Some((mbr, r)) if const_value(&self.m, *mbr) == Some(pos_member) => r,
-                Some(_) => return self.err("per_vertex_member"),
-                None => return self.err("whole_per_vertex_access"),
-            },
+            Io::PerVertexIn { pos_member } | Io::PerVertexOut { pos_member } => {
+                match rest.split_first() {
+                    Some((mbr, r)) if const_value(&self.m, *mbr) == Some(pos_member) => r,
+                    Some(_) => return self.err("per_vertex_member"),
+                    None => return self.err("whole_per_vertex_access"),
+                }
+            }
             _ => rest,
         };
         let comp = match (io, rest) {
@@ -582,28 +670,62 @@ impl Low {
 fn helper_literals(x: &[u32]) -> Option<Vec<usize>> {
     let n = x.len();
     Some(match opc(x) {
-        op::OpTypeVoid | op::OpTypeBool | op::OpTypeFunction | op::OpTypeArray | op::OpTypeStruct
+        op::OpTypeVoid
+        | op::OpTypeBool
+        | op::OpTypeFunction
+        | op::OpTypeArray
+        | op::OpTypeStruct
         | op::OpTypeRuntimeArray => vec![],
         op::OpTypeInt => vec![2, 3],
         op::OpTypeFloat => vec![2],
         op::OpTypeVector => vec![3],
         op::OpTypePointer => vec![2],
         op::OpConstant => (3..n).collect(),
-        op::OpConstantTrue | op::OpConstantFalse | op::OpConstantComposite | op::OpConstantNull => vec![],
+        op::OpConstantTrue | op::OpConstantFalse | op::OpConstantComposite | op::OpConstantNull => {
+            vec![]
+        }
         op::OpVariable => vec![3],
         op::OpFunction => vec![3],
-        op::OpFunctionParameter | op::OpFunctionEnd | op::OpFunctionCall | op::OpLabel | op::OpBranch
-        | op::OpBranchConditional | op::OpReturn | op::OpReturnValue | op::OpPhi => vec![],
+        op::OpFunctionParameter
+        | op::OpFunctionEnd
+        | op::OpFunctionCall
+        | op::OpLabel
+        | op::OpBranch
+        | op::OpBranchConditional
+        | op::OpReturn
+        | op::OpReturnValue
+        | op::OpPhi => vec![],
         op::OpLoad | op::OpStore | op::OpAccessChain => vec![],
         op::OpSelectionMerge => vec![2],
         op::OpLoopMerge => (3..n).collect(),
         op::OpCompositeExtract => (4..n).collect(),
-        op::OpCompositeConstruct | op::OpSelect | op::OpBitcast | op::OpConvertUToF | op::OpConvertFToU => vec![],
+        op::OpCompositeConstruct
+        | op::OpSelect
+        | op::OpBitcast
+        | op::OpConvertUToF
+        | op::OpConvertFToU => vec![],
         op::OpExtInst => vec![4],
-        op::OpIAdd | op::OpISub | op::OpIMul | op::OpUDiv | op::OpUMod | op::OpFAdd | op::OpFSub | op::OpFMul
-        | op::OpFDiv | op::OpIEqual | op::OpINotEqual | op::OpULessThan | op::OpULessThanEqual | op::OpUGreaterThan
-        | op::OpUGreaterThanEqual | op::OpFOrdGreaterThanEqual | op::OpBitwiseAnd | op::OpShiftRightLogical
-        | op::OpLogicalAnd | op::OpLogicalNot | op::OpLogicalOr => vec![],
+        op::OpIAdd
+        | op::OpISub
+        | op::OpIMul
+        | op::OpUDiv
+        | op::OpUMod
+        | op::OpFAdd
+        | op::OpFSub
+        | op::OpFMul
+        | op::OpFDiv
+        | op::OpIEqual
+        | op::OpINotEqual
+        | op::OpULessThan
+        | op::OpULessThanEqual
+        | op::OpUGreaterThan
+        | op::OpUGreaterThanEqual
+        | op::OpFOrdGreaterThanEqual
+        | op::OpBitwiseAnd
+        | op::OpShiftRightLogical
+        | op::OpLogicalAnd
+        | op::OpLogicalNot
+        | op::OpLogicalOr => vec![],
         _ => return None,
     })
 }
@@ -620,7 +742,10 @@ struct Tvert {
 fn merge_tvert(m: &mut Module) -> R<Tvert> {
     let h = Module::parse(TVERT_SPV)?;
     let name_of = |id: u32| -> Option<String> {
-        h.debug.iter().find(|x| opc(x) == op::OpName && x[1] == id).map(|x| decode_str(&x[2..]))
+        h.debug
+            .iter()
+            .find(|x| opc(x) == op::OpName && x[1] == id)
+            .map(|x| decode_str(&x[2..]))
     };
     let fid_of = |f: &Vec<Vec<u32>>| f[0][2];
     let root = h
@@ -639,7 +764,11 @@ fn merge_tvert(m: &mut Module) -> R<Tvert> {
     let mut keep_f: Vec<u32> = vec![root];
     let mut k = 0;
     while k < keep_f.len() {
-        let f = h.funcs.iter().find(|f| fid_of(f) == keep_f[k]).ok_or("ds:tvert_call")?;
+        let f = h
+            .funcs
+            .iter()
+            .find(|f| fid_of(f) == keep_f[k])
+            .ok_or("ds:tvert_call")?;
         for x in f {
             if opc(x) == op::OpFunctionCall && !keep_f.contains(&x[3]) {
                 keep_f.push(x[3]);
@@ -647,7 +776,11 @@ fn merge_tvert(m: &mut Module) -> R<Tvert> {
         }
         k += 1;
     }
-    let funcs: Vec<&Vec<Vec<u32>>> = h.funcs.iter().filter(|f| keep_f.contains(&fid_of(f))).collect();
+    let funcs: Vec<&Vec<Vec<u32>>> = h
+        .funcs
+        .iter()
+        .filter(|f| keep_f.contains(&fid_of(f)))
+        .collect();
     // the globals they use, transitively
     let mut used: HashSet<u32> = HashSet::new();
     let ids_of = |x: &Vec<u32>, used: &mut HashSet<u32>| -> R<()> {
@@ -671,23 +804,29 @@ fn merge_tvert(m: &mut Module) -> R<Tvert> {
             ids_of(x, &mut used)?;
         }
     }
-    let glsl_h = h.imports.iter().find(|x| decode_str(&x[2..]) == "GLSL.std.450").map(|x| x[1]);
+    let glsl_h = h
+        .imports
+        .iter()
+        .find(|x| decode_str(&x[2..]) == "GLSL.std.450")
+        .map(|x| x[1]);
     let glsl_m = m.glsl_import();
     let mut map: HashMap<u32, u32> = HashMap::new();
     if let Some(g) = glsl_h {
         map.insert(g, glsl_m);
     }
-    let remap = |x: &Vec<u32>, map: &mut HashMap<u32, u32>, m: &mut Module, skip_result: bool| -> R<Vec<u32>> {
+    let remap = |x: &Vec<u32>,
+                 map: &mut HashMap<u32, u32>,
+                 m: &mut Module,
+                 skip_result: bool|
+     -> R<Vec<u32>> {
         let lits = helper_literals(x).ok_or_else(|| format!("ds:tvert_opcode:{}", opc(x)))?;
         let rid = result_id(x);
         let mut y = x.clone();
-        for p in 1..y.len() {
-            if lits.contains(&p) || (skip_result && Some(y[p]) == rid && rid_pos(x) == Some(p)) {
+        for (p, yp) in y.iter_mut().enumerate().skip(1) {
+            if lits.contains(&p) || (skip_result && Some(*yp) == rid && rid_pos(x) == Some(p)) {
                 continue;
             }
-            let w = y[p];
-            let n = *map.entry(w).or_insert_with(|| m.id());
-            y[p] = n;
+            *yp = *map.entry(*yp).or_insert_with(|| m.id());
         }
         Ok(y)
     };
@@ -704,17 +843,40 @@ fn merge_tvert(m: &mut Module) -> R<Tvert> {
         let o = opc(&y);
         let dedup = matches!(
             o,
-            op::OpTypeVoid | op::OpTypeBool | op::OpTypeInt | op::OpTypeFloat | op::OpTypeVector | op::OpTypePointer
-                | op::OpTypeFunction | op::OpConstantTrue | op::OpConstantFalse | op::OpConstantComposite
+            op::OpTypeVoid
+                | op::OpTypeBool
+                | op::OpTypeInt
+                | op::OpTypeFloat
+                | op::OpTypeVector
+                | op::OpTypePointer
+                | op::OpTypeFunction
+                | op::OpConstantTrue
+                | op::OpConstantFalse
+                | op::OpConstantComposite
                 | op::OpConstantNull
         );
         let new_id = if o == op::OpConstant {
             m.constant(y[1], y[3])
-        } else if dedup && matches!(o, op::OpTypeVoid | op::OpTypeBool | op::OpTypeInt | op::OpTypeFloat | op::OpTypeVector | op::OpTypePointer | op::OpTypeFunction) {
+        } else if dedup
+            && matches!(
+                o,
+                op::OpTypeVoid
+                    | op::OpTypeBool
+                    | op::OpTypeInt
+                    | op::OpTypeFloat
+                    | op::OpTypeVector
+                    | op::OpTypePointer
+                    | op::OpTypeFunction
+            )
+        {
             m.intern(o, &y[2..])
         } else if dedup {
             // constants: type + operands after the result id
-            let found = m.globals.iter().find(|g| opc(g) == o && g[1] == y[1] && g[3..] == y[3..]).map(|g| g[2]);
+            let found = m
+                .globals
+                .iter()
+                .find(|g| opc(g) == o && g[1] == y[1] && g[3..] == y[3..])
+                .map(|g| g[2]);
             match found {
                 Some(f) => f,
                 None => {
@@ -747,12 +909,21 @@ fn merge_tvert(m: &mut Module) -> R<Tvert> {
         out_funcs.push(nf);
     }
     let root_def = &h.funcs.iter().find(|f| fid_of(f) == root).unwrap();
-    let params: Vec<u32> = root_def.iter().filter(|x| opc(x) == op::OpFunctionParameter).map(|x| map[&x[1]]).collect();
+    let params: Vec<u32> = root_def
+        .iter()
+        .filter(|x| opc(x) == op::OpFunctionParameter)
+        .map(|x| map[&x[1]])
+        .collect();
     let ret = map[&root_def[0][1]];
     let func = map[&root];
     let levels = map[&levels_var];
     m.funcs.extend(out_funcs);
-    Ok(Tvert { func, ret, params, levels })
+    Ok(Tvert {
+        func,
+        ret,
+        params,
+        levels,
+    })
 }
 
 fn rid_pos(x: &[u32]) -> Option<usize> {
@@ -782,22 +953,34 @@ fn mentions(x: &[u32], id: u32) -> bool {
             op::OpBranchConditional => p >= 4,
             op::OpLoad => p >= 4,
             op::OpStore | op::OpCopyMemory => p >= 3,
-            op::OpGroupNonUniformIAdd | op::OpGroupNonUniformFAdd | op::OpGroupNonUniformIMul | op::OpGroupNonUniformFMul
-            | op::OpGroupNonUniformSMin | op::OpGroupNonUniformUMin | op::OpGroupNonUniformFMin | op::OpGroupNonUniformSMax
-            | op::OpGroupNonUniformUMax | op::OpGroupNonUniformFMax | op::OpGroupNonUniformBitwiseAnd
-            | op::OpGroupNonUniformBitwiseOr | op::OpGroupNonUniformBitwiseXor | op::OpGroupNonUniformLogicalAnd
-            | op::OpGroupNonUniformLogicalOr | op::OpGroupNonUniformLogicalXor | op::OpGroupNonUniformBallotBitCount => p == 4,
+            op::OpGroupNonUniformIAdd
+            | op::OpGroupNonUniformFAdd
+            | op::OpGroupNonUniformIMul
+            | op::OpGroupNonUniformFMul
+            | op::OpGroupNonUniformSMin
+            | op::OpGroupNonUniformUMin
+            | op::OpGroupNonUniformFMin
+            | op::OpGroupNonUniformSMax
+            | op::OpGroupNonUniformUMax
+            | op::OpGroupNonUniformFMax
+            | op::OpGroupNonUniformBitwiseAnd
+            | op::OpGroupNonUniformBitwiseOr
+            | op::OpGroupNonUniformBitwiseXor
+            | op::OpGroupNonUniformLogicalAnd
+            | op::OpGroupNonUniformLogicalOr
+            | op::OpGroupNonUniformLogicalXor
+            | op::OpGroupNonUniformBallotBitCount => p == 4,
             _ => false,
         }
     };
     (1..n).any(|p| x[p] == id && !lit(p))
 }
 
+/// How one access chain on a lowered variable is rewritten (its new instructions go to the `Vec`).
+type LowerChain<'a> = dyn FnMut(&mut Low, &Chain, &mut Vec<Vec<u32>>) -> R<Access> + 'a;
+
 /// Rewrites every function's instructions: access chains and loads / stores through the lowered variables
-fn rewrite_bodies(
-    lw: &mut Low,
-    lower_chain: &mut dyn FnMut(&mut Low, &Chain, &mut Vec<Vec<u32>>) -> R<Access>,
-) -> R<()> {
+fn rewrite_bodies(lw: &mut Low, lower_chain: &mut LowerChain<'_>) -> R<()> {
     let funcs = std::mem::take(&mut lw.m.funcs);
     let mut out_funcs = Vec::with_capacity(funcs.len());
     for f in funcs {
@@ -810,7 +993,13 @@ fn rewrite_bodies(
                 if let Some(io) = lw.io.get(&x[3]).copied() {
                     let c = lw.chain(io, &x[4..], x[1])?;
                     let a = lower_chain(lw, &c, &mut nf)?;
-                    if let Access::Ptr { ptr_ty, base, ref idx, .. } = a {
+                    if let Access::Ptr {
+                        ptr_ty,
+                        base,
+                        ref idx,
+                        ..
+                    } = a
+                    {
                         let mut v = vec![ptr_ty, x[2], base];
                         v.extend(idx);
                         nf.push(ins(op::OpAccessChain, &v));
@@ -829,7 +1018,12 @@ fn rewrite_bodies(
                     None => match lw.io.get(&ptr).copied() {
                         // a whole patch variable (a vec4) loaded or stored without a chain
                         Some(io @ (Io::DomPatchIn { ty, .. } | Io::PatchOut { ty, .. })) => {
-                            let c = Chain { io, cp: None, comp: None, ty };
+                            let c = Chain {
+                                io,
+                                cp: None,
+                                comp: None,
+                                ty,
+                            };
                             Some(lower_chain(lw, &c, &mut nf)?)
                         }
                         Some(_) => return lw.err("whole_variable_load"),
@@ -845,7 +1039,12 @@ fn rewrite_bodies(
                         }
                         nf.push(ins(op::OpCopyObject, &[x[1], x[2], vid]));
                     }
-                    Some(Access::Ptr { ptr_ty, base, idx, conv }) => {
+                    Some(Access::Ptr {
+                        ptr_ty,
+                        base,
+                        idx,
+                        conv,
+                    }) => {
                         let p = if lw.io.contains_key(&ptr) {
                             let p = lw.m.id();
                             let mut v = vec![ptr_ty, p, base];
@@ -873,7 +1072,12 @@ fn rewrite_bodies(
                     Some(a) => Some(a.clone()),
                     None => match lw.io.get(&ptr).copied() {
                         Some(io @ Io::PatchOut { ty, .. }) => {
-                            let c = Chain { io, cp: None, comp: None, ty };
+                            let c = Chain {
+                                io,
+                                cp: None,
+                                comp: None,
+                                ty,
+                            };
                             Some(lower_chain(lw, &c, &mut nf)?)
                         }
                         Some(_) => return lw.err("whole_variable_store"),
@@ -882,7 +1086,12 @@ fn rewrite_bodies(
                 };
                 match a {
                     Some(Access::Read { .. }) => return lw.err("input_store"),
-                    Some(Access::Ptr { ptr_ty, base, idx, conv }) => {
+                    Some(Access::Ptr {
+                        ptr_ty,
+                        base,
+                        idx,
+                        conv,
+                    }) => {
                         let p = if lw.io.contains_key(&ptr) {
                             let p = lw.m.id();
                             let mut v = vec![ptr_ty, p, base];
@@ -896,7 +1105,11 @@ fn rewrite_bodies(
                             None => x[2],
                             Some((stored_ty, _)) => {
                                 let r = lw.m.id();
-                                let conv_op = if lw.m.global(stored_ty).is_some_and(|t| opc(t) == op::OpTypeFloat && t[2] == 16) {
+                                let conv_op = if lw
+                                    .m
+                                    .global(stored_ty)
+                                    .is_some_and(|t| opc(t) == op::OpTypeFloat && t[2] == 16)
+                                {
                                     op::OpFConvert
                                 } else {
                                     op::OpBitcast
@@ -935,14 +1148,22 @@ enum Access {
     Read { value: (u32, u32) },
     /// an output: a chain `base[idx...]` of type `ptr_ty`; `conv`: the stored type and the conversion a load needs
     /// (stores convert the other way)
-    Ptr { ptr_ty: u32, base: u32, idx: Vec<u32>, conv: Option<(u32, u16)> },
+    Ptr {
+        ptr_ty: u32,
+        base: u32,
+        idx: Vec<u32>,
+        conv: Option<(u32, u16)>,
+    },
 }
 
 /// Removes the given variables (their declarations, names, decorations and entry-point interface entries)
 fn drop_vars(m: &mut Module, gone: &HashSet<u32>) {
-    m.globals.retain(|x| !(opc(x) == op::OpVariable && gone.contains(&x[2])));
-    m.debug.retain(|x| !(matches!(opc(x), op::OpName) && gone.contains(&x[1])));
-    m.annos.retain(|x| !(opc(x) == op::OpDecorate && gone.contains(&x[1])));
+    m.globals
+        .retain(|x| !(opc(x) == op::OpVariable && gone.contains(&x[2])));
+    m.debug
+        .retain(|x| !(matches!(opc(x), op::OpName) && gone.contains(&x[1])));
+    m.annos
+        .retain(|x| !(opc(x) == op::OpDecorate && gone.contains(&x[1])));
     for e in &mut m.entries {
         let nw = crate::tess::name_words(e);
         let mut v: Vec<u32> = e[1..3 + nw].to_vec();
@@ -965,13 +1186,19 @@ fn name_words(e: &[u32]) -> usize {
 /// Retypes builtin input variables into Private ones (their decorations go): the prologue stores their values
 fn to_private(m: &mut Module, vars: &[u32]) -> R<()> {
     for v in vars {
-        let k = m.globals.iter().position(|x| opc(x) == op::OpVariable && x[2] == *v).ok_or("spv:var")?;
+        let k = m
+            .globals
+            .iter()
+            .position(|x| opc(x) == op::OpVariable && x[2] == *v)
+            .ok_or("spv:var")?;
         let (t, _) = pointee(m, m.globals[k][1]).ok_or("spv:var_type")?;
         let pt = m.t_ptr(sc::Private, t);
         // the pointer type may be declared after the variable: move the variable to the end of the globals
         let x = m.globals.remove(k);
-        m.globals.push(ins(op::OpVariable, &[pt, x[2], sc::Private]));
-        m.annos.retain(|x| !(opc(x) == op::OpDecorate && x[1] == *v));
+        m.globals
+            .push(ins(op::OpVariable, &[pt, x[2], sc::Private]));
+        m.annos
+            .retain(|x| !(opc(x) == op::OpDecorate && x[1] == *v));
         for e in &mut m.entries {
             let nw = name_words(e);
             let mut w: Vec<u32> = e[1..3 + nw].to_vec();
@@ -987,7 +1214,8 @@ fn retype_private_chains(m: &mut Module, vars: &HashSet<u32>) {
     let mut fixes: Vec<(usize, usize, u32)> = Vec::new();
     for (fi, f) in m.funcs.iter().enumerate() {
         for (k, x) in f.iter().enumerate() {
-            if matches!(opc(x), op::OpAccessChain | op::OpInBoundsAccessChain) && vars.contains(&x[3])
+            if matches!(opc(x), op::OpAccessChain | op::OpInBoundsAccessChain)
+                && vars.contains(&x[3])
                 && let Some((t, s)) = pointee(m, x[1])
                 && s != sc::Private
             {
@@ -1003,10 +1231,23 @@ fn retype_private_chains(m: &mut Module, vars: &HashSet<u32>) {
 
 /// Inserts `pro` at the start of the entry function's first block (after its OpVariables). With `exit_if` = Some(cond),
 /// the block then ends `if (cond) return;` and the function's original first block follows under its own label.
-fn insert_prologue(m: &mut Module, entry: u32, pro: Vec<Vec<u32>>, extra_vars: Vec<Vec<u32>>, exit_if: Option<u32>) -> R<()> {
-    let fi = m.funcs.iter().position(|f| f[0][2] == entry).ok_or("spv:entry")?;
+fn insert_prologue(
+    m: &mut Module,
+    entry: u32,
+    pro: Vec<Vec<u32>>,
+    extra_vars: Vec<Vec<u32>>,
+    exit_if: Option<u32>,
+) -> R<()> {
+    let fi = m
+        .funcs
+        .iter()
+        .position(|f| f[0][2] == entry)
+        .ok_or("spv:entry")?;
     let mut f = std::mem::take(&mut m.funcs[fi]);
-    let lab = f.iter().position(|x| opc(x) == op::OpLabel).ok_or("spv:entry_label")?;
+    let lab = f
+        .iter()
+        .position(|x| opc(x) == op::OpLabel)
+        .ok_or("spv:entry_label")?;
     let mut after = lab + 1;
     while after < f.len() && opc(&f[after]) == op::OpVariable {
         after += 1;
@@ -1056,7 +1297,12 @@ pub fn lower_hull(spv: &[u8]) -> R<(Vec<u8>, HullFacts)> {
     let mut retyped: Vec<(u32, u32)> = Vec::new(); // (var, builtin)
     let mut slots_cp: HashSet<u32> = HashSet::new();
     let mut slots_patch: HashSet<u32> = HashSet::new();
-    let vars: Vec<Vec<u32>> = lw.m.globals.iter().filter(|x| opc(x) == op::OpVariable && (x[3] == sc::Input || x[3] == sc::Output)).cloned().collect();
+    let vars: Vec<Vec<u32>> =
+        lw.m.globals
+            .iter()
+            .filter(|x| opc(x) == op::OpVariable && (x[3] == sc::Input || x[3] == sc::Output))
+            .cloned()
+            .collect();
     for v in &vars {
         let (id, input) = (v[2], v[3] == sc::Input);
         let (t, _) = pointee(&lw.m, v[1]).ok_or("hs:var_type")?;
@@ -1074,10 +1320,17 @@ pub fn lower_hull(spv: &[u8]) -> R<(Vec<u8>, HullFacts)> {
                 (false, bi::TessLevelOuter | bi::TessLevelInner) => {
                     let want = if b == bi::TessLevelOuter { 4 } else { 2 };
                     match array_of(&lw.m, t) {
-                        Some((e, n)) if n == want && num_type(&lw.m, e).is_some_and(|x| x.float && x.n == 1) => {}
+                        Some((e, n))
+                            if n == want
+                                && num_type(&lw.m, e).is_some_and(|x| x.float && x.n == 1) => {}
                         _ => return lw.err("level_type"),
                     }
-                    lw.io.insert(id, Io::Level { base: if b == bi::TessLevelOuter { 0 } else { 4 } });
+                    lw.io.insert(
+                        id,
+                        Io::Level {
+                            base: if b == bi::TessLevelOuter { 0 } else { 4 },
+                        },
+                    );
                 }
                 (true, b) => return lw.err(format!("builtin_in:{b}")),
                 (false, b) => return lw.err(format!("builtin_out:{b}")),
@@ -1088,7 +1341,9 @@ pub fn lower_hull(spv: &[u8]) -> R<(Vec<u8>, HullFacts)> {
         let loc = lw.d.location.get(&id).copied();
         if patch {
             // a patch output: one 4-component slot (dmsh_tess _slot_struct)
-            let (Some(l), false) = (loc, input) else { return lw.err("patch_input") };
+            let (Some(l), false) = (loc, input) else {
+                return lw.err("patch_input");
+            };
             match num_type(&lw.m, t) {
                 Some(n) if n.n == 4 && l < PATCH_SLOTS && slots_patch.insert(l) => {
                     lw.io.insert(id, Io::PatchOut { slot: l, ty: t });
@@ -1097,17 +1352,32 @@ pub fn lower_hull(spv: &[u8]) -> R<(Vec<u8>, HullFacts)> {
             }
             continue;
         }
-        let Some((elem, _len)) = array_of(&lw.m, t) else { return lw.err("io_not_array") };
+        let Some((elem, _len)) = array_of(&lw.m, t) else {
+            return lw.err("io_not_array");
+        };
         if let Some(pos) = per_vertex_position(&lw.m, &lw.d, elem) {
-            let Some(pos_member) = pos else { return lw.err("per_vertex_no_position") };
-            lw.io.insert(id, if input { Io::PerVertexIn { pos_member } } else { Io::PerVertexOut { pos_member } });
+            let Some(pos_member) = pos else {
+                return lw.err("per_vertex_no_position");
+            };
+            lw.io.insert(
+                id,
+                if input {
+                    Io::PerVertexIn { pos_member }
+                } else {
+                    Io::PerVertexOut { pos_member }
+                },
+            );
             if !input && !slots_cp.insert(CP_SLOTS - 1) {
                 return lw.err("out_slot_twice");
             }
             continue;
         }
-        let Some(l) = loc.filter(|l| *l < 32) else { return lw.err("location") };
-        let Some(n) = num_type(&lw.m, elem) else { return lw.err("io_type") };
+        let Some(l) = loc.filter(|l| *l < 32) else {
+            return lw.err("location");
+        };
+        let Some(n) = num_type(&lw.m, elem) else {
+            return lw.err("io_type");
+        };
         if input {
             lw.io.insert(id, Io::HullIn { base: 16 + 4 * l });
         } else {
@@ -1133,8 +1403,10 @@ pub fn lower_hull(spv: &[u8]) -> R<(Vec<u8>, HullFacts)> {
     let b_lev = lw.m.direct_array("spvTessLevel", f16, 2, HS_LEVELS, false);
     let b_patch = lw.m.direct_array("spvPatchOut", v4, 16, HS_PATCH, false);
     let b_out = lw.m.direct_array("spvOut", v4, 16, HS_OUT, false);
-    let b_par = lw.m.direct_uniform("spvIndirectParams", &[(u, 0), (u, 4)], HS_PARAMS);
-    let v_lii = lw.m.builtin_input(u, bi::LocalInvocationIndex, "gl_InvocationID");
+    let b_par =
+        lw.m.direct_uniform("spvIndirectParams", &[(u, 0), (u, 4)], HS_PARAMS);
+    let v_lii =
+        lw.m.builtin_input(u, bi::LocalInvocationIndex, "gl_InvocationID");
     let v_wg = lw.m.builtin_input(uv3, bi::WorkgroupId, "gl_PrimitiveID");
     let p_prim = lw.m.private_var(u, "dm_prim");
     let p_n = lw.m.private_var(u, "dm_n");
@@ -1146,8 +1418,14 @@ pub fn lower_hull(spv: &[u8]) -> R<(Vec<u8>, HullFacts)> {
         let prim = lw.load(u, p_prim, out);
         match c.io {
             Io::HullIn { .. } | Io::PerVertexIn { .. } => {
-                let base = if let Io::HullIn { base, .. } = c.io { base } else { 0 };
-                let Some(want) = num_type(&lw.m, c.ty) else { return lw.err("input_type") };
+                let base = if let Io::HullIn { base, .. } = c.io {
+                    base
+                } else {
+                    0
+                };
+                let Some(want) = num_type(&lw.m, c.ty) else {
+                    return lw.err("input_type");
+                };
                 let cp = lw.as_uint(c.cp.unwrap(), out)?;
                 let n = lw.load(u, p_n, out);
                 let b = lw.m.t_bool();
@@ -1201,7 +1479,12 @@ pub fn lower_hull(spv: &[u8]) -> R<(Vec<u8>, HullFacts)> {
                 let e = lw.bin(op::OpIAdd, u, e, i, out);
                 let f16 = lw.m.intern(op::OpTypeFloat, &[16]);
                 let pt = lw.m.t_ptr(sc::StorageBuffer, f16);
-                Ok(Access::Ptr { ptr_ty: pt, base: b_lev, idx: vec![c0, e], conv: Some((f16, op::OpFConvert)) })
+                Ok(Access::Ptr {
+                    ptr_ty: pt,
+                    base: b_lev,
+                    idx: vec![c0, e],
+                    conv: Some((f16, op::OpFConvert)),
+                })
             }
             Io::DomIn { .. } | Io::DomPatchIn { .. } => unreachable!(),
         }
@@ -1221,7 +1504,14 @@ pub fn lower_hull(spv: &[u8]) -> R<(Vec<u8>, HullFacts)> {
     let n = lw.load(u, pn, &mut pro);
     pro.push(ins(op::OpStore, &[p_n, n]));
     for (v, b) in &retyped {
-        let (t, _) = pointee(&lw.m, lw.m.globals.iter().find(|x| opc(x) == op::OpVariable && x[2] == *v).unwrap()[1]).unwrap();
+        let (t, _) = pointee(
+            &lw.m,
+            lw.m.globals
+                .iter()
+                .find(|x| opc(x) == op::OpVariable && x[2] == *v)
+                .unwrap()[1],
+        )
+        .unwrap();
         let val = match *b {
             bi::InvocationId => lii,
             bi::PrimitiveId => prim,
@@ -1248,7 +1538,10 @@ pub fn lower_hull(spv: &[u8]) -> R<(Vec<u8>, HullFacts)> {
     drop_vars(&mut lw.m, &gone);
     finish_entry(&mut lw.m, emodel::GLCompute, &[v_lii, v_wg]);
     lw.m.modes.retain(|x| x[1] != entry);
-    lw.m.modes.push(ins(op::OpExecutionMode, &[entry, emode::LocalSize, 32, 1, 1]));
+    lw.m.modes.push(ins(
+        op::OpExecutionMode,
+        &[entry, emode::LocalSize, 32, 1, 1],
+    ));
     Ok((to_bytes(&lw.m.words()), HullFacts { out_cp: k_out }))
 }
 
@@ -1268,7 +1561,14 @@ fn finish_entry(m: &mut Module, model: u32, add: &[u32]) {
 
 /// Loads the value of type `want` (32-bit scalar or vector) from words `w0..` of the uint array buffer `buf`, each word
 /// zero unless `inb`
-fn read_words(lw: &mut Low, buf: u32, w0: u32, want: Num, inb: u32, out: &mut Vec<Vec<u32>>) -> R<Access> {
+fn read_words(
+    lw: &mut Low,
+    buf: u32,
+    w0: u32,
+    want: Num,
+    inb: u32,
+    out: &mut Vec<Vec<u32>>,
+) -> R<Access> {
     let u = lw.m.t_u32();
     let c0 = lw.m.u(0);
     let ptr = lw.m.t_ptr(sc::StorageBuffer, u);
@@ -1305,16 +1605,29 @@ fn read_words(lw: &mut Low, buf: u32, w0: u32, want: Num, inb: u32, out: &mut Ve
         bits
     };
     lw.id_ty.insert(val, want.ty);
-    Ok(Access::Read { value: (want.ty, val) })
+    Ok(Access::Read {
+        value: (want.ty, val),
+    })
 }
 
 /// A chain into float4 slot `e` of the vec4 buffer `buf`, for a value of the slot's own type `ty` (bitcast when integer)
-fn out_slot(lw: &mut Low, buf: u32, e: u32, ty: u32, c: &Chain, out: &mut Vec<Vec<u32>>) -> R<Access> {
+fn out_slot(
+    lw: &mut Low,
+    buf: u32,
+    e: u32,
+    ty: u32,
+    c: &Chain,
+    out: &mut Vec<Vec<u32>>,
+) -> R<Access> {
     let c0 = lw.m.u(0);
     let f32t = lw.m.t_f32();
     let v4 = lw.m.t_vec(f32t, 4);
-    let Some(want) = num_type(&lw.m, c.ty) else { return lw.err("output_type") };
-    let Some(slot_ty) = num_type(&lw.m, ty) else { return lw.err("output_type") };
+    let Some(want) = num_type(&lw.m, c.ty) else {
+        return lw.err("output_type");
+    };
+    let Some(slot_ty) = num_type(&lw.m, ty) else {
+        return lw.err("output_type");
+    };
     let mut idx = vec![c0, e];
     let stored = match c.comp {
         None => v4,
@@ -1324,12 +1637,20 @@ fn out_slot(lw: &mut Low, buf: u32, e: u32, ty: u32, c: &Chain, out: &mut Vec<Ve
             f32t
         }
     };
-    if (c.comp.is_none() && want.n != 4) || (c.comp.is_some() && want.n != 1) || want.float != slot_ty.float {
+    if (c.comp.is_none() && want.n != 4)
+        || (c.comp.is_some() && want.n != 1)
+        || want.float != slot_ty.float
+    {
         return lw.err("output_access_type");
     }
     let pt = lw.m.t_ptr(sc::StorageBuffer, stored);
     let conv = (!want.float).then_some((stored, op::OpBitcast));
-    Ok(Access::Ptr { ptr_ty: pt, base: buf, idx, conv })
+    Ok(Access::Ptr {
+        ptr_ty: pt,
+        base: buf,
+        idx,
+        conv,
+    })
 }
 
 /// Lowers a domain shader's SPIR-V into a `Vertex` module the AIR translator emits as the engine's domain vertex function
@@ -1347,13 +1668,24 @@ pub fn lower_domain(spv: &[u8], md: u32) -> R<Vec<u8>> {
         }
         match x[2] {
             // the mode is the control section's (md), as the MSL path takes it; SPIR-V's is the translator's default
-            emode::Triangles | emode::Quads | emode::SpacingEqual | emode::SpacingFractionalEven
-            | emode::SpacingFractionalOdd | emode::VertexOrderCw | emode::VertexOrderCcw | emode::PointMode => {}
+            emode::Triangles
+            | emode::Quads
+            | emode::SpacingEqual
+            | emode::SpacingFractionalEven
+            | emode::SpacingFractionalOdd
+            | emode::VertexOrderCw
+            | emode::VertexOrderCcw
+            | emode::PointMode => {}
             m2 => return lw.err(format!("mode:{m2}")),
         }
     }
     let mut retyped: Vec<(u32, u32)> = Vec::new();
-    let vars: Vec<Vec<u32>> = lw.m.globals.iter().filter(|x| opc(x) == op::OpVariable && x[3] == sc::Input).cloned().collect();
+    let vars: Vec<Vec<u32>> =
+        lw.m.globals
+            .iter()
+            .filter(|x| opc(x) == op::OpVariable && x[3] == sc::Input)
+            .cloned()
+            .collect();
     for v in &vars {
         let id = v[2];
         let (t, _) = pointee(&lw.m, v[1]).ok_or("ds:var_type")?;
@@ -1389,13 +1721,19 @@ pub fn lower_domain(spv: &[u8], md: u32) -> R<Vec<u8>> {
             }
             continue;
         }
-        let Some((elem, _)) = array_of(&lw.m, t) else { return lw.err("io_not_array") };
+        let Some((elem, _)) = array_of(&lw.m, t) else {
+            return lw.err("io_not_array");
+        };
         if let Some(pos) = per_vertex_position(&lw.m, &lw.d, elem) {
-            let Some(pos_member) = pos else { return lw.err("per_vertex_no_position") };
+            let Some(pos_member) = pos else {
+                return lw.err("per_vertex_no_position");
+            };
             lw.io.insert(id, Io::PerVertexIn { pos_member });
             continue;
         }
-        let Some(l) = loc.filter(|l| *l < 32) else { return lw.err("location") };
+        let Some(l) = loc.filter(|l| *l < 32) else {
+            return lw.err("location");
+        };
         match num_type(&lw.m, elem) {
             // dmsh_tess.domain: every control point input is one 4-component slot
             Some(n) if n.n == 4 => {
@@ -1409,7 +1747,8 @@ pub fn lower_domain(spv: &[u8], md: u32) -> R<Vec<u8>> {
     let f32t = lw.m.t_f32();
     let uv4 = lw.m.t_vec(u, 4);
     let b_buf = lw.m.direct_array("dm_tbuf", u, 4, DS_BUF, true);
-    let b_info = lw.m.direct_uniform("dm_tinfo", &[(uv4, 0), (uv4, 16)], DS_INFO);
+    let b_info =
+        lw.m.direct_uniform("dm_tinfo", &[(uv4, 0), (uv4, 16)], DS_INFO);
     let v_vid = lw.m.builtin_input(u, bi::VertexIndex, "dm_vid");
     let p_prim = lw.m.private_var(u, "dm_prim");
     let p_ncp = lw.m.private_var(u, "dm_ncp");
@@ -1418,7 +1757,9 @@ pub fn lower_domain(spv: &[u8], md: u32) -> R<Vec<u8>> {
     let c0 = lw.m.u(0);
     let mut lower = |lw: &mut Low, c: &Chain, out: &mut Vec<Vec<u32>>| -> R<Access> {
         let u = lw.m.t_u32();
-        let Some(want) = num_type(&lw.m, c.ty) else { return lw.err("input_type") };
+        let Some(want) = num_type(&lw.m, c.ty) else {
+            return lw.err("input_type");
+        };
         let (slot, patch) = match c.io {
             Io::DomIn { slot, .. } => (slot, false),
             Io::PerVertexIn { .. } => (CP_SLOTS - 1, false),
@@ -1503,7 +1844,10 @@ pub fn lower_domain(spv: &[u8], md: u32) -> R<Vec<u8>> {
         };
         let bits = word(&mut lw, wj, &mut pro);
         let h2 = lw.m.id();
-        pro.push(ins(op::OpExtInst, &[v2, h2, glsl_id, glsl::UnpackHalf2x16, bits]));
+        pro.push(ins(
+            op::OpExtInst,
+            &[v2, h2, glsl_id, glsl::UnpackHalf2x16, bits],
+        ));
         for (h, cidx) in [(0u32, 2 * j), (1, 2 * j + 1)] {
             let x = lw.m.id();
             pro.push(ins(op::OpCompositeExtract, &[f32t, x, h2, h]));
@@ -1548,7 +1892,14 @@ pub fn lower_domain(spv: &[u8], md: u32) -> R<Vec<u8>> {
     let ppw = lw.mad(prim, PATCH_SLOTS * 4, z16, &mut pro);
     pro.push(ins(op::OpStore, &[p_pp, ppw]));
     for (v, b) in &retyped {
-        let (t, _) = pointee(&lw.m, lw.m.globals.iter().find(|x| opc(x) == op::OpVariable && x[2] == *v).unwrap()[1]).unwrap();
+        let (t, _) = pointee(
+            &lw.m,
+            lw.m.globals
+                .iter()
+                .find(|x| opc(x) == op::OpVariable && x[2] == *v)
+                .unwrap()[1],
+        )
+        .unwrap();
         let val = match *b {
             bi::TessCoord => {
                 if t != tv.ret {
@@ -1583,7 +1934,11 @@ pub fn lower_domain(spv: &[u8], md: u32) -> R<Vec<u8>> {
 impl Module {
     fn constant_true(&mut self) -> u32 {
         let b = self.t_bool();
-        if let Some(x) = self.globals.iter().find(|x| opc(x) == op::OpConstantTrue && x[1] == b) {
+        if let Some(x) = self
+            .globals
+            .iter()
+            .find(|x| opc(x) == op::OpConstantTrue && x[1] == b)
+        {
             return x[2];
         }
         let id = self.id();
@@ -1605,7 +1960,9 @@ mod tests {
     /// does not carry them (README, scripts/check-forbidden-files.sh). Unset: the tests that need them say so and pass.
     fn real_fixtures(test: &str) -> Option<Vec<(String, Vec<u8>)>> {
         let Ok(dir) = std::env::var("IBUILDER_TESS_FIXTURES") else {
-            eprintln!("{test}: SKIP real-game shapes: IBUILDER_TESS_FIXTURES is not set (a folder of <key>.spv, <key>_b.metal, <key>_b.json)");
+            eprintln!(
+                "{test}: SKIP real-game shapes: IBUILDER_TESS_FIXTURES is not set (a folder of <key>.spv, <key>_b.metal, <key>_b.json)"
+            );
             return None;
         };
         let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
@@ -1623,14 +1980,27 @@ mod tests {
 
     /// The hulls (`model` TessellationControl) or the domains to test: the synthetic one, then the real ones if any
     fn shapes(test: &str, model: u32) -> Vec<(String, Vec<u8>)> {
-        let syn = if model == emodel::TessellationControl { SYN_HS } else { SYN_DS };
+        let syn = if model == emodel::TessellationControl {
+            SYN_HS
+        } else {
+            SYN_DS
+        };
         let mut v = vec![("synthetic".to_string(), syn.to_vec())];
-        v.extend(real_fixtures(test).into_iter().flatten().filter(|(_, b)| model_and_modes(b).0 == model));
+        v.extend(
+            real_fixtures(test)
+                .into_iter()
+                .flatten()
+                .filter(|(_, b)| model_and_modes(b).0 == model),
+        );
         v
     }
 
     fn words(b: &[u8]) -> Vec<u32> {
-        b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect()
     }
 
     /// The entry's execution model and the module's execution modes
@@ -1651,18 +2021,33 @@ mod tests {
 
     /// spirv-val on a lowered module, when the tool is installed (the lowering's output must be valid SPIR-V)
     fn spirv_val(spv: &[u8]) {
-        let p = std::env::temp_dir().join(format!("ibnx-tess-{}-{}.spv", std::process::id(), spv.len()));
+        let p = std::env::temp_dir().join(format!(
+            "ibnx-tess-{}-{}.spv",
+            std::process::id(),
+            spv.len()
+        ));
         std::fs::write(&p, spv).unwrap();
-        let r = std::process::Command::new("spirv-val").arg("--target-env").arg("vulkan1.1").arg(&p).output();
+        let r = std::process::Command::new("spirv-val")
+            .arg("--target-env")
+            .arg("vulkan1.1")
+            .arg(&p)
+            .output();
         let _ = std::fs::remove_file(&p);
         if let Ok(o) = r {
-            assert!(o.status.success(), "spirv-val: {}", String::from_utf8_lossy(&o.stderr));
+            assert!(
+                o.status.success(),
+                "spirv-val: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
         }
     }
 
     #[test]
     fn hulls_lower_to_a_compute_kernel() {
-        for (k, spv) in shapes("hulls_lower_to_a_compute_kernel", emodel::TessellationControl) {
+        for (k, spv) in shapes(
+            "hulls_lower_to_a_compute_kernel",
+            emodel::TessellationControl,
+        ) {
             let (low, facts) = lower_hull(&spv).unwrap_or_else(|e| panic!("{k}: {e}"));
             assert_eq!(facts.out_cp, 3, "{k}");
             let (model, modes) = model_and_modes(&low);
@@ -1676,7 +2061,10 @@ mod tests {
 
     #[test]
     fn domains_lower_to_a_vertex_function() {
-        for (k, spv) in shapes("domains_lower_to_a_vertex_function", emodel::TessellationEvaluation) {
+        for (k, spv) in shapes(
+            "domains_lower_to_a_vertex_function",
+            emodel::TessellationEvaluation,
+        ) {
             let low = lower_domain(&spv, 1).unwrap_or_else(|e| panic!("{k}: {e}"));
             let (model, modes) = model_and_modes(&low);
             assert_eq!(model, emodel::Vertex, "{k}");
@@ -1699,7 +2087,8 @@ mod tests {
     fn lowered_shapes_translate() {
         for (k, spv) in shapes("lowered_shapes_translate", emodel::TessellationControl) {
             let (low, _) = lower_hull(&spv).unwrap();
-            let lib = crate::translate_spirv(&low, &crate::TranslateOptions::default()).unwrap_or_else(|e| panic!("{k}: {e}"));
+            let lib = crate::translate_spirv(&low, &crate::TranslateOptions::default())
+                .unwrap_or_else(|e| panic!("{k}: {e}"));
             assert!(lib.starts_with(b"MTLB"), "{k}");
         }
         for (k, spv) in shapes("lowered_shapes_translate", emodel::TessellationEvaluation) {
@@ -1718,20 +2107,38 @@ mod tests {
     #[test]
     fn committed_spv_is_current() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tess");
-        for (src, spv) in [("dm_tvert.comp", TVERT_SPV), ("syn_hs.tesc", SYN_HS), ("syn_ds.tese", SYN_DS)] {
-            let out = std::env::temp_dir().join(format!("ibnx-tess-{}-{src}.spv", std::process::id()));
+        for (src, spv) in [
+            ("dm_tvert.comp", TVERT_SPV),
+            ("syn_hs.tesc", SYN_HS),
+            ("syn_ds.tese", SYN_DS),
+        ] {
+            let out =
+                std::env::temp_dir().join(format!("ibnx-tess-{}-{src}.spv", std::process::id()));
             let Ok(o) = std::process::Command::new("glslangValidator")
-                .args(["-V", "--target-env", "vulkan1.1", &format!("{dir}/{src}"), "-o"])
+                .args([
+                    "-V",
+                    "--target-env",
+                    "vulkan1.1",
+                    &format!("{dir}/{src}"),
+                    "-o",
+                ])
                 .arg(&out)
                 .output()
             else {
                 eprintln!("committed_spv_is_current: SKIP: no glslangValidator");
                 return;
             };
-            assert!(o.status.success(), "{src}: {}", String::from_utf8_lossy(&o.stdout));
+            assert!(
+                o.status.success(),
+                "{src}: {}",
+                String::from_utf8_lossy(&o.stdout)
+            );
             let got = std::fs::read(&out).unwrap();
             let _ = std::fs::remove_file(&out);
-            assert!(got == spv, "regenerate the .spv of src/tess/{src} (the command is in its header)");
+            assert!(
+                got == spv,
+                "regenerate the .spv of src/tess/{src} (the command is in its header)"
+            );
         }
     }
 
@@ -1739,7 +2146,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn tess_msl() -> &'static str {
         let t = include_str!("../../ibuilder-shader/src/finish/tess_text.rs");
-        let a = t.find("pub const TESS_MSL: &str = r#####\"").unwrap() + "pub const TESS_MSL: &str = r#####\"".len();
+        let a = t.find("pub const TESS_MSL: &str = r#####\"").unwrap()
+            + "pub const TESS_MSL: &str = r#####\"".len();
         let b = a + t[a..].find("\"#####").unwrap();
         &t[a..b]
     }
@@ -1791,7 +2199,8 @@ mod tests {
             }
             i += n;
         }
-        let air = crate::translate_spirv(&to_bytes(&w), &crate::TranslateOptions::default()).expect("translate harness");
+        let air = crate::translate_spirv(&to_bytes(&w), &crate::TranslateOptions::default())
+            .expect("translate harness");
         let msl = format!(
             "#include <metal_stdlib>\nusing namespace metal;\n{}\nkernel void k(device const uint4* a [[buffer(1)]], device float4* o [[buffer(2)]], uint i [[thread_position_in_grid]])\n{{\n    device const half* L = (device const half*)((device const uint*)(a + 2u * i) + 2);\n    float lmax = as_type<float>(a[2u * i + 1u].y); uint md = a[2u * i + 1u].z;\n    o[i] = float4(dm_tvert(a[2u * i].x, a[2u * i].y, L, lmax, md), as_type<float>(dm_tcount(L, lmax, md)));\n}}\n",
             tess_msl()
@@ -1811,7 +2220,11 @@ mod tests {
             .map(|_| {
                 let md = [0u32, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13][(rng.next() % 12) as usize];
                 let l: Vec<u16> = (0..6).map(|_| half_from_f32(lvl(&mut rng))).collect();
-                let lmax: f32 = if rng.next().is_multiple_of(2) { 64.0 } else { 16.0 };
+                let lmax: f32 = if rng.next().is_multiple_of(2) {
+                    64.0
+                } else {
+                    16.0
+                };
                 [
                     0,
                     rng.next() % 6,
@@ -1825,14 +2238,41 @@ mod tests {
             })
             .collect();
         let run = |lib: Result<&[u8], &str>, entry: &str, rows: &[[u32; 8]]| -> Vec<[f32; 4]> {
-            let data: Vec<u8> = rows.iter().flatten().flat_map(|x| x.to_le_bytes()).collect();
+            let data: Vec<u8> = rows
+                .iter()
+                .flatten()
+                .flat_map(|x| x.to_le_bytes())
+                .collect();
             let mut bufs = vec![
-                OracleTessBuf { index: 1, data, out: false, addr_of: None },
-                OracleTessBuf { index: 2, data: vec![0; N * 16], out: true, addr_of: None },
+                OracleTessBuf {
+                    index: 1,
+                    data,
+                    out: false,
+                    addr_of: None,
+                },
+                OracleTessBuf {
+                    index: 2,
+                    data: vec![0; N * 16],
+                    out: true,
+                    addr_of: None,
+                },
             ];
-            oracle_run_tess(lib, entry, OracleTessRun::Kernel { groups: (N / 64) as u32, threads: 64, tg_mem: 0 }, &mut bufs, 1)
-                .unwrap_or_else(|e| panic!("{entry}: {e}"));
-            words(&bufs[1].data).chunks(4).map(|c| [0, 1, 2, 3].map(|j| f32::from_bits(c[j]))).collect()
+            oracle_run_tess(
+                lib,
+                entry,
+                OracleTessRun::Kernel {
+                    groups: (N / 64) as u32,
+                    threads: 64,
+                    tg_mem: 0,
+                },
+                &mut bufs,
+                1,
+            )
+            .unwrap_or_else(|e| panic!("{entry}: {e}"));
+            words(&bufs[1].data)
+                .chunks(4)
+                .map(|c| [0, 1, 2, 3].map(|j| f32::from_bits(c[j])))
+                .collect()
         };
         let counts = run(Err(&msl), "k", &rows);
         for (r, c) in rows.iter_mut().zip(&counts) {
@@ -1869,14 +2309,21 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn half_to_f32(h: u16) -> f32 {
         let (e, m) = (((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
-        let v = if e == 0 { m / 1024.0 * 2f32.powi(-14) } else { (1.0 + m / 1024.0) * 2f32.powi(e - 15) };
+        let v = if e == 0 {
+            m / 1024.0 * 2f32.powi(-14)
+        } else {
+            (1.0 + m / 1024.0) * 2f32.powi(e - 15)
+        };
         if h & 0x8000 != 0 { -v } else { v }
     }
 
     #[cfg(target_os = "macos")]
     fn assert_close(what: &str, got: &[f32], want: &[f32]) {
         for (i, (g, w)) in got.iter().zip(want).enumerate() {
-            assert!((g - w).abs() <= 1e-4 * w.abs().max(1.0), "{what}[{i}]: AIR {g}, expected {w}");
+            assert!(
+                (g - w).abs() <= 1e-4 * w.abs().max(1.0),
+                "{what}[{i}]: AIR {g}, expected {w}"
+            );
         }
     }
 
@@ -1894,17 +2341,60 @@ mod tests {
             let (np, records) = (4u32, 9u32);
             let mut rng = Rng(0xabcd_0123 ^ ps);
             let tidx: Vec<u32> = (0..np * ps).map(|_| rng.next() % records).collect();
-            let tcap: Vec<f32> = (0..records * CAPTURE_WORDS).map(|_| (rng.next() % 4096) as f32 / 256.0 - 8.0).collect();
+            let tcap: Vec<f32> = (0..records * CAPTURE_WORDS)
+                .map(|_| (rng.next() % 4096) as f32 / 256.0 - 8.0)
+                .collect();
             let le = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
             let mut bufs = vec![
-                OracleTessBuf { index: HS_INDEX, data: le(&tidx), out: false, addr_of: None },
-                OracleTessBuf { index: HS_CAPTURE, data: le(&tcap.iter().map(|f| f.to_bits()).collect::<Vec<_>>()), out: false, addr_of: None },
-                OracleTessBuf { index: HS_LEVELS, data: vec![0; (np * 12) as usize], out: true, addr_of: None },
-                OracleTessBuf { index: HS_PATCH, data: vec![0; (np * PATCH_SLOTS * 16) as usize], out: true, addr_of: None },
-                OracleTessBuf { index: HS_OUT, data: vec![0; (np * k * CP_SLOTS * 16) as usize], out: true, addr_of: None },
-                OracleTessBuf { index: HS_PARAMS, data: le(&[ps, np, 0, 0]), out: false, addr_of: None },
+                OracleTessBuf {
+                    index: HS_INDEX,
+                    data: le(&tidx),
+                    out: false,
+                    addr_of: None,
+                },
+                OracleTessBuf {
+                    index: HS_CAPTURE,
+                    data: le(&tcap.iter().map(|f| f.to_bits()).collect::<Vec<_>>()),
+                    out: false,
+                    addr_of: None,
+                },
+                OracleTessBuf {
+                    index: HS_LEVELS,
+                    data: vec![0; (np * 12) as usize],
+                    out: true,
+                    addr_of: None,
+                },
+                OracleTessBuf {
+                    index: HS_PATCH,
+                    data: vec![0; (np * PATCH_SLOTS * 16) as usize],
+                    out: true,
+                    addr_of: None,
+                },
+                OracleTessBuf {
+                    index: HS_OUT,
+                    data: vec![0; (np * k * CP_SLOTS * 16) as usize],
+                    out: true,
+                    addr_of: None,
+                },
+                OracleTessBuf {
+                    index: HS_PARAMS,
+                    data: le(&[ps, np, 0, 0]),
+                    out: false,
+                    addr_of: None,
+                },
             ];
-            oracle_run_tess(Ok(&lib), "main0", OracleTessRun::Kernel { groups: np, threads: ps.max(k), tg_mem: 0 }, &mut bufs, 1).unwrap();
+            oracle_run_tess(
+                Ok(&lib),
+                "main0",
+                OracleTessRun::Kernel {
+                    groups: np,
+                    threads: ps.max(k),
+                    tg_mem: 0,
+                },
+                &mut bufs,
+                1,
+            )
+            .unwrap();
             let (lev, patch, out) = (&bufs[2].data, f32s(&bufs[3].data), f32s(&bufs[4].data));
             for p in 0..np {
                 // input control point j's capture words w..w+4 (zero past the patch)
@@ -1918,19 +2408,43 @@ mod tests {
                 for i in 0..k {
                     let (a, c, a4, pos) = (rec(i, 16), rec((i + 1) % 3, 24), rec(4, 16), rec(i, 0));
                     let extra = [i as f32, p as f32, ps as f32, 0.0];
-                    let b: Vec<f32> = (0..4).map(|n| a[n] * 2.0 + c[n] + extra[n] + a4[n]).collect();
+                    let b: Vec<f32> = (0..4)
+                        .map(|n| a[n] * 2.0 + c[n] + extra[n] + a4[n])
+                        .collect();
                     let base = ((p * k + i) * CP_SLOTS * 4) as usize;
-                    assert_close(&format!("ps={ps} patch {p} cp {i} location 0"), &out[base..base + 4], &b);
+                    assert_close(
+                        &format!("ps={ps} patch {p} cp {i} location 0"),
+                        &out[base..base + 4],
+                        &b,
+                    );
                     let pw = base + 32 * 4;
-                    assert_close(&format!("ps={ps} patch {p} cp {i} position"), &out[pw..pw + 4], &[pos[3], pos[2], pos[1], pos[0]]);
+                    assert_close(
+                        &format!("ps={ps} patch {p} cp {i} position"),
+                        &out[pw..pw + 4],
+                        &[pos[3], pos[2], pos[1], pos[0]],
+                    );
                 }
-                let l: Vec<f32> = (0..6).map(|n| { let o = (p * 12) as usize + 2 * n; half_to_f32(u16::from_le_bytes([lev[o], lev[o + 1]])) }).collect();
+                let l: Vec<f32> = (0..6)
+                    .map(|n| {
+                        let o = (p * 12) as usize + 2 * n;
+                        half_to_f32(u16::from_le_bytes([lev[o], lev[o + 1]]))
+                    })
+                    .collect();
                 let want = [1.0 + rec(0, 16)[0].abs(), 2.0, 3.5, 7.0, 4.0, 5.0];
                 for n in 0..6 {
-                    assert!((l[n] - want[n]).abs() <= want[n] * 1e-3, "ps={ps} patch {p} factor {n}: {} vs {}", l[n], want[n]);
+                    assert!(
+                        (l[n] - want[n]).abs() <= want[n] * 1e-3,
+                        "ps={ps} patch {p} factor {n}: {} vs {}",
+                        l[n],
+                        want[n]
+                    );
                 }
                 let pp = ((p * PATCH_SLOTS + 1) * 4) as usize;
-                assert_close(&format!("ps={ps} patch {p} patch output"), &patch[pp..pp + 4], &[p as f32, 1.0, 2.0, 3.0]);
+                assert_close(
+                    &format!("ps={ps} patch {p} patch output"),
+                    &patch[pp..pp + 4],
+                    &[p as f32, 1.0, 2.0, 3.0],
+                );
             }
         }
     }
@@ -1943,15 +2457,23 @@ mod tests {
     fn gpu_synthetic_domain_follows_the_engine_abi() {
         use crate::{OracleTessBuf, OracleTessRun, oracle_run_tess};
         let low = lower_domain(SYN_DS, 1).unwrap();
-        let opts = crate::TranslateOptions { emit_vs_depth_variants: true, emit_vs_geometry_capture: true, ..Default::default() };
+        let opts = crate::TranslateOptions {
+            emit_vs_depth_variants: true,
+            emit_vs_geometry_capture: true,
+            ..Default::default()
+        };
         let lib = crate::translate_spirv(&low, &opts).unwrap();
         for e in ["main0", "main0_z"] {
             crate::oracle_verify_pso(&lib, e, None).unwrap_or_else(|x| panic!("{e}: {x}"));
         }
         let (np, ncp, lmax, md) = (3u32, 3u32, 64u32, 1u32);
         let mut rng = Rng(0x5eed_7e55);
-        let cp: Vec<f32> = (0..np * ncp * CP_SLOTS * 4).map(|_| (rng.next() % 4096) as f32 / 256.0 - 8.0).collect();
-        let patch: Vec<f32> = (0..np * PATCH_SLOTS * 4).map(|_| (rng.next() % 4096) as f32 / 256.0 - 8.0).collect();
+        let cp: Vec<f32> = (0..np * ncp * CP_SLOTS * 4)
+            .map(|_| (rng.next() % 4096) as f32 / 256.0 - 8.0)
+            .collect();
+        let patch: Vec<f32> = (0..np * PATCH_SLOTS * 4)
+            .map(|_| (rng.next() % 4096) as f32 / 256.0 - 8.0)
+            .collect();
         // factors 1, 2.5, 3, 4.25, 7, 5 as halves
         const H: [u16; 6] = [0x3c00, 0x4100, 0x4200, 0x4440, 0x4700, 0x4500];
         let levels: Vec<u16> = (0..np * 6).map(|_| H[(rng.next() % 6) as usize]).collect();
@@ -1962,32 +2484,90 @@ mod tests {
             tess_msl()
         );
         let mut cb = vec![
-            OracleTessBuf { index: 1, data: lv_bytes.clone(), out: false, addr_of: None },
-            OracleTessBuf { index: 2, data: vec![0; np as usize * 4], out: true, addr_of: None },
+            OracleTessBuf {
+                index: 1,
+                data: lv_bytes.clone(),
+                out: false,
+                addr_of: None,
+            },
+            OracleTessBuf {
+                index: 2,
+                data: vec![0; np as usize * 4],
+                out: true,
+                addr_of: None,
+            },
         ];
-        oracle_run_tess(Err(&msl), "c", OracleTessRun::Kernel { groups: np, threads: 1, tg_mem: 0 }, &mut cb, 0).unwrap();
-        let list: Vec<u32> = words(&cb[1].data).iter().enumerate().flat_map(|(p, &n)| (0..n).map(move |e| (p as u32) << 12 | e)).collect();
+        oracle_run_tess(
+            Err(&msl),
+            "c",
+            OracleTessRun::Kernel {
+                groups: np,
+                threads: 1,
+                tg_mem: 0,
+            },
+            &mut cb,
+            0,
+        )
+        .unwrap();
+        let list: Vec<u32> = words(&cb[1].data)
+            .iter()
+            .enumerate()
+            .flat_map(|(p, &n)| (0..n).map(move |e| (p as u32) << 12 | e))
+            .collect();
         let nv = list.len() as u32 * 6;
         assert!(nv > 6 * np, "degenerate patches");
         let list_bytes: Vec<u8> = list.iter().flat_map(|x| x.to_le_bytes()).collect();
         let mut vb = vec![
-            OracleTessBuf { index: 1, data: lv_bytes.clone(), out: false, addr_of: None },
-            OracleTessBuf { index: 3, data: list_bytes.clone(), out: false, addr_of: None },
-            OracleTessBuf { index: 2, data: vec![0; nv as usize * 16], out: true, addr_of: None },
+            OracleTessBuf {
+                index: 1,
+                data: lv_bytes.clone(),
+                out: false,
+                addr_of: None,
+            },
+            OracleTessBuf {
+                index: 3,
+                data: list_bytes.clone(),
+                out: false,
+                addr_of: None,
+            },
+            OracleTessBuf {
+                index: 2,
+                data: vec![0; nv as usize * 16],
+                out: true,
+                addr_of: None,
+            },
         ];
-        oracle_run_tess(Err(&msl), "v", OracleTessRun::Kernel { groups: nv, threads: 1, tg_mem: 0 }, &mut vb, 0).unwrap();
+        oracle_run_tess(
+            Err(&msl),
+            "v",
+            OracleTessRun::Kernel {
+                groups: nv,
+                threads: 1,
+                tg_mem: 0,
+            },
+            &mut vb,
+            0,
+        )
+        .unwrap();
         let tc = f32s(&vb[2].data);
         // dm_tbuf: control points, patch outputs, factors, list; dm_tinfo: their offsets
-        let mut tbuf: Vec<u8> = cp.iter().chain(&patch).flat_map(|f| f.to_le_bytes()).collect();
+        let mut tbuf: Vec<u8> = cp
+            .iter()
+            .chain(&patch)
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
         let patch_off = (cp.len() * 4) as u32;
         let lev_off = tbuf.len() as u32;
         tbuf.extend(&lv_bytes);
-        while tbuf.len() % 16 != 0 {
+        while !tbuf.len().is_multiple_of(16) {
             tbuf.push(0);
         }
         let list_off = tbuf.len() as u32;
         tbuf.extend(&list_bytes);
-        let tinfo: Vec<u8> = [0, ncp, patch_off, 0, lev_off, list_off, 0, lmax].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let tinfo: Vec<u8> = [0, ncp, patch_off, 0, lev_off, list_off, 0, lmax]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
         // dm_geometry_capture { device uint* dst; uint4 info; uint stride; short slot[144]; }: word k of vertex v at v * 144 + k
         let mut gs = vec![0u8; 336];
         for (o, w) in [(16, 0u32), (20, nv), (24, 0), (28, 1), (32, CAPTURE_WORDS)] {
@@ -1997,25 +2577,73 @@ mod tests {
             gs[36 + 2 * k..38 + 2 * k].copy_from_slice(&(k as i16).to_le_bytes());
         }
         let mut bufs = vec![
-            OracleTessBuf { index: DS_BUF, data: tbuf, out: false, addr_of: None },
-            OracleTessBuf { index: DS_INFO, data: tinfo, out: false, addr_of: None },
-            OracleTessBuf { index: 13, data: gs, out: false, addr_of: Some(3) },
-            OracleTessBuf { index: 30, data: vec![0; (nv * CAPTURE_WORDS * 4) as usize], out: true, addr_of: None },
+            OracleTessBuf {
+                index: DS_BUF,
+                data: tbuf,
+                out: false,
+                addr_of: None,
+            },
+            OracleTessBuf {
+                index: DS_INFO,
+                data: tinfo,
+                out: false,
+                addr_of: None,
+            },
+            OracleTessBuf {
+                index: 13,
+                data: gs,
+                out: false,
+                addr_of: Some(3),
+            },
+            OracleTessBuf {
+                index: 30,
+                data: vec![0; (nv * CAPTURE_WORDS * 4) as usize],
+                out: true,
+                addr_of: None,
+            },
         ];
-        oracle_run_tess(Ok(&lib), "main0_gs", OracleTessRun::Vertex { vertices: nv }, &mut bufs, 0).unwrap();
+        oracle_run_tess(
+            Ok(&lib),
+            "main0_gs",
+            OracleTessRun::Vertex { vertices: nv },
+            &mut bufs,
+            0,
+        )
+        .unwrap();
         let cap = f32s(&bufs[3].data);
         for v in 0..nv as usize {
             let p = list[v / 6] >> 12;
             let u = &tc[4 * v..4 * v + 3];
-            let cps = |i: u32, slot: u32| -> &[f32] { let b = (((p * ncp + i) * CP_SLOTS + slot) * 4) as usize; &cp[b..b + 4] };
+            let cps = |i: u32, slot: u32| -> &[f32] {
+                let b = (((p * ncp + i) * CP_SLOTS + slot) * 4) as usize;
+                &cp[b..b + 4]
+            };
             let pp = &patch[((p * PATCH_SLOTS + 1) * 4) as usize..][..4];
-            let blend = |slot: u32| -> Vec<f32> { (0..4).map(|n| u[0] * cps(0, slot)[n] + u[1] * cps(1, slot)[n] + u[2] * cps(2, slot)[n]).collect() };
-            let o: Vec<f32> = blend(0).iter().zip(pp).map(|(b, q)| b + q * p as f32).collect();
+            let blend = |slot: u32| -> Vec<f32> {
+                (0..4)
+                    .map(|n| {
+                        u[0] * cps(0, slot)[n] + u[1] * cps(1, slot)[n] + u[2] * cps(2, slot)[n]
+                    })
+                    .collect()
+            };
+            let o: Vec<f32> = blend(0)
+                .iter()
+                .zip(pp)
+                .map(|(b, q)| b + q * p as f32)
+                .collect();
             let w = &cap[v * CAPTURE_WORDS as usize..];
             assert_close(&format!("vertex {v} location 0"), &w[16..20], &o);
-            assert_close(&format!("vertex {v} location 1"), &w[20..24], &[u[0], u[1], u[2], ncp as f32]);
+            assert_close(
+                &format!("vertex {v} location 1"),
+                &w[20..24],
+                &[u[0], u[1], u[2], ncp as f32],
+            );
             let pos = blend(32);
-            assert_close(&format!("vertex {v} position xyw"), &[w[0], w[1], w[3]], &[pos[0], pos[1], pos[3]]);
+            assert_close(
+                &format!("vertex {v} position xyw"),
+                &[w[0], w[1], w[3]],
+                &[pos[0], pos[1], pos[3]],
+            );
         }
     }
 }

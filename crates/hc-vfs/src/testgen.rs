@@ -742,7 +742,11 @@ pub struct TitleSet {
 impl TitleSet {
     /// Every entry, base side first (base programme, control, base CNMT), then the update side.
     pub fn entries(&self) -> Vec<(String, Vec<u8>)> {
-        let mut v = vec![self.base.clone(), self.control.clone(), self.base_meta.clone()];
+        let mut v = vec![
+            self.base.clone(),
+            self.control.clone(),
+            self.base_meta.clone(),
+        ];
         v.extend(self.update_entries());
         v
     }
@@ -784,7 +788,10 @@ pub fn title_set(
     base_image[0x200..0x208].copy_from_slice(b"OLD-DATA");
     let base = (file(1, false), retitled(base, app));
     let update = (file(2, false), retitled(update, app));
-    let control = (file(3, false), retitled(control_nca(&nacp_named(name)), app));
+    let control = (
+        file(3, false),
+        retitled(control_nca(&nacp_named(name)), app),
+    );
     let sub = sub.then(|| {
         let image = romfs(&[("sub.bin", pattern(app + 1, 600_000 + extra))], &[]);
         (
@@ -806,7 +813,13 @@ pub fn title_set(
     patch_contents.extend(sub.iter().map(|s| content_id_of(&s.0)));
     let patch_meta = (
         file(5, true),
-        meta_nca(0x81, app | 0x800, update_version, Some(app), &patch_contents),
+        meta_nca(
+            0x81,
+            app | 0x800,
+            update_version,
+            Some(app),
+            &patch_contents,
+        ),
     );
     TitleSet {
         app,
@@ -947,32 +960,28 @@ pub fn merged_pair_with(
         version: ctr_ex::BKTR_VERSION,
         entry_count: 1,
     };
-    let update = nca(
-        0,
-        &[update_exefs, romfs_section],
-        &|index, start, buf| {
-            if index == 0 {
-                Ctr::decrypt(&CONTENT_KEY, 0, start, buf);
-                return;
-            }
-            // the payload is CTR-Ex; the two `BKTR` tables at its tail are plain CTR
-            let ctr = CtrEx::new(&CONTENT_KEY, PATCH_UPPER, start, &header, &ctr_table).unwrap();
-            ctr.decrypt_range(0, &mut buf[..PATCH_INDIRECT_AT as usize])
-                .unwrap();
-            Ctr::decrypt(
-                &CONTENT_KEY,
-                PATCH_UPPER,
-                start + PATCH_INDIRECT_AT,
-                &mut buf[PATCH_INDIRECT_AT as usize..PATCH_CTR_EX_AT as usize],
-            );
-            Ctr::decrypt(
-                &CONTENT_KEY,
-                PATCH_UPPER,
-                start + PATCH_CTR_EX_AT,
-                &mut buf[PATCH_CTR_EX_AT as usize..PATCH_END as usize],
-            );
-        },
-    );
+    let update = nca(0, &[update_exefs, romfs_section], &|index, start, buf| {
+        if index == 0 {
+            Ctr::decrypt(&CONTENT_KEY, 0, start, buf);
+            return;
+        }
+        // the payload is CTR-Ex; the two `BKTR` tables at its tail are plain CTR
+        let ctr = CtrEx::new(&CONTENT_KEY, PATCH_UPPER, start, &header, &ctr_table).unwrap();
+        ctr.decrypt_range(0, &mut buf[..PATCH_INDIRECT_AT as usize])
+            .unwrap();
+        Ctr::decrypt(
+            &CONTENT_KEY,
+            PATCH_UPPER,
+            start + PATCH_INDIRECT_AT,
+            &mut buf[PATCH_INDIRECT_AT as usize..PATCH_CTR_EX_AT as usize],
+        );
+        Ctr::decrypt(
+            &CONTENT_KEY,
+            PATCH_UPPER,
+            start + PATCH_CTR_EX_AT,
+            &mut buf[PATCH_CTR_EX_AT as usize..PATCH_END as usize],
+        );
+    });
     (base, update, image)
 }
 

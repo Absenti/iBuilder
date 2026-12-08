@@ -29,9 +29,10 @@ pub fn game_setting(key: &str, value: &str) -> Option<(&'static str, String)> {
         ("show_fps", "1") => hit("DM_SHOW_FPS", "1"),
         ("show_fps", "0") => hit("DM_SHOW_FPS", "0"),
         ("upscaler", "off") => hit("DM_PRESENT_UPSCALE", "off"),
-        ("render_scale", s @ ("1.0" | "0.75" | "0.67" | "0.65" | "0.59" | "0.5" | "0.4" | "0.33")) => {
-            hit("DM_RENDER_SCALE", s)
-        }
+        (
+            "render_scale",
+            s @ ("1.0" | "0.75" | "0.67" | "0.65" | "0.59" | "0.5" | "0.4" | "0.33"),
+        ) => hit("DM_RENDER_SCALE", s),
         // `DM_NVN_TEX_MIP_SKIP` is a NUMBER OF MIP LEVELS to skip, 0, 1 or 2 (`dm/gfx/nvn/nvn_mip_skip.h`, NX2Apple 0055); any larger number reads as 2. The sheet's older values were pixel
         // thresholds (`512`, `256`: the previous form of the switch, with `DM_NVN_TEX_MIP_LEVELS`, which the engine no longer reads): they are kept as the stored rows of games set up before
         // and mean what they were meant to, one level and two
@@ -177,10 +178,9 @@ pub fn game_setting_extras(key: &str, value: &str) -> &'static [EnvPair] {
             ("DM_FX_DYNIN", "1"),
             ("DM_RENDER_SCALE", "0.5"),
         ],
-        ("upscaler", "metalfx_game" | "metalfx_temporal") => &[
-            ("DM_UPSCALER", "metalfx"),
-            ("DM_PRESENT_UPSCALE", "off"),
-        ],
+        ("upscaler", "metalfx_game" | "metalfx_temporal") => {
+            &[("DM_UPSCALER", "metalfx"), ("DM_PRESENT_UPSCALE", "off")]
+        }
         ("memless", "1") => &[("DM_NVN_MS_FUSE", "1")],
         ("framegen", "on" | "1") => &[("DM_PRESENT_SNAP", "1")],
         ("framegen", "perf") => &[
@@ -243,10 +243,22 @@ pub fn game_setting_extras(key: &str, value: &str) -> &'static [EnvPair] {
         ("low_latency", "on") => &[("DM_PRESENT_LATCH", "1")],
         ("low_latency", "min") => &[("DM_PRESENT_LATCH", "1"), ("DM_PRESENT_LATENCY", "1")],
         ("low_latency", "off") => &[("DM_PRESENT_LATCH", "0")],
-        ("ue_view_distance", "0.4") => &[("DM_UE_FOLIAGE_DISTANCE", "0.4"), ("DM_UE_SHADOW_DISTANCE", "0.4")],
-        ("ue_view_distance", "0.6") => &[("DM_UE_FOLIAGE_DISTANCE", "0.6"), ("DM_UE_SHADOW_DISTANCE", "0.6")],
-        ("ue_view_distance", "0.8") => &[("DM_UE_FOLIAGE_DISTANCE", "0.8"), ("DM_UE_SHADOW_DISTANCE", "0.8")],
-        ("ue_view_distance", "1.0") => &[("DM_UE_FOLIAGE_DISTANCE", "1.0"), ("DM_UE_SHADOW_DISTANCE", "1.0")],
+        ("ue_view_distance", "0.4") => &[
+            ("DM_UE_FOLIAGE_DISTANCE", "0.4"),
+            ("DM_UE_SHADOW_DISTANCE", "0.4"),
+        ],
+        ("ue_view_distance", "0.6") => &[
+            ("DM_UE_FOLIAGE_DISTANCE", "0.6"),
+            ("DM_UE_SHADOW_DISTANCE", "0.6"),
+        ],
+        ("ue_view_distance", "0.8") => &[
+            ("DM_UE_FOLIAGE_DISTANCE", "0.8"),
+            ("DM_UE_SHADOW_DISTANCE", "0.8"),
+        ],
+        ("ue_view_distance", "1.0") => &[
+            ("DM_UE_FOLIAGE_DISTANCE", "1.0"),
+            ("DM_UE_SHADOW_DISTANCE", "1.0"),
+        ],
         ("skip_shadows", "rate2" | "rate3") => &[("DM_NVN_SKIP_SHADOWS", "0")],
         ("skip_shadows", "0" | "1") => &[("DM_NVN_SHADOW_RATE", "0")],
         ("aniso_cap", "1" | "2") => &[("DM_NVN_ANISO", "0")],
@@ -263,17 +275,46 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
         "fps" => &["DM_FPS_TARGET"],
         "picture" => &["DM_PICTURE_FIT"],
         "show_fps" => &["DM_SHOW_FPS"],
-        "upscaler" => &["DM_UPSCALER", "DM_PRESENT_UPSCALE", "DM_FX_DYNIN", "DM_DYNAMIC_RESOLUTION", "DM_RENDER_SCALE"],
+        "upscaler" => &[
+            "DM_UPSCALER",
+            "DM_PRESENT_UPSCALE",
+            "DM_FX_DYNIN",
+            "DM_DYNAMIC_RESOLUTION",
+            "DM_RENDER_SCALE",
+        ],
         "render_scale" => &["DM_RENDER_SCALE"],
         "mip_skip" => &["DM_NVN_TEX_MIP_SKIP"],
         "lod_bias" => &["DM_NVN_LOD_BIAS"],
         "memless" => &["DM_NVN_MEMLESS", "DM_NVN_MS_FUSE"],
-        "framegen" => &["DM_FRAMEGEN", "DM_FRAMEGEN_SCALE", "DM_PRESENT_SNAP", "DM_PRESENT_UPSCALE", "DM_FX_DYNIN"],
+        "framegen" => &[
+            "DM_FRAMEGEN",
+            "DM_FRAMEGEN_SCALE",
+            "DM_PRESENT_SNAP",
+            "DM_PRESENT_UPSCALE",
+            "DM_FX_DYNIN",
+        ],
         "pso_nowait" => &["DM_PSO_NOWAIT"],
-        "coolboost" => &["DM_QOS_MAP", "DM_QOS_EDGES", "DM_SPIN_POLL", "DM_YIELD_BACKOFF", "DM_BC6H_RGB9E5", "DM_UE_TEXTURE_POOL", "DM_RT_FRAME", "DM_RT_COMP", "DM_NVN_PREFETCH", "DM_TOUCH_HAPTICS", "DM_RUMBLE_MIN"],
+        "coolboost" => &[
+            "DM_QOS_MAP",
+            "DM_QOS_EDGES",
+            "DM_SPIN_POLL",
+            "DM_YIELD_BACKOFF",
+            "DM_BC6H_RGB9E5",
+            "DM_UE_TEXTURE_POOL",
+            "DM_RT_FRAME",
+            "DM_RT_COMP",
+            "DM_NVN_PREFETCH",
+            "DM_TOUCH_HAPTICS",
+            "DM_RUMBLE_MIN",
+        ],
         "qos_map" => &["DM_QOS_MAP", "DM_QOS_EDGES"],
         "live_shaders" | "dm_live_shaders" => &["DM_LIVE_SHADERS"],
-        "prewarm" => &["DM_PSO_PREPARE_TAIL", "DM_PSO_TAIL_QOS", "DM_PSO_TAIL_THREADS", "DM_PSO_SEEN_FIRST"],
+        "prewarm" => &[
+            "DM_PSO_PREPARE_TAIL",
+            "DM_PSO_TAIL_QOS",
+            "DM_PSO_TAIL_THREADS",
+            "DM_PSO_SEEN_FIRST",
+        ],
         "pso_head" => &["DM_PSO_PREPARE_PERCENT"],
         "pso_mtl4" => &["DM_PSO_MTL4", "DM_PSO_HYBRID", "DM_PSO_PREBUILD"],
         "skip_shadows" => &["DM_NVN_SKIP_SHADOWS", "DM_NVN_SHADOW_RATE"],
@@ -294,7 +335,11 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
         "aniso" => &["DM_NVN_ANISO"],
         "shader_prefetch" => &["DM_NVN_PREFETCH"],
         "ue_tex_pool" => &["DM_UE_TEXTURE_POOL"],
-        "ue_view_distance" => &["DM_UE_VIEW_DISTANCE", "DM_UE_FOLIAGE_DISTANCE", "DM_UE_SHADOW_DISTANCE"],
+        "ue_view_distance" => &[
+            "DM_UE_VIEW_DISTANCE",
+            "DM_UE_FOLIAGE_DISTANCE",
+            "DM_UE_SHADOW_DISTANCE",
+        ],
         "ue_lod_bias" => &["DM_UE_LOD_BIAS"],
         "low_memory" => &["DM_LOW_MEMORY"],
         "thermal_cap" => &["DM_THERMAL_CAP"],
@@ -642,9 +687,12 @@ pub fn preset_rows(name: &str, tid: &str) -> Vec<(&'static str, String)> {
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(c, _)| c)
     };
-    let scale: Option<&'static str> = env
-        .get("DM_RENDER_SCALE")
-        .and_then(|v| closest(&["1.0", "0.75", "0.67", "0.65", "0.59", "0.5", "0.4", "0.33"], v));
+    let scale: Option<&'static str> = env.get("DM_RENDER_SCALE").and_then(|v| {
+        closest(
+            &["1.0", "0.75", "0.67", "0.65", "0.59", "0.5", "0.4", "0.33"],
+            v,
+        )
+    });
     let mut rows: Vec<(&'static str, String)> = Vec::new();
     if let Some(v) = env
         .get("DM_FPS_TARGET")
@@ -668,7 +716,9 @@ pub fn preset_rows(name: &str, tid: &str) -> Vec<(&'static str, String)> {
                 let v = match scale {
                     Some("0.75" | "0.67" | "1.0") => "metalfx_quality",
                     Some("0.5" | "0.4" | "0.33") => "metalfx_performance",
-                    None if env.get("DM_DYNAMIC_RESOLUTION").copied() == Some("1") => "metalfx_auto",
+                    None if env.get("DM_DYNAMIC_RESOLUTION").copied() == Some("1") => {
+                        "metalfx_auto"
+                    }
                     _ => "metalfx_balanced",
                 };
                 rows.push(("upscaler", v.to_string()));
@@ -859,7 +909,8 @@ pub fn preset_rows(name: &str, tid: &str) -> Vec<(&'static str, String)> {
         Some("0") => rows.push(("thermal_cap", "0".into())),
         _ => {}
     }
-    if let Some(s @ ("0" | "0.25" | "0.5" | "0.75" | "1.0")) = env.get("DM_PRESENT_SHARP").copied() {
+    if let Some(s @ ("0" | "0.25" | "0.5" | "0.75" | "1.0")) = env.get("DM_PRESENT_SHARP").copied()
+    {
         rows.push(("present_sharp", s.into()));
     }
     if let Some(m @ ("0" | "16" | "33" | "50" | "100")) = env.get("DM_PSO_NOWAIT_MS").copied() {
@@ -1142,7 +1193,10 @@ pub fn sync_launcher_pso_nowait(ctx: &Ctx, tid: &str) -> bool {
             true
         }
         Err(e) => {
-            ctx.log(&format!("launcher settings: could not update {}: {e}", path.display()));
+            ctx.log(&format!(
+                "launcher settings: could not update {}: {e}",
+                path.display()
+            ));
             false
         }
     }
@@ -1601,13 +1655,31 @@ mod generic_settings_tests {
 
     #[test]
     fn lan_play_row_maps_to_the_engine_network_switch_both_ways() {
-        assert_eq!(game_setting("lan_play", "1"), Some(("DM_NETWORK", "lan".into())));
-        assert_eq!(game_setting("lan_play", "0"), Some(("DM_NETWORK", "off".into())));
+        assert_eq!(
+            game_setting("lan_play", "1"),
+            Some(("DM_NETWORK", "lan".into()))
+        );
+        assert_eq!(
+            game_setting("lan_play", "0"),
+            Some(("DM_NETWORK", "off".into()))
+        );
         assert_eq!(game_setting("lan_play", "online"), None);
         assert_eq!(setting_owned_envs("lan_play"), &["DM_NETWORK"]);
         // no profile turns the network on
-        for p in ["standard", "memory", "performance_8gb", "quality_40", "turbo_fps", "coolboost"] {
-            assert!(preset_rows(p, "0100152000022000").iter().all(|(k, _)| *k != "lan_play"), "{p}");
+        for p in [
+            "standard",
+            "memory",
+            "performance_8gb",
+            "quality_40",
+            "turbo_fps",
+            "coolboost",
+        ] {
+            assert!(
+                preset_rows(p, "0100152000022000")
+                    .iter()
+                    .all(|(k, _)| *k != "lan_play"),
+                "{p}"
+            );
         }
     }
 
@@ -1710,10 +1782,8 @@ mod generic_settings_tests {
             game_setting("render_scale", "0.33"),
             Some(("DM_RENDER_SCALE", "0.33".into()))
         );
-        let dir = std::env::temp_dir().join(format!(
-            "ibuilder-preset-override-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ibuilder-preset-override-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let prof = dir.join("profile.tsv");
@@ -1722,7 +1792,10 @@ mod generic_settings_tests {
         ctx.cfg = crate::config::Config::parse(&format!("profile={}\n", prof.display()));
         let set = apply_preset(&ctx);
         assert_eq!(set.get("DM_UPSCALER").map(String::as_str), Some("metalfx"));
-        assert_eq!(set.get("DM_PRESENT_UPSCALE").map(String::as_str), Some("off"));
+        assert_eq!(
+            set.get("DM_PRESENT_UPSCALE").map(String::as_str),
+            Some("off")
+        );
         assert_eq!(set.get("DM_GFX_SCALE").map(String::as_str), Some("1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1842,10 +1915,8 @@ mod generic_settings_tests {
 
     #[test]
     fn qos_map_is_independent_of_coolboost() {
-        let dir = std::env::temp_dir().join(format!(
-            "ibuilder-qos-map-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ibuilder-qos-map-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tid = "0100000000010000";
         let gdir = dir.join("games").join(tid);
@@ -1866,8 +1937,16 @@ mod generic_settings_tests {
             "qos_map\t1\ncoolboost\toff\n",
         ] {
             let out = run_rows(rows);
-            assert_eq!(out.get("DM_QOS_MAP").map(String::as_str), Some("1"), "{rows}");
-            assert_eq!(out.get("DM_QOS_EDGES").map(String::as_str), Some("44,56"), "{rows}");
+            assert_eq!(
+                out.get("DM_QOS_MAP").map(String::as_str),
+                Some("1"),
+                "{rows}"
+            );
+            assert_eq!(
+                out.get("DM_QOS_EDGES").map(String::as_str),
+                Some("44,56"),
+                "{rows}"
+            );
             assert!(!out.contains_key("DM_SPIN_POLL"), "{rows}");
         }
 
@@ -1956,19 +2035,34 @@ mod generic_settings_tests {
 
     #[test]
     fn pso_mtl4_and_fps_hold_are_wired_correctly() {
-        assert_eq!(game_setting("fps_hold", "0"), Some(("DM_FPS_HOLD", "off".into())));
-        assert_eq!(game_setting("fps_hold", "1"), Some(("DM_FPS_HOLD", "on".into())));
-        assert_eq!(game_setting("pso_mtl4", "bases"), Some(("DM_PSO_MTL4", "1".into())));
+        assert_eq!(
+            game_setting("fps_hold", "0"),
+            Some(("DM_FPS_HOLD", "off".into()))
+        );
+        assert_eq!(
+            game_setting("fps_hold", "1"),
+            Some(("DM_FPS_HOLD", "on".into()))
+        );
+        assert_eq!(
+            game_setting("pso_mtl4", "bases"),
+            Some(("DM_PSO_MTL4", "1".into()))
+        );
         assert_eq!(
             game_setting_extras("pso_mtl4", "bases"),
             &[("DM_PSO_HYBRID", "0"), ("DM_PSO_PREBUILD", "0")]
         );
-        assert_eq!(game_setting("pso_mtl4", "full"), Some(("DM_PSO_MTL4", "1".into())));
+        assert_eq!(
+            game_setting("pso_mtl4", "full"),
+            Some(("DM_PSO_MTL4", "1".into()))
+        );
         assert_eq!(
             game_setting_extras("pso_mtl4", "full"),
             &[("DM_PSO_HYBRID", "1"), ("DM_PSO_PREBUILD", "1")]
         );
-        assert_eq!(game_setting("pso_mtl4", "off"), Some(("DM_PSO_MTL4", "0".into())));
+        assert_eq!(
+            game_setting("pso_mtl4", "off"),
+            Some(("DM_PSO_MTL4", "0".into()))
+        );
         assert_eq!(game_setting("pso_mtl4", "auto"), None);
     }
 
@@ -2001,7 +2095,10 @@ mod generic_settings_tests {
         );
 
         assert_eq!(game_setting("aniso", "auto"), None);
-        assert_eq!(game_setting("aniso", "8"), Some(("DM_NVN_ANISO", "8".into())));
+        assert_eq!(
+            game_setting("aniso", "8"),
+            Some(("DM_NVN_ANISO", "8".into()))
+        );
 
         assert_eq!(game_setting("shader_prefetch", "auto"), None);
         assert_eq!(
@@ -2020,58 +2117,148 @@ mod generic_settings_tests {
         );
 
         assert_eq!(game_setting("low_memory", "auto"), None);
-        assert_eq!(game_setting("low_memory", "1"), Some(("DM_LOW_MEMORY", "1".into())));
-        assert_eq!(game_setting("low_memory", "0"), Some(("DM_LOW_MEMORY", "0".into())));
+        assert_eq!(
+            game_setting("low_memory", "1"),
+            Some(("DM_LOW_MEMORY", "1".into()))
+        );
+        assert_eq!(
+            game_setting("low_memory", "0"),
+            Some(("DM_LOW_MEMORY", "0".into()))
+        );
 
         assert_eq!(game_setting("thermal_cap", "auto"), None);
-        assert_eq!(game_setting("thermal_cap", "1"), Some(("DM_THERMAL_CAP", "1".into())));
-        assert_eq!(game_setting("thermal_cap", "0"), Some(("DM_THERMAL_CAP", "0".into())));
+        assert_eq!(
+            game_setting("thermal_cap", "1"),
+            Some(("DM_THERMAL_CAP", "1".into()))
+        );
+        assert_eq!(
+            game_setting("thermal_cap", "0"),
+            Some(("DM_THERMAL_CAP", "0".into()))
+        );
 
-        assert_eq!(game_setting("present_sharp", "0"), Some(("DM_PRESENT_SHARP", "0".into())));
-        assert_eq!(game_setting("present_sharp", "0.5"), Some(("DM_PRESENT_SHARP", "0.5".into())));
-        assert_eq!(game_setting("present_sharp", "1.0"), Some(("DM_PRESENT_SHARP", "1.0".into())));
+        assert_eq!(
+            game_setting("present_sharp", "0"),
+            Some(("DM_PRESENT_SHARP", "0".into()))
+        );
+        assert_eq!(
+            game_setting("present_sharp", "0.5"),
+            Some(("DM_PRESENT_SHARP", "0.5".into()))
+        );
+        assert_eq!(
+            game_setting("present_sharp", "1.0"),
+            Some(("DM_PRESENT_SHARP", "1.0".into()))
+        );
         assert_eq!(game_setting("present_sharp", "2.0"), None);
 
-        assert_eq!(game_setting("pso_nowait_ms", "33"), Some(("DM_PSO_NOWAIT_MS", "33".into())));
+        assert_eq!(
+            game_setting("pso_nowait_ms", "33"),
+            Some(("DM_PSO_NOWAIT_MS", "33".into()))
+        );
         assert_eq!(game_setting("pso_nowait_ms", "99"), None);
-        assert_eq!(game_setting("phone_haptics", "1"), Some(("DM_PHONE_HAPTICS", "1".into())));
-        assert_eq!(game_setting("phone_haptics", "0"), Some(("DM_PHONE_HAPTICS", "0".into())));
-        assert_eq!(game_setting("res_trickle", "2"), Some(("DM_NVN_RES_TRICKLE_MB", "2".into())));
+        assert_eq!(
+            game_setting("phone_haptics", "1"),
+            Some(("DM_PHONE_HAPTICS", "1".into()))
+        );
+        assert_eq!(
+            game_setting("phone_haptics", "0"),
+            Some(("DM_PHONE_HAPTICS", "0".into()))
+        );
+        assert_eq!(
+            game_setting("res_trickle", "2"),
+            Some(("DM_NVN_RES_TRICKLE_MB", "2".into()))
+        );
         assert_eq!(game_setting("res_trickle", "8"), None);
-        assert_eq!(game_setting("mip_skip", "3"), Some(("DM_NVN_TEX_MIP_SKIP", "3".into())));
-        assert_eq!(game_setting("lod_bias", "1.5"), Some(("DM_NVN_LOD_BIAS", "1.5".into())));
+        assert_eq!(
+            game_setting("mip_skip", "3"),
+            Some(("DM_NVN_TEX_MIP_SKIP", "3".into()))
+        );
+        assert_eq!(
+            game_setting("lod_bias", "1.5"),
+            Some(("DM_NVN_LOD_BIAS", "1.5".into()))
+        );
         assert_eq!(game_setting("lod_bias", "9.0"), None);
-        assert_eq!(game_setting("ue_view_distance", "0.6"), Some(("DM_UE_VIEW_DISTANCE", "0.6".into())));
+        assert_eq!(
+            game_setting("ue_view_distance", "0.6"),
+            Some(("DM_UE_VIEW_DISTANCE", "0.6".into()))
+        );
         assert_eq!(
             game_setting_extras("ue_view_distance", "0.6"),
-            &[("DM_UE_FOLIAGE_DISTANCE", "0.6"), ("DM_UE_SHADOW_DISTANCE", "0.6")]
+            &[
+                ("DM_UE_FOLIAGE_DISTANCE", "0.6"),
+                ("DM_UE_SHADOW_DISTANCE", "0.6")
+            ]
         );
-        assert_eq!(game_setting("ue_lod_bias", "2"), Some(("DM_UE_LOD_BIAS", "2".into())));
+        assert_eq!(
+            game_setting("ue_lod_bias", "2"),
+            Some(("DM_UE_LOD_BIAS", "2".into()))
+        );
         assert_eq!(game_setting("ue_lod_bias", "5"), None);
-        assert_eq!(game_setting("skip_shadows", "1"), Some(("DM_NVN_SKIP_SHADOWS", "1".into())));
-        assert_eq!(game_setting("skip_shadows", "0"), Some(("DM_NVN_SKIP_SHADOWS", "0".into())));
-        assert_eq!(game_setting("skip_shadows", "rate2"), Some(("DM_NVN_SHADOW_RATE", "2".into())));
-        assert_eq!(game_setting("skip_shadows", "rate3"), Some(("DM_NVN_SHADOW_RATE", "3".into())));
+        assert_eq!(
+            game_setting("skip_shadows", "1"),
+            Some(("DM_NVN_SKIP_SHADOWS", "1".into()))
+        );
+        assert_eq!(
+            game_setting("skip_shadows", "0"),
+            Some(("DM_NVN_SKIP_SHADOWS", "0".into()))
+        );
+        assert_eq!(
+            game_setting("skip_shadows", "rate2"),
+            Some(("DM_NVN_SHADOW_RATE", "2".into()))
+        );
+        assert_eq!(
+            game_setting("skip_shadows", "rate3"),
+            Some(("DM_NVN_SHADOW_RATE", "3".into()))
+        );
         assert_eq!(game_setting("skip_shadows", "2"), None);
-        assert_eq!(game_setting("no_trilinear", "1"), Some(("DM_NVN_NO_TRILINEAR", "1".into())));
-        assert_eq!(game_setting("no_trilinear", "0"), Some(("DM_NVN_NO_TRILINEAR", "0".into())));
-        assert_eq!(game_setting("aniso_cap", "1"), Some(("DM_NVN_ANISO_CAP", "1".into())));
-        assert_eq!(game_setting("aniso_cap", "2"), Some(("DM_NVN_ANISO_CAP", "2".into())));
+        assert_eq!(
+            game_setting("no_trilinear", "1"),
+            Some(("DM_NVN_NO_TRILINEAR", "1".into()))
+        );
+        assert_eq!(
+            game_setting("no_trilinear", "0"),
+            Some(("DM_NVN_NO_TRILINEAR", "0".into()))
+        );
+        assert_eq!(
+            game_setting("aniso_cap", "1"),
+            Some(("DM_NVN_ANISO_CAP", "1".into()))
+        );
+        assert_eq!(
+            game_setting("aniso_cap", "2"),
+            Some(("DM_NVN_ANISO_CAP", "2".into()))
+        );
         assert_eq!(game_setting("aniso_cap", "auto"), None);
-        assert_eq!(game_setting("skip_tess", "1"), Some(("DM_NVN_SKIP_TESS", "1".into())));
-        assert_eq!(game_setting("skip_geo", "1"), Some(("DM_NVN_SKIP_GEO", "1".into())));
-        assert_eq!(game_setting("skip_bloom", "1"), Some(("DM_NVN_SKIP_BLOOM", "1".into())));
-        assert_eq!(game_setting("skip_cubemap", "1"), Some(("DM_NVN_SKIP_CUBEMAP", "1".into())));
+        assert_eq!(
+            game_setting("skip_tess", "1"),
+            Some(("DM_NVN_SKIP_TESS", "1".into()))
+        );
+        assert_eq!(
+            game_setting("skip_geo", "1"),
+            Some(("DM_NVN_SKIP_GEO", "1".into()))
+        );
+        assert_eq!(
+            game_setting("skip_bloom", "1"),
+            Some(("DM_NVN_SKIP_BLOOM", "1".into()))
+        );
+        assert_eq!(
+            game_setting("skip_cubemap", "1"),
+            Some(("DM_NVN_SKIP_CUBEMAP", "1".into()))
+        );
 
         // Every (key, value) in GAME_SETTING_CHOICES only emits DM_* vars covered by setting_owned_envs(key)
         for (k, vals) in GAME_SETTING_CHOICES {
             let owned = setting_owned_envs(k);
             for v in vals {
                 if let Some((env, _)) = game_setting(k, v) {
-                    assert!(owned.contains(&env), "{k}={v} emitted {env} missing from setting_owned_envs");
+                    assert!(
+                        owned.contains(&env),
+                        "{k}={v} emitted {env} missing from setting_owned_envs"
+                    );
                 }
                 for (env, _) in game_setting_extras(k, v) {
-                    assert!(owned.contains(env), "{k}={v} extra emitted {env} missing from setting_owned_envs");
+                    assert!(
+                        owned.contains(env),
+                        "{k}={v} extra emitted {env} missing from setting_owned_envs"
+                    );
                 }
             }
         }
@@ -2100,9 +2287,18 @@ mod generic_settings_tests {
         let mut ctx = crate::ctx::Ctx::builder(&d).build();
         ctx.cfg = crate::config::Config::parse(&format!("profile={}\n", prof.display()));
         let applied = apply_preset(&ctx);
-        assert!(!applied.contains_key("DM_FPS_TARGET"), "fps=auto must suppress preset DM_FPS_TARGET");
-        assert!(!applied.contains_key("DM_SPIN_POLL"), "coolboost=off must suppress preset DM_SPIN_POLL");
-        assert!(!applied.contains_key("DM_RENDER_SCALE"), "metalfx_auto must suppress preset DM_RENDER_SCALE");
+        assert!(
+            !applied.contains_key("DM_FPS_TARGET"),
+            "fps=auto must suppress preset DM_FPS_TARGET"
+        );
+        assert!(
+            !applied.contains_key("DM_SPIN_POLL"),
+            "coolboost=off must suppress preset DM_SPIN_POLL"
+        );
+        assert!(
+            !applied.contains_key("DM_RENDER_SCALE"),
+            "metalfx_auto must suppress preset DM_RENDER_SCALE"
+        );
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(game_setting("widescreen_aspect", "21:9"), None);
         assert_eq!(game_setting("widescreen_aspect", "4:3"), None);

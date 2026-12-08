@@ -87,7 +87,9 @@ fn main() -> ExitCode {
     }
 
     let Some(dir) = dir else {
-        eprintln!("usage: air_corpus [--mode direct|argbuf] [--verify-metal] [--verify-pso] [--border-emu] [--blend-zero] [--only-compute] [--list] [--dump DIR] <dir>");
+        eprintln!(
+            "usage: air_corpus [--mode direct|argbuf] [--verify-metal] [--verify-pso] [--border-emu] [--blend-zero] [--only-compute] [--list] [--dump DIR] <dir>"
+        );
         return ExitCode::FAILURE;
     };
 
@@ -142,7 +144,10 @@ fn main() -> ExitCode {
                 if let Some(d) = &dump {
                     // --dump: every emitted library as DIR/<name>.metallib (for `metal-objdump -d`)
                     let _ = std::fs::create_dir_all(d);
-                    let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let name = path
+                        .file_stem()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
                     let _ = std::fs::write(d.join(format!("{name}.metallib")), &lib);
                 }
                 total_bytes += lib.len();
@@ -157,7 +162,8 @@ fn main() -> ExitCode {
                     match res {
                         Ok(()) => metal_ok += 1,
                         Err(e) => {
-                            let key: String = e.lines().next().unwrap_or(&e).chars().take(120).collect();
+                            let key: String =
+                                e.lines().next().unwrap_or(&e).chars().take(120).collect();
                             if list {
                                 // --list: every shader Metal refused, by name (the summary only counts them)
                                 println!("METAL-FAIL\t{}\t{key}", path.display());
@@ -187,11 +193,7 @@ fn main() -> ExitCode {
     } else {
         0.0
     };
-    let avg_b = if translated > 0 {
-        total_bytes / translated
-    } else {
-        0
-    };
+    let avg_b = total_bytes.checked_div(translated).unwrap_or(0);
     println!(
         "air_corpus {}: total={} translated={} ({:.1}%) metal_ok={} avg_metallib={}B wall={}ms",
         dir.display(),

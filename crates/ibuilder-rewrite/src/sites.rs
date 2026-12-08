@@ -105,7 +105,11 @@ fn without_writeback(w: u32) -> Option<u32> {
     }
     if w & 0x3A00_0000 == 0x2800_0000 && w & 0x0080_0000 != 0 {
         // ldp/stp/ldpsw, bits 24:23 = 01 post or 11 pre -> 10 (signed offset)
-        let imm7 = if w & 0x0100_0000 != 0 { w & 0x003F_8000 } else { 0 };
+        let imm7 = if w & 0x0100_0000 != 0 {
+            w & 0x003F_8000
+        } else {
+            0
+        };
         return Some((w & !0x01BF_8000) | 0x0100_0000 | imm7);
     }
     None
@@ -715,10 +719,15 @@ mod tests {
         let ldr_4 = dis1(0xB840_0400 | (4 << 12) | (31 << 5) | 18);
         let mut rw = minimal_rw(&opts);
         let err = site_plain(&mut rw, &ldr_4).unwrap_err();
-        assert!(err.msg.contains("sp delta 4"), "unexpected error: {}", err.msg);
+        assert!(
+            err.msg.contains("sp delta 4"),
+            "unexpected error: {}",
+            err.msg
+        );
 
         // stp x18, x19, [sp, #-104]! -> dlt = -104 (< -96)
-        let stp_m104 = dis1(0xA980_0000 | (((-13i32) as u32 & 0x7f) << 15) | (19 << 10) | (31 << 5) | 18);
+        let stp_m104 =
+            dis1(0xA980_0000 | (((-13i32) as u32 & 0x7f) << 15) | (19 << 10) | (31 << 5) | 18);
         let mut rw = minimal_rw(&opts);
         let err = site_plain(&mut rw, &stp_m104).unwrap_err();
         assert!(
@@ -728,12 +737,17 @@ mod tests {
         );
 
         // Boundary valid cases: dlt = 16 and dlt = -16 keep the save at -112 (the pop's restore is at sp - 128)
-        let ldp_16 = plain_text(&opts, 0xA8C0_0000 | (2 << 15) | (19 << 10) | (31 << 5) | 18).unwrap();
+        let ldp_16 =
+            plain_text(&opts, 0xA8C0_0000 | (2 << 15) | (19 << 10) | (31 << 5) | 18).unwrap();
         assert_eq!(ldp_16[0], "stp x0, x1, [sp, #-0x70]");
-        assert!(ldp_16.contains(&"ldp x0, x19, [sp], #0x10".to_string()), "{ldp_16:?}");
+        assert!(
+            ldp_16.contains(&"ldp x0, x19, [sp], #0x10".to_string()),
+            "{ldp_16:?}"
+        );
         assert_eq!(ldp_16[ldp_16.len() - 2], "ldp x0, x1, [sp, #-0x80]");
 
-        let stp_m16 = dis1(0xA980_0000 | (((-2i32) as u32 & 0x7f) << 15) | (19 << 10) | (31 << 5) | 18);
+        let stp_m16 =
+            dis1(0xA980_0000 | (((-2i32) as u32 & 0x7f) << 15) | (19 << 10) | (31 << 5) | 18);
         let mut rw = minimal_rw(&opts);
         assert!(site_plain(&mut rw, &stp_m16).is_ok());
     }
@@ -745,17 +759,41 @@ mod tests {
         let opts = Options::default();
         let cases: [(u32, &str, &str); 6] = [
             // ldp x18, x19, [sp], #24
-            (0xA8C0_0000 | (3 << 15) | (19 << 10) | (31 << 5) | 18, "ldp x0, x19, [sp]", "#0x18"),
+            (
+                0xA8C0_0000 | (3 << 15) | (19 << 10) | (31 << 5) | 18,
+                "ldp x0, x19, [sp]",
+                "#0x18",
+            ),
             // ldp x18, x19, [sp], #32
-            (0xA8C0_0000 | (4 << 15) | (19 << 10) | (31 << 5) | 18, "ldp x0, x19, [sp]", "#0x20"),
+            (
+                0xA8C0_0000 | (4 << 15) | (19 << 10) | (31 << 5) | 18,
+                "ldp x0, x19, [sp]",
+                "#0x20",
+            ),
             // ldp x18, x19, [sp], #408 (past what the old restore's imm7 could reach)
-            (0xA8C0_0000 | (51 << 15) | (19 << 10) | (31 << 5) | 18, "ldp x0, x19, [sp]", "#0x198"),
+            (
+                0xA8C0_0000 | (51 << 15) | (19 << 10) | (31 << 5) | 18,
+                "ldp x0, x19, [sp]",
+                "#0x198",
+            ),
             // ldr x18, [sp], #32
-            (0xF840_0400 | (32 << 12) | (31 << 5) | 18, "ldur x0, [sp]", "#0x20"),
+            (
+                0xF840_0400 | (32 << 12) | (31 << 5) | 18,
+                "ldur x0, [sp]",
+                "#0x20",
+            ),
             // ldr x18, [sp, #32]!
-            (0xF840_0C00 | (32 << 12) | (31 << 5) | 18, "ldur x0, [sp, #0x20]", "#0x20"),
+            (
+                0xF840_0C00 | (32 << 12) | (31 << 5) | 18,
+                "ldur x0, [sp, #0x20]",
+                "#0x20",
+            ),
             // ldp x18, x19, [sp, #32]!
-            (0xA9C0_0000 | (4 << 15) | (19 << 10) | (31 << 5) | 18, "ldp x0, x19, [sp, #0x20]", "#0x20"),
+            (
+                0xA9C0_0000 | (4 << 15) | (19 << 10) | (31 << 5) | 18,
+                "ldp x0, x19, [sp, #0x20]",
+                "#0x20",
+            ),
         ];
         for (word, access, imm) in cases {
             let text = plain_text(&opts, word).unwrap();
@@ -766,7 +804,10 @@ mod tests {
             assert_eq!(text[n - 2], format!("add sp, sp, {imm}"), "{text:?}");
             assert!(text[n - 1].starts_with("b "), "{text:?}");
             // only the final add moves sp
-            assert!(text.iter().all(|l| !l.contains('!') && !l.contains("], #")), "{text:?}");
+            assert!(
+                text.iter().all(|l| !l.contains('!') && !l.contains("], #")),
+                "{text:?}"
+            );
         }
     }
 }

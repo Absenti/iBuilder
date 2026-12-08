@@ -660,14 +660,14 @@ pub unsafe extern "C" fn ibuilder_host_surface(
         let bytes = match std::fs::read(&p) {
             Ok(b) => b,
             Err(e) => {
-                set_error(&format!("moteur illisible ({p}) : {e}"));
+                set_error(format!("moteur illisible ({p}) : {e}"));
                 return E_HOST;
             }
         };
         let img = match hc_ota::host::inspect(&bytes) {
             Ok(i) => i,
             Err(e) => {
-                set_error(&format!("moteur non reconnu ({p}) : {e}"));
+                set_error(format!("moteur non reconnu ({p}) : {e}"));
                 return E_HOST;
             }
         };

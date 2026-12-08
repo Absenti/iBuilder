@@ -349,7 +349,10 @@ fn run(file: &str, rules: KeyRules) {
                     .iter()
                     .map(|(k, v)| {
                         let v = v.as_array().unwrap();
-                        (k.clone(), (unhex(v[0].as_str().unwrap()), unhex(v[1].as_str().unwrap())))
+                        (
+                            k.clone(),
+                            (unhex(v[0].as_str().unwrap()), unhex(v[1].as_str().unwrap())),
+                        )
                     })
                     .collect();
                 same(

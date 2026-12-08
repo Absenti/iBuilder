@@ -119,8 +119,15 @@ pub fn prop_cases(default: u64) -> u64 {
 
 /// Runs `case(rng, seed)` for seeds `0..prop_cases(cases)` (or the one seed of `IBUILDER_PROP_SEED`, to replay a failure) and panics with every failing
 /// seed's message (the first few in full): a divergence names the seed that reproduces it.
-pub fn prop_check(name: &str, cases: u64, mut case: impl FnMut(&mut Rng, u64) -> Result<(), String>) {
-    let seeds: Vec<u64> = match std::env::var("IBUILDER_PROP_SEED").ok().and_then(|v| v.trim().parse().ok()) {
+pub fn prop_check(
+    name: &str,
+    cases: u64,
+    mut case: impl FnMut(&mut Rng, u64) -> Result<(), String>,
+) {
+    let seeds: Vec<u64> = match std::env::var("IBUILDER_PROP_SEED")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+    {
         Some(s) => vec![s],
         None => (0..prop_cases(cases)).collect(),
     };
@@ -147,7 +154,9 @@ pub fn prop_check(name: &str, cases: u64, mut case: impl FnMut(&mut Rng, u64) ->
 }
 
 fn fnv1a(b: &[u8]) -> u64 {
-    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &c| (h ^ c as u64).wrapping_mul(0x0100_0000_01b3))
+    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &c| {
+        (h ^ c as u64).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// A recursive copy of `src` into `dst` (files and folders; a symbolic link is made again as a link): the real operation runs on the copy, the predictor on the
@@ -177,10 +186,19 @@ pub fn tree_listing(root: &Path) -> Vec<(String, Vec<u8>)> {
         let Ok(rd) = fs::read_dir(dir) else { return };
         for e in rd.flatten() {
             let p = e.path();
-            let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().into_owned();
+            let rel = p
+                .strip_prefix(base)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .into_owned();
             match fs::symlink_metadata(&p) {
                 Ok(m) if m.file_type().is_symlink() => out.push((
-                    format!("{rel} -> {}", fs::read_link(&p).map(|l| l.display().to_string()).unwrap_or_default()),
+                    format!(
+                        "{rel} -> {}",
+                        fs::read_link(&p)
+                            .map(|l| l.display().to_string())
+                            .unwrap_or_default()
+                    ),
                     Vec::new(),
                 )),
                 Ok(m) if m.is_dir() => {
