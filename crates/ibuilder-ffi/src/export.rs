@@ -29,6 +29,11 @@ pub const EXPORT_NO_ROMFS: u32 = 0x80;
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static EXPORT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Whether the running export session was cancelled (`ibuilder_export_cancel`): the shader pack written beside the IPA stops on it too.
+pub(crate) fn export_cancelled() -> bool {
+    CANCEL.load(Ordering::SeqCst)
+}
+
 struct ExportActiveGuard;
 impl ExportActiveGuard {
     fn enter() -> Self {
@@ -224,9 +229,18 @@ fn sidecar_containers(docs: &Path, src: &Path) -> Result<(&'static str, Vec<Stri
 /// The containers of the add-on images the plan packs SPARSE (`ibuilder_export::sparse_aoc_images`: a DMROMFS2 `aoc/...img` with its `.img.src`), Documents-relative, each once.
 /// An add-on copied whole into the IPA (a DMROMFS1 image, a descriptor without its image) needs nothing beside the app and is not named.  A descriptor that cannot be read
 /// is an error: the plan still packs that image sparse, and an exported app without its container could not read the add-on.
+#[cfg(test)]
 fn aoc_containers(docs: &Path, tid: &str) -> Result<Vec<String>, String> {
+    aoc_containers_except(docs, tid, &[])
+}
+
+/// `aoc_containers` but for the images in `skip` (the add-ons the export writes whole).
+fn aoc_containers_except(docs: &Path, tid: &str, skip: &[&Path]) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for img in ibuilder_export::sparse_aoc_images(docs, tid).map_err(|e| e.to_string())? {
+        if skip.contains(&img.as_path()) {
+            continue;
+        }
         let (_, cs) = sidecar_containers(docs, &img.with_extension("img.src")).map_err(|e| {
             format!(
                 "add-on {} : descripteur illisible ({e}) : l'app exportée ne saurait pas où lire ce contenu",
@@ -254,9 +268,10 @@ fn base_is_dmromfs2(docs: &Path) -> bool {
 }
 
 /// The containers the exported app needs beside it (Documents-relative, each once), as `ibuilder_export::plan` packs: the base game's (`romfs_info`) when its RomFS goes as a
-/// DirectArchive reference (a `DMROMFS2` image without a full image embedded: no `full_image`, or `EXPORT_NO_ROMFS`), then those of the add-ons packed sparse. A `DMROMFS1`
-/// image (embedded, or left out with `EXPORT_NO_ROMFS`) and an embedded full image need no container. The ONE computation `ibuilder_export_plan` and `ibuilder_export_ipa` use.
+/// DirectArchive reference (a `DMROMFS2` image with no `full_image`), then those of the add-ons packed sparse. A `DMROMFS1` image (embedded, or left out with
+/// `EXPORT_NO_ROMFS`) and a full image (embedded, or written beside the IPA for « sans RomFS.img »: the player imports that one file) need no container. The ONE computation `ibuilder_export_plan` and `ibuilder_export_ipa` use.
 /// An error when a needed container cannot be named (a reference RomFS or a sparse add-on whose descriptor is unreadable): the plan would pack it, the app could not read it.
+#[cfg(test)]
 fn required_containers(
     docs: &Path,
     tid: &str,
@@ -264,7 +279,35 @@ fn required_containers(
     flags: u32,
     info: &Result<RomfsInfo, String>,
 ) -> Result<Vec<String>, String> {
-    let embedded = full_image && flags & EXPORT_NO_ROMFS == 0;
+    export_needs(docs, tid, full_image, flags, info, false).map(|n| n.containers)
+}
+
+/// A sparse add-on image the export writes whole (`romfs_nca::write_aoc_image`) instead of packing it sparse: its path under `games/<id>/` (`aoc/0.img`), the sparse image, its descriptor.
+struct AocFull {
+    rel: String,
+    sparse: PathBuf,
+    sidecar: romfs_nca::Sidecar,
+}
+
+/// What the exported app needs beside it: the containers, and the add-ons the export writes whole so that they need none.
+struct Needs {
+    containers: Vec<String>,
+    aoc_full: Vec<AocFull>,
+}
+
+/// `required_containers`, and with `keys` (prod.keys loaded): when the base game needs no container (a full image, embedded or imported as RomFS.img), each sparse add-on of a
+/// .nsp/.xci (a `DMSRC002` descriptor) is written whole instead, so the app needs only RomFS.img, not the container and prod.keys for its DLC.  A descriptor that does
+/// not read as `DMSRC002` (a .nup's) keeps the sparse way and its container.
+fn export_needs(
+    docs: &Path,
+    tid: &str,
+    full_image: bool,
+    _flags: u32,
+    info: &Result<RomfsInfo, String>,
+    keys: bool,
+) -> Result<Needs, String> {
+    // a full image travels in the IPA or, with `EXPORT_NO_ROMFS`, as the RomFS.img the player imports: no container either way
+    let embedded = full_image;
     let mut out = match info {
         Ok(i) if i.kind != "full" && !embedded => i.containers.clone(),
         Ok(_) => Vec::new(),
@@ -275,12 +318,38 @@ fn required_containers(
         }
         Err(_) => Vec::new(),
     };
-    for c in aoc_containers(docs, tid)? {
+    let mut aoc_full = Vec::new();
+    if keys && out.is_empty() {
+        let game_dir = docs.join("games").join(tid);
+        for img in ibuilder_export::sparse_aoc_images(docs, tid).map_err(|e| e.to_string())? {
+            let Ok(sidecar) = romfs_nca::read_sidecar(&romfs_nca::sidecar_path(&img)) else {
+                continue;
+            };
+            let Ok(rel) = img.strip_prefix(&game_dir) else {
+                continue;
+            };
+            let rel = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            aoc_full.push(AocFull {
+                rel,
+                sparse: img,
+                sidecar,
+            });
+        }
+    }
+    let skip: Vec<&Path> = aoc_full.iter().map(|a| a.sparse.as_path()).collect();
+    for c in aoc_containers_except(docs, tid, &skip)? {
         if !out.contains(&c) {
             out.push(c);
         }
     }
-    Ok(out)
+    Ok(Needs {
+        containers: out,
+        aoc_full,
+    })
 }
 
 struct Opts<'a> {
@@ -295,6 +364,8 @@ struct Opts<'a> {
     flags: u32,
     free: Option<u64>,
     containers: Vec<String>,
+    /// add-on images written whole for this export: (path under games/<id>/, full image)
+    aoc_full: Vec<(String, PathBuf)>,
     expected_fw: Option<String>,
     host_sha: Option<String>,
     host_label: Option<String>,
@@ -352,6 +423,7 @@ unsafe fn read_opts<'a>(o: *const ExportOptions) -> Result<Opts<'a>, String> {
         flags: r.flags,
         free: u64::try_from(r.free_bytes).ok(),
         containers: vec![],
+        aoc_full: vec![],
         // SAFETY: NUL-terminated strings or NULL, by the contract above.
         expected_fw: unsafe { cstr(r.expected_framework_id) }.filter(|v| !v.is_empty()),
         host_sha: unsafe { cstr(r.host_sha) }.filter(|v| !v.is_empty()),
@@ -379,6 +451,7 @@ fn request<'a>(o: &'a Opts<'_>) -> Request<'a> {
         host_label: o.host_label.as_deref(),
         include_shaders: o.flags & EXPORT_NO_SHADERS == 0,
         include_romfs: o.flags & EXPORT_NO_ROMFS == 0,
+        aoc_full: o.aoc_full.clone(),
         entitlement_mask: if o.flags & EXPORT_CUSTOM_ENTITLEMENTS != 0 {
             let mut m = 0u32;
             if o.flags & EXPORT_ENT_INCREASED_MEM != 0 {
@@ -427,14 +500,39 @@ pub unsafe extern "C" fn ibuilder_export_plan(
             }
         };
         let mut info = romfs_info(&opts.docs);
-        opts.containers = match required_containers(
+        let mut aoc_full_len = 0u64;
+        // a .nsp/.xci game planned as a reference: the add-ons the export WILL write whole once its full image is made (« Sans RomFS.img » or an embedded
+        // image), so that the sheet weighs them for those choices (the plan is asked without a full image)
+        let have_keys = crate::direct::keys().is_some();
+        let aoc_full_if_image: u64 = match &info {
+            Ok(i) if i.kind == "descriptor2" && opts.full.is_none() && have_keys => {
+                export_needs(&opts.docs, &opts.tid, true, opts.flags, &info, true)
+                    .map(|n| {
+                        n.aoc_full
+                            .iter()
+                            .map(|a| std::fs::metadata(&a.sparse).map(|m| m.len()).unwrap_or(0))
+                            .sum()
+                    })
+                    .unwrap_or(0)
+            }
+            _ => 0,
+        };
+        opts.containers = match export_needs(
             &opts.docs,
             &opts.tid,
             opts.full.is_some(),
             opts.flags,
             &info,
+            have_keys,
         ) {
-            Ok(c) => c,
+            Ok(n) => {
+                // the plan weighs the sparse image: a full image is as long (same layout), written beside the IPA while it is assembled
+                for a in &n.aoc_full {
+                    aoc_full_len += std::fs::metadata(&a.sparse).map(|m| m.len()).unwrap_or(0);
+                    opts.aoc_full.push((a.rel.clone(), a.sparse.clone()));
+                }
+                n.containers
+            }
             Err(m) => {
                 set_error(&m);
                 // SAFETY: the caller's buffer contract.
@@ -458,7 +556,7 @@ pub unsafe extern "C" fn ibuilder_export_plan(
                     p.sizes.romfs,
                     p.sizes.romfs_omitted,
                     p.sizes.total,
-                    p.bytes_needed(),
+                    p.bytes_needed().saturating_add(aoc_full_len),
                     p.sizes.files,
                     p.sizes.shaders_omitted,
                     p.total_with_shaders(),
@@ -466,10 +564,11 @@ pub unsafe extern "C" fn ibuilder_export_plan(
                 );
                 if let Ok(i) = &info {
                     t.push_str(&format!(
-                        "romfs_kind={}\nromfs_image_len={}\ncontainers={}\n",
+                        "romfs_kind={}\nromfs_image_len={}\ncontainers={}\naoc_full_bytes={}\n",
                         i.kind,
                         i.image_len,
-                        i.containers.join(";")
+                        i.containers.join(";"),
+                        aoc_full_if_image
                     ));
                 }
                 for w in &p.warnings {
@@ -522,16 +621,70 @@ pub unsafe extern "C" fn ibuilder_export_ipa(
         if CANCEL.load(Ordering::SeqCst) {
             return fail("export annulé".into());
         }
-        opts.containers = match required_containers(
+        let keys = crate::direct::keys();
+        let needs = match export_needs(
             &opts.docs,
             &opts.tid,
             opts.full.is_some(),
             opts.flags,
             &romfs_info(&opts.docs),
+            keys.is_some(),
         ) {
-            Ok(c) => c,
+            Ok(n) => n,
             Err(m) => return fail(m),
         };
+        opts.containers = needs.containers;
+        // the add-ons written whole, in a folder beside the IPA removed once the export ends (done, failed or cancelled)
+        let aoc_dir = opts
+            .out
+            .join(format!(".aoc-{}-{}", opts.tid, std::process::id()));
+        struct RemoveDir(PathBuf);
+        impl Drop for RemoveDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _aoc_dir_guard = RemoveDir(aoc_dir.clone());
+        if let (Some(keys), false) = (keys, needs.aoc_full.is_empty()) {
+            let say_line = |s: &str| say(raw, s);
+            let say_ref: &dyn Fn(&str) = &say_line;
+            for a in &needs.aoc_full {
+                if CANCEL.load(Ordering::SeqCst) {
+                    return fail("export annulé".into());
+                }
+                let dest = aoc_dir.join(&a.rel);
+                if let Some(d) = dest.parent()
+                    && let Err(e) = std::fs::create_dir_all(d)
+                {
+                    return fail(format!("{}: {e}", d.display()));
+                }
+                say(
+                    raw,
+                    &format!(
+                        "export : DLC {} écrit en image complète (sans conteneur ni prod.keys)",
+                        a.rel
+                    ),
+                );
+                let iopts = ImageOptions {
+                    say: Some(say_ref),
+                    cancelled: Some(&|| CANCEL.load(Ordering::SeqCst)),
+                    ..ImageOptions::default()
+                };
+                match romfs_nca::write_aoc_image(
+                    &opts.docs.join(&a.sidecar.container),
+                    a.sidecar.title_id,
+                    keys.clone(),
+                    &dest,
+                    &iopts,
+                ) {
+                    Ok(r) => {
+                        opts.free = opts.free.map(|f| f.saturating_sub(r.image_len));
+                        opts.aoc_full.push((a.rel.clone(), dest));
+                    }
+                    Err(e) => return fail(format!("DLC {} : {e}", a.rel)),
+                }
+            }
+        }
         let identity;
         let signing = if opts.flags & EXPORT_IDENTITY != 0 {
             let Some(f) = raw.sign else {
@@ -856,9 +1009,10 @@ mod tests {
         assert!(info.is_err());
         let err = required_containers(&dir, TID, false, 0, &info).unwrap_err();
         assert!(err.contains("RomFS.img"), "{err}");
-        assert!(
-            required_containers(&dir, TID, true, EXPORT_NO_ROMFS, &info).is_err(),
-            "left out: still a reference"
+        assert_eq!(
+            required_containers(&dir, TID, true, EXPORT_NO_ROMFS, &info).unwrap(),
+            Vec::<String>::new(),
+            "left out with a full image written beside the IPA: the player imports RomFS.img, no container"
         );
         assert_eq!(
             required_containers(&dir, TID, true, 0, &info).unwrap(),
@@ -951,9 +1105,9 @@ mod tests {
         for (name, info, base_containers) in base() {
             for full_image in [false, true] {
                 for flags in [0, EXPORT_NO_ROMFS] {
-                    // as `ibuilder_export::plan`: the base RomFS goes as a reference (its container needed) when it is a DMROMFS2 image and no full image is embedded
-                    let embedded = full_image && flags & EXPORT_NO_ROMFS == 0;
-                    let reference = matches!(name, "descriptor1" | "descriptor2") && !embedded;
+                    // as `ibuilder_export::plan`: the base RomFS goes as a reference (its container needed) when it is a DMROMFS2 image and no full image was written
+                    // (embedded, or beside the IPA with EXPORT_NO_ROMFS: the player imports that RomFS.img)
+                    let reference = matches!(name, "descriptor1" | "descriptor2") && !full_image;
                     let mut want: Vec<&str> = if reference {
                         base_containers.clone()
                     } else {
@@ -966,6 +1120,22 @@ mod tests {
                         want,
                         "{name} full_image={full_image} flags={flags:#x}"
                     );
+                    // with prod.keys loaded and a base that needs no container, the sparse .nsp/.xci add-ons are written whole: the app needs no container at all
+                    let n = export_needs(&dir, TID, full_image, flags, &info, true)
+                        .expect("readable descriptors");
+                    let whole: Vec<&str> = n.aoc_full.iter().map(|a| a.rel.as_str()).collect();
+                    if reference {
+                        assert_eq!(n.containers, want, "{name} keys, reference base");
+                        assert!(whole.is_empty(), "{name} keys, reference base: {whole:?}");
+                    } else {
+                        assert!(n.containers.is_empty(), "{name} keys: {:?}", n.containers);
+                        assert_eq!(
+                            whole,
+                            ["aoc/d1.img", "aoc/d5.img", "aoc/sub/d4.img"],
+                            "{name} keys"
+                        );
+                        assert_eq!(n.aoc_full[0].sidecar.container, "games/DLC1.nsp");
+                    }
                 }
             }
         }

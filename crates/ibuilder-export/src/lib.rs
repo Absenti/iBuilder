@@ -151,6 +151,9 @@ pub struct Request<'a> {
     pub include_romfs: bool,
     /// Optional bitmask (`ENT_*`) overriding which memory entitlements are embedded in the ad-hoc signature (`None` keeps existing auto-filtering).
     pub entitlement_mask: Option<u32>,
+    /// Add-on images that travel FULL instead of sparse: `(path relative to games/<id>/, e.g. "aoc/0.img", full DMROMFS1 image)`. A sparse add-on named here needs
+    /// no container (nor prod.keys) at the other end. The plan may name the sparse image itself (same length as its full image): only its size is read.
+    pub aoc_full: Vec<(String, PathBuf)>,
 }
 
 /// The files of a shader library that stay in an export without its shaders: the registered game's small input tables ([`SHADER_PACK_INPUT_TABLES`], what the
@@ -889,7 +892,26 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
             if !game_file_exported(&rel, &md) {
                 continue;
             }
+            // a full add-on image needs no descriptor: the one beside its sparse image stays home
+            if rel
+                .strip_suffix(".src")
+                .is_some_and(|img| req.aoc_full.iter().any(|(r, _)| r == img))
+            {
+                continue;
+            }
             if is_sparse_aoc(&rel, &path, &md)? {
+                if let Some((_, full)) = req.aoc_full.iter().find(|(r, _)| *r == rel) {
+                    let fmd = fs::metadata(full).map_err(io_err(format!("{}", full.display())))?;
+                    sizes.game += fmd.len();
+                    entries.push(Entry {
+                        name: format!("{g}documents/games/{tid}/{rel}"),
+                        mode: 0o100644,
+                        mtime: mtime_of(&fmd),
+                        src: Src::File(full.clone()),
+                        size: fmd.len(),
+                    });
+                    continue;
+                }
                 let (piece, total_len, idx_off) = pack_sparse_dmromfs2(&path, md.len())?;
                 sizes.game += piece.len() as u64;
                 add_bytes(
@@ -1043,11 +1065,37 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
             .map_err(io_err("RomFS.img"))?;
     }
     let mut romfs_kv: Vec<(String, String)> = Vec::new();
-    if !req.include_romfs && &magic == b"DMROMFS1" {
+    // « sans RomFS.img » of a DirectArchive game: the caller wrote its full image beside the IPA (the one file the player imports), so nothing of the game travels
+    // and neither the container nor prod.keys is asked for
+    let omitted_full = match (&magic, &req.romfs) {
+        (b"DMROMFS2", Romfs::Full(full)) if !req.include_romfs => {
+            let mut m = [0u8; 8];
+            {
+                use std::io::Read;
+                File::open(full)
+                    .and_then(|mut f| f.read_exact(&mut m))
+                    .map_err(io_err("image complète"))?;
+            }
+            if &m != b"DMROMFS1" {
+                return Err(Error::Unsupported(format!(
+                    "{} n'est pas une image DMROMFS1 complète",
+                    full.display()
+                )));
+            }
+            Some(
+                fs::metadata(full)
+                    .map_err(io_err(format!("image complète {}", full.display())))?
+                    .len(),
+            )
+        }
+        _ => None,
+    };
+    if !req.include_romfs && (&magic == b"DMROMFS1" || omitted_full.is_some()) {
+        let omitted = omitted_full.unwrap_or(img_md.len());
         sizes.romfs = 0;
-        sizes.romfs_omitted = img_md.len();
+        sizes.romfs_omitted = omitted;
         romfs_kv.push(("romfs".into(), "absent".into()));
-        romfs_kv.push(("romfs_omitted_bytes".into(), img_md.len().to_string()));
+        romfs_kv.push(("romfs_omitted_bytes".into(), omitted.to_string()));
         warnings.push("export sans RomFS.img : les fichiers du jeu ne sont pas dans l'IPA ; placez RomFS.img dans Fichiers › Sur mon iPhone › cette app (ou extract/RomFS.img) avant de jouer".into());
     } else {
         let effective_romfs = if req.include_romfs {

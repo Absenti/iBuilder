@@ -38,6 +38,8 @@ struct ExportPlanInfo: Equatable {
     var romfsKind = ""
     /// What the game's files weigh as a full image (the apparent length of RomFS.img)
     var romfsImageLen: Int64 = 0
+    /// the bytes of the add-ons written whole when the game's full image is made (a .nsp/.xci game with prod.keys loaded)
+    var aocFullBytes: Int64 = 0
     var containers: [String] = []
     var warnings: [String] = []
 
@@ -56,6 +58,7 @@ struct ExportPlanInfo: Equatable {
             case "game": game = Int64(v) ?? 0
             case "shaders": shaders = Int64(v) ?? 0
             case "romfs": romfs = Int64(v) ?? 0
+            case "aoc_full_bytes": aocFullBytes = Int64(v) ?? 0
             case "total": total = Int64(v) ?? 0
             case "needed": needed = Int64(v) ?? 0
             case "files": files = Int(v) ?? 0
@@ -69,6 +72,9 @@ struct ExportPlanInfo: Equatable {
         }
     }
 
+    /// « Sans RomFS.img » applies: a full image (left out), or a DirectArchive .nsp/.xci game (its full image written beside the IPA).
+    var canOmitRomfs: Bool { (romfsKind == "full" && romfs > 0) || romfsKind == "descriptor2" }
+
     /// What leaving the shader library out saves (the library's own files: its small tables stay).
     var shadersSaved: Int64 { max(0, totalWithShaders - totalWithoutShaders) }
 
@@ -79,16 +85,25 @@ struct ExportPlanInfo: Equatable {
         if withoutRomfs && romfsKind == "full" {
             t = max(0, t - romfs)
             n = max(0, n - romfs)
+        } else if withoutRomfs && romfsKind == "descriptor2" {
+            // the index stays out of the IPA; the full image is written beside it (`Exports/<game>/RomFS.img`) for the player to import
+            t = max(0, t - romfs)
+            n = max(0, n - romfs) + romfsImageLen
         } else if embedding, romfsKind == "descriptor2" {
             let extra = max(0, romfsImageLen - romfs)
             // the temporary full image is written first, then copied into the archive: both exist at once
             t += extra
             n += extra * 2
         }
+        if (withoutRomfs || embedding) && romfsKind == "descriptor2" {
+            // the add-ons are then written whole (no container needed): a temporary image each, then its copy in the archive
+            t += aocFullBytes
+            n += aocFullBytes * 2
+        }
         if withoutShaders {
+            // the library leaves the IPA but is written beside it as `Exports/<game>/<id>.shaders.tar` (about its size): the space needed stays
             let shaderDelta = max(0, total - totalWithoutShaders)
             t = max(0, t - shaderDelta)
-            n = max(0, n - shaderDelta)
         }
         return (t, n)
     }
@@ -108,11 +123,119 @@ final class IPAExport: ObservableObject {
     @Published private(set) var resultSize: Int64 = 0
     @Published private(set) var resultNotes: [String] = []
     @Published private(set) var resultOmittedRomfs = false
+    /// The RomFS.img the exported app asks for (« Sans RomFS.img »), in the game's export folder (`companionDir`).
+    @Published private(set) var resultRomfs: URL?
+    /// The `<id>.shaders.tar` the exported app asks for (« Sans les shaders »), in the game's export folder.
+    @Published private(set) var resultShaderPack: URL?
+    /// `Exports/<game>/` when the exported app needs a file from it.
+    @Published private(set) var resultFolder: URL?
     @Published private(set) var resultCompletedAt: Date?
     @Published private(set) var failure: String?
     private var cancelFlag: CancelFlag?
 
     nonisolated static var exportsDir: URL { Engine.documents.appendingPathComponent("Exports", isDirectory: true) }
+
+    /// `Exports/<game>/`: the files an export « sans RomFS.img » or « sans les shaders » leaves out of the IPA, named as the exported app
+    /// imports them (`RomFS.img`, `<id>.shaders.tar`). The exported app names the same folder in its instructions (`ExportedGame.companionFolderName`).
+    nonisolated static func companionDir(for game: GameEntry) -> URL {
+        exportsDir.appendingPathComponent(ExportedGame.companionFolderName(name: game.name, titleId: game.id), isDirectory: true)
+    }
+
+    /// Removes a file written for the export folder (and its line of `.ipa-export.tsv`), and the folder when nothing else is left in it.
+    nonisolated static func discardCompanion(_ url: URL) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: url)
+        noteCompanion(url, written: false)
+        removeFolderIfDone(url.deletingLastPathComponent())
+    }
+
+    /// `Exports/<game>/` goes once nothing but its `.ipa-export.tsv` is left in it (a file noted there was removed by hand).
+    nonisolated static func removeFolderIfDone(_ dir: URL) {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path),
+              names.allSatisfy({ $0 == ExportCompanionLogic.recordName }) else { return }
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    /// How a file is now, for `.ipa-export.tsv` (nil: not there).
+    nonisolated static func companionStamp(_ url: URL) -> ExportCompanionLogic.Stamp? {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: url.path), (a[.type] as? FileAttributeType) == .typeRegular,
+              let size = (a[.size] as? NSNumber)?.int64Value, let date = a[.modificationDate] as? Date else { return nil }
+        return ExportCompanionLogic.Stamp(size: size, mtimeMs: Int64((date.timeIntervalSince1970 * 1000).rounded()))
+    }
+
+    /// The files the IPA export wrote in `folder`, as it wrote them.
+    nonisolated static func companionRecord(_ folder: URL) -> [String: ExportCompanionLogic.Stamp] {
+        let text = (try? String(contentsOf: folder.appendingPathComponent(ExportCompanionLogic.recordName), encoding: .utf8)) ?? ""
+        return ExportCompanionLogic.parseRecord(text)
+    }
+
+    /// Notes in `.ipa-export.tsv` that the export just wrote `url` (`written`), or forgets it. The record goes when it lists nothing.
+    nonisolated static func noteCompanion(_ url: URL, written: Bool) {
+        let folder = url.deletingLastPathComponent()
+        let file = folder.appendingPathComponent(ExportCompanionLogic.recordName)
+        var record = companionRecord(folder)
+        let name = url.lastPathComponent, now = written ? companionStamp(url) : nil
+        if record[name] == now { return }
+        record[name] = now
+        if record.isEmpty {
+            try? FileManager.default.removeItem(at: file)
+        } else {
+            try? Data(ExportCompanionLogic.formatRecord(record).utf8).write(to: file, options: .atomic)
+        }
+    }
+
+    /// The export wrote `url` and it was not replaced since (a pack shared from the game page and saved there is not).
+    nonisolated static func writtenByExport(_ url: URL) -> Bool {
+        guard let now = companionStamp(url) else { return false }
+        return companionRecord(url.deletingLastPathComponent())[url.lastPathComponent] == now
+    }
+
+    /// After the IPA: what goes beside it in `Exports/<game>/`. A full RomFS.img already in Documents is hard-linked (same volume: no copy,
+    /// no space), else copied; the shader library is packed as `<id>.shaders.tar`. Files of an earlier export that this one does not ask for go.
+    nonisolated static func writeCompanions(game: GameEntry, folder: URL, romfs: URL?, linkRomfsFrom: URL?, shaders: Bool,
+                                            phase: @escaping @Sendable (String) -> Void) async -> (romfs: URL?, pack: URL?, notes: [String]) {
+        let fm = FileManager.default
+        var notes: [String] = []
+        var romfsOut = romfs
+        let romfsDest = folder.appendingPathComponent("RomFS.img")
+        let packDest = folder.appendingPathComponent("\(game.id.uppercased()).shaders.tar")
+        try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        if let src = linkRomfsFrom {
+            try? fm.removeItem(at: romfsDest)
+            do {
+                try fm.linkItem(at: src, to: romfsDest)
+                romfsOut = romfsDest
+            } catch {
+                do {
+                    try fm.copyItem(at: src, to: romfsDest)
+                    romfsOut = romfsDest
+                } catch {
+                    romfsOut = src
+                    notes.append(String(localized: "RomFS.img n'a pas pu être placé dans le dossier d'export : utilise « Enregistrer RomFS.img »."))
+                }
+            }
+        } else if romfs == nil {
+            try? fm.removeItem(at: romfsDest)
+        }
+        var packOut: URL?
+        if shaders {
+            phase(String(localized: "pack de shaders"))
+            try? fm.removeItem(at: packDest)
+            switch await ShaderPackTransfer.exportPack(titleID: game.id, flags: game.flags, to: packDest, cancellable: true) {
+            case .success(let url):
+                packOut = url
+                noteCompanion(url, written: true)
+            case .failure(let error):
+                discardCompanion(packDest)
+                notes.append(String(localized: "Pack de shaders non créé : \(error.localizedDescription) Partage-le depuis la fiche du jeu."))
+            }
+        } else if writtenByExport(packDest) {
+            // the pack of an earlier export « sans les shaders »; one the user saved there from the game page stays
+            discardCompanion(packDest)
+        }
+        removeFolderIfDone(folder)
+        return (romfsOut, packOut, notes)
+    }
 
     /// The one game the last build left in Documents (the framework, `extract/` and the profile are its): only it can be exported.
     nonisolated static func exportableGameId() -> String? {
@@ -232,6 +355,8 @@ final class IPAExport: ObservableObject {
         }
         let c = options(game: game, signing: signing, fullImage: nil, icons: (nil, nil), sink: nil)
         let text: (Int32, String) = await Task.detached(priority: .userInitiated) {
+            // with prod.keys loaded the export writes a .nsp/.xci game's add-ons whole: the plan then names no container for them
+            _ = Engine.loadDirectKeys(reason: "export")
             var buf = [CChar](repeating: 0, count: 16384)
             let rc = ibuilder_export_plan(&c.raw, &buf, 16384)
             return (rc, String(cString: buf))
@@ -248,6 +373,8 @@ final class IPAExport: ObservableObject {
     /// `embed`: write the game's files into the IPA as a full image (a DirectArchive game: read through its container and the
     /// keys, written to a temporary file, copied into the archive, removed).
     /// `withoutShaders`: « Sans les shaders »: the IPA does not carry the shader library (`IBUILDER_EXPORT_NO_SHADERS`).
+    /// `withoutRomfs`: « Sans RomFS.img » (`IBUILDER_EXPORT_NO_ROMFS`): the IPA carries no game image; a DirectArchive game's full
+    /// image is written beside it (`companionDir`) so that the exported app needs only that RomFS.img, never the container nor the keys.
     func start(game: GameEntry, signing: ExportSettings.Signing, embed: Bool, withoutShaders: Bool = false, withoutRomfs: Bool = false, entitlements: ExportEntitlements = ExportEntitlements()) {
         guard !running, !preparing else { return }
         running = true
@@ -255,6 +382,9 @@ final class IPAExport: ObservableObject {
         result = nil
         resultNotes = []
         resultOmittedRomfs = false
+        resultRomfs = nil
+        resultShaderPack = nil
+        resultFolder = nil
         resultCompletedAt = nil
         lines = []
         phase = String(localized: "préparation")
@@ -264,7 +394,11 @@ final class IPAExport: ObservableObject {
         cancelFlag = sessionCancel
         let sink = Sink(self)
         let kind = plan?.romfsKind ?? ""
-        let didOmitRomfs = withoutRomfs && kind == "full"
+        let didOmitRomfs = withoutRomfs && (kind == "full" || kind == "descriptor2")
+        let folder = Self.companionDir(for: game)
+        let besideImage = withoutRomfs && kind == "descriptor2" ? folder.appendingPathComponent("RomFS.img") : nil
+        // a game whose RomFS.img is already a full image: linked into the folder once the IPA is written
+        let linkRomfs = withoutRomfs && kind == "full" ? Engine.documents.appendingPathComponent("extract/RomFS.img") : nil
         Task.detached(priority: .userInitiated) { [self] in
             var full: URL?
             var rc: Int32 = 0
@@ -285,35 +419,76 @@ final class IPAExport: ObservableObject {
                 [icons.0, icons.1].compactMap { $0 }.forEach { try? FileManager.default.removeItem(at: $0) }
                 withExtendedLifetime(sink) {}
             }
-            if !withoutRomfs && embed && kind == "descriptor2" {
-                try? FileManager.default.createDirectory(at: Self.exportsDir, withIntermediateDirectories: true)
+            // the full image: into the IPA (`embed`), or beside it as the RomFS.img the exported app imports (`withoutRomfs`)
+            let imagePath: URL? = besideImage ?? (embed && kind == "descriptor2" ? tmpImage : nil)
+            if let imagePath {
+                try? FileManager.default.createDirectory(at: imagePath.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? FileManager.default.removeItem(at: imagePath)
                 await MainActor.run { self.phase = String(localized: "image complète des fichiers du jeu"); _ = Engine.loadDirectKeys(reason: "export") }
                 if sessionCancel.isSet {
+                    if let besideImage { Self.discardCompanion(besideImage) }
                     await MainActor.run { self.finish(failure: String(localized: "export annulé")) }
                     return
                 }
                 var buf = [CChar](repeating: 0, count: 2048)
                 let o = await self.options(game: game, signing: signing, fullImage: nil, icons: (nil, nil), sink: sink)
-                let r = ibuilder_export_full_image(Engine.documents.path, tmpImage.path, o.raw.log, o.raw.log_user,
+                let r = ibuilder_export_full_image(Engine.documents.path, imagePath.path, o.raw.log, o.raw.log_user,
                                                     o.raw.progress, o.raw.progress_user, &buf, 2048)
                 if r != 0 {
                     let why = String(cString: buf)
+                    if let besideImage { Self.discardCompanion(besideImage) }
                     await MainActor.run { self.finish(failure: why.isEmpty ? String(localized: "image complète impossible (\(r))") : why) }
                     return
                 }
-                full = tmpImage
+                full = imagePath
             }
             if sessionCancel.isSet {
+                if let besideImage { Self.discardCompanion(besideImage) }
                 await MainActor.run { self.finish(failure: String(localized: "export annulé")) }
                 return
             }
             let o = await self.options(game: game, signing: signing, fullImage: full, icons: icons, sink: sink, withoutShaders: withoutShaders, withoutRomfs: withoutRomfs, entitlements: entitlements)
+            // the add-ons of a .nsp/.xci game are written whole with these keys, so the exported app needs neither their container nor prod.keys
+            _ = Engine.loadDirectKeys(reason: "export")
             var buf = [CChar](repeating: 0, count: 32768)
             rc = ibuilder_export_ipa(&o.raw, &buf, 32768)
             text = String(cString: buf)
             let (code, report) = (rc, text)
+            // an incomplete report has no IPA to go with the image written beside it
+            let wroteIPA = code == 0 && report.split(separator: "\n").contains { $0.hasPrefix("ipa=") }
+            var companions: (romfs: URL?, pack: URL?, notes: [String]) = (nil, nil, [])
+            if wroteIPA {
+                companions = await Self.writeCompanions(game: game, folder: folder, romfs: besideImage, linkRomfsFrom: linkRomfs,
+                                                        shaders: withoutShaders) { p in
+                    DispatchQueue.main.async { [weak self] in self?.phase = p }
+                }
+            } else if let besideImage {
+                Self.discardCompanion(besideImage)
+            }
+            // « Annuler l'export » during the files beside the IPA: nothing of this export stays
+            if wroteIPA && sessionCancel.isSet {
+                for line in report.split(separator: "\n") where line.hasPrefix("ipa=") {
+                    try? FileManager.default.removeItem(atPath: String(line.dropFirst(4)))
+                }
+                if let r = companions.romfs, r.deletingLastPathComponent().standardizedFileURL == folder.standardizedFileURL { Self.discardCompanion(r) }
+                if let p = companions.pack { Self.discardCompanion(p) }
+                await MainActor.run { self.finish(failure: String(localized: "export annulé")) }
+                return
+            }
+            let done = companions
             await MainActor.run {
-                if code == 0 { self.finish(report: report, omittedRomfs: didOmitRomfs) } else { self.finish(failure: report.isEmpty ? String(localized: "export impossible (\(code))") : report) }
+                if code == 0 {
+                    self.finish(report: report, omittedRomfs: didOmitRomfs)
+                    if self.result != nil {
+                        self.resultRomfs = done.romfs
+                        self.resultShaderPack = done.pack
+                        // the folder only when a file really is in it (a RomFS.img that could not be placed stays in extract/)
+                        self.resultFolder = [done.romfs, done.pack].compactMap { $0 }
+                            .first { $0.deletingLastPathComponent().standardizedFileURL == folder.standardizedFileURL }
+                            .map { $0.deletingLastPathComponent() }
+                        self.resultNotes += done.notes
+                    }
+                } else { self.finish(failure: report.isEmpty ? String(localized: "export impossible (\(code))") : report) }
             }
         }
     }

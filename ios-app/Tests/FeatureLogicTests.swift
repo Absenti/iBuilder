@@ -482,4 +482,40 @@ private func testAirReportLogic() {
     fcheck(redacted.contains("<container>/shaders/s0/pack.txt"), "container/Documents path replaced with <container>")
     fcheck(!redacted.contains("11111111-2222-3333-4444-555555555555"), "container UUID removed")
     fcheck(TempSweepLogic.isOurs(AirReportLogic.reportFileName), "TempSweepLogic cleans up iBuilderNX-air-report.txt after share")
+
+    // Exported IPA deleted: RomFS.img and the shader pack its export left in Exports/<game>/ go with it; a pack shared from the game page stays
+    do {
+        typealias L = ExportCompanionLogic
+        let stamp = L.Stamp(size: 4096, mtimeMs: 1_700_000_000_123)
+        let mk = { (romfs: String, shaders: String) -> [String: String] in
+            ["title_id": "0100152000022000", "name": "Mario Kart 8 Deluxe", "romfs": romfs, "shaders": shaders]
+        }
+        let folder = "Mario Kart 8 Deluxe"
+        let pack = "\(folder)/0100152000022000.shaders.tar", romfs = "\(folder)/RomFS.img"
+        let both: (String) -> L.Stamp? = { [pack, romfs].contains($0) ? stamp : nil }
+        let written: (String) -> [String: L.Stamp] = { $0 == folder ? ["0100152000022000.shaders.tar": stamp] : [:] }
+        let none: (String) -> [String: L.Stamp] = { _ in [:] }
+
+        fcheckEqual(L.companions(of: mk("absent", "absent"), others: [], stamp: both, recorded: written), [romfs, pack],
+                    "IPA export sans RomFS ni shaders: both files go")
+        fcheckEqual(L.companions(of: mk("absent", "absent"), others: [], stamp: both, recorded: none), [romfs],
+                    "pack not written by the IPA export (direct shader share) stays")
+        let replaced: (String) -> L.Stamp? = { $0 == pack ? L.Stamp(size: 4096, mtimeMs: 1_700_000_999_000) : ($0 == romfs ? stamp : nil) }
+        fcheckEqual(L.companions(of: mk("absent", "absent"), others: [], stamp: replaced, recorded: written), [romfs],
+                    "pack replaced since the export (same name) stays")
+        fcheckEqual(L.companions(of: mk("full", "present"), others: [], stamp: both, recorded: written), [],
+                    "an IPA that carried RomFS and shaders takes nothing")
+        fcheckEqual(L.companions(of: mk("absent", "absent"), others: [mk("absent", "present")], stamp: both, recorded: written), [pack],
+                    "another IPA of the folder still needs RomFS.img: it stays")
+        fcheckEqual(L.companions(of: mk("absent", "absent"), others: [mk("full", "absent")], stamp: both, recorded: written), [romfs],
+                    "another IPA of the game still needs the pack: it stays")
+        fcheckEqual(L.companions(of: ["name": "x"], others: [], stamp: both, recorded: written), [], "IPA not written by this app: nothing")
+        fcheckEqual(L.companions(of: mk("absent", "absent"), others: [], stamp: { _ in nil }, recorded: written), [], "files already gone: nothing")
+
+        let rec = ["A.shaders.tar": stamp, "RomFS.img": L.Stamp(size: 1, mtimeMs: 2)]
+        fcheckEqual(L.parseRecord(L.formatRecord(rec)), rec, ".ipa-export.tsv round-trips")
+        fcheckEqual(L.parseRecord("bad\n../x\t1\t2\nok\tz\t3\n"), [:], "malformed / path rows of .ipa-export.tsv skipped")
+        fcheckEqual(L.folderName(name: "A/B: C?", titleId: "0100aa"), "A-B- C-", "folder name made safe")
+        fcheckEqual(L.folderName(name: " .. ", titleId: "0100aa"), "0100AA", "empty name falls back to the title id")
+    }
 }

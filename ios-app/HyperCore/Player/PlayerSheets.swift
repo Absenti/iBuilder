@@ -128,6 +128,9 @@ struct PlayerDiagnosticsSheet: View {
 
     var body: some View {
         let palette = game.map { CoverPalette.forItem(name: $0.name, iconData: $0.icon) } ?? .defaultFallback
+        // the RomFS.img the player imported (in extract/, or dropped at the root of Documents and moved in place at launch)
+        let romfsImported = ExportedGame.isValidFullRomfs(Engine.documents.appendingPathComponent("extract/RomFS.img"))
+            || ["RomFS.img", "romfs.img"].contains { ExportedGame.isValidFullRomfs(Engine.documents.appendingPathComponent($0)) }
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
@@ -144,7 +147,13 @@ struct PlayerDiagnosticsSheet: View {
                     InfoRow(label: "Moteur", value: String(v("framework_id").prefix(12)), mono: true, tint: Theme.dim)
                     InfoRow(label: "Chaîne de shaders", value: String(v("shader_chain").prefix(12)), mono: true, tint: Theme.dim)
                     InfoRow(label: "Hôte", value: m["host"] == "ota" ? "OTA · \(v("host_label")) (\(String(v("host_sha").prefix(8))))" : String(localized: "intégré"), tint: Theme.dim)
-                    InfoRow(label: "Fichiers du jeu", value: m["romfs"] == "full" ? String(localized: "dans l'IPA") : m["romfs"] == "reference" ? String(localized: "à placer dans Documents") : m["romfs"] == "absent" ? String(localized: "RomFS.img à importer") : "—", tint: Theme.dim)
+                    InfoRow(label: "Fichiers du jeu", value: m["romfs"] == "full" ? String(localized: "dans l'IPA") : m["romfs"] == "reference" ? String(localized: "à placer dans Documents") : m["romfs"] == "absent" ? (romfsImported ? String(localized: "RomFS.img importé") : String(localized: "RomFS.img à importer")) : "—", tint: Theme.dim)
+                    InfoRow(label: "Shaders", value: !ExportedGame.shadersAbsent ? String(localized: "dans l'IPA")
+                            : { switch ExportedGame.shaderLibrary() {
+                                case .ready: return String(localized: "pack importé")
+                                case .tarWaiting: return String(localized: "pack en attente d'installation")
+                                case .missing: return String(localized: "pack à importer")
+                            } }(), tint: Theme.dim)
                     InfoRow(label: "Libre sur cet \(DeviceCompat.deviceWord)", value: byteText(Engine.freeBytes), mono: true)
                 })
                 if let missing = PlayerHome.missingGameFiles() {

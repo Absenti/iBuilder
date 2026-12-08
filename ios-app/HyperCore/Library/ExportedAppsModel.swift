@@ -186,9 +186,53 @@ final class ExportedAppsModel: ObservableObject {
         }
     }
 
-    /// Removes the IPA (and nothing else: the build, the saves and the shader library are not its).
+    /// Removes the IPA and the files its export left beside it in `Exports/<game>/` (`companions(of:)`); the build, the saves and the
+    /// game's shader library are not its. A RomFS.img hard-linked from `extract/` only loses that link: the game keeps its image.
     func delete(_ app: ExportedApp) {
+        let beside = companions(of: app)
         try? FileManager.default.removeItem(at: app.url)
+        for url in beside { IPAExport.discardCompanion(url) }
         reload()
+    }
+
+    /// The RomFS.img and `<id>.shaders.tar` an IPA export wrote in `Exports/<game>/` that go with this IPA: those still there, and not
+    /// asked for by another IPA of the list that shares the folder (a re-export under another file name, the same game signed otherwise).
+    func companions(of app: ExportedApp) -> [URL] {
+        Self.companions(of: app, others: apps.filter { $0.id != app.id }, exportsDir: IPAExport.exportsDir)
+    }
+
+    /// For a delete that does not come from the list (the storage view): the IPA at `url` in `exportsDir` and its companions, the other IPAs
+    /// of the folder read from disk. Returns the bytes freed.
+    @discardableResult
+    nonisolated static func deleteIPA(at url: URL, exportsDir: URL = IPAExport.exportsDir) -> Int64 {
+        let fm = FileManager.default
+        func app(_ u: URL) -> ExportedApp {
+            ExportedApp(url: u, size: 0, modified: .distantPast, manifest: IPAManifest.read(u))
+        }
+        let others = ((try? fm.contentsOfDirectory(at: exportsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [])
+            .filter { $0.pathExtension.lowercased() == "ipa" && $0.lastPathComponent != url.lastPathComponent }
+            .map(app)
+        let beside = companions(of: app(url), others: others, exportsDir: exportsDir)
+        let freed = freedBytes([url] + beside)
+        try? fm.removeItem(at: url)
+        for c in beside { IPAExport.discardCompanion(c) }
+        return freed
+    }
+
+    /// What removing these files frees: a RomFS.img hard-linked to the game's `extract/RomFS.img` frees nothing.
+    nonisolated static func freedBytes(_ urls: [URL]) -> Int64 {
+        urls.reduce(Int64(0)) { sum, url in
+            guard let a = try? FileManager.default.attributesOfItem(atPath: url.path) else { return sum }
+            if let links = a[.referenceCount] as? Int, links > 1 { return sum }
+            return sum + ((a[.size] as? NSNumber)?.int64Value ?? 0)
+        }
+    }
+
+    nonisolated static func companions(of app: ExportedApp, others: [ExportedApp], exportsDir: URL) -> [URL] {
+        ExportCompanionLogic.companions(
+            of: app.manifest, others: others.map(\.manifest),
+            stamp: { IPAExport.companionStamp(exportsDir.appendingPathComponent($0)) },
+            recorded: { IPAExport.companionRecord(exportsDir.appendingPathComponent($0, isDirectory: true)) }
+        ).map { exportsDir.appendingPathComponent($0) }
     }
 }

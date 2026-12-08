@@ -39,6 +39,7 @@ fn request<'a>(f: &'a Fixture, romfs: Romfs) -> Request<'a> {
         include_shaders: true,
         include_romfs: true,
         entitlement_mask: None,
+        aoc_full: Vec::new(),
     }
 }
 

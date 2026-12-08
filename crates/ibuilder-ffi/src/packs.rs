@@ -454,6 +454,7 @@ fn shader_pack_export(
     title_id: &str,
     profile: &str,
     out_tar: &Path,
+    cancelled: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     let tid = title_id.trim().to_uppercase();
     if tid.len() != 16 || !tid.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -485,7 +486,9 @@ fn shader_pack_export(
         || fs::read_dir(&src_dir)?.flatten().any(|e| {
             let n = e.file_name().to_string_lossy().into_owned();
             n.starts_with("b-") && n.ends_with(".img")
-        });
+        })
+        // a game drawn through the host's GL / Vulkan layer: its pack is `vk/` or `gl/` with their table, no `b-*.img`
+        || ibuilder_pipeline::layers::layer_of(&src_dir).is_some();
     if !has_pack_content {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -509,10 +512,15 @@ fn shader_pack_export(
             base: &Path,
             cur: &Path,
             tid: &str,
+            cancelled: &dyn Fn() -> bool,
         ) -> io::Result<()> {
             let mut entries: Vec<_> = fs::read_dir(cur)?.flatten().collect();
             entries.sort_by_key(|e| e.file_name());
             for e in entries {
+                // « Annuler l'export »: a pack of several GB stops at its next file, its `.part` removed below
+                if cancelled() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "export annulé"));
+                }
                 let p = e.path();
                 let name = e.file_name().to_string_lossy().into_owned();
                 if name.starts_with('.') {
@@ -523,14 +531,14 @@ fn shader_pack_export(
                 // a symbolic link is never followed: the archive holds the pack's own files, not what a link points at
                 let ft = e.file_type()?;
                 if ft.is_dir() {
-                    append_dir(ar, base, &p, tid)?;
+                    append_dir(ar, base, &p, tid, cancelled)?;
                 } else if ft.is_file() {
                     ar.append_path_with_name(&p, &archive_path)?;
                 }
             }
             Ok(())
         }
-        append_dir(&mut ar, &src_dir, &src_dir, &tid)?;
+        append_dir(&mut ar, &src_dir, &src_dir, &tid, cancelled)?;
         let bw = ar.into_inner()?;
         bw.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         fs::rename(&part, out_tar)?;
@@ -555,6 +563,59 @@ pub unsafe extern "C" fn ibuilder_shader_pack_export(
     err: *mut c_char,
     err_cap: c_int,
 ) -> c_int {
+    // SAFETY: the caller's contract, passed on.
+    unsafe {
+        pack_export_c(
+            documents_dir,
+            title_id,
+            cache_profile,
+            out_tar_path,
+            err,
+            err_cap,
+            &|| false,
+        )
+    }
+}
+
+/// `ibuilder_shader_pack_export` for the pack an export « sans les shaders » writes beside its IPA: it stops (`IBUILDER_E_IO`, « export annulé », no file left) when
+/// `ibuilder_export_cancel` ends the export session.
+///
+/// # Safety
+/// As `ibuilder_shader_pack_export`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_export_shader_pack(
+    documents_dir: *const c_char,
+    title_id: *const c_char,
+    cache_profile: *const c_char,
+    out_tar_path: *const c_char,
+    err: *mut c_char,
+    err_cap: c_int,
+) -> c_int {
+    // SAFETY: the caller's contract, passed on.
+    unsafe {
+        pack_export_c(
+            documents_dir,
+            title_id,
+            cache_profile,
+            out_tar_path,
+            err,
+            err_cap,
+            &crate::export::export_cancelled,
+        )
+    }
+}
+
+/// # Safety
+/// As `ibuilder_shader_pack_export`.
+unsafe fn pack_export_c(
+    documents_dir: *const c_char,
+    title_id: *const c_char,
+    cache_profile: *const c_char,
+    out_tar_path: *const c_char,
+    err: *mut c_char,
+    err_cap: c_int,
+    cancelled: &dyn Fn() -> bool,
+) -> c_int {
     guard(E_PANIC, || {
         // SAFETY: NUL-terminated by contract.
         let (Some(docs), Some(tid), Some(out)) = (
@@ -569,7 +630,7 @@ pub unsafe extern "C" fn ibuilder_shader_pack_export(
         if err_cap < 0 || (err.is_null() && err_cap > 0) {
             return E_BAD_ARG;
         }
-        match shader_pack_export(Path::new(&docs), &tid, &prof, Path::new(&out)) {
+        match shader_pack_export(Path::new(&docs), &tid, &prof, Path::new(&out), cancelled) {
             Ok(()) => {
                 // SAFETY: `err` is valid for `err_cap` bytes.
                 unsafe { fill(err, err_cap, "") };
@@ -864,6 +925,27 @@ mod shader_pack_export_tests {
     use std::ffi::CString;
 
     #[test]
+    fn a_layer_pack_exports_and_a_cancelled_export_leaves_no_file() {
+        let root = std::env::temp_dir().join(format!("ibffi-spexp-layer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let tid = "0400486024DEC001";
+        let pack = root.join("docs/shaders").join(tid);
+        fs::create_dir_all(pack.join("vk")).unwrap();
+        fs::write(pack.join("vk/vk_shaders.tsv"), "x\n").unwrap();
+        let out = root.join("out.tar");
+        // a GL / Vulkan layer pack (no shader_map.tsv, no b-*.img) is a library too
+        shader_pack_export(&root.join("docs"), tid, "", &out, &|| false).unwrap();
+        assert!(out.is_file());
+        fs::remove_file(&out).unwrap();
+        // « Annuler l'export »: no tar, no .part
+        let r = shader_pack_export(&root.join("docs"), tid, "", &out, &|| true);
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(!out.exists());
+        assert!(!root.join("out.tar.part").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_export_refuses_a_profile_that_leaves_the_shaders_folder_and_skips_symbolic_links() {
         let root = std::env::temp_dir().join(format!("ibffi-spexp-trav-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -876,11 +958,11 @@ mod shader_pack_export_tests {
         std::os::unix::fs::symlink(&secret, pack.join("link.txt")).unwrap();
         let out = root.join("out.tar");
         for bad in ["..", "../x", "/etc", "a/b", "."] {
-            let r = shader_pack_export(&root.join("docs"), tid, bad, &out);
+            let r = shader_pack_export(&root.join("docs"), tid, bad, &out, &|| false);
             assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidInput, "{bad}");
             assert!(!out.exists());
         }
-        shader_pack_export(&root.join("docs"), tid, "", &out).unwrap();
+        shader_pack_export(&root.join("docs"), tid, "", &out, &|| false).unwrap();
         let mut names = Vec::new();
         let mut ar = tar::Archive::new(File::open(&out).unwrap());
         for e in ar.entries().unwrap() {
@@ -971,6 +1053,7 @@ mod shader_pack_export_tests {
             tid,
             "classic_v1",
             &docs2.join(format!("{tid}.shaders.tar")),
+            &|| false,
         )
         .unwrap();
 

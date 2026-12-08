@@ -669,6 +669,8 @@ int ibuilder_preset_rows(const char *preset, const char *title_id, char *buf, in
 
 /* Export a built game's shader pack (<TID>/<files>) to out_tar_path (.shaders.tar) atomically. Returns 0 on success. */
 int ibuilder_shader_pack_export(const char *documents_dir, const char *title_id, const char *cache_profile, const char *out_tar_path, char *err, int err_cap);
+/* ibuilder_shader_pack_export for the pack an export « sans les shaders » writes beside its IPA: stops (IBUILDER_E_IO, no file left) when ibuilder_export_cancel ends the export session. */
+int ibuilder_export_shader_pack(const char *documents_dir, const char *title_id, const char *cache_profile, const char *out_tar_path, char *err, int err_cap);
 
 /* The player of an export « sans les shaders » (IBUILDER_EXPORT_NO_SHADERS) has no library and cannot translate the game's shaders: it is given the <TID>.shaders.tar the main app made.
  *   _state:   what the game's library is under Documents/shaders/<cache_profile>/<TID>: "ready" (a library of shader_chain and its map), "tar" (a <TID>.shaders.tar waits in Documents) or

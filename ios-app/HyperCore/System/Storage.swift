@@ -270,6 +270,11 @@ enum Storage {
     static func deleteEntry(_ entry: GameBreakdownEntry) -> Int64 {
         guard let path = entry.deletablePath else { return 0 }
         let url = URL(fileURLWithPath: path)
+        // an exported IPA takes the RomFS.img / shader pack its export left in Exports/<game>/ with it
+        if url.pathExtension.lowercased() == "ipa",
+           url.deletingLastPathComponent().standardizedFileURL.path == IPAExport.exportsDir.standardizedFileURL.path {
+            return ExportedAppsModel.deleteIPA(at: url)
+        }
         let sz = size(of: url)
         try? FileManager.default.removeItem(at: url)
         return sz

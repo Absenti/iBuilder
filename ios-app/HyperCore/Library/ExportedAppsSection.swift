@@ -37,7 +37,15 @@ struct ExportedAppsSection: View {
                 Button("Supprimer l'IPA", role: .destructive) { model.delete(app); deleting = nil }
                 Button("Annuler", role: .cancel) { deleting = nil }
             } message: { app in
-                Text("« \(app.url.lastPathComponent) » (\(byteText(app.size))) est effacé de Documents/Exports. Le jeu, ses sauvegardes et son build ne sont pas touchés ; l'IPA peut être refait. Cela ne peut pas être annulé.")
+                let beside = model.companions(of: app)
+                if beside.isEmpty {
+                    Text("« \(app.url.lastPathComponent) » (\(byteText(app.size))) est effacé de Documents/Exports. Le jeu, ses sauvegardes et son build ne sont pas touchés ; l'IPA peut être refait. Cela ne peut pas être annulé.")
+                } else {
+                    let names = beside.map(\.lastPathComponent).joined(separator: ", ")
+                    let folder = beside[0].deletingLastPathComponent().lastPathComponent
+                    let bytes = ExportedAppsModel.freedBytes(beside)
+                    Text("« \(app.url.lastPathComponent) » (\(byteText(app.size))) est effacé de Documents/Exports, avec \(names) écrits pour lui dans Exports/\(folder)/ (\(byteText(bytes)) libérés). Le jeu, ses sauvegardes et son build ne sont pas touchés ; un nouvel export les refait. Cela ne peut pas être annulé.")
+                }
             }
         }
         }

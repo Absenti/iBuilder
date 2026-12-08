@@ -1,0 +1,70 @@
+import Foundation
+
+/// The files an export « Sans RomFS.img » / « Sans les shaders » leaves beside its IPA, in `Exports/<game>/`: `RomFS.img` and
+/// `<TITLEID>.shaders.tar`. Deleting the IPA takes them with it (a new export writes them again), unless another IPA still in
+/// `Exports/` was exported to the same folder and asks for them.
+///
+/// A shader pack goes only when the IPA export wrote it: the export notes each file it writes (name, size, modification time) in
+/// the folder's `.ipa-export.tsv`, and a pack that is not there as noted (shared from the game page, « Partager le pack de shaders »,
+/// and saved in that folder, or replaced since) is the user's and stays.
+enum ExportCompanionLogic {
+    /// `Exports/<this>/`: the game's name made safe for a folder name, else its title id.
+    static func folderName(name: String, titleId: String) -> String {
+        let bad = CharacterSet(charactersIn: "/\\:?*\"<>|").union(.controlCharacters).union(.newlines)
+        let cleaned = name.unicodeScalars.map { bad.contains($0) ? "-" : String($0) }.joined()
+            .trimmingCharacters(in: .whitespaces.union(CharacterSet(charactersIn: ".")))
+        return cleaned.isEmpty ? titleId.uppercased() : String(cleaned.prefix(80))
+    }
+
+    static let romfsName = "RomFS.img"
+    static let recordName = ".ipa-export.tsv"
+    static func packName(titleId: String) -> String { "\(titleId.uppercased()).shaders.tar" }
+
+    /// A file as the export left it.
+    struct Stamp: Equatable {
+        let size: Int64
+        /// modification time, milliseconds since 1970
+        let mtimeMs: Int64
+    }
+
+    /// `name<TAB>size<TAB>mtimeMs` rows of `.ipa-export.tsv`; a malformed row is skipped.
+    static func parseRecord(_ text: String) -> [String: Stamp] {
+        var out: [String: Stamp] = [:]
+        for line in text.split(separator: "\n") {
+            let p = line.split(separator: "\t", omittingEmptySubsequences: false)
+            guard p.count == 3, !p[0].isEmpty, !p[0].contains("/"), let s = Int64(p[1]), let m = Int64(p[2]) else { continue }
+            out[String(p[0])] = Stamp(size: s, mtimeMs: m)
+        }
+        return out
+    }
+
+    static func formatRecord(_ record: [String: Stamp]) -> String {
+        record.keys.sorted().map { "\($0)\t\(record[$0]!.size)\t\(record[$0]!.mtimeMs)\n" }.joined()
+    }
+
+    /// The folder and file names (relative to `Exports/`) that go with the IPA whose manifest is `manifest`. `others` are the manifests
+    /// of the IPAs that stay; `stamp` says how a file is now (nil: not there); `recorded` reads a folder's `.ipa-export.tsv`.
+    /// - RomFS.img: the IPA left it out (`romfs absent`), and no other IPA of the folder does.
+    /// - the pack: the IPA left its shaders out (`shaders absent`), the export wrote this very file (as recorded), and no other IPA of the
+    ///   same game in the folder left its shaders out.
+    /// An IPA this app did not write (no title id) has none.
+    static func companions(of manifest: [String: String]?, others: [[String: String]?],
+                           stamp: (String) -> Stamp?, recorded: (String) -> [String: Stamp]) -> [String] {
+        guard let m = manifest, let tid = m["title_id"], !tid.isEmpty else { return [] }
+        let folder = folderName(name: m["name"] ?? "", titleId: tid)
+        let sharing = others.compactMap { o -> [String: String]? in
+            guard let o, let otid = o["title_id"], !otid.isEmpty else { return nil }
+            return folderName(name: o["name"] ?? "", titleId: otid) == folder ? o : nil
+        }
+        var out: [String] = []
+        if m["romfs"] == "absent", stamp("\(folder)/\(romfsName)") != nil, !sharing.contains(where: { $0["romfs"] == "absent" }) {
+            out.append("\(folder)/\(romfsName)")
+        }
+        let pack = packName(titleId: tid)
+        if m["shaders"] == "absent", let now = stamp("\(folder)/\(pack)"), recorded(folder)[pack] == now,
+           !sharing.contains(where: { $0["shaders"] == "absent" && $0["title_id"]?.uppercased() == tid.uppercased() }) {
+            out.append("\(folder)/\(pack)")
+        }
+        return out
+    }
+}

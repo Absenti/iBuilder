@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// The player of an export « sans les shaders » (`ExportedGame.shadersAbsent`): it has no shader library and cannot make one (the IPA carries neither the game's
-/// `ExeFS/main` nor the translator), so it asks for the `<id>.shaders.tar` the main app made (fiche du jeu › Partager le pack de shaders), copies it into its Documents
+/// `ExeFS/main` nor the translator), so it asks for the `<id>.shaders.tar` the main app wrote in `Exports/<game>/` (or fiche du jeu › Partager le pack de shaders), copies it into its Documents
 /// with a progress bar, unpacks it into its own writable `Documents/shaders/<cache profile>/<id>` (`ExportedGame.installShaderPack`) and only then lets the game start.
 /// A tar the person dropped in Documents with the Files app is found too (`ExportedGame.shaderLibrary() == .tarWaiting`).
 /// Without a library « Jouer » stays off and this card says why: the game is never booted blind (the core refuses such a boot too, `RC_NO_SHADER_LIBRARY`).
@@ -45,6 +45,11 @@ final class PlayerShaderPack: ObservableObject {
             phase = .failed(String(localized: "Ce pack est celui d'un autre jeu : il faut « \(tid.uppercased()).shaders.tar »."))
             return
         }
+        // the tar already waiting in Documents (dropped there with Files): unpack it, no copy onto itself
+        if url.standardizedFileURL.resolvingSymlinksInPath().path == dest.standardizedFileURL.resolvingSymlinksInPath().path {
+            afterCopy(failure: nil)
+            return
+        }
         let scoped = url.startAccessingSecurityScopedResource()
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap { Int64($0) } ?? 0
         // the copy and the unpacked library exist together for a moment: twice the pack, and a margin
@@ -60,11 +65,19 @@ final class PlayerShaderPack: ObservableObject {
             let fm = FileManager.default
             try? fm.removeItem(at: part)
             var failure: String?
-            do {
-                try fm.copyItem(at: url, to: part)
-                try? fm.removeItem(at: dest)
-                try fm.moveItem(at: part, to: dest)
-            } catch {
+            // coordinated: a pack in iCloud Drive or another provider is downloaded first, as for RomFS.img
+            var coordErr: NSError?
+            var copyErr: Error?
+            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordErr) { readURL in
+                do {
+                    try fm.copyItem(at: readURL, to: part)
+                    try? fm.removeItem(at: dest)
+                    try fm.moveItem(at: part, to: dest)
+                } catch {
+                    copyErr = error
+                }
+            }
+            if let error = copyErr ?? coordErr {
                 try? fm.removeItem(at: part)
                 failure = String(localized: "Copie du pack impossible : \(error.localizedDescription)")
             }
@@ -256,7 +269,7 @@ struct PlayerShaderCard: View {
         let id = ExportedGame.titleId?.uppercased() ?? ""
         return pack.library == .tarWaiting
             ? String(localized: "Le pack « \(id).shaders.tar » est dans cette app : installe-le.")
-            : String(localized: "Cette app ne peut pas les traduire elle-même. Importe le fichier « \(id).shaders.tar » fait par iBuilderNX (fiche du jeu › Partager le pack de shaders), ou place-le dans Fichiers › Sur mon \(DeviceCompat.deviceWord) › cette app.")
+            : String(localized: "Cette app ne peut pas les traduire elle-même. Le fichier « \(id).shaders.tar » est dans iBuilderNX : Fichiers › Sur mon \(DeviceCompat.deviceWord) › iBuilderNX › Exports › \(ExportedGame.companionFolder ?? id). Importe-le ici, ou dépose-le dans Fichiers › Sur mon \(DeviceCompat.deviceWord) › cette app.")
     }
 
     private func pill(_ title: LocalizedStringKey, _ symbol: String) -> some View {

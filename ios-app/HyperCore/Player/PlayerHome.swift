@@ -130,6 +130,10 @@ struct PlayerHome: View {
                             statusPill(game: game, palette: palette)
                         }
 
+                        if (ExportedGame.romfsAbsent && !romfsReady) || !shaderPack.ready {
+                            beforePlayCard(palette: palette)
+                        }
+
                         if !shaderPack.ready {
                             PlayerShaderCard(pack: shaderPack)
                         } else if let prepCard = shaderPrepProgressCard(game: game, palette: palette) {
@@ -231,6 +235,10 @@ struct PlayerHome: View {
         .onChange(of: isPlaying) { _, _ in syncGamepad() }
         .onChange(of: scenePhase) { _, p in if p == .active { refresh() } }
         .onChange(of: chain.running) { _, _ in refresh() }
+        // a pack just imported: its shader plan (the card that precompiles what is missing) shows at once
+        .onChange(of: shaderPack.ready) { _, ready in
+            if ready, let g = game { prep.refreshPlan(g.id, force: true) }
+        }
         .sheet(item: $panel, onDismiss: refresh) { p in
             switch p {
             case .saves: PlayerSavesSheet(game: game)
@@ -589,6 +597,71 @@ struct PlayerHome: View {
         )
     }
 
+    /// « Avant de jouer »: the files a light export left in iBuilderNX's `Exports/<game>/`, each with its state, where they are and how to bring
+    /// them here. The cards below hold the import buttons.
+    private func beforePlayCard(palette: CoverPalette) -> some View {
+        let folder = ExportedGame.companionFolder ?? ""
+        let id = ExportedGame.titleId?.uppercased() ?? ""
+        var steps: [(name: String, done: Bool)] = []
+        if ExportedGame.romfsAbsent { steps.append(("RomFS.img", romfsReady)) }
+        if ExportedGame.shadersAbsent { steps.append(("\(id).shaders.tar", shaderPack.ready)) }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "list.number")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(palette.bright)
+                Text("Avant de jouer")
+                    .font(Theme.display(15, .bold))
+                    .foregroundStyle(Theme.text)
+            }
+            Text(steps.count > 1
+                 ? "Cet IPA allégé ne contient pas ces fichiers. Importe-les une seule fois :"
+                 : "Cet IPA allégé ne contient pas ce fichier. Importe-le une seule fois :")
+                .font(Theme.body(12))
+                .foregroundStyle(Theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(Array(steps.enumerated()), id: \.offset) { i, step in
+                HStack(spacing: 8) {
+                    Image(systemName: step.done ? "checkmark.circle.fill" : "\(i + 1).circle")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(step.done ? Theme.ok : Theme.warn)
+                    Text(step.name)
+                        .font(.hyper(13, .semibold))
+                        .foregroundStyle(Theme.text)
+                    Spacer()
+                    Text(step.done ? "importé" : "à importer")
+                        .font(Theme.body(11, .semibold))
+                        .foregroundStyle(step.done ? Theme.ok : Theme.warn)
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Où les trouver")
+                    .font(Theme.body(12, .semibold))
+                    .foregroundStyle(Theme.text)
+                Text("Dans l'app Fichiers › Sur mon \(DeviceCompat.deviceWord) › iBuilderNX › Exports › \(folder). iBuilderNX les y écrit à l'export de cet IPA.")
+                    .font(Theme.body(12))
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Comment")
+                    .font(Theme.body(12, .semibold))
+                    .foregroundStyle(Theme.text)
+                    .padding(.top, 2)
+                Text("Touche « Importer » ci-dessous et choisis le fichier dans ce dossier, ou déplace-le dans Fichiers › Sur mon \(DeviceCompat.deviceWord) › cette app. Depuis un autre appareil : AirDrop puis « Enregistrer dans Fichiers ».")
+                    .font(Theme.body(12))
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(palette.bright.opacity(0.45), lineWidth: 1))
+        )
+        .accessibilityIdentifier("player-before-play")
+    }
+
     private func playerRomfsCard(palette: CoverPalette) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -605,7 +678,7 @@ struct PlayerHome: View {
                         .foregroundStyle(Theme.muted)
                 }
             }
-            Text("Cet export allégé n'inclut pas RomFS.img. Importe le fichier RomFS.img du jeu ou dépose-le dans Fichiers › Sur mon \(DeviceCompat.deviceWord) › cette app.")
+            Text("Cet export allégé n'inclut pas RomFS.img. iBuilderNX l'a placé dans Fichiers › Sur mon \(DeviceCompat.deviceWord) › iBuilderNX › Exports › \(ExportedGame.companionFolder ?? ""). Importe-le ici, ou dépose-le dans Fichiers › Sur mon \(DeviceCompat.deviceWord) › cette app.")
                 .font(Theme.body(12))
                 .foregroundStyle(Theme.muted)
                 .fixedSize(horizontal: false, vertical: true)

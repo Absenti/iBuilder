@@ -41,23 +41,30 @@ enum ShaderPackTransfer {
             docs.appendingPathComponent("shaders/\(profile)/\(tid)/shader_map.tsv"),
             docs.appendingPathComponent("shaders/\(tid)/shader_map.tsv"),
             docs.appendingPathComponent("\(tid).shaders.tar"),
-        ]
+        ] + ["vk/vk_shaders.tsv", "gl/gl_shaders.tsv"].flatMap { t in
+            // a game drawn through the GL / Vulkan layer: its library is that table and its MSL
+            [docs.appendingPathComponent("shaders/\(profile)/\(tid)/\(t)"), docs.appendingPathComponent("shaders/\(tid)/\(t)")]
+        }
         return candidates.contains { fm.fileExists(atPath: $0.path) }
     }
 
-    static func exportPack(titleID: String, flags: UInt32) async -> Result<URL, Error> {
+    /// `to`: where the pack is written (default: a temporary file for the share sheet).
+    /// `cancellable`: the pack an export writes beside its IPA, stopped by « Annuler l'export » (`ibuilder_export_cancel`).
+    static func exportPack(titleID: String, flags: UInt32, to destination: URL? = nil, cancellable: Bool = false) async -> Result<URL, Error> {
         let tid = titleID.uppercased()
         guard isTitleID(tid) else { return .failure(PackError.failed(String(localized: "Échec de l'export du pack de shaders."))) }
         let docsPath = Engine.documents.path
         let prof = cacheProfileDir(flags: flags)
-        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(tid).shaders.tar")
+        let outURL = destination ?? FileManager.default.temporaryDirectory.appendingPathComponent("\(tid).shaders.tar")
         return await Task.detached(priority: .userInitiated) {
             var errBuf = [CChar](repeating: 0, count: 512)
             let rc = docsPath.withCString { d in
                 tid.withCString { t in
                     prof.withCString { p in
                         outURL.path.withCString { o in
-                            ibuilder_shader_pack_export(d, t, p, o, &errBuf, Int32(errBuf.count))
+                            cancellable
+                                ? ibuilder_export_shader_pack(d, t, p, o, &errBuf, Int32(errBuf.count))
+                                : ibuilder_shader_pack_export(d, t, p, o, &errBuf, Int32(errBuf.count))
                         }
                     }
                 }

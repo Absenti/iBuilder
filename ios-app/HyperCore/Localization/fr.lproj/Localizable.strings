@@ -1149,6 +1149,9 @@
 /* Library/GameSettingsCard.swift */
 "Avancé" = "Avancé";
 
+/* Player/PlayerHome.swift */
+"Avant de jouer" = "Avant de jouer";
+
 /* Settings/SettingsView.swift */
 "Avec DirectArchive un .nsp, .xci ou .nsz est lu en place : son fichier est le jeu, il n'est jamais remplacé par un fichier vide. Pour libérer l'extraction ou le cache, les deux boutons ci-dessus restent les tiens." = "Avec DirectArchive un .nsp, .xci ou .nsz est lu en place : son fichier est le jeu, il n'est jamais remplacé par un fichier vide. Pour libérer l'extraction ou le cache, les deux boutons ci-dessus restent les tiens.";
 
@@ -1467,11 +1470,17 @@
 /* App/DeviceCompat.swift */
 "Cet %@ ne peut pas lancer les jeux : il faut une puce A14 ou plus récente (le GPU n'a pas Metal 4)." = "Cet %@ ne peut pas lancer les jeux : il faut une puce A14 ou plus récente (le GPU n'a pas Metal 4).";
 
+/* Player/PlayerHome.swift */
+"Cet IPA allégé ne contient pas ce fichier. Importe-le une seule fois :" = "Cet IPA allégé ne contient pas ce fichier. Importe-le une seule fois :";
+
+/* Player/PlayerHome.swift */
+"Cet IPA allégé ne contient pas ces fichiers. Importe-les une seule fois :" = "Cet IPA allégé ne contient pas ces fichiers. Importe-les une seule fois :";
+
 /* Player/PlayerSheets.swift */
 "Cet export" = "Cet export";
 
 /* Player/PlayerHome.swift */
-"Cet export allégé n'inclut pas RomFS.img. Importe le fichier RomFS.img du jeu ou dépose-le dans Fichiers › Sur mon %@ › cette app." = "Cet export allégé n'inclut pas RomFS.img. Importe le fichier RomFS.img du jeu ou dépose-le dans Fichiers › Sur mon %@ › cette app.";
+"Cet export allégé n'inclut pas RomFS.img. iBuilderNX l'a placé dans Fichiers › Sur mon %@ › iBuilderNX › Exports › %@. Importe-le ici, ou dépose-le dans Fichiers › Sur mon %@ › cette app." = "Cet export allégé n'inclut pas RomFS.img. iBuilderNX l'a placé dans Fichiers › Sur mon %@ › iBuilderNX › Exports › %@. Importe-le ici, ou dépose-le dans Fichiers › Sur mon %@ › cette app.";
 
 /* Player/PlayerHome.swift */
 "Cet export est incomplet : il n'annonce aucun jeu." = "Cet export est incomplet : il n'annonce aucun jeu.";
@@ -1486,7 +1495,7 @@
 "Cette app est un lecteur exporté : il n'y a rien à exporter." = "Cette app est un lecteur exporté : il n'y a rien à exporter.";
 
 /* Player/PlayerShaderPack.swift */
-"Cette app ne peut pas les traduire elle-même. Importe le fichier « %@.shaders.tar » fait par iBuilderNX (fiche du jeu › Partager le pack de shaders), ou place-le dans Fichiers › Sur mon %@ › cette app." = "Cette app ne peut pas les traduire elle-même. Importe le fichier « %@.shaders.tar » fait par iBuilderNX (fiche du jeu › Partager le pack de shaders), ou place-le dans Fichiers › Sur mon %@ › cette app.";
+"Cette app ne peut pas les traduire elle-même. Le fichier « %@.shaders.tar » est dans iBuilderNX : Fichiers › Sur mon %@ › iBuilderNX › Exports › %@. Importe-le ici, ou dépose-le dans Fichiers › Sur mon %@ › cette app." = "Cette app ne peut pas les traduire elle-même. Le fichier « %@.shaders.tar » est dans iBuilderNX : Fichiers › Sur mon %@ › iBuilderNX › Exports › %@. Importe-le ici, ou dépose-le dans Fichiers › Sur mon %@ › cette app.";
 
 /* Settings/EnginePublishers.swift */
 "Cette empreinte commence ou finit comme celle de « %@ » sans être la même. C'est typique d'une clé fabriquée pour ressembler à une autre quand on ne regarde que les extrémités : compare l'empreinte ENTIÈRE." = "Cette empreinte commence ou finit comme celle de « %@ » sans être la même. C'est typique d'une clé fabriquée pour ressembler à une autre quand on ne regarde que les extrémités : compare l'empreinte ENTIÈRE.";
@@ -1634,6 +1643,9 @@
 
 /* Library/FlagDoctorCard.swift */
 "Commencer" = "Commencer";
+
+/* Player/PlayerHome.swift */
+"Comment" = "Comment";
 
 /* Build/BuildView.swift */
 "Comment ajouter depuis Fichiers" = "Comment ajouter depuis Fichiers";
@@ -1878,6 +1890,9 @@
 /* Build/BuildView.swift */
 "Dans iCloud, pas encore téléchargé" = "Dans iCloud, pas encore téléchargé";
 
+/* Player/PlayerHome.swift */
+"Dans l'app Fichiers › Sur mon %@ › iBuilderNX › Exports › %@. iBuilderNX les y écrit à l'export de cet IPA." = "Dans l'app Fichiers › Sur mon %@ › iBuilderNX › Exports › %@. iBuilderNX les y écrit à l'export de cet IPA.";
+
 /* Library/ShaderPrepViews.swift */
 "Dans la file" = "Dans la file";
 
@@ -1973,6 +1988,9 @@
 
 /* Library/SaveTimeline.swift */
 "Donne un nom au profil." = "Donne un nom au profil.";
+
+/* Library/ExportSheet.swift */
+"Dossier" = "Dossier";
 
 /* Settings/SettingsView.swift */
 "Dossier Games" = "Dossier Games";
@@ -2169,6 +2187,9 @@
 /* Library/SaveTimeline.swift */
 "Enregistrer comme profil" = "Enregistrer comme profil";
 
+/* Library/ExportSheet.swift */
+"Enregistrer le pack de shaders" = "Enregistrer le pack de shaders";
+
 /* Settings/SFTPSetup.swift */
 "Enregistrer sans parcourir" = "Enregistrer sans parcourir";
 
@@ -2269,7 +2290,7 @@
 "Exclut l'image RomFS.img de l'IPA pour réduire fortement sa taille (utile pour les gros jeux comme Fast Fusion). L'app exportée te proposera d'importer RomFS.img au premier lancement." = "Exclut l'image RomFS.img de l'IPA pour réduire fortement sa taille (utile pour les gros jeux comme Fast Fusion). L'app exportée te proposera d'importer RomFS.img au premier lancement.";
 
 /* Library/ExportSheet.swift */
-"Exclut la bibliothèque de shaders précompilés de l'IPA pour passer sous la limite des 4 Go. Il faudra importer le pack « %@.shaders.tar » dans l'app exportée avant de jouer." = "Exclut la bibliothèque de shaders précompilés de l'IPA pour passer sous la limite des 4 Go. Il faudra importer le pack « %@.shaders.tar » dans l'app exportée avant de jouer.";
+"Exclut la bibliothèque de shaders précompilés de l'IPA pour passer sous la limite des 4 Go. Le pack « %@.shaders.tar » est écrit à côté de l'IPA, dans Fichiers › iBuilderNX › Exports › %@ : importe-le dans l'app exportée avant de jouer." = "Exclut la bibliothèque de shaders précompilés de l'IPA pour passer sous la limite des 4 Go. Le pack « %@.shaders.tar » est écrit à côté de l'IPA, dans Fichiers › iBuilderNX › Exports › %@ : importe-le dans l'app exportée avant de jouer.";
 
 /* Settings/SettingsHome.swift */
 "Expiration du profil" = "Expiration du profil";
@@ -2318,6 +2339,9 @@
 
 /* Settings/SettingsView.swift */
 "Exports supprimés : %@" = "Exports supprimés : %@";
+
+/* Library/ExportSheet.swift */
+"Exports/%@/" = "Exports/%@/";
 
 /* Player/PlayerSheets.swift */
 "Exporté le" = "Exporté le";
@@ -2593,7 +2617,7 @@
 "ICB GPU-driven, à la place des draws indirects actuels." = "ICB GPU-driven, à la place des draws indirects actuels.";
 
 /* Library/ExportSheet.swift */
-"IPA allégé (%@ au lieu de %@) : importe le pack .shaders.tar dans l'app cible." = "IPA allégé (%@ au lieu de %@) : importe le pack .shaders.tar dans l'app cible.";
+"IPA allégé (%@ au lieu de %@) : le pack .shaders.tar est écrit dans Exports/%@/, à importer dans l'app exportée." = "IPA allégé (%@ au lieu de %@) : le pack .shaders.tar est écrit dans Exports/%@/, à importer dans l'app exportée.";
 
 /* Library/ExportedAppsModel.swift */
 "IPA d'une autre origine : moteur inconnu" = "IPA d'une autre origine : moteur inconnu";
@@ -3810,6 +3834,9 @@
 /* Settings/SettingsView.swift */
 "Ouvrir les réglages iOS" = "Ouvrir les réglages iOS";
 
+/* Player/PlayerHome.swift */
+"Où les trouver" = "Où les trouver";
+
 /* Build/BuildScreen.swift */
 "PRÊT" = "PRÊT";
 
@@ -3824,6 +3851,9 @@
 
 /* System/IncomingFileRouter.swift */
 "Pack de shaders importé : %@ (installé au prochain build)" = "Pack de shaders importé : %@ (installé au prochain build)";
+
+/* System/IPAExport.swift */
+"Pack de shaders non créé : %@ Partage-le depuis la fiche du jeu." = "Pack de shaders non créé : %@ Partage-le depuis la fiche du jeu.";
 
 /* Player/PlayerShaderPack.swift */
 "Pack de shaders requis" = "Pack de shaders requis";
@@ -4567,10 +4597,19 @@
 "Rien, FPS seul ou HUD complet" = "Rien, FPS seul ou HUD complet";
 
 /* Library/ExportSheet.swift */
-"RomFS.img exclu : importe-le dans l'app exportée avant de jouer." = "RomFS.img exclu : importe-le dans l'app exportée avant de jouer.";
+"RomFS.img complet écrit dans Exports/%@/ : importe-le dans l'app exportée, sans le jeu ni prod.keys." = "RomFS.img complet écrit dans Exports/%@/ : importe-le dans l'app exportée, sans le jeu ni prod.keys.";
+
+/* Library/ExportSheet.swift */
+"RomFS.img exclu de l'IPA et placé dans Exports/%@/ : importe-le dans l'app exportée avant de jouer." = "RomFS.img exclu de l'IPA et placé dans Exports/%@/ : importe-le dans l'app exportée avant de jouer.";
+
+/* Player/PlayerSheets.swift */
+"RomFS.img importé" = "RomFS.img importé";
 
 /* Library/ExportSheet.swift */
 "RomFS.img inclus dans l'IPA." = "RomFS.img inclus dans l'IPA.";
+
+/* System/IPAExport.swift */
+"RomFS.img n'a pas pu être placé dans le dossier d'export : utilise « Enregistrer RomFS.img »." = "RomFS.img n'a pas pu être placé dans le dossier d'export : utilise « Enregistrer RomFS.img ».";
 
 /* Player/PlayerHome.swift */
 "RomFS.img requis" = "RomFS.img requis";
@@ -5129,6 +5168,9 @@
 
 /* Settings/ObsidianStorageView.swift */
 "Touche une catégorie pour afficher le détail par jeu." = "Touche une catégorie pour afficher le détail par jeu.";
+
+/* Player/PlayerHome.swift */
+"Touche « Importer » ci-dessous et choisis le fichier dans ce dossier, ou déplace-le dans Fichiers › Sur mon %@ › cette app. Depuis un autre appareil : AirDrop puis « Enregistrer dans Fichiers »." = "Touche « Importer » ci-dessous et choisis le fichier dans ce dossier, ou déplace-le dans Fichiers › Sur mon %@ › cette app. Depuis un autre appareil : AirDrop puis « Enregistrer dans Fichiers ».";
 
 /* Settings/CompatibleGamesView.swift */
 "Tous" = "Tous";
@@ -5907,6 +5949,9 @@
 /* Settings/SettingsView.swift */
 "import refusé (code %lld)" = "import refusé (code %lld)";
 
+/* Player/PlayerHome.swift */
+"importé" = "importé";
+
 /* Settings/ProfilePacksCard.swift */
 "inchangé" = "inchangé";
 
@@ -6108,6 +6153,18 @@
 /* Settings/SettingsView.swift */
 "ouverture sur place" = "ouverture sur place";
 
+/* System/IPAExport.swift */
+"pack de shaders" = "pack de shaders";
+
+/* Player/PlayerSheets.swift */
+"pack en attente d'installation" = "pack en attente d'installation";
+
+/* Player/PlayerSheets.swift */
+"pack importé" = "pack importé";
+
+/* Player/PlayerSheets.swift */
+"pack à importer" = "pack à importer";
+
 /* Settings/SettingsView.swift */
 "par jeu" = "par jeu";
 
@@ -6137,6 +6194,9 @@
 
 /* Library/SaveTimeline.swift */
 "première copie" = "première copie";
+
+/* Library/ExportSheet.swift */
+"prod.keys absent : impossible d'écrire RomFS.img." = "prod.keys absent : impossible d'écrire RomFS.img.";
 
 /* Settings/SettingsHome.swift */
 "prod.keys importé : %lld clés." = "prod.keys importé : %lld clés.";
@@ -6364,6 +6424,9 @@
 "~%lld min" = "~%lld min";
 
 /* Library/ExportedAppsSection.swift */
+"« %@ » (%@) est effacé de Documents/Exports, avec %@ écrits pour lui dans Exports/%@/ (%@ libérés). Le jeu, ses sauvegardes et son build ne sont pas touchés ; un nouvel export les refait. Cela ne peut pas être annulé." = "« %@ » (%@) est effacé de Documents/Exports, avec %@ écrits pour lui dans Exports/%@/ (%@ libérés). Le jeu, ses sauvegardes et son build ne sont pas touchés ; un nouvel export les refait. Cela ne peut pas être annulé.";
+
+/* Library/ExportedAppsSection.swift */
 "« %@ » (%@) est effacé de Documents/Exports. Le jeu, ses sauvegardes et son build ne sont pas touchés ; l'IPA peut être refait. Cela ne peut pas être annulé." = "« %@ » (%@) est effacé de Documents/Exports. Le jeu, ses sauvegardes et son build ne sont pas touchés ; l'IPA peut être refait. Cela ne peut pas être annulé.";
 
 /* Library/GameSheet.swift */
@@ -6407,6 +6470,9 @@
 
 /* Library/ShaderPrepViews.swift */
 "· %@ pipelines" = "· %@ pipelines";
+
+/* Library/ExportSheet.swift */
+"À importer dans l'app exportée (Fichiers › Sur mon %@ › iBuilderNX › Exports › %@) : AirDrop ou « Partager » vers l'app, ou ses boutons d'import." = "À importer dans l'app exportée (Fichiers › Sur mon %@ › iBuilderNX › Exports › %@) : AirDrop ou « Partager » vers l'app, ou ses boutons d'import.";
 
 /* Library/ShaderPrepViews.swift */
 "À préparer : %@ bibliothèques" = "À préparer : %@ bibliothèques";
@@ -6524,6 +6590,9 @@
 
 /* Engine/Engine.swift */
 "à câbler · aucun commutateur moteur ne lit ce drapeau" = "à câbler · aucun commutateur moteur ne lit ce drapeau";
+
+/* Player/PlayerHome.swift */
+"à importer" = "à importer";
 
 /* Engine/FrameworkCheck.swift */
 "à jour" = "à jour";

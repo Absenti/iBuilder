@@ -64,8 +64,8 @@ struct ExportSheet: View {
                     if export.running || export.result != nil || export.failure != nil {
                         progressCard
                     }
-                    if let plan = export.plan, !plan.warnings.isEmpty {
-                        warningsCard(plan.warnings)
+                    if let plan = export.plan, !shownWarnings(plan).isEmpty {
+                        warningsCard(shownWarnings(plan))
                     }
                 }
                 .padding(.horizontal, Theme.inset)
@@ -151,7 +151,7 @@ struct ExportSheet: View {
         let overSideload = t.total > sideloadLimit
 
         let appBytes = max(0, plan.app)
-        let romfsBytes = (withoutRomfs && plan.romfsKind == "full") ? 0 : (embed && plan.romfsKind == "descriptor2" ? plan.romfsImageLen : plan.romfs)
+        let romfsBytes = (withoutRomfs && plan.canOmitRomfs) ? 0 : (embed && plan.romfsKind == "descriptor2" ? plan.romfsImageLen : plan.romfs)
         let gameBytes = max(0, plan.game + romfsBytes)
         let shadersBytes = withoutShaders ? 0 : max(0, plan.shaders)
         let sum = max(1, appBytes + gameBytes + shadersBytes)
@@ -376,12 +376,13 @@ struct ExportSheet: View {
         let palette = CoverPalette.forItem(name: game.name, iconData: game.icon)
         let with = plan.totals(embedding: embed, withoutShaders: false, withoutRomfs: withoutRomfs).total
         let without = plan.totals(embedding: embed, withoutShaders: true, withoutRomfs: withoutRomfs).total
-        let romfsSaved = plan.romfs
+        // a DirectArchive game's IPA only loses its small index: « sans » spares the image only when it would have been embedded
+        let romfsSaved = plan.romfsKind == "descriptor2" ? (embed ? plan.romfsImageLen : 0) : plan.romfs
 
         return VStack(alignment: .leading, spacing: 12) {
             SectionLabel(title: "Options du paquet")
 
-            if !(withoutRomfs && plan.romfsKind == "full") {
+            if !(withoutRomfs && plan.canOmitRomfs) {
                 switch plan.romfsKind {
                 case "full":
                     HStack(spacing: 8) {
@@ -428,7 +429,7 @@ struct ExportSheet: View {
                 }
             }
 
-            if plan.romfsKind == "full" && plan.romfs > 0 {
+            if plan.canOmitRomfs {
                 if !withoutRomfs { Divider().overlay(Theme.line) }
                 Toggle(isOn: $withoutRomfs) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -444,16 +445,21 @@ struct ExportSheet: View {
                                 badge("−\(byteText(romfsSaved))", tint: Theme.ok)
                             }
                         }
-                        Text(withoutRomfs
-                             ? "RomFS.img exclu : importe-le dans l'app exportée avant de jouer."
-                             : "RomFS.img inclus dans l'IPA.")
+                        Text(romfsToggleText(plan))
                             .font(Theme.body(11))
                             .foregroundStyle(Theme.dim)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .toggleStyle(SwitchToggleStyle(tint: palette.bright))
+                .disabled(plan.romfsKind == "descriptor2" && !Engine.keysPresent && !withoutRomfs)
                 .accessibilityIdentifier("export-no-romfs-toggle")
+                if withoutRomfs, plan.romfsKind == "descriptor2", !Engine.keysPresent {
+                    Text("prod.keys absent : impossible d'écrire RomFS.img.")
+                        .font(Theme.body(11))
+                        .foregroundStyle(Theme.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Divider().overlay(Theme.line)
@@ -466,14 +472,14 @@ struct ExportSheet: View {
                             .foregroundStyle(Theme.text)
                         InfoHintButton(
                             title: "Exporter sans les shaders",
-                            message: "Exclut la bibliothèque de shaders précompilés de l'IPA pour passer sous la limite des 4 Go. Il faudra importer le pack « \(game.id).shaders.tar » dans l'app exportée avant de jouer."
+                            message: "Exclut la bibliothèque de shaders précompilés de l'IPA pour passer sous la limite des 4 Go. Le pack « \(game.id.uppercased()).shaders.tar » est écrit à côté de l'IPA, dans Fichiers › iBuilderNX › Exports › \(ExportedGame.companionFolderName(name: game.name, titleId: game.id)) : importe-le dans l'app exportée avant de jouer."
                         )
                         if plan.shadersSaved > 0 {
                             badge("−\(byteText(plan.shadersSaved))", tint: Theme.ok)
                         }
                     }
                     Text(withoutShaders
-                         ? "IPA allégé (\(byteText(without)) au lieu de \(byteText(with))) : importe le pack .shaders.tar dans l'app cible."
+                         ? "IPA allégé (\(byteText(without)) au lieu de \(byteText(with))) : le pack .shaders.tar est écrit dans Exports/\(ExportedGame.companionFolderName(name: game.name, titleId: game.id))/, à importer dans l'app exportée."
                          : "Shaders inclus (\(byteText(plan.shadersSaved))) : le jeu se lance immédiatement.")
                         .font(Theme.body(11))
                         .foregroundStyle(Theme.dim)
@@ -496,6 +502,47 @@ struct ExportSheet: View {
                 .fill(Theme.surface)
                 .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
         )
+    }
+
+    /// The plan is asked as a reference export: with « Sans RomFS.img » on for a .nsp/.xci game, its « placez son conteneur
+    /// (et prod.keys) » warning no longer applies (the exported app then asks only for RomFS.img).
+    private func shownWarnings(_ plan: ExportPlanInfo) -> [String] {
+        guard withoutRomfs, plan.romfsKind == "descriptor2" else { return plan.warnings }
+        return plan.warnings.filter { !$0.contains("prod.keys") }
+    }
+
+    private func romfsToggleText(_ plan: ExportPlanInfo) -> String {
+        let folder = ExportedGame.companionFolderName(name: game.name, titleId: game.id)
+        switch (withoutRomfs, plan.romfsKind == "descriptor2") {
+        case (true, true):
+            return String(localized: "RomFS.img complet écrit dans Exports/\(folder)/ : importe-le dans l'app exportée, sans le jeu ni prod.keys.")
+        case (true, false):
+            return String(localized: "RomFS.img exclu de l'IPA et placé dans Exports/\(folder)/ : importe-le dans l'app exportée avant de jouer.")
+        case (false, true) where !embed:
+            return String(localized: "Index léger seul : place le jeu et prod.keys dans l'app exportée.")
+        default:
+            return String(localized: "RomFS.img inclus dans l'IPA.")
+        }
+    }
+
+    /// Saves a file of the export folder elsewhere (Fichiers, a drive) for the exported app to import.
+    private func companionSaveButton(_ url: URL, title: LocalizedStringKey, icon: String, tint: Color) -> some View {
+        Button {
+            ExportDocumentPresenter.shared.present(url: url) { ok, msg in
+                if let msg { fileSaveFeedback = (msg, ok) }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: icon).font(.system(size: 13, weight: .semibold))
+                Text(title).font(Theme.body(13, .semibold))
+            }
+            .foregroundStyle(tint)
+            .frame(maxWidth: .infinity)
+            .frame(height: 40)
+            .background(Capsule().fill(tint.opacity(0.14)))
+            .overlay(Capsule().strokeBorder(tint.opacity(0.5)))
+        }
+        .buttonStyle(.plain)
     }
 
     private func badge(_ text: String, tint: Color) -> some View {
@@ -522,24 +569,16 @@ struct ExportSheet: View {
                 ForEach(export.resultNotes, id: \.self) { n in
                     Text(n).font(.hyper(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 }
-                let romfsURL = Engine.documents.appendingPathComponent("extract/RomFS.img")
-                if export.resultOmittedRomfs && FileManager.default.fileExists(atPath: romfsURL.path) {
-                    Button {
-                        ExportDocumentPresenter.shared.present(url: romfsURL) { ok, msg in
-                            if let msg { fileSaveFeedback = (msg, ok) }
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "externaldrive.badge.plus").font(.system(size: 13, weight: .semibold))
-                            Text("Enregistrer RomFS.img").font(Theme.body(13, .semibold))
-                        }
-                        .foregroundStyle(palette.bright)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 40)
-                        .background(Capsule().fill(palette.bright.opacity(0.14)))
-                        .overlay(Capsule().strokeBorder(palette.bright.opacity(0.5)))
-                    }
-                    .buttonStyle(.plain)
+                if let folder = export.resultFolder {
+                    InfoRow(label: "Dossier", value: "Exports/\(folder.lastPathComponent)/", mono: true)
+                    Text("À importer dans l'app exportée (Fichiers › Sur mon \(DeviceCompat.deviceWord) › iBuilderNX › Exports › \(folder.lastPathComponent)) : AirDrop ou « Partager » vers l'app, ou ses boutons d'import.")
+                        .font(.hyper(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                }
+                if export.resultOmittedRomfs, let romfsURL = export.resultRomfs, FileManager.default.fileExists(atPath: romfsURL.path) {
+                    companionSaveButton(romfsURL, title: "Enregistrer RomFS.img", icon: "externaldrive.badge.plus", tint: palette.bright)
+                }
+                if let pack = export.resultShaderPack, FileManager.default.fileExists(atPath: pack.path) {
+                    companionSaveButton(pack, title: "Enregistrer le pack de shaders", icon: "cpu", tint: palette.bright)
                 }
                 if let fileSaveFeedback {
                     Text(fileSaveFeedback.text)
@@ -718,6 +757,7 @@ struct ExportSheet: View {
         export.plan != nil && !export.running && !export.preparing && !chain.running
             && (signing == .adhoc || identity)
             && Engine.freeBytes >= totals.needed + (64 << 20)
+            && !(withoutRomfs && export.plan?.romfsKind == "descriptor2" && !Engine.keysPresent)
     }
 
     private func go() {
@@ -727,7 +767,7 @@ struct ExportSheet: View {
             signing: signing,
             embed: embed,
             withoutShaders: withoutShaders,
-            withoutRomfs: (export.plan?.romfsKind == "full") && withoutRomfs,
+            withoutRomfs: (export.plan?.canOmitRomfs ?? false) && withoutRomfs,
             entitlements: entitlements
         )
     }
@@ -736,22 +776,28 @@ struct ExportSheet: View {
         identity = ExportSettings.identityPresent
         if signing == .certificate && !identity { signing = .adhoc }
         await export.loadPlan(game: game, signing: signing)
-        if export.plan?.romfsKind != "full" {
+        if !(export.plan?.canOmitRomfs ?? false) {
             withoutRomfs = false
         }
         if let p = export.plan, p.romfsKind == "descriptor2", !embed, p.romfsImageLen <= embedDefaultLimit, !didDefault {
             embed = p.romfsImageLen <= embedDefaultLimit && Engine.keysPresent
         }
         didDefault = true
-        if let p = export.plan, !didDefaultShaders {
-            didDefaultShaders = true
-            withoutShaders = p.totals(embedding: embed, withoutShaders: false, withoutRomfs: false).total > sideloadLimit
-        }
+        // RomFS first: leaving the game's files out may be enough to fit, and the shaders then stay in the IPA
         if let p = export.plan, !didDefaultRomfs {
             didDefaultRomfs = true
-            if p.romfsKind == "full" && p.totals(embedding: embed, withoutShaders: withoutShaders, withoutRomfs: false).total > sideloadLimit {
+            if p.romfsKind == "full" && p.totals(embedding: embed, withoutShaders: false, withoutRomfs: false).total > sideloadLimit {
                 withoutRomfs = true
             }
+            // a DirectArchive game not embedded would otherwise ship as a reference (the .nsp/.xci and prod.keys in the exported app):
+            // with the keys here, write its RomFS.img beside the IPA instead, the only file the exported app then asks for
+            if p.romfsKind == "descriptor2" && !embed && Engine.keysPresent {
+                withoutRomfs = true
+            }
+        }
+        if let p = export.plan, !didDefaultShaders {
+            didDefaultShaders = true
+            withoutShaders = p.totals(embedding: embed, withoutShaders: false, withoutRomfs: withoutRomfs).total > sideloadLimit
         }
     }
 

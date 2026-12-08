@@ -25,6 +25,7 @@
 #   - ios-app/HyperCore/Library/BuiltStateLogic.swift (why a game folder is shown « à construire », a deleted game's preparation leftover)
 #   - ios-app/HyperCore/Library/EngineRebuildBannerLogic.swift (the game page's « Ancien moteur » banner: must rebuild vs still plays)
 #   - ios-app/HyperCore/Library/LanguageChoiceLogic.swift (« Langue du jeu » from the launcher's DM_LANG row; « Langue » of the app)
+#   - ios-app/HyperCore/Library/ExportCompanionLogic.swift (a deleted exported IPA: which RomFS.img / shader pack of Exports/<game>/ go with it)
 #
 # Exit status: 0 all checks pass, 1 compile/test failure, 2 bad argument or missing tool.
 set -uo pipefail
@@ -88,6 +89,7 @@ swiftc -O -parse-as-library \
   "$ROOT/ios-app/HyperCore/Library/BuiltStateLogic.swift" \
   "$ROOT/ios-app/HyperCore/Library/EngineRebuildBannerLogic.swift" \
   "$ROOT/ios-app/HyperCore/Library/LanguageChoiceLogic.swift" \
+  "$ROOT/ios-app/HyperCore/Library/ExportCompanionLogic.swift" \
   "$ROOT/ios-app/HyperCore/System/LogRedactor.swift" \
   "$ROOT/ios-app/HyperCore/System/SaveProfilesLogic.swift" \
   "$ROOT/ios-app/HyperCore/System/GameGuideLogic.swift" \

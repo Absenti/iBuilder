@@ -27,6 +27,7 @@ fn request(f: &Fixture, include_shaders: bool) -> Request<'_> {
         include_shaders,
         include_romfs: true,
         entitlement_mask: None,
+        aoc_full: Vec::new(),
     }
 }
 
@@ -141,6 +142,45 @@ fn plan_without_romfs_preserves_directarchive_descriptor() {
     );
 }
 
+/// « Sans RomFS.img » for a .nsp/.xci game: the full image is written beside the IPA (with the keys of the app that exports),
+/// so the exported app asks only for that RomFS.img, never the container nor prod.keys.
+#[test]
+fn without_romfs_a_directarchive_game_with_a_full_image_needs_no_container() {
+    let f = fixture("no-romfs-sparse-full", "sparse");
+    let beside = f.out.join("RomFS-beside/RomFS.img");
+    let mut img = b"DMROMFS1".to_vec();
+    img.extend(vec![7u8; 4096]);
+    write(&beside, &img);
+    let mut r = request(&f, true);
+    r.romfs = Romfs::Full(beside.clone());
+    r.include_romfs = false;
+    let rep = run(&r).unwrap();
+    let z = Zip::open(&rep.ipa);
+    let man = manifest_of(&z);
+    assert!(man.lines().any(|l| l == "romfs\tabsent"), "{man}");
+    assert!(
+        man.lines()
+            .any(|l| l == format!("romfs_omitted_bytes\t{}", img.len())),
+        "{man}"
+    );
+    assert!(
+        !man.lines().any(|l| l.starts_with("containers\t")),
+        "no container to place: {man}"
+    );
+    assert_eq!(rep.sizes.romfs, 0);
+    assert_eq!(rep.sizes.romfs_omitted, img.len() as u64);
+    assert!(
+        !z.names()
+            .iter()
+            .any(|n| n.contains("ExportedGame/extract/RomFS.img")),
+        "neither image, index nor descriptor travels"
+    );
+
+    // a « full » image that is not one is refused, not shipped as absent
+    write(&beside, b"DMROMFS2-not-a-full-image");
+    assert!(run(&r).is_err());
+}
+
 #[test]
 fn sparse_dmromfs2_aoc_image_is_packed_as_sparse_and_full_omits_containers() {
     let f = fixture("sparse-aoc-and-full", "full");
@@ -205,6 +245,37 @@ fn sparse_dmromfs2_aoc_image_is_packed_as_sparse_and_full_omits_containers() {
     assert!(
         man_abs.lines().any(|l| l == "containers\tgames/Grizzy.nsp"),
         "{man_abs}"
+    );
+
+    // The add-on written whole (`aoc_full`): the full image travels as the add-on, no sparse piece, no descriptor, no container to place
+    let full_aoc = f.out.join(".aoc-test/aoc/1.img");
+    let mut full_bytes = b"DMROMFS1".to_vec();
+    full_bytes.extend(vec![9u8; 2048]);
+    write(&full_aoc, &full_bytes);
+    let mut r_full = request(&f, true);
+    r_full.romfs = Romfs::Full(f.docs.join("extract/RomFS.img"));
+    r_full.include_romfs = false;
+    r_full.containers = vec![];
+    r_full.aoc_full = vec![("aoc/1.img".into(), full_aoc.clone())];
+    let rep_full = run(&r_full).unwrap();
+    let z_full = Zip::open(&rep_full.ipa);
+    let man_full = manifest_of(&z_full);
+    assert_eq!(
+        z_full.read(&format!(
+            "{APP}ExportedGame/documents/games/{TID}/aoc/1.img"
+        )),
+        full_bytes
+    );
+    for n in [
+        format!("{APP}ExportedGame/aoc-sparse/games/{TID}/aoc/1.img.sparse"),
+        format!("{APP}ExportedGame/documents/games/{TID}/aoc/1.img.src"),
+    ] {
+        assert!(!z_full.entries.contains_key(&n), "{n}");
+    }
+    assert!(!man_full.contains("aoc_sparse"), "{man_full}");
+    assert!(
+        !man_full.lines().any(|l| l.starts_with("containers\t")),
+        "{man_full}"
     );
 
     // Without AOC sparse and with Romfs::Full, containers must NOT be emitted

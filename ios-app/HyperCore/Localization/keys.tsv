@@ -31,7 +31,7 @@ Localizable	%@ attend dans la file : il démarre après le build en cours.	%@ at
 Localizable	%@ attend que tu le reprennes.	%@ attend que tu le reprennes.	%@	translate	Engine/BuildQueue.swift:254
 Localizable	%@ est déjà dans la file.	%@ est déjà dans la file.	%@	translate	Engine/BuildQueue.swift:68
 Localizable	%@ est en cours de build.	%@ est en cours de build.	%@	translate	Engine/BuildQueue.swift:67
-Localizable	%@ i/s	%@ i/s	%@	translate	Engine/CustomProfiles.swift:166; Library/GameSettingsCard.swift:878; Player/PlayerHome.swift:414
+Localizable	%@ i/s	%@ i/s	%@	translate	Engine/CustomProfiles.swift:166; Library/GameSettingsCard.swift:878; Player/PlayerHome.swift:422
 Localizable	%@ i/s visés	%@ i/s visés	%@	translate	Settings/CompatibleGamesView.swift:328
 Localizable	%@ jouées	%@ jouées	%@	translate	Library/ShaderPrepViews.swift:110
 Localizable	%@ libres	%@ libres	%@	translate	Library/LibraryView.swift:352; Pad/PadShell.swift:161; Settings/SettingsHome.swift:208
@@ -78,7 +78,7 @@ Localizable	%lld cheats	%lld cheats	%lld	translate	Engine/Mods.swift:30
 Localizable	%lld clés	%lld clés	%lld	translate	Settings/MemorylessCard.swift:77; Settings/SettingsHome.swift:919
 Localizable	%lld cochés · %@. Cloné, pas copié, quand ils sont sur le stockage de cet %@.	%lld cochés · %@. Cloné, pas copié, quand ils sont sur le stockage de cet %@.	%lld %@ %@	translate	Build/BuildView.swift:1143
 Localizable	%lld connus	%lld connus	%lld	translate	Settings/SettingsView.swift:89
-Localizable	%lld copies	%lld copies	%lld	translate	Library/GameSheet.swift:832; Library/SaveTimeline.swift:294; Player/PlayerHome.swift:371
+Localizable	%lld copies	%lld copies	%lld	translate	Library/GameSheet.swift:832; Library/SaveTimeline.swift:294; Player/PlayerHome.swift:379
 Localizable	%lld câblé · %lld à câbler · %lld écarté	%lld câblé · %lld à câbler · %lld écarté	%lld %lld %lld	translate	Settings/SettingsView.swift:464
 Localizable	%lld câblé · %lld à câbler · %lld écartés	%lld câblé · %lld à câbler · %lld écartés	%lld %lld %lld	translate	Settings/SettingsView.swift:465
 Localizable	%lld câblés · %lld à câbler · %lld écarté	%lld câblés · %lld à câbler · %lld écarté	%lld %lld %lld	translate	Settings/SettingsView.swift:466
@@ -156,7 +156,7 @@ Localizable	1 actif	1 actif	-	translate	Library/GameSheet.swift:1158
 Localizable	1 cheat	1 cheat	-	translate	Engine/Mods.swift:30
 Localizable	1 clé	1 clé	-	translate	Settings/MemorylessCard.swift:77; Settings/SettingsHome.swift:919
 Localizable	1 coché · %@. Cloné, pas copié, quand il est sur le stockage de cet %@.	1 coché · %@. Cloné, pas copié, quand il est sur le stockage de cet %@.	%@ %@	translate	Build/BuildView.swift:1142
-Localizable	1 copie	1 copie	-	translate	Library/GameSheet.swift:832; Library/SaveTimeline.swift:294; Player/PlayerHome.swift:371
+Localizable	1 copie	1 copie	-	translate	Library/GameSheet.swift:832; Library/SaveTimeline.swift:294; Player/PlayerHome.swift:379
 Localizable	1 désactivé	1 désactivé	-	translate	Library/GameSheet.swift:1157
 Localizable	1 en cours	1 en cours	-	translate	Pad/PadLayout.swift:28
 Localizable	1 fichier	1 fichier	-	translate	Library/SaveTimeline.swift:389
@@ -324,7 +324,7 @@ Localizable	Annulation du réassemblage…	Annulation du réassemblage…	-	tran
 Localizable	Annulation…	Annulation…	-	translate	Build/BuildScreen.swift:244; Build/BuildView.swift:800; Build/BuildView.swift:810
 Localizable	Annuler	Annuler	-	translate	App/RootView.swift:585; App/RootView.swift:616; Build/BuildToolsView.swift:142
 Localizable	Annuler l'attente	Annuler l'attente	-	translate	Engine/Heat.swift:202
-Localizable	Annuler l'export	Annuler l'export	-	translate	Library/ExportSheet.swift:605
+Localizable	Annuler l'export	Annuler l'export	-	translate	Library/ExportSheet.swift:644
 Localizable	Annuler le build	Annuler le build	-	translate	Build/BuildScreen.swift:146; Build/BuildScreen.swift:449; Build/BuildView.swift:72
 Localizable	Annuler le build ?	Annuler le build ?	-	translate	Build/BuildScreen.swift:145; Build/BuildView.swift:71
 Localizable	Annuler le téléchargement	Annuler le téléchargement	-	translate	Library/LibraryView.swift:576
@@ -386,7 +386,7 @@ Localizable	Aucun mod installé pour %@.	Aucun mod installé pour %@.	%@	transla
 Localizable	Aucun moteur installé n'est actif.	Aucun moteur installé n'est actif.	-	translate	System/DecisionJournalLogic.swift:72
 Localizable	Aucun moteur installé ne vient de lui.	Aucun moteur installé ne vient de lui.	-	translate	Settings/EngineHostCard.swift:358
 Localizable	Aucun pack de shaders installé sur cet appareil pour ce jeu.	Aucun pack de shaders installé sur cet appareil pour ce jeu.	-	translate	Library/AirStatusCard.swift:28
-Localizable	Aucun pack de shaders à exporter pour ce jeu : construis ou prépare les shaders d'abord.	Aucun pack de shaders à exporter pour ce jeu : construis ou prépare les shaders d'abord.	-	translate	Library/ExportSheet.swift:487
+Localizable	Aucun pack de shaders à exporter pour ce jeu : construis ou prépare les shaders d'abord.	Aucun pack de shaders à exporter pour ce jeu : construis ou prépare les shaders d'abord.	-	translate	Library/ExportSheet.swift:493
 Localizable	Aucun pack installé.	Aucun pack installé.	-	translate	Settings/ProfilePacksCard.swift:36
 Localizable	Aucun snapshot : « Snapshot maintenant » en crée un.	Aucun snapshot : « Snapshot maintenant » en crée un.	-	translate	Settings/SettingsView.swift:583
 Localizable	Aucun sous-dossier ici.	Aucun sous-dossier ici.	-	translate	Settings/SFTPSetup.swift:269
@@ -402,11 +402,11 @@ Localizable	Aucune décision enregistrée pour l'instant.	Aucune décision enreg
 Localizable	Aucune partie mesurée sur cet appareil.	Aucune partie mesurée sur cet appareil.	-	translate	System/CompatCardLogic.swift:25
 Localizable	Aucune plage d'adresses libre de %@ d'un seul tenant pour l'instant (%@) : le démarrage peut échouer.	Aucune plage d'adresses libre de %@ d'un seul tenant pour l'instant (%@) : le démarrage peut échouer.	%@ %@	translate	Engine/MemoryFitLogic.swift:127
 Localizable	Aucune préparation en cours.	Aucune préparation en cours.	-	translate	Library/ShaderPrepViews.swift:421
-Localizable	Aucune sauvegarde	Aucune sauvegarde	-	translate	Player/PlayerHome.swift:410
+Localizable	Aucune sauvegarde	Aucune sauvegarde	-	translate	Player/PlayerHome.swift:418
 Localizable	Aucune sauvegarde : une partie en crée une.	Aucune sauvegarde : une partie en crée une.	-	translate	Settings/SettingsView.swift:150
 Localizable	Aucune sauvegarde trouvée dans SaveBackups pour « %@ ».	Aucune sauvegarde trouvée dans SaveBackups pour « %@ ».	%@	translate	Library/GameSheet.swift:1593
 Localizable	Aucune sauvegarde à copier pour l'instant.	Aucune sauvegarde à copier pour l'instant.	-	translate	Player/PlayerSheets.swift:31
-Localizable	Aucune sauvegarde à partager pour l'instant.	Aucune sauvegarde à partager pour l'instant.	-	translate	Player/PlayerSheets.swift:39; System/Storage.swift:770
+Localizable	Aucune sauvegarde à partager pour l'instant.	Aucune sauvegarde à partager pour l'instant.	-	translate	Player/PlayerSheets.swift:39; System/Storage.swift:775
 Localizable	Aucune source ne peut recevoir : ajoute une NAS (SFTP) ou un dossier dans Réglages › Sources.	Aucune source ne peut recevoir : ajoute une NAS (SFTP) ou un dossier dans Réglages › Sources.	-	translate	Engine/SourceTransfers.swift:426
 Localizable	Aucune surface d'affichage n'est prête : ferme cet écran et relance le jeu.	Aucune surface d'affichage n'est prête : ferme cet écran et relance le jeu.	-	translate	Engine/ChainRunner.swift:659
 Localizable	Auto	Auto	-	translate	Library/GameSettingsCard.swift:740; Library/GameSettingsCard.swift:741; Library/GameSettingsCard.swift:973
@@ -415,6 +415,7 @@ Localizable	Auto : la résolution suit la charge, dans les bornes du jeu. Seuls 
 Localizable	Auto compile en binaire AIR sur %@ avec repli .metal automatique. Bascule sur Forcé .metal uniquement si ce jeu présente un bug visuel ou graphique avec AIR.	Auto compile en binaire AIR sur %@ avec repli .metal automatique. Bascule sur Forcé .metal uniquement si ce jeu présente un bug visuel ou graphique avec AIR.	%@	translate	Library/GameSheet.swift:691
 Localizable	Automatique par défaut quand le format des shaders d'un jeu n'est pas reconnu. Activer cette option force la recherche octet par octet sur tous les fichiers non ouverts, même pour les formats connus (build plus long). S'applique au prochain build.	Automatique par défaut quand le format des shaders d'un jeu n'est pas reconnu. Activer cette option force la recherche octet par octet sur tous les fichiers non ouverts, même pour les formats connus (build plus long). S'applique au prochain build.	-	translate	Settings/SettingsHome.swift:396
 Localizable	Avancé	Avancé	-	translate	Library/GameSettingsCard.swift:757; Settings/SettingsHome.swift:605
+Localizable	Avant de jouer	Avant de jouer	-	translate	Player/PlayerHome.swift:613
 Localizable	Avec DirectArchive un .nsp, .xci ou .nsz est lu en place : son fichier est le jeu, il n'est jamais remplacé par un fichier vide. Pour libérer l'extraction ou le cache, les deux boutons ci-dessus restent les tiens.	Avec DirectArchive un .nsp, .xci ou .nsz est lu en place : son fichier est le jeu, il n'est jamais remplacé par un fichier vide. Pour libérer l'extraction ou le cache, les deux boutons ci-dessus restent les tiens.	-	translate	Settings/SettingsView.swift:762
 Localizable	Avec cette signature (FlareStore), iOS refuse d'ouvrir un dossier sur place. Dépose les jeux dans Fichiers › iBuilderNX › games, ou utilise le NAS SFTP.	Avec cette signature (FlareStore), iOS refuse d'ouvrir un dossier sur place. Dépose les jeux dans Fichiers › iBuilderNX › games, ou utilise le NAS SFTP.	-	translate	Settings/SettingsHome.swift:987
 Localizable	BP −50 %	BP −50 %	-	translate	Library/GameSheet.swift:457
@@ -481,9 +482,9 @@ Localizable	Ce build a été fait par cette version de l'app : rien à reconstru
 Localizable	Ce correctif n'est plus pris en charge par cette version : rien n'a été écrit.	Ce correctif n'est plus pris en charge par cette version : rien n'a été écrit.	-	translate	System/CrashDoctor.swift:132
 Localizable	Ce fichier contient ses DLC	Ce fichier contient ses DLC	-	translate	Library/DLCSheet.swift:295
 Localizable	Ce fichier n'a pas d'identifiant de titre : ses réglages ne peuvent pas être enregistrés.	Ce fichier n'a pas d'identifiant de titre : ses réglages ne peuvent pas être enregistrés.	-	translate	Library/GameSettingsCard.swift:730
-Localizable	Ce fichier n'est pas une image RomFS.img valide (DMROMFS1).	Ce fichier n'est pas une image RomFS.img valide (DMROMFS1).	-	translate	Player/PlayerHome.swift:682
+Localizable	Ce fichier n'est pas une image RomFS.img valide (DMROMFS1).	Ce fichier n'est pas une image RomFS.img valide (DMROMFS1).	-	translate	Player/PlayerHome.swift:755
 Localizable	Ce fichier ne ressemble pas à un prod.keys (aucune ligne master_key).	Ce fichier ne ressemble pas à un prod.keys (aucune ligne master_key).	-	translate	Settings/SettingsHome.swift:906
-Localizable	Ce fichier ne ressemble pas à un prod.keys valide.	Ce fichier ne ressemble pas à un prod.keys valide.	-	translate	Player/PlayerHome.swift:695
+Localizable	Ce fichier ne ressemble pas à un prod.keys valide.	Ce fichier ne ressemble pas à un prod.keys valide.	-	translate	Player/PlayerHome.swift:768
 Localizable	Ce fichier ou cache sera supprimé de cet %@.	Ce fichier ou cache sera supprimé de cet %@.	%@	translate	Settings/ObsidianStorageView.swift:123
 Localizable	Ce jeu a été construit avec un moteur plus ancien que celui de l'app. Reconstruis-le pour pouvoir y jouer.	Ce jeu a été construit avec un moteur plus ancien que celui de l'app. Reconstruis-le pour pouvoir y jouer.	-	translate	Library/EngineRebuildBannerLogic.swift:32
 Localizable	Ce jeu demande %@ (%@ avec le moteur), cet %@ en donne %@ à l'app : il risque d'être fermé par iOS.	Ce jeu demande %@ (%@ avec le moteur), cet %@ en donne %@ à l'app : il risque d'être fermé par iOS.	%@ %@ %@ %@	translate	Engine/MemoryFitLogic.swift:99
@@ -521,13 +522,15 @@ Localizable	Cet %@	Cet %@	%@	translate	Build/PreFlightCard.swift:49; Settings/Se
 Localizable	Cet %@ n'a pas les textures BC (puces A14 à A16) : le moteur les décode avec le processeur, le chargement des textures est plus lent et prend plus de mémoire.	Cet %@ n'a pas les textures BC (puces A14 à A16) : le moteur les décode avec le processeur, le chargement des textures est plus lent et prend plus de mémoire.	%@	translate	App/DeviceCompat.swift:114
 Localizable	Cet %@ ne peut pas lancer les jeux : il faut iOS %lld ou plus récent (iOS %lld installé).	Cet %@ ne peut pas lancer les jeux : il faut iOS %lld ou plus récent (iOS %lld installé).	%@ %lld %lld	translate	App/DeviceCompat.swift:98
 Localizable	Cet %@ ne peut pas lancer les jeux : il faut une puce A14 ou plus récente (le GPU n'a pas Metal 4).	Cet %@ ne peut pas lancer les jeux : il faut une puce A14 ou plus récente (le GPU n'a pas Metal 4).	%@	translate	App/DeviceCompat.swift:101
-Localizable	Cet export	Cet export	-	translate	Player/PlayerSheets.swift:139
-Localizable	Cet export allégé n'inclut pas RomFS.img. Importe le fichier RomFS.img du jeu ou dépose-le dans Fichiers › Sur mon %@ › cette app.	Cet export allégé n'inclut pas RomFS.img. Importe le fichier RomFS.img du jeu ou dépose-le dans Fichiers › Sur mon %@ › cette app.	%@	translate	Player/PlayerHome.swift:608
-Localizable	Cet export est incomplet : il n'annonce aucun jeu.	Cet export est incomplet : il n'annonce aucun jeu.	-	translate	Player/PlayerHome.swift:222; System/ExportedGame.swift:113
+Localizable	Cet IPA allégé ne contient pas ce fichier. Importe-le une seule fois :	Cet IPA allégé ne contient pas ce fichier. Importe-le une seule fois :	-	translate	Player/PlayerHome.swift:619
+Localizable	Cet IPA allégé ne contient pas ces fichiers. Importe-les une seule fois :	Cet IPA allégé ne contient pas ces fichiers. Importe-les une seule fois :	-	translate	Player/PlayerHome.swift:618
+Localizable	Cet export	Cet export	-	translate	Player/PlayerSheets.swift:142
+Localizable	Cet export allégé n'inclut pas RomFS.img. iBuilderNX l'a placé dans Fichiers › Sur mon %@ › iBuilderNX › Exports › %@. Importe-le ici, ou dépose-le dans Fichiers › Sur mon %@ › cette app.	Cet export allégé n'inclut pas RomFS.img. iBuilderNX l'a placé dans Fichiers › Sur mon %@ › iBuilderNX › Exports › %@. Importe-le ici, ou dépose-le dans Fichiers › Sur mon %@ › cette app.	%@ %@ %@	translate	Player/PlayerHome.swift:681
+Localizable	Cet export est incomplet : il n'annonce aucun jeu.	Cet export est incomplet : il n'annonce aucun jeu.	-	translate	Player/PlayerHome.swift:226; System/ExportedGame.swift:125
 Localizable	Cet export est volumineux	Cet export est volumineux	-	translate	Library/ExportSheet.swift:87
 Localizable	Cet écran va à 120 Hz : 40 images par seconde y sont régulières (une image sur trois) et chauffent moins que 60.	Cet écran va à 120 Hz : 40 images par seconde y sont régulières (une image sur trois) et chauffent moins que 60.	-	translate	Engine/QualityAdvisor.swift:37
 Localizable	Cette app est un lecteur exporté : il n'y a rien à exporter.	Cette app est un lecteur exporté : il n'y a rien à exporter.	-	translate	App/SiriShortcuts.swift:47
-Localizable	Cette app ne peut pas les traduire elle-même. Importe le fichier « %@.shaders.tar » fait par iBuilderNX (fiche du jeu › Partager le pack de shaders), ou place-le dans Fichiers › Sur mon %@ › cette app.	Cette app ne peut pas les traduire elle-même. Importe le fichier « %@.shaders.tar » fait par iBuilderNX (fiche du jeu › Partager le pack de shaders), ou place-le dans Fichiers › Sur mon %@ › cette app.	%@ %@	translate	Player/PlayerShaderPack.swift:259
+Localizable	Cette app ne peut pas les traduire elle-même. Le fichier « %@.shaders.tar » est dans iBuilderNX : Fichiers › Sur mon %@ › iBuilderNX › Exports › %@. Importe-le ici, ou dépose-le dans Fichiers › Sur mon %@ › cette app.	Cette app ne peut pas les traduire elle-même. Le fichier « %@.shaders.tar » est dans iBuilderNX : Fichiers › Sur mon %@ › iBuilderNX › Exports › %@. Importe-le ici, ou dépose-le dans Fichiers › Sur mon %@ › cette app.	%@ %@ %@ %@	translate	Player/PlayerShaderPack.swift:272
 Localizable	Cette empreinte commence ou finit comme celle de « %@ » sans être la même. C'est typique d'une clé fabriquée pour ressembler à une autre quand on ne regarde que les extrémités : compare l'empreinte ENTIÈRE.	Cette empreinte commence ou finit comme celle de « %@ » sans être la même. C'est typique d'une clé fabriquée pour ressembler à une autre quand on ne regarde que les extrémités : compare l'empreinte ENTIÈRE.	%@	translate	Settings/EnginePublishers.swift:59
 Localizable	Cette installation ne permet pas l'ouverture sur place	Cette installation ne permet pas l'ouverture sur place	-	translate	Build/BuildView.swift:64; Library/LibraryView.swift:141
 Localizable	Chaleur max : %@ → %@	Chaleur max : %@ → %@	%@ %@	translate	Library/GameSettingsCard.swift:855
@@ -545,7 +548,7 @@ Localizable	Chauffe −%lld %%	Chauffe −%lld %%	%lld	translate	Engine/PerfImpa
 Localizable	Chauffe −15 %	Chauffe −15 %	-	translate	Library/GameSheet.swift:484
 Localizable	Chauffe, taille des shaders, cache et miroir	Chauffe, taille des shaders, cache et miroir	-	translate	Settings/SettingsHome.swift:330
 Localizable	Chaîne	Chaîne	-	translate	Build/BuildToolsView.swift:155
-Localizable	Chaîne de shaders	Chaîne de shaders	-	translate	Player/PlayerSheets.swift:145
+Localizable	Chaîne de shaders	Chaîne de shaders	-	translate	Player/PlayerSheets.swift:148
 Localizable	Chaîne de shaders de l'app	Chaîne de shaders de l'app	-	translate	Settings/EngineHostCard.swift:135
 Localizable	Cheat : %@	Cheat : %@	%@	translate	Library/ModsSheet.swift:199
 Localizable	Cheats adaptés à ta version du jeu (%lld fichier(s))	Cheats adaptés à ta version du jeu (%lld fichier(s))	%lld	translate	Library/ModsSheet.swift:226
@@ -577,6 +580,7 @@ Localizable	Clés et certificat	Clés et certificat	-	translate	Settings/Setting
 Localizable	Colle la clé publique de l'éditeur (64 caractères hexadécimaux) ou son empreinte entière (`ed25519:` suivi de 64 caractères). Les moteurs signés par cette clé s'installeront ensuite sans question. Ne l'ajoute que si tu la tiens de l'éditeur lui-même.	Colle la clé publique de l'éditeur (64 caractères hexadécimaux) ou son empreinte entière (`ed25519:` suivi de 64 caractères). Les moteurs signés par cette clé s'installeront ensuite sans question. Ne l'ajoute que si tu la tiens de l'éditeur lui-même.	-	translate	Settings/EnginePublishers.swift:126
 Localizable	Coller	Coller	-	translate	Settings/EnginePublishers.swift:139
 Localizable	Commencer	Commencer	-	translate	Library/FlagDoctorCard.swift:53
+Localizable	Comment	Comment	-	translate	Player/PlayerHome.swift:645
 Localizable	Comment ajouter depuis Fichiers	Comment ajouter depuis Fichiers	-	translate	Build/BuildView.swift:153; Library/LibraryView.swift:206
 Localizable	Commit	Commit	-	translate	Settings/UpstreamProfilesCard.swift:94
 Localizable	Comparaison en attente : il faut une partie d'au moins 90 s avant et après le changement.	Comparaison en attente : il faut une partie d'au moins 90 s avant et après le changement.	-	translate	Library/GameSettingsCard.swift:868
@@ -626,8 +630,8 @@ Localizable	CoolBoost & cœurs éco	CoolBoost & cœurs éco	-	translate	Library/
 Localizable	CoolBoost Éco	CoolBoost Éco	-	translate	Library/GameSettingsCard.swift:475
 Localizable	Copie de la dernière sauvegarde écrite par le jeu	Copie de la dernière sauvegarde écrite par le jeu	-	translate	Build/PlayerView.swift:682; Build/PlayerView.swift:1119
 Localizable	Copie de la sauvegarde faite.	Copie de la sauvegarde faite.	-	translate	Library/GameSheet.swift:1123; Library/SaveTimeline.swift:438
-Localizable	Copie du pack impossible : %@	Copie du pack impossible : %@	%@	translate	Player/PlayerShaderPack.swift:69
-Localizable	Copie du pack… %lld %%	Copie du pack… %lld %%	%lld	translate	Player/PlayerShaderPack.swift:137
+Localizable	Copie du pack impossible : %@	Copie du pack impossible : %@	%@	translate	Player/PlayerShaderPack.swift:82
+Localizable	Copie du pack… %lld %%	Copie du pack… %lld %%	%lld	translate	Player/PlayerShaderPack.swift:150
 Localizable	Copie faite.	Copie faite.	-	translate	Player/PlayerSheets.swift:31
 Localizable	Copie impossible : %@	Copie impossible : %@	%@	translate	System/LiveSaveCopy.swift:55; System/LiveSaveCopy.swift:68; System/LiveSaveCopy.swift:99
 Localizable	Copie impossible pendant la partie (%@). Fais-la depuis la page du jeu, après avoir quitté.	Copie impossible pendant la partie (%@). Fais-la depuis la page du jeu, après avoir quitté.	%@	translate	System/LiveSaveCopy.swift:73
@@ -658,6 +662,7 @@ Localizable	DM_GUEST_FILE=0 (env.txt) garde la mémoire du jeu en RAM : %@ avec 
 Localizable	DM_GUEST_FILE=1 (env.txt) : la mémoire du jeu est dans des fichiers sur le stockage.	DM_GUEST_FILE=1 (env.txt) : la mémoire du jeu est dans des fichiers sur le stockage.	-	translate	Engine/MemoryFitLogic.swift:95
 Localizable	Dans Fichiers, touche longuement le jeu, Partager, iBuilderNX : il est ajouté là où il est, sans copie. Plusieurs fichiers (un jeu, sa mise à jour et ses DLC) peuvent être partagés ensemble.	Dans Fichiers, touche longuement le jeu, Partager, iBuilderNX : il est ajouté là où il est, sans copie. Plusieurs fichiers (un jeu, sa mise à jour et ses DLC) peuvent être partagés ensemble.	-	translate	Build/BuildView.swift:81; Library/LibraryView.swift:152
 Localizable	Dans iCloud, pas encore téléchargé	Dans iCloud, pas encore téléchargé	-	translate	Build/BuildView.swift:1133
+Localizable	Dans l'app Fichiers › Sur mon %@ › iBuilderNX › Exports › %@. iBuilderNX les y écrit à l'export de cet IPA.	Dans l'app Fichiers › Sur mon %@ › iBuilderNX › Exports › %@. iBuilderNX les y écrit à l'export de cet IPA.	%@ %@	translate	Player/PlayerHome.swift:641
 Localizable	Dans la file	Dans la file	-	translate	Library/ShaderPrepViews.swift:120; Library/ShaderPrepViews.swift:154
 Localizable	Dans le Keychain	Dans le Keychain	-	translate	Settings/SettingsHome.swift:166
 Localizable	Dans le cloud	Dans le cloud	-	translate	Library/LibraryView.swift:434
@@ -673,14 +678,14 @@ Localizable	Depuis le NAS…	Depuis le NAS…	-	translate	Library/DLCSheet.swift
 Localizable	Depuis ton changement	Depuis ton changement	-	translate	Library/GameSettingsCard.swift:845
 Localizable	Dernier joué	Dernier joué	-	translate	Pad/PadLibrary.swift:172
 Localizable	Derniers événements	Derniers événements	-	translate	Settings/SettingsView.swift:226
-Localizable	Dernière partie	Dernière partie	-	translate	Player/PlayerSheets.swift:157
+Localizable	Dernière partie	Dernière partie	-	translate	Player/PlayerSheets.swift:166
 Localizable	Dernière vérification	Dernière vérification	-	translate	Settings/UpstreamProfilesCard.swift:91
 Localizable	Dernière étape : %@	Dernière étape : %@	%@	translate	System/DecisionJournalLogic.swift:104
 Localizable	Descendre	Descendre	-	translate	Library/GameGuideViews.swift:155
 Localizable	Dessine en plus petit puis agrandit : plus fluide, un peu moins net.	Dessine en plus petit puis agrandit : plus fluide, un peu moins net.	-	translate	Library/GameSettingsCard.swift:705
 Localizable	Deux parties seulement : la scène jouée compte autant que le réglage.	Deux parties seulement : la scène jouée compte autant que le réglage.	-	translate	Library/GameSettingsCard.swift:862
-Localizable	Diagnostic	Diagnostic	-	translate	Player/PlayerHome.swift:173; Settings/SettingsView.swift:113
-Localizable	Diagnostics	Diagnostics	-	translate	Player/PlayerSheets.swift:134; Settings/SettingsHome.swift:571
+Localizable	Diagnostic	Diagnostic	-	translate	Player/PlayerHome.swift:177; Settings/SettingsView.swift:113
+Localizable	Diagnostics	Diagnostics	-	translate	Player/PlayerSheets.swift:137; Settings/SettingsHome.swift:571
 Localizable	Diagnostics cachés	Diagnostics cachés	-	translate	Settings/SettingsHome.swift:611
 Localizable	Disponible sur le NAS	Disponible sur le NAS	-	translate	Library/GameSheet.swift:618
 Localizable	Disposition des boutons	Disposition des boutons	-	translate	Engine/HostCapabilities.swift:62
@@ -689,7 +694,8 @@ Localizable	Distance d'affichage (Unreal)	Distance d'affichage (Unreal)	-	transl
 Localizable	Dock	Dock	-	translate	Library/GameSettingsCard.swift:741
 Localizable	Documents	Documents	-	translate	Settings/SettingsView.swift:298
 Localizable	Documents/env.txt effacé · les clés cessent d'agir au prochain lancement de l'app.	Documents/env.txt effacé · les clés cessent d'agir au prochain lancement de l'app.	-	translate	Settings/MemorylessCard.swift:143
-Localizable	Donne un nom au profil.	Donne un nom au profil.	-	translate	Library/SaveTimeline.swift:263; System/Storage.swift:562
+Localizable	Donne un nom au profil.	Donne un nom au profil.	-	translate	Library/SaveTimeline.swift:263; System/Storage.swift:567
+Localizable	Dossier	Dossier	-	translate	Library/ExportSheet.swift:573
 Localizable	Dossier Games	Dossier Games	-	translate	Settings/SettingsView.swift:206
 Localizable	Dossier indisponible avec cette signature : dépose dans Fichiers	Dossier indisponible avec cette signature : dépose dans Fichiers	-	translate	Build/BuildView.swift:148; Library/LibraryView.swift:201
 Localizable	Dossier parent (..)	Dossier parent (..)	-	translate	Settings/SFTPSetup.swift:257
@@ -736,12 +742,12 @@ Localizable	Elle remplace la sauvegarde actuelle ; l'état actuel est d'abord co
 Localizable	Empreinte de la clé de l'éditeur	Empreinte de la clé de l'éditeur	-	translate	Settings/EnginePublishers.swift:46
 Localizable	Empreinte du serveur (%@) :	Empreinte du serveur (%@) :	%@	translate	Settings/SFTPSetup.swift:155
 Localizable	En attente (mises à jour & DLC)	En attente (mises à jour & DLC)	-	translate	Build/BuildView.swift:364
-Localizable	En attente du pack .shaders.tar	En attente du pack .shaders.tar	-	translate	Player/PlayerShaderPack.swift:143
+Localizable	En attente du pack .shaders.tar	En attente du pack .shaders.tar	-	translate	Player/PlayerShaderPack.swift:156
 Localizable	En cache	En cache	-	translate	Settings/UpstreamProfilesCard.swift:35
 Localizable	En cause : %@, ensemble.	En cause : %@, ensemble.	%@	translate	Library/FlagDoctorCard.swift:170
 Localizable	En cause : %@.	En cause : %@.	%@	translate	Library/FlagDoctorCard.swift:171
 Localizable	En cours	En cours	-	translate	Build/BuildView.swift:684; Build/BuildView.swift:876; Library/SaveTimeline.swift:228
-Localizable	En cours…	En cours…	-	translate	Library/GameSheet.swift:1532; Player/PlayerHome.swift:148
+Localizable	En cours…	En cours…	-	translate	Library/GameSheet.swift:1532; Player/PlayerHome.swift:152
 Localizable	En direct	En direct	-	translate	Engine/HostCapabilities.swift:82
 Localizable	En direct (fait par l'app)	En direct (fait par l'app)	-	translate	Engine/HostCapabilities.swift:83
 Localizable	En ligne (NXNative)	En ligne (NXNative)	-	translate	Settings/CompatibleGamesView.swift:90
@@ -752,9 +758,10 @@ Localizable	En signature .p12, les entitlements appliqués sont ceux de ton prof
 Localizable	Encore une copie à choisir.	Encore une copie à choisir.	-	translate	Library/SaveTimeline.swift:93
 Localizable	Enregistre les réglages actuels de ce jeu pour les réappliquer en un tap sur n'importe quel jeu.	Enregistre les réglages actuels de ce jeu pour les réappliquer en un tap sur n'importe quel jeu.	-	translate	Library/GameSettingsCard.swift:553
 Localizable	Enregistre les réglages et ferme l'app : le jeu repartira directement à la réouverture.	Enregistre les réglages et ferme l'app : le jeu repartira directement à la réouverture.	-	translate	Build/PlayerView.swift:1091
-Localizable	Enregistrer	Enregistrer	-	translate	Library/ExportSheet.swift:618; Library/GameSettingsCard.swift:544; Library/GameSettingsCard.swift:570
-Localizable	Enregistrer RomFS.img	Enregistrer RomFS.img	-	translate	Library/ExportSheet.swift:534
+Localizable	Enregistrer	Enregistrer	-	translate	Library/ExportSheet.swift:657; Library/GameSettingsCard.swift:544; Library/GameSettingsCard.swift:570
+Localizable	Enregistrer RomFS.img	Enregistrer RomFS.img	-	translate	Library/ExportSheet.swift:578
 Localizable	Enregistrer comme profil	Enregistrer comme profil	-	translate	Library/SaveTimeline.swift:146; Library/SaveTimeline.swift:237
+Localizable	Enregistrer le pack de shaders	Enregistrer le pack de shaders	-	translate	Library/ExportSheet.swift:581
 Localizable	Enregistrer sans parcourir	Enregistrer sans parcourir	-	translate	Settings/SFTPSetup.swift:194
 Localizable	Entitlements de l'IPA	Entitlements de l'IPA	-	translate	Library/ExportSheet.swift:298
 Localizable	Entitlements mémoire inclus	Entitlements mémoire inclus	-	translate	Library/ExportSheet.swift:294
@@ -767,7 +774,7 @@ Localizable	Envoi · %lld %%	Envoi · %lld %%	%lld	translate	App/RootView.swift:
 Localizable	Envoie le pack de shaders de chaque jeu construit vers ta NAS, et le récupère avant de traduire les shaders sur un autre appareil ou après une réinstallation.	Envoie le pack de shaders de chaque jeu construit vers ta NAS, et le récupère avant de traduire les shaders sur un autre appareil ou après une réinstallation.	-	translate	Settings/SettingsHome.swift:537
 Localizable	Envoie les nouvelles copies de sauvegarde vers ta NAS ou un dossier.	Envoie les nouvelles copies de sauvegarde vers ta NAS ou un dossier.	-	translate	Settings/SettingsHome.swift:504
 Localizable	Envois en cours	Envois en cours	-	translate	Build/BuildView.swift:395; Engine/SourceTransfers.swift:468
-Localizable	Envoyer	Envoyer	-	translate	Library/ExportedAppsSection.swift:100; Library/GameSheet.swift:1049; Settings/SettingsView.swift:622
+Localizable	Envoyer	Envoyer	-	translate	Library/ExportedAppsSection.swift:108; Library/GameSheet.swift:1049; Settings/SettingsView.swift:622
 Localizable	Envoyer le rapport AIR	Envoyer le rapport AIR	-	translate	Settings/SettingsHome.swift:599
 Localizable	Envoyer vers une source	Envoyer vers une source	-	translate	Engine/SourceTransfers.swift:446
 Localizable	Envoyer…	Envoyer…	-	translate	Settings/SettingsHome.swift:1049
@@ -787,27 +794,28 @@ Localizable	Essentiels	Essentiels	-	translate	Settings/SettingsHome.swift:305
 Localizable	Estimation : jeu extrait %@ · shaders %@ · cache de traduction %@. Libre : %@.	Estimation : jeu extrait %@ · shaders %@ · cache de traduction %@. Libre : %@.	%@ %@ %@ %@	translate	Build/PreFlightCard.swift:47
 Localizable	Estimation indicative, pas une mesure	Estimation indicative, pas une mesure	-	translate	Library/GameSheet.swift:427
 Localizable	Estimations d'impact des réglages	Estimations d'impact des réglages	-	translate	Settings/SettingsHome.swift:314
-Localizable	Exclut l'image RomFS.img de l'IPA pour réduire fortement sa taille (utile pour les gros jeux comme Fast Fusion). L'app exportée te proposera d'importer RomFS.img au premier lancement.	Exclut l'image RomFS.img de l'IPA pour réduire fortement sa taille (utile pour les gros jeux comme Fast Fusion). L'app exportée te proposera d'importer RomFS.img au premier lancement.	-	translate	Library/ExportSheet.swift:441
-Localizable	Exclut la bibliothèque de shaders précompilés de l'IPA pour passer sous la limite des 4 Go. Il faudra importer le pack « %@.shaders.tar » dans l'app exportée avant de jouer.	Exclut la bibliothèque de shaders précompilés de l'IPA pour passer sous la limite des 4 Go. Il faudra importer le pack « %@.shaders.tar » dans l'app exportée avant de jouer.	%@	translate	Library/ExportSheet.swift:469
+Localizable	Exclut l'image RomFS.img de l'IPA pour réduire fortement sa taille (utile pour les gros jeux comme Fast Fusion). L'app exportée te proposera d'importer RomFS.img au premier lancement.	Exclut l'image RomFS.img de l'IPA pour réduire fortement sa taille (utile pour les gros jeux comme Fast Fusion). L'app exportée te proposera d'importer RomFS.img au premier lancement.	-	translate	Library/ExportSheet.swift:442
+Localizable	Exclut la bibliothèque de shaders précompilés de l'IPA pour passer sous la limite des 4 Go. Le pack « %@.shaders.tar » est écrit à côté de l'IPA, dans Fichiers › iBuilderNX › Exports › %@ : importe-le dans l'app exportée avant de jouer.	Exclut la bibliothèque de shaders précompilés de l'IPA pour passer sous la limite des 4 Go. Le pack « %@.shaders.tar » est écrit à côté de l'IPA, dans Fichiers › iBuilderNX › Exports › %@ : importe-le dans l'app exportée avant de jouer.	%@ %@	translate	Library/ExportSheet.swift:475
 Localizable	Expiration du profil	Expiration du profil	-	translate	Settings/SettingsHome.swift:865; Settings/SettingsView.swift:184
-Localizable	Export	Export	-	translate	Library/ExportSheet.swift:515
+Localizable	Export	Export	-	translate	Library/ExportSheet.swift:562
 Localizable	Export IPA	Export IPA	-	translate	Settings/ExportSettings.swift:42
-Localizable	Export impossible.	Export impossible.	-	translate	System/Storage.swift:792; System/Storage.swift:797
+Localizable	Export impossible.	Export impossible.	-	translate	System/Storage.swift:797; System/Storage.swift:802
 Localizable	Exporte les shaders déjà traduits via AirDrop ou Fichiers pour un autre %@ (aucun fichier du jeu).	Exporte les shaders déjà traduits via AirDrop ou Fichiers pour un autre %@ (aucun fichier du jeu).	%@	translate	Library/GameSheet.swift:662
 Localizable	Exporter	Exporter	-	translate	Settings/SettingsView.swift:571; Settings/SettingsView.swift:620
 Localizable	Exporter (%@)	Exporter (%@)	%@	translate	Library/ExportSheet.swift:88
-Localizable	Exporter en IPA	Exporter en IPA	-	translate	Library/ExportSheet.swift:103; Library/ExportSheet.swift:876
+Localizable	Exporter en IPA	Exporter en IPA	-	translate	Library/ExportSheet.swift:103; Library/ExportSheet.swift:922
 Localizable	Exporter en IPA…	Exporter en IPA…	-	translate	Library/GameSheet.swift:652; Library/LibraryView.swift:558
-Localizable	Exporter l'IPA	Exporter l'IPA	-	translate	Library/ExportSheet.swift:685
-Localizable	Exporter l'IPA (%@)	Exporter l'IPA (%@)	%@	translate	Library/ExportSheet.swift:686
-Localizable	Exporter sans RomFS.img	Exporter sans RomFS.img	-	translate	Library/ExportSheet.swift:440
-Localizable	Exporter sans les shaders	Exporter sans les shaders	-	translate	Library/ExportSheet.swift:468
+Localizable	Exporter l'IPA	Exporter l'IPA	-	translate	Library/ExportSheet.swift:724
+Localizable	Exporter l'IPA (%@)	Exporter l'IPA (%@)	%@	translate	Library/ExportSheet.swift:725
+Localizable	Exporter sans RomFS.img	Exporter sans RomFS.img	-	translate	Library/ExportSheet.swift:441
+Localizable	Exporter sans les shaders	Exporter sans les shaders	-	translate	Library/ExportSheet.swift:474
 Localizable	Exporter vers JKSV	Exporter vers JKSV	-	translate	Settings/SettingsView.swift:573
 Localizable	Exports	Exports	-	translate	Settings/SettingsHome.swift:229; Settings/SettingsView.swift:349; System/Storage.swift:42
 Localizable	Exports supprimés : %@	Exports supprimés : %@	%@	translate	Settings/SettingsView.swift:356
-Localizable	Exporté le	Exporté le	-	translate	Player/PlayerSheets.swift:142
+Localizable	Exports/%@/	Exports/%@/	%@	translate	Library/ExportSheet.swift:573
+Localizable	Exporté le	Exporté le	-	translate	Player/PlayerSheets.swift:145
 Localizable	Exporté pour JKSV : JKSV/%@/%@ (%@). Copie le dossier JKSV d'Exports sur la carte SD.	Exporté pour JKSV : JKSV/%@/%@ (%@). Copie le dossier JKSV d'Exports sur la carte SD.	%@ %@ %@	translate	System/JKSV.swift:53
-Localizable	Exportée : %@ (Fichiers › iBuilderNX › Exports)	Exportée : %@ (Fichiers › iBuilderNX › Exports)	%@	translate	System/Storage.swift:802
+Localizable	Exportée : %@ (Fichiers › iBuilderNX › Exports)	Exportée : %@ (Fichiers › iBuilderNX › Exports)	%@	translate	System/Storage.swift:807
 Localizable	Expérimental	Expérimental	-	translate	Library/GameSettingsCard.swift:775
 Localizable	Expérimental (build)	Expérimental (build)	-	translate	Settings/SettingsHome.swift:362
 Localizable	Expérimental : force le filtrage mipmap Nearest sur les surfaces 3D pour diviser par 2 les lectures de textures.	Expérimental : force le filtrage mipmap Nearest sur les surfaces 3D pour diviser par 2 les lectures de textures.	-	translate	Library/GameSettingsCard.swift:1103
@@ -818,7 +826,7 @@ Localizable	Expérimental : limite l'anisotropie maximale des textures 3D pour r
 Localizable	Expérimental : saute les passes HDR flottantes basse résolution (bloom, lueur) tout en protégeant l'auto-exposition.	Expérimental : saute les passes HDR flottantes basse résolution (bloom, lueur) tout en protégeant l'auto-exposition.	-	translate	Library/GameSettingsCard.swift:1124
 Localizable	Expérimental, gain non mesuré : tente de lisser les chutes sous le plafond de cadence.	Expérimental, gain non mesuré : tente de lisser les chutes sous le plafond de cadence.	-	translate	Library/GameSettingsCard.swift:1131
 Localizable	Expérimental, gain non mesuré : évite de recréer les textures libérées par le jeu. Peut causer des artefacts.	Expérimental, gain non mesuré : évite de recréer les textures libérées par le jeu. Peut causer des artefacts.	-	translate	Library/GameSettingsCard.swift:1094
-Localizable	Extension attendue : .%@.	Extension attendue : .%@.	%@	translate	Player/PlayerHome.swift:662
+Localizable	Extension attendue : .%@.	Extension attendue : .%@.	%@	translate	Player/PlayerHome.swift:735
 Localizable	Extraction (jeu décompressé)	Extraction (jeu décompressé)	-	translate	System/Storage.swift:37
 Localizable	Extraction (partagée)	Extraction (partagée)	-	translate	Settings/SettingsView.swift:744
 Localizable	Extraction temporaire	Extraction temporaire	-	translate	System/Storage.swift:171
@@ -830,7 +838,7 @@ Localizable	Faire confiance et installer	Faire confiance et installer	-	translat
 Localizable	Faire confiance et se connecter	Faire confiance et se connecter	-	translate	Settings/SFTPSetup.swift:163
 Localizable	Faire confiance à cet éditeur ?	Faire confiance à cet éditeur ?	-	translate	Settings/EnginePublishers.swift:31
 Localizable	Faire une copie	Faire une copie	-	translate	Library/GameSheet.swift:1000; Library/SaveTimeline.swift:198; Player/PlayerSheets.swift:30
-Localizable	Fait avec iBuilderNX	Fait avec iBuilderNX	-	translate	Player/PlayerHome.swift:211
+Localizable	Fait avec iBuilderNX	Fait avec iBuilderNX	-	translate	Player/PlayerHome.swift:215
 Localizable	Ferme puis rouvre l'app pour changer de langue.	Ferme puis rouvre l'app pour changer de langue.	-	translate	Settings/SettingsHome.swift:588
 Localizable	Fermer	Fermer	-	translate	App/BootOverlay.swift:203; App/Theme.swift:421; Build/BuildScreen.swift:454
 Localizable	Fermer l'app en quittant un jeu	Fermer l'app en quittant un jeu	-	translate	Settings/SettingsHome.swift:316
@@ -838,15 +846,15 @@ Localizable	Fermeture du jeu…	Fermeture du jeu…	-	translate	Build/PlayerView
 Localizable	Fiche Perf & Réglages	Fiche Perf & Réglages	-	translate	Library/LibraryView.swift:531
 Localizable	Fiche de jeu	Fiche de jeu	-	translate	System/CompatCardLogic.swift:40
 Localizable	Fiche du jeu	Fiche du jeu	-	translate	Library/GameSheet.swift:641
-Localizable	Fichier	Fichier	-	translate	Library/ExportSheet.swift:520
+Localizable	Fichier	Fichier	-	translate	Library/ExportSheet.swift:567
 Localizable	Fichier copié, pas ouvert en place	Fichier copié, pas ouvert en place	-	translate	App/RootView.swift:148
 Localizable	Fichier du jeu	Fichier du jeu	-	translate	Library/GameSheet.swift:1096
-Localizable	Fichier enregistré dans Fichiers.	Fichier enregistré dans Fichiers.	-	translate	Library/ExportSheet.swift:842
-Localizable	Fichier invalide : sélectionne le fichier RomFS.img (.img).	Fichier invalide : sélectionne le fichier RomFS.img (.img).	-	translate	Player/PlayerHome.swift:652
+Localizable	Fichier enregistré dans Fichiers.	Fichier enregistré dans Fichiers.	-	translate	Library/ExportSheet.swift:888
+Localizable	Fichier invalide : sélectionne le fichier RomFS.img (.img).	Fichier invalide : sélectionne le fichier RomFS.img (.img).	-	translate	Player/PlayerHome.swift:725
 Localizable	Fichier invalide : un dump Amiibo NTAG215 brut (.bin, 520–4096 octets) est requis.	Fichier invalide : un dump Amiibo NTAG215 brut (.bin, 520–4096 octets) est requis.	-	translate	Build/PlayerView.swift:388
 Localizable	Fichiers	Fichiers	-	translate	Engine/Sources.swift:654
-Localizable	Fichiers du jeu	Fichiers du jeu	-	translate	Library/ExportSheet.swift:388; Library/ExportSheet.swift:398; Library/ExportSheet.swift:416
-Localizable	Fichiers du jeu requis	Fichiers du jeu requis	-	translate	Player/PlayerHome.swift:483
+Localizable	Fichiers du jeu	Fichiers du jeu	-	translate	Library/ExportSheet.swift:389; Library/ExportSheet.swift:399; Library/ExportSheet.swift:417
+Localizable	Fichiers du jeu requis	Fichiers du jeu requis	-	translate	Player/PlayerHome.swift:491
 Localizable	Fichiers…	Fichiers…	-	translate	Library/GameGuideViews.swift:113; Library/GameSheet.swift:1413
 Localizable	File	File	-	translate	Build/BuildView.swift:830; Library/ConsoleLandscapeLibraryView.swift:358; Library/LibraryView.swift:897
 Localizable	File de build terminée	File de build terminée	-	translate	Engine/BuildQueue.swift:220
@@ -886,19 +894,19 @@ Localizable	Garder le cache de traduction	Garder le cache de traduction	-	transl
 Localizable	GitHub limite les requêtes sans compte (60 par heure) : réessaie plus tard.	GitHub limite les requêtes sans compte (60 par heure) : réessaie plus tard.	-	translate	Engine/UpstreamRefresh.swift:207
 Localizable	Gouverneur thermique	Gouverneur thermique	-	translate	Settings/SettingsHome.swift:341
 Localizable	Grille	Grille	-	translate	Library/LibraryView.swift:232
-Localizable	Guide	Guide	-	translate	Build/PlayerView.swift:693; Library/GameGuideViews.swift:214; Player/PlayerHome.swift:180
+Localizable	Guide	Guide	-	translate	Build/PlayerView.swift:693; Library/GameGuideViews.swift:214; Player/PlayerHome.swift:184
 Localizable	Guide et carte	Guide et carte	-	translate	Build/PlayerView.swift:697; Library/GameGuideViews.swift:96; Library/GameSheet.swift:632
 Localizable	Génère les variantes de secours (_bp, +27 % de taille et de temps de build) nécessaires au mode « Complet » des Pipelines Metal 4. Laisse désactivé pour le mode « Bases ». S'applique au prochain build.	Génère les variantes de secours (_bp, +27 % de taille et de temps de build) nécessaires au mode « Complet » des Pipelines Metal 4. Laisse désactivé pour le mode « Bases ». S'applique au prochain build.	-	translate	Settings/SettingsHome.swift:354
 Localizable	Gérer les DLC…	Gérer les DLC…	-	translate	Library/LibraryView.swift:585
 Localizable	Historique dernière session	Historique dernière session	-	translate	Library/SessionHistoryChart.swift:13
 Localizable	Hors moteur intégré. La plus ancienne part après la confirmation d'une nouvelle ; une version épinglée ne part jamais seule.	Hors moteur intégré. La plus ancienne part après la confirmation d'une nouvelle ; une version épinglée ne part jamais seule.	-	translate	Settings/EngineHostCard.swift:370
-Localizable	Hôte	Hôte	-	translate	Player/PlayerSheets.swift:146
+Localizable	Hôte	Hôte	-	translate	Player/PlayerSheets.swift:149
 Localizable	Hôte (192.168.1.20 ou nas.local)	Hôte (192.168.1.20 ou nas.local)	-	translate	Settings/SFTPSetup.swift:122
 Localizable	Hôte OTA : %@ (%@)	Hôte OTA : %@ (%@)	%@ %@	translate	Library/ExportSheet.swift:111
 Localizable	ICB GPU-driven, à la place des draws indirects actuels.	ICB GPU-driven, à la place des draws indirects actuels.	-	translate	Engine/Engine.swift:232
-Localizable	IPA allégé (%@ au lieu de %@) : importe le pack .shaders.tar dans l'app cible.	IPA allégé (%@ au lieu de %@) : importe le pack .shaders.tar dans l'app cible.	%@ %@	translate	Library/ExportSheet.swift:476
+Localizable	IPA allégé (%@ au lieu de %@) : le pack .shaders.tar est écrit dans Exports/%@/, à importer dans l'app exportée.	IPA allégé (%@ au lieu de %@) : le pack .shaders.tar est écrit dans Exports/%@/, à importer dans l'app exportée.	%@ %@ %@	translate	Library/ExportSheet.swift:482
 Localizable	IPA d'une autre origine : moteur inconnu	IPA d'une autre origine : moteur inconnu	-	translate	Library/ExportedAppsModel.swift:133
-Localizable	Identifiant	Identifiant	-	translate	Player/PlayerSheets.swift:141
+Localizable	Identifiant	Identifiant	-	translate	Player/PlayerSheets.swift:144
 Localizable	Identifiants SFTP manquants.	Identifiants SFTP manquants.	-	translate	Engine/SourceTransfers.swift:624
 Localizable	Identification	Identification	-	translate	Settings/SFTPSetup.swift:125
 Localizable	Identiques	Identiques	-	translate	Library/SaveTimeline.swift:586
@@ -910,12 +918,12 @@ Localizable	Ignorer les geometry shaders (expérimental)	Ignorer les geometry sh
 Localizable	Ignorer les réflexions cubemap (expérimental)	Ignorer les réflexions cubemap (expérimental)	-	translate	Library/GameSettingsCard.swift:1128
 Localizable	Ignorer textures libérées (expérimental)	Ignorer textures libérées (expérimental)	-	translate	Library/GameSettingsCard.swift:1094
 Localizable	Il manque prod.keys : sans les clés, un fichier de DLC ne peut pas être lu (Réglages › Clés).	Il manque prod.keys : sans les clés, un fichier de DLC ne peut pas être lu (Réglages › Clés).	-	translate	Library/DLCSheet.swift:162
-Localizable	Il n'y a pas encore de log.	Il n'y a pas encore de log.	-	translate	Player/PlayerHome.swift:741
+Localizable	Il n'y a pas encore de log.	Il n'y a pas encore de log.	-	translate	Player/PlayerHome.swift:814
 Localizable	Il se construit : mets-le d'abord en pause, puis écarte-le.	Il se construit : mets-le d'abord en pause, puis écarte-le.	-	translate	System/PartialBuild.swift:27
 Localizable	Illisible	Illisible	-	translate	Settings/SettingsHome.swift:166
 Localizable	Image	Image	-	translate	Build/PlayerView.swift:646
 Localizable	Image %lld	Image %lld	%lld	translate	Library/GameGuideViews.swift:152
-Localizable	Image complète autonome copiée dans l'IPA (sans prod.keys).	Image complète autonome copiée dans l'IPA (sans prod.keys).	-	translate	Library/ExportSheet.swift:404
+Localizable	Image complète autonome copiée dans l'IPA (sans prod.keys).	Image complète autonome copiée dans l'IPA (sans prod.keys).	-	translate	Library/ExportSheet.swift:405
 Localizable	Images	Images	-	translate	Library/GameGuideViews.swift:107
 Localizable	Images par seconde	Images par seconde	-	translate	Library/GameSettingsCard.swift:735
 Localizable	Images par seconde (plafond)	Images par seconde (plafond)	-	translate	Engine/HostCapabilities.swift:63
@@ -923,16 +931,16 @@ Localizable	Images par seconde : %@ → %@ (%@)	Images par seconde : %@ → %@ (
 Localizable	Import SideStore refusé (code %lld).	Import SideStore refusé (code %lld).	%lld	translate	System/SideStoreCertImport.swift:148
 Localizable	Import du pack impossible : %@	Import du pack impossible : %@	%@	translate	System/IncomingFileRouter.swift:108
 Localizable	Import du pack impossible : le nom doit être « <identifiant du titre>.shaders.tar ».	Import du pack impossible : le nom doit être « <identifiant du titre>.shaders.tar ».	-	translate	Player/PlayerShaderPack.swift:41; System/IncomingFileRouter.swift:86
-Localizable	Import en cours… %lld %%	Import en cours… %lld %%	%lld	translate	Player/PlayerHome.swift:526
+Localizable	Import en cours… %lld %%	Import en cours… %lld %%	%lld	translate	Player/PlayerHome.swift:534
 Localizable	Import impossible : %@	Import impossible : %@	%@	translate	Settings/SettingsHome.swift:913
-Localizable	Import à vérifier	Import à vérifier	-	translate	Player/PlayerShaderPack.swift:139
+Localizable	Import à vérifier	Import à vérifier	-	translate	Player/PlayerShaderPack.swift:152
 Localizable	Importe prod.keys dans Réglages › Clés.	Importe prod.keys dans Réglages › Clés.	-	translate	Build/PreFlightCard.swift:44
-Localizable	Importer	Importer	-	translate	Player/PlayerHome.swift:508; Settings/SettingsView.swift:280
-Localizable	Importer RomFS.img…	Importer RomFS.img…	-	translate	Player/PlayerHome.swift:627
-Localizable	Importer le jeu…	Importer le jeu…	-	translate	Player/PlayerHome.swift:548
-Localizable	Importer le pack de shaders…	Importer le pack de shaders…	-	translate	Player/PlayerShaderPack.swift:231
+Localizable	Importer	Importer	-	translate	Player/PlayerHome.swift:516; Settings/SettingsView.swift:280
+Localizable	Importer RomFS.img…	Importer RomFS.img…	-	translate	Player/PlayerHome.swift:700
+Localizable	Importer le jeu…	Importer le jeu…	-	translate	Player/PlayerHome.swift:556
+Localizable	Importer le pack de shaders…	Importer le pack de shaders…	-	translate	Player/PlayerShaderPack.swift:244
 Localizable	Importer prod.keys	Importer prod.keys	-	translate	Settings/SettingsHome.swift:876
-Localizable	Importer prod.keys…	Importer prod.keys…	-	translate	Player/PlayerHome.swift:566
+Localizable	Importer prod.keys…	Importer prod.keys…	-	translate	Player/PlayerHome.swift:574
 Localizable	Importer un .p12	Importer un .p12	-	translate	Settings/SettingsView.swift:237
 Localizable	Importer un fichier Amiibo (.bin)	Importer un fichier Amiibo (.bin)	-	translate	Build/PlayerView.swift:427
 Localizable	Importer un pack…	Importer un pack…	-	translate	Settings/ProfilePacksCard.swift:41
@@ -940,24 +948,24 @@ Localizable	Importer une sauvegarde JKSV…	Importer une sauvegarde JKSV…	-	tr
 Localizable	Importées	Importées	-	translate	Settings/SettingsHome.swift:144
 Localizable	Impossible d'afficher la question.	Impossible d'afficher la question.	-	translate	System/PartialBuild.swift:134
 Localizable	Impossible d'ouvrir SideStore : vérifie qu'il est installé sur cet appareil.	Impossible d'ouvrir SideStore : vérifie qu'il est installé sur cet appareil.	-	translate	System/SideStoreCertImport.swift:59
-Localizable	Impossible d'ouvrir le sélecteur Fichiers.	Impossible d'ouvrir le sélecteur Fichiers.	-	translate	Library/ExportSheet.swift:827
-Localizable	Impossible de conserver l'état courant : restauration annulée.	Impossible de conserver l'état courant : restauration annulée.	-	translate	System/Storage.swift:506
-Localizable	Impossible de conserver la sauvegarde actuelle : rien n'a été changé.	Impossible de conserver la sauvegarde actuelle : rien n'a été changé.	-	translate	System/Storage.swift:609
+Localizable	Impossible d'ouvrir le sélecteur Fichiers.	Impossible d'ouvrir le sélecteur Fichiers.	-	translate	Library/ExportSheet.swift:873
+Localizable	Impossible de conserver l'état courant : restauration annulée.	Impossible de conserver l'état courant : restauration annulée.	-	translate	System/Storage.swift:511
+Localizable	Impossible de conserver la sauvegarde actuelle : rien n'a été changé.	Impossible de conserver la sauvegarde actuelle : rien n'a été changé.	-	translate	System/Storage.swift:614
 Localizable	Impossible de garder la sauvegarde actuelle : import annulé.	Impossible de garder la sauvegarde actuelle : import annulé.	-	translate	System/JKSV.swift:110
 Localizable	Impossible de garder la sauvegarde actuelle : restauration annulée.	Impossible de garder la sauvegarde actuelle : restauration annulée.	-	translate	Library/GameSheet.swift:1259
 Localizable	Impossible de garder le jeu actuel avant d'en changer (place ou droits) : rien n'a été modifié.	Impossible de garder le jeu actuel avant d'en changer (place ou droits) : rien n'a été modifié.	-	translate	System/BuildSlots.swift:193
 Localizable	Impossible de modifier cette copie.	Impossible de modifier cette copie.	-	translate	Library/SaveTimeline.swift:465; Library/SaveTimeline.swift:472
 Localizable	Impossible de préparer le rapport AIR.	Impossible de préparer le rapport AIR.	-	translate	Settings/SettingsHome.swift:776
-Localizable	Impossible de vider la sauvegarde : rien n'a été changé.	Impossible de vider la sauvegarde : rien n'a été changé.	-	translate	System/Storage.swift:612
+Localizable	Impossible de vider la sauvegarde : rien n'a été changé.	Impossible de vider la sauvegarde : rien n'a été changé.	-	translate	System/Storage.swift:617
 Localizable	Incompatible	Incompatible	-	translate	Build/PreFlightCard.swift:49
-Localizable	Index léger seul : place le jeu et prod.keys dans l'app exportée.	Index léger seul : place le jeu et prod.keys dans l'app exportée.	-	translate	Library/ExportSheet.swift:405
+Localizable	Index léger seul : place le jeu et prod.keys dans l'app exportée.	Index léger seul : place le jeu et prod.keys dans l'app exportée.	-	translate	Library/ExportSheet.swift:406; Library/ExportSheet.swift:522
 Localizable	Indique le nom du jeu construit dont les fichiers sont en place pour l'export IPA dans iBuilderNX.	Indique le nom du jeu construit dont les fichiers sont en place pour l'export IPA dans iBuilderNX.	-	translate	App/SiriShortcuts.swift:43
 Localizable	Indisponible : %@	Indisponible : %@	%@	translate	Settings/EngineHostCard.swift:218
 Localizable	Indisponible ici	Indisponible ici	-	translate	Settings/SettingsHome.swift:160
 Localizable	Installation annulée : l'éditeur n'a pas été approuvé, rien n'a été écrit.	Installation annulée : l'éditeur n'a pas été approuvé, rien n'a été écrit.	-	translate	Settings/EngineHostCard.swift:484
-Localizable	Installation des shaders… %lld %%	Installation des shaders… %lld %%	%lld	translate	Player/PlayerShaderPack.swift:138
+Localizable	Installation des shaders… %lld %%	Installation des shaders… %lld %%	%lld	translate	Player/PlayerShaderPack.swift:151
 Localizable	Installer	Installer	-	translate	Settings/EngineHostCard.swift:699; Settings/ProfilePacksCard.swift:282
-Localizable	Installer le pack	Installer le pack	-	translate	Player/PlayerShaderPack.swift:225
+Localizable	Installer le pack	Installer le pack	-	translate	Player/PlayerShaderPack.swift:238
 Localizable	Installer un moteur…	Installer un moteur…	-	translate	Settings/EngineHostCard.swift:250
 Localizable	Installé	Installé	-	translate	Settings/CompatibleGamesView.swift:264
 Localizable	Intégré iBuilderNX	Intégré iBuilderNX	-	translate	Settings/CompatibleGamesView.swift:272
@@ -965,7 +973,7 @@ Localizable	Intégré iBuilderNX : le profil et les tables de ce jeu sont déjà
 Localizable	Intégrés iBuilderNX	Intégrés iBuilderNX	-	translate	Settings/CompatibleGamesView.swift:85
 Localizable	Je serai prévenu	Je serai prévenu	-	translate	Build/BuildScreen.swift:446
 Localizable	Jeu	Jeu	-	translate	Build/BuildScreen.swift:103; Build/BuildToolsView.swift:76; Build/BuildToolsView.swift:114
-Localizable	Jeu absent : %@	Jeu absent : %@	%@	translate	System/JKSV.swift:72; System/Storage.swift:499
+Localizable	Jeu absent : %@	Jeu absent : %@	%@	translate	System/JKSV.swift:72; System/Storage.swift:504
 Localizable	Jeu de base	Jeu de base	-	translate	Engine/PackageMetaLogic.swift:141
 Localizable	Jeu de base v%lld	Jeu de base v%lld	%lld	translate	Engine/PackageMetaLogic.swift:141
 Localizable	Jeu exportable	Jeu exportable	-	translate	App/SiriShortcuts.swift:79
@@ -1055,7 +1063,7 @@ Localizable	Le jeu est préparé : il démarrera sans saccades de compilation.	L
 Localizable	Le jeu n'a pas démarré	Le jeu n'a pas démarré	-	translate	App/BootOverlay.swift:147
 Localizable	Le jeu n'a pas pu démarrer (code %d) : relance un build si cela se répète.	Le jeu n'a pas pu démarrer (code %d) : relance un build si cela se répète.	%d	translate	Engine/ChainRunner.swift:925
 Localizable	Le jeu n'a pas pu être préparé : %@	Le jeu n'a pas pu être préparé : %@	%@	translate	System/BuildSlots.swift:235
-Localizable	Le jeu n'est pas dans cette app : réexporte-le depuis iBuilderNX.	Le jeu n'est pas dans cette app : réexporte-le depuis iBuilderNX.	-	translate	Player/PlayerHome.swift:165
+Localizable	Le jeu n'est pas dans cette app : réexporte-le depuis iBuilderNX.	Le jeu n'est pas dans cette app : réexporte-le depuis iBuilderNX.	-	translate	Player/PlayerHome.swift:169
 Localizable	Le jeu peut utiliser %@ et le moteur environ %@ de plus, pour %@ donnés à l'app : sa mémoire passera dans des fichiers sur le stockage (plus lent, jusqu'à %@ d'espace).	Le jeu peut utiliser %@ et le moteur environ %@ de plus, pour %@ donnés à l'app : sa mémoire passera dans des fichiers sur le stockage (plus lent, jusqu'à %@ d'espace).	%@ %@ %@ %@	translate	Engine/MemoryFitLogic.swift:93
 Localizable	Le jeu peut utiliser jusqu'à %@, l'app dispose de %@.	Le jeu peut utiliser jusqu'à %@, l'app dispose de %@.	%@ %@	translate	Engine/MemoryFitLogic.swift:91
 Localizable	Le jeu plante de la même façon sans aucun réglage expérimental : ils n'en sont pas la cause. Tes réglages d'origine sont remis.	Le jeu plante de la même façon sans aucun réglage expérimental : ils n'en sont pas la cause. Tes réglages d'origine sont remis.	-	translate	Library/FlagDoctorCard.swift:185
@@ -1084,9 +1092,9 @@ Localizable	Le moteur n'a pas pu démarrer : relance le jeu, ou un build si cela
 Localizable	Le moteur n'a pas pu être examiné (réponse illisible).	Le moteur n'a pas pu être examiné (réponse illisible).	-	translate	Engine/HostStore.swift:183
 Localizable	Le moteur n'a pas pu être examiné ; la raison est dans les logs.	Le moteur n'a pas pu être examiné ; la raison est dans les logs.	-	translate	Settings/EngineLabView.swift:25
 Localizable	Le moteur à installer n'est plus là : recommence.	Le moteur à installer n'est plus là : recommence.	-	translate	Settings/EngineHostCard.swift:469
-Localizable	Le pack de shaders est installé mais ce jeu n'y trouve pas sa bibliothèque : refais le pack avec la même version d'iBuilderNX.	Le pack de shaders est installé mais ce jeu n'y trouve pas sa bibliothèque : refais le pack avec la même version d'iBuilderNX.	-	translate	Player/PlayerShaderPack.swift:99
-Localizable	Le pack de shaders n'a pas pu être installé (%d).	Le pack de shaders n'a pas pu être installé (%d).	%d	translate	System/ExportedGame.swift:119
-Localizable	Le pack « %@.shaders.tar » est dans cette app : installe-le.	Le pack « %@.shaders.tar » est dans cette app : installe-le.	%@	translate	Player/PlayerShaderPack.swift:258
+Localizable	Le pack de shaders est installé mais ce jeu n'y trouve pas sa bibliothèque : refais le pack avec la même version d'iBuilderNX.	Le pack de shaders est installé mais ce jeu n'y trouve pas sa bibliothèque : refais le pack avec la même version d'iBuilderNX.	-	translate	Player/PlayerShaderPack.swift:112
+Localizable	Le pack de shaders n'a pas pu être installé (%d).	Le pack de shaders n'a pas pu être installé (%d).	%d	translate	System/ExportedGame.swift:131
+Localizable	Le pack « %@.shaders.tar » est dans cette app : installe-le.	Le pack « %@.shaders.tar » est dans cette app : installe-le.	%@	translate	Player/PlayerShaderPack.swift:271
 Localizable	Le pont .NET est embarqué mais jamais lié : dyld ne le charge pas au lancement, et il n'est ouvert que pendant un build.	Le pont .NET est embarqué mais jamais lié : dyld ne le charge pas au lancement, et il n'est ouvert que pendant un build.	-	translate	Build/BuildToolsView.swift:278
 Localizable	Le premier lancement compilera les shaders pendant que tu joues : l'image peut se figer plusieurs minutes.	Le premier lancement compilera les shaders pendant que tu joues : l'image peut se figer plusieurs minutes.	-	translate	App/RootView.swift:195
 Localizable	Le run précédent a planté dans le code du jeu (voir le log invité).	Le run précédent a planté dans le code du jeu (voir le log invité).	-	translate	Engine/RunJournal.swift:163
@@ -1111,7 +1119,7 @@ Localizable	Les %lld moteurs installés de cet éditeur restent listés mais ne 
 Localizable	Les 7 autres drapeaux ABI sans chemin moteur utilisable (bindless tier 2, ICB, function constants, UMA zéro-copie, vm_remap 16 Kio, hc-nv2msl, upscaler neuronal) sont écartés et masqués de l'interface.	Les 7 autres drapeaux ABI sans chemin moteur utilisable (bindless tier 2, ICB, function constants, UMA zéro-copie, vm_remap 16 Kio, hc-nv2msl, upscaler neuronal) sont écartés et masqués de l'interface.	-	translate	Settings/SettingsView.swift:451
 Localizable	Les DLC attachés sont lus au prochain build : chacun devient une image que le jeu voit comme son contenu additionnel. Un fichier d'un autre jeu est automatiquement refusé.	Les DLC attachés sont lus au prochain build : chacun devient une image que le jeu voit comme son contenu additionnel. Un fichier d'un autre jeu est automatiquement refusé.	-	translate	Library/DLCSheet.swift:257
 Localizable	Les dernières décisions de l'app : quel moteur, ce qu'a fait un lancement, comment s'est finie la partie précédente.	Les dernières décisions de l'app : quel moteur, ce qu'a fait un lancement, comment s'est finie la partie précédente.	-	translate	Settings/WhyView.swift:13
-Localizable	Les fichiers du jeu ne sont pas dans cet export : place %@ dans Fichiers › Sur mon %@ › cette app.	Les fichiers du jeu ne sont pas dans cet export : place %@ dans Fichiers › Sur mon %@ › cette app.	%@ %@	translate	Player/PlayerHome.swift:732
+Localizable	Les fichiers du jeu ne sont pas dans cet export : place %@ dans Fichiers › Sur mon %@ › cette app.	Les fichiers du jeu ne sont pas dans cet export : place %@ dans Fichiers › Sur mon %@ › cette app.	%@ %@	translate	Player/PlayerHome.swift:805
 Localizable	Les jeux (.nsp, .xci, .nsz, .nup) de ces sources s'affichent dans la bibliothèque, grisés tant que tu ne les as pas téléchargés. Rien n'est contacté tant que tu n'ajoutes rien.	Les jeux (.nsp, .xci, .nsz, .nup) de ces sources s'affichent dans la bibliothèque, grisés tant que tu ne les as pas téléchargés. Rien n'est contacté tant que tu n'ajoutes rien.	-	translate	Settings/SettingsHome.swift:961
 Localizable	Les lignes du prochain run s'affichent ici ; les fichiers restent dans Documents.	Les lignes du prochain run s'affichent ici ; les fichiers restent dans Documents.	-	translate	Build/BuildToolsView.swift:310
 Localizable	Les logs récents ne montrent aucune des causes que l'app sait reconnaître. « Logs » les exporte si le problème persiste.	Les logs récents ne montrent aucune des causes que l'app sait reconnaître. « Logs » les exporte si le problème persiste.	-	translate	System/CrashDoctor.swift:116
@@ -1125,7 +1133,7 @@ Localizable	Les shaders de ce jeu ne sont pas préparés	Les shaders de ce jeu n
 Localizable	Les shaders qui manquent se traduisent pendant la partie. S'applique au prochain build.	Les shaders qui manquent se traduisent pendant la partie. S'applique au prochain build.	-	translate	Settings/SettingsHome.swift:304
 Localizable	Libre	Libre	-	translate	Settings/SettingsHome.swift:230
 Localizable	Libre : %@	Libre : %@	%@	translate	Library/ExportSheet.swift:224; Settings/ObsidianStorageView.swift:52
-Localizable	Libre sur cet %@	Libre sur cet %@	%@	translate	Library/GameSheet.swift:1107; Player/PlayerSheets.swift:148
+Localizable	Libre sur cet %@	Libre sur cet %@	%@	translate	Library/GameSheet.swift:1107; Player/PlayerSheets.swift:157
 Localizable	Libère %@ : %lld reste(s) de travail ou de copie abandonnés, %lld snapshot(s) automatique(s) hors de la règle de conservation (tout sur 24 h, un par jour sur 2 semaines, un par semaine ensuite). Aucun fichier de jeu, aucune sauvegarde, aucun snapshot manuel ou épinglé n'est touché.	Libère %@ : %lld reste(s) de travail ou de copie abandonnés, %lld snapshot(s) automatique(s) hors de la règle de conservation (tout sur 24 h, un par jour sur 2 semaines, un par semaine ensuite). Aucun fichier de jeu, aucune sauvegarde, aucun snapshot manuel ou épinglé n'est touché.	%@ %lld %lld	translate	Settings/SettingsView.swift:748
 Localizable	Libère %@ : %lld reste(s) de travail, de copie ou de build abandonnés, %lld snapshot(s) automatique(s) au-delà des dix derniers. Aucun fichier de jeu, aucune sauvegarde, aucun snapshot manuel, aucun build en pause n'est touché.	Libère %@ : %lld reste(s) de travail, de copie ou de build abandonnés, %lld snapshot(s) automatique(s) au-delà des dix derniers. Aucun fichier de jeu, aucune sauvegarde, aucun snapshot manuel, aucun build en pause n'est touché.	%@ %lld %lld	translate	Settings/SettingsView.swift:807
 Localizable	Libère %@. Les jeux déjà construits gardent leurs shaders ; les prochains builds retraduisent chaque shader.	Libère %@. Les jeux déjà construits gardent leurs shaders ; les prochains builds retraduisent chaque shader.	%@	translate	Settings/SettingsHome.swift:127
@@ -1135,10 +1143,10 @@ Localizable	Lissage de résolution	Lissage de résolution	-	translate	Library/Ga
 Localizable	Liste de départ, shaders vus et bench de ta bibliothèque. Jamais pendant un build ou un jeu, jamais sur cellulaire ni en économie de données.	Liste de départ, shaders vus et bench de ta bibliothèque. Jamais pendant un build ou un jeu, jamais sur cellulaire ni en économie de données.	-	translate	Settings/UpstreamProfilesCard.swift:81
 Localizable	Liste mise à jour (commit %@).	Liste mise à jour (commit %@).	%@	translate	Engine/UpstreamRefresh.swift:211
 Localizable	LiveContainer / SideStore	LiveContainer / SideStore	-	translate	Library/ExportSheet.swift:269; Library/GameSheet.swift:652
-Localizable	Log	Log	-	translate	Build/BuildScreen.swift:453; Library/ExportSheet.swift:574
+Localizable	Log	Log	-	translate	Build/BuildScreen.swift:453; Library/ExportSheet.swift:613
 Localizable	Log : %@	Log : %@	%@	translate	Library/ShaderPrepViews.swift:342
 Localizable	Log de build	Log de build	-	translate	Build/BuildView.swift:947; Build/BuildView.swift:1004
-Localizable	Log de l'app	Log de l'app	-	translate	Player/PlayerSheets.swift:158
+Localizable	Log de l'app	Log de l'app	-	translate	Player/PlayerSheets.swift:167
 Localizable	Log du moteur	Log du moteur	-	translate	Settings/EngineHostCard.swift:389
 Localizable	Log en direct	Log en direct	-	translate	Build/BuildScreen.swift:417
 Localizable	Logs	Logs	-	translate	Build/BuildToolsView.swift:307; Library/GameSheet.swift:636; Settings/SettingsHome.swift:594
@@ -1202,9 +1210,9 @@ Localizable	Monter	Monter	-	translate	Build/BuildView.swift:858; Library/GameGui
 Localizable	Monter %@	Monter %@	%@	translate	Build/BuildView.swift:848
 Localizable	Mot de passe	Mot de passe	-	translate	Settings/SFTPSetup.swift:126; Settings/SFTPSetup.swift:131
 Localizable	Mot de passe (enregistré : laisser vide pour le garder)	Mot de passe (enregistré : laisser vide pour le garder)	-	translate	Settings/SFTPSetup.swift:131
-Localizable	Moteur	Moteur	-	translate	Player/PlayerSheets.swift:144; Settings/EngineHostCard.swift:55
+Localizable	Moteur	Moteur	-	translate	Player/PlayerSheets.swift:147; Settings/EngineHostCard.swift:55
 Localizable	Moteur %@ supprimé : %@.	Moteur %@ supprimé : %@.	%@ %@	translate	Settings/EngineHostCard.swift:514
-Localizable	Moteur & espace	Moteur & espace	-	translate	Player/PlayerHome.swift:173
+Localizable	Moteur & espace	Moteur & espace	-	translate	Player/PlayerHome.swift:177
 Localizable	Moteur abandonné : fichier altéré	Moteur abandonné : fichier altéré	-	translate	Settings/EngineHostCard.swift:143
 Localizable	Moteur abandonné : plus compatible avec l'app	Moteur abandonné : plus compatible avec l'app	-	translate	Settings/EngineHostCard.swift:142
 Localizable	Moteur abandonné : son éditeur n'est plus de confiance	Moteur abandonné : son éditeur n'est plus de confiance	-	translate	Settings/EngineHostCard.swift:143
@@ -1217,7 +1225,7 @@ Localizable	Moteur intégré	Moteur intégré	-	translate	Settings/EngineHostCar
 Localizable	Moteur intégré actif. Les jeux construits avec un autre moteur sont à reconstruire.	Moteur intégré actif. Les jeux construits avec un autre moteur sont à reconstruire.	-	translate	Settings/EngineHostCard.swift:503
 Localizable	Moteur intégré utilisé	Moteur intégré utilisé	-	translate	System/DecisionJournalLogic.swift:72
 Localizable	Moteur non examiné	Moteur non examiné	-	translate	Engine/HostCapabilities.swift:86
-Localizable	Moteur plus ancien que celui de l'app : réexporte pour le mettre à jour	Moteur plus ancien que celui de l'app : réexporte pour le mettre à jour	-	translate	Library/ExportedAppsSection.swift:88
+Localizable	Moteur plus ancien que celui de l'app : réexporte pour le mettre à jour	Moteur plus ancien que celui de l'app : réexporte pour le mettre à jour	-	translate	Library/ExportedAppsSection.swift:96
 Localizable	Moteur proposé	Moteur proposé	-	translate	Settings/EnginePublishers.swift:35
 Localizable	Moteur retiré	Moteur retiré	-	translate	System/DecisionJournalLogic.swift:62
 Localizable	Moteur réassemblé : « %@ » utilise le moteur actif.	Moteur réassemblé : « %@ » utilise le moteur actif.	%@	translate	Library/GameSheet.swift:161
@@ -1241,7 +1249,7 @@ Localizable	Mémoire insuffisante sur cet %@	Mémoire insuffisante sur cet %@	%@
 Localizable	Mémoire juste sur cet %@	Mémoire juste sur cet %@	%@	translate	Engine/MemoryFitLogic.swift:80
 Localizable	Mémoire étendue	Mémoire étendue	-	translate	Settings/SettingsHome.swift:156
 Localizable	Mémoire −	Mémoire −	-	translate	Library/GameSheet.swift:470
-Localizable	NAS	NAS	-	translate	Library/ExportSheet.swift:633; Library/ExportSheet.swift:654
+Localizable	NAS	NAS	-	translate	Library/ExportSheet.swift:672; Library/ExportSheet.swift:693
 Localizable	NAS (SFTP)	NAS (SFTP)	-	translate	Settings/SFTPSetup.swift:75; Settings/SettingsHome.swift:481; Settings/SettingsHome.swift:995
 Localizable	NAS / Cloud	NAS / Cloud	-	translate	Build/BuildView.swift:481
 Localizable	Navigation	Navigation	-	translate	App/AppShortcuts.swift:40
@@ -1283,7 +1291,7 @@ Localizable	Optimiser le stockage	Optimiser le stockage	-	translate	App/SiriShor
 Localizable	Optimiser le stockage ?	Optimiser le stockage ?	-	translate	Settings/SettingsView.swift:363
 Localizable	Optimiser le stockage iBuilderNX	Optimiser le stockage iBuilderNX	-	translate	App/SiriShortcuts.swift:9
 Localizable	Options avancées du build	Options avancées du build	-	translate	Settings/SettingsHome.swift:329
-Localizable	Options du paquet	Options du paquet	-	translate	Library/ExportSheet.swift:382
+Localizable	Options du paquet	Options du paquet	-	translate	Library/ExportSheet.swift:383
 Localizable	Options expérimentales de compilation : peuvent allonger le build ou provoquer des erreurs graphiques.	Options expérimentales de compilation : peuvent allonger le build ou provoquer des erreurs graphiques.	-	translate	Settings/SettingsHome.swift:374
 Localizable	Options expérimentales ou à gain non mesuré : peuvent provoquer des artefacts, ralentir le jeu ou augmenter la chauffe.	Options expérimentales ou à gain non mesuré : peuvent provoquer des artefacts, ralentir le jeu ou augmenter la chauffe.	-	translate	Library/GameSettingsCard.swift:1043
 Localizable	Oublier la clé	Oublier la clé	-	translate	Settings/SettingsHome.swift:1055
@@ -1302,26 +1310,28 @@ Localizable	Ouvrir le dossier Games (aucune copie)	Ouvrir le dossier Games (aucu
 Localizable	Ouvrir le dossier dans Fichiers	Ouvrir le dossier dans Fichiers	-	translate	Build/PlayerView.swift:440
 Localizable	Ouvrir le log de build	Ouvrir le log de build	-	translate	Build/BuildScreen.swift:437
 Localizable	Ouvrir les réglages iOS	Ouvrir les réglages iOS	-	translate	Settings/SettingsView.swift:308
+Localizable	Où les trouver	Où les trouver	-	translate	Player/PlayerHome.swift:638
 Localizable	PRÊT	PRÊT	-	translate	Build/BuildScreen.swift:238
 Localizable	PRÊT À CONTINUER	PRÊT À CONTINUER	-	translate	Build/BuildScreen.swift:234
 Localizable	Pack de profils	Pack de profils	-	translate	Settings/ProfilePacksCard.swift:257
 Localizable	Pack de shaders %@	Pack de shaders %@	%@	translate	System/ShaderPackSync.swift:326
 Localizable	Pack de shaders importé : %@ (installé au prochain build)	Pack de shaders importé : %@ (installé au prochain build)	%@	translate	System/IncomingFileRouter.swift:105
-Localizable	Pack de shaders requis	Pack de shaders requis	-	translate	Player/PlayerShaderPack.swift:165
+Localizable	Pack de shaders non créé : %@ Partage-le depuis la fiche du jeu.	Pack de shaders non créé : %@ Partage-le depuis la fiche du jeu.	%@	translate	System/IPAExport.swift:224
+Localizable	Pack de shaders requis	Pack de shaders requis	-	translate	Player/PlayerShaderPack.swift:178
 Localizable	Pack installé : %lld profils. Le prochain build d'un de ces jeux le lit.	Pack installé : %lld profils. Le prochain build d'un de ces jeux le lit.	%lld	translate	Settings/ProfilePacksCard.swift:240
 Localizable	Pack installé : 1 profil. Le prochain build d'un de ces jeux le lit.	Pack installé : 1 profil. Le prochain build d'un de ces jeux le lit.	-	translate	Settings/ProfilePacksCard.swift:240
-Localizable	Pack prêt à être installé	Pack prêt à être installé	-	translate	Player/PlayerShaderPack.swift:142
+Localizable	Pack prêt à être installé	Pack prêt à être installé	-	translate	Player/PlayerShaderPack.swift:155
 Localizable	Pack refusé	Pack refusé	-	translate	Settings/ProfilePacksCard.swift:297
 Localizable	Packs de profils	Packs de profils	-	translate	Settings/ProfilePacksCard.swift:27
 Localizable	Par défaut (%@)	Par défaut (%@)	%@	translate	Library/GameSettingsCard.swift:405
 Localizable	Par défaut, iOS/moteur verrouille à 30 FPS dès que l'%@ chauffe (état sérieux). « Coupé » lève ce bridage pour garder 40/60 FPS si tu joues avec un ventilateur MagSafe.	Par défaut, iOS/moteur verrouille à 30 FPS dès que l'%@ chauffe (état sérieux). « Coupé » lève ce bridage pour garder 40/60 FPS si tu joues avec un ventilateur MagSafe.	%@	translate	Library/GameSettingsCard.swift:1029
 Localizable	Part de shaders AIR compilés nativement	Part de shaders AIR compilés nativement	-	translate	Library/AirStatusCard.swift:62
 Localizable	Part des pipelines compilés avant la première image (écran de progression). « 5 % » ou « 8 % » évite le figeage écran noir sur les vidéos d'intro des gros jeux comme Ocarina of Time.	Part des pipelines compilés avant la première image (écran de progression). « 5 % » ou « 8 % » évite le figeage écran noir sur les vidéos d'intro des gros jeux comme Ocarina of Time.	-	translate	Library/GameSettingsCard.swift:1009
-Localizable	Partager	Partager	-	translate	Engine/LogPane.swift:74; Library/ExportedAppsSection.swift:97; Library/GameSheet.swift:995
+Localizable	Partager	Partager	-	translate	Engine/LogPane.swift:74; Library/ExportedAppsSection.swift:105; Library/GameSheet.swift:995
 Localizable	Partager la sauvegarde	Partager la sauvegarde	-	translate	Player/PlayerSheets.swift:34
 Localizable	Partager le log	Partager le log	-	translate	System/DrawNothing.swift:82
 Localizable	Partager le pack de shaders	Partager le pack de shaders	-	translate	Library/GameSheet.swift:661
-Localizable	Partager les logs	Partager les logs	-	translate	Player/PlayerHome.swift:196; Player/PlayerSheets.swift:159; Settings/SettingsHome.swift:596
+Localizable	Partager les logs	Partager les logs	-	translate	Player/PlayerHome.swift:200; Player/PlayerSheets.swift:168; Settings/SettingsHome.swift:596
 Localizable	Partie mesurée : %lld min, %@ i/s en moyenne, chaleur maximale « %@ », mémoire max %lld Mo.	Partie mesurée : %lld min, %@ i/s en moyenne, chaleur maximale « %@ », mémoire max %lld Mo.	%lld %@ %@ %lld	translate	System/CompatCardLogic.swift:32
 Localizable	Pas ajouté : %@	Pas ajouté : %@	%@	translate	Engine/Sources.swift:1066
 Localizable	Pas assez d'espace libre pour mettre la mémoire du jeu en fichiers (il faut 2 Go) : %@ avec le moteur pour %@ libres, il risque d'être fermé par iOS. Libère de l'espace.	Pas assez d'espace libre pour mettre la mémoire du jeu en fichiers (il faut 2 Go) : %@ avec le moteur pour %@ libres, il risque d'être fermé par iOS. Libère de l'espace.	%@ %@	translate	Engine/MemoryFitLogic.swift:103
@@ -1331,7 +1341,7 @@ Localizable	Pas construit	Pas construit	-	translate	Library/LibraryView.swift:43
 Localizable	Pas de comparaison : le jeu a été reconstruit entre les deux parties (mise à jour ou autre moteur).	Pas de comparaison : le jeu a été reconstruit entre les deux parties (mise à jour ou autre moteur).	-	translate	Library/GameSettingsCard.swift:870
 Localizable	Pas de comparaison : les mods ont changé entre les deux parties.	Pas de comparaison : les mods ont changé entre les deux parties.	-	translate	Library/GameSettingsCard.swift:872
 Localizable	Pas de copie : ce jeu n'a pas encore de sauvegarde.	Pas de copie : ce jeu n'a pas encore de sauvegarde.	-	translate	Library/GameSheet.swift:1125; Library/SaveTimeline.swift:440
-Localizable	Pas de profil : ce jeu n'a pas encore de sauvegarde.	Pas de profil : ce jeu n'a pas encore de sauvegarde.	-	translate	System/Storage.swift:564
+Localizable	Pas de profil : ce jeu n'a pas encore de sauvegarde.	Pas de profil : ce jeu n'a pas encore de sauvegarde.	-	translate	System/Storage.swift:569
 Localizable	Pas encore de sauvegarde pour ce jeu.	Pas encore de sauvegarde pour ce jeu.	-	translate	System/LiveSaveCopy.swift:47
 Localizable	Pas encore lu	Pas encore lu	-	translate	Settings/SettingsHome.swift:1067
 Localizable	Pas encore pris en charge	Pas encore pris en charge	-	translate	Build/BuildScreen.swift:252
@@ -1357,8 +1367,8 @@ Localizable	Photothèque…	Photothèque…	-	translate	Library/GameGuideViews.s
 Localizable	Phrase du .p12	Phrase du .p12	-	translate	Settings/SettingsView.swift:277
 Localizable	Phrase secrète de la clé (si elle en a une)	Phrase secrète de la clé (si elle en a une)	-	translate	Settings/SFTPSetup.swift:145
 Localizable	Pipelines Metal 4 (expérimental)	Pipelines Metal 4 (expérimental)	-	translate	Library/GameSettingsCard.swift:1084; System/FlagDoctor.swift:148
-Localizable	Place %@ dans les Documents de l'app exportée.	Place %@ dans les Documents de l'app exportée.	%@	translate	Library/ExportSheet.swift:422
-Localizable	Place insuffisante : le pack fait %@ et il en faut le double le temps de l'installer (Réglages › Stockage).	Place insuffisante : le pack fait %@ et il en faut le double le temps de l'installer (Réglages › Stockage).	%@	translate	Player/PlayerShaderPack.swift:53
+Localizable	Place %@ dans les Documents de l'app exportée.	Place %@ dans les Documents de l'app exportée.	%@	translate	Library/ExportSheet.swift:423
+Localizable	Place insuffisante : le pack fait %@ et il en faut le double le temps de l'installer (Réglages › Stockage).	Place insuffisante : le pack fait %@ et il en faut le double le temps de l'installer (Réglages › Stockage).	%@	translate	Player/PlayerShaderPack.swift:58
 Localizable	Plafond	Plafond	-	translate	Library/ShaderPrepViews.swift:321; Library/ShaderPrepViews.swift:322
 Localizable	Plafond : le cache de Metal d'une app fait environ 1 Go et chaque bibliothèque y pèse à peu près le poids de sa source (environ 5 500 bibliothèques d'Ocarina) ; il oublie d'abord les plus anciennes, et le jeu en compile aussi pendant la partie : 700 Mo laisse de la place à celles-là. La préparation garde les bibliothèques les plus utiles qui tiennent sous le plafond et les compile en dernier : le noyau de calcul du jeu, ce que tu as joué, ce que les tests ont vu en premier, puis la liste du jeu et le reste. Les shaders énormes que le jeu ne demande jamais sont laissés de côté. Avant chaque partie, l'app vérifie en quelques secondes que le début du jeu est encore dans le cache.	Plafond : le cache de Metal d'une app fait environ 1 Go et chaque bibliothèque y pèse à peu près le poids de sa source (environ 5 500 bibliothèques d'Ocarina) ; il oublie d'abord les plus anciennes, et le jeu en compile aussi pendant la partie : 700 Mo laisse de la place à celles-là. La préparation garde les bibliothèques les plus utiles qui tiennent sous le plafond et les compile en dernier : le noyau de calcul du jeu, ce que tu as joué, ce que les tests ont vu en premier, puis la liste du jeu et le reste. Les shaders énormes que le jeu ne demande jamais sont laissés de côté. Avant chaque partie, l'app vérifie en quelques secondes que le début du jeu est encore dans le cache.	-	translate	Library/ShaderPrepViews.swift:332
 Localizable	Plafond d'anisotropie (expérimental)	Plafond d'anisotropie (expérimental)	-	translate	Library/GameSettingsCard.swift:1107
@@ -1405,12 +1415,12 @@ Localizable	Profil d'un jeu inconnu depuis GitHub	Profil d'un jeu inconnu depuis
 Localizable	Profil décalé : le sélecteur copie au lieu d'ouvrir sur place	Profil décalé : le sélecteur copie au lieu d'ouvrir sur place	-	translate	Settings/SettingsHome.swift:65
 Localizable	Profil en ligne à jour	Profil en ligne à jour	-	translate	Library/GameSheet.swift:410
 Localizable	Profil enregistré pour le prochain lancement.	Profil enregistré pour le prochain lancement.	-	translate	Build/PlayerView.swift:1227
-Localizable	Profil introuvable : %@	Profil introuvable : %@	%@	translate	System/Storage.swift:582
+Localizable	Profil introuvable : %@	Profil introuvable : %@	%@	translate	System/Storage.swift:587
 Localizable	Profil provisoire	Profil provisoire	-	translate	Build/BuildView.swift:660
 Localizable	Profil rapide	Profil rapide	-	translate	Library/GameSettingsCard.swift:509; Library/LibraryView.swift:553
 Localizable	Profil « %@ » appliqué.	Profil « %@ » appliqué.	%@	translate	Build/PlayerView.swift:1058; Library/LibraryView.swift:548
-Localizable	Profil « %@ » chargé.	Profil « %@ » chargé.	%@	translate	System/Storage.swift:594
-Localizable	Profil « %@ » enregistré.	Profil « %@ » enregistré.	%@	translate	System/Storage.swift:574
+Localizable	Profil « %@ » chargé.	Profil « %@ » chargé.	%@	translate	System/Storage.swift:599
+Localizable	Profil « %@ » enregistré.	Profil « %@ » enregistré.	%@	translate	System/Storage.swift:579
 Localizable	Profil Éco 8 Go appliqué.	Profil Éco 8 Go appliqué.	-	translate	Library/LibraryView.swift:536
 Localizable	Profils	Profils	-	translate	Library/SaveTimeline.swift:212
 Localizable	Profils Turbo/CoolBoost, FrameGen, Metal 4, format large	Profils Turbo/CoolBoost, FrameGen, Metal 4, format large	-	translate	Library/GameSettingsCard.swift:776
@@ -1430,9 +1440,9 @@ Localizable	Préparation de la frise…	Préparation de la frise…	-	translate	
 Localizable	Préparation des shaders	Préparation des shaders	-	translate	Library/ShaderPrepViews.swift:23; Library/ShaderPrepViews.swift:412; Library/ShaderPrepViews.swift:455
 Localizable	Préparation des shaders de %@	Préparation des shaders de %@	%@	translate	Engine/ShaderPrep.swift:231
 Localizable	Préparation des shaders de « %@ » mise en file : suis-la dans la fiche du jeu.	Préparation des shaders de « %@ » mise en file : suis-la dans la fiche du jeu.	%@	translate	Library/Shelf.swift:632
-Localizable	Préparation des shaders en cours	Préparation des shaders en cours	-	translate	Player/PlayerHome.swift:327
+Localizable	Préparation des shaders en cours	Préparation des shaders en cours	-	translate	Player/PlayerHome.swift:335
 Localizable	Préparation des shaders planifiée pendant la charge (iOS décide du moment).	Préparation des shaders planifiée pendant la charge (iOS décide du moment).	-	translate	App/SiriShortcuts.swift:37
-Localizable	Préparation des shaders requise	Préparation des shaders requise	-	translate	Player/PlayerShaderPack.swift:160
+Localizable	Préparation des shaders requise	Préparation des shaders requise	-	translate	Player/PlayerShaderPack.swift:173
 Localizable	Préparation du jeu  %lld:%@	Préparation du jeu  %lld:%@	%lld %@	translate	App/BootOverlay.swift:148
 Localizable	Préparation du jeu…	Préparation du jeu…	-	translate	App/PreparingOverlay.swift:12
 Localizable	Préparation du jeu… (ses fichiers sont remis en place pour l'export)	Préparation du jeu… (ses fichiers sont remis en place pour l'export)	-	translate	Library/ExportSheet.swift:45
@@ -1442,7 +1452,7 @@ Localizable	Préparation pendant la partie	Préparation pendant la partie	-	tran
 Localizable	Préparation shaders	Préparation shaders	-	translate	Library/ShaderPrepViews.swift:21
 Localizable	Prépare en arrière-plan les shaders qui vont servir. « Vus » ne prépare que ceux de cet %@.	Prépare en arrière-plan les shaders qui vont servir. « Vus » ne prépare que ceux de cet %@.	%@	translate	Library/GameSettingsCard.swift:1005
 Localizable	Prépare les shaders prioritaires sur le GPU pendant que le CPU traduit le reste. Gain non mesuré.	Prépare les shaders prioritaires sur le GPU pendant que le CPU traduit le reste. Gain non mesuré.	-	translate	Settings/SettingsHome.swift:394
-Localizable	Préparer	Préparer	-	translate	Library/GameSheet.swift:1538; Player/PlayerHome.swift:349
+Localizable	Préparer	Préparer	-	translate	Library/GameSheet.swift:1538; Player/PlayerHome.swift:357
 Localizable	Préparer d'abord	Préparer d'abord	-	translate	App/RootView.swift:192
 Localizable	Préparer les shaders	Préparer les shaders	-	translate	App/SiriShortcuts.swift:73; Library/ShaderPrepViews.swift:146; Library/ShaderPrepViews.swift:388
 Localizable	Préparer les shaders .metal après le build	Préparer les shaders .metal après le build	-	translate	Settings/SettingsHome.swift:298
@@ -1497,8 +1507,8 @@ Localizable	Remontrer les jeux masqués ?	Remontrer les jeux masqués ?	-	transl
 Localizable	Remplace l'upscaler neuronal du jeu (NDSR) par MetalFX spatial (DM_UPSCALER=metalfx).	Remplace l'upscaler neuronal du jeu (NDSR) par MetalFX spatial (DM_UPSCALER=metalfx).	-	translate	Engine/Engine.swift:226
 Localizable	Remplacement de la sauvegarde impossible : l'ancienne est intacte.	Remplacement de la sauvegarde impossible : l'ancienne est intacte.	-	translate	System/JKSV.swift:120
 Localizable	Remplacement de la sauvegarde impossible : restaure le snapshot avant-import du %@.	Remplacement de la sauvegarde impossible : restaure le snapshot avant-import du %@.	%@	translate	System/JKSV.swift:125
-Localizable	Remplacement de la sauvegarde impossible : restaure le snapshot avant-restauration du %@.	Remplacement de la sauvegarde impossible : restaure le snapshot avant-restauration du %@.	%@	translate	System/Storage.swift:521
-Localizable	Remplacement de save impossible.	Remplacement de save impossible.	-	translate	System/Storage.swift:517
+Localizable	Remplacement de la sauvegarde impossible : restaure le snapshot avant-restauration du %@.	Remplacement de la sauvegarde impossible : restaure le snapshot avant-restauration du %@.	%@	translate	System/Storage.swift:526
+Localizable	Remplacement de save impossible.	Remplacement de save impossible.	-	translate	System/Storage.swift:522
 Localizable	Remplacer	Remplacer	-	translate	Library/GameSheet.swift:212
 Localizable	Remplacer l'upscaler neural	Remplacer l'upscaler neural	-	translate	Engine/Engine.swift:210
 Localizable	Remplacer la sauvegarde de cet appareil ?	Remplacer la sauvegarde de cet appareil ?	-	translate	Library/GameSheet.swift:211
@@ -1554,11 +1564,14 @@ Localizable	Rien à optimiser : aucun dossier de travail abandonné, aucun reste
 Localizable	Rien à optimiser pour le moment.	Rien à optimiser pour le moment.	-	translate	Settings/SettingsView.swift:827
 Localizable	Rien à reconstruire : les patchs actifs sont à jour.	Rien à reconstruire : les patchs actifs sont à jour.	-	translate	Library/ModsSheet.swift:148
 Localizable	Rien, FPS seul ou HUD complet	Rien, FPS seul ou HUD complet	-	translate	Build/PlayerView.swift:783
-Localizable	RomFS.img exclu : importe-le dans l'app exportée avant de jouer.	RomFS.img exclu : importe-le dans l'app exportée avant de jouer.	-	translate	Library/ExportSheet.swift:448
-Localizable	RomFS.img inclus dans l'IPA.	RomFS.img inclus dans l'IPA.	-	translate	Library/ExportSheet.swift:449
-Localizable	RomFS.img requis	RomFS.img requis	-	translate	Player/PlayerHome.swift:598
-Localizable	RomFS.img à importer	RomFS.img à importer	-	translate	Player/PlayerSheets.swift:147
-Localizable	Ré-exporter	Ré-exporter	-	translate	Library/ExportSheet.swift:671
+Localizable	RomFS.img complet écrit dans Exports/%@/ : importe-le dans l'app exportée, sans le jeu ni prod.keys.	RomFS.img complet écrit dans Exports/%@/ : importe-le dans l'app exportée, sans le jeu ni prod.keys.	%@	translate	Library/ExportSheet.swift:518
+Localizable	RomFS.img exclu de l'IPA et placé dans Exports/%@/ : importe-le dans l'app exportée avant de jouer.	RomFS.img exclu de l'IPA et placé dans Exports/%@/ : importe-le dans l'app exportée avant de jouer.	%@	translate	Library/ExportSheet.swift:520
+Localizable	RomFS.img importé	RomFS.img importé	-	translate	Player/PlayerSheets.swift:150
+Localizable	RomFS.img inclus dans l'IPA.	RomFS.img inclus dans l'IPA.	-	translate	Library/ExportSheet.swift:524
+Localizable	RomFS.img n'a pas pu être placé dans le dossier d'export : utilise « Enregistrer RomFS.img ».	RomFS.img n'a pas pu être placé dans le dossier d'export : utilise « Enregistrer RomFS.img ».	-	translate	System/IPAExport.swift:208
+Localizable	RomFS.img requis	RomFS.img requis	-	translate	Player/PlayerHome.swift:671
+Localizable	RomFS.img à importer	RomFS.img à importer	-	translate	Player/PlayerSheets.swift:150
+Localizable	Ré-exporter	Ré-exporter	-	translate	Library/ExportSheet.swift:710
 Localizable	Réassemblage : %@ (%lld/%lld)	Réassemblage : %@ (%lld/%lld)	%@ %lld %lld	translate	Settings/EngineHostCard.swift:272
 Localizable	Réassemblage annulé : %lld réussi(s), %lld en échec.	Réassemblage annulé : %lld réussi(s), %lld en échec.	%lld %lld	translate	Settings/EngineHostCard.swift:638
 Localizable	Réassemblage impossible : %@	Réassemblage impossible : %@	%@	translate	Library/GameSheet.swift:161
@@ -1575,12 +1588,12 @@ Localizable	Réduit le budget GPU natif des jeux Switch 2 (80 % ou Éco) : moins
 Localizable	Réduit le délai entre tes boutons et l'image	Réduit le délai entre tes boutons et l'image	-	translate	Build/PlayerView.swift:838
 Localizable	Réduit les buffers d'upload (8/16 Mo), libère les cibles inutilisées au bout d'1 s et limite à 2 allocators. Très recommandé si tu actives Metal 4 ou si un gros jeu ferme par manque de RAM.	Réduit les buffers d'upload (8/16 Mo), libère les cibles inutilisées au bout d'1 s et limite à 2 allocators. Très recommandé si tu actives Metal 4 ou si un gros jeu ferme par manque de RAM.	-	translate	Library/GameSettingsCard.swift:1017
 Localizable	Réessayer	Réessayer	-	translate	App/RootView.swift:797; Build/BuildView.swift:447
-Localizable	Réexporter	Réexporter	-	translate	Library/ExportedAppsSection.swift:104
-Localizable	Réexporter : ce jeu n'est plus dans la bibliothèque.	Réexporter : ce jeu n'est plus dans la bibliothèque.	-	translate	Library/ExportedAppsSection.swift:121
-Localizable	Réexporter : cet IPA n'a pas été écrit par cette app.	Réexporter : cet IPA n'a pas été écrit par cette app.	-	translate	Library/ExportedAppsSection.swift:119
-Localizable	Réexporter : une construction est en cours.	Réexporter : une construction est en cours.	-	translate	Library/ExportedAppsSection.swift:120
-Localizable	Réexporter : « %@ » n'est pas construit.	Réexporter : « %@ » n'est pas construit.	%@	translate	Library/ExportedAppsSection.swift:122
-Localizable	Réexporter demande un jeu construit. Si les fichiers d'un autre jeu sont en place, ceux de ce jeu sont remis en place d'abord (quelques secondes, sans recopier le jeu).	Réexporter demande un jeu construit. Si les fichiers d'un autre jeu sont en place, ceux de ce jeu sont remis en place d'abord (quelques secondes, sans recopier le jeu).	-	translate	Library/ExportedAppsSection.swift:60
+Localizable	Réexporter	Réexporter	-	translate	Library/ExportedAppsSection.swift:112
+Localizable	Réexporter : ce jeu n'est plus dans la bibliothèque.	Réexporter : ce jeu n'est plus dans la bibliothèque.	-	translate	Library/ExportedAppsSection.swift:129
+Localizable	Réexporter : cet IPA n'a pas été écrit par cette app.	Réexporter : cet IPA n'a pas été écrit par cette app.	-	translate	Library/ExportedAppsSection.swift:127
+Localizable	Réexporter : une construction est en cours.	Réexporter : une construction est en cours.	-	translate	Library/ExportedAppsSection.swift:128
+Localizable	Réexporter : « %@ » n'est pas construit.	Réexporter : « %@ » n'est pas construit.	%@	translate	Library/ExportedAppsSection.swift:130
+Localizable	Réexporter demande un jeu construit. Si les fichiers d'un autre jeu sont en place, ceux de ce jeu sont remis en place d'abord (quelques secondes, sans recopier le jeu).	Réexporter demande un jeu construit. Si les fichiers d'un autre jeu sont en place, ceux de ce jeu sont remis en place d'abord (quelques secondes, sans recopier le jeu).	-	translate	Library/ExportedAppsSection.swift:68
 Localizable	Réglage appliqué : ce jeu tourne désormais sans %@. Si ce plantage revient, ce correctif sera proposé tout de suite.	Réglage appliqué : ce jeu tourne désormais sans %@. Si ce plantage revient, ce correctif sera proposé tout de suite.	%@	translate	System/FlagDoctor.swift:467
 Localizable	Réglage non enregistré	Réglage non enregistré	-	translate	Library/ModsSheet.swift:297
 Localizable	Réglages	Réglages	-	translate	App/AppShortcuts.swift:43; App/RootView.swift:25; Library/ShaderPrepViews.swift:30
@@ -1602,28 +1615,28 @@ Localizable	Réécrit les boucles atomiques et active aussi la réduction des sh
 Localizable	Réécriture	Réécriture	-	translate	Build/BuildScreen.swift:97; Build/BuildScreen.swift:102; Build/BuildScreen.swift:103
 Localizable	Saisis le mot de passe : l'identification a changé.	Saisis le mot de passe : l'identification a changé.	-	translate	Settings/SFTPSetup.swift:391
 Localizable	Sans FrameGen, 3D à moitié taille, attente réduite, anti-chauffe (expérimental)	Sans FrameGen, 3D à moitié taille, attente réduite, anti-chauffe (expérimental)	-	translate	Library/GameSettingsCard.swift:475
-Localizable	Sans RomFS.img	Sans RomFS.img	-	translate	Library/ExportSheet.swift:436
+Localizable	Sans RomFS.img	Sans RomFS.img	-	translate	Library/ExportSheet.swift:437
 Localizable	Sans bloom	Sans bloom	-	translate	Engine/CustomProfiles.swift:205
 Localizable	Sans chauffe	Sans chauffe	-	translate	Build/PlayerView.swift:864
 Localizable	Sans drapeau, le jeu tourne sur le socle garanti. Ces bits sont écrits dans hyperflags.tsv, à côté du jeu.	Sans drapeau, le jeu tourne sur le socle garanti. Ces bits sont écrits dans hyperflags.tsv, à côté du jeu.	-	translate	Build/BuildToolsView.swift:222
 Localizable	Sans effets	Sans effets	-	translate	Settings/SettingsHome.swift:305
-Localizable	Sans les shaders	Sans les shaders	-	translate	Library/ExportSheet.swift:464
+Localizable	Sans les shaders	Sans les shaders	-	translate	Library/ExportSheet.swift:470
 Localizable	Sans ombres	Sans ombres	-	translate	Engine/CustomProfiles.swift:194
-Localizable	Sans sa bibliothèque de shaders (environ %@), ce jeu ne dessinerait rien : il ne démarre donc pas.	Sans sa bibliothèque de shaders (environ %@), ce jeu ne dessinerait rien : il ne démarre donc pas.	%@	translate	Player/PlayerShaderPack.swift:250
-Localizable	Sans sa bibliothèque de shaders (environ %@, %lld shaders), ce jeu ne dessinerait rien : il ne démarre donc pas.	Sans sa bibliothèque de shaders (environ %@, %lld shaders), ce jeu ne dessinerait rien : il ne démarre donc pas.	%@ %lld	translate	Player/PlayerShaderPack.swift:248
-Localizable	Sans sa bibliothèque de shaders, ce jeu ne dessinerait rien : il ne démarre donc pas.	Sans sa bibliothèque de shaders, ce jeu ne dessinerait rien : il ne démarre donc pas.	-	translate	Player/PlayerShaderPack.swift:252
+Localizable	Sans sa bibliothèque de shaders (environ %@), ce jeu ne dessinerait rien : il ne démarre donc pas.	Sans sa bibliothèque de shaders (environ %@), ce jeu ne dessinerait rien : il ne démarre donc pas.	%@	translate	Player/PlayerShaderPack.swift:263
+Localizable	Sans sa bibliothèque de shaders (environ %@, %lld shaders), ce jeu ne dessinerait rien : il ne démarre donc pas.	Sans sa bibliothèque de shaders (environ %@, %lld shaders), ce jeu ne dessinerait rien : il ne démarre donc pas.	%@ %lld	translate	Player/PlayerShaderPack.swift:261
+Localizable	Sans sa bibliothèque de shaders, ce jeu ne dessinerait rien : il ne démarre donc pas.	Sans sa bibliothèque de shaders, ce jeu ne dessinerait rien : il ne démarre donc pas.	-	translate	Player/PlayerShaderPack.swift:265
 Localizable	Saute le niveau mip 0 des grandes textures pour économiser la RAM GPU (DM_NVN_TEX_MIP_SKIP=1).	Saute le niveau mip 0 des grandes textures pour économiser la RAM GPU (DM_NVN_TEX_MIP_SKIP=1).	-	translate	Engine/Engine.swift:225
 Localizable	Saute les plus grandes versions des textures (un à trois niveaux) : moins de mémoire, moins de netteté.	Saute les plus grandes versions des textures (un à trois niveaux) : moins de mémoire, moins de netteté.	-	translate	Library/GameSettingsCard.swift:978
-Localizable	Sauvegarde : %@	Sauvegarde : %@	%@	translate	Player/PlayerHome.swift:409
+Localizable	Sauvegarde : %@	Sauvegarde : %@	%@	translate	Player/PlayerHome.swift:417
 Localizable	Sauvegarde JKSV illisible (dossier « save » impossible à déplier). Rien n'a été remplacé.	Sauvegarde JKSV illisible (dossier « save » impossible à déplier). Rien n'a été remplacé.	-	translate	System/JKSV.swift:101
 Localizable	Sauvegarde JKSV importée dans %@ (%@) · l'ancienne est gardée (snapshot avant-import du %@).	Sauvegarde JKSV importée dans %@ (%@) · l'ancienne est gardée (snapshot avant-import du %@).	%@ %@ %@	translate	System/JKSV.swift:129
 Localizable	Sauvegarde JKSV importée dans %@ (%@).	Sauvegarde JKSV importée dans %@ (%@).	%@ %@	translate	System/JKSV.swift:130
 Localizable	Sauvegarde auto des parties	Sauvegarde auto des parties	-	translate	Settings/SettingsHome.swift:503
 Localizable	Sauvegarde exportée : %@	Sauvegarde exportée : %@	%@	translate	Settings/SettingsView.swift:660
 Localizable	Sauvegarde la configuration actuelle de ce jeu dans un profil réutilisable.	Sauvegarde la configuration actuelle de ce jeu dans un profil réutilisable.	-	translate	Library/GameSettingsCard.swift:580
-Localizable	Sauvegarde restaurée depuis le %@	Sauvegarde restaurée depuis le %@	%@	translate	System/Storage.swift:528
-Localizable	Sauvegarde restaurée depuis le %@ · état précédent conservé (%@)	Sauvegarde restaurée depuis le %@ · état précédent conservé (%@)	%@ %@	translate	System/Storage.swift:527
-Localizable	Sauvegarde vide : le jeu repart de zéro. Enregistre-la comme profil quand tu veux.	Sauvegarde vide : le jeu repart de zéro. Enregistre-la comme profil quand tu veux.	-	translate	System/Storage.swift:618
+Localizable	Sauvegarde restaurée depuis le %@	Sauvegarde restaurée depuis le %@	%@	translate	System/Storage.swift:533
+Localizable	Sauvegarde restaurée depuis le %@ · état précédent conservé (%@)	Sauvegarde restaurée depuis le %@ · état précédent conservé (%@)	%@ %@	translate	System/Storage.swift:532
+Localizable	Sauvegarde vide : le jeu repart de zéro. Enregistre-la comme profil quand tu veux.	Sauvegarde vide : le jeu repart de zéro. Enregistre-la comme profil quand tu veux.	-	translate	System/Storage.swift:623
 Localizable	Sauvegardes	Sauvegardes	-	translate	Library/GameSheet.swift:832; Library/GameSheet.swift:1009; Library/GameSheet.swift:1014
 Localizable	Sauvegardes NAS	Sauvegardes NAS	-	translate	Library/GameSheet.swift:1624
 Localizable	Scanner	Scanner	-	translate	Build/PlayerView.swift:454
@@ -1638,17 +1651,17 @@ Localizable	Shaders	Shaders	-	translate	Build/BuildScreen.swift:97; Build/BuildS
 Localizable	Shaders & Mémoire	Shaders & Mémoire	-	translate	Library/GameSettingsCard.swift:1000
 Localizable	Shaders construits avant le premier lancement	Shaders construits avant le premier lancement	-	translate	Settings/SettingsHome.swift:303
 Localizable	Shaders hybrides Metal 4 (_bp)	Shaders hybrides Metal 4 (_bp)	-	translate	Settings/SettingsHome.swift:354
-Localizable	Shaders inclus (%@) : le jeu se lance immédiatement.	Shaders inclus (%@) : le jeu se lance immédiatement.	%@	translate	Library/ExportSheet.swift:477
+Localizable	Shaders inclus (%@) : le jeu se lance immédiatement.	Shaders inclus (%@) : le jeu se lance immédiatement.	%@	translate	Library/ExportSheet.swift:483
 Localizable	Shaders manquants	Shaders manquants	-	translate	Build/PlayerView.swift:882
 Localizable	Shaders manquants en partie	Shaders manquants en partie	-	translate	Library/GameSettingsCard.swift:1002
 Localizable	Shaders natifs (AIR)	Shaders natifs (AIR)	-	translate	Library/AirStatusCard.swift:15
 Localizable	Shaders plus petits et plus rapides, mais un jeu construit avec peut avoir des erreurs graphiques. S'applique au prochain build ; coupe-le et reconstruis si un jeu est abîmé.	Shaders plus petits et plus rapides, mais un jeu construit avec peut avoir des erreurs graphiques. S'applique au prochain build ; coupe-le et reconstruis si un jeu est abîmé.	-	translate	Settings/SettingsHome.swift:392
 Localizable	Shaders préparés	Shaders préparés	-	translate	Library/ShaderPrepViews.swift:137
-Localizable	Shaders prêts	Shaders prêts	-	translate	Engine/ShaderPrep.swift:770; Library/GameSheet.swift:1522; Player/PlayerHome.swift:282
-Localizable	Shaders requis	Shaders requis	-	translate	Player/PlayerHome.swift:282
+Localizable	Shaders prêts	Shaders prêts	-	translate	Engine/ShaderPrep.swift:770; Library/GameSheet.swift:1522; Player/PlayerHome.swift:290
+Localizable	Shaders requis	Shaders requis	-	translate	Player/PlayerHome.swift:290
 Localizable	Shaders · %lld %%	Shaders · %lld %%	%lld	translate	App/RootView.swift:532
 Localizable	Shaders à la volée	Shaders à la volée	-	translate	Engine/HostCapabilities.swift:59
-Localizable	Shaders à préparer	Shaders à préparer	-	translate	Player/PlayerHome.swift:327
+Localizable	Shaders à préparer	Shaders à préparer	-	translate	Player/PlayerHome.swift:335
 Localizable	Si le compilateur AIR n'a pas pu tout couvrir, prépare automatiquement le reliquat .metal en arrière-plan dès la fin du build.	Si le compilateur AIR n'a pas pu tout couvrir, prépare automatiquement le reliquat .metal en arrière-plan dès la fin du build.	-	translate	Settings/SettingsHome.swift:298
 Localizable	Si ton certificat ou compte Apple (compte gratuit, SideStore, AltStore) n'est pas compatible avec ces entitlements, l'installation ou le lancement de l'IPA échouera. Désactive-les en cas de refus.	Si ton certificat ou compte Apple (compte gratuit, SideStore, AltStore) n'est pas compatible avec ces entitlements, l'installation ou le lancement de l'IPA échouera. Désactive-les en cas de refus.	-	translate	Library/ExportSheet.swift:324
 Localizable	SideStore	SideStore	-	translate	Settings/SettingsHome.swift:877
@@ -1663,9 +1676,9 @@ Localizable	Signé par un éditeur de confiance	Signé par un éditeur de confia
 Localizable	Smart mip-drop (8 Go)	Smart mip-drop (8 Go)	-	translate	Engine/Engine.swift:209
 Localizable	Snapshot créé : %@ · %@ · %@	Snapshot créé : %@ · %@ · %@	%@ %@ %@	translate	Settings/SettingsView.swift:650
 Localizable	Snapshot exporté : %@	Snapshot exporté : %@	%@	translate	Settings/SettingsView.swift:673
-Localizable	Snapshot illisible : %@	Snapshot illisible : %@	%@	translate	System/Storage.swift:495
-Localizable	Snapshot illisible ou abîmé : rien n'a été exporté.	Snapshot illisible ou abîmé : rien n'a été exporté.	-	translate	Settings/SettingsView.swift:694; System/Storage.swift:808
-Localizable	Snapshot illisible ou abîmé : rien n'a été remplacé.	Snapshot illisible ou abîmé : rien n'a été remplacé.	-	translate	System/Storage.swift:515
+Localizable	Snapshot illisible : %@	Snapshot illisible : %@	%@	translate	System/Storage.swift:500
+Localizable	Snapshot illisible ou abîmé : rien n'a été exporté.	Snapshot illisible ou abîmé : rien n'a été exporté.	-	translate	Settings/SettingsView.swift:694; System/Storage.swift:813
+Localizable	Snapshot illisible ou abîmé : rien n'a été remplacé.	Snapshot illisible ou abîmé : rien n'a été remplacé.	-	translate	System/Storage.swift:520
 Localizable	Snapshot impossible : le dossier save est absent.	Snapshot impossible : le dossier save est absent.	-	translate	Settings/SettingsView.swift:652
 Localizable	Snapshot maintenant	Snapshot maintenant	-	translate	Settings/SettingsView.swift:570
 Localizable	Snapshot supprimé : %@	Snapshot supprimé : %@	%@	translate	Settings/SettingsView.swift:684
@@ -1686,7 +1699,7 @@ Localizable	Suppression impossible : %@	Suppression impossible : %@	%@	translate
 Localizable	Suppression impossible : voir le log.	Suppression impossible : voir le log.	-	translate	Settings/MemorylessCard.swift:144
 Localizable	Supprime %@ (le jeu extrait est celui d'un autre build : il reste) ; le fichier du jeu reste.	Supprime %@ (le jeu extrait est celui d'un autre build : il reste) ; le fichier du jeu reste.	%@	translate	System/PartialBuild.swift:98
 Localizable	Supprime %@ ; le fichier du jeu reste.	Supprime %@ ; le fichier du jeu reste.	%@	translate	System/PartialBuild.swift:97
-Localizable	Supprimer	Supprimer	-	translate	Library/ExportedAppsSection.swift:107; Library/GameSettingsCard.swift:609; Library/ModsSheet.swift:76
+Localizable	Supprimer	Supprimer	-	translate	Library/ExportedAppsSection.swift:115; Library/GameSettingsCard.swift:609; Library/ModsSheet.swift:76
 Localizable	Supprimer %@	Supprimer %@	%@	translate	Settings/ObsidianStorageView.swift:219
 Localizable	Supprimer %@ ?	Supprimer %@ ?	%@	translate	App/RootView.swift:571; Library/ModsSheet.swift:75
 Localizable	Supprimer avec les sauvegardes	Supprimer avec les sauvegardes	-	translate	App/RootView.swift:573
@@ -1719,12 +1732,12 @@ Localizable	Ta manette est branchée. L'engrenage ouvre le menu du jeu.	Ta manet
 Localizable	Ta progression reste sur cet %@. Au lancement d'une partie, une copie se fait aussi toute seule si la sauvegarde a changé ; les 5 dernières copies auto sont gardées.	Ta progression reste sur cet %@. Au lancement d'une partie, une copie se fait aussi toute seule si la sauvegarde a changé ; les 5 dernières copies auto sont gardées.	%@	translate	Player/PlayerSheets.swift:27
 Localizable	Tables plus récentes	Tables plus récentes	-	translate	Settings/UpstreamProfilesCard.swift:78; Settings/UpstreamProfilesCard.swift:80
 Localizable	Tactile	Tactile	-	translate	Build/PlayerView.swift:913
-Localizable	Taille	Taille	-	translate	Engine/AppSettings.swift:62; Library/ExportSheet.swift:521
+Localizable	Taille	Taille	-	translate	Engine/AppSettings.swift:62; Library/ExportSheet.swift:568
 Localizable	Taille de la 3D	Taille de la 3D	-	translate	Library/GameSettingsCard.swift:971
 Localizable	Taille du jeu	Taille du jeu	-	translate	Library/GameSheet.swift:1072
 Localizable	Temps restant	Temps restant	-	translate	Build/BuildScreen.swift:318
 Localizable	Terminer	Terminer	-	translate	Library/SaveTimeline.swift:124
-Localizable	Terminé	Terminé	-	translate	Build/BuildScreen.swift:319; Library/ExportSheet.swift:515
+Localizable	Terminé	Terminé	-	translate	Build/BuildScreen.swift:319; Library/ExportSheet.swift:562
 Localizable	Tes propres jeux et clés uniquement. Rien n'est inclus ni envoyé, sauf les sources NAS/iCloud que tu actives.	Tes propres jeux et clés uniquement. Rien n'est inclus ni envoyé, sauf les sources NAS/iCloud que tu actives.	-	translate	Settings/SettingsHome.swift:74
 Localizable	Tes réglages d'origine sont en place tant que tu n'appliques rien.	Tes réglages d'origine sont en place tant que tu n'appliques rien.	-	translate	Library/FlagDoctorCard.swift:176
 Localizable	Tester le pont (dlopen)	Tester le pont (dlopen)	-	translate	Build/BuildToolsView.swift:287
@@ -1742,6 +1755,7 @@ Localizable	Touche deux copies à comparer.	Touche deux copies à comparer.	-	tr
 Localizable	Touche la couverture pour la fiche Perf et les réglages.	Touche la couverture pour la fiche Perf et les réglages.	-	translate	Pad/PadLibrary.swift:207
 Localizable	Touche pour importer ton prod.keys	Touche pour importer ton prod.keys	-	translate	Settings/SettingsHome.swift:145
 Localizable	Touche une catégorie pour afficher le détail par jeu.	Touche une catégorie pour afficher le détail par jeu.	-	translate	Settings/ObsidianStorageView.swift:304
+Localizable	Touche « Importer » ci-dessous et choisis le fichier dans ce dossier, ou déplace-le dans Fichiers › Sur mon %@ › cette app. Depuis un autre appareil : AirDrop puis « Enregistrer dans Fichiers ».	Touche « Importer » ci-dessous et choisis le fichier dans ce dossier, ou déplace-le dans Fichiers › Sur mon %@ › cette app. Depuis un autre appareil : AirDrop puis « Enregistrer dans Fichiers ».	%@	translate	Player/PlayerHome.swift:649
 Localizable	Tous	Tous	-	translate	Settings/CompatibleGamesView.swift:84; Settings/SettingsHome.swift:305
 Localizable	Tous les fichiers sont arrivés.	Tous les fichiers sont arrivés.	-	translate	Engine/BackgroundTransfer.swift:56
 Localizable	Tous les jeux	Tous les jeux	-	translate	Pad/PadLibrary.swift:105
@@ -1768,7 +1782,7 @@ Localizable	Tu as quitté le jeu ; la sortie s'est terminée proprement.	Tu as q
 Localizable	Tu fais déjà confiance à %lld autres éditeurs. Cette clé est DIFFÉRENTE : si tu attendais un moteur d'un éditeur déjà approuvé (la CI officielle, ta propre clé), ce pack n'en vient pas. N'accepte que si tu connais cette clé.	Tu fais déjà confiance à %lld autres éditeurs. Cette clé est DIFFÉRENTE : si tu attendais un moteur d'un éditeur déjà approuvé (la CI officielle, ta propre clé), ce pack n'en vient pas. N'accepte que si tu connais cette clé.	%lld	translate	Settings/EnginePublishers.swift:64
 Localizable	Tu fais déjà confiance à 1 autre éditeur. Cette clé est DIFFÉRENTE : si tu attendais un moteur d'un éditeur déjà approuvé (la CI officielle, ta propre clé), ce pack n'en vient pas. N'accepte que si tu connais cette clé.	Tu fais déjà confiance à 1 autre éditeur. Cette clé est DIFFÉRENTE : si tu attendais un moteur d'un éditeur déjà approuvé (la CI officielle, ta propre clé), ce pack n'en vient pas. N'accepte que si tu connais cette clé.	-	translate	Settings/EnginePublishers.swift:63
 Localizable	Tu peux ajouter des jeux, importer tes clés et régler l'app ; « Build » et « Jouer » sont désactivés.	Tu peux ajouter des jeux, importer tes clés et régler l'app ; « Build » et « Jouer » sont désactivés.	-	translate	App/DeviceCompat.swift:159
-Localizable	Tu peux aussi déposer ces fichiers directement dans Fichiers › Sur mon %@ › cette app.	Tu peux aussi déposer ces fichiers directement dans Fichiers › Sur mon %@ › cette app.	%@	translate	Player/PlayerHome.swift:579
+Localizable	Tu peux aussi déposer ces fichiers directement dans Fichiers › Sur mon %@ › cette app.	Tu peux aussi déposer ces fichiers directement dans Fichiers › Sur mon %@ › cette app.	%@	translate	Player/PlayerHome.swift:587
 Localizable	Turbo Apple Silicon (expérimental)	Turbo Apple Silicon (expérimental)	-	translate	Settings/SettingsHome.swift:381
 Localizable	Turbo Apple Silicon, traducteur optimisé	Turbo Apple Silicon, traducteur optimisé	-	translate	Settings/SettingsHome.swift:363
 Localizable	Turbo FPS	Turbo FPS	-	translate	Library/LibraryView.swift:541
@@ -1841,7 +1855,7 @@ Localizable	Validation memoryless	Validation memoryless	-	translate	Settings/Mem
 Localizable	Verdict du joueur :	Verdict du joueur :	-	translate	System/CompatCardLogic.swift:50
 Localizable	Version	Version	-	translate	Settings/SettingsHome.swift:613; Settings/SettingsView.swift:59; Settings/SettingsView.swift:75
 Localizable	Version %@ sur %@.	Version %@ sur %@.	%@ %@	translate	System/DecisionJournalLogic.swift:55
-Localizable	Version de l'app	Version de l'app	-	translate	Player/PlayerSheets.swift:143
+Localizable	Version de l'app	Version de l'app	-	translate	Player/PlayerSheets.swift:146
 Localizable	Versions gardées : %lld	Versions gardées : %lld	%lld	translate	Settings/EngineHostCard.swift:369
 Localizable	Vibrations	Vibrations	-	translate	Engine/HostCapabilities.swift:60
 Localizable	Vibrations (Haptics)	Vibrations (Haptics)	-	translate	Library/GameSettingsCard.swift:745
@@ -1867,10 +1881,10 @@ Localizable	absent	absent	-	translate	Build/BuildToolsView.swift:275; Settings/M
 Localizable	absent du bundle	absent du bundle	-	translate	Engine/ShaderBridge.swift:144
 Localizable	acceptée par iOS : la progression est sur l'écran verrouillé	acceptée par iOS : la progression est sur l'écran verrouillé	-	translate	Build/BackgroundBuild.swift:109; Build/BackgroundBuild.swift:158
 Localizable	actif	actif	-	translate	Build/BuildView.swift:942; Settings/EngineHostCard.swift:170
-Localizable	ad hoc	ad hoc	-	translate	Library/ExportedAppsModel.swift:125; Player/PlayerSheets.swift:139
+Localizable	ad hoc	ad hoc	-	translate	Library/ExportedAppsModel.swift:125; Player/PlayerSheets.swift:142
 Localizable	ajouté le %@ · %@	ajouté le %@ · %@	%@ %@	translate	Settings/EngineHostCard.swift:328
 Localizable	aligné (%@)	aligné (%@)	%@	translate	System/SigningInspector.swift:69
-Localizable	annulation…	annulation…	-	translate	System/IPAExport.swift:325
+Localizable	annulation…	annulation…	-	translate	System/IPAExport.swift:494
 Localizable	annulé	annulé	-	translate	Engine/Sources.swift:101
 Localizable	app %@	app %@	%@	translate	Library/ExportedAppsModel.swift:135
 Localizable	archive impossible	archive impossible	-	translate	Engine/SourceTransfers.swift:204; Engine/SourceTransfers.swift:223
@@ -1882,12 +1896,12 @@ Localizable	aucun moteur installé	aucun moteur installé	-	translate	Settings/E
 Localizable	aucun profil	aucun profil	-	translate	Settings/UpstreamProfilesCard.swift:36
 Localizable	aucun shader trouvé, le jeu ne dessinera rien.	aucun shader trouvé, le jeu ne dessinera rien.	-	translate	System/DrawNothing.swift:18
 Localizable	aucune	aucune	-	translate	Library/GameSheet.swift:612; Settings/SettingsView.swift:887
-Localizable	aucune copie	aucune copie	-	translate	Player/PlayerHome.swift:371
+Localizable	aucune copie	aucune copie	-	translate	Player/PlayerHome.swift:379
 Localizable	aucune couche à l'écran	aucune couche à l'écran	-	translate	Engine/ChainRunner.swift:658
-Localizable	auto	auto	-	translate	System/Storage.swift:347
+Localizable	auto	auto	-	translate	System/Storage.swift:352
 Localizable	autre problème	autre problème	-	translate	System/FlagDoctor.swift:522
-Localizable	avant-import	avant-import	-	translate	System/Storage.swift:349
-Localizable	avant-restauration	avant-restauration	-	translate	System/Storage.swift:348
+Localizable	avant-import	avant-import	-	translate	System/Storage.swift:354
+Localizable	avant-restauration	avant-restauration	-	translate	System/Storage.swift:353
 Localizable	avec %@, sans %@	avec %@, sans %@	%@ %@	translate	System/FlagDoctor.swift:515
 Localizable	avec tous les réglages expérimentaux	avec tous les réglages expérimentaux	-	translate	System/FlagDoctor.swift:514
 Localizable	base : %@	base : %@	%@	translate	Settings/EngineHostCard.swift:198; Settings/EnginePublishers.swift:40
@@ -1901,7 +1915,7 @@ Localizable	ce que le moteur lit	ce que le moteur lit	-	translate	Settings/Setti
 Localizable	ce qui a été mesuré, en texte	ce qui a été mesuré, en texte	-	translate	Library/GameSheet.swift:641
 Localizable	ce run	ce run	-	translate	Build/BuildToolsView.swift:307; Build/BuildToolsView.swift:308; Build/BuildView.swift:1011
 Localizable	celui de l'app · chaîne %@ · jamais supprimé : c'est le repli permanent	celui de l'app · chaîne %@ · jamais supprimé : c'est le repli permanent	%@	translate	Settings/EngineHostCard.swift:192
-Localizable	certificat	certificat	-	translate	Library/ExportedAppsModel.swift:126; Player/PlayerSheets.swift:139
+Localizable	certificat	certificat	-	translate	Library/ExportedAppsModel.swift:126; Player/PlayerSheets.swift:142
 Localizable	certificat enregistré (stockage protégé)	certificat enregistré (stockage protégé)	-	translate	Settings/SettingsView.swift:901
 Localizable	certificat importé	certificat importé	-	translate	Settings/SettingsView.swift:900
 Localizable	chargé	chargé	-	translate	Engine/ShaderBridge.swift:142
@@ -1931,7 +1945,7 @@ Localizable	critique	critique	-	translate	Engine/PerfLog.swift:419
 Localizable	créer	créer	-	translate	Settings/ProfilePacksCard.swift:311
 Localizable	câblé	câblé	-	translate	Engine/Engine.swift:187
 Localizable	câblé · %@	câblé · %@	%@	translate	Engine/Engine.swift:245
-Localizable	dans l'IPA	dans l'IPA	-	translate	Player/PlayerSheets.swift:147
+Localizable	dans l'IPA	dans l'IPA	-	translate	Player/PlayerSheets.swift:150; Player/PlayerSheets.swift:151
 Localizable	dans le Keychain	dans le Keychain	-	translate	Settings/SettingsHome.swift:862
 Localizable	dans le bundle	dans le bundle	-	translate	Build/BuildToolsView.swift:275
 Localizable	dans le cloud	dans le cloud	-	translate	Engine/Sources.swift:380; Library/LibraryView.swift:454; Library/Shelf.swift:12
@@ -1962,8 +1976,8 @@ Localizable	en pause : reprends-le depuis l'onglet Build	en pause : reprends-le 
 Localizable	en pause · %@ sur %@	en pause · %@ sur %@	%@ %@	translate	Library/ShaderPrepViews.swift:353
 Localizable	entitlement illisible	entitlement illisible	-	translate	System/SigningInspector.swift:67
 Localizable	espace inconnu	espace inconnu	-	translate	Library/LibraryView.swift:352; Pad/PadShell.swift:161
-Localizable	export annulé	export annulé	-	translate	System/IPAExport.swift:278; System/IPAExport.swift:292; System/IPAExport.swift:307
-Localizable	export impossible (%d)	export impossible (%d)	%d	translate	System/IPAExport.swift:316
+Localizable	export annulé	export annulé	-	translate	System/IPAExport.swift:406; System/IPAExport.swift:424; System/IPAExport.swift:441
+Localizable	export impossible (%d)	export impossible (%d)	%d	translate	System/IPAExport.swift:485
 Localizable	expérimental actif	expérimental actif	-	translate	Library/GameSettingsCard.swift:511
 Localizable	fait	fait	-	translate	Build/BuildScreen.swift:310
 Localizable	faute dans l'invité	faute dans l'invité	-	translate	Engine/RunJournal.swift:112
@@ -1977,7 +1991,7 @@ Localizable	fin joueur	fin joueur	-	translate	Engine/RunJournal.swift:110
 Localizable	fin sans sortie propre	fin sans sortie propre	-	translate	Engine/RunJournal.swift:111
 Localizable	fin vers %@	fin vers %@	%@	translate	Build/BuildScreen.swift:336
 Localizable	fonctions exportées, réglages en jeu	fonctions exportées, réglages en jeu	-	translate	Settings/SettingsHome.swift:609
-Localizable	fps du jeu	fps du jeu	-	translate	Library/GameSettingsCard.swift:878; Player/PlayerHome.swift:414
+Localizable	fps du jeu	fps du jeu	-	translate	Library/GameSettingsCard.swift:878; Player/PlayerHome.swift:422
 Localizable	hors ligne · signés	hors ligne · signés	-	translate	Settings/ProfilePacksCard.swift:27
 Localizable	https://exemple.local/shaders/	https://exemple.local/shaders/	-	translate	Settings/SettingsHome.swift:443
 Localizable	hôte %@ (%@)	hôte %@ (%@)	%@ %@	translate	Library/ExportedAppsModel.swift:140
@@ -1991,22 +2005,23 @@ Localizable	iOS a copié ce fichier au lieu de l'ouvrir sur place. Le déplacer 
 Localizable	iOS a mis fin au build, faute de mémoire, à %@.	iOS a mis fin au build, faute de mémoire, à %@.	%@	translate	System/ResumeBuild.swift:147
 Localizable	iOS a mis fin au dernier build (mémoire) : %@ · Reprendre	iOS a mis fin au dernier build (mémoire) : %@ · Reprendre	%@	translate	System/ResumeBuild.swift:216
 Localizable	iOS a mis fin au dernier run (%@) — voir le log	iOS a mis fin au dernier run (%@) — voir le log	%@	translate	Library/ConsoleLandscapeLibraryView.swift:159; Library/LibraryView.swift:367
-Localizable	iOS a mis fin à la dernière partie (%@) : %@	iOS a mis fin à la dernière partie (%@) : %@	%@ %@	translate	Player/PlayerSheets.swift:154
+Localizable	iOS a mis fin à la dernière partie (%@) : %@	iOS a mis fin à la dernière partie (%@) : %@	%@ %@	translate	Player/PlayerSheets.swift:163
 Localizable	iOS a terminé la tâche : le build continue tant qu'iOS garde l'app	iOS a terminé la tâche : le build continue tant qu'iOS garde l'app	-	translate	Build/BackgroundBuild.swift:246; Build/BackgroundBuild.swift:252
 Localizable	iOS a terminé la tâche : le build se met en pause après le shader en cours	iOS a terminé la tâche : le build se met en pause après le shader en cours	-	translate	Build/BackgroundBuild.swift:234; Build/BackgroundBuild.swift:269
 Localizable	iOS n'a pas accepté la planification (voir Réglages › Général › Actualisation en arrière-plan).	iOS n'a pas accepté la planification (voir Réglages › Général › Actualisation en arrière-plan).	-	translate	App/SiriShortcuts.swift:33
 Localizable	iOS n'a pas accepté la planification de la préparation (Réglages › Général › Actualisation en arrière-plan).	iOS n'a pas accepté la planification de la préparation (Réglages › Général › Actualisation en arrière-plan).	-	translate	Engine/ShaderPrep.swift:164
 Localizable	ibuilder_create a échoué (%d) : %@	ibuilder_create a échoué (%d) : %@	%d %@	translate	Engine/ChainRunner.swift:563; Engine/ChainRunner.swift:741
 Localizable	illisible	illisible	-	translate	Library/DLCSheet.swift:341; Settings/SettingsView.swift:887; System/SigningInspector.swift:62
-Localizable	image complète des fichiers du jeu	image complète des fichiers du jeu	-	translate	System/IPAExport.swift:213; System/IPAExport.swift:290
-Localizable	image complète impossible (%d)	image complète impossible (%d)	%d	translate	System/IPAExport.swift:301
+Localizable	image complète des fichiers du jeu	image complète des fichiers du jeu	-	translate	System/IPAExport.swift:330; System/IPAExport.swift:421
+Localizable	image complète impossible (%d)	image complète impossible (%d)	%d	translate	System/IPAExport.swift:434
 Localizable	import refusé (code %lld)	import refusé (code %lld)	%lld	translate	Settings/SettingsView.swift:905
+Localizable	importé	importé	-	translate	Player/PlayerHome.swift:632
 Localizable	inchangé	inchangé	-	translate	Settings/ProfilePacksCard.swift:313
 Localizable	inconnu	inconnu	-	translate	Engine/PerfLog.swift:420
 Localizable	indisponible	indisponible	-	translate	Settings/SettingsHome.swift:986
 Localizable	indisponible avant iOS 26 : le build continue tant qu'iOS garde l'app	indisponible avant iOS 26 : le build continue tant qu'iOS garde l'app	-	translate	Build/BackgroundBuild.swift:102
 Localizable	indisponible ici	indisponible ici	-	translate	Settings/SettingsHome.swift:869; Settings/SettingsView.swift:880
-Localizable	intégré	intégré	-	translate	Engine/HostSurfaceProbe.swift:20; Player/PlayerSheets.swift:146
+Localizable	intégré	intégré	-	translate	Engine/HostSurfaceProbe.swift:20; Player/PlayerSheets.swift:149
 Localizable	intégré à l'app	intégré à l'app	-	translate	Settings/EngineHostCard.swift:131
 Localizable	jamais	jamais	-	translate	Settings/UpstreamProfilesCard.swift:92
 Localizable	jeu	jeu	-	translate	Engine/ChainRunner.swift:479; Library/Shelf.swift:673
@@ -2022,7 +2037,7 @@ Localizable	la préparation des shaders ne s'arrête pas : réessaie dans un ins
 Localizable	la préparation des shaders ne s'est pas arrêtée à temps	la préparation des shaders ne s'est pas arrêtée à temps	-	translate	Engine/ChainRunner.swift:696
 Localizable	la réécriture	la réécriture	-	translate	System/PartialBuild.swift:92
 Localizable	la sauvegarde	la sauvegarde	-	translate	Engine/SourceTransfers.swift:35
-Localizable	le .nup	le .nup	-	translate	Library/ExportSheet.swift:422
+Localizable	le .nup	le .nup	-	translate	Library/ExportSheet.swift:423
 Localizable	le build ne tourne que si l'app reste ouverte (%lld : %@)	le build ne tourne que si l'app reste ouverte (%lld : %@)	%lld %@	translate	Build/BackgroundBuild.swift:143
 Localizable	le fichier du jeu n'est plus dans iBuilderNX	le fichier du jeu n'est plus dans iBuilderNX	-	translate	Engine/BuildQueue.swift:152
 Localizable	le jeu	le jeu	-	translate	Engine/SourceTransfers.swift:34
@@ -2046,7 +2061,7 @@ Localizable	liste trop longue	liste trop longue	-	translate	Engine/SFTP.swift:11
 Localizable	log	log	-	translate	Settings/SettingsView.swift:225
 Localizable	manquant	manquant	-	translate	Settings/SettingsHome.swift:861
 Localizable	manquant (dépose-le dans Documents)	manquant (dépose-le dans Documents)	-	translate	Settings/SettingsView.swift:65
-Localizable	manuelle	manuelle	-	translate	System/Storage.swift:346
+Localizable	manuelle	manuelle	-	translate	System/Storage.swift:351
 Localizable	matériel	matériel	-	translate	Settings/SettingsHome.swift:873
 Localizable	mis en pause par iOS : reprend tout seul quand tu rouvres iBuilderNX	mis en pause par iOS : reprend tout seul quand tu rouvres iBuilderNX	-	translate	Engine/BuildQueue.swift:193
 Localizable	mise à jour	mise à jour	-	translate	Library/Shelf.swift:326; Library/Shelf.swift:483
@@ -2068,29 +2083,34 @@ Localizable	notes	notes	-	translate	Library/GameSheet.swift:1145
 Localizable	optimiser	optimiser	-	translate	Settings/SettingsView.swift:726
 Localizable	oui	oui	-	translate	Settings/SettingsHome.swift:868; Settings/SettingsHome.swift:869; Settings/SettingsView.swift:87
 Localizable	ouverture sur place	ouverture sur place	-	translate	Settings/SettingsView.swift:176
+Localizable	pack de shaders	pack de shaders	-	translate	System/IPAExport.swift:216
+Localizable	pack en attente d'installation	pack en attente d'installation	-	translate	Player/PlayerSheets.swift:154
+Localizable	pack importé	pack importé	-	translate	Player/PlayerSheets.swift:153
+Localizable	pack à importer	pack à importer	-	translate	Player/PlayerSheets.swift:155
 Localizable	par jeu	par jeu	-	translate	Settings/SettingsView.swift:130
 Localizable	pas assez de place dans ce dossier : il faut %@, %@ libres	pas assez de place dans ce dossier : il faut %@, %@ libres	%@ %@	translate	Engine/SourceTransfers.swift:297
 Localizable	pas encore demandée	pas encore demandée	-	translate	Build/BackgroundBuild.swift:61
 Localizable	passe finale 1:1	passe finale 1:1	-	translate	Settings/SettingsView.swift:489
 Localizable	phrase	phrase	-	translate	Settings/SettingsView.swift:278
-Localizable	plan d'export impossible (%d)	plan d'export impossible (%d)	%d	translate	System/IPAExport.swift:240
+Localizable	plan d'export impossible (%d)	plan d'export impossible (%d)	%d	translate	System/IPAExport.swift:359
 Localizable	plus de place dans ce dossier (%@) : libère de l'espace, ou choisis une autre source	plus de place dans ce dossier (%@) : libère de l'espace, ou choisis une autre source	%@	translate	Engine/SourceTransfers.swift:309
 Localizable	possède l'extraction	possède l'extraction	-	translate	Settings/SettingsView.swift:739
 Localizable	pour jouer dans l'app	pour jouer dans l'app	-	translate	Settings/SettingsView.swift:231
 Localizable	première copie	première copie	-	translate	Library/SaveTimeline.swift:400
+Localizable	prod.keys absent : impossible d'écrire RomFS.img.	prod.keys absent : impossible d'écrire RomFS.img.	-	translate	Library/ExportSheet.swift:458
 Localizable	prod.keys importé : %lld clés.	prod.keys importé : %lld clés.	%lld	translate	Settings/SettingsHome.swift:912
 Localizable	prod.keys importé : 1 clé.	prod.keys importé : 1 clé.	-	translate	Settings/SettingsHome.swift:912
 Localizable	prod.keys manquant — importe-le	prod.keys manquant — importe-le	-	translate	Library/LibraryView.swift:361
-Localizable	prod.keys manque dans les Documents de cette app : le jeu ne peut pas être lu sans.	prod.keys manque dans les Documents de cette app : le jeu ne peut pas être lu sans.	-	translate	Player/PlayerHome.swift:735
+Localizable	prod.keys manque dans les Documents de cette app : le jeu ne peut pas être lu sans.	prod.keys manque dans les Documents de cette app : le jeu ne peut pas être lu sans.	-	translate	Player/PlayerHome.swift:808
 Localizable	prod.keys ouvre les fichiers de jeu ; il reste sur cet %@ (Documents/prod.keys), il n'est jamais envoyé. Le certificat est gardé dans le Keychain de l'app, avec sa phrase (importable en 1 tap depuis SideStore ou en .p12 dans Réglages › Avancé).	prod.keys ouvre les fichiers de jeu ; il reste sur cet %@ (Documents/prod.keys), il n'est jamais envoyé. Le certificat est gardé dans le Keychain de l'app, avec sa phrase (importable en 1 tap depuis SideStore ou en .p12 dans Réglages › Avancé).	%@	translate	Settings/SettingsHome.swift:884
 Localizable	prod.keys refusé par le moteur : vérifie le fichier et réessaie.	prod.keys refusé par le moteur : vérifie le fichier et réessaie.	-	translate	Engine/Engine.swift:117
 Localizable	prod.keys, sur cet %@ seulement	prod.keys, sur cet %@ seulement	%@	translate	Settings/SettingsHome.swift:145
-Localizable	profil	profil	-	translate	Library/GameSettingsCard.swift:346; Library/GameSettingsCard.swift:824; System/Storage.swift:350
+Localizable	profil	profil	-	translate	Library/GameSettingsCard.swift:346; Library/GameSettingsCard.swift:824; System/Storage.swift:355
 Localizable	profil expiré	profil expiré	-	translate	System/SigningInspector.swift:46
 Localizable	profil générique (%@)	profil générique (%@)	%@	translate	System/SigningInspector.swift:68
 Localizable	protocole posé · 4 clés	protocole posé · 4 clés	-	translate	Settings/MemorylessCard.swift:77
 Localizable	précédent	précédent	-	translate	Library/GameSheet.swift:1104
-Localizable	préparation	préparation	-	translate	System/IPAExport.swift:260
+Localizable	préparation	préparation	-	translate	System/IPAExport.swift:384
 Localizable	préparation du jeu…	préparation du jeu…	-	translate	Engine/ChainRunner.swift:684
 Localizable	présent · %lld clés	présent · %lld clés	%lld	translate	Settings/SettingsView.swift:64
 Localizable	présent · 1 clé	présent · 1 clé	-	translate	Settings/SettingsView.swift:64
@@ -2098,7 +2118,7 @@ Localizable	présent, non chargé	présent, non chargé	-	translate	Engine/Shade
 Localizable	présente (%lld octets)	présente (%lld octets)	%lld	translate	Settings/SettingsView.swift:887
 Localizable	prêt à continuer	prêt à continuer	-	translate	Engine/ChainRunner.swift:619
 Localizable	prêt à jouer	prêt à jouer	-	translate	Library/Shelf.swift:17
-Localizable	rapport d'export incomplet	rapport d'export incomplet	-	translate	System/IPAExport.swift:344
+Localizable	rapport d'export incomplet	rapport d'export incomplet	-	translate	System/IPAExport.swift:513
 Localizable	redémarre l'app avant de reprendre pour libérer la mémoire	redémarre l'app avant de reprendre pour libérer la mémoire	-	translate	Build/BuildScreen.swift:345
 Localizable	refusé	refusé	-	translate	Settings/ProfilePacksCard.swift:314
 Localizable	remplacer	remplacer	-	translate	Settings/ProfilePacksCard.swift:312
@@ -2118,13 +2138,13 @@ Localizable	sauvegarde %@	sauvegarde %@	%@	translate	Settings/SettingsView.swift
 Localizable	sauvegarde actuelle	sauvegarde actuelle	-	translate	Library/SaveTimeline.swift:511
 Localizable	sauvegarde du %@	sauvegarde du %@	%@	translate	Settings/SettingsView.swift:566
 Localizable	shaders %@	shaders %@	%@	translate	Settings/SettingsView.swift:735
-Localizable	signature des exécutables	signature des exécutables	-	translate	System/IPAExport.swift:214
+Localizable	signature des exécutables	signature des exécutables	-	translate	System/IPAExport.swift:331
 Localizable	signature inconnue	signature inconnue	-	translate	Library/ExportedAppsModel.swift:127
 Localizable	signature par défaut	signature par défaut	-	translate	Settings/ExportSettings.swift:42
 Localizable	signet introuvable : retire ce dossier et ajoute-le à nouveau	signet introuvable : retire ce dossier et ajoute-le à nouveau	-	translate	Engine/SourceTransfers.swift:287
 Localizable	signet perdu	signet perdu	-	translate	Engine/Sources.swift:944
 Localizable	signet perdu : retire ce dossier et ajoute-le à nouveau	signet perdu : retire ce dossier et ajoute-le à nouveau	-	translate	Engine/SourceTransfers.swift:284
-Localizable	signé : %@	signé : %@	%@	translate	System/IPAExport.swift:339
+Localizable	signé : %@	signé : %@	%@	translate	System/IPAExport.swift:508
 Localizable	snapshots %@	snapshots %@	%@	translate	Settings/SettingsView.swift:736
 Localizable	snapshots · Exports	snapshots · Exports	-	translate	Settings/SettingsView.swift:148
 Localizable	son signet est introuvable : retire ce dossier et ajoute-le à nouveau	son signet est introuvable : retire ce dossier et ajoute-le à nouveau	-	translate	Engine/Sources.swift:582
@@ -2153,7 +2173,8 @@ Localizable	y copier ab_shot_600..603.png et log.txt	y copier ab_shot_600..603.p
 Localizable	~%lld h	~%lld h	%lld	translate	Engine/ProgressEta.swift:54
 Localizable	~%lld h %@	~%lld h %@	%lld %@	translate	Build/BuildScreen.swift:28; Engine/ProgressEta.swift:54
 Localizable	~%lld min	~%lld min	%lld	translate	Build/BuildScreen.swift:27; Engine/ProgressEta.swift:52
-Localizable	« %@ » (%@) est effacé de Documents/Exports. Le jeu, ses sauvegardes et son build ne sont pas touchés ; l'IPA peut être refait. Cela ne peut pas être annulé.	« %@ » (%@) est effacé de Documents/Exports. Le jeu, ses sauvegardes et son build ne sont pas touchés ; l'IPA peut être refait. Cela ne peut pas être annulé.	%@ %@	translate	Library/ExportedAppsSection.swift:40
+Localizable	« %@ » (%@) est effacé de Documents/Exports, avec %@ écrits pour lui dans Exports/%@/ (%@ libérés). Le jeu, ses sauvegardes et son build ne sont pas touchés ; un nouvel export les refait. Cela ne peut pas être annulé.	« %@ » (%@) est effacé de Documents/Exports, avec %@ écrits pour lui dans Exports/%@/ (%@ libérés). Le jeu, ses sauvegardes et son build ne sont pas touchés ; un nouvel export les refait. Cela ne peut pas être annulé.	%@ %@ %@ %@ %@	translate	Library/ExportedAppsSection.swift:47
+Localizable	« %@ » (%@) est effacé de Documents/Exports. Le jeu, ses sauvegardes et son build ne sont pas touchés ; l'IPA peut être refait. Cela ne peut pas être annulé.	« %@ » (%@) est effacé de Documents/Exports. Le jeu, ses sauvegardes et son build ne sont pas touchés ; l'IPA peut être refait. Cela ne peut pas être annulé.	%@ %@	translate	Library/ExportedAppsSection.swift:42
 Localizable	« %@ » a la couverture que tu as choisie.	« %@ » a la couverture que tu as choisie.	%@	translate	Library/GameSheet.swift:1469
 Localizable	« %@ » démarre tout seul quand l'%@ est tiède ou nominal (état actuel : %@).	« %@ » démarre tout seul quand l'%@ est tiède ou nominal (état actuel : %@).	%@ %@ %@	translate	Engine/Heat.swift:190
 Localizable	« %@ » est prêt à être exporté en IPA dans iBuilderNX.	« %@ » est prêt à être exporté en IPA dans iBuilderNX.	%@	translate	App/SiriShortcuts.swift:56
@@ -2167,9 +2188,10 @@ Localizable	« Bases » active les bases Metal 4 (~4 µs) et l'archive disque il
 Localizable	« Du jeu » remplace l'upscaler interne du jeu par MetalFX en une seule passe et coupe la seconde passe de présentation (~3 ms GPU gagnés).	« Du jeu » remplace l'upscaler interne du jeu par MetalFX en une seule passe et coupe la seconde passe de présentation (~3 ms GPU gagnés).	-	translate	Library/GameSettingsCard.swift:703
 Localizable	« Profil rapide » est sur « Mémoire ».	« Profil rapide » est sur « Mémoire ».	-	translate	System/CrashDoctor.swift:124
 Localizable	« Shaders manquants » est sur « Continuer ».	« Shaders manquants » est sur « Continuer ».	-	translate	System/CrashDoctor.swift:106
-Localizable	·	·	-	neutral	Library/ConsoleLandscapeLibraryView.swift:282; Pad/PadLibrary.swift:182; Player/PlayerHome.swift:289
+Localizable	·	·	-	neutral	Library/ConsoleLandscapeLibraryView.swift:282; Pad/PadLibrary.swift:182; Player/PlayerHome.swift:297
 Localizable	· %@	· %@	%@	neutral	Library/LibraryView.swift:806; Library/LibraryView.swift:812
 Localizable	· %@ pipelines	· %@ pipelines	%@	translate	Library/ShaderPrepViews.swift:67
+Localizable	À importer dans l'app exportée (Fichiers › Sur mon %@ › iBuilderNX › Exports › %@) : AirDrop ou « Partager » vers l'app, ou ses boutons d'import.	À importer dans l'app exportée (Fichiers › Sur mon %@ › iBuilderNX › Exports › %@) : AirDrop ou « Partager » vers l'app, ou ses boutons d'import.	%@ %@	translate	Library/ExportSheet.swift:574
 Localizable	À préparer : %@ bibliothèques	À préparer : %@ bibliothèques	%@	translate	Library/ShaderPrepViews.swift:108
 Localizable	À préparer : 1 bibliothèque	À préparer : 1 bibliothèque	-	translate	Library/ShaderPrepViews.swift:108
 Localizable	À reconstruire	À reconstruire	-	translate	Library/LibraryView.swift:438
@@ -2180,8 +2202,8 @@ Localizable	Écarter	Écarter	-	translate	System/ResumeBuild.swift:150
 Localizable	Écarter (%@)	Écarter (%@)	%@	translate	System/PartialBuild.swift:131
 Localizable	Écarter le build partiel	Écarter le build partiel	-	translate	System/PartialBuild.swift:21
 Localizable	Écarter le build partiel de %@ ?	Écarter le build partiel de %@ ?	%@	translate	System/PartialBuild.swift:128
-Localizable	Échec	Échec	-	translate	Library/ExportSheet.swift:515
-Localizable	Échec de l'export du pack de shaders.	Échec de l'export du pack de shaders.	-	translate	System/ShaderPackTransfer.swift:50; System/ShaderPackTransfer.swift:69
+Localizable	Échec	Échec	-	translate	Library/ExportSheet.swift:562
+Localizable	Échec de l'export du pack de shaders.	Échec de l'export du pack de shaders.	-	translate	System/ShaderPackTransfer.swift:55; System/ShaderPackTransfer.swift:76
 Localizable	Échelle graphique Switch 2	Échelle graphique Switch 2	-	translate	Library/GameSettingsCard.swift:975
 Localizable	Éco	Éco	-	translate	Build/PlayerView.swift:1026; Library/GameSettingsCard.swift:976
 Localizable	Éco 8 Go	Éco 8 Go	-	translate	Library/GameSettingsCard.swift:281; Library/GameSettingsCard.swift:470; Library/GameSheet.swift:365
@@ -2209,10 +2231,11 @@ Localizable	à continuer	à continuer	-	translate	Build/BuildView.swift:1006
 Localizable	à câbler	à câbler	-	translate	Engine/Engine.swift:188
 Localizable	à câbler : %@	à câbler : %@	%@	translate	Build/BuildToolsView.swift:213
 Localizable	à câbler · aucun commutateur moteur ne lit ce drapeau	à câbler · aucun commutateur moteur ne lit ce drapeau	-	translate	Engine/Engine.swift:247
+Localizable	à importer	à importer	-	translate	Player/PlayerHome.swift:632
 Localizable	à jour	à jour	-	translate	Engine/FrameworkCheck.swift:47; Library/GameSheet.swift:1101
 Localizable	à l'essai	à l'essai	-	translate	Settings/EngineHostCard.swift:172
 Localizable	à m'envoyer	à m'envoyer	-	translate	Settings/SettingsView.swift:113
-Localizable	à placer dans Documents	à placer dans Documents	-	translate	Player/PlayerSheets.swift:147
+Localizable	à placer dans Documents	à placer dans Documents	-	translate	Player/PlayerSheets.swift:150
 Localizable	à reconstruire	à reconstruire	-	translate	Library/GameSheet.swift:1159
 Localizable	à venir	à venir	-	translate	Build/BuildScreen.swift:310
 Localizable	écarté	écarté	-	translate	Engine/Engine.swift:189; Settings/EngineHostCard.swift:173
@@ -2220,7 +2243,7 @@ Localizable	écarté : %@	écarté : %@	%@	translate	Build/BuildToolsView.swift:
 Localizable	écarté · %@	écarté · %@	%@	translate	Engine/Engine.swift:249
 Localizable	échec réassemblage	échec réassemblage	-	translate	Engine/ChainRunner.swift:695; Engine/ChainRunner.swift:704; Engine/ChainRunner.swift:742
 Localizable	écoulé %@	écoulé %@	%@	translate	Build/BuildScreen.swift:179
-Localizable	écriture de l'archive	écriture de l'archive	-	translate	System/IPAExport.swift:215
+Localizable	écriture de l'archive	écriture de l'archive	-	translate	System/IPAExport.swift:332
 Localizable	écriture impossible : %@ (errno %d)	écriture impossible : %@ (errno %d)	%@ %d	translate	Engine/Sources.swift:165
 Localizable	écriture interrompue (errno %d) : disque plein ?	écriture interrompue (errno %d) : disque plein ?	%d	translate	Engine/Sources.swift:181
 Localizable	écriture refusée dans ce dossier (%@) : il est en lecture seule, ou tu n'as pas le droit d'y écrire	écriture refusée dans ce dossier (%@) : il est en lecture seule, ou tu n'as pas le droit d'y écrire	%@	translate	Engine/SourceTransfers.swift:308

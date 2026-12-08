@@ -69,6 +69,18 @@ enum ExportedGame {
         return false
     }
 
+    /// The folder of the main app's `Exports/` where an export leaves the files its IPA does not carry (`IPAExport.companionDir`): the game's
+    /// name, made safe for a folder name, else its title id. The exported app names it in its instructions (it reads the same name in its manifest).
+    nonisolated static func companionFolderName(name: String, titleId: String) -> String {
+        ExportCompanionLogic.folderName(name: name, titleId: titleId)
+    }
+
+    /// Where the main app left the files this export asks for: Fichiers › iBuilderNX › Exports › this folder (nil in the app itself).
+    static var companionFolder: String? {
+        guard let m = manifest, let tid = m["title_id"] else { return nil }
+        return companionFolderName(name: m["name"] ?? "", titleId: tid)
+    }
+
     /// The IPA was exported without its shader library (`ExportedGame/manifest.tsv`: `shaders` `absent`). Absent from an older manifest: the library is there.
     static var shadersAbsent: Bool { manifest?["shaders"] == "absent" }
     /// What the library weighs (the bytes the export left out), for the card that asks for the pack.
@@ -154,7 +166,8 @@ enum ExportedGame {
                 guard resolvedPath.hasPrefix(smallRoot) else { continue }
                 let rel = String(resolvedPath.dropFirst(smallRoot.count))
                 let dest = docs.appendingPathComponent(rel)
-                let isUserOwned = rel.hasSuffix("/settings.tsv") || rel.hasSuffix("/hyperflags.tsv") || rel.contains("/save/") || rel.contains("/saves/") || rel.contains("/save_device/") || rel.contains("/snapshots/") || rel.hasSuffix("/save.size") || rel.hasSuffix("/save_device.size")
+                // hyperflags.tsv (the cache profile the shaders were built for) follows the IPA: the player has no screen to change it
+                let isUserOwned = rel.hasSuffix("/settings.tsv") || rel.contains("/save/") || rel.contains("/saves/") || rel.contains("/save_device/") || rel.contains("/snapshots/") || rel.hasSuffix("/save.size") || rel.hasSuffix("/save_device.size")
                 let shouldOverwrite = rel == "gameapp.framework" || (fresh && !isUserOwned)
                 if fm.fileExists(atPath: dest.path) && !shouldOverwrite { continue }
                 try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
