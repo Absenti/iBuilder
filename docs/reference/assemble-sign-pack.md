@@ -2,7 +2,7 @@
 
 The last three stages of the toolchain: join the host dylib and the patched game modules into one framework
 executable, give it an ad-hoc code signature, and write the `.nxgame` package. All three are ports of external
-Python tools (iOSBuilder, read-only) and are checked for byte-identical output against them. Pure Rust, no process
+Python tools (legacy, read-only) and are checked for byte-identical output against them. Pure Rust, no process
 spawning, no embedded interpreter; all build for `aarch64-apple-ios` and `-ios-sim`.
 
 ## ibuilder-macho: framework assembler

@@ -1,0 +1,203 @@
+diff --git a/src/archo.cpp b/src/archo.cpp
+index 0ce2da0..66cf1c0 100644
+--- a/src/archo.cpp
++++ b/src/archo.cpp
+@@ -339,8 +339,8 @@ bool ZArchO::BuildCodeSignature(ZSignAsset* pSignAsset,
+ 
+ 	string strEmptyEntitlements = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict/>\n</plist>\n";
+ 	ZSign::SlotBuildRequirements(strBundleId, pSignAsset->m_strSubjectCN, strRequirementsSlot);
+-	ZSign::SlotBuildEntitlements(IsExecute() ? pSignAsset->m_strEntitleData : strEmptyEntitlements, strEntitlementsSlot);
+-	ZSign::SlotBuildDerEntitlements(IsExecute() ? pSignAsset->m_strEntitleData : "", strDerEntitlementsSlot);
++	ZSign::SlotBuildEntitlements((IsExecute() || pSignAsset->m_bDylibEntitlements) ? pSignAsset->m_strEntitleData : strEmptyEntitlements, strEntitlementsSlot);
++	ZSign::SlotBuildDerEntitlements((IsExecute() || pSignAsset->m_bDylibEntitlements) ? pSignAsset->m_strEntitleData : "", strDerEntitlementsSlot);
+ 
+ 	string strRequirementsSlotSHA1;
+ 	string strRequirementsSlotSHA256;
+@@ -419,7 +419,7 @@ bool ZArchO::BuildCodeSignature(ZSignAsset* pSignAsset,
+ 			strCodeResourcesSHA1,
+ 			strEntitlementsSlotSHA1,
+ 			strDerEntitlementsSlotSHA1,
+-			IsExecute(),
++			(IsExecute() || pSignAsset->m_bDylibEntitlements),
+ 			pSignAsset->m_bAdhoc,
+ 			strCodeDirectorySlot)) {
+ 			ZLog::Error(">>> Build SHA1 CodeDirectory failed!\n");
+@@ -441,7 +441,7 @@ bool ZArchO::BuildCodeSignature(ZSignAsset* pSignAsset,
+ 		strCodeResourcesSHA256,
+ 		strEntitlementsSlotSHA256,
+ 		strDerEntitlementsSlotSHA256,
+-		IsExecute(),
++		(IsExecute() || pSignAsset->m_bDylibEntitlements),
+ 		pSignAsset->m_bAdhoc,
+ 		strAltnateCodeDirectorySlot)) {
+ 		ZLog::Error(">>> Build SHA256 CodeDirectory failed!\n");
+diff --git a/src/openssl.cpp b/src/openssl.cpp
+index aca1b6b..389b16b 100644
+--- a/src/openssl.cpp
++++ b/src/openssl.cpp
+@@ -823,6 +823,7 @@ ZSignAsset::ZSignAsset()
+ 	m_bAdhoc = false;
+ 	m_bSingleBinary = false;
+ 	m_bSHA256Only = false;
++	m_bDylibEntitlements = false;
+ }
+ 
+ bool ZSignAsset::Init(
+@@ -959,6 +960,128 @@ bool ZSignAsset::Init(
+ 	return true;
+ }
+ 
++// iBuilderNX: Init, but every input is already in memory. It exists so the signing secret — the .p12 and its
++// password — never has to be materialised as a file: the app reads it from the Keychain and passes the bytes down.
++// The logic below is Init's own, with only the three file reads (p12, provision, entitlements) replaced by the
++// buffers the caller hands in, and a fresh memory BIO per attempt instead of BIO_reset (a read-only memory BIO is
++// not reliably rewound by BIO_reset).
++bool ZSignAsset::InitFromMemory(const string& strP12Data, const string& strPassword,
++								const string& strProvData, const string& strEntitleData,
++								bool bSHA256Only)
++{
++	m_bAdhoc = false;
++	m_bSHA256Only = bSHA256Only;
++	m_bSingleBinary = false;
++	m_strProvData = strProvData;
++	m_strEntitleData = strEntitleData;
++
++	if (m_strProvData.empty()) {
++		ZLog::Error(">>> Can't find provision data!\n");
++		return false;
++	}
++
++	jvalue jvProv;
++	string strProvContent;
++	if (GetCMSContent(m_strProvData, strProvContent)) {
++		if (jvProv.read_plist(strProvContent)) {
++			m_strApplicationId = jvProv["Entitlements"]["application-identifier"].as_cstr();
++			m_strTeamId = jvProv["TeamIdentifier"][0].as_cstr();
++			if (m_strEntitleData.empty()) {
++				jvProv["Entitlements"].style_write_plist(m_strEntitleData);
++			}
++		}
++	}
++
++	if (m_strTeamId.empty()) {
++		ZLog::Error(">>> Can't find TeamId!\n");
++		return false;
++	}
++
++	X509* x509Cert = NULL;
++	EVP_PKEY* evpPKey = NULL;
++	if (!strP12Data.empty()) {
++		// Attempt 1: a PEM private key in the buffer.
++		{
++			BIO* bio = BIO_new_mem_buf(strP12Data.data(), (int)strP12Data.size());
++			if (NULL != bio) {
++				evpPKey = PEM_read_bio_PrivateKey(bio, NULL, NULL, (void*)strPassword.c_str());
++				BIO_free(bio);
++			}
++		}
++		// Attempt 2: a DER private key.
++		if (NULL == evpPKey) {
++			BIO* bio = BIO_new_mem_buf(strP12Data.data(), (int)strP12Data.size());
++			if (NULL != bio) {
++				evpPKey = d2i_PrivateKey_bio(bio, NULL);
++				BIO_free(bio);
++			}
++		}
++		// Attempt 3: a PKCS#12 (what the Keychain holds). The legacy provider carries the RC2/3DES an export uses.
++		if (NULL == evpPKey) {
++			OSSL_PROVIDER_load(NULL, "legacy");
++			BIO* bio = BIO_new_mem_buf(strP12Data.data(), (int)strP12Data.size());
++			if (NULL != bio) {
++				PKCS12* p12 = d2i_PKCS12_bio(bio, NULL);
++				if (NULL != p12) {
++					STACK_OF(X509)* caCerts = NULL;
++					if (0 == PKCS12_parse(p12, strPassword.c_str(), &evpPKey, &x509Cert, &caCerts)) {
++						CMSError();
++					}
++					m_caCerts = caCerts;
++					PKCS12_free(p12);
++				} else {
++					CMSError();
++				}
++				BIO_free(bio);
++			}
++		}
++	}
++
++	if (NULL == evpPKey) {
++		ZLog::Error(">>> Can't load p12 or private key from memory. Please check the password!\n");
++		return false;
++	}
++
++	if (NULL != x509Cert) {
++		if (!X509_check_private_key(x509Cert, evpPKey)) {
++			X509_free(x509Cert);
++			x509Cert = NULL;
++		}
++	}
++
++	if (NULL == x509Cert) {
++		for (size_t i = 0; i < jvProv["DeveloperCertificates"].size(); i++) {
++			string strCertData = jvProv["DeveloperCertificates"][i].as_data();
++			BIO* bioCert = BIO_new_mem_buf(strCertData.c_str(), (int)strCertData.size());
++			if (NULL != bioCert) {
++				x509Cert = d2i_X509_bio(bioCert, NULL);
++				if (NULL != x509Cert) {
++					if (X509_check_private_key(x509Cert, evpPKey)) {
++						break;
++					}
++					X509_free(x509Cert);
++					x509Cert = NULL;
++				}
++				BIO_free(bioCert);
++			}
++		}
++	}
++
++	if (NULL == x509Cert) {
++		ZLog::Error(">>> Can't find paired certificate and private key!\n");
++		return false;
++	}
++
++	if (!GetCertSubjectCN(x509Cert, m_strSubjectCN)) {
++		ZLog::Error(">>> Can't find paired certificate subject common name!\n");
++		return false;
++	}
++
++	m_evpPKey = evpPKey;
++	m_x509Cert = x509Cert;
++	return true;
++}
++
+ bool ZSignAsset::GenerateCMS(const string& strCDHashData, const string& strCDHashesPlist, const string& strCodeDirectorySlotSHA1, const string& strAltnateCodeDirectorySlot256, string& strCMSOutput)
+ {
+ 	return GenerateCMS((X509*)m_x509Cert, (EVP_PKEY*)m_evpPKey, strCDHashData, strCDHashesPlist, strCodeDirectorySlotSHA1, strAltnateCodeDirectorySlot256, strCMSOutput);
+diff --git a/src/openssl.h b/src/openssl.h
+index e7cb867..b4132ed 100644
+--- a/src/openssl.h
++++ b/src/openssl.h
+@@ -16,6 +16,15 @@ public:
+ 				bool bSHA256Only,
+ 				bool bSingleBinary);
+ 
++	// iBuilderNX: the same asset, built from in-memory data, so the .p12 and its password never have to exist as a
++	// file. The device path reads the secret out of the Keychain and hands the bytes straight in
++	// (sign/inapp_shim.cpp: nxpocket_zsign_sign_memory). Everything after the loading is Init's own logic.
++	bool InitFromMemory(const string& strP12Data,
++						const string& strPassword,
++						const string& strProvData,
++						const string& strEntitleData,
++						bool bSHA256Only);
++
+ 	bool GenerateCMS(const string& strCDHashData, 
+ 						const string& strCDHashesPlist, 
+ 						const string& strCodeDirectorySlotSHA1, 
+@@ -50,6 +59,8 @@ public:
+ 	bool	m_bAdhoc;
+ 	bool	m_bSHA256Only;
+ 	bool	m_bSingleBinary;
++	// NXPocket: write m_strEntitleData into a dylib too (zsign gives every non-executable an empty dict).
++	bool	m_bDylibEntitlements;
+ 	string	m_strTeamId;
+ 	string	m_strSubjectCN;
+ 	string	m_strProvData;

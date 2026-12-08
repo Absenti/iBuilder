@@ -26,7 +26,7 @@ ABI (`ibuilder-ffi`, `include/ibuilder.h`) or the Mac command line (`ibuilder-cl
 [reference/pipeline.md](reference/pipeline.md).
 
 Rule of the chain: for every valid input, each stage's output is byte-identical to what the original Python toolchain
-(iOSBuilder) produces. That is the test oracle (see [../CONTRIBUTING.md](../CONTRIBUTING.md)). The pieces that run
+produces. That is the test oracle (see [../CONTRIBUTING.md](../CONTRIBUTING.md)). The pieces that run
 on the phone use no `fork`, `exec` or embedded interpreter.
 
 ## The crates

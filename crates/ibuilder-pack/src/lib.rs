@@ -1,4 +1,4 @@
-//! Rust port of iOSBuilder's `tools/pack_nxgame.py` and `tools/compare_nxgame.py`.
+//! Rust implementation of `pack_nxgame` and `compare_nxgame` for `.nxgame` packages.
 //!
 //! * [`pack`] builds a `<title ID>.nxgame` package: the framework folder, `game.manifest.json` (the engine's
 //!   `gen_manifest.py` schema), `package.json` (the Mac app's `PackageWriter` shape, Swift pretty-printer

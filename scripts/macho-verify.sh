@@ -5,7 +5,7 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$ROOT/scripts/local.env" ] && . "$ROOT/scripts/local.env"
 SP="${IBUILDER_SCRATCH_OLD:?IBUILDER_SCRATCH_OLD is not set: the scratch folder scripts/macho-oracle.sh wrote to (environment or scripts/local.env; see scripts/local.env.example)}"
-IOB="${IOSBUILDER:?IOSBUILDER is not set: the checkout of the original iOSBuilder project (environment or scripts/local.env; see scripts/local.env.example)}"
+FIX="${IBUILDER_FIXTURES:?IBUILDER_FIXTURES is not set: the reference fixtures folder (environment or scripts/local.env; see scripts/local.env.example)}"
 M=$SP/macho
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$SP/target-macho}
 B=$CARGO_TARGET_DIR/release
@@ -32,7 +32,7 @@ asm tag-sdk-sub --host "$H/load-ios.dylib"    $G --modules sdk subsdk0 --tag T
 asm main-only   --host "$H/wt-ios.dylib"      $G --modules main
 asm syn-asm-sim --synthetic --host "$H/asm-sim.dylib" --modules main subsdk0 sdk
 asm syn-tag-wt-sim --synthetic --tag G --host "$H/wt-sim.dylib" --modules main sdk
-cmpc "$M/rust-out/dev-4762784.dylib" "$IOB/out-load/device/DmGame0100DFA027504000.framework/DmGame0100DFA027504000" "assemble dev-4762784 vs the framework stored by the original pipeline (out-load/device)"
+cmpc "$M/rust-out/dev-4762784.dylib" "$FIX/out-load/device/DmGame0100DFA027504000.framework/DmGame0100DFA027504000" "assemble dev-4762784 vs the framework stored by the original pipeline (out-load/device)"
 U=00112233-4455-6677-8899-aabbccddeeff
 "$B/ibuilder-macho-write" --out "$R/mw-sim.dylib" --uuid $U --platform sim > /dev/null; cmpc "$R/mw-sim.dylib" "$O/mw-sim.dylib" "macho-write sim"
 "$B/ibuilder-macho-write" --out "$R/mw-ios.dylib" --uuid $U --platform ios --name DmGameX --magic 0x12345678 --minos 26.1 --sdk 27.2.1 > /dev/null; cmpc "$R/mw-ios.dylib" "$O/mw-ios.dylib" "macho-write ios"

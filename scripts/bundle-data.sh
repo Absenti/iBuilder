@@ -15,7 +15,7 @@ KIND="${2:-device}"
 [ -d "$APP" ] || { echo "bundle-data.sh: no $APP" >&2; exit 2; }
 [ -f "$ROOT/scripts/local.env" ] && . "$ROOT/scripts/local.env"
 . "$ROOT/scripts/lib-engine-next.sh"   # IBUILDER_ENGINE_NEXT=1: the data of the bundle comes from the patched NEXT tree (and the shipped tree, below, only fills what the next one lacks)
-ENGINE="${IBUILDER_ENGINE_DM:-${IOSBUILDER:-}}"
+ENGINE="${IBUILDER_ENGINE_DM:-${DEPS_DIR:-$ROOT/target/deps}/engine}"
 ENGINE="${ENGINE%/}"; [ -d "$ENGINE/dm" ] || ENGINE="$ENGINE/engine"
 OLD_ENGINE=""
 if [ "$ENGINE_NEXT" = 1 ]; then
@@ -25,7 +25,7 @@ if [ "$ENGINE_NEXT" = 1 ]; then
   [ -d "$OLD_ENGINE/dm" ] || OLD_ENGINE=""
   printf '  engine NEXT: tables, host sources and chain from %s\n' "$ENGINE" >&2
 fi
-[ -d "$ENGINE/dm" ] || { echo "bundle-data.sh: no engine tree (IOSBUILDER) -- game tables left out" >&2; exit 0; }
+[ -d "$ENGINE/dm" ] || { echo "bundle-data.sh: no engine tree (run scripts/fetch-deps.sh or set IBUILDER_ENGINE_DM) -- game tables left out" >&2; exit 0; }
 
 say() { printf '  %s\n' "$*" >&2; }
 mkdir -p "$APP/dm/games" "$APP/dm/host" "$APP/dm/gfx/nvn" "$APP/dm/gfx/vk"
@@ -91,7 +91,7 @@ say "host sources: dm/host $(ls "$APP/dm/host" | wc -l | tr -d ' '), dm/gfx/nvn 
 
 # The shared-font stand-ins: without them a game that waits for the system font never boots.
 FONTS=""
-for cand in "${FONT_STANDINS_DIR:-}" "$ROOT/dist/font" "$ENGINE/dm/font" "${IOSBUILDER:-}/out-font"; do
+for cand in "${FONT_STANDINS_DIR:-}" "$ROOT/dist/font" "$ENGINE/dm/font"; do
   if [ -d "$cand" ] && ls "$cand"/*.ttf >/dev/null 2>&1; then FONTS="$cand"; break; fi
 done
 if [ -n "$FONTS" ]; then
@@ -102,7 +102,7 @@ if [ -n "$FONTS" ]; then
 elif [ "$KIND" = device ] && [ "${ALLOW_NO_FONTS:-0}" != 1 ]; then
   # an IPA without them installs and builds, then a game that waits for the system font (Mario Kart 8 Deluxe) stays on the
   # « Préparation du jeu » screen for ever: refused, unless asked for (ALLOW_NO_FONTS=1)
-  echo "FAIL: no shared-font stand-ins (FONT_STANDINS_DIR, dist/font/, the engine's dm/font/, \$IOSBUILDER/out-font/): see docs/BUILDING.md, Fonts; ALLOW_NO_FONTS=1 packages without them" >&2
+  echo "FAIL: no shared-font stand-ins (FONT_STANDINS_DIR, dist/font/, the engine's dm/font/): see docs/BUILDING.md, Fonts; ALLOW_NO_FONTS=1 packages without them" >&2
   exit 1
 else
   say "shared fonts: none found (a game that waits for the system font will not boot)"

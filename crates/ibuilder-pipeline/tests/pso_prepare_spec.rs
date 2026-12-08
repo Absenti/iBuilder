@@ -622,7 +622,7 @@ fn the_ocarina_env_txt_documents_the_switches_without_activating_any() {
 fn engine_list(tid: &str) -> String {
     format!(
         "{}/engine/dm/games/{tid}/pso_manifest.tsv",
-        ibuilder_testkit::IOSBUILDER
+        ibuilder_testkit::FIXTURES
     )
 }
 

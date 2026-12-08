@@ -38,8 +38,7 @@ ZSTD_DIR="${ZSTD_SRC:-}"
 if [ -z "$ZSTD_DIR" ]; then
   for cand in \
     "$ROOT/ext/zstd/lib" \
-    "${IOSBUILDER:-}/out/src/zstd/lib" \
-    "${IOSBUILDER_MAIN:-}/out/src/zstd/lib"; do
+    "${DEPS_DIR:-$ROOT/target/deps}/zstd/lib"; do
     if [ -n "$cand" ] && [ -f "$cand/zstd.h" ] && [ -d "$cand/decompress" ]; then
       ZSTD_DIR="$cand"
       break
@@ -51,6 +50,7 @@ SPVC_DIR="${SPVC_INC:-}"
 if [ -z "$SPVC_DIR" ]; then
   for cand in \
     "$ROOT/ext/spirv-cross" \
+    "$ROOT/target/spvc/include" \
     "/opt/homebrew/include/spirv_cross" \
     "/usr/local/include/spirv_cross"; do
     if [ -n "$cand" ] && [ -f "$cand/spirv_cross_c.h" ]; then

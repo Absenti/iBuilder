@@ -5,20 +5,20 @@
 #   HOST_WORK=<dir> HOST_OUT=<dir> scripts/build-host.sh device
 #
 # What it does (docs/ENGINE.md has the why):
-#   1. APFS-clones the patched engine tree the app ships ($W/out-stage/out-engine/engine = nxnative a3663659 + 54 NX2Apple patches + iOSBuilder paches/engine/*) into $HOST_WORK/engine,
+#   1. APFS-clones the patched engine tree the app ships ($W/out-stage/out-engine/engine = nxnative a3663659 + 54 NX2Apple patches + base engine patches) into $HOST_WORK/engine,
 #      applies engine-patches/0[45]*.patch in name order (04NN: upstream and our own; 05NN: adapted from other MIT ports; a patch kept for a decision lives in engine-patches/optional/, never applied) with `patch -p1 --forward` (the first that does not apply stops the build and is named), then paches/0006 (hle_svc.c:
 #      DM_AS_AT; tools/build_host_ios.sh applies it to the tree itself with git for the length of its compile, which a copy does not need).
 #   2. checks the shader chain id of that tree (dm/gfx/nvn/dmsh_chain.h, and dmsh_chain.py --header regenerated) equals EXPECT_CHAIN: if it moved, every game's shader library would have to be
 #      rebuilt, so the build STOPS (CHAIN_ANY=1 only prints it).
 #   3. makes a mirror "repo" under $HOST_WORK/repo from COPIES of the worktree's tools/, load/ and paches/ (without 0006, see above) and of out-stage/out-video's decoder archives, and runs the
 #      worktree's own load/prebuild_loadable.sh (-> tools/build_host_ios.sh, tools/fix_tlv.py, the engine's DmGameMarker.m / ShellGlue.m, load/front_*.m) from that copy, with
-#      NXPOCKET_ENGINE and IOSBUILDER_OUT pointing into $HOST_WORK. The mirror's tools/build_video_ios.sh is a stub that fails: the decoder archives are inputs, never rebuilt here.
+#      NXPOCKET_ENGINE and IBUILDER_OUT pointing into $HOST_WORK. The mirror's tools/build_video_ios.sh is a stub that fails: the decoder archives are inputs, never rebuilt here.
 #   4. verifies each dylib (platform and minos, every symbol the old prebuilt exported still exported, every symbol the app's shim and boot.rs resolve, the chain id and the patch markers as
 #      strings) and only then writes dist/host/: the two dylibs and HOST-MANIFEST.txt (what the tree is made of, sha256 of every patch, toolchain, chain id, sha256 of the dylibs).
 #
-# Reads (never written): the iOSBuilder tree with the newest work ($IOSBUILDER_WORKTREE, default $IOSBUILDER; its out-stage engine, tools/, load/, paches/, out-load-ui/ prebuilt for the export
+# Reads (never written): the host build worktree ($IBUILDER_HOST_WORKTREE: its out-stage engine, tools/, load/, paches/, out-load-ui/ prebuilt for the export
 # comparison, out-stage/out-video/) and engine-patches/. Writes only $HOST_WORK (default <repo>/target/host-work) and $HOST_OUT (default <repo>/dist/host). No git anywhere; nothing of the app is built.
-# No machine path is built in: IOSBUILDER_WORKTREE (or IOSBUILDER) comes from the environment or from the optional gitignored scripts/local.env, which this script sources first
+# No machine path is built in: IBUILDER_HOST_WORKTREE comes from the environment or from the optional gitignored scripts/local.env, which this script sources first
 # (scripts/local.env.example documents it); when neither is set the script stops and names the variable.
 # IBUILDER_ENGINE_NEXT=1 (scripts/lib-engine-next.sh, docs/BUILDING.md, docs/ENGINE-UPSTREAM-SYNC.md): the same script on the NEXT engine base (nxnative 34a7b06 + NX2Apple v1.5.2, `scripts/make-next-base.sh`)
 # with engine-patches-next/ and the re-cut host-level patches, into target/host-work-next and dist/host-next (dist/host is never written). Without it every line below is the shipped build.
@@ -29,15 +29,15 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$ROOT/scripts/local.env" ] && . "$ROOT/scripts/local.env"
 . "$ROOT/scripts/lib-engine-next.sh"   # IBUILDER_ENGINE_NEXT=1: the next engine base and every variable that goes with it (unset: nothing is exported, this script is what it was)
-W="${IOSBUILDER_WORKTREE:-${IOSBUILDER:-}}"
-[ -n "$W" ] || { echo "FAIL: IOSBUILDER_WORKTREE is not set (nor IOSBUILDER): point it at the iOSBuilder tree that holds out-stage/, tools/, load/ and paches/ (environment or scripts/local.env; see scripts/local.env.example)" >&2; exit 2; }
+W="${IBUILDER_HOST_WORKTREE:-${IOSBUILDER_WORKTREE:-${IOSBUILDER:-}}}"
+[ -n "$W" ] || { echo "FAIL: IBUILDER_HOST_WORKTREE is not set: point it at the host build tree that holds out-stage/, tools/, load/ and paches/ (environment or scripts/local.env; see scripts/local.env.example)" >&2; exit 2; }
 BASE_ENGINE="${NXPOCKET_ENGINE_BASE:-$W/out-stage/out-engine/engine}"
 VIDEO_SRC="${HOST_VIDEO_DIR:-$W/out-stage/out-video}"
 HOST_WORK="${HOST_WORK:-$ROOT/target/host-work}"
 HOST_OUT="${HOST_OUT:-$ROOT/dist/host}"
 EXPECT_CHAIN="${EXPECT_CHAIN:-6c53446391cc}"
 PATCH_DIR="${ENGINE_PATCH_DIR:-$ROOT/engine-patches}"
-# opt-in, for an engine base other than the shipped one (docs/ENGINE-UPSTREAM-SYNC.md): HOST_PACHES_DIR holds re-cut copies of iOSBuilder's paches/0006, 0007, 0008, 0009, 0012, 0013
+# opt-in, for an engine base other than the shipped one (docs/ENGINE-UPSTREAM-SYNC.md): HOST_PACHES_DIR holds re-cut copies of the host patches 0006, 0007, 0008, 0009, 0012, 0013
 # (engine-patches-next/host); each replaces the same-named file of $W/paches (the one in the mirror repo for 0007..0013, the one applied to the engine copy for 0006).
 # HOST_MARKERS_SKIP names switches (markers) that a patch dropped from the series no longer puts in the dylib. Both unset: the shipped build, unchanged.
 HOST_PACHES_DIR="${HOST_PACHES_DIR:-}"
@@ -192,6 +192,7 @@ for KIND in "${KINDS[@]}"; do
   say "4. $KIND: load/prebuild_loadable.sh $KIND  (engine $ENGINE, out $HOST_WORK/out-$PLAT)"
   K0=$SECONDS
   rm -rf "${HOST_WORK:?}/out-$PLAT"   # prebuild_loadable.sh compiles the host objects only when its output folder has none: a stale folder would be reused as is
+  # External prebuild_loadable.sh / build_host_ios.sh read IOSBUILDER_OUT for their output folder.
   NXPOCKET_ENGINE="$ENGINE" IOSBUILDER_OUT="$HOST_WORK/out-$PLAT" bash "$MIR/load/prebuild_loadable.sh" "$KIND" > "$HOST_WORK/logs/prebuild-$PLAT.log" 2>&1
   rc=$?
   DYL="$HOST_WORK/out-$PLAT/host-prebuilt-loadable-$PLAT.dylib"
@@ -335,7 +336,7 @@ STAMP="$(dirname "$BASE_ENGINE")/stamp.txt"
   echo "base tree metadata fingerprint (find|stat|sha256, unchanged by this build): $BASE_AFTER"
   echo "built tree: a clone of it + engine-patches/0[45]* + paches/0006; shader chain id $CHAIN (dmsh_chain.h = dmsh_chain.py --header = expected $EXPECT_CHAIN)"
   echo
-  echo "== patches in the shipped tree (iOSBuilder paches/engine, name \\t sha256 prefix; from its stamp)"
+  echo "== patches in the shipped tree (base engine patches, name \\t sha256 prefix; from its stamp)"
   tail -n +3 "$STAMP" 2>/dev/null | sed 's/^/  /'
   echo
   echo "== patches applied by this build, in order (name, sha256, files touched)"

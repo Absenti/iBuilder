@@ -10,8 +10,8 @@
 
 > **Correction du 2026-11-28 (soir), mesurée — à lire avant le reste.** Ce document avait été écrit sur le
 > mauvais arbre. L'arbre que `scripts/build-host.sh` construit, donc celui de l'hôte que l'app embarque, n'est
-> **pas** `iOSBuilder/engine` (→ `iPorterNX/third_party/NX2Apple/engine`, `e9f2af6`, `nvn_mtl.m` = 18 050
-> lignes) : c'est `$IOSBUILDER_WORKTREE/out-stage/out-engine/engine` (`nvn_mtl.m` = 20 792 lignes, blob
+> **pas** `target/deps/engine` (→ `iPorterNX/third_party/NX2Apple/engine`, `e9f2af6`, `nvn_mtl.m` = 18 050
+> lignes) : c'est `$IBUILDER_HOST_WORKTREE/out-stage/out-engine/engine` (`nvn_mtl.m` = 20 792 lignes, blob
 > `81ed2a5961a9`, stamp `75c73361`) **plus** `engine-patches/0401..0539` appliqués dans l'ordre des noms
 > → `nvn_mtl.m` = **22 946** lignes, blob **`35d43858ab76`** — exactement la base des lignes `index` de 0541.
 > 0541 était donc juste, et c'était 0542 qui était coupé contre le mauvais arbre : `scripts/build-host.sh
@@ -22,7 +22,7 @@
 > sont au §5.
 
 Vérification datée du **2026-11-28**. Moteur lu **en lecture seule** :
-`iOSBuilder/engine` → `iPorterNX/third_party/NX2Apple/engine`, dépôt propre sur la branche `nx2apple`
+`target/deps/engine` → `iPorterNX/third_party/NX2Apple/engine`, dépôt propre sur la branche `nx2apple`
 (HEAD `e9f2af6`), `dm/gfx/nvn/nvn_mtl.m` = **18 050 lignes**, `dm/gfx/nvn/hle_nvn.c` = 3 907 lignes.
 **Aucun fichier du moteur n'a été modifié.** Le patch 0542 de ce passage a été vérifié sur une copie
 `/tmp` (`git apply --check` puis `git apply`), jamais sur l'arbre lié.
@@ -196,16 +196,16 @@ chaque draw (et non dans le chemin de draw, où il serait trop tard pour annuler
 
 ```
 candidat                                                      nvn_mtl.m   blob           qui l'utilise
-iOSBuilder/engine -> NX2Apple/engine (e9f2af6)                18 050      636fe79c1aae   personne ici (lu par le recensement des §1-3)
-$IOSBUILDER_WORKTREE/out-stage/out-engine/engine              20 792      81ed2a5961a9   NXPOCKET_ENGINE_BASE de scripts/build-host.sh
+engine -> NX2Apple/engine (e9f2af6)                18 050      636fe79c1aae   personne ici (lu par le recensement des §1-3)
+$IBUILDER_HOST_WORKTREE/out-stage/out-engine/engine              20 792      81ed2a5961a9   NXPOCKET_ENGINE_BASE de scripts/build-host.sh
   + engine-patches/0401..0539 (patch -p1, ordre des noms)     22 946      35d43858ab76   = index de 0541 ; target/host-work/engine du build du 2026-11-27 (dist/host/HOST-MANIFEST.txt)
   + 0541                                                      23 025      d43f4ea7391d   = index de 0542
   + 0542                                                      23 185      af711d617234
 ```
 
-`scripts/local.env` : `IOSBUILDER_WORKTREE` = le worktree `repo-review-5846ea` d'iOSBuilder, dont
+`scripts/local.env` : `IBUILDER_HOST_WORKTREE` = le worktree `repo-review-5846ea` du dépôt hôte, dont
 `out-stage/out-engine/engine` est la base de `build-host.sh` (stamp `75c73361…`, nxnative `a3663659`) ;
-`IBUILDER_NX2APPLE_ENGINE` et `IOSBUILDER/engine` désignent l'arbre à 18 050 lignes, que seul l'oracle de
+`IBUILDER_NX2APPLE_ENGINE` et `IBUILDER_ENGINE_DM` désignent l'arbre à 18 050 lignes, que seul l'oracle de
 profils lit. Le build avec 0542 dans sa version précédente s'arrêtait : « 0542-nvn-msaa-resolve-fusion.patch
 does not apply to the patched engine … 2 out of 6 hunks failed ». Les lignes des symboles de §1 dans la base
 réelle : `mtl_sub_begin` 2562, `rp_end()` 2619, `enc_r_begin_pass` 2744, `tex_mtl` 6337, `tex_mtl_all` 6564,

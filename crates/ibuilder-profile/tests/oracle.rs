@@ -13,7 +13,7 @@ use ibuilder_profile::derive::{DeriveConfig, derive};
 use ibuilder_profile::facts::facts_of;
 use ibuilder_profile::game::{Game, render_profile};
 use ibuilder_profile::guess::{guess, report};
-use ibuilder_testkit::{IOSBUILDER, SCRATCH_OLD as SCRATCH};
+use ibuilder_testkit::{FIXTURES, SCRATCH_OLD as SCRATCH};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,7 +49,7 @@ fn bundle() -> Option<PathBuf> {
 fn gameapp() -> Option<PathBuf> {
     [
         format!("{SCRATCH}/oracle/gameapp"),
-        format!("{IOSBUILDER}/gameapp"),
+        format!("{FIXTURES}/gameapp"),
     ]
     .into_iter()
     .map(PathBuf::from)
@@ -108,8 +108,8 @@ fn helper(name: &str) -> PathBuf {
 }
 
 fn grizzy_inputs() -> Option<(PathBuf, PathBuf, PathBuf)> {
-    let img = PathBuf::from(format!("{IOSBUILDER}/out/ref-img-grizzy"));
-    let man = PathBuf::from(format!("{IOSBUILDER}/out/ref-out-grizzy"));
+    let img = PathBuf::from(format!("{FIXTURES}/out/ref-img-grizzy"));
+    let man = PathBuf::from(format!("{FIXTURES}/out/ref-out-grizzy"));
     let r = (img.join("RomFS.img").exists()
         && img.join("ExeFS/main").exists()
         && man.join("romfs_manifest.tsv").exists())
@@ -154,14 +154,13 @@ fn grizzy_derive_matches_the_stored_python_output_and_the_orchestrator() {
         let game = fs::read_to_string(pdir.join("game.tsv")).unwrap();
         let prof = fs::read_to_string(&out).unwrap();
         // stored Python output of 2026-11-17 (lines 1-3 hold the container paths it ran from)
-        let g_old = fs::read_to_string(format!("{IOSBUILDER}/out-prof/derived-game.tsv")).unwrap();
+        let g_old = fs::read_to_string(format!("{FIXTURES}/out-prof/derived-game.tsv")).unwrap();
         assert_eq!(
             lines_after(&game, 3),
             lines_after(&g_old, 3),
             "{tag}: game.tsv differs from the stored Python output"
         );
-        let p_old =
-            fs::read_to_string(format!("{IOSBUILDER}/out-prof/derived-profile.tsv")).unwrap();
+        let p_old = fs::read_to_string(format!("{FIXTURES}/out-prof/derived-profile.tsv")).unwrap();
         assert_eq!(
             lines_after(&prof, 1),
             lines_after(&p_old, 1),
@@ -169,7 +168,7 @@ fn grizzy_derive_matches_the_stored_python_output_and_the_orchestrator() {
         );
         // the orchestrator's rendered profile: the runtime keys must be identical (docs/PROFILE-DERIVED.md section 3)
         let harness =
-            fs::read_to_string(format!("{IOSBUILDER}/out-prof/harness-profile.tsv")).unwrap();
+            fs::read_to_string(format!("{FIXTURES}/out-prof/harness-profile.tsv")).unwrap();
         let c = compare("profile.tsv", &rows_of(&prof), &rows_of(&harness));
         assert!(
             c.different.is_empty() && c.not_derived.is_empty() && c.extra.is_empty(),
@@ -447,7 +446,7 @@ fn compare_profile_text_matches_python() {
         return;
     };
     let w = work("compare");
-    let old = PathBuf::from(format!("{IOSBUILDER}/out-prof"));
+    let old = PathBuf::from(format!("{FIXTURES}/out-prof"));
     if !old.join("derived-game.tsv").exists() {
         ibuilder_testkit::skip("compare_profile: out-prof fixtures absent");
         return;

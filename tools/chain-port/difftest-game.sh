@@ -6,7 +6,7 @@
 #   3. the build: Rust `shaderbuild --finisher rust` and the Python's dmsh_build.py (source mode), the same translator and SPIRV-Cross (the engine tree's Mac binaries), then `libdiff`
 #      (c1_full.tsv / cb_extent.tsv: their header line holds the build's time). [keys file]: a partial build of those shader keys (both sides).
 # Env: ENGINE (default target/engine-sync/base-next), CHAIN (default ce42b3f44d72), JOBS (6), PULLING (0), STEP (split | build | build-rs: the Rust build and the comparison only | all, default all),
-#      PY (python3), SHADER_DEVICE / IOSBUILDER_WORKTREE, RS_ENGINE (the engine folder the Rust build takes its tools from, default ENGINE: tools/chain-port/bridge-engine.sh makes one with the bridge)
+#      PY (python3), SHADER_DEVICE / IBUILDER_FIXTURES_WORKTREE, RS_ENGINE (the engine folder the Rust build takes its tools from, default ENGINE: tools/chain-port/bridge-engine.sh makes one with the bridge)
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 [ -f "$ROOT/scripts/local.env" ] && . "$ROOT/scripts/local.env"

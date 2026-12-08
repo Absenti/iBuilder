@@ -132,8 +132,7 @@ The app's own interface fonts (DM Sans, Outfit, SIL OFL 1.1) are listed in secti
 
 The console's shared system fonts belong to Nintendo and are **not** included, distributed or derived here.
 A game that waits for a system font does not boot, so `scripts/bundle-data.sh` copies six stand-ins into the bundle's
-`dm/font/` folder, from the first of `FONT_STANDINS_DIR`, `dist/font/`, the engine tree's `dm/font/` or
-`$IOSBUILDER/out-font/` that has any:
+`dm/font/` folder, from the first of `FONT_STANDINS_DIR`, `dist/font/`, or the engine tree's `dm/font/` that has any:
 
 * the five text cuts (`standard.ttf`, `chinese_simplified.ttf`, `chinese_simplified_ext.ttf`, `chinese_traditional.ttf`,
   `korean.ttf`) are unhinted subsets of ONE source font, cut by the engine's `make_shared_fonts.py` (fontTools, MIT).

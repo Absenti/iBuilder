@@ -18,7 +18,7 @@ These crates run the whole build chain for one game inside one process:
 | `ibuilder-cli` | The `ibuilder` command line for the Mac, and the real adapter set (the FFI links it with `--features real-stages`). |
 | `ibuilder-alloc` | A global allocator that returns big blocks to the kernel (see Memory). |
 
-Original it replaces: the CPython-based driver of the iOSBuilder app (`gameapp_pipeline.py`, its C bridge and the
+Original it replaces: the CPython-based driver of the legacy app (`gameapp_pipeline.py`, its C bridge and the
 app-side run-marker logic). The stage workers are other crates (`ibuilder-profile`, `-rewrite`, `-macho`, `-sign`,
 `-shadersplit`, `-shaderbuild`, `-mods`, `-nup`) plugged in through adapters.
 
@@ -208,7 +208,7 @@ cargo test --release -p ibuilder-pipeline -p ibuilder-ffi -p ibuilder-cli -p ibu
 | `ibuilder-cli` `tests/cli.rs`, `mods_chain.rs`, `shaders_glue.rs`, `stale_extract.rs` | layout, mock run, exit codes, mods through the real rewriter, cache folder naming |
 | `ibuilder-alloc` unit tests and `tests/footprint.rs` | size classes, grow/shrink across the boundary; a 256 MiB buffer is +256 MiB of footprint and then back |
 
-Tests that need game files are `#[ignore]` or skip when the files are absent; they need the original iOSBuilder
+Tests that need game files are `#[ignore]` or skip when the files are absent; they need the legacy reference
 checkout (read only). Example: `cargo test --release -p ibuilder-cli --test grizzy_e2e -- --ignored --nocapture`
 (add `--features shader-host-tools` and the test name `grizzy_end_to_end_with_shaders` for stage 3). The FFI builds for
 `aarch64-apple-ios` and `aarch64-apple-ios-sim`; the symbol check of `scripts/build-ios-ffi.sh` uses `nm -gU --no-llvm-bc`.
@@ -226,7 +226,7 @@ scripts/e2e-grizzy.sh kill   NAME SECONDS [options...]    # SIGTERM after SECOND
 scripts/e2e-grizzy.sh verify NAME                         # the checks below
 ```
 
-Environment: `IOSBUILDER` (required; the original checkout holding the game inputs, host dylib and the oracle outputs;
+Environment: `IBUILDER_FIXTURES` (required; the original checkout holding the game inputs, host dylib and the oracle outputs;
 or set it in `scripts/local.env`, see `scripts/local.env.example`), `IBUILDER`, `LIBDIFF`, `E2E_ROOT`, `ENGINE`,
 `CHAIN` (the host's shader chain id), `PYLIB` (the original's full library image; check 3 is skipped without it).
 Nothing is written outside `E2E_ROOT`. Typical sequence: `run cold`, `run warm` (same name again: everything cached),

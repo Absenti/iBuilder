@@ -1,6 +1,6 @@
 [package]
 name = "ibuilder-sign"
-description = "In-process ad-hoc Mach-O code signature (port of iOSBuilder pipeline/adhoc_sign.py) behind a swappable Signer trait"
+description = "In-process ad-hoc Mach-O code signature behind a swappable Signer trait"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

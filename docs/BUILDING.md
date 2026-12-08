@@ -11,28 +11,27 @@ A Mac with:
   for themselves.
 * A .NET SDK, for the NativeAOT shader bridge (`shader-bridge/`, `net9.0`; the runtime pack is downloaded on first
   publish). No iOS workload is needed.
-* `ldid` (`brew install ldid`), else the IPA is signed with `codesign` ad hoc; Python 3.
-* A checkout of the original iOSBuilder project, used only as a read-only input. **It is not public, and the app cannot
-  be built without it**: the build takes from it the prebuilt engine host (or the patched engine tree that
-  `scripts/build-host.sh` rebuilds the host from), the SPIRV-Cross archives and the zsign, OpenSSL and zstd sources.
-  Nothing in this repository writes there.
-* CMake and network access once, for glslang (OpenGL games): `scripts/build-glslang.sh` fetches the pinned release
-  (16.6.0, tarball sha256 checked) into `target/glslang/` and builds its static libraries; `scripts/build-app.sh` runs
-  it when the archive is missing.
+* `cmake`, `ldid` and `xcodegen` (`brew install cmake ldid xcodegen`), plus Python 3.
+* **Standalone build (default)**: run `./scripts/fetch-deps.sh` once to download and verify every third-party dependency (`zsign` + `app/patches/zsign-inapp.patch`, `OpenSSL.xcframework`, `zstd`, `SPIRV-Cross`, `glslang`, the pinned `NX2Apple`/`nxnative` engine tree, and the prebuilt engine host + freely licensed shared fonts from the latest release IPA) into gitignored `target/` and `dist/` folders. No private checkout or `scripts/local.env` is required.
+* **Maintainer / host-rebuild setup (optional)**: if you also rebuild the engine host dylibs from scratch (`scripts/build-host.sh`), point `IBUILDER_HOST_WORKTREE` in `scripts/local.env` at a host build worktree (read-only). Nothing in this repository writes there.
 
 Your dumps, keys and certificates are never needed by the build and must never be committed.
 
 ## Configure
 
+For a standalone build from a fresh clone, no configuration file is needed:
+
+```bash
+./scripts/fetch-deps.sh          # prepares target/deps/, target/spvc/, target/glslang/, dist/host/ and dist/font/
+```
+
+For maintainer workflows (rebuilding the host dylib or running local oracle tests), copy and edit `scripts/local.env`:
+
 ```bash
 cp scripts/local.env.example scripts/local.env     # ignored by git; edit it
 ```
 
-`IOSBUILDER` (the checkout) is enough to build the app. Optional: `IOSBUILDER_WORKTREE` (a tree with newer work,
-default `$IOSBUILDER`), `IBUILDER_SCRATCH` (generated oracle outputs for the byte-compare tests), `IBUILDER_ENGINE_DM`
-(the engine tree the shader bridge and the bundle data are taken from). Every script sources `scripts/local.env` first
-and so do the Rust tests; an exported variable wins over the file. A script that needs a missing variable stops and
-names it.
+Optional overrides in `scripts/local.env`: `DEPS_DIR` (default `target/deps`), `IBUILDER_ENGINE_DM` (the engine tree the shader bridge and bundle data are taken from, default `target/deps/engine`), `IBUILDER_HOST_WORKTREE` (only for `scripts/build-host.sh`), `IBUILDER_FIXTURES` and `IBUILDER_SCRATCH` (optional oracle fixtures for byte-compare tests). Every script sources `scripts/local.env` first and so do the Rust tests; an exported variable wins over the file. A script that needs a missing variable stops and names it.
 
 ## Gates and tests
 
@@ -46,7 +45,7 @@ scripts/l10n-extract.sh && scripts/check-l10n.sh     # after adding or changing 
 scripts/build-ios-ffi.sh                             # libibuilder_ffi.a for device and simulator
 ```
 
-A test whose input (a dump, keys, an iOSBuilder output) is missing **skips**; it never fails.
+A test whose input (a dump, keys, or an external oracle fixture) is missing **skips**; it never fails.
 
 ## Build the app
 
@@ -117,7 +116,7 @@ only `HyperBuild.plist`.
 ### Fonts
 
 A game needs the Switch's shared fonts. `scripts/bundle-data.sh` copies six stand-ins from the first of
-`FONT_STANDINS_DIR`, `dist/font/`, the engine tree's `dm/font/` and `$IOSBUILDER/out-font/` that has any. Stand-ins made
+`FONT_STANDINS_DIR`, `dist/font/`, and the engine tree's `dm/font/` that has any. Stand-ins made
 with the engine's defaults are derived from macOS's Arial Unicode and Arial Rounded Bold: such an IPA is for your own
 phone and must never be shared (see [../NOTICE.md](../NOTICE.md)). For an IPA you share, make the stand-ins from a
 freely licensed font and point the build at them:
@@ -137,12 +136,12 @@ The app grafts each game onto a prebuilt engine host (`host-prebuilt-loadable-{i
 
 | | default (unset / `0`) | `IBUILDER_ENGINE_NEXT=1` |
 | --- | --- | --- |
-| engine | nxnative a3663659 + the 54 NX2Apple patches + `paches/engine`, the tree of the iOSBuilder checkout | nxnative 34a7b06 + the 41 patches of NX2Apple v1.5.2 (`scripts/make-next-base.sh`) |
-| patches | `engine-patches/` and the iOSBuilder `paches/0006..0013` | `engine-patches-next/` and `engine-patches-next/host/` (a re-cut of the same series, `engine-patches-next/PORTING.tsv` says patch by patch what became of each) |
+| engine | nxnative a3663659 + the 54 NX2Apple patches + base engine patches | nxnative 34a7b06 + the 41 patches of NX2Apple v1.5.2 (`scripts/make-next-base.sh`) |
+| patches | `engine-patches/` and host patches `0006..0013` | `engine-patches-next/` and `engine-patches-next/host/` (a re-cut of the same series, `engine-patches-next/PORTING.tsv` says patch by patch what became of each) |
 | shader chain | `6c53446391cc` | `ce42b3f44d72` |
 | host written to | `dist/host/` | `dist/host-next/` (`dist/host` is never touched) |
 | work folder | `target/host-work` | `target/host-work-next` |
-| data of the IPA (game tables, host sources, chain id) | `$IBUILDER_ENGINE_DM`, else the iOSBuilder `engine/` tree | the patched tree the host build left in `target/host-work-next/engine` (`IBUILDER_ENGINE_NEXT_DM` names another) |
+| data of the IPA (game tables, host sources, chain id) | `$IBUILDER_ENGINE_DM`, else `target/deps/engine` | the patched tree the host build left in `target/host-work-next/engine` (`IBUILDER_ENGINE_NEXT_DM` names another) |
 
 Nothing else changes with the variable unset: `scripts/build-host.sh`, `scripts/bundle-data.sh` and `scripts/package-ipa.sh` make what they made. The variable is read by `scripts/lib-engine-next.sh`, which every one of them
 sources; it lists, with the reason of each, what the switch sets (`NXPOCKET_ENGINE_BASE`, `ENGINE_PATCH_DIR`, `HOST_PACHES_DIR`, `EXPECT_CHAIN`, `HOST_WORK`, `HOST_OUT`, `DM_DATA_CONST_ADDR`, ...); a variable already in the environment wins.

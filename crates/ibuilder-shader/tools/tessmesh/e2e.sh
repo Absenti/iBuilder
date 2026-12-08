@@ -1,6 +1,6 @@
 #!/bin/zsh
 # e2e.sh <name> [--random N] [--seed S]: a synthetic game (make_game.py), the Python build (phone driver, real translator + fake answers) and the Rust build (shaderbuild --finisher rust)
-# over it, then libdiff. Env: S2, OLD (see run.sh), IOSBUILDER, TARGET (cargo target dir). Output: $S2/sh3/<name>/{game,py,rs}
+# over it, then libdiff. Env: S2, OLD (see run.sh), IBUILDER_ENGINE_DM (or IBUILDER_FIXTURES), TARGET (cargo target dir). Output: $S2/sh3/<name>/{game,py,rs}
 ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)   # the repository
 [ -f "$ROOT/scripts/local.env" ] && . "$ROOT/scripts/local.env"   # scripts/local.env.example
 S2=${S2:-${IBUILDER_SCRATCH:?IBUILDER_SCRATCH is not set (the scratch folder; environment or scripts/local.env, see scripts/local.env.example)}}
@@ -8,7 +8,7 @@ OLD=${OLD:-${IBUILDER_SCRATCH_OLD:-$S2}}
 TARGET=${TARGET:-$S2/target-sh3}
 T=$ROOT/crates/ibuilder-shader/tools/tessmesh
 PY=$OLD/ref/venv/bin/python
-REAL=${IOSBUILDER:?IOSBUILDER is not set (the original iOSBuilder checkout; environment or scripts/local.env, see scripts/local.env.example)}/engine/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate
+REAL=${IBUILDER_ENGINE_DM:-${IBUILDER_FIXTURES:?set IBUILDER_ENGINE_DM or IBUILDER_FIXTURES (environment or scripts/local.env, see scripts/local.env.example)}/engine}/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate
 N=$1; shift
 D=$S2/sh3/$N; rm -rf $D; mkdir -p $D
 GAME_TSV=$OLD/shader/profile/0100DFA027504000/game.tsv PYTHONDONTWRITEBYTECODE=1 $PY -I $T/make_game.py $S2/sh3/engine $S2/sh3/enginetests $D/game "$@" || exit 2

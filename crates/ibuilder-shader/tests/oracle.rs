@@ -1,9 +1,9 @@
-//! Oracle tests: the Rust output against the Python's finished files on the same inputs. Fixtures are read-only paths of the iOSBuilder tree and of the scratch folder
+//! Oracle tests: the Rust output against the Python's finished files on the same inputs. Fixtures are read-only paths of the fixtures tree and of the scratch folder
 //! (`SHADER_SCRATCH`, default `$IBUILDER_SCRATCH_OLD/shader`); a missing fixture skips the test with a message, it does not fail.
 use ibuilder_shader::{PostError, oracle::*, romfs::Image, tables};
 use std::path::Path;
 
-use ibuilder_testkit::IOSBUILDER;
+use ibuilder_testkit::FIXTURES;
 
 fn scratch() -> String {
     std::env::var("SHADER_SCRATCH")
@@ -62,8 +62,8 @@ fn verify(cases: &[Case], img: &Image, profile: &str, max_unported: usize) {
 /// the 53 jobs `tools/shader_post.py` was proven on (docs/SHADER-POST.md): 40 ps, 10 cs, 3 vs, against the engine's own library image
 #[test]
 fn manifest_53_jobs_identical_to_the_engines_own_output() {
-    let m = format!("{IOSBUILDER}/out-py2/manifest");
-    let i = format!("{IOSBUILDER}/out-py2/capture-grizzy/refout/b-19d183a2b462.img");
+    let m = format!("{FIXTURES}/out-py2/manifest");
+    let i = format!("{FIXTURES}/out-py2/capture-grizzy/refout/b-19d183a2b462.img");
     if !have(&m) || !have(&i) {
         return;
     }
@@ -118,13 +118,13 @@ fn full_grizzy_chain_identical_to_the_python_build() {
     );
 }
 
-/// c1_guard.py / cb_extent.py over the whole Grizzy library, against the tables of an independent full Mac build of the game (iOSBuilder worktree out-shaders)
+/// c1_guard.py / cb_extent.py over the whole Grizzy library, against the tables of an independent full Mac build of the game (fixtures worktree out-shaders)
 #[test]
 fn tables_identical_to_the_python_tables_of_a_full_mac_build() {
     let img = format!("{}/runs/full-gil-j6/b-ce42b3f44d72.img", scratch());
     let want = format!(
         "{}/out-shaders/0100DFA027504000/profile/0100DFA027504000",
-        ibuilder_testkit::iosbuilder_worktree()
+        ibuilder_testkit::fixtures_worktree()
     );
     if !have(&img) || !have(&want) {
         return;

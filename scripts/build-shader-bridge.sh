@@ -8,9 +8,9 @@
 #   scripts/build-shader-bridge.sh [device|simulator|both]     (default: device)
 #
 # Inputs (never modified in place, copied per run):
-#   $IOSBUILDER/dm/gfx/tools/dmsh_xlate/{Program.cs,dmsh_xlate.csproj}
-#   $IOSBUILDER/dm/third_party/ryujinx/src/{Ryujinx.Graphics.Shader,Spv.Generator}
-#   $IOSBUILDER/dm/third_party/ryujinx/src/Ryujinx.Common/{Utilities,Memory,Pools} files the
+#   $ENGINE/dm/gfx/tools/dmsh_xlate/{Program.cs,dmsh_xlate.csproj}
+#   $ENGINE/dm/third_party/ryujinx/src/{Ryujinx.Graphics.Shader,Spv.Generator}
+#   $ENGINE/dm/third_party/ryujinx/src/Ryujinx.Common/{Utilities,Memory,Pools} files the
 #   translator needs (the list below).
 #
 # Output:
@@ -24,9 +24,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ "$ENGINE_NEXT" = 1 ]; then
   ENGINE="${IBUILDER_ENGINE_DM:-$NEXT_ENGINE_TREE}"
 else
-  ENGINE="${IBUILDER_ENGINE_DM:-${IOSBUILDER:-}}"
+  ENGINE="${IBUILDER_ENGINE_DM:-${DEPS_DIR:-$ROOT/target/deps}/engine}"
 fi
-[ -n "$ENGINE" ] || { echo "build-shader-bridge.sh: IOSBUILDER (or IBUILDER_ENGINE_DM) is not set; see scripts/local.env.example" >&2; exit 2; }
+[ -n "$ENGINE" ] || { echo "build-shader-bridge.sh: no engine tree (run scripts/fetch-deps.sh, or set IBUILDER_ENGINE_DM)" >&2; exit 2; }
 ENGINE="${ENGINE%/}"
 [ -d "$ENGINE/dm" ] || ENGINE="$ENGINE/engine"
 [ -d "$ENGINE/dm" ] || { echo "build-shader-bridge.sh: no dm/ under $ENGINE" >&2; exit 2; }

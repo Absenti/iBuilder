@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The engine's own stage 3 (shader_split.py, then dmsh_build.py) on the Mac, as the phone's Python driver runs it (iOSBuilder gameapp/shader_device.py: in process, source mode), for
+"""The engine's own stage 3 (shader_split.py, then dmsh_build.py) on the Mac, as the phone's Python driver runs it (gameapp/shader_device.py: in process, source mode), for
 the differential check of the Rust stage 3 against a given engine tree (docs/SHADER-CHAIN-PORT.md). Nothing of the engine tree is written (bytecode is not written: run with -B).
 
   oracle.py split --engine E --romfs RomFS.img --main ExeFS/main --pkg DIR --tables DIR --profile DIR --game ID [--jobs N]
@@ -7,7 +7,7 @@ the differential check of the Rust stage 3 against a given engine tree (docs/SHA
 
 --profile: the folder holding <game id>/game.tsv (the split reads the game's profile there; the build copies it). The build's translator and SPIRV-Cross are the engine tree's own Mac
 binaries (dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate, spirv_cross_bin/spirv-cross), run as child processes behind shader_device's tool callables.
-SHADER_DEVICE: the driver (default $IOSBUILDER_WORKTREE/gameapp/shader_device.py). Its ctypes stand-in lacks ctypes.util, which nxnative 34a7b06's forge.py imports: the real
+SHADER_DEVICE: the driver (default $IBUILDER_FIXTURES_WORKTREE/gameapp/shader_device.py). Its ctypes stand-in lacks ctypes.util, which nxnative 34a7b06's forge.py imports: the real
 ctypes.util is imported first and the stand-in given a `util` with no library, as the phone has none (forge.py then takes its pure-Python path)."""
 import argparse, os, subprocess, sys, time, types
 
@@ -19,8 +19,8 @@ ap.add_argument('--out'); ap.add_argument('--chain'); ap.add_argument('--jobs', 
 ap.add_argument('--pulling', default='0'); ap.add_argument('--tables-out', dest='tables_out', default='1'); ap.add_argument('--keys')
 a = ap.parse_args()
 
-sd_path = os.environ.get('SHADER_DEVICE') or os.path.join(os.environ.get('IOSBUILDER_WORKTREE', ''), 'gameapp', 'shader_device.py')
-if not os.path.isfile(sd_path): sys.exit(f'no shader_device.py at {sd_path!r} (SHADER_DEVICE or IOSBUILDER_WORKTREE)')
+sd_path = os.environ.get('SHADER_DEVICE') or os.path.join(os.environ.get('IBUILDER_FIXTURES_WORKTREE', ''), 'gameapp', 'shader_device.py')
+if not os.path.isfile(sd_path): sys.exit(f'no shader_device.py at {sd_path!r} (SHADER_DEVICE or IBUILDER_FIXTURES_WORKTREE)')
 sys.path.insert(0, os.path.dirname(os.path.abspath(sd_path)))
 import ctypes.util, multiprocessing.util  # noqa: E402,F401  (the real ones, in sys.modules before the sandbox replaces ctypes and multiprocessing: 34a7b06's shader_split.py imports multiprocessing.util)
 import shader_device as sd  # noqa: E402

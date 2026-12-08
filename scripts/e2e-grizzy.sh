@@ -12,33 +12,33 @@
 #
 # Environment (all read only inputs; nothing is ever written outside $E2E_ROOT):
 #   IBUILDER   the CLI binary                [target/release/ibuilder]        LIBDIFF   libdiff (ibuilder-shaderbuild)   [target/release/libdiff]
-#   E2E_ROOT   where the output folders go   [$TMPDIR/ibuilder-e2e]           IOSBUILDER  the checkout holding the Grizzy inputs, the host dylib, the oracle  [required: environment or scripts/local.env]
-#   ENGINE     the engine folder (dm/gfx/tools/{dmsh_xlate_bin,spirv_cross_bin} are RUN; dm/games and dm/host are READ as the profile bundle)   [$IOSBUILDER/engine]
+#   E2E_ROOT   where the output folders go   [$TMPDIR/ibuilder-e2e]           IBUILDER_FIXTURES  the folder holding the Grizzy inputs, the host dylib, the oracle  [required: environment or scripts/local.env]
+#   ENGINE     the engine folder (dm/gfx/tools/{dmsh_xlate_bin,spirv_cross_bin} are RUN; dm/games and dm/host are READ as the profile bundle)   [$IBUILDER_FIXTURES/engine]
 #   CHAIN      the host's shader chain       [6c53446391cc]                   PYLIB     the Python's full library image of Grizzy (21,990 shaders)  [none: (3) is skipped without it]
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$ROOT/scripts/local.env" ] && . "$ROOT/scripts/local.env"
-IOS="${IOSBUILDER:?IOSBUILDER is not set: the checkout of the original iOSBuilder project (environment or scripts/local.env; see scripts/local.env.example)}"
+FIX="${IBUILDER_FIXTURES:?IBUILDER_FIXTURES is not set: the folder holding the reference fixtures (environment or scripts/local.env; see scripts/local.env.example)}"
 BIN="${IBUILDER:-$ROOT/target/release/ibuilder}"
 LIBDIFF="${LIBDIFF:-$ROOT/target/release/libdiff}"
 E2E="${E2E_ROOT:-${TMPDIR:-/tmp}/ibuilder-e2e}"
-ENGINE="${ENGINE:-$IOS/engine}"
+ENGINE="${ENGINE:-$FIX/engine}"
 CHAIN="${CHAIN:-6c53446391cc}"
 TID=0100DFA027504000
 cmd="${1:-}"; shift || true
 
 cli() { # <out dir> <report> [options...]
   local out="$1" report="$2"; shift 2
-  exec "$BIN" --exefs "$IOS/out/ref-out-grizzy/ExeFS" --out "$out" --bundle "$ENGINE" --host "$IOS/out-load/host-prebuilt-loadable-ios.dylib" \
-    --romfs "$IOS/out/ref-img-grizzy/RomFS.img" --shaders --shader-chain "$CHAIN" --engine "$ENGINE" --report "$report" "$@"
+  exec "$BIN" --exefs "$FIX/out/ref-out-grizzy/ExeFS" --out "$out" --bundle "$ENGINE" --host "$FIX/out-load/host-prebuilt-loadable-ios.dylib" \
+    --romfs "$FIX/out/ref-img-grizzy/RomFS.img" --shaders --shader-chain "$CHAIN" --engine "$ENGINE" --report "$report" "$@"
 }
 
 case "$cmd" in
 run)
   name="${1:?usage: run NAME [options]}"; shift
   mkdir -p "$E2E"; out="$E2E/$name"; uptime > "$E2E/$name.uptime.before"
-  /usr/bin/time -l "$BIN" --exefs "$IOS/out/ref-out-grizzy/ExeFS" --out "$out" --bundle "$ENGINE" --host "$IOS/out-load/host-prebuilt-loadable-ios.dylib" \
-    --romfs "$IOS/out/ref-img-grizzy/RomFS.img" --shaders --shader-chain "$CHAIN" --engine "$ENGINE" --report "$E2E/$name.report.tsv" "$@" \
+  /usr/bin/time -l "$BIN" --exefs "$FIX/out/ref-out-grizzy/ExeFS" --out "$out" --bundle "$ENGINE" --host "$FIX/out-load/host-prebuilt-loadable-ios.dylib" \
+    --romfs "$FIX/out/ref-img-grizzy/RomFS.img" --shaders --shader-chain "$CHAIN" --engine "$ENGINE" --report "$E2E/$name.report.tsv" "$@" \
     > "$E2E/$name.stdout" 2> "$E2E/$name.time"
   rc=$?; echo "exit=$rc" >> "$E2E/$name.stdout"; uptime > "$E2E/$name.uptime.after"
   cat "$E2E/$name.stdout"; grep -E "real|maximum resident|peak memory" "$E2E/$name.time"; exit $rc ;;
@@ -60,7 +60,7 @@ verify)
   name="${1:?usage: verify NAME}"; out="$E2E/$name"; bad=0
   n=0; d=0
   for m in main sdk subsdk0; do for e in patched.bin fixups.tsv sites.tsv gates.tsv cuts.tsv obs.tsv changed.tsv; do
-    if cmp "$out/extract/rewrite/$m/$m.$e" "$IOS/out-py/pyrewrite/out/$m/$m.$e"; then n=$((n+1)); else d=$((d+1)); fi
+    if cmp "$out/extract/rewrite/$m/$m.$e" "$FIX/out-py/pyrewrite/out/$m/$m.$e"; then n=$((n+1)); else d=$((d+1)); fi
   done; done
   echo "(2) rewrite files identical to the Python oracle: $n of 21, different: $d"; [ "$d" = 0 ] || bad=1
   lib="$out/shaders/$TID/b-$CHAIN.img"

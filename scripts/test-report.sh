@@ -12,7 +12,7 @@
 #
 # usage: scripts/test-report.sh [extra cargo test args, e.g.  --exclude ibuilder-cli   or   -- --include-ignored   or   -- --test-threads=4]   (always the whole workspace)
 # env:   IBUILDER_STRICT_FIXTURES=1  fail on any skip          CARGO_TARGET_DIR  as for cargo (the log lives under it)
-#        IOSBUILDER, IOSBUILDER_WORKTREE, IBUILDER_SCRATCH, IBUILDER_SCRATCH_OLD: where the fixtures are (environment or scripts/local.env, see scripts/local.env.example); without them the
+#        IBUILDER_FIXTURES, IBUILDER_FIXTURES_WORKTREE, IBUILDER_SCRATCH, IBUILDER_SCRATCH_OLD: where the fixtures are (environment or scripts/local.env, see scripts/local.env.example); without them the
 #        tests that need those inputs skip, and the report says so.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

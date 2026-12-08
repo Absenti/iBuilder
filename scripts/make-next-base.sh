@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# scripts/make-next-base.sh [DEST] -- the NEXT engine base tree (docs/ENGINE-UPSTREAM-SYNC.md), the way the shipped one was made (iOSBuilder tools/patched_engine.sh + out-nx2apple):
+# scripts/make-next-base.sh [DEST] -- the NEXT engine base tree (docs/ENGINE-UPSTREAM-SYNC.md):
 #   1. LNPANDY/NX2Apple at NX2APPLE_REF (default e64ecbbc, v1.5.4) cloned into target/engine-sync/nx2apple (blobless, only tools/ and patches/ checked out), and its own
 #      `python3 tools/engine.py sync`: seedds/nxnative at the pin of .upstream-ref (100a5f2f) + the patches of patches/series (git am -3) + one commit of generated files;
-#   2. engine-patches-next/base/*.patch (the four iOSBuilder paches/engine patches that are not upstream: 0202, 0203, 0206, 0301, re-cut) applied with patch -p1.
+#   2. engine-patches-next/base/*.patch (the four base engine patches that are not upstream: 0202, 0203, 0206, 0301, re-cut) applied with patch -p1.
 # The result is a tree WITHOUT .git: NXPOCKET_ENGINE_BASE for scripts/build-host-next.sh. It needs the network (GitHub), about 1.2 GB, and never touches the engine checkouts of
 # scripts/local.env. Defaults: DEST = target/engine-sync/base-next.
 #

@@ -9,13 +9,11 @@
 # adapter app/c/inapp_shim.cpp, SPIRV-Cross's C wrapper app/c/spvc_cli.c, glslang's C++ wrapper app/c/glslang_cli.cpp (glslangValidator's subset for OpenGL games), the NSZ
 # converter app/c/nsz_decompress.c and a standard zstd decoder (app/c/stdzstd.c). The Rust core (libibuilder_ffi.a) and the shader bridge are built by package-ipa.sh itself.
 #
-# Prerequisites (a Mac): Xcode with the iOS SDK, and the READ-ONLY inputs below (nothing in them is ever written). They are not in this repository.
-# No machine path is built in: the inputs come from the environment, or from the optional gitignored file scripts/local.env that this script sources first (scripts/local.env.example
-# documents it). IOSBUILDER must be set, else the script stops and says so.
-#   IOSBUILDER           a checkout of the original iOSBuilder project (IOSBUILDER_MAIN is accepted as an older name): the defaults of ZSIGN_SRC, OPENSSL_XC, ZSTD_SRC below live in it
-#   IOSBUILDER_WORKTREE  the iOSBuilder tree with the newest work (default $IOSBUILDER): its out-spvc/ (SPIRV-Cross archives) and tools/build_spvc_ios.sh
-#   ZSIGN_SRC, OPENSSL_XC, ZSTD_SRC   zsign checkout, OpenSSL.xcframework, zstd sources (defaults: $IOSBUILDER/out-sign/ and $IOSBUILDER/out/src/zstd/lib)
-#   IOSBUILDER_SPVC      SPIRV-Cross archives and headers (default $IOSBUILDER_WORKTREE/out-spvc; rebuilt under $APP_WORK with the worktree's tools/build_spvc_ios.sh when missing)
+# Prerequisites (a Mac): Xcode with the iOS SDK, and the third-party inputs fetched by `scripts/fetch-deps.sh` (into target/deps/ and target/spvc/).
+# Optional overrides via the environment or the gitignored scripts/local.env (scripts/local.env.example documents it):
+#   DEPS_DIR             root folder holding zsign/, OpenSSL.xcframework/, zstd/ (default <repo>/target/deps)
+#   ZSIGN_SRC, OPENSSL_XC, ZSTD_SRC   individual overrides for zsign checkout, OpenSSL.xcframework, zstd sources
+#   SPVC_DIR             SPIRV-Cross archives and headers (default <repo>/target/spvc; rebuilt with scripts/build-spvc.sh when missing)
 #   GLSLANG_OUT          glslang's archives and headers (default <repo>/target/glslang: scripts/build-glslang.sh, the pinned release 16.6.0, run here when the kind's archive is missing)
 # Each is compared with its pin in app/inputs.tsv (size + sha256 as measured when the pin was taken); a mismatch is a WARNING in the log (PIN_STRICT=1 makes it fatal).
 #
@@ -27,15 +25,11 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KIND="${1:-device}"
 APP_WORK="${APP_WORK:-$ROOT/target/app-work}"
 case "$APP_WORK" in /*) ;; *) APP_WORK="$PWD/$APP_WORK" ;; esac
-IOSBUILDER="${IOSBUILDER:-${IOSBUILDER_MAIN:-}}"
-[ -n "$IOSBUILDER" ] || { echo "FAIL: IOSBUILDER is not set: point it at a checkout of the original iOSBuilder project (environment or scripts/local.env; see scripts/local.env.example)" >&2; exit 2; }
-[ -d "$IOSBUILDER" ] || { echo "FAIL: IOSBUILDER=$IOSBUILDER is not a folder" >&2; exit 2; }
-W="${IOSBUILDER_WORKTREE:-$IOSBUILDER}"
-MAIN_CHECKOUT="$IOSBUILDER"
-ZSIGN="${ZSIGN_SRC:-$MAIN_CHECKOUT/out-sign/signing/zsign}"
-OSSL_XC="${OPENSSL_XC:-$MAIN_CHECKOUT/out-sign/signing/OpenSSL/Frameworks/OpenSSL.xcframework}"
-ZSTD_SRC="${ZSTD_SRC:-$MAIN_CHECKOUT/out/src/zstd/lib}"
-SPVC="${IOSBUILDER_SPVC:-$W/out-spvc}"
+DEPS_DIR="${DEPS_DIR:-$ROOT/target/deps}"
+ZSIGN="${ZSIGN_SRC:-$DEPS_DIR/zsign}"
+OSSL_XC="${OPENSSL_XC:-$DEPS_DIR/OpenSSL.xcframework}"
+ZSTD_SRC="${ZSTD_SRC:-$DEPS_DIR/zstd/lib}"
+SPVC="${SPVC_DIR:-$ROOT/target/spvc}"
 GLSLANG_OUT="${GLSLANG_OUT:-$ROOT/target/glslang}"
 case "$KIND" in
   device)    SDKNAME=iphoneos;        TRIPLE=arm64-apple-ios26.0;            OSSL_PLAT=ios-arm64;                  SPVC_LIB_NAME=libspvc-ios.a; GLSLANG_KIND=ios ;;
@@ -73,15 +67,14 @@ note_input() {  # name path description
 }
 command -v xcrun >/dev/null && [ -d "$SDK" ] || die "no $SDKNAME SDK (Xcode)"
 for f in "$ROOT/app/gameapp_shim_rust.c" "$ROOT/crates/ibuilder-ffi/include/ibuilder.h" "$SHIM_HEADER"; do [ -f "$f" ] || die "missing $f"; done
+[ -d "$OSSL_FW" ] && [ -d "$ZSIGN/src" ] && [ -f "$ZSTD_SRC/zstd.h" ] || die "a required input is missing (run scripts/fetch-deps.sh first)"
 note_input zsign "$ZSIGN/src" "zsign sources (patched: in-memory asset, dylib entitlements) compiled into the shim"
 note_input "openssl-$KIND" "$OSSL_FW/OpenSSL" "OpenSSL.framework for zsign (embedded in the app)"
 note_input zstd-src "$ZSTD_SRC/decompress" "zstd sources: the standard decoder object (NSZ)"
-[ -d "$OSSL_FW" ] && [ -d "$ZSIGN/src" ] && [ -f "$ZSTD_SRC/zstd.h" ] || die "a required input is missing (see above)"
 SPVC_LIB="$SPVC/$SPVC_LIB_NAME"
 if [ ! -f "$SPVC_LIB" ]; then
-  say "  no $SPVC_LIB: building SPIRV-Cross under $SHARED/spvc with the worktree's tools/build_spvc_ios.sh (writes only there)"
-  IOSBUILDER_OUT="$SHARED/spvc" SPVC_SRC="${SPVC_SRC:-$MAIN_CHECKOUT/out/src/SPIRV-Cross}" bash "$W/tools/build_spvc_ios.sh" > "$WD/spvc-build.log" 2>&1 || die "build_spvc_ios.sh failed (see $WD/spvc-build.log)"
-  SPVC="$SHARED/spvc"; SPVC_LIB="$SPVC/$SPVC_LIB_NAME"
+  say "  no $SPVC_LIB: building SPIRV-Cross under $SPVC with scripts/build-spvc.sh $GLSLANG_KIND"
+  SPVC_OUT="$SPVC" bash "$ROOT/scripts/build-spvc.sh" "$GLSLANG_KIND" > "$WD/spvc-build.log" 2>&1 || die "build-spvc.sh failed (see $WD/spvc-build.log)"
 fi
 note_input "spvc-$KIND" "$SPVC_LIB" "SPIRV-Cross (pin f11ba9f, tools/build_spvc_ios.sh) as a static library: the C wrapper app/c/spvc_cli.c drives its C API in process"
 note_input spvc-include "$SPVC/include" "spirv_cross_c.h and spirv.h of that build"

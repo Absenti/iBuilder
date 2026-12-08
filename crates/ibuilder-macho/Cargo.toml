@@ -1,6 +1,6 @@
 [package]
 name = "ibuilder-macho"
-description = "Linker-less Mach-O framework assembler: Rust port of iOSBuilder's assemble.py / macho_write.py / fix_tlv.py / gen_embed.py"
+description = "Linker-less Mach-O framework assembler (assemble, macho_write, fix_tlv, gen_embed)"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

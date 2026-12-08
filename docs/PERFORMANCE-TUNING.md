@@ -40,7 +40,7 @@ Dans la **fiche du jeu › Réglages de ce jeu** (écrits dans `settings.tsv`) :
 
 ### Contrôle : tout `DM_*` que l'app envoie est lu par le moteur
 
-`crates/hc-flags/tests/engine_reads.tsv` liste chaque interrupteur que l'app peut poser (`ibuilder_pipeline::settings::settable_switches()` + `ENGINE_ENV`) et où le moteur neuf patché le lit (`engine` : l'arbre NX2Apple ; `patch` : `engine-patches-next/` ; `host` : la couche hôte d'iOSBuilder). `cargo test -p hc-flags --test engine_env` échoue (1) sur un interrupteur envoyé qui n'a pas de ligne, (2) quand l'arbre du moteur est accessible (`IBUILDER_ENGINE_TREE`, sinon `target/host-work-next/engine` ou `target/engine-sync/base-next` + les lignes ajoutées des patchs) sur une ligne que le moteur ne lit pas.
+`crates/hc-flags/tests/engine_reads.tsv` liste chaque interrupteur que l'app peut poser (`ibuilder_pipeline::settings::settable_switches()` + `ENGINE_ENV`) et où le moteur neuf patché le lit (`engine` : l'arbre NX2Apple ; `patch` : `engine-patches-next/` ; `host` : la couche hôte `load/`). `cargo test -p hc-flags --test engine_env` échoue (1) sur un interrupteur envoyé qui n'a pas de ligne, (2) quand l'arbre du moteur est accessible (`IBUILDER_ENGINE_TREE`, sinon `target/host-work-next/engine` ou `target/engine-sync/base-next` + les lignes ajoutées des patchs) sur une ligne que le moteur ne lit pas.
 
 ---
 

@@ -3,7 +3,7 @@
 //! requires `codesign --verify --strict -vvv` to accept the Rust output. A missing oracle or fixture skips the case
 //! with a message (it never fails). Set `IBUILDER_SIGN_BIG=1` to also run the 190 MB framework fixtures.
 use ibuilder_sign::{sign_file, verify_file};
-use ibuilder_testkit::{IOSBUILDER, SCRATCH_OLD as SCRATCH, compare_files};
+use ibuilder_testkit::{FIXTURES, SCRATCH_OLD as SCRATCH, compare_files};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -21,7 +21,7 @@ fn adhoc_py() -> Option<PathBuf> {
     if a.exists() {
         return Some(a);
     }
-    let b = PathBuf::from(format!("{IOSBUILDER}/pipeline/adhoc_sign.py"));
+    let b = PathBuf::from(format!("{FIXTURES}/pipeline/adhoc_sign.py"));
     b.exists().then_some(b)
 }
 
@@ -157,7 +157,7 @@ fn clang_linker_signed_dylib_is_resigned() {
 }
 
 #[test]
-fn iosbuilder_small_fixtures() {
+fn reference_small_fixtures() {
     for (tag, rel) in [
         ("unsigned-probe.dylib", "out-sign/unsigned-probe.dylib"),
         (
@@ -169,17 +169,17 @@ fn iosbuilder_small_fixtures() {
             "out-load/host-prebuilt-loadable-ios.dylib",
         ),
     ] {
-        check(tag, Path::new(&format!("{IOSBUILDER}/{rel}")), None);
+        check(tag, Path::new(&format!("{FIXTURES}/{rel}")), None);
     }
 }
 
 #[test]
-fn iosbuilder_assembled_framework() {
+fn reference_assembled_framework() {
     // The assembled game framework (190 MB): carries the host's CodeDirectory, which is dropped and replaced.
     check(
         "DmGameProbe-sign",
         Path::new(&format!(
-            "{IOSBUILDER}/out-sign/DmGameProbe.framework/DmGameProbe"
+            "{FIXTURES}/out-sign/DmGameProbe.framework/DmGameProbe"
         )),
         None,
     );
@@ -187,7 +187,7 @@ fn iosbuilder_assembled_framework() {
         check(
             "DmGameProbe-asm",
             Path::new(&format!(
-                "{IOSBUILDER}/out-asm/DmGameProbe.framework/DmGameProbe"
+                "{FIXTURES}/out-asm/DmGameProbe.framework/DmGameProbe"
             )),
             Some("dev.ibuilder.app"),
         );

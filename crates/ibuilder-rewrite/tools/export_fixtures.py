@@ -3,7 +3,7 @@ jump-table cases are hand-built (tools/jtcases.py), the others are random instru
 
 The manifest is written by tools/synth_manifest.py (write(), the one writer of its format: the shipped engine's hashes, or its message where it stops, and the
 `#! shipped-engine` header), so this needs the same environment as that tool (IBR_PY, IBR_PATCH_NSO, IBR_ENGINE_STAMP, IBR_WORK; see its docstring) plus what
-tools/difftest.py reads (IBR_SCRATCH, IBR_GRIZZY_SDK or IOSBUILDER).
+tools/difftest.py reads (IBR_SCRATCH, IBR_GRIZZY_SDK or IBUILDER_FIXTURES).
 
 usage: export_fixtures.py [out dir]      (default: the repository's tests/fixtures/synth; give a scratch folder to check that a regeneration reproduces the fixtures)"""
 import os, shutil, struct, subprocess, sys

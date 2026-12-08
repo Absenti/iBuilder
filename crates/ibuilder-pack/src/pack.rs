@@ -1,4 +1,4 @@
-//! `pack_nxgame.py`: assemble a `<title ID>.nxgame` from the halves iOSBuilder produces.
+//! `pack_nxgame`: assemble a `<title ID>.nxgame` from the halves iBuilderNX produces.
 //!
 //! The manifest is written exactly as the engine's `gen_manifest.py` does (same keys, order, spelling:
 //! `indent=2, ensure_ascii=False` plus a trailing newline) and `package.json` exactly as the Mac app's
@@ -125,7 +125,7 @@ impl PackArgs {
             chain: None,
             min_os: "26.0".into(),
             loader: "FH".into(),
-            created_by: "iosbuilder pack_nxgame".into(),
+            created_by: "ibuilder pack_nxgame".into(),
             no_console: false,
             manifest_only: false,
             force: false,

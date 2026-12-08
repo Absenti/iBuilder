@@ -1,10 +1,10 @@
 # ENGINE-ACCEL — ce que le moteur a réellement pour le blueprint §3.4
 
 Inventaire daté du **2026-11-28**, moteur lu **en lecture seule** dans
-`$IOSBUILDER` (la copie locale d'iOSBuilder, arbre `engine/dm/gfx/nvn/nvn_mtl.m`, 18 050 lignes), app
+`$IBUILDER_ENGINE_DM` (la copie locale du dépôt hôte, arbre `engine/dm/gfx/nvn/nvn_mtl.m`, 18 050 lignes), app
 `iBuilderNX` à `3fac9a2` + ce passage. Aucun fichier du moteur n'a été modifié (ni patch appliqué).
 
-Note d'arborescence : `iOSBuilder/engine` est un lien symbolique vers
+Note d'arborescence : `target/deps/engine` est un lien symbolique vers
 `iPorterNX/third_party/NX2Apple/engine` (HEAD `c7b3dd3`) — c'est ce tree physique qui a été lu, et il
 est resté intact.
 
@@ -120,7 +120,7 @@ chaque ligne rend ce diff mécanique.
 ## 1. Méthode
 
 ```sh
-cd "$IOSBUILDER"
+cd "$IBUILDER_ENGINE_DM"
 grep -rniI 'memoryless' engine/dm/gfx --include=*.m --include=*.c --include=*.h --include=*.inc
 grep -rniIE 'argument_buffers|useHeaps|tier2' engine/dm/gfx
 grep -rn  'MTLFX' engine/dm/gfx --include=*.m
@@ -847,7 +847,7 @@ tier 2, nv2msl, et l'ICB.
 | Fichier | Rôle |
 |---|---|
 | `crates/hc-flags/src/lib.rs` | `ENGINE_ENV` : la table `(bit, DM_*, valeur)` + `Flags::engine_env()` / `has_engine_env()`. Chaque entrée cite le code moteur qui lit le commutateur. |
-| `crates/hc-flags/tests/engine_env.rs` | 5 tests : MetalFX → present scaler ; ICB → **rien** (régression explicite sur `DM_PSO_HYBRID`) ; les 8 autres → rien ; pas de doublon ; **et** chaque nom `DM_*` doit exister dans `$IOSBUILDER/engine/docs/env_switches.tsv` avec le genre `switch`/`player`. |
+| `crates/hc-flags/tests/engine_env.rs` | 5 tests : MetalFX → present scaler ; ICB → **rien** (régression explicite sur `DM_PSO_HYBRID`) ; les 8 autres → rien ; pas de doublon ; **et** chaque nom `DM_*` doit exister dans `$IBUILDER_ENGINE_DM/docs/env_switches.tsv` avec le genre `switch`/`player`. |
 | `crates/ibuilder-ffi/src/lib.rs` | `ibuilder_flags_engine_env(flags, buf, cap)` → `"DM_NAME=valeur\n"` par commutateur. |
 | `crates/ibuilder-ffi/include/ibuilder.h` | déclaration + contrat (protocole buf/cap habituel). |
 | `ios-app/HyperCore/Engine/Engine.swift` | `engineEnv` **parse le FFI** (plus de table en Swift) ; `unwiredFlags` = « ce bit ne produit aucun commutateur » ; `logAccelerators()` écrit la table au lancement (`NSLog`). |
@@ -972,7 +972,7 @@ test every_switch_is_one_the_engine_documents ... ok
 test result: ok. 5 passed; 0 failed
 ```
 
-Le dernier test lit réellement `…/iOSBuilder/engine/docs/env_switches.tsv` (pas de ligne « skipped »).
+Le dernier test lit réellement `…/engine/docs/env_switches.tsv` (pas de ligne « skipped »).
 Contre-épreuve, avec un nom falsifié :
 
 ```
@@ -1013,7 +1013,7 @@ moteur sont annoncés comme tels au lieu d'être maquillés.
 
 ### 7.4 Memoryless : la résolution MSAA, et ce que le patch 0541 prouve (et ne prouve pas)
 
-Greps réels, sur l'arbre lu (`iOSBuilder/engine`, HEAD `c7b3dd3`) :
+Greps réels, sur l'arbre lu (`target/deps/engine`, HEAD `c7b3dd3`) :
 
 ```
 $ grep -rn "resolveTexture" engine/dm/gfx

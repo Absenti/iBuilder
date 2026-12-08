@@ -12,7 +12,7 @@
  * What is gone with the interpreter: Py_BytesMain, the inittab modules (_dmgameapp, _capstone, lz4, zbic), choose_gil, the signal logger, the
  * guest-output redirect, the boot's time limit, the address-space reservation, the live queue and the memory numbers (all in Rust now).
  *
- * Sources of the parts kept as they were: the Keychain code and device_identity_sign come from gameapp/gameapp_shim.c of the iOSBuilder worktree
+ * Sources of the parts kept as they were: the Keychain code and device_identity_sign come from the original gameapp_shim.c
  * (app/SNAPSHOT.tsv names it in docs/APP-RUST.md); the pad entries keep its log lines and return codes.
  */
 #include <ctype.h>

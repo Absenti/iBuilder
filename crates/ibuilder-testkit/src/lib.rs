@@ -321,20 +321,17 @@ pub fn local_env(name: &str) -> Option<String> {
     }
 }
 
-/// The checkout of the original iOSBuilder project (`$IOSBUILDER`, else `<workspace>/../iOSBuilder`): read-only reference data produced by the Python toolchain. Never write here.
-pub fn iosbuilder() -> String {
-    local_env("IOSBUILDER").unwrap_or_else(|| {
-        repo_root()
-            .parent()
-            .unwrap_or(Path::new("/"))
-            .join("iOSBuilder")
-            .to_string_lossy()
-            .into_owned()
-    })
+/// Optional read-only reference fixtures folder (`$IBUILDER_FIXTURES`, or legacy `$IOSBUILDER` in `scripts/local.env`): read-only reference data for oracle tests. Never write here.
+pub fn fixtures() -> String {
+    local_env("IBUILDER_FIXTURES")
+        .or_else(|| local_env("IOSBUILDER"))
+        .unwrap_or_else(|| "<IBUILDER_FIXTURES is not set>".into())
 }
-/// The iOSBuilder tree that holds the newest work (`$IOSBUILDER_WORKTREE`, else the checkout itself).
-pub fn iosbuilder_worktree() -> String {
-    local_env("IOSBUILDER_WORKTREE").unwrap_or_else(iosbuilder)
+/// Optional secondary reference worktree (`$IBUILDER_FIXTURES_WORKTREE`, legacy `$IOSBUILDER_WORKTREE`, else [`fixtures`]).
+pub fn fixtures_worktree() -> String {
+    local_env("IBUILDER_FIXTURES_WORKTREE")
+        .or_else(|| local_env("IOSBUILDER_WORKTREE"))
+        .unwrap_or_else(fixtures)
 }
 /// A folder of generated oracle outputs (`$IBUILDER_SCRATCH`; the files the `tools/` scripts of the crates write). When it is not set the path names the variable, so a skip says what to set.
 pub fn scratch() -> PathBuf {
@@ -349,7 +346,7 @@ pub fn scratch_old() -> PathBuf {
         .unwrap_or_else(scratch)
 }
 
-/// A fixture folder that `format!("{NAME}/...")` prints, so a path reads like it did when the folder was a constant: [`IOSBUILDER`], [`SCRATCH`], [`SCRATCH_OLD`].
+/// A fixture folder that `format!("{NAME}/...")` prints, so a path reads like it did when the folder was a constant: [`FIXTURES`], [`SCRATCH`], [`SCRATCH_OLD`].
 pub struct FixtureDir(fn() -> String);
 impl std::fmt::Display for FixtureDir {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -362,17 +359,17 @@ fn scratch_string() -> String {
 fn scratch_old_string() -> String {
     scratch_old().to_string_lossy().into_owned()
 }
-/// [`iosbuilder`]
-pub static IOSBUILDER: FixtureDir = FixtureDir(iosbuilder);
+/// [`fixtures`]
+pub static FIXTURES: FixtureDir = FixtureDir(fixtures);
 /// [`scratch`]
 pub static SCRATCH: FixtureDir = FixtureDir(scratch_string);
 /// [`scratch_old`]
 pub static SCRATCH_OLD: FixtureDir = FixtureDir(scratch_old_string);
 pub fn grizzy_exefs(module: &str) -> String {
-    format!("{IOSBUILDER}/out/ref-out-grizzy/ExeFS/{module}")
+    format!("{FIXTURES}/out/ref-out-grizzy/ExeFS/{module}")
 }
 pub fn grizzy_oracle(module: &str, file: &str) -> String {
-    format!("{IOSBUILDER}/out-py/pyrewrite/out/{module}/{file}")
+    format!("{FIXTURES}/out-py/pyrewrite/out/{module}/{file}")
 }
 
 /// Offset of the first differing byte, or None when identical (lengths included).
