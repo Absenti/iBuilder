@@ -12,7 +12,8 @@ name: Release
 #                      Info.plist, date = the release's published_at, downloadURL = the asset's URL), validates the file, and opens a PULL REQUEST release/apps-json-<tag>.
 #                      If main is protected (no direct push), the change is reviewed and merged like any other; merging it is what publishes the update.
 #
-# Release assets the maintainer uploads:  <name>.ipa   <name>.ipa.sha256   (scripts/release-local.sh leaves both in dist/release/)
+# Release assets:  <name>.ipa   <name>.ipa.sha256   (.github/workflows/build-ipa.yml builds and attaches both, then starts this workflow; scripts/release-local.sh leaves both in
+# dist/release/ for a release made by hand)
 #
 # Needs, once, in the repository settings: Actions > General > Workflow permissions > "Allow GitHub Actions to create and approve pull requests". Without it the branch is pushed and
 # the run prints the link to open the pull request by hand.
@@ -49,6 +50,8 @@ env:
 jobs:
   verify:
     name: verify the IPA
+    # only app releases (v<version>): the engine-inputs-* pre-release holds build inputs (sidestore/engine-inputs.env), not an IPA
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'v')
     runs-on: macos-latest
     timeout-minutes: 30
     permissions:

@@ -16,6 +16,8 @@
 #   7. Prebuilt engine host + freely licensed shared fonts (from the latest  -> dist/host/host-prebuilt-loadable-ios.dylib
 #      GitHub release IPA, or a local/remote --ipa <path-or-url>)               dist/font/*.ttf
 #
+# --app-only stops after step 5: the engine half (host, engine data, fonts) comes from scripts/fetch-engine-inputs.sh instead (.github/workflows/build-ipa.yml).
+#
 # Environment overrides:
 #   DEPS_DIR      destination for downloaded sources (default <repo>/target/deps)
 #   RELEASE_REPO  GitHub owner/repo for the release IPA (default Absenti/iBuilder)
@@ -28,18 +30,20 @@ DL="$DEPS/dl"
 RELEASE_REPO="${RELEASE_REPO:-Absenti/iBuilder}"
 HOST_IPA="${HOST_IPA:-}"
 KIND="device"
+APP_ONLY=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     device|simulator|all) KIND="$1" ;;
+    --app-only) APP_ONLY=1 ;;
     --ipa)
       shift
-      [ $# -gt 0 ] || { echo "usage: $0 [device|simulator|all] [--ipa <path-or-url>]" >&2; exit 2; }
+      [ $# -gt 0 ] || { echo "usage: $0 [device|simulator|all] [--app-only] [--ipa <path-or-url>]" >&2; exit 2; }
       HOST_IPA="$1" ;;
     -h|--help)
-      sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
-    *) echo "usage: $0 [device|simulator|all] [--ipa <path-or-url>]" >&2; exit 2 ;;
+    *) echo "usage: $0 [device|simulator|all] [--app-only] [--ipa <path-or-url>]" >&2; exit 2 ;;
   esac
   shift
 done
@@ -120,6 +124,11 @@ say "4. SPIRV-Cross (${LIB_KINDS[*]})"
 "$ROOT/scripts/build-spvc.sh" "${LIB_KINDS[@]}"
 say "5. glslang (${LIB_KINDS[*]})"
 "$ROOT/scripts/build-glslang.sh" "${LIB_KINDS[@]}"
+
+if [ "$APP_ONLY" = 1 ]; then
+  say "done (--app-only: steps 6-7 skipped; install the engine half with scripts/fetch-engine-inputs.sh)"
+  exit 0
+fi
 
 # ---- 6. Engine tree (NX2Apple + nxnative at sidestore/engine-pin.env)
 PIN_ENV="$ROOT/sidestore/engine-pin.env"
