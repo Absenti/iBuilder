@@ -41,6 +41,18 @@ cp "$HOST" "$S/host/"
 cp -R "$FW" "$S/frameworks/device/"
 find "$S/frameworks" -name .DS_Store -delete
 cp -R "$TREE/dm/games" "$S/engine/dm/games"
+# CARRIED_GAMES_DIR: the dm/games of a tested IPA (or the shipped tree's): every table it has that the next tree lacks is added (bundle-data.sh carries them from the shipped tree when
+# that tree is on the machine; on GitHub it is not, so they travel in the archive), never replacing one the next tree has
+if [ -n "${CARRIED_GAMES_DIR:-}" ]; then
+  [ -d "$CARRIED_GAMES_DIR" ] || die "CARRIED_GAMES_DIR $CARRIED_GAMES_DIR is not a folder"
+  carried=0
+  while IFS= read -r f; do
+    rel="${f#"$CARRIED_GAMES_DIR"/}"
+    [ -e "$S/engine/dm/games/$rel" ] && continue
+    mkdir -p "$(dirname "$S/engine/dm/games/$rel")"; cp "$f" "$S/engine/dm/games/$rel"; carried=$((carried + 1))
+  done < <(find "$CARRIED_GAMES_DIR" -type f)
+  echo "make-engine-inputs: $carried tables carried from $CARRIED_GAMES_DIR" >&2
+fi
 cp "$TREE/dm/host/"*.c "$S/engine/dm/host/" 2>/dev/null || true
 cp "$TREE/dm/gfx/"*.c "$S/engine/dm/gfx/" 2>/dev/null || true
 cp "$TREE/dm/gfx/nvn/"*.c "$TREE/dm/gfx/nvn/dmsh_chain.h" "$S/engine/dm/gfx/nvn/"
