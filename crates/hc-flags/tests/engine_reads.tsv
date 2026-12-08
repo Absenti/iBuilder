@@ -6,7 +6,7 @@
 # columns: switch TAB layer TAB where
 #   engine = NX2Apple's tree (docs/ENGINE-UPSTREAM-SYNC.md, pin 34a7b06); a string literal of that name in its dm/ sources
 #   patch  = added by engine-patches-next/<number>-*.patch (a `+` line of a non-test file; the patched tree has it in its sources)
-#   host   = the app's host layer (iOSBuilder load/), not the engine's dm/ tree: checked against `$IOSBUILDER/load` when that checkout is reachable
+#   host   = the app's host layer (load/), not the engine's dm/ tree: checked against `$IBUILDER_HOST_WORKTREE/load` when that checkout is reachable
 DM_BC6H_RGB9E5	engine	dm/gfx/nvn/nvn_mtl.m
 DM_DYNAMIC_RESOLUTION	engine	dm/host/loader.c
 DM_FPS_HOLD	engine	dm/gfx/nvn/hle_nvn.c

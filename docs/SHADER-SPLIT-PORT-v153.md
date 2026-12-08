@@ -42,7 +42,7 @@ Classe **S** : change ce que le split écrit (paquets `pkg/*.bin`, tables `table
 
 ## 2. Preuve
 
-Oracle : `shader_split.py` de 2b67b381 et ses modules (`target/split-port-v153/engine-2b67b381`), Python 3.14 du venv iOSBuilder (`out/pydeps-venv`, avec `lz4`), `python3 -I`,
+Oracle : `shader_split.py` de 2b67b381 et ses modules (`target/split-port-v153/engine-2b67b381`), Python 3.14 du venv de référence (`out/pydeps-venv`, avec `lz4`), `python3 -I`,
 `PYTHONDONTWRITEBYTECODE=1`, `DM_YAZ0_NATIVE=0`, `SHADER_DEVICE_DIR` = copie de `gameapp/shader_device.py` à laquelle on ajoute, comme `tools/chain-port/oracle.py`, le vrai `ctypes.util`
 (`forge.py` l'importe ; la doublure du téléphone n'en a pas).
 

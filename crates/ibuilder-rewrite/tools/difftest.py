@@ -14,7 +14,7 @@ PY = os.environ.get('IBR_PY', S + '/ref/venv/bin/python')
 PATCH = os.environ.get('IBR_PATCH_NSO', S + '/ref/engine/dm/tools/patch_nso.py')
 RUST = os.environ.get('IBR_RUST', S + '/target-rewrite/release/ibuilder-rewrite')
 WORK = os.environ.get('IBR_WORK', S + '/rw-fuzz')
-GRIZZY_SDK = os.environ.get('IBR_GRIZZY_SDK') or (os.environ.get('IOSBUILDER') or sys.exit('set IBR_GRIZZY_SDK or IOSBUILDER (the original iOSBuilder checkout); see scripts/local.env.example')) + '/out/ref-out-grizzy/ExeFS/sdk'
+GRIZZY_SDK = os.environ.get('IBR_GRIZZY_SDK') or (os.environ.get('IBUILDER_FIXTURES') or sys.exit('set IBR_GRIZZY_SDK or IBUILDER_FIXTURES; see scripts/local.env.example')) + '/out/ref-out-grizzy/ExeFS/sdk'
 os.makedirs(WORK, exist_ok=True)
 
 # real code to chunk: the oracle's own loader on Grizzy's sdk

@@ -1,7 +1,7 @@
-# RE-CUT 2026-12-06 for engine-patches-next/host/: iOSBuilder paches/0012 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
+# RE-CUT 2026-12-06 for engine-patches-next/host/: host patch 0012 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: dm_pad_geo_user after the new portrait-aware dm_pad_geo; user_layout_changed next to upstream's pads_reread
 #
-# --- header of the shipped patch (iOSBuilder paches/0012-touch-layout-hook.patch), unchanged ---
+# --- header of the shipped patch (host patch 0012-touch-layout-hook.patch), unchanged ---
 
 diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
 index d44dd67..5257be6 100644

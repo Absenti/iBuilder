@@ -1,7 +1,7 @@
 //! The framework assembler: port of `tools/assemble.py`.
 //!
 //! Writes ONE loadable Mach-O dylib, with no linker, from a prebuilt generic iOS host dylib plus a game's
-//! rewritten modules (`<name>.patched.bin` + `<name>.fixups.tsv`). See `docs/ASSEMBLER.md` in iOSBuilder for
+//! rewritten modules (`<name>.patched.bin` + `<name>.fixups.tsv`). See `docs/reference/assemble-sign-pack.md` for
 //! why the host's segments cannot move and why the game's `x0`/`x1` sections must live inside the host's
 //! single `__TEXT` segment. In short, the output is:
 //!

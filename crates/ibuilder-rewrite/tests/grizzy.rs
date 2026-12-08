@@ -1,4 +1,4 @@
-//! The Rust rewrite of the three modules of Grizzy & the Lemmings: Crazy Party (the dump in `iOSBuilder/out/ref-out-grizzy/ExeFS`) against the Python oracle, kept as SHA-256s (the
+//! The Rust rewrite of the three modules of Grizzy & the Lemmings: Crazy Party (the dump in `$IBUILDER_FIXTURES/out/ref-out-grizzy/ExeFS`) against the Python oracle, kept as SHA-256s (the
 //! 167 MB `main.patched.bin` does not belong in a repository). The oracle is the next engine's `patch_nso.py` (nxnative 2b67b381 + LNPANDY/NX2Apple v1.5.3 + engine-patches-next/base:
 //! `target/engine-sync/base-next/dm`, the tree `src/tables.rs` is generated from) run with no game profile (`DM_GAME` unset), `DM_REWRITE_J=6`, from a copy of that tree's `dm` (without
 //! `third_party`) in a scratch folder, as `python -B patch_nso.py <module> <out> <module>` (the interpreter of the reference venv, Python 3.14.1, capstone 5.0.7); "log" is what it printed.

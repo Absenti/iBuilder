@@ -56,7 +56,7 @@
 #     footprint on this Mac and a command buffer that still references the resource is refused at commit (H_tex / H_heap / H_read: why this patch releases the private texture
 #     instead of purging it); releasing it frees its 64 MB at once (H_free / H_free_heap).
 #
-# BASE: the tree scripts/build-host.sh builds — $IOSBUILDER_WORKTREE/out-stage/out-engine/engine (nvn_mtl.m 20 792 lines) + engine-patches/0401..0539 + 0541 + 0542 in name order:
+# BASE: the tree scripts/build-host.sh builds — $IBUILDER_HOST_WORKTREE/out-stage/out-engine/engine (nvn_mtl.m 20 792 lines) + engine-patches/0401..0539 + 0541 + 0542 in name order:
 #   nvn_mtl.m 23 482 lines, blob a1486f2680f0 (the index lines below; 0542 of the wide scan); 0550 (after this one) touches none of these files.
 #
 # WHAT IT DOES (the design: docs/ENGINE-ACCEL.md §3.1.3 of iBuilderNX, with what proved wrong or impossible refused below)

@@ -185,7 +185,7 @@ fn the_manifest_is_of_the_shipped_engine() {
         ibuilder_testkit::local_env("IBUILDER_ENGINE_DM").map(|d| format!("{d}/../../stamp.txt")),
         Some(format!(
             "{}/out-stage/out-engine/stamp.txt",
-            ibuilder_testkit::iosbuilder_worktree()
+            ibuilder_testkit::fixtures_worktree()
         )),
     ];
     let Some(stamp) = candidates

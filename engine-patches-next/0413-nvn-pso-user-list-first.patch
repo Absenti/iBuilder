@@ -5,7 +5,7 @@
 # nvn/pso: this device's pso_user.tsv records every row the game asked for (crash-safe appends), and the prewarm walks it BEFORE the seed list (DM_PSO_USER_FIRST)
 #
 # Origin:  written in this repository after the Ocarina of Time (Switch 2, 0400486024DEC000) device session of 2026-11-20 (iPhone 15 Pro, 44 min, 9,022 frames). No upstream commit.
-#          Applies after 0412 (patch -p1 --forward, no fuzz), to out-stage/out-engine/engine + engine-patches/0401..0412. iOSBuilder paches/0007, 0008, 0009 still apply on top of it and
+#          Applies after 0412 (patch -p1 --forward, no fuzz), to out-stage/out-engine/engine + engine-patches/0401..0412. host patch 0007, 0008, 0009 still apply on top of it and
 #          land exactly where they did (their patched nvn_mtl.m differs from the 0412 one by this patch's lines only).
 # Licence: the licence of the tree it patches (the engine's MIT licence, Copyright (c) 2026 seedds and contributors).
 #

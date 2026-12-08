@@ -2,7 +2,7 @@
 # oracle driver: calls profile_derive.derive(cfg) for a list of fake extractions (registered path) or one real one
 import os, sys, json
 sys.dont_write_bytecode = True
-sys.path.insert(0, os.environ['IBUILDER_ORACLE_GAMEAPP'])  # <iOSBuilder copy>/gameapp: the Python oracle's profile_derive.py
+sys.path.insert(0, os.environ['IBUILDER_ORACLE_GAMEAPP'])  # <fixtures>/gameapp: the Python oracle's profile_derive.py
 import profile_derive as pd
 mode = sys.argv[1]
 if mode == 'registered':

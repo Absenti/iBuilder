@@ -6,7 +6,7 @@ indexed in [docs/README.md](docs/README.md); [docs/ARCHITECTURE.md](docs/ARCHITE
 ## What the project is
 
 iBuilderNX builds a Switch game as a native iOS game, on the iPhone or iPad, from the user's own dump: a SwiftUI app
-(`ios-app/`) over a Rust chain (`crates/`) that reproduces the original iOSBuilder toolchain (Python, C# and C). The
+(`ios-app/`) over a Rust chain (`crates/`) that replaces the legacy Python/C#/C toolchain. The
 engine host (nxnative, NX2Apple) and Ryujinx's shader translator are third party and stay as they are. Goals, in this
 order: (1) **byte-identical output** to the Python toolchain, (2) lower wall time, (3) lower peak memory (the iPhone's
 jetsam ceiling is about 3.3 GiB), (4) no embedded runtimes (no CPython, no CoreCLR) on the phone.
@@ -46,10 +46,9 @@ CI (`.github/workflows/ci.yml`) runs the same suite with `cargo nextest run --pr
 and counts the skips from the same log; it also runs the C tests of `app/c` (`app/c/test/run.sh`) and a self-test of the no-spawn gate.
 
 Building the app (`scripts/package-ipa.sh device`, see [docs/BUILDING.md](docs/BUILDING.md)) needs Xcode, XcodeGen, a
-.NET SDK (for the NativeAOT shader bridge), and **a checkout of the original iOSBuilder project as an input, which is not
-public** (the prebuilt engine host, SPIRV-Cross archives and the zsign, OpenSSL and
-zstd sources come from it; it is only read). Copy `scripts/local.env.example` to `scripts/local.env` (ignored by git),
-set `IOSBUILDER`, and the scripts and tests find it. A build whose font stand-ins come from the engine's defaults
+.NET SDK (for the NativeAOT shader bridge), and running `./scripts/fetch-deps.sh` once to fetch and verify the
+third-party build inputs (`zsign`, `OpenSSL.xcframework`, `zstd`, `SPIRV-Cross`, `glslang`, the pinned engine tree, and
+the prebuilt engine host + freely licensed shared fonts). A build whose font stand-ins come from the engine's defaults
 embeds fonts derived from macOS's: it is for your own phone and must never be shared (see [NOTICE.md](NOTICE.md), "Fonts").
 
 ## Pull requests
@@ -78,9 +77,9 @@ embeds fonts derived from macOS's: it is for your own phone and must never be sh
 
 ## Rules for the code
 
-* **The original iOSBuilder checkout is a read-only input** (`$IOSBUILDER`, see [docs/BUILDING.md](docs/BUILDING.md)): tests
-  compare against its reference outputs and the app build takes prebuilt pieces from it. Nothing here writes there. Run
-  its Python with `PYTHONDONTWRITEBYTECODE=1`, from copies in a scratch folder.
+* **Optional reference fixtures are read-only inputs** (`$IBUILDER_FIXTURES`, see [docs/BUILDING.md](docs/BUILDING.md)): oracle tests
+  compare against legacy reference outputs when present. Nothing here writes there. Run
+  any reference Python with `PYTHONDONTWRITEBYTECODE=1`, from copies in a scratch folder.
 * **Scratch folders** (generated oracle outputs, Python reference environments, cargo target directories) live outside the
   repository; `target/` is ignored.
 * **Fixtures that are absent skip, loudly.** A test that needs a file the repository does not contain calls

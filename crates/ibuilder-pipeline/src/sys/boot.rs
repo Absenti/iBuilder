@@ -511,7 +511,7 @@ fn arm_time_limit(
 }
 
 /// [`arm_time_limit`] with the thread start as a parameter (a test cannot make a real spawn fail). When the timer thread cannot be started the guest runs with NO time limit and the log says so
-/// (it used to be a comment: "the caller's log is not reachable here"; the same family as the iOSBuilder review's unchecked `pthread_create`, review r2 N6).
+/// (it used to be a comment: "the caller's log is not reachable here"; the same family as the earlier review's unchecked `pthread_create`, review r2 N6).
 fn arm_time_limit_with(
     seconds: i64,
     generation: i32,

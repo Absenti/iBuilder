@@ -46,7 +46,7 @@ has and the app does not: 9.6 KiB median, 12.1 MiB at most (one `pso_manifest.ts
 
 ## Version coupling, and the ref
 
-- The bundled engine (`$IOSBUILDER/engine`, branch `nx2apple`, head `e9f2af6`) is upstream `94a0944` (2026-11-15) plus 56
+- The bundled engine (`$IBUILDER_ENGINE_DM`, branch `nx2apple`, head `e9f2af6`) is upstream `94a0944` (2026-11-15) plus 56
   NX2Apple fork commits; `e9f2af6` does not exist upstream. At `94a0944` upstream had the same 179 games the app bundles, so
   **pinning to the bundled engine gives no new game at all**.
 - `main` is 1095 commits ahead of `94a0944`. What changed that the taken files depend on:
@@ -229,7 +229,7 @@ links to the game's folder on the repository's site (`status_in_readme`), a link
 - `ibuilder-profile upstream-check` on the 113 upstream-only `game.tsv` of `main` (2026-11-28) against the bundled engine:
   113 checked, 0 refused, one note (`shader_covers`).
 - Real fetch on the Mac (2026-11-28), Baten Kaitos I & II HD Remaster (`0100C07018CA6000`, upstream, not bundled), through
-  the chain's profile stage (`ibuilder --exefs <stub ExeFS: main.npdm only> --bundle $IOSBUILDER/engine --upstream-profiles`):
+  the chain's profile stage (`ibuilder --exefs <stub ExeFS: main.npdm only> --bundle $IBUILDER_ENGINE_DM --upstream-profiles`):
   `profile source: upstream fetched (seedds/nxnative@2caac44f409feff3d70c1db50dec7bb6921a5903 dm/games/0100C07018CA6000 (2
   files, 966 bytes))`, the cache holding `game.tsv`, `pso_manifest.tsv`, `provenance.txt` (README.md skipped), `profile.tsv`
   rendered (40 rows). The second run, with curl's proxy pointed at a closed port so that any request fails, logged

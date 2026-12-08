@@ -84,7 +84,7 @@ add('hull_cbe_term', 'hs', lambda k: record(k, NV1_CODE + HULL.hull(True), ctl1(
 
 
 def gs_code(topology=7, vertices=1, invocations=1, passthrough=True, exit_only=True):
-    table = open(os.environ['IOSBUILDER'] + '/engine/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Decoders/InstTable.cs').read()   # the original iOSBuilder checkout (read only)
+    table = open((os.environ.get('IBUILDER_ENGINE_DM') or os.environ['IBUILDER_FIXTURES'] + '/engine') + '/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Decoders/InstTable.cs').read()
     pat = re.search(r'Add\("([01x]{64})", InstName\.Exit\s*,', table)[1]
     exit_i = int(pat.replace('x', '0'), 2) | (7 << 16) | 15
     header = bytearray(0x50)

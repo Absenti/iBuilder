@@ -13,7 +13,7 @@ scripts/build-host.sh device             # or only one (device | simulator)
 HOST_TESTS=1 scripts/build-host.sh       # also run the engine's own self-tests that need no game (a few minutes)
 ```
 
-The script needs `IOSBUILDER_WORKTREE` (or `IOSBUILDER`), see [BUILDING.md](BUILDING.md). It:
+The script needs `IBUILDER_HOST_WORKTREE`, see [BUILDING.md](BUILDING.md). It:
 
 1. APFS-clones the patched engine tree the app ships and applies `engine-patches/0[45]*.patch` in name order with
    `patch -p1 --forward`. The first patch that does not apply stops the build and is named.

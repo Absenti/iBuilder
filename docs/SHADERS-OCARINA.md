@@ -118,7 +118,7 @@ Fichier : `engine-patches/0545-nvn-prewarm-tail-workers-qos-seen-first.patch` (d
 
 ### 2b. `shader_seen.tsv` sur l'iPhone (fait)
 
-* `scripts/bundle-data.sh` copie `shader_seen.tsv` avec les autres tables du jeu (liste `extra`) dans `dm/games/<id>/` du bundle de l'IPA. Dans le moteur local (`$IOSBUILDER/engine`), 9 jeux en ont un, dont Ocarina (123 854 o, 7 278 clés) : tous prennent donc l'ordre `shader_seen` d'abord (`DM_PSO_SEEN_FIRST=0` pour l'éviter).
+* `scripts/bundle-data.sh` copie `shader_seen.tsv` avec les autres tables du jeu (liste `extra`) dans `dm/games/<id>/` du bundle de l'IPA. Dans le moteur local (`$IBUILDER_ENGINE_DM`), 9 jeux en ont un, dont Ocarina (123 854 o, 7 278 clés) : tous prennent donc l'ordre `shader_seen` d'abord (`DM_PSO_SEEN_FIRST=0` pour l'éviter).
 * `PACK_INPUT_TABLES` (`crates/ibuilder-pipeline/src/shaderpack.rs`) contient `shader_seen.tsv` : à la construction (stage 3) comme au démarrage (`top_up_pack`), un paquet qui ne l'a pas le reçoit à côté de `shader_map.tsv`, là où le moteur le cherche (`warm_seen_first`). Un paquet déjà installé (Ocarina construit avant) le reçoit au prochain démarrage de l'app ; un fichier déjà dans le paquet n'est jamais remplacé. Ce n'est pas une entrée de la construction : ni `INPUT_TABLES`, ni la clé du cache, ni le message `[ORANGE]` du top-up. Test : `the_games_shader_seen_table_is_topped_up_beside_the_shader_map_for_the_prewarm_order`.
 * Le téléchargement des profils amont (`crates/ibuilder-profile/src/upstream.rs`, `CONSUMED`) prend `shader_seen.tsv` quand le dossier amont l'a (une ligne ; `docs/UPSTREAM-PROFILES.md` mis à jour).
 * Non fait : `scripts/build-app.sh` (chemin hérité de l'app .NET) a sa propre liste `extra` sans `shader_seen.tsv`, hors périmètre ici ; `package-ipa.sh` utilise `bundle-data.sh`.
@@ -316,7 +316,7 @@ sont-elles plus lentes en C qu'en B) ? (3) l'ordre `shader_seen` : à tâches é
 Sorties intermédiaires (non versionnées, dans le worktree de l'époque) : `target/agent/` : `logs/` (journaux des deux chaînes, rapports, `dedup.txt`, `prep-2.log`), `eng-0544/`
 (arbre après 0544), `eng-work/` (arbre avec 0545), `eng-rt/` (+ paches/0007, harnais), `xlate-pub/dmsh_xlate` (traducteur Mac depuis 0536), `msl-sample/` (800 sources),
 `docs/games/oot.nup` (clone APFS), `docs/cold/shaders/0400486024DEC000/` (tables du paquet ; **l'image de 11,2 Go a été supprimée**, `run-full.sh cold` la refait en ~20 min).
-Les outils sont versionnés dans `tools/shaders-ocarina/` (chemins via `IBNX_ROOT`, `IOSBUILDER_WORKTREE`, `OOT_NUP`).
+Les outils sont versionnés dans `tools/shaders-ocarina/` (chemins via `IBNX_ROOT`, `IBUILDER_HOST_WORKTREE`, `OOT_NUP`).
 
 1. **Fait (2026-11-29)** : patch 0545 dans `engine-patches/` (en-tête, lignes du manifeste des interrupteurs, `th_value` atomique, `pso_tail_workers` dans la liste `HOST_TESTS` de `scripts/build-host.sh`, s'applique après 0544 et avant 0550 sans fuzz).
 2. **Fait (2026-11-29)** : `shader_seen.tsv` livré (`bundle-data.sh`, `PACK_INPUT_TABLES` + test, `CONSUMED` du téléchargement amont). Reste le même fichier dans la liste `extra` de `scripts/build-app.sh` (chemin hérité).

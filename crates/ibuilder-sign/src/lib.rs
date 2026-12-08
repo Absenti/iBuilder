@@ -1,4 +1,4 @@
-//! In-process ad-hoc Mach-O code signature: a Rust port of iOSBuilder's `pipeline/adhoc_sign.py`.
+//! In-process ad-hoc Mach-O code signature (`adhoc_sign`).
 //!
 //! iOS has no `codesign`, and `dyld` refuses an unsigned dylib, so the toolchain signs the game framework itself.
 //! This crate writes exactly what `codesign -s -` (and `ld`) write for a plain dylib: a SuperBlob holding one

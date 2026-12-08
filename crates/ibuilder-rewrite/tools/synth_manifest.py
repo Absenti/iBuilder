@@ -24,7 +24,7 @@ usage: synth_manifest.py [fixtures dir]      (default: the repository's tests/fi
                                               never from the original tree; the case list is read from the folder's manifest.tsv, any earlier format)
 environment (all required):
   IBR_PY                 the reference venv's python (capstone 5.0.7, lz4)
-  IBR_PATCH_NSO          the shipped engine's dm/tools/patch_nso.py (a scratch copy of $IOSBUILDER_WORKTREE/out-stage/out-engine/engine/dm)
+  IBR_PATCH_NSO          the shipped engine's dm/tools/patch_nso.py (a scratch copy of $IBUILDER_ENGINE_DM/dm)
   IBR_ENGINE_STAMP       the shipped engine's out-stage/out-engine/stamp.txt (its first line is the source revision; the file's sha256 is the pin)
   IBR_WORK               scratch folder for the oracle runs
   IBR_NEXT_PATCH_NSO     the next engine's dm/tools/patch_nso.py (a scratch copy of target/engine-sync/base-next/dm)

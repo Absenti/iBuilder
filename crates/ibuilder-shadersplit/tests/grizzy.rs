@@ -5,14 +5,14 @@
 use ibuilder_shadersplit::{NoGate, Ruzstd, SplitOptions, split};
 use std::path::{Path, PathBuf};
 
-/// `$IOSBUILDER/out/ref-img-grizzy/RomFS.img`
+/// `$IBUILDER_FIXTURES/out/ref-img-grizzy/RomFS.img`
 fn default_romfs() -> String {
     format!(
         "{}/out/ref-img-grizzy/RomFS.img",
-        ibuilder_testkit::IOSBUILDER
+        ibuilder_testkit::FIXTURES
     )
 }
-/// `$IOSBUILDER/out/ref-out-grizzy/ExeFS/main`
+/// `$IBUILDER_FIXTURES/out/ref-out-grizzy/ExeFS/main`
 fn default_main() -> String {
     ibuilder_testkit::grizzy_exefs("main")
 }

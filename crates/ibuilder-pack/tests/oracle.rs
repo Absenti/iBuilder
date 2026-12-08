@@ -3,7 +3,7 @@
 //! A missing oracle or fixture skips the case with a message.
 use ibuilder_pack::json::{Dump, dumps, loads};
 use ibuilder_pack::{PackArgs, compare_files_cli, pack};
-use ibuilder_testkit::{IOSBUILDER, SCRATCH_OLD as SCRATCH};
+use ibuilder_testkit::{FIXTURES, SCRATCH_OLD as SCRATCH};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,7 +20,7 @@ fn tool(name: &str) -> Option<PathBuf> {
     if a.exists() {
         return Some(a);
     }
-    let b = PathBuf::from(format!("{IOSBUILDER}/tools/{name}"));
+    let b = PathBuf::from(format!("{FIXTURES}/tools/{name}"));
     b.exists().then_some(b)
 }
 
@@ -583,16 +583,16 @@ fn pack_refusals_match_python() {
     );
 }
 
-/// Re-pack the real Grizzy package from its own pieces (read-only under iOSBuilder/out-pkg) and require the
+/// Re-pack the real Grizzy package from its own pieces (read-only under $IBUILDER_FIXTURES/out-pkg) and require the
 /// Rust `package.json`, manifest and framework tree to equal the files the Python wrote on 2026-11-16.
 #[test]
 fn repack_real_grizzy_package_equals_the_original() {
-    let pk = PathBuf::from(format!("{IOSBUILDER}/out-pkg/0100DFA027504000.nxgame"));
+    let pk = PathBuf::from(format!("{FIXTURES}/out-pkg/0100DFA027504000.nxgame"));
     let fw = pk.join("DmGame0100DFA027504000.framework");
     let exe = PathBuf::from(format!(
-        "{IOSBUILDER}/out-asm/DmGameProbe.framework/DmGameProbe"
+        "{FIXTURES}/out-asm/DmGameProbe.framework/DmGameProbe"
     ));
-    let icon = PathBuf::from(format!("{IOSBUILDER}/out-pkg/grizzy-icon.png"));
+    let icon = PathBuf::from(format!("{FIXTURES}/out-pkg/grizzy-icon.png"));
     if !(pk.join("package.json").exists()
         && fw.exists()
         && exe.exists()

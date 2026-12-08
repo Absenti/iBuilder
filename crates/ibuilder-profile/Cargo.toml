@@ -1,6 +1,6 @@
 [package]
 name = "ibuilder-profile"
-description = "Port of iOSBuilder gameapp/profile_derive.py (+ the engine's profile_guess / game.py profile / nacp it runs) and compare_profile.py"
+description = "Game profile derivation (profile_guess / game.py profile / nacp) and profile comparison"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

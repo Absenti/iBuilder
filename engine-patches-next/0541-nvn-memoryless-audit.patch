@@ -19,10 +19,10 @@
 #   * The engine's own manifest check (dm/tools/env_switches.py --check, run on a scratch copy with its file list from a walk instead of
 #     git ls-files) reports the same problems with this patch as without it: DM_MEMORYLESS_AUDIT's row is there, with a class and a meaning.
 #
-# BASE (what scripts/build-host.sh actually builds, measured 2026-11-28): $IOSBUILDER_WORKTREE/out-stage/out-engine/engine — the shipped
-#   patched tree, nxnative a3663659 + the NX2Apple patches (stamp 75c73361) + iOSBuilder paches/engine — whose dm/gfx/nvn/nvn_mtl.m has 20 792
+# BASE (what scripts/build-host.sh actually builds, measured 2026-11-28): $IBUILDER_HOST_WORKTREE/out-stage/out-engine/engine — the shipped
+#   patched tree, nxnative a3663659 + the NX2Apple patches (stamp 75c73361) + base engine patches — whose dm/gfx/nvn/nvn_mtl.m has 20 792
 #   lines (blob 81ed2a5961a9), then engine-patches/0401..0539 in name order: nvn_mtl.m 22 946 lines, blob 35d43858ab76 (the index line below),
-#   docs/env_switches.tsv blob b9f57a0d4129. The 18 050-line nvn_mtl.m of iOSBuilder/engine -> NX2Apple/engine (e9f2af6, blob 636fe79c1aae) is a
+#   docs/env_switches.tsv blob b9f57a0d4129. The 18 050-line nvn_mtl.m of NX2Apple/engine (e9f2af6, blob 636fe79c1aae) is a
 #   different, older tree that nothing in this repository builds from (docs/ENGINE-LOOKAHEAD.md section 5). The STALE banner this file carried
 #   was wrong and is gone: this patch was right all along; 0542 was the one cut against the wrong tree.
 #

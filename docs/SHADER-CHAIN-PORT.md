@@ -118,7 +118,7 @@ qu'avec `IBUILDER_ENGINE_NEXT=1`, il faudra donc faire de l'hôte neuf l'hôte p
 
 ## 7. Preuve
 
-L'oracle est partout le Python de l'arbre neuf (= nxnative 34a7b06) : ses fonctions pour les cas unitaires, et pour un jeu entier le pilote du téléphone d'iOSBuilder
+L'oracle est partout le Python de l'arbre neuf (= nxnative 34a7b06) : ses fonctions pour les cas unitaires, et pour un jeu entier le pilote du téléphone du dépôt hôte
 (`gameapp/shader_device.py` : `shader_split.py` puis `dmsh_build.py` dans le processus, en mode source), lancé par `tools/chain-port/oracle.py` avec les binaires Mac de l'arbre
 (`dmsh_xlate` de l'amont, `--source-sha f1523485f5de798c`, et `spirv-cross`). Deux adaptations du pilote, sans toucher le fichier : le vrai `ctypes.util` et le vrai
 `multiprocessing.util` sont importés avant son bac à sable (`forge.py` et `shader_split.py` de 34a7b06 les importent, ses doublures ne les ont pas) ; le Python est un 3.14 avec `lz4`.

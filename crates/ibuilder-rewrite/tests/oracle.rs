@@ -24,7 +24,7 @@ const FILES: [&str; 9] = [
 fn py_tools() -> PathBuf {
     PathBuf::from(format!(
         "{}/out-py/pyrewrite/dm/tools",
-        ibuilder_testkit::IOSBUILDER
+        ibuilder_testkit::FIXTURES
     ))
 }
 
@@ -120,7 +120,7 @@ fn check(module: &str, threads: usize) {
     let log = format!("{}\n", r.log.join("\n"));
     let py_log = fs::read_to_string(format!(
         "{}/out-py/pyrewrite/rewrite_{module}.log",
-        ibuilder_testkit::IOSBUILDER
+        ibuilder_testkit::FIXTURES
     ))
     .unwrap();
     assert_eq!(

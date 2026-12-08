@@ -1,4 +1,4 @@
-//! ibuilder-macho: the linker-less Mach-O framework assembler, ported from iOSBuilder's Python tools.
+//! ibuilder-macho: the linker-less Mach-O framework assembler.
 //!
 //! | Python | Rust |
 //! |---|---|

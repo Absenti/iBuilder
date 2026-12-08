@@ -11,8 +11,8 @@
 //! tests are written the *other* way round — "this bit sets no switch, and says why" — so the
 //! regression they guard against is a future pass quietly wiring them back in.
 //!
-//! The last test reads the engine's own switch manifest when the checkout is reachable
-//! (`$IOSBUILDER`, else the sibling layout `../../iOSBuilder` of this repository).  It is a no-op
+//! The last test reads the engine's own switch manifest when the engine tree is reachable
+//! (`$IBUILDER_ENGINE_DM`, else `target/deps/engine` populated by `scripts/fetch-deps.sh`).  It is a no-op
 //! with a printed reason when the engine tree is not there, so `cargo test` stays green on a
 //! machine without it — but on a machine that has the engine, a switch name we invented fails.
 
@@ -195,16 +195,15 @@ fn a_word_never_lists_a_switch_twice_and_the_core_sets_nothing() {
 /// silence and the flag would look wired while doing nothing.
 #[test]
 fn every_switch_is_one_the_engine_documents() {
-    let root = std::env::var_os("IOSBUILDER")
+    let engine_root = std::env::var_os("IBUILDER_ENGINE_DM")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            // The sibling checkout this repository is developed beside.
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../iOSBuilder")
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/deps/engine")
         });
-    let engine_manifest = root.join("engine/docs/env_switches.tsv");
+    let engine_manifest = engine_root.join("docs/env_switches.tsv");
     let Ok(text) = std::fs::read_to_string(&engine_manifest) else {
         eprintln!(
-            "skipped: {} not found (set IOSBUILDER=/path/to/iOSBuilder to check)",
+            "skipped: {} not found (run scripts/fetch-deps.sh or set IBUILDER_ENGINE_DM=<engine> to check)",
             engine_manifest.display()
         );
         return;
@@ -433,19 +432,12 @@ fn every_manifest_switch_is_read_by_the_engine_tree() {
         return;
     };
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let host_dir: Option<Vec<String>> = std::env::var_os("IOSBUILDER_WORKTREE")
+    let host_dir: Option<Vec<String>> = std::env::var_os("IBUILDER_HOST_WORKTREE")
         .map(PathBuf::from)
         .filter(|r| r.join("load").is_dir())
         .or_else(|| {
-            std::env::var_os("IOSBUILDER")
-                .map(PathBuf::from)
-                .filter(|r| r.join("load").is_dir())
+            local_env_value(&repo, "IBUILDER_HOST_WORKTREE").filter(|r| r.join("load").is_dir())
         })
-        .or_else(|| {
-            local_env_value(&repo, "IOSBUILDER_WORKTREE").filter(|r| r.join("load").is_dir())
-        })
-        .or_else(|| local_env_value(&repo, "IOSBUILDER").filter(|r| r.join("load").is_dir()))
-        .or_else(|| Some(repo.join("../iOSBuilder")).filter(|r| r.join("load").is_dir()))
         .map(|r| r.join("load"))
         .map(|d| {
             let mut v = Vec::new();

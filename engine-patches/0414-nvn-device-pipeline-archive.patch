@@ -1,6 +1,6 @@
 # nvn/pso: the MTLDevice path's pipeline archive in the engine: render, compute and mesh pipelines, no adds dropped for heat, written at every end, survives a failed write
 #
-# Origin:  written in this repository after the Ocarina of Time (Switch 2) device session of 2026-11-20 (iPhone 15 Pro). It takes over the role of iOSBuilder's paches/0009 (a host-level
+# Origin:  written in this repository after the Ocarina of Time (Switch 2) device session of 2026-11-20 (iPhone 15 Pro). It takes over the role of host patch 0009 (a host-level
 #          patch load/prebuild_loadable.sh applies to a copy of nvn_mtl.m after 0007 and 0008): same file, same switches, the defects below fixed. No upstream commit. Applies after 0413
 #          (patch -p1 --forward, no fuzz). paches/0007, 0008, 0009 still apply on top of it and land exactly where they did; 0009's code is then compiled but never reached (below).
 # Licence: the licence of the tree it patches (the engine's MIT licence, Copyright (c) 2026 seedds and contributors).
@@ -85,7 +85,7 @@
  }
 +// ---- engine-patches/0414: the pipeline archive of the MTLDevice path, in the engine (DM_PSO_BINARY_ARCHIVE) ----
 +// On iOS the render, compute and mesh pipelines are built through the MTLDevice (pso4_on() is 0 there: no Metal 4 bases, so no arch_* archive, no compaction, no sweep) and were compiled
-+// again at every start but for the per-game MTLBinaryArchive iOSBuilder's paches/0009 adds to a copy of this file. That archive kept almost nothing on the phone: Ocarina of Time, iPhone
++// again at every start but for the per-game MTLBinaryArchive host patch 0009 adds to a copy of this file. That archive kept almost nothing on the phone: Ocarina of Time, iPhone
 +// 15 Pro, 2026-11-20 (the device log): the first session (ended by SIGTERM: the graceful exit ends with _exit, which skips 0009's only write at the end, an atexit handler) left no file, so
 +// the second one started "(new)"; there 451 of the 472 pipelines built were "dropped (queue full or too hot)" (0009 drops every batch at thermal Serious, and the session ran at Serious for
 +// its first 1,150 s, and drops beyond 48 waiting), then a write failed ("Failed to generate machO ... missing 'vertex' stage in pipeline no. '32'") and 0009 turned itself off for the run;

@@ -102,7 +102,7 @@ SHIM_KIND="$([ "$KIND" = device ] && echo device || echo simulator)"
 # The engine tree the shader bridge (2b) is built from must be the one whose shader chain the bundled
 # host carries: a newer tree's chain is refused by the host (measured).
 [ -f "$ROOT/scripts/local.env" ] && . "$ROOT/scripts/local.env"
-ENGINE_DIR="${IBUILDER_ENGINE_DM:-${IOSBUILDER:-}/engine}"
+ENGINE_DIR="${IBUILDER_ENGINE_DM:-${DEPS_DIR:-$ROOT/target/deps}/engine}"
 [ "$ENGINE_NEXT" = 1 ] && ENGINE_DIR="$NEXT_ENGINE_TREE"
 [ -f "$ROOT/build/shim/$SHIM_KIND/libgameappshim_rust.a" ] || "$ROOT/scripts/build-app.sh" "$SHIM_KIND"
 ln -sfn "$ROOT/build/shim/$SHIM_KIND" "$ROOT/build/shim/current"

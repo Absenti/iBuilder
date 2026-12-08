@@ -7,7 +7,7 @@
 //! and signed, and the signature verifies (`ibuilder_sign::verify_file`, and `codesign --verify --strict` on the Mach-O when codesign exists).
 
 use ibuilder_cli::{CliArgs, adapters::wired, format_report, run};
-use ibuilder_testkit::{IOSBUILDER, compare_files, grizzy_exefs, grizzy_oracle};
+use ibuilder_testkit::{FIXTURES, compare_files, grizzy_exefs, grizzy_oracle};
 use std::path::{Path, PathBuf};
 
 fn scratch() -> PathBuf {
@@ -20,11 +20,11 @@ fn scratch() -> PathBuf {
 }
 
 #[test]
-#[ignore = "heavy: needs the Grizzy fixtures under $IOSBUILDER, the original iOSBuilder checkout (read only)"]
+#[ignore = "heavy: needs the Grizzy fixtures under $IBUILDER_FIXTURES (read only)"]
 fn grizzy_end_to_end() {
     let exefs = PathBuf::from(grizzy_exefs(""));
     let beside = exefs.parent().unwrap().to_path_buf();
-    let host = Path::new(&IOSBUILDER.to_string()).join("out-load/host-prebuilt-loadable-ios.dylib");
+    let host = Path::new(&FIXTURES.to_string()).join("out-load/host-prebuilt-loadable-ios.dylib");
     // the engine copy of the reference environment (docs/CONVENTIONS.md): $SCRATCH/ref/engine/dm/{games,host,tools}
     let default_bundle = ibuilder_testkit::scratch_old().join("ref/engine");
     let bundle = std::env::var_os("IBUILDER_ENGINE_BUNDLE")
@@ -103,8 +103,8 @@ fn grizzy_end_to_end() {
 #[ignore = "heavy: ~1.5 min and ~3.5 GB of disk; needs the Grizzy fixtures and the engine's tools (read only)"]
 fn grizzy_end_to_end_with_shaders() {
     let exefs = PathBuf::from(grizzy_exefs(""));
-    let ios_dir = IOSBUILDER.to_string();
-    let ios = Path::new(&ios_dir);
+    let fixtures_dir = FIXTURES.to_string();
+    let ios = Path::new(&fixtures_dir);
     let (romfs, host) = (
         ios.join("out/ref-img-grizzy/RomFS.img"),
         ios.join("out-load/host-prebuilt-loadable-ios.dylib"),

@@ -91,13 +91,13 @@ Une release créée avec le `GITHUB_TOKEN` du job ne déclenche pas `release.yml
 | Besoin | Pourquoi |
 |---|---|
 | Un runner **auto-hébergé** `[self-hosted, macOS, ARM64, ibuildernx-engine]` | voir ci-dessous |
-| Secret `ENGINE_LOCAL_ENV` (le texte de `scripts/local.env`) **ou** variable `ENGINE_LOCAL_ENV_PATH` (un fichier sur le runner) | les entrées du moteur ne sont pas dans le dépôt (`IOSBUILDER`, `IOSBUILDER_WORKTREE`, … : `scripts/local.env.example`) |
+| Secret `ENGINE_LOCAL_ENV` (le texte de `scripts/local.env`) **ou** variable `ENGINE_LOCAL_ENV_PATH` (un fichier sur le runner) | surcharges locales optionnelles (`IBUILDER_HOST_WORKTREE`, `IBUILDER_ENGINE_DM`, … : `scripts/local.env.example`) ; pour un build autonome d'IPA, `./scripts/fetch-deps.sh` suffit |
 | Variable `ENGINE_BUMP_ENABLED=true` | l'interrupteur |
 | Réglage Actions > Workflow permissions > « Allow GitHub Actions to create and approve pull requests » | la PR de la source (comme `release.yml`) |
 | Xcode, XcodeGen, la chaîne Rust du dépôt, `ldid` (sinon signature ad hoc), `gh`, `python3`, ~12 Go libres | `make-next-base.sh` refuse sous 12 Go libres ; la base fait ~1,2 Go |
 | Le projet GitHub (`OWNER/REPO`) et un `iconURL` accessible | les URL de la source |
 
-**Pourquoi pas sur les runners hébergés par GitHub, en l'état :** (1) l'arbre iOSBuilder (moteur préconstruit, archives SPIRV-Cross, sources zsign / OpenSSL / zstd) est une entrée privée absente du dépôt et volumineuse ; (2) `HOST_TESTS=1` lance des tests graphiques du moteur qui ont besoin d'un GPU Metal, qu'une VM macOS hébergée n'offre pas de façon fiable (non mesuré) ; (3) la suite de tests prend ~14 minutes en debug sur une machine M-series au cache chaud, plus la construction du moteur ; (4) la règle du propriétaire de garder 10 Go libres suppose une machine connue.
+**Note sur les runners hébergés par GitHub :** le build de l'IPA lui-même est autonome grâce à `./scripts/fetch-deps.sh` ; en revanche, `HOST_TESTS=1` (reconstruction complète du moteur hôte avec tests graphiques) demande un GPU Metal qu'une VM macOS hébergée n'offre pas de façon fiable, et la suite complète de tests + build moteur reste plus rapide sur un runner macOS M-series avec cache chaud.
 **Comment ça pourrait :** publier les entrées du moteur dans une archive privée (artefact de release d'un dépôt privé, lu avec un jeton), la dérouler sur `macos-latest` et écrire `scripts/local.env` à partir d'elle, puis passer `HOST_TESTS_SKIP` pour les tests qui demandent un GPU. Rien de cela n'est essayé ; c'est une piste, pas un état.
 
 ### État actuel du pin

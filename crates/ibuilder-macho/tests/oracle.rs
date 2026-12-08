@@ -5,13 +5,13 @@
 //! Python output files are present (`IBUILDER_MACHO_ORACLE_DIR`, default: `$IBUILDER_SCRATCH_OLD/macho/oracle`) the
 //! comparison is also made byte by byte and a mismatch names the first differing offset.
 //!
-//! Fixtures are referenced by absolute read-only path (iOSBuilder, never copied). A missing or changed
+//! Fixtures are referenced by absolute read-only path (never copied). A missing or changed
 //! fixture (host or game input hash differs) makes the case SKIP with a message, never fail.
 
 use ibuilder_macho::assemble::{Game, ModuleSource, assemble_files};
 use ibuilder_macho::embed::{GenEmbedOptions, gen_embed};
 use ibuilder_macho::writer::{ProbeParams, build_probe};
-use ibuilder_testkit::{IOSBUILDER, grizzy_oracle, peak_rss_bytes};
+use ibuilder_testkit::{FIXTURES, grizzy_oracle, peak_rss_bytes};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Read;
@@ -145,7 +145,7 @@ fn sources(names: &[&str]) -> Vec<ModuleSource> {
 
 struct Case {
     id: &'static str,
-    /// candidate locations of the prebuilt host (relative to iOSBuilder); the scratch copy `<id>.dylib` is tried last
+    /// candidate locations of the prebuilt host (relative to FIXTURES); the scratch copy `<id>.dylib` is tried last
     hosts: &'static [&'static str],
     host_sha: &'static str,
     modules: &'static [&'static str],
@@ -201,7 +201,7 @@ const CASES: &[Case] = &[
     },
     Case {
         id: "wt-ios",
-        hosts: &["$IOSBUILDER_WORKTREE/out-load-ui/host-prebuilt-loadable-ios.dylib"],
+        hosts: &["$IBUILDER_FIXTURES_WORKTREE/out-load-ui/host-prebuilt-loadable-ios.dylib"],
         host_sha: "ab20ca04f5605f935d85ff9d1c832e93f44711627c97d8ace85d26b4f87491ab",
         modules: &["main", "subsdk0", "sdk"],
         tag: "",
@@ -211,7 +211,7 @@ const CASES: &[Case] = &[
     },
     Case {
         id: "wt-sim",
-        hosts: &["$IOSBUILDER_WORKTREE/out-load-ui/host-prebuilt-loadable-sim.dylib"],
+        hosts: &["$IBUILDER_FIXTURES_WORKTREE/out-load-ui/host-prebuilt-loadable-sim.dylib"],
         host_sha: "3128c0a56a4989b83a034f595c52433f92e6536a74335db460c4cf3ea63d815c",
         modules: &["main", "subsdk0", "sdk"],
         tag: "",
@@ -222,7 +222,7 @@ const CASES: &[Case] = &[
     Case {
         id: "wt-app-ios",
         hosts: &[
-            "$IOSBUILDER_WORKTREE/out-game/gameapp-build-device/bin/Release/net11.0-ios/ios-arm64/GameApp.app/host-prebuilt.dylib",
+            "$IBUILDER_FIXTURES_WORKTREE/out-game/gameapp-build-device/bin/Release/net11.0-ios/ios-arm64/GameApp.app/host-prebuilt.dylib",
         ],
         host_sha: "48b093ee151c62742757828a9f840900b38ea80c4833b345908aecc5468847d0",
         modules: &["main", "subsdk0", "sdk"],
@@ -243,7 +243,7 @@ const CASES: &[Case] = &[
     },
     Case {
         id: "main-only",
-        hosts: &["$IOSBUILDER_WORKTREE/out-load-ui/host-prebuilt-loadable-ios.dylib"],
+        hosts: &["$IBUILDER_FIXTURES_WORKTREE/out-load-ui/host-prebuilt-loadable-ios.dylib"],
         host_sha: "ab20ca04f5605f935d85ff9d1c832e93f44711627c97d8ace85d26b4f87491ab",
         modules: &["main"],
         tag: "",
@@ -263,7 +263,7 @@ const CASES: &[Case] = &[
     },
     Case {
         id: "syn-tag-wt-sim",
-        hosts: &["$IOSBUILDER_WORKTREE/out-load-ui/host-prebuilt-loadable-sim.dylib"],
+        hosts: &["$IBUILDER_FIXTURES_WORKTREE/out-load-ui/host-prebuilt-loadable-sim.dylib"],
         host_sha: "3128c0a56a4989b83a034f595c52433f92e6536a74335db460c4cf3ea63d815c",
         modules: &["main", "sdk"],
         tag: "G",
@@ -273,19 +273,19 @@ const CASES: &[Case] = &[
     },
 ];
 
-/// Locate the host: the iOSBuilder path (or the scratch copy) whose SHA-256 is the recorded one.
+/// Locate the host: the fixtures path (or the scratch copy) whose SHA-256 is the recorded one.
 fn find_host(c: &Case) -> Result<PathBuf, String> {
     let mut tried = Vec::new();
-    // a host path is relative to the original iOSBuilder checkout, or starts with `$IOSBUILDER_WORKTREE/` (the tree that holds the newest work)
+    // a host path is relative to the reference fixtures tree, or starts with `$IBUILDER_FIXTURES_WORKTREE/`
     let mut cands: Vec<PathBuf> = c
         .hosts
         .iter()
-        .map(|h| match h.strip_prefix("$IOSBUILDER_WORKTREE/") {
+        .map(|h| match h.strip_prefix("$IBUILDER_FIXTURES_WORKTREE/") {
             Some(rest) => PathBuf::from(format!(
                 "{}/{rest}",
-                ibuilder_testkit::iosbuilder_worktree()
+                ibuilder_testkit::fixtures_worktree()
             )),
-            None => PathBuf::from(format!("{IOSBUILDER}/{h}")),
+            None => PathBuf::from(format!("{FIXTURES}/{h}")),
         })
         .collect();
     cands.push(hosts_dir().join(format!("{}.dylib", c.id)));
@@ -383,7 +383,7 @@ case_test!(assemble_synthetic_tag_matches_python, "syn-tag-wt-sim");
 #[test]
 fn assemble_matches_the_stored_device_framework() {
     let stored = PathBuf::from(format!(
-        "{IOSBUILDER}/out-load/device/DmGame0100DFA027504000.framework/DmGame0100DFA027504000"
+        "{FIXTURES}/out-load/device/DmGame0100DFA027504000.framework/DmGame0100DFA027504000"
     ));
     let c = CASES.iter().find(|c| c.id == "dev-4762784").unwrap();
     let host = match find_host(c) {

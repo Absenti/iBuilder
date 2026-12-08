@@ -1,7 +1,7 @@
-# RE-CUT 2026-12-06 for engine-patches-next/host/: iOSBuilder paches/0013 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
+# RE-CUT 2026-12-06 for engine-patches-next/host/: host patch 0013 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: slot_map_load / capture / per-slot maps / Share button re-hooked into upstream's pad_report, pad_listen and controller connect paths
 #
-# --- header of the shipped patch (iOSBuilder paches/0013-controllers-players-remap.patch), unchanged ---
+# --- header of the shipped patch (host patch 0013-controllers-players-remap.patch), unchanged ---
 
 diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
 index 5257be6..7abfec3 100644
