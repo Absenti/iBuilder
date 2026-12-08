@@ -153,68 +153,101 @@ NEED_FONT=0
 
 if [ "$NEED_HOST" = 1 ] || [ "$NEED_FONT" = 1 ]; then
   say "7. prebuilt engine host & shared fonts"
+  if [ "$NEED_HOST" = 1 ] && [ -n "${HOST_DYLIB_URL:-}" ]; then
+    HOST_DL="$DL/host-prebuilt-loadable-ios.dylib"
+    say "   downloading pinned host dylib from $HOST_DYLIB_URL"
+    curl -fsSL --retry 3 -o "$HOST_DL.part" "$HOST_DYLIB_URL" && mv "$HOST_DL.part" "$HOST_DL" \
+      || die "failed to download $HOST_DYLIB_URL"
+    if [ -n "${HOST_DYLIB_SHA256:-}" ]; then
+      got="$(shasum -a 256 "$HOST_DL" | cut -d' ' -f1)"
+      [ "$got" = "$HOST_DYLIB_SHA256" ] || die "sha256 mismatch for host dylib: got $got, want $HOST_DYLIB_SHA256"
+    fi
+    mkdir -p "$ROOT/dist/host"
+    cp "$HOST_DL" "$ROOT/dist/host/host-prebuilt-loadable-ios.dylib"
+    say "   installed dist/host/host-prebuilt-loadable-ios.dylib"
+    NEED_HOST=0
+  fi
+
   IPA_FILE=""
-  if [ -n "$HOST_IPA" ]; then
-    case "$HOST_IPA" in
-      http://*|https://*)
-        IPA_FILE="$DL/release.ipa"
-        say "   downloading IPA from $HOST_IPA"
-        curl -fsSL --retry 3 -o "$IPA_FILE.part" "$HOST_IPA" && mv "$IPA_FILE.part" "$IPA_FILE" \
-          || die "failed to download $HOST_IPA" ;;
-      *)
-        [ -f "$HOST_IPA" ] || die "--ipa file not found: $HOST_IPA"
-        IPA_FILE="$HOST_IPA" ;;
-    esac
-  else
-    API_URL="https://api.github.com/repos/$RELEASE_REPO/releases?per_page=10"
-    IPA_URL="$(curl -fsSL "$API_URL" 2>/dev/null | python3 -c '
+  IPA_SHA_URL=""
+  if [ "$NEED_HOST" = 1 ] || [ "$NEED_FONT" = 1 ]; then
+    if [ -n "$HOST_IPA" ]; then
+      case "$HOST_IPA" in
+        http://*|https://*)
+          IPA_FILE="$DL/release.ipa"
+          say "   downloading IPA from $HOST_IPA"
+          curl -fsSL --retry 3 -o "$IPA_FILE.part" "$HOST_IPA" && mv "$IPA_FILE.part" "$IPA_FILE" \
+            || die "failed to download $HOST_IPA" ;;
+        *)
+          [ -f "$HOST_IPA" ] || die "--ipa file not found: $HOST_IPA"
+          IPA_FILE="$HOST_IPA" ;;
+      esac
+    else
+      API_URL="https://api.github.com/repos/$RELEASE_REPO/releases?per_page=10"
+      REL_INFO="$(curl -fsSL "$API_URL" 2>/dev/null | python3 -c '
 import json, sys
 for rel in json.load(sys.stdin):
-    if rel.get("draft"):
+    if rel.get("draft") or rel.get("prerelease"):
         continue
+    ipa = sha = ""
     for a in rel.get("assets", []):
         name = a.get("name", "")
         if name.endswith(".ipa"):
-            print(a["browser_download_url"])
-            sys.exit(0)
+            ipa = a["browser_download_url"]
+        elif name.endswith(".ipa.sha256"):
+            sha = a["browser_download_url"]
+    if ipa:
+        print(ipa + "\t" + sha)
+        sys.exit(0)
 ' || true)"
-    if [ -n "$IPA_URL" ]; then
-      IPA_FILE="$DL/$(basename "$IPA_URL")"
-      if [ ! -f "$IPA_FILE" ]; then
-        say "   downloading release IPA: $IPA_URL"
-        curl -fsSL --retry 3 -o "$IPA_FILE.part" "$IPA_URL" && mv "$IPA_FILE.part" "$IPA_FILE" \
-          || { warn "could not download $IPA_URL"; IPA_FILE=""; }
+      IPA_URL="${REL_INFO%%	*}"
+      IPA_SHA_URL="${REL_INFO#*	}"
+      [ "$IPA_SHA_URL" != "$REL_INFO" ] || IPA_SHA_URL=""
+      if [ -n "$IPA_URL" ]; then
+        IPA_FILE="$DL/$(basename "$IPA_URL")"
+        if [ ! -f "$IPA_FILE" ]; then
+          say "   downloading release IPA: $IPA_URL"
+          curl -fsSL --retry 3 -o "$IPA_FILE.part" "$IPA_URL" && mv "$IPA_FILE.part" "$IPA_FILE" \
+            || die "failed to download $IPA_URL"
+        fi
       fi
     fi
-  fi
 
-  if [ -n "$IPA_FILE" ] && [ -f "$IPA_FILE" ]; then
-    TMP_IPA="$(mktemp -d "${TMPDIR:-/tmp}/ibuilder-ipa.XXXXXX")"
-    trap 'rm -rf "${TMP_IPA:-}"' EXIT
-    unzip -q "$IPA_FILE" "Payload/*.app/host-prebuilt.dylib" "Payload/*.app/dm/font/*" -d "$TMP_IPA" 2>/dev/null || true
-    APP_DIR="$(find "$TMP_IPA/Payload" -maxdepth 1 -name '*.app' -print -quit 2>/dev/null || true)"
-    if [ "$NEED_HOST" = 1 ] && [ -n "$APP_DIR" ] && [ -f "$APP_DIR/host-prebuilt.dylib" ]; then
-      mkdir -p "$ROOT/dist/host"
-      cp "$APP_DIR/host-prebuilt.dylib" "$ROOT/dist/host/host-prebuilt-loadable-ios.dylib"
-      say "   extracted dist/host/host-prebuilt-loadable-ios.dylib"
-      NEED_HOST=0
+    if [ -n "$IPA_FILE" ] && [ -f "$IPA_FILE" ]; then
+      WANT_IPA_SHA="${HOST_IPA_SHA256:-}"
+      if [ -z "$WANT_IPA_SHA" ] && [ -n "$IPA_SHA_URL" ]; then
+        WANT_IPA_SHA="$(curl -fsSL "$IPA_SHA_URL" 2>/dev/null | awk '{print $1}' | head -1 || true)"
+      fi
+      if [ -n "$WANT_IPA_SHA" ]; then
+        got="$(shasum -a 256 "$IPA_FILE" | cut -d' ' -f1)"
+        [ "$got" = "$WANT_IPA_SHA" ] || die "sha256 mismatch for $(basename "$IPA_FILE"): got $got, want $WANT_IPA_SHA"
+      fi
+      TMP_IPA="$(mktemp -d "${TMPDIR:-/tmp}/ibuilder-ipa.XXXXXX")"
+      trap 'rm -rf "${TMP_IPA:-}"' EXIT
+      unzip -q "$IPA_FILE" "Payload/*.app/host-prebuilt.dylib" "Payload/*.app/dm/font/*" -d "$TMP_IPA" 2>/dev/null || true
+      APP_DIR="$(find "$TMP_IPA/Payload" -maxdepth 1 -name '*.app' -print -quit 2>/dev/null || true)"
+      if [ "$NEED_HOST" = 1 ] && [ -n "$APP_DIR" ] && [ -f "$APP_DIR/host-prebuilt.dylib" ]; then
+        mkdir -p "$ROOT/dist/host"
+        cp "$APP_DIR/host-prebuilt.dylib" "$ROOT/dist/host/host-prebuilt-loadable-ios.dylib"
+        say "   extracted dist/host/host-prebuilt-loadable-ios.dylib"
+        NEED_HOST=0
+      fi
+      if [ "$NEED_FONT" = 1 ] && [ -n "$APP_DIR" ] && ls "$APP_DIR/dm/font"/*.ttf >/dev/null 2>&1; then
+        mkdir -p "$ROOT/dist/font"
+        cp "$APP_DIR/dm/font"/*.ttf "$ROOT/dist/font/"
+        for lic in "$APP_DIR/dm/font"/LICENSE*; do [ -f "$lic" ] && cp "$lic" "$ROOT/dist/font/"; done
+        say "   extracted $(ls "$ROOT/dist/font"/*.ttf | wc -l | tr -d ' ') shared fonts into dist/font/"
+        NEED_FONT=0
+      fi
+      rm -rf "$TMP_IPA"
     fi
-    if [ "$NEED_FONT" = 1 ] && [ -n "$APP_DIR" ] && ls "$APP_DIR/dm/font"/*.ttf >/dev/null 2>&1; then
-      mkdir -p "$ROOT/dist/font"
-      cp "$APP_DIR/dm/font"/*.ttf "$ROOT/dist/font/"
-      for lic in "$APP_DIR/dm/font"/LICENSE*; do [ -f "$lic" ] && cp "$lic" "$ROOT/dist/font/"; done
-      say "   extracted $(ls "$ROOT/dist/font"/*.ttf | wc -l | tr -d ' ') shared fonts into dist/font/"
-      NEED_FONT=0
-    fi
-    rm -rf "$TMP_IPA"
   fi
 
   if [ "$NEED_HOST" = 1 ]; then
-    warn "host-prebuilt.dylib was not found in the latest GitHub release IPA (iBuilder 0.2.0+ required)."
-    warn "Pass a 0.2.0+ IPA with: scripts/fetch-deps.sh --ipa /path/to/iBuilder-0.2.0.ipa"
+    die "host-prebuilt.dylib not found (pass --ipa <path-or-url> with a 0.2.0+ IPA, or set HOST_DYLIB_URL + HOST_DYLIB_SHA256, or --skip-host)"
   fi
-  if [ "$NEED_FONT" = 1 ]; then
-    warn "shared fonts were not found in the release IPA. Generate them locally with scripts/make-free-fonts.py, or build with ALLOW_NO_FONTS=1."
+  if [ "$NEED_FONT" = 1 ] && [ "${ALLOW_NO_FONTS:-0}" != 1 ]; then
+    die "shared fonts not found in release IPA (generate them with scripts/make-free-fonts.py, pass --ipa <0.2.0+.ipa>, or set ALLOW_NO_FONTS=1)"
   fi
 else
   say "7. prebuilt engine host & shared fonts (already present)"

@@ -4,7 +4,7 @@
 #          unrolls less, so the pipelines made from it are set up up to 1.4x faster, and the GPU may run them up to 4% slower. No upstream commit. Applies after 0534 (patch -p1).
 # Licence: the licence of the tree it patches (the engine's MIT licence, Copyright (c) 2026 seedds and contributors).
 #
-# Why: the iPhone has no `xcrun metal`, so a game whose shaders were translated on the phone ships Metal source, and host patch 0007 (src_compile; also the compile of 0008's
+# Why: the iPhone has no `xcrun metal`, so a game whose shaders were translated on the phone ships Metal source, and iOSBuilder's paches/0007 (src_compile; also the compile of 0008's
 #   live shaders) compiles each library at its first use, then every pipeline from it. Pipeline compiles are most of the first session's waits (0414's header: 580 s of the 930 s of
 #   compiles in frames of Ocarina of Time's session 2 were pipelines).
 # WHAT IT CHANGES (dm/gfx/nvn/nvn_mtl.m, after lib_digest; test dm/gfx/tests/t_mtl_opt_size.m):
@@ -43,7 +43,7 @@
  }
 +// ---- engine-patches/0535: the libraries compiled from Metal SOURCE are optimized for size (MTLCompileOptions.optimizationLevel = MTLLibraryOptimizationLevelSize; DM_MTL_OPT_SIZE) ----
 +// Apple, WWDC22 session 10102: a library compiled for size inlines and unrolls less, so the pipelines made from it compile up to 1.4x faster; the GPU may run them up to 4% slower.
-+// The source compile is host patch 0007 (src_compile, also the compile of 0008's live shaders), which load/prebuild_loadable.sh applies to a copy of this file AFTER every engine
++// The source compile is iOSBuilder's paches/0007 (src_compile, also the compile of 0008's live shaders), which load/prebuild_loadable.sh applies to a copy of this file AFTER every engine
 +// patch, so it cannot be edited from here. It lands between the #define below and the #undef after lib_from_file and makes its options with [MTLCompileOptions new]: in that span the
 +// name is DmMslCompileOptions, whose +new returns a real MTLCompileOptions (the class is a facade: a true subclass instance has none of its properties) with the level set, and 0007 then
 +// sets mathMode = Relaxed, preserveInvariance = YES and, for a source using vertex_value, languageVersion 4.0. scripts/build-host.sh checks that 0007's line lands in the span.

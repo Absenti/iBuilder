@@ -46,7 +46,7 @@
 #   * docs/env_switches.tsv's DM_NVN_MS_FUSE row is the previous version's text, kept byte for byte: 0543 and 0544 carry it as context of their own rows (changing it would
 #     put fuzz into 0544, which this round does not touch). What it says about "only state in between" is this header's previous scope; the rules below are the switch's.
 #
-# BASE: the tree scripts/build-host.sh builds — $IBUILDER_HOST_WORKTREE/out-stage/out-engine/engine (nvn_mtl.m 20 792 lines) + engine-patches/0401..0539 + 0541, in name order:
+# BASE: the tree scripts/build-host.sh builds — $IOSBUILDER_WORKTREE/out-stage/out-engine/engine (nvn_mtl.m 20 792 lines) + engine-patches/0401..0539 + 0541, in name order:
 #   nvn_mtl.m 23 025 lines, blob d43f4ea7391d; docs/env_switches.tsv blob d267113d6409; dm/gfx/tests/Makefile blob 0ac26b8e5176 (the index lines below).
 #
 # WHAT IT DOES

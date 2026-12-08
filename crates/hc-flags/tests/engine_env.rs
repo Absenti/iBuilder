@@ -438,6 +438,10 @@ fn every_manifest_switch_is_read_by_the_engine_tree() {
         .or_else(|| {
             local_env_value(&repo, "IBUILDER_HOST_WORKTREE").filter(|r| r.join("load").is_dir())
         })
+        .or_else(|| {
+            local_env_value(&repo, "IOSBUILDER_WORKTREE").filter(|r| r.join("load").is_dir())
+        })
+        .or_else(|| local_env_value(&repo, "IOSBUILDER").filter(|r| r.join("load").is_dir()))
         .map(|r| r.join("load"))
         .map(|d| {
             let mut v = Vec::new();

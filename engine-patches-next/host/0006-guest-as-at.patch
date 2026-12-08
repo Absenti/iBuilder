@@ -1,7 +1,7 @@
-# RE-CUT 2026-12-06 for engine-patches-next/host/: host patch 0006 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
+# RE-CUT 2026-12-06 for engine-patches-next/host/: iOSBuilder paches/0006 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: the else branch takes upstream's iOS entitlement message
 #
-# --- header of the shipped patch (host patch 0006-guest-as-at.patch), unchanged ---
+# --- header of the shipped patch (iOSBuilder paches/0006-guest-as-at.patch), unchanged ---
 
 diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
 index 41afab3..34a9ae2 100644

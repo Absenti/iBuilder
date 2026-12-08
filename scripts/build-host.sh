@@ -29,7 +29,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$ROOT/scripts/local.env" ] && . "$ROOT/scripts/local.env"
 . "$ROOT/scripts/lib-engine-next.sh"   # IBUILDER_ENGINE_NEXT=1: the next engine base and every variable that goes with it (unset: nothing is exported, this script is what it was)
-W="${IBUILDER_HOST_WORKTREE:-}"
+W="${IBUILDER_HOST_WORKTREE:-${IOSBUILDER_WORKTREE:-${IOSBUILDER:-}}}"
 [ -n "$W" ] || { echo "FAIL: IBUILDER_HOST_WORKTREE is not set: point it at the host build tree that holds out-stage/, tools/, load/ and paches/ (environment or scripts/local.env; see scripts/local.env.example)" >&2; exit 2; }
 BASE_ENGINE="${NXPOCKET_ENGINE_BASE:-$W/out-stage/out-engine/engine}"
 VIDEO_SRC="${HOST_VIDEO_DIR:-$W/out-stage/out-video}"
@@ -192,7 +192,8 @@ for KIND in "${KINDS[@]}"; do
   say "4. $KIND: load/prebuild_loadable.sh $KIND  (engine $ENGINE, out $HOST_WORK/out-$PLAT)"
   K0=$SECONDS
   rm -rf "${HOST_WORK:?}/out-$PLAT"   # prebuild_loadable.sh compiles the host objects only when its output folder has none: a stale folder would be reused as is
-  NXPOCKET_ENGINE="$ENGINE" IBUILDER_OUT="$HOST_WORK/out-$PLAT" bash "$MIR/load/prebuild_loadable.sh" "$KIND" > "$HOST_WORK/logs/prebuild-$PLAT.log" 2>&1
+  # External prebuild_loadable.sh / build_host_ios.sh read IOSBUILDER_OUT for their output folder.
+  NXPOCKET_ENGINE="$ENGINE" IOSBUILDER_OUT="$HOST_WORK/out-$PLAT" bash "$MIR/load/prebuild_loadable.sh" "$KIND" > "$HOST_WORK/logs/prebuild-$PLAT.log" 2>&1
   rc=$?
   DYL="$HOST_WORK/out-$PLAT/host-prebuilt-loadable-$PLAT.dylib"
   [ $rc -eq 0 ] && [ -f "$DYL" ] || { tail -30 "$HOST_WORK/logs/prebuild-$PLAT.log" >&2; die "prebuild_loadable.sh $KIND failed (rc=$rc), log $HOST_WORK/logs/prebuild-$PLAT.log"; }

@@ -1,7 +1,7 @@
-# RE-CUT 2026-12-06 for engine-patches-next/host/: host patch 0007 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
+# RE-CUT 2026-12-06 for engine-patches-next/host/: iOSBuilder paches/0007 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: prog_get / prog_fill / pending helpers re-built on upstream's prog_get_ref, stage mask and shader_missing_note; lib_borrow / lib_from_map kept before the source block
 #
-# --- header of the shipped patch (host patch 0007-msl-source-at-runtime.patch), unchanged ---
+# --- header of the shipped patch (iOSBuilder paches/0007-msl-source-at-runtime.patch), unchanged ---
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
 index 6dd4225..19e80c3 100644
@@ -25,7 +25,7 @@ index 6dd4225..19e80c3 100644
      }
      return lib;
  }
-+// host patch 0007: a library shipped as Metal SOURCE. An iPhone that translated a game's shaders itself has no `xcrun
++// iOSBuilder paches/0007: a library shipped as Metal SOURCE. An iPhone that translated a game's shaders itself has no `xcrun
 +// metal`, so its library carries <name>.metal where a Mac-built one carries <name>.metallib; the source is compiled here, at
 +// its first use, with the options ios_metal.py gives the offline compiler that have a run-time equivalent (relaxed math,
 +// preserved invariance, MSL 4.0 only for a source using vertex_value). Two names with the same source share one library

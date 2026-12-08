@@ -321,13 +321,17 @@ pub fn local_env(name: &str) -> Option<String> {
     }
 }
 
-/// Optional read-only reference fixtures folder (`$IBUILDER_FIXTURES`): legacy Python reference data for oracle tests. Never write here.
+/// Optional read-only reference fixtures folder (`$IBUILDER_FIXTURES`, or legacy `$IOSBUILDER` in `scripts/local.env`): read-only reference data for oracle tests. Never write here.
 pub fn fixtures() -> String {
-    local_env("IBUILDER_FIXTURES").unwrap_or_else(|| "<IBUILDER_FIXTURES is not set>".into())
+    local_env("IBUILDER_FIXTURES")
+        .or_else(|| local_env("IOSBUILDER"))
+        .unwrap_or_else(|| "<IBUILDER_FIXTURES is not set>".into())
 }
-/// Optional secondary reference worktree (`$IBUILDER_FIXTURES_WORKTREE`, else [`fixtures`]).
+/// Optional secondary reference worktree (`$IBUILDER_FIXTURES_WORKTREE`, legacy `$IOSBUILDER_WORKTREE`, else [`fixtures`]).
 pub fn fixtures_worktree() -> String {
-    local_env("IBUILDER_FIXTURES_WORKTREE").unwrap_or_else(fixtures)
+    local_env("IBUILDER_FIXTURES_WORKTREE")
+        .or_else(|| local_env("IOSBUILDER_WORKTREE"))
+        .unwrap_or_else(fixtures)
 }
 /// A folder of generated oracle outputs (`$IBUILDER_SCRATCH`; the files the `tools/` scripts of the crates write). When it is not set the path names the variable, so a skip says what to set.
 pub fn scratch() -> PathBuf {

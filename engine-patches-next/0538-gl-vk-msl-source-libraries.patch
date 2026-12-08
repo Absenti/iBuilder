@@ -22,7 +22,7 @@
 #     Sites: hle_vk.m vkCreateShaderModule (vk_<key>), spec_fn (layer_fn_cv: vk_<key>[_d] with its specialization constants), pipe_make (vk_<key>_d); hle_gl.m glCompileShader
 #     (gl_<key>_v / gl_<key>_f). The layer's own shaders (host_msl_lib: gl_util's clr_vs / clr_fs, vk_fan) are not the game's library and are not changed. This tree's hle_vk.m has
 #     no lookup of the viewport variants vk_<key>_vp<n> (upstream's newer layer has one): their files, when the tools write them, are not read here.
-#   * Options: those of the NVN layer's source compiles (host patch 0007 with engine-patches/0535): mathMode Relaxed, preserveInvariance YES, optimizationLevel Size, and
+#   * Options: those of the NVN layer's source compiles (iOSBuilder's paches/0007 with engine-patches/0535): mathMode Relaxed, preserveInvariance YES, optimizationLevel Size, and
 #     DM_MTL_OPT_SIZE=0 (dm_envflag.h, the switch 0535 reads; read once here too) gives the Default level. A plain [MTLCompileOptions new] with the three set: 0535 needs its
 #     DmMslCompileOptions only because 0007's line cannot be edited from an engine patch, and its header says why a subclass cannot be used (MTLCompileOptions is a facade: an
 #     instance of a true subclass has none of its properties). The Mac's tools compile with `metal -fpreserve-invariance -fwrapv` and the compiler's default fast math: -fwrapv has
@@ -118,7 +118,7 @@ index 0000000..a78ce5b
 +// .metal files gl_shaders.py / vk_shaders.py compile one by one before they link the metallib (crates/ibuilder-glvk writes them). The layer (hle_gl.m, hle_vk.m) includes this file
 +// once and asks layer_fn for every function of the game's library; with no metallib, lmsl_lib compiles that name's file with newLibraryWithSource, once: one library per name, cached
 +// under a lock (a name whose file is missing or does not compile is cached as such, and reported once).
-+// Options: the family of the NVN layer's source compiles (host patch 0007 with engine-patches/0535): mathMode Relaxed, preserveInvariance YES, optimizationLevel Size
++// Options: the family of the NVN layer's source compiles (iOSBuilder's paches/0007 with engine-patches/0535): mathMode Relaxed, preserveInvariance YES, optimizationLevel Size
 +// (DM_MTL_OPT_SIZE=0: Default, the switch 0535 reads, read here once too). A plain [MTLCompileOptions new] with the three set: 0535's DmMslCompileOptions exists only because 0007's
 +// line cannot be edited, and a subclass of the class (a facade) would have none of its properties. The Mac's gl_shaders.py / vk_shaders.py compile with `metal -fpreserve-invariance
 +// -fwrapv` (fast math, the compiler's default); -fwrapv has no MTLCompileOptions counterpart.
