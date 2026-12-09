@@ -24,6 +24,8 @@ struct GameSheet: View {
     @State private var diagnosis: CrashDoctor.Diagnosis?
     @State private var confirmFix = false
     @State private var showMods = false
+    @State private var showControls = false
+    @State private var controlsLine = ""
     @State private var showGuide = false
     @State private var guideLine = String(localized: "vide")
     @State private var modsLine = String(localized: "aucun")
@@ -192,10 +194,15 @@ struct GameSheet: View {
             .environment(\.gameAccent, palette.bright)
             .environment(\.gameOnAccent, palette.onAccent)
         }
+        .sheet(isPresented: $showControls, onDismiss: { refreshControlsLine() }) {
+            ControlsSheet(name: item.name, titleId: id)
+                .environment(\.gameAccent, palette.bright)
+                .environment(\.gameOnAccent, palette.onAccent)
+        }
         .sheet(isPresented: $showGuide, onDismiss: { refreshGuideLine() }) {
             GameGuideEditorSheet(name: item.name, titleId: id)
         }
-        .onAppear { refreshGuideLine() }
+        .onAppear { refreshGuideLine(); refreshControlsLine() }
         .onChange(of: [sources.files.count, sources.downloads.count, sources.queuedCompanions.count], initial: true) { _, _ in refreshNasOffer() }
         .onChange(of: item.id) { _, _ in refreshNasOffer() }
         .alert("Restaurer cette sauvegarde ?", isPresented: Binding(get: { restoring != nil }, set: { if !$0 { restoring = nil } }), presenting: restoring) { snap in
@@ -622,6 +629,11 @@ struct GameSheet: View {
                     Hairline()
                 }
                 DLCRow(item: item, id: id); Hairline()
+            }
+            if !id.isEmpty {
+                Button { showControls = true } label: { ListRow(title: "Commandes", value: controlsLine, symbol: "gamecontroller") }
+                    .buttonStyle(.plain).accessibilityIdentifier("game-controls")
+                Hairline()
             }
             if Mods.valid(id) {
                 Button { showMods = true } label: { ListRow(title: "Mods et cheats", value: modsLine, symbol: "wand.and.stars") }
@@ -1135,6 +1147,20 @@ struct GameSheet: View {
 
     fileprivate static func relativeDateText(_ date: Date) -> String {
         relativeDateFormatter.localizedString(for: date, relativeTo: Date())
+    }
+
+    /// « Commandes »: the buttons' layout of `controller_map.json` (every controller), « + manettes » when the in-game menu set some per controller
+    private func refreshControlsLine() {
+        guard !id.isEmpty else { return }
+        let root = ControllerMapLogic.root(try? Data(contentsOf: ControllerMapLogic.url(gameDir: Engine.gameDir(id))))
+        let base: String
+        switch ControllerMapLogic.preset(of: ControllerMapLogic.map(root: root)) {
+        case .standard?: base = String(localized: "Standard")
+        case .swapAB?: base = String(localized: "A/B inversés")
+        case .swapABXY?: base = String(localized: "A/B + X/Y")
+        case nil: base = String(localized: "Perso")
+        }
+        controlsLine = ControllerMapLogic.modelEntries(root: root).isEmpty ? base : String(localized: "\(base) + manettes")
     }
 
     private func refreshGuideLine() {

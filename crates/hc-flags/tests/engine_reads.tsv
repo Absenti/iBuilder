@@ -68,6 +68,8 @@ DM_SHOW_FPS	engine	dm/ios/Sources/GameMenu.swift
 DM_SPIN_POLL	engine	dm/host/hle_thread.c
 DM_THERMAL_CAP	engine	dm/gfx/nvn/hle_nvn.c
 DM_TOUCH_HAPTICS	engine	dm/ios/Sources/DmGamepad.m
+DM_TOUCH_SIZE	engine	dm/ios/Sources/DmGamepad.m
+DM_TOUCH_STICK	engine	dm/ios/Sources/DmGamepad.m
 DM_UE_FOLIAGE_DISTANCE	patch	0561 dm/host/hle_uecvar.c
 DM_UE_LOD_BIAS	patch	0561 dm/host/hle_uecvar.c
 DM_UE_SHADOW_DISTANCE	patch	0561 dm/host/hle_uecvar.c

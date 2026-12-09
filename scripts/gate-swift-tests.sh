@@ -89,6 +89,7 @@ swiftc -O -parse-as-library \
   "$ROOT/ios-app/HyperCore/Library/BuiltStateLogic.swift" \
   "$ROOT/ios-app/HyperCore/Library/EngineRebuildBannerLogic.swift" \
   "$ROOT/ios-app/HyperCore/Library/LanguageChoiceLogic.swift" \
+  "$ROOT/ios-app/HyperCore/Library/ControllerMapLogic.swift" \
   "$ROOT/ios-app/HyperCore/Library/ExportCompanionLogic.swift" \
   "$ROOT/ios-app/HyperCore/System/LogRedactor.swift" \
   "$ROOT/ios-app/HyperCore/System/SaveProfilesLogic.swift" \
