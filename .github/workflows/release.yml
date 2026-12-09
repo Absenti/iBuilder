@@ -167,10 +167,11 @@ jobs:
         run: |
           set -euo pipefail
           gh api "repos/$REPO/releases/tags/$TAG" --jq '.body // ""' > "$RUNNER_TEMP/notes.txt"
+          # --update-permissions: the IPA (verified above) is the truth for its usage descriptions; AltStore refuses an install whose apps.json says otherwise
           python3 -I scripts/update-source.py --file apps.json \
             --tag "$TAG" --ipa "$IPA" --sha256 "$SHA256" --size "$SIZE" \
             --from-url "$URL" --date "$PUBLISHED" --repo "$REPO" \
-            --notes-file "$RUNNER_TEMP/notes.txt"
+            --notes-file "$RUNNER_TEMP/notes.txt" --update-permissions
           python3 -I scripts/update-source.py --file apps.json --validate --require-versions
 
       - name: Any change?
