@@ -14,6 +14,6 @@ sha2 = { workspace = true }
 # The C library, bundled by zstd-sys: a `.ncz` body is zstd frames.  `default-features = false`
 # keeps the workspace's already-cached build (no legacy decoder, no dictionary builder) so the
 # crate still compiles offline.
-zstd = { version = "0.13", default-features = false }
+zstd = { version = "0.14", default-features = false }
 # `statvfs`: a solid `.ncz` spills its decoded stream to disk only when the volume has room (`ncz::Spill`).
 libc = { workspace = true }
