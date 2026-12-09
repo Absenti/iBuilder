@@ -35,7 +35,7 @@ Or download the latest `.ipa` directly from [Releases](https://github.com/Absent
 
 * **iPhone or iPad on iOS 26+** with an **A14 chip or newer** (Metal 4). Devices with 6 GB+ RAM and A17+ GPUs (native BC textures) give the best results.
 * **SideStore / AltStore** (or any signer preserving the `increased-memory-limit` entitlement).
-* **Experimental (v0.2.0)**: compatibility varies from game to game.
+* **Experimental (v0.2.1)**: compatibility varies from game to game.
 
 ## Build from source
 
