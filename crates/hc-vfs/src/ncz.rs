@@ -60,6 +60,17 @@
 //! [`CACHED_BLOCKS`]-entry LRU holds decompressed chunks — the format's own blocks in `NCZBLOCK`
 //! mode, fixed [`SOLID_CHUNK`] slices of the stream in solid mode — and a solid stream is decoded
 //! forward from wherever the last read left it, restarting only on a backward seek.
+//!
+//! A base + update merge reads the base wherever the update's indirect tree points, often
+//! backwards: each of those restarts decoded the stream from its first byte again (measured on a
+//! 7 GB base merged with a 20 GB update: 1 to 4 MB/s, hours for one image).  So the **first**
+//! backward seek turns on a spill ([`Spill`]): the stream restarts once more, and every slice it
+//! decodes from then on is also written to an unlinked temporary file; a later backward seek reads
+//! that file instead of restarting.  The spill is only taken when the volume has twice the stream
+//! plus [`SPILL_MARGIN`] free (the image being written needs room too); without that room, or after
+//! a failed spill write, the old restart is kept: slower, never wrong.
+//! `HC_VFS_NCZ_SPILL=0` turns it off, `HC_VFS_NCZ_SPILL_DIR` names its directory (default: the
+//! system's temporary directory).
 
 use std::fmt;
 use std::fs::File;
@@ -93,6 +104,12 @@ const MAX_EXP: u8 = 28;
 pub const CACHED_BLOCKS: usize = 4;
 /// The slice size a solid stream is read in; it is what the LRU caches.
 const SOLID_CHUNK: usize = 1 << 20;
+/// Free space kept beyond twice the stream before a solid stream spills to disk.
+pub const SPILL_MARGIN: u64 = 1 << 30;
+/// `=0` (or `false`) keeps a solid stream from spilling: every backward seek restarts.
+pub const SPILL_ENV: &str = "HC_VFS_NCZ_SPILL";
+/// The directory a solid stream spills to (default: [`std::env::temp_dir`]).
+pub const SPILL_DIR_ENV: &str = "HC_VFS_NCZ_SPILL_DIR";
 
 #[derive(Debug)]
 pub enum Error {
@@ -375,6 +392,68 @@ struct State {
     stream: Option<zstd::stream::read::Decoder<'static, BufReader<PositionedFile>>>,
     next: u64,
     inflate: Option<zstd::bulk::Decompressor<'static>>,
+    /// Solid: the decoded slices `0..spill.upto` kept on disk, once a backward seek asked for it.
+    spill: Option<Spill>,
+    /// Solid: a spill was tried (taken, refused for room, or dropped after a write error): never twice.
+    spill_tried: bool,
+    /// Solid: how many times the stream was decoded from its start (the first time included).
+    restarts: u64,
+}
+
+/// A solid stream's decoded slices, on disk: slice `i` at `i * SOLID_CHUNK` of an unlinked file
+/// (it disappears with the handle, whatever ends the process).  Written in order, as the decoder
+/// produces them, so `0..upto` is always whole.
+struct Spill {
+    file: File,
+    upto: u64,
+}
+
+impl Spill {
+    /// A spill for a `stream`-byte stream, or `None`: turned off, no room, or no file.
+    fn open(stream: u64) -> Option<Spill> {
+        if std::env::var(SPILL_ENV).is_ok_and(|v| !env_flag(&v)) {
+            return None;
+        }
+        let dir = std::env::var_os(SPILL_DIR_ENV)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let need = stream.saturating_mul(2).saturating_add(SPILL_MARGIN);
+        if free_bytes(&dir).is_none_or(|free| free < need) {
+            return None;
+        }
+        let path = dir.join(format!(
+            "hc-vfs-ncz-spill-{}-{:x}.tmp",
+            std::process::id(),
+            SPILL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .ok()?;
+        // Unlinked at once: the space comes back when the handle closes, even after a crash.
+        std::fs::remove_file(&path).ok()?;
+        Some(Spill { file, upto: 0 })
+    }
+}
+
+static SPILL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Bytes `statvfs` reports available on the volume holding `dir` (purgeable space not counted:
+/// the conservative number), `None` when it cannot be read.
+#[allow(unsafe_code)]
+fn free_bytes(dir: &std::path::Path) -> Option<u64> {
+    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: `st` is a zeroed plain-old-data struct that statvfs fills; `c` is NUL-terminated.
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c.as_ptr(), &mut st) != 0 {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+    }
 }
 
 impl Ncz {
@@ -616,6 +695,9 @@ impl Ncz {
                 stream: None,
                 next: 0,
                 inflate: None,
+                spill: None,
+                spill_tried: false,
+                restarts: 0,
             }),
         })
     }
@@ -802,7 +884,23 @@ impl Ncz {
         index: u64,
         out: &mut [u8],
     ) -> Result<(), Error> {
+        if let Some(sp) = state.spill.as_ref()
+            && index < sp.upto
+        {
+            // Already decoded once: read back, no restart.
+            sp.file
+                .read_exact_at(out, index * SOLID_CHUNK as u64)
+                .map_err(|e| Error::Zstd(format!("relecture du flux déjà décodé: {e}")))?;
+            return Ok(());
+        }
+        if state.stream.is_some() && state.next > index && !state.spill_tried {
+            // The first backward seek: from now on what is decoded is kept.
+            state.spill_tried = true;
+            state.spill = Spill::open(stream);
+            state.stream = None;
+        }
         if state.stream.is_none() || state.next > index {
+            state.restarts += 1;
             let view = PositionedFile {
                 file: self.file.try_clone()?,
                 pos: at,
@@ -822,17 +920,20 @@ impl Ncz {
             let dec = state.stream.as_mut().expect("decoder");
             dec.read_exact(&mut scratch[..n])
                 .map_err(|e| Error::Zstd(format!("flux tronqué: {e}")))?;
+            Self::keep(state, &scratch[..n]);
             state.next += 1;
         }
         let dec = state.stream.as_mut().expect("decoder");
         dec.read_exact(out)
             .map_err(|e| Error::Zstd(format!("flux tronqué: {e}")))?;
+        Self::keep(state, out);
         state.next = index + 1;
         if index + 1 == self.chunks(stream) && self.base + self.size == self.file_len {
             // The last slice, and the entry ends the file: the stream must end here, not hold more
             // than the sections claim.  When another entry follows, those bytes cannot be read as a
             // frame (they are not one), so the check would be a false accusation — it is skipped.
             let mut extra = [0u8; 1];
+            let dec = state.stream.as_mut().expect("decoder");
             if dec.read(&mut extra)? != 0 {
                 return Err(Error::Inconsistent(
                     "le flux zstd continue au-delà des sections".into(),
@@ -844,6 +945,46 @@ impl Ncz {
 
     fn chunks(&self, stream: u64) -> u64 {
         stream.div_ceil(SOLID_CHUNK as u64)
+    }
+
+    /// Slice `state.next`, just decoded, written to the spill when there is one and it has reached
+    /// it.  A failed write (a full disk) drops the spill: its space comes back and later backward
+    /// seeks restart as before.
+    fn keep(state: &mut State, data: &[u8]) {
+        let next = state.next;
+        let Some(sp) = state.spill.as_mut() else {
+            return;
+        };
+        if sp.upto != next {
+            return;
+        }
+        if sp
+            .file
+            .write_all_at(data, next * SOLID_CHUNK as u64)
+            .is_ok()
+        {
+            sp.upto = next + 1;
+        } else {
+            state.spill = None;
+        }
+    }
+
+    /// How many times a solid stream was decoded from its first byte (0 before any read, and for a
+    /// block body).  A merge that seeks backwards should cost at most 2 with the spill.
+    pub fn solid_restarts(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restarts
+    }
+
+    /// Whether a solid stream keeps its decoded slices on disk ([`Spill`]).
+    pub fn spilling(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spill
+            .is_some()
     }
 }
 
@@ -978,6 +1119,27 @@ mod tests {
             ncz.read_at(0x4000 + at as u64, &mut buf).unwrap();
             assert_eq!(&buf[..], &body[at..at + n], "at {at:#x}");
         }
+        std::fs::remove_file(path).ok();
+    }
+
+    /// A merge reads the base out of order: with the spill, only the first backward seek restarts
+    /// the stream; every later one reads back what was decoded, and the bytes are the same.
+    #[test]
+    fn backward_seeks_restart_the_solid_stream_once_then_read_the_spill() {
+        let body = payload(6 << 20);
+        let mut entry = build(&[(0x4000, body.len() as u64)], &[], true);
+        entry.extend_from_slice(&zstd::bulk::compress(&body, 3).unwrap());
+        let (path, ncz) = open_bytes(&entry);
+        // Far enough apart that the 4-slice LRU never answers: every read reaches the stream.
+        let order = [5usize, 1, 4, 0, 3, 5, 2, 0, 5, 1];
+        for (k, slice) in order.iter().enumerate() {
+            let at = (slice << 20) + 0x123;
+            let mut buf = vec![0u8; 0x800];
+            ncz.read_at(0x4000 + at as u64, &mut buf).unwrap();
+            assert_eq!(&buf[..], &body[at..at + 0x800], "read {k} at slice {slice}");
+        }
+        assert!(ncz.spilling(), "the temporary directory has room for 6 MiB");
+        assert_eq!(ncz.solid_restarts(), 2, "the first decode, and one restart");
         std::fs::remove_file(path).ok();
     }
 

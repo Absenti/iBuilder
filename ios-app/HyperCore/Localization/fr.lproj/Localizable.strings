@@ -36,6 +36,9 @@
 /* Library/DLCSheet.swift */
 "%@ (pas un .nsp, .xci, .nsz ou .xcz)" = "%@ (pas un .nsp, .xci, .nsz ou .xcz)";
 
+/* Library/GameSheet.swift */
+"%@ + manettes" = "%@ + manettes";
+
 /* App/BootOverlay.swift */
 "%@ / %@ pipelines préparés" = "%@ / %@ pipelines préparés";
 
@@ -336,6 +339,9 @@
 /* Settings/CompatibleGamesView.swift */
 "%lld lignes de départ" = "%lld lignes de départ";
 
+/* Library/ControlsSheet.swift */
+"%lld manettes ont leurs propres boutons, choisis en jeu : ils passent avant cet écran pour elles." = "%lld manettes ont leurs propres boutons, choisis en jeu : ils passent avant cet écran pour elles.";
+
 /* Engine/AppSettings.swift */
 "%lld min" = "%lld min";
 
@@ -510,6 +516,9 @@
 /* Settings/CompatibleGamesView.swift */
 "1 ligne de départ" = "1 ligne de départ";
 
+/* Library/ControlsSheet.swift */
+"1 manette a ses propres boutons, choisis en jeu : ils passent avant cet écran pour elle." = "1 manette a ses propres boutons, choisis en jeu : ils passent avant cet écran pour elle.";
+
 /* Library/GameSheet.swift */
 "1 mise à jour" = "1 mise à jour";
 
@@ -620,6 +629,12 @@
 
 /* Engine/AppSettings.swift */
 "< 1 min" = "< 1 min";
+
+/* Library/ControlsSheet.swift */
+"A/B + X/Y" = "A/B + X/Y";
+
+/* Library/ControlsSheet.swift */
+"A/B inversés" = "A/B inversés";
 
 /* Settings/SettingsView.swift */
 "A1 est la voie recommandée : `framebufferOnly` reste YES (la couche n'est qu'une cible de rendu). A2 (`-mfxMode a2`) écrit le drawable et exige une image qui le remplit ; sinon la surface replie en A1." = "A1 est la voie recommandée : `framebufferOnly` reste YES (la couche n'est qu'une cible de rendu). A2 (`-mfxMode a2`) écrit le drawable et exige une image qui le remplit ; sinon la surface replie en A1.";
@@ -921,6 +936,9 @@
 /* Settings/SettingsHome.swift */
 "Appliquer les réglages recommandés" = "Appliquer les réglages recommandés";
 
+/* Library/ControlsSheet.swift */
+"Appliqué au prochain lancement du jeu. Le menu en jeu « Remap buttons » modifie les mêmes boutons." = "Appliqué au prochain lancement du jeu. Le menu en jeu « Remap buttons » modifie les mêmes boutons.";
+
 /* Library/ModsSheet.swift */
 "Appliqués au prochain build" = "Appliqués au prochain build";
 
@@ -1082,6 +1100,9 @@
 
 /* Library/GameSettingsCard.swift */
 "Aucune" = "Aucune";
+
+/* Library/ControlsSheet.swift */
+"Aucune action" = "Aucune action";
 
 /* Library/FlagDoctorCard.swift */
 "Aucune combinaison essayée n'a tenu %lld s en %lld essais. Tes réglages d'origine sont remis." = "Aucune combinaison essayée n'a tenu %lld s en %lld essais. Tes réglages d'origine sont remis.";
@@ -1611,6 +1632,12 @@
 /* Library/LibraryView.swift */
 "Cinéma ou grille" = "Cinéma ou grille";
 
+/* Library/ControlsSheet.swift */
+"Clic stick droit (R3)" = "Clic stick droit (R3)";
+
+/* Library/ControlsSheet.swift */
+"Clic stick gauche (L3)" = "Clic stick gauche (L3)";
+
 /* Settings/SFTPSetup.swift */
 "Clé enregistrée (en choisir une autre)" = "Clé enregistrée (en choisir une autre)";
 
@@ -1635,11 +1662,20 @@
 /* Settings/SettingsHome.swift */
 "Clés et certificat" = "Clés et certificat";
 
+/* Library/ControlsSheet.swift */
+"Coin" = "Coin";
+
 /* Settings/EnginePublishers.swift */
 "Colle la clé publique de l'éditeur (64 caractères hexadécimaux) ou son empreinte entière (`ed25519:` suivi de 64 caractères). Les moteurs signés par cette clé s'installeront ensuite sans question. Ne l'ajoute que si tu la tiens de l'éditeur lui-même." = "Colle la clé publique de l'éditeur (64 caractères hexadécimaux) ou son empreinte entière (`ed25519:` suivi de 64 caractères). Les moteurs signés par cette clé s'installeront ensuite sans question. Ne l'ajoute que si tu la tiens de l'éditeur lui-même.";
 
 /* Settings/EnginePublishers.swift */
 "Coller" = "Coller";
+
+/* Library/ControlsSheet.swift */
+"Commandes" = "Commandes";
+
+/* Library/ControlsSheet.swift */
+"Commandes tactiles" = "Commandes tactiles";
 
 /* Library/FlagDoctorCard.swift */
 "Commencer" = "Commencer";
@@ -1869,6 +1905,18 @@
 /* Engine/Heat.swift */
 "Critique · pause auto" = "Critique · pause auto";
 
+/* Library/ControlsSheet.swift */
+"Croix bas" = "Croix bas";
+
+/* Library/ControlsSheet.swift */
+"Croix droite" = "Croix droite";
+
+/* Library/ControlsSheet.swift */
+"Croix gauche" = "Croix gauche";
+
+/* Library/ControlsSheet.swift */
+"Croix haut" = "Croix haut";
+
 /* Library/GameSettingsCard.swift */
 "Cœurs éco" = "Cœurs éco";
 
@@ -1967,6 +2015,9 @@
 
 /* Library/GameSheet.swift */
 "Disponible sur le NAS" = "Disponible sur le NAS";
+
+/* Library/ControlsSheet.swift */
+"Disposition" = "Disposition";
 
 /* Engine/HostCapabilities.swift */
 "Disposition des boutons" = "Disposition des boutons";
@@ -2109,11 +2160,20 @@
 /* Settings/SettingsView.swift */
 "EVA %@ · RAM+ %@ · %@ max" = "EVA %@ · RAM+ %@ · %@ max";
 
+/* Library/ControlsSheet.swift */
+"Effacer" = "Effacer";
+
 /* Settings/MemorylessCard.swift */
 "Effacer env.txt" = "Effacer env.txt";
 
 /* Settings/CompatibleGamesView.swift */
 "Effacer la recherche" = "Effacer la recherche";
+
+/* Library/ControlsSheet.swift */
+"Effacer les réglages par manette" = "Effacer les réglages par manette";
+
+/* Library/ControlsSheet.swift */
+"Effacer les réglages par manette ?" = "Effacer les réglages par manette ?";
 
 /* Settings/SettingsView.swift */
 "Elle ne quitte pas l'appareil." = "Elle ne quitte pas l'appareil.";
@@ -2583,6 +2643,9 @@
 /* Settings/SettingsHome.swift */
 "Gouverneur thermique" = "Gouverneur thermique";
 
+/* Library/ControlsSheet.swift */
+"Grande" = "Grande";
+
 /* Library/LibraryView.swift */
 "Grille" = "Grille";
 
@@ -2958,6 +3021,9 @@
 /* Library/GameSheet.swift */
 "La sauvegarde de la NAS (%@, %@) remplace celle de cet appareil. L'état actuel est d'abord gardé et épinglé (« avant-sync-nas »)." = "La sauvegarde de la NAS (%@, %@) remplace celle de cet appareil. L'état actuel est d'abord gardé et épinglé (« avant-sync-nas »).";
 
+/* Library/ControlsSheet.swift */
+"La taille des boutons à l'écran. Une taille qui ne tient pas sur l'écran revient vers « Moyenne »." = "La taille des boutons à l'écran. Une taille qui ne tient pas sur l'écran revient vers « Moyenne ».";
+
 /* Settings/EngineLabView.swift */
 "Labo moteur" = "Labo moteur";
 
@@ -3257,6 +3323,9 @@
 
 /* Library/DLCSheet.swift */
 "Les DLC attachés sont lus au prochain build : chacun devient une image que le jeu voit comme son contenu additionnel. Un fichier d'un autre jeu est automatiquement refusé." = "Les DLC attachés sont lus au prochain build : chacun devient une image que le jeu voit comme son contenu additionnel. Un fichier d'un autre jeu est automatiquement refusé.";
+
+/* Library/ControlsSheet.swift */
+"Les boutons choisis dans le menu en jeu pour une manette précise sont retirés. Les choix de cet écran restent." = "Les boutons choisis dans le menu en jeu pour une manette précise sont retirés. Les choix de cet écran restent.";
 
 /* Settings/WhyView.swift */
 "Les dernières décisions de l'app : quel moteur, ce qu'a fait un lancement, comment s'est finie la partie précédente." = "Les dernières décisions de l'app : quel moteur, ce qu'a fait un lancement, comment s'est finie la partie précédente.";
@@ -3702,6 +3771,9 @@
 /* Library/ModsSheet.swift */
 "Non ajouté" = "Non ajouté";
 
+/* Library/ControlsSheet.swift */
+"Non enregistré : %@" = "Non enregistré : %@";
+
 /* Engine/HostCapabilities.swift */
 "Non exporté par ce moteur" = "Non exporté par ce moteur";
 
@@ -3836,6 +3908,9 @@
 
 /* Player/PlayerHome.swift */
 "Où les trouver" = "Où les trouver";
+
+/* Library/ControlsSheet.swift */
+"Où se place le stick gauche : dans le coin, plus haut, ou plus vers le centre de l'écran." = "Où se place le stick gauche : dans le coin, plus haut, ou plus vers le centre de l'écran.";
 
 /* Build/BuildScreen.swift */
 "PRÊT" = "PRÊT";
@@ -3990,8 +4065,14 @@
 /* Library/GameSettingsCard.swift */
 "Perf." = "Perf.";
 
+/* Library/ControlsSheet.swift */
+"Perso" = "Perso";
+
 /* Settings/EngineHostCard.swift */
 "Personne. Un moteur ne s'installe que si son éditeur est dans cette liste (la question est posée à l'installation) ; le moteur intégré, lui, n'en dépend pas." = "Personne. Un moteur ne s'installe que si son éditeur est dans cette liste (la question est posée à l'installation) ; le moteur intégré, lui, n'en dépend pas.";
+
+/* Library/ControlsSheet.swift */
+"Petite" = "Petite";
 
 /* Library/GameGuideViews.swift */
 "Photothèque…" = "Photothèque…";
@@ -4046,6 +4127,9 @@
 
 /* Settings/SettingsHome.swift */
 "Plus grand trou : EVA oui" = "Plus grand trou : EVA oui";
+
+/* Library/ControlsSheet.swift */
+"Plus haut" = "Plus haut";
 
 /* App/RootView.swift */
 "Plus tard" = "Plus tard";
@@ -4977,11 +5061,17 @@
 /* Library/GameSettingsCard.swift */
 "Standard" = "Standard";
 
+/* Library/ControlsSheet.swift */
+"Standard : chaque bouton fait ce qui est écrit dessus. A/B inversés : valider avec le bouton du bas, comme sur une manette Xbox ou PlayStation." = "Standard : chaque bouton fait ce qui est écrit dessus. A/B inversés : valider avec le bouton du bas, comme sur une manette Xbox ou PlayStation.";
+
 /* Settings/SettingsHome.swift */
 "Statistiques .metallib et replis .metal par jeu, sans données privées." = "Statistiques .metallib et replis .metal par jeu, sans données privées.";
 
 /* Settings/CompatibleGamesView.swift */
 "Statut mesuré : README du jeu dans le dépôt" = "Statut mesuré : README du jeu dans le dépôt";
+
+/* Library/ControlsSheet.swift */
+"Stick gauche" = "Stick gauche";
 
 /* Pad/PadShell.swift */
 "Stockage" = "Stockage";
@@ -5462,6 +5552,9 @@
 
 /* System/CompatCardLogic.swift */
 "Verdict du joueur :" = "Verdict du joueur :";
+
+/* Library/ControlsSheet.swift */
+"Vers le centre" = "Vers le centre";
 
 /* Settings/SettingsHome.swift */
 "Version" = "Version";

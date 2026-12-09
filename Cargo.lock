@@ -861,6 +861,7 @@ version = "0.1.0"
 dependencies = [
  "hc-keys",
  "ibuilder-shadersplit",
+ "libc",
  "sha2",
  "zstd",
 ]

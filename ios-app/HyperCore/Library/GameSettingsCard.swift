@@ -61,6 +61,9 @@ enum GameSettingsFile {
         // local multiplayer: DM_NETWORK=lan (sockets on the Wi-Fi, players found by Bonjour, LDN rooms), `0` writes DM_NETWORK=off
         "lan_play": ["0", "1"],
         "air_emit": ["auto", "1", "0"],
+        // the touch controls (DM_TOUCH_SIZE / DM_TOUCH_STICK, read by the host's DmGamepad.m at the start): the « Commandes » screen of the game sheet
+        "touch_size": ["auto", "small", "medium", "large"],
+        "touch_stick": ["auto", "corner", "higher", "inward"],
     ]
 
     static func accepts(key: String, value: String) -> Bool { accepted[key]?.contains(value) ?? false }
@@ -202,7 +205,7 @@ enum GameSettingsFile {
     }
 
     /// Rows no profile covers nor clears (`replaceAll`).
-    static let keptAcrossProfiles = [GameLanguageLogic.key]
+    static let keptAcrossProfiles = [GameLanguageLogic.key, "touch_size", "touch_stick"]
 
     /// The game's `DM_LANG` row of its launcher.json (the languages it lists), or nil.
     static func languageRow(_ id: String) -> GameLanguageLogic.Row? {
@@ -234,7 +237,7 @@ enum GameSettingsFile {
     static func replaceAll(_ id: String, basePreset: String, rows: [String: String]) -> Bool {
         var lines = ["DM_PRESET\t\(basePreset)"]
         var rows = rows
-        // the game's language is the player's, not a profile's: a profile applied keeps it
+        // the game's language and its touch controls are the player's, not a profile's: a profile applied keeps them
         for k in keptAcrossProfiles where rows[k] == nil {
             if let v = value(id, k) { rows[k] = v }
         }
