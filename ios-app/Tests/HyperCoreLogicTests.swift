@@ -2356,6 +2356,53 @@ func testPackageMeta() {
     }
 }
 
+func testControllerMap() {
+    typealias C = ControllerMapLogic
+    checkEqual(C.buttons.count, 16, "the 16 buttons of input_map.h")
+    // no file, or not JSON: every button sends itself
+    check(C.map(root: nil).isIdentity && C.map(root: C.root("nope".data(using: .utf8))).isIdentity, "no map: the identity")
+    // the host's own example, read as the host reads it: "*" only, an unknown entry left out, "None" in any case
+    let json = #"{"version":1,"controllers":{"Xbox Wireless Controller":{"A":"B","B":"A"},"*":{"Plus":"Minus","ZL":"none","Up":"Shake","Q":"A","X":"Nope"}}}"#
+    let root = C.root(json.data(using: .utf8))
+    let m = C.map(root: root)
+    checkEqual(m.to[10], 11, "Plus sends Minus")
+    checkEqual(m.to[8], C.none, "ZL sends nothing")
+    checkEqual(m.to[13], C.shake, "Up shakes")
+    checkEqual(m.to[2], 2, "an unknown target is left out")
+    checkEqual(m.to[0], 0, "a model's entry is not \"*\"")
+    checkEqual(C.modelEntries(root: root), ["Xbox Wireless Controller"], "the models with their own entry")
+    checkEqual(C.entries(m), ["Plus": "Minus", "ZL": "None", "Up": "Shake"], "what the file holds")
+    // the swap of pr_assign: no function on two buttons
+    var s = C.Map.identity
+    C.assign(&s, source: 0, action: 1)
+    checkEqual(Array(s.to[0...1]), [1, 0], "A takes B, B takes what A sent")
+    C.assign(&s, source: 4, action: C.none)
+    checkEqual(s.to[4], C.none, "None silences a button and moves nothing")
+    C.assign(&s, source: 5, action: 4)
+    checkEqual(s.to[5], 4, "RS sends LS")
+    checkEqual(Set(s.to.filter { $0 >= 0 }).count, s.to.filter { $0 >= 0 }.count, "every action on one button at most")
+    // presets
+    checkEqual(C.preset(of: .identity), .standard, "the identity is Standard")
+    checkEqual(C.preset(of: C.Preset.swapAB.map), .swapAB, "A/B")
+    checkEqual(C.entries(C.Preset.swapABXY.map), ["A": "B", "B": "A", "X": "Y", "Y": "X"], "A/B + X/Y")
+    check(C.preset(of: m) == nil, "a custom map is no preset")
+    // the file written: the other models kept, "*" replaced, removed when back to the identity, models dropped on request
+    let out = C.root(C.json(root: root, map: C.Preset.swapAB.map))
+    let ctl = out?["controllers"] as? [String: Any]
+    checkEqual(out?["version"] as? Int, 1, "version 1")
+    checkEqual(ctl?["*"] as? [String: String], ["A": "B", "B": "A"], "\"*\" replaced")
+    check(ctl?["Xbox Wireless Controller"] != nil, "a model's entry kept")
+    checkEqual(C.map(root: out), C.Preset.swapAB.map, "read back as written")
+    let back = C.root(C.json(root: out, map: .identity))?["controllers"] as? [String: Any]
+    check(back?["*"] == nil && back?["Xbox Wireless Controller"] != nil, "the identity removes \"*\" only")
+    let cleared = C.root(C.json(root: out, map: C.Preset.swapAB.map, dropModels: true))?["controllers"] as? [String: Any]
+    checkEqual(cleared?.keys.sorted(), ["*"], "dropModels keeps \"*\" only")
+    // sorted, pretty, as the host writes it
+    if let d = C.json(root: nil, map: C.Preset.swapAB.map), let t = String(data: d, encoding: .utf8) {
+        check(t.contains("\n") && t.range(of: "\"controllers\"")!.lowerBound < t.range(of: "\"version\"")!.lowerBound, "pretty, sorted keys")
+    } else { check(false, "the file is written") }
+}
+
 func testLanguageChoice() {
     typealias G = GameLanguageLogic
     let json = """
@@ -4862,6 +4909,7 @@ enum HyperCoreLogicTests {
         testMemoryFit()
         testEngineRebuildBanner()
         testLanguageChoice()
+        testControllerMap()
         testExportStaleness()
         testLogRedactor()
         testSessionAverageGpu()

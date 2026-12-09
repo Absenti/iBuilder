@@ -12,6 +12,7 @@ Localizable	%@ (le nom contient « | »)	%@ (le nom contient « | »)	%@	transla
 Localizable	%@ (pas de [identifiant] dans le nom)	%@ (pas de [identifiant] dans le nom)	%@	translate	App/RootView.swift:693
 Localizable	%@ (pas un .nsp, .xci ou .nsz)	%@ (pas un .nsp, .xci ou .nsz)	%@	translate	App/RootView.swift:658
 Localizable	%@ (pas un .nsp, .xci, .nsz ou .xcz)	%@ (pas un .nsp, .xci, .nsz ou .xcz)	%@	translate	Library/DLCSheet.swift:384
+Localizable	%@ + manettes	%@ + manettes	%@	translate	Library/GameSheet.swift:1163
 Localizable	%@ / %@ pipelines préparés	%@ / %@ pipelines préparés	%@ %@	translate	App/BootOverlay.swift:161
 Localizable	%@ / %@ shaders	%@ / %@ shaders	%@ %@	translate	Build/BuildScreen.swift:257
 Localizable	%@ : %@	%@ : %@	%@ %@	translate	Build/BuildScreen.swift:310
@@ -118,6 +119,7 @@ Localizable	%lld jours restants	%lld jours restants	%lld	translate	System/Signin
 Localizable	%lld lignes	%lld lignes	%lld	translate	Build/BuildView.swift:947; Settings/SettingsHome.swift:594
 Localizable	%lld lignes [memless-ab] · dernière :	%lld lignes [memless-ab] · dernière :	%lld	translate	Settings/MemorylessCard.swift:190
 Localizable	%lld lignes de départ	%lld lignes de départ	%lld	translate	Settings/CompatibleGamesView.swift:329
+Localizable	%lld manettes ont leurs propres boutons, choisis en jeu : ils passent avant cet écran pour elles.	%lld manettes ont leurs propres boutons, choisis en jeu : ils passent avant cet écran pour elles.	%lld	translate	Library/ControlsSheet.swift:105
 Localizable	%lld min	%lld min	%lld	translate	Engine/AppSettings.swift:155
 Localizable	%lld min %@ s	%lld min %@ s	%lld %@	translate	Build/BuildScreen.swift:19; Library/ShaderPrepViews.swift:373
 Localizable	%lld mises à jour	%lld mises à jour	%lld	translate	Library/GameSheet.swift:600
@@ -180,6 +182,7 @@ Localizable	1 jour restant	1 jour restant	-	translate	System/SigningInspector.sw
 Localizable	1 ligne	1 ligne	-	translate	Build/BuildView.swift:947; Settings/SettingsHome.swift:594
 Localizable	1 ligne [memless-ab] · dernière :	1 ligne [memless-ab] · dernière :	-	translate	Settings/MemorylessCard.swift:190
 Localizable	1 ligne de départ	1 ligne de départ	-	translate	Settings/CompatibleGamesView.swift:329
+Localizable	1 manette a ses propres boutons, choisis en jeu : ils passent avant cet écran pour elle.	1 manette a ses propres boutons, choisis en jeu : ils passent avant cet écran pour elle.	-	translate	Library/ControlsSheet.swift:104
 Localizable	1 mise à jour	1 mise à jour	-	translate	Library/GameSheet.swift:600
 Localizable	1 mod actif	1 mod actif	-	translate	Library/ModsSheet.swift:116
 Localizable	1 moteur installé	1 moteur installé	-	translate	Settings/EngineHostCard.swift:328
@@ -239,6 +242,8 @@ Localizable	80 %	80 %	-	neutral	Library/GameSettingsCard.swift:976; Library/Game
 Localizable	8×	8×	-	neutral	Library/GameSettingsCard.swift:988
 Localizable	900 Mo	900 Mo	-	translate	Library/ShaderPrepViews.swift:325
 Localizable	< 1 min	< 1 min	-	translate	Engine/AppSettings.swift:153; Engine/ProgressEta.swift:50
+Localizable	A/B + X/Y	A/B + X/Y	-	translate	Library/ControlsSheet.swift:84; Library/GameSheet.swift:1160
+Localizable	A/B inversés	A/B inversés	-	translate	Library/ControlsSheet.swift:84; Library/GameSheet.swift:1159
 Localizable	A1 est la voie recommandée : `framebufferOnly` reste YES (la couche n'est qu'une cible de rendu). A2 (`-mfxMode a2`) écrit le drawable et exige une image qui le remplit ; sinon la surface replie en A1.	A1 est la voie recommandée : `framebufferOnly` reste YES (la couche n'est qu'une cible de rendu). A2 (`-mfxMode a2`) écrit le drawable et exige une image qui le remplit ; sinon la surface replie en A1.	-	translate	Settings/SettingsView.swift:504
 Localizable	A2 demandé : %@ · %@	A2 demandé : %@ · %@	%@ %@	translate	Settings/SettingsView.swift:499
 Localizable	AIR %@	AIR %@	%@	translate	Library/ShaderPrepViews.swift:59
@@ -339,6 +344,7 @@ Localizable	Appliquer et quitter	Appliquer et quitter	-	translate	Build/PlayerVi
 Localizable	Appliquer le correctif connu ?	Appliquer le correctif connu ?	-	translate	Library/FlagDoctorCard.swift:60
 Localizable	Appliquer le profil Mémoire	Appliquer le profil Mémoire	-	translate	System/CrashDoctor.swift:121
 Localizable	Appliquer les réglages recommandés	Appliquer les réglages recommandés	-	translate	Settings/SettingsHome.swift:244
+Localizable	Appliqué au prochain lancement du jeu. Le menu en jeu « Remap buttons » modifie les mêmes boutons.	Appliqué au prochain lancement du jeu. Le menu en jeu « Remap buttons » modifie les mêmes boutons.	-	translate	Library/ControlsSheet.swift:67
 Localizable	Appliqués au prochain build	Appliqués au prochain build	-	translate	Library/ModsSheet.swift:129
 Localizable	Apps exportées	Apps exportées	-	translate	Library/ExportedAppsSection.swift:27
 Localizable	Appui maintenu → interrupteur (manette physique)	Appui maintenu → interrupteur (manette physique)	-	translate	Settings/AccessibilityCard.swift:39
@@ -393,6 +399,7 @@ Localizable	Aucun sous-dossier ici.	Aucun sous-dossier ici.	-	translate	Settings
 Localizable	Aucun transfert ni jeu distant	Aucun transfert ni jeu distant	-	translate	Build/BuildView.swift:915
 Localizable	Aucun éditeur de confiance pour l'instant : à l'installation d'un moteur, son éditeur te sera présenté (empreinte) et tu décideras de lui faire confiance ou non.	Aucun éditeur de confiance pour l'instant : à l'installation d'un moteur, son éditeur te sera présenté (empreinte) et tu décideras de lui faire confiance ou non.	-	translate	Settings/EngineHostCard.swift:303
 Localizable	Aucune	Aucune	-	translate	Library/GameSettingsCard.swift:1006; Library/GameSettingsCard.swift:1077; Library/GameSheet.swift:832
+Localizable	Aucune action	Aucune action	-	translate	Library/ControlsSheet.swift:127; Library/ControlsSheet.swift:181
 Localizable	Aucune combinaison essayée n'a tenu %lld s en %lld essais. Tes réglages d'origine sont remis.	Aucune combinaison essayée n'a tenu %lld s en %lld essais. Tes réglages d'origine sont remis.	%lld %lld	translate	Library/FlagDoctorCard.swift:190
 Localizable	Aucune copie pour l'instant. Une copie se fait toute seule avant chaque partie, et au lancement suivant si la sauvegarde a changé.	Aucune copie pour l'instant. Une copie se fait toute seule avant chaque partie, et au lancement suivant si la sauvegarde a changé.	-	translate	Library/SaveTimeline.swift:102
 Localizable	Aucune copie.	Aucune copie.	-	translate	Player/PlayerSheets.swift:46
@@ -569,6 +576,8 @@ Localizable	Cible 40 i/s	Cible 40 i/s	-	translate	Engine/PerfImpactEstimator.swi
 Localizable	Cibles de profondeur sans mémoire RAM et fusion MSAA (DM_NVN_MEMLESS=1, DM_NVN_MS_FUSE=1).	Cibles de profondeur sans mémoire RAM et fusion MSAA (DM_NVN_MEMLESS=1, DM_NVN_MS_FUSE=1).	-	translate	Engine/Engine.swift:223
 Localizable	Cinéma	Cinéma	-	translate	Library/LibraryView.swift:232
 Localizable	Cinéma ou grille	Cinéma ou grille	-	translate	Library/LibraryView.swift:231
+Localizable	Clic stick droit (R3)	Clic stick droit (R3)	-	translate	Library/ControlsSheet.swift:169
+Localizable	Clic stick gauche (L3)	Clic stick gauche (L3)	-	translate	Library/ControlsSheet.swift:168
 Localizable	Clé enregistrée (en choisir une autre)	Clé enregistrée (en choisir une autre)	-	translate	Settings/SFTPSetup.swift:139
 Localizable	Clé privée	Clé privée	-	translate	Settings/SFTPSetup.swift:127
 Localizable	Clé publique ou empreinte entière	Clé publique ou empreinte entière	-	translate	Settings/EnginePublishers.swift:133
@@ -577,8 +586,11 @@ Localizable	Clés	Clés	-	translate	Settings/SettingsHome.swift:144
 Localizable	Clés Switch	Clés Switch	-	translate	Build/PreFlightCard.swift:43
 Localizable	Clés Switch manquantes ou incompatibles	Clés Switch manquantes ou incompatibles	-	translate	System/CrashDoctor.swift:83
 Localizable	Clés et certificat	Clés et certificat	-	translate	Settings/SettingsHome.swift:859
+Localizable	Coin	Coin	-	translate	Library/ControlsSheet.swift:154
 Localizable	Colle la clé publique de l'éditeur (64 caractères hexadécimaux) ou son empreinte entière (`ed25519:` suivi de 64 caractères). Les moteurs signés par cette clé s'installeront ensuite sans question. Ne l'ajoute que si tu la tiens de l'éditeur lui-même.	Colle la clé publique de l'éditeur (64 caractères hexadécimaux) ou son empreinte entière (`ed25519:` suivi de 64 caractères). Les moteurs signés par cette clé s'installeront ensuite sans question. Ne l'ajoute que si tu la tiens de l'éditeur lui-même.	-	translate	Settings/EnginePublishers.swift:126
 Localizable	Coller	Coller	-	translate	Settings/EnginePublishers.swift:139
+Localizable	Commandes	Commandes	-	translate	Library/ControlsSheet.swift:56; Library/GameSheet.swift:634
+Localizable	Commandes tactiles	Commandes tactiles	-	translate	Library/ControlsSheet.swift:142
 Localizable	Commencer	Commencer	-	translate	Library/FlagDoctorCard.swift:53
 Localizable	Comment	Comment	-	translate	Player/PlayerHome.swift:645
 Localizable	Comment ajouter depuis Fichiers	Comment ajouter depuis Fichiers	-	translate	Build/BuildView.swift:153; Library/LibraryView.swift:206
@@ -655,6 +667,10 @@ Localizable	Couverture non changée : ce jeu n'a pas d'identifiant de titre ou l
 Localizable	Couverture retirée : l'icône du paquet revient.	Couverture retirée : l'icône du paquet revient.	-	translate	Library/GameSheet.swift:1476
 Localizable	Critique	Critique	-	translate	Engine/Heat.swift:53; Engine/SessionTelemetry.swift:37; Library/GameSettingsCard.swift:831
 Localizable	Critique · pause auto	Critique · pause auto	-	translate	Engine/Heat.swift:63
+Localizable	Croix bas	Croix bas	-	translate	Library/ControlsSheet.swift:175
+Localizable	Croix droite	Croix droite	-	translate	Library/ControlsSheet.swift:174
+Localizable	Croix gauche	Croix gauche	-	translate	Library/ControlsSheet.swift:172
+Localizable	Croix haut	Croix haut	-	translate	Library/ControlsSheet.swift:173
 Localizable	Cœurs éco	Cœurs éco	-	translate	Library/GameSettingsCard.swift:1091
 Localizable	Cœurs économes, 1 tâche et pause thermique actifs immédiatement.	Cœurs économes, 1 tâche et pause thermique actifs immédiatement.	-	translate	Build/BuildScreen.swift:397
 Localizable	DLC	DLC	-	translate	Library/CompanionChoiceSheet.swift:70; Library/DLCSheet.swift:209; Library/DLCSheet.swift:254
@@ -688,6 +704,7 @@ Localizable	Diagnostic	Diagnostic	-	translate	Player/PlayerHome.swift:177; Setti
 Localizable	Diagnostics	Diagnostics	-	translate	Player/PlayerSheets.swift:137; Settings/SettingsHome.swift:571
 Localizable	Diagnostics cachés	Diagnostics cachés	-	translate	Settings/SettingsHome.swift:611
 Localizable	Disponible sur le NAS	Disponible sur le NAS	-	translate	Library/GameSheet.swift:618
+Localizable	Disposition	Disposition	-	translate	Library/ControlsSheet.swift:82
 Localizable	Disposition des boutons	Disposition des boutons	-	translate	Engine/HostCapabilities.swift:62
 Localizable	Disposition tactile	Disposition tactile	-	translate	Build/PlayerView.swift:909
 Localizable	Distance d'affichage (Unreal)	Distance d'affichage (Unreal)	-	translate	Library/GameSettingsCard.swift:994
@@ -735,8 +752,11 @@ Localizable	Détails	Détails	-	translate	Library/LibraryView.swift:830
 Localizable	Détectés dans ta bibliothèque	Détectés dans ta bibliothèque	-	translate	Library/DLCSheet.swift:290
 Localizable	EN PAUSE	EN PAUSE	-	translate	Build/BuildScreen.swift:235
 Localizable	EVA %@ · RAM+ %@ · %@ max	EVA %@ · RAM+ %@ · %@ max	%@ %@ %@	translate	Settings/SettingsView.swift:878
+Localizable	Effacer	Effacer	-	translate	Library/ControlsSheet.swift:44
 Localizable	Effacer env.txt	Effacer env.txt	-	translate	Settings/MemorylessCard.swift:97
 Localizable	Effacer la recherche	Effacer la recherche	-	translate	Settings/CompatibleGamesView.swift:209
+Localizable	Effacer les réglages par manette	Effacer les réglages par manette	-	translate	Library/ControlsSheet.swift:109
+Localizable	Effacer les réglages par manette ?	Effacer les réglages par manette ?	-	translate	Library/ControlsSheet.swift:43
 Localizable	Elle ne quitte pas l'appareil.	Elle ne quitte pas l'appareil.	-	translate	Settings/SettingsView.swift:282
 Localizable	Elle remplace la sauvegarde actuelle ; l'état actuel est d'abord conservé (« avant-restauration »).	Elle remplace la sauvegarde actuelle ; l'état actuel est d'abord conservé (« avant-restauration »).	-	translate	Library/GameSheet.swift:210; Player/PlayerSheets.swift:80
 Localizable	Empreinte de la clé de l'éditeur	Empreinte de la clé de l'éditeur	-	translate	Settings/EnginePublishers.swift:46
@@ -893,6 +913,7 @@ Localizable	Garder	Garder	-	translate	Library/GameSettingsCard.swift:864
 Localizable	Garder le cache de traduction	Garder le cache de traduction	-	translate	Settings/SettingsHome.swift:300
 Localizable	GitHub limite les requêtes sans compte (60 par heure) : réessaie plus tard.	GitHub limite les requêtes sans compte (60 par heure) : réessaie plus tard.	-	translate	Engine/UpstreamRefresh.swift:207
 Localizable	Gouverneur thermique	Gouverneur thermique	-	translate	Settings/SettingsHome.swift:341
+Localizable	Grande	Grande	-	translate	Library/ControlsSheet.swift:148
 Localizable	Grille	Grille	-	translate	Library/LibraryView.swift:232
 Localizable	Guide	Guide	-	translate	Build/PlayerView.swift:693; Library/GameGuideViews.swift:214; Player/PlayerHome.swift:184
 Localizable	Guide et carte	Guide et carte	-	translate	Build/PlayerView.swift:697; Library/GameGuideViews.swift:96; Library/GameSheet.swift:632
@@ -1018,6 +1039,7 @@ Localizable	La sauvegarde actuelle est d'abord conservée dans la frise. Le jeu 
 Localizable	La sauvegarde actuelle est d'abord enregistrée dans « %@ », puis « %@ » la remplace.	La sauvegarde actuelle est d'abord enregistrée dans « %@ », puis « %@ » la remplace.	%@ %@	translate	Library/SaveTimeline.swift:159
 Localizable	La sauvegarde actuelle est d'abord enregistrée dans « %@ ». Le jeu repart ensuite de zéro.	La sauvegarde actuelle est d'abord enregistrée dans « %@ ». Le jeu repart ensuite de zéro.	%@	translate	Library/SaveTimeline.swift:169
 Localizable	La sauvegarde de la NAS (%@, %@) remplace celle de cet appareil. L'état actuel est d'abord gardé et épinglé (« avant-sync-nas »).	La sauvegarde de la NAS (%@, %@) remplace celle de cet appareil. L'état actuel est d'abord gardé et épinglé (« avant-sync-nas »).	%@ %@	translate	Library/GameSheet.swift:215
+Localizable	La taille des boutons à l'écran. Une taille qui ne tient pas sur l'écran revient vers « Moyenne ».	La taille des boutons à l'écran. Une taille qui ne tient pas sur l'écran revient vers « Moyenne ».	-	translate	Library/ControlsSheet.swift:147
 Localizable	Labo moteur	Labo moteur	-	translate	Settings/EngineLabView.swift:14; Settings/SettingsHome.swift:609
 Localizable	Lancement	Lancement	-	translate	System/DecisionJournalLogic.swift:91
 Localizable	Lancer l'essai	Lancer l'essai	-	translate	Library/FlagDoctorCard.swift:207
@@ -1118,6 +1140,7 @@ Localizable	Lecture et profil	Lecture et profil	-	translate	Build/BuildScreen.sw
 Localizable	Les %lld moteurs installés de cet éditeur restent listés mais ne pourront plus être activés tant que tu ne lui refais pas confiance ; si l'un est actif, l'app revient au dernier moteur confirmé d'un éditeur de confiance, sinon à l'intégré, au prochain build ou lancement.	Les %lld moteurs installés de cet éditeur restent listés mais ne pourront plus être activés tant que tu ne lui refais pas confiance ; si l'un est actif, l'app revient au dernier moteur confirmé d'un éditeur de confiance, sinon à l'intégré, au prochain build ou lancement.	%lld	translate	Settings/EngineHostCard.swift:360
 Localizable	Les 7 autres drapeaux ABI sans chemin moteur utilisable (bindless tier 2, ICB, function constants, UMA zéro-copie, vm_remap 16 Kio, hc-nv2msl, upscaler neuronal) sont écartés et masqués de l'interface.	Les 7 autres drapeaux ABI sans chemin moteur utilisable (bindless tier 2, ICB, function constants, UMA zéro-copie, vm_remap 16 Kio, hc-nv2msl, upscaler neuronal) sont écartés et masqués de l'interface.	-	translate	Settings/SettingsView.swift:451
 Localizable	Les DLC attachés sont lus au prochain build : chacun devient une image que le jeu voit comme son contenu additionnel. Un fichier d'un autre jeu est automatiquement refusé.	Les DLC attachés sont lus au prochain build : chacun devient une image que le jeu voit comme son contenu additionnel. Un fichier d'un autre jeu est automatiquement refusé.	-	translate	Library/DLCSheet.swift:257
+Localizable	Les boutons choisis dans le menu en jeu pour une manette précise sont retirés. Les choix de cet écran restent.	Les boutons choisis dans le menu en jeu pour une manette précise sont retirés. Les choix de cet écran restent.	-	translate	Library/ControlsSheet.swift:47
 Localizable	Les dernières décisions de l'app : quel moteur, ce qu'a fait un lancement, comment s'est finie la partie précédente.	Les dernières décisions de l'app : quel moteur, ce qu'a fait un lancement, comment s'est finie la partie précédente.	-	translate	Settings/WhyView.swift:13
 Localizable	Les fichiers du jeu ne sont pas dans cet export : place %@ dans Fichiers › Sur mon %@ › cette app.	Les fichiers du jeu ne sont pas dans cet export : place %@ dans Fichiers › Sur mon %@ › cette app.	%@ %@	translate	Player/PlayerHome.swift:805
 Localizable	Les jeux (.nsp, .xci, .nsz, .nup) de ces sources s'affichent dans la bibliothèque, grisés tant que tu ne les as pas téléchargés. Rien n'est contacté tant que tu n'ajoutes rien.	Les jeux (.nsp, .xci, .nsz, .nup) de ces sources s'affichent dans la bibliothèque, grisés tant que tu ne les as pas téléchargés. Rien n'est contacté tant que tu n'ajoutes rien.	-	translate	Settings/SettingsHome.swift:961
@@ -1266,6 +1289,7 @@ Localizable	Nombre d'images par seconde de montée/descente progressive pour la 
 Localizable	Nominal	Nominal	-	translate	Engine/Heat.swift:54; Engine/Heat.swift:64; Engine/SessionTelemetry.swift:34
 Localizable	Non	Non	-	translate	Library/GameSettingsCard.swift:744; Library/GameSettingsCard.swift:750; Library/GameSettingsCard.swift:979
 Localizable	Non ajouté	Non ajouté	-	translate	Library/ModsSheet.swift:343
+Localizable	Non enregistré : %@	Non enregistré : %@	%@	translate	Library/ControlsSheet.swift:210
 Localizable	Non exporté par ce moteur	Non exporté par ce moteur	-	translate	Engine/HostCapabilities.swift:85
 Localizable	Non importé	Non importé	-	translate	Settings/SettingsHome.swift:166
 Localizable	Non merci	Non merci	-	translate	Library/FlagDoctorCard.swift:149
@@ -1311,6 +1335,7 @@ Localizable	Ouvrir le dossier dans Fichiers	Ouvrir le dossier dans Fichiers	-	tr
 Localizable	Ouvrir le log de build	Ouvrir le log de build	-	translate	Build/BuildScreen.swift:437
 Localizable	Ouvrir les réglages iOS	Ouvrir les réglages iOS	-	translate	Settings/SettingsView.swift:308
 Localizable	Où les trouver	Où les trouver	-	translate	Player/PlayerHome.swift:638
+Localizable	Où se place le stick gauche : dans le coin, plus haut, ou plus vers le centre de l'écran.	Où se place le stick gauche : dans le coin, plus haut, ou plus vers le centre de l'écran.	-	translate	Library/ControlsSheet.swift:153
 Localizable	PRÊT	PRÊT	-	translate	Build/BuildScreen.swift:238
 Localizable	PRÊT À CONTINUER	PRÊT À CONTINUER	-	translate	Build/BuildScreen.swift:234
 Localizable	Pack de profils	Pack de profils	-	translate	Settings/ProfilePacksCard.swift:257
@@ -1362,7 +1387,9 @@ Localizable	Pause…	Pause…	-	translate	Build/BuildScreen.swift:447; Build/Bui
 Localizable	Pendant une partie : %@	Pendant une partie : %@	%@	translate	Library/GameSettingsCard.swift:809
 Localizable	Perf	Perf	-	translate	Library/ConsoleLandscapeLibraryView.swift:321
 Localizable	Perf.	Perf.	-	translate	Library/GameSettingsCard.swift:739
+Localizable	Perso	Perso	-	translate	Library/ControlsSheet.swift:84; Library/GameSheet.swift:1161
 Localizable	Personne. Un moteur ne s'installe que si son éditeur est dans cette liste (la question est posée à l'installation) ; le moteur intégré, lui, n'en dépend pas.	Personne. Un moteur ne s'installe que si son éditeur est dans cette liste (la question est posée à l'installation) ; le moteur intégré, lui, n'en dépend pas.	-	translate	Settings/EngineHostCard.swift:319
+Localizable	Petite	Petite	-	translate	Library/ControlsSheet.swift:148
 Localizable	Photothèque…	Photothèque…	-	translate	Library/GameGuideViews.swift:112; Library/GameSheet.swift:1412
 Localizable	Phrase du .p12	Phrase du .p12	-	translate	Settings/SettingsView.swift:277
 Localizable	Phrase secrète de la clé (si elle en a une)	Phrase secrète de la clé (si elle en a une)	-	translate	Settings/SFTPSetup.swift:145
@@ -1381,6 +1408,7 @@ Localizable	Plein écran : remplit l'%@ (bords rognés)	Plein écran : remplit l
 Localizable	Plus grand espace d'adresses	Plus grand espace d'adresses	-	translate	Settings/SettingsHome.swift:872
 Localizable	Plus grand trou : EVA non	Plus grand trou : EVA non	-	translate	Settings/SettingsHome.swift:160
 Localizable	Plus grand trou : EVA oui	Plus grand trou : EVA oui	-	translate	Settings/SettingsHome.swift:160
+Localizable	Plus haut	Plus haut	-	translate	Library/ControlsSheet.swift:154
 Localizable	Plus tard	Plus tard	-	translate	App/RootView.swift:153; System/ResumeBuild.swift:151
 Localizable	Plusieurs parties pour un même jeu : chaque profil garde sa sauvegarde. Changer de profil enregistre d'abord la partie en cours.	Plusieurs parties pour un même jeu : chaque profil garde sa sauvegarde. Changer de profil enregistre d'abord la partie en cours.	-	translate	Library/SaveTimeline.swift:218
 Localizable	Plusieurs réglages d'un coup, au prochain lancement ; chacun reste modifiable ci-dessous.	Plusieurs réglages d'un coup, au prochain lancement ; chacun reste modifiable ci-dessous.	-	translate	Library/GameSettingsCard.swift:563
@@ -1691,8 +1719,10 @@ Localizable	Source introuvable.	Source introuvable.	-	translate	Engine/SourceTra
 Localizable	Sources	Sources	-	translate	Pad/PadShell.swift:68; Settings/SettingsHome.swift:477; Settings/SettingsHome.swift:958
 Localizable	Sous-dossier	Sous-dossier	-	translate	Build/BuildToolsView.swift:261
 Localizable	Standard	Standard	-	translate	Library/GameSettingsCard.swift:468; Library/GameSheet.swift:363; Library/LibraryView.swift:534
+Localizable	Standard : chaque bouton fait ce qui est écrit dessus. A/B inversés : valider avec le bouton du bas, comme sur une manette Xbox ou PlayStation.	Standard : chaque bouton fait ce qui est écrit dessus. A/B inversés : valider avec le bouton du bas, comme sur une manette Xbox ou PlayStation.	-	translate	Library/ControlsSheet.swift:83
 Localizable	Statistiques .metallib et replis .metal par jeu, sans données privées.	Statistiques .metallib et replis .metal par jeu, sans données privées.	-	translate	Settings/SettingsHome.swift:602
 Localizable	Statut mesuré : README du jeu dans le dépôt	Statut mesuré : README du jeu dans le dépôt	-	translate	Settings/CompatibleGamesView.swift:307
+Localizable	Stick gauche	Stick gauche	-	translate	Library/ControlsSheet.swift:152
 Localizable	Stockage	Stockage	-	translate	Pad/PadShell.swift:159; Settings/ObsidianStorageView.swift:301; Settings/ObsidianStorageView.swift:318
 Localizable	Stockage optimisé : %@ libérés.	Stockage optimisé : %@ libérés.	%@	translate	Settings/SettingsView.swift:815
 Localizable	Suppression impossible : %@	Suppression impossible : %@	%@	translate	Library/SaveTimeline.swift:459; Settings/SettingsView.swift:685
@@ -1853,6 +1883,7 @@ Localizable	Utilisateur	Utilisateur	-	translate	Settings/SFTPSetup.swift:124
 Localizable	Utiliser cette version	Utiliser cette version	-	translate	Settings/EngineHostCard.swift:223
 Localizable	Validation memoryless	Validation memoryless	-	translate	Settings/MemorylessCard.swift:69
 Localizable	Verdict du joueur :	Verdict du joueur :	-	translate	System/CompatCardLogic.swift:50
+Localizable	Vers le centre	Vers le centre	-	translate	Library/ControlsSheet.swift:154
 Localizable	Version	Version	-	translate	Settings/SettingsHome.swift:613; Settings/SettingsView.swift:59; Settings/SettingsView.swift:75
 Localizable	Version %@ sur %@.	Version %@ sur %@.	%@ %@	translate	System/DecisionJournalLogic.swift:55
 Localizable	Version de l'app	Version de l'app	-	translate	Player/PlayerSheets.swift:146

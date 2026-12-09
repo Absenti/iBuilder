@@ -111,6 +111,9 @@ pub fn game_setting(key: &str, value: &str) -> Option<(&'static str, String)> {
         ("lan_play", "1") => hit("DM_NETWORK", "lan"),
         ("lan_play", "0") => hit("DM_NETWORK", "off"),
         ("res_trickle", r @ ("0" | "1" | "2" | "4")) => hit("DM_NVN_RES_TRICKLE_MB", r),
+        // the touch controls of the iPhone front end (DmGamepad.m reads both when the game starts): the game sheet's « Commandes » screen writes them
+        ("touch_size", s @ ("small" | "medium" | "large")) => hit("DM_TOUCH_SIZE", s),
+        ("touch_stick", s @ ("corner" | "higher" | "inward")) => hit("DM_TOUCH_STICK", s),
         // shaders missing from the library, translated while the game runs (paches/0008): the settings sheet and the in-game menu both write DM_LIVE_SHADERS
         ("DM_LIVE_SHADERS", m @ ("pause" | "skip" | "off")) => hit("DM_LIVE_SHADERS", m),
         _ => None,
@@ -348,6 +351,8 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
         "phone_haptics" => &["DM_PHONE_HAPTICS"],
         "lan_play" => &["DM_NETWORK"],
         "res_trickle" => &["DM_NVN_RES_TRICKLE_MB"],
+        "touch_size" => &["DM_TOUCH_SIZE"],
+        "touch_stick" => &["DM_TOUCH_STICK"],
         _ => &[],
     }
 }
@@ -356,7 +361,7 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
 /// Add a row here with every new arm of those two functions.
 // table rows are kept one per line as written
 #[rustfmt::skip]
-pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 45] = [
+pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 47] = [
     ("mode", &["handheld", "docked"]),
     ("fps", &["30", "40", "60"]),
     ("picture", &["fill", "fit"]),
@@ -402,6 +407,8 @@ pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 45] = [
     ("phone_haptics", &["1", "0"]),
     ("lan_play", &["1", "0"]),
     ("res_trickle", &["0", "1", "2", "4"]),
+    ("touch_size", &["small", "medium", "large"]),
+    ("touch_stick", &["corner", "higher", "inward"]),
 ];
 
 /// The names of [`gameapp_rows`] that are read by the app itself and not by the engine (`DM_METALFX` is expanded into engine switches, `DM_EXTERNAL_DISPLAY` is GameAppExternal's)
@@ -1652,6 +1659,27 @@ pub fn empty_document(game: &str) -> Value {
 #[cfg(test)]
 mod generic_settings_tests {
     use super::*;
+
+    #[test]
+    fn touch_rows_map_to_the_front_ends_touch_switches() {
+        for s in ["small", "medium", "large"] {
+            assert_eq!(
+                game_setting("touch_size", s),
+                Some(("DM_TOUCH_SIZE", s.into()))
+            );
+        }
+        for s in ["corner", "higher", "inward"] {
+            assert_eq!(
+                game_setting("touch_stick", s),
+                Some(("DM_TOUCH_STICK", s.into()))
+            );
+        }
+        // `auto` (the sheet's « leave it ») and an unknown word set nothing: the engine keeps medium / corner
+        assert_eq!(game_setting("touch_size", "auto"), None);
+        assert_eq!(game_setting("touch_stick", "huge"), None);
+        assert_eq!(setting_owned_envs("touch_size"), &["DM_TOUCH_SIZE"]);
+        assert_eq!(setting_owned_envs("touch_stick"), &["DM_TOUCH_STICK"]);
+    }
 
     #[test]
     fn lan_play_row_maps_to_the_engine_network_switch_both_ways() {
