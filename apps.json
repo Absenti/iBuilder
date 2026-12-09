@@ -19,6 +19,16 @@
       "category": "utilities",
       "versions": [
         {
+          "version": "0.2.1",
+          "buildVersion": "202612091817",
+          "date": "2026-12-09T18:20:18Z",
+          "localizedDescription": "> [!WARNING]\n> No game, firmware or key is included or downloaded. Use iBuilder only with games you own and the `prod.keys` dumped from your own console. Not affiliated with Nintendo or Apple.\n\n> [!NOTE]\n> **Same engine as 0.2.0** (framework id unchanged): games already built with 0.2.0 **do not need a rebuild**.\n\n**New**\n- **Fast build from solid `.nsz` + update**: merging a solid-compressed `.nsz` base game with its update no longer decompresses the stream again on each backward read. The decoded part is kept in a temporary file (only when there is enough free space). Mortal Kombat 11 + update: `RomFS.img` (27.8 GB) in about 80 s instead of several hours, byte-for-byte identical to the image built from `.nsp`.\n- **« Controls » screen in the game sheet**, applied at the next launch:\n  - controller: Standard, A/B swapped, A/B + X/Y swapped, or button by button;\n  - touch controls: size (small, medium, large) and left stick position (corner, higher, inward).\n\n**Known limits**\n- Swapping A/B on the **touch buttons** is not possible yet: the remap applies to physical controllers.\n- Nothing in this release has been played on an iPhone from this exact build before publishing.\n\n**Install**: SideStore source `https://raw.githubusercontent.com/Absenti/iBuilder/main/apps.json`, or the `.ipa` below. Bundle id `dev.ibuilder.app`, iOS 26+, A14 chip or newer (iPhone 12 or later). Assets: the `.ipa` and its `.sha256`.",
+          "downloadURL": "https://github.com/Absenti/iBuilder/releases/download/v0.2.1/iBuilder-0.2.1.ipa",
+          "size": 70949163,
+          "sha256": "22ad929159fe7ae06a4bfedd94a32b4de50e8edc1dcc68844b9dcfe31dff5e2a",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.1.8",
           "buildVersion": "12",
           "date": "2026-11-23T14:31:19Z",
@@ -94,7 +104,8 @@
           "com.apple.developer.kernel.increased-memory-limit"
         ],
         "privacy": {
-          "NSPhotoLibraryAddUsageDescription": "Saves the screenshots and clips you take while playing to your photo library."
+          "NSLocalNetworkUsageDescription": "iBuilderNX utilise le réseau local pour le multijoueur local (trouver les autres joueurs sur le même Wi-Fi) et pour joindre le serveur de jeux HyperForge dont tu saisis l'adresse.",
+          "NSPhotoLibraryAddUsageDescription": "iBuilderNX enregistre dans Photos les captures et vidéos que tu prends depuis le menu du jeu. Il ne lit pas ta photothèque."
         }
       }
     }
