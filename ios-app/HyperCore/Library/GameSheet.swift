@@ -1425,6 +1425,8 @@ private struct CapturePreviewSheet: View {
 struct CoverChooser: ViewModifier {
     @EnvironmentObject private var shelf: Shelf
     @EnvironmentObject private var library: LibraryStore
+    /// asked from the game's sheet on the phone: the dialog waits for that sheet to be gone (`deferCompanionChoice`), as « Mises à jour et DLC » does
+    @ObservedObject private var sources = SourceStore.shared
     @State private var photos = false
     @State private var files = false
     @State private var pendingFilesPicker = false
@@ -1432,7 +1434,7 @@ struct CoverChooser: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .confirmationDialog("Choisir une couverture", isPresented: Binding(get: { shelf.pickingCover != nil && !photos && !files && !pendingFilesPicker },
+            .confirmationDialog("Choisir une couverture", isPresented: Binding(get: { shelf.pickingCover != nil && !sources.deferCompanionChoice && !photos && !files && !pendingFilesPicker },
                                                                               set: { if !$0 && !photos && !files && !pendingFilesPicker { shelf.pickingCover = nil } }),
                                 titleVisibility: .visible) {
                 Button("Photothèque…") { photos = true }

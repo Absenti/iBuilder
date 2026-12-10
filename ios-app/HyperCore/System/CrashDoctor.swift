@@ -48,7 +48,7 @@ enum CrashDoctor {
         let prevText = RunJournal.tailText(docs.appendingPathComponent(".diag/previous-run.txt"), bytes: 16 * 1024)
 
         // killed by iOS (no return code existed): the launch's verdict for this very build
-        if let v = RunJournal.lastVerdict, v.code >= 4, !v.game.isEmpty, v.game == container {
+        if let v = RunJournal.lastVerdict, v.code == 4, !v.game.isEmpty, v.game == container {
             return Diagnosis(
                 headline: String(localized: "iOS a arrêté le build (mémoire probable)"),
                 explanation: String(localized: "Le système a tué l'app pendant le build, le plus souvent faute de mémoire. Le profil « Mémoire » demande moins : 30 images par seconde, une 3D à moitié taille, et pas de préparation de shaders en arrière-plan pendant la partie."),

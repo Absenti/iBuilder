@@ -1158,6 +1158,9 @@
 /* Settings/WhyView.swift */
 "Aucune décision enregistrée pour l'instant." = "Aucune décision enregistrée pour l'instant.";
 
+/* App/RootView.swift */
+"Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans un de ses sous-dossiers directs. Sinon, passe par « Depuis Fichiers »." = "Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans un de ses sous-dossiers directs. Sinon, passe par « Depuis Fichiers ».";
+
 /* System/CompatCardLogic.swift */
 "Aucune partie mesurée sur cet appareil." = "Aucune partie mesurée sur cet appareil.";
 
@@ -6662,6 +6665,9 @@
 
 /* Settings/SFTPSetup.swift */
 "« %@ » n'est pas une clé privée lisible (OpenSSH, PEM ou PuTTY)." = "« %@ » n'est pas une clé privée lisible (OpenSSH, PEM ou PuTTY).";
+
+/* Library/Shelf.swift */
+"« %@ » ne démarre pas : un build ou un jeu est déjà en cours." = "« %@ » ne démarre pas : un build ou un jeu est déjà en cours.";
 
 /* Library/SaveTimeline.swift */
 "« %@ » remplace la sauvegarde actuelle, qui est d'abord conservée dans la frise (« avant-restauration »)." = "« %@ » remplace la sauvegarde actuelle, qui est d'abord conservée dans la frise (« avant-restauration »).";

@@ -332,6 +332,8 @@ struct RootView: View {
         guard !relaunchChecked, library.hasLoaded, !ExportedGame.isPlayer, !GameScreenController.debugPlayer, shelf.playing == nil else { return }
         relaunchChecked = true
         guard RelaunchGuardStore.hasPendingMarker(documentsDir: Engine.documents) else { return }
+        // the launch's verdict, whichever comes first (this or `LaunchRecovery`): once per process, kept in `lastVerdict` for the other
+        _ = RunJournal.previousRun()
         let verdict = RunJournal.lastVerdict
         let abnormal = verdict.map { $0.code != 0 && $0.code != 1 && $0.code != 5 } ?? false
         let decision = RelaunchGuardStore.consume(
@@ -586,15 +588,16 @@ struct DeleteAndUpdate: ViewModifier {
             } message: {
                 Text("Libère le fichier du jeu, son build et ses réglages. Les sauvegardes sont gardées (une copie reste dans Exports et Saves) sauf si tu choisis de les supprimer. Cela ne peut pas être annulé.")
             }
-            // « Depuis le NAS » is asked only when a source holds updates / DLCs of this game that are not here; otherwise the Files picker
-            // opens at once, as before
+            // « Depuis le NAS » is asked whenever a source is set up (the scan may have paired nothing with this game: a name with no title id,
+            // a file deeper than one subfolder); with no source, the Files picker opens at once, as before.  Asked from the game's sheet on the
+            // phone: only once that sheet is gone (`deferCompanionChoice`), else the alert is lost in its dismissal and the button looks dead
             .onChange(of: shelf.pickingUpdate) { _, it in
-                guard let it else { return }
-                if let tid = Self.titleId(of: it), sources.companionChoice(forTitleId: tid, title: it.name) != nil {
-                    askOrigin = it
-                } else {
-                    pickingFiles = true
-                }
+                guard let it, !sources.deferCompanionChoice else { return }
+                askUpdateOrigin(it)
+            }
+            .onChange(of: sources.deferCompanionChoice) { _, deferred in
+                guard !deferred, let it = shelf.pickingUpdate, askOrigin == nil, !pickingFiles else { return }
+                askUpdateOrigin(it)
             }
             // closed some other way than its buttons: the game is let go once the tap is over (not in the setter, which can run before « Depuis Fichiers »
             // sets `pickingFiles`), else the next tap on the same game changed nothing and `onChange(of: shelf.pickingUpdate)` never asked again
@@ -607,7 +610,10 @@ struct DeleteAndUpdate: ViewModifier {
                     askOrigin = nil
                     shelf.pickingUpdate = nil
                     // « Mises à jour et DLC » for this game, presented at the root (`CompanionChoicePresenter`), no « Jeu seul »
-                    if let tid = Self.titleId(of: it) { sources.offerCompanions(forTitleId: tid, title: it.name) }
+                    if let tid = Self.titleId(of: it), !sources.offerCompanions(forTitleId: tid, title: it.name) {
+                        RunJournal.app("updates / DLCs from the sources: nothing found for \(tid)")
+                        message = String(localized: "Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans un de ses sous-dossiers directs. Sinon, passe par « Depuis Fichiers ».")
+                    }
                 }
                 Button("Depuis Fichiers") {
                     askOrigin = nil
@@ -638,6 +644,14 @@ struct DeleteAndUpdate: ViewModifier {
             .alert("Mise à jour et DLC", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
                 Button("OK") { message = nil }
             } message: { Text(message ?? "") }
+    }
+
+    private func askUpdateOrigin(_ it: ShelfItem) {
+        if Self.titleId(of: it) != nil, !sources.sources.isEmpty {
+            askOrigin = it
+        } else {
+            pickingFiles = true
+        }
     }
 
     /// The base game's title id updates and DLCs are added to (the one `attach` pairs them with).

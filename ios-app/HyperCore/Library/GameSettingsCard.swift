@@ -228,7 +228,8 @@ enum GameSettingsFile {
     /// Rows no profile covers nor clears (`replaceAll`).
     static let keptAcrossProfiles = [GameLanguageLogic.key, GameHDRLogic.key, "touch_size", "touch_stick",
                                      "DM_RUMBLE", "DM_RUMBLE_GAIN", "DM_RUMBLE_MIN", "DM_TOUCH_HAPTICS", "DM_PAD_PRESS_TO_JOIN", "DM_MENU_BUTTON",
-                                     "DM_SCREEN_ASPECT", "DM_PAD_LETTERS", "pad_back"]
+                                     "DM_SCREEN_ASPECT", "DM_PAD_LETTERS", "pad_back", "lan_play", "air_emit"]
+                                    + SessionHistory.cosmeticKeys.sorted()
 
     private static func launcherJSON(_ id: String) -> Data? {
         try? Data(contentsOf: Engine.gameDir(id).appendingPathComponent("launcher.json"))
@@ -1044,9 +1045,9 @@ struct GameSettingsCard: View {
 
     private func answer(_ c: SessionHistory.Comparison, revert: Bool) {
         if revert {
-            // the « before » session's configuration as it was, profile included; the cosmetic rows stay as they are now
+            // the « before » session's configuration as it was, profile included; the rows kept across profiles (cosmetic ones included) stay as they are now
             var rows = SessionHistory.comparableSettings(c.before.settings)
-            for (k, v) in GameSettingsFile.allExplicitRows(id) where SessionHistory.cosmeticKeys.contains(k) { rows[k] = v }
+            for k in GameSettingsFile.keptAcrossProfiles { rows[k] = nil }
             let ok = GameSettingsFile.replaceAll(id, basePreset: rows["DM_PRESET"] ?? GameSettingsFile.preset(id), rows: rows)
             feedback = ok ? (String(localized: "Réglages d'avant remis : ils s'appliquent au prochain lancement."), true)
                           : (String(localized: "Les réglages d'avant n'ont pas pu être écrits."), false)

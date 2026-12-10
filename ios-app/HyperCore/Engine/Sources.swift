@@ -173,19 +173,29 @@ enum GameImport {
         while true {
             if cancel.isSet { close(wfd); wClosed = true; try? FileManager.default.removeItem(at: part); throw SourceError(text: SourceError.cancelledText) }
             let n = read(rfd, buf, cap)
-            if n < 0 { throw SourceError(text: String(localized: "lecture interrompue (errno \(errno))")) }
+            if n < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                close(wfd); wClosed = true; try? FileManager.default.removeItem(at: part)
+                throw SourceError(text: String(localized: "lecture interrompue (errno \(err))"))
+            }
             if n == 0 { break }
             var off = 0
             while off < n {
                 let w = write(wfd, buf + off, n - off)
-                if w < 0 { try? FileManager.default.removeItem(at: part); throw SourceError(text: String(localized: "écriture interrompue (errno \(errno)) : disque plein ?")) }
+                if w < 0 {
+                    let err = errno
+                    if err == EINTR { continue }
+                    close(wfd); wClosed = true; try? FileManager.default.removeItem(at: part)
+                    throw SourceError(text: String(localized: "écriture interrompue (errno \(err)) : disque plein ?"))
+                }
                 off += w
             }
             done += Int64(n)
             if Date().timeIntervalSince(last) > 0.3 { last = Date(); progress(done, size) }
         }
         progress(done, size)
-        if size > 0, done < size { try? FileManager.default.removeItem(at: part); throw SourceError(text: String(localized: "copie incomplète (\(done) sur \(size) octets)")) }
+        if size > 0, done < size { close(wfd); wClosed = true; try? FileManager.default.removeItem(at: part); throw SourceError(text: String(localized: "copie incomplète (\(done) sur \(size) octets)")) }
     }
 }
 
@@ -317,7 +327,8 @@ final class SourceStore: ObservableObject {
     /// A base game asked for while its source holds updates / DLCs not on this device yet, or « Depuis le NAS » for a game already here:
     /// « Mises à jour et DLC » (`CompanionChoiceSheet`, presented once at the root by `CompanionChoicePresenter`) asks which are downloaded.
     @Published var companionChoice: CompanionChoice?
-    /// True while `GameSheet` is presented modally on iPhone, so `CompanionChoicePresenter` waits for `onDismiss` instead of colliding with UIKit's dismissal.
+    /// True while `GameSheet` is presented modally on iPhone, so `CompanionChoicePresenter` (and the update / cover pickers asked from that sheet)
+    /// waits for `onDismiss` instead of colliding with UIKit's dismissal.
     @Published var deferCompanionChoice = false
     /// The update / DLC whose download failed and the ones chosen with it that were waiting behind it: the failure alert's « Réessayer ».
     @Published private(set) var retryCompanions: [RemoteFile]?
@@ -799,6 +810,11 @@ final class SourceStore: ObservableObject {
         return CompanionChoice(base: base, titleId: titleId.uppercased(), title: title, companions: companions, entries: entries)
     }
 
+    private static func isBase(_ file: RemoteFile) -> Bool {
+        if case .base = ContentKind.of(titleId: file.titleId ?? FolderScan.titleId(in: file.name)) { return true }
+        return false
+    }
+
     /// Not in games/, not downloading, not queued: a chosen update / DLC that still has to be fetched (the choice may have waited).
     private func stillMissing(_ f: RemoteFile) -> Bool {
         !Self.localFileDirs.contains(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent(f.name).path) })
@@ -821,7 +837,8 @@ final class SourceStore: ObservableObject {
                 RunJournal.app("download blocked (low space): \(file.name) need=\(totalNeeded) free=\(free)")
                 lastFailedFile = file
                 lastFailure = msg
-                retryCompanions = nil
+                // an update / DLC keeps its « Réessayer » (with the ones chosen with it), as on a failed download
+                retryCompanions = Self.isBase(file) ? nil : [file] + companions
                 showFailureAlert = true
                 return false
             }
@@ -842,7 +859,14 @@ final class SourceStore: ObservableObject {
                 RunJournal.app("download blocked (low space): \(file.name) need=\(remaining) free=\(free)")
                 lastFailedFile = file
                 lastFailure = msg
-                retryCompanions = nil
+                // a queued update / DLC: it and the ones waiting behind it go to « Réessayer », as on a failed download
+                if Self.isBase(file) {
+                    retryCompanions = nil
+                } else {
+                    let baseId = parentBaseId ?? file.id
+                    retryCompanions = [file] + queuedCompanions.filter { $0.baseId == baseId }.map(\.file)
+                    queuedCompanions.removeAll { $0.baseId == baseId }
+                }
                 showFailureAlert = true
                 return false
             }
@@ -907,7 +931,7 @@ final class SourceStore: ObservableObject {
                     // an update / DLC that failed, and the ones chosen with it that waited behind it: « Réessayer » in the alert (they also stay
                     // offered by « Ajouter mise à jour ou DLC… › Depuis le NAS »)
                     let waiting = self.queuedCompanions.filter { $0.baseId == baseId }.map(\.file)
-                    if case .base = ContentKind.of(titleId: file.titleId ?? FolderScan.titleId(in: file.name)) {
+                    if Self.isBase(file) {
                         self.retryCompanions = nil
                     } else {
                         self.retryCompanions = [file] + waiting

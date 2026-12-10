@@ -2332,7 +2332,7 @@ func testPackageMeta() {
     check(PackageMetaLogic.buildTitle(metas: collection, titleId: nil) == nil, "no id: the default")
     check(PackageMetaLogic.buildTitle(metas: metas, titleId: "0100000000004000") == nil, "a file of one game reads as before")
     let config = hyperCoreSourceSlice("Engine/ChainRunner.swift", from: "func writeConfig(", to: "// MARK: - Running")
-    check(config.contains("PackageMetaLogic.buildTitle(metas: Engine.readContentMetas(path: container.path) ?? [], titleId: titleId)")
+    check(config.contains("PackageMetaLogic.buildTitle(metas: containerMetas ?? Engine.readContentMetas(path: container.path) ?? [], titleId: titleId)")
           && config.contains("nsp_title="), "writeConfig names the collection's game")
 
     // labels
@@ -4584,7 +4584,8 @@ private func testCompanionChoiceWiring() {
     let alert = hyperCoreSourceSlice("App/RootView.swift", from: "private struct TransferFailureAlert", to: "private struct ConsoleLandscapeLibraryHost")
     check(alert.contains("Button(\"Réessayer\") { sources.retryFailedCompanions() }"), "the failure alert retries a failed update / DLC")
     let attach = hyperCoreSourceSlice("App/RootView.swift", from: "struct DeleteAndUpdate: ViewModifier {", to: "nonisolated private static func attach(")
-    check(attach.contains("sources.companionChoice(forTitleId: tid, title: it.name) != nil {\n                    askOrigin = it"), "« Depuis le NAS » is asked when a source has some")
+    check(attach.contains("if Self.titleId(of: it) != nil, !sources.sources.isEmpty {\n            askOrigin = it"), "« Depuis le NAS » is asked whenever a source is set up (C-1.3)")
+    check(attach.contains("guard let it, !sources.deferCompanionChoice else { return }"), "asked from the game's sheet: only once that sheet is gone (C-1.5)")
     check(attach.contains("Button(\"Depuis le NAS\")") && attach.contains("sources.offerCompanions(forTitleId: tid, title: it.name)"), "« Depuis le NAS » opens the choice")
     check(attach.contains("Button(\"Depuis Fichiers\") {\n                    askOrigin = nil\n                    pickingFiles = true"), "« Depuis Fichiers » is the local picker")
     let gameSheet = hyperCoreSourceSlice("Library/GameSheet.swift", from: "private var actionsCard: some View {", to: "DLCRow(item: item, id: id)")

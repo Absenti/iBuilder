@@ -320,11 +320,13 @@ final class Shelf: ObservableObject {
             case .base: baseExternals.append(ext)
             }
         }
+        // games/ and imports/ listed once for every game's DLCs, not once per game (`DLCStore.files`)
+        let dlcListing = DLCStore.listing()
         func extras(_ id: String?) -> String? {
             guard let id = id?.uppercased(), !id.isEmpty else { return nil }
             var parts: [String] = []
             if updates[id] != nil || externalUpdates[id] != nil { parts.append(String(localized: "mise à jour")) }
-            let storedDLCs = DLCStore.files(id)
+            let storedDLCs = DLCStore.files(id, listing: dlcListing)
             let extDLCPaths = externalDLCs[id]?.map(\.name) ?? []
             let dlcCount = Set(storedDLCs.map(\.lastPathComponent) + extDLCPaths).count
             let totalDLC = (dlcCount > 0 || DLCStore.listExists(id)) ? dlcCount : (dlcs[id] ?? 0)
@@ -612,7 +614,11 @@ final class Shelf: ObservableObject {
                 await BootRefill.shared.run(game: g)
             }
             self.startingPlay = false
-            guard !ShaderPrep.shared.busyElsewhere else { return }
+            guard !ShaderPrep.shared.busyElsewhere else {
+                RunJournal.app("play refused: a build or a game is already running (\(g.name))")
+                self.notice = String(localized: "« \(g.name) » ne démarre pas : un build ou un jeu est déjà en cours.")
+                return
+            }
             // « Ce jeu ne dessinera rien »: a game whose build found no shader asks once before it plays (System/DrawNothing.swift)
             DrawNothing.guardPlay(g) {
                 HeatGate.shared.gate(g.name) { [weak self] in

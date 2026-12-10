@@ -20,7 +20,6 @@ final class ChainRunner: ObservableObject {
     @Published private(set) var stageCount = 0
     @Published private(set) var lastResult = ""
     @Published private(set) var lastRC: Int32?
-    @Published private(set) var lastRunLog: String = ""
     /// Why the last « Jouer » ended without a game on screen, in plain French (nil while it is under way, and when the game booted): the boot overlay shows it instead of its spinner.
     @Published private(set) var playFailure: String?
     /// The file name of the container the current (or last) build reads: the Library and the Build tab
@@ -159,7 +158,7 @@ final class ChainRunner: ObservableObject {
     /// What the chain's stage 1 reads a container as: `nup=` for a Switch 2 package, `nsp=` (+ `keys=`)
     /// for a `.nsp` / `.xci` / `.nsz` — the container is detected by the chain, the extension only
     /// picks the key (`crates/ibuilder-cli/src/adapters.rs`, `RustNup` / `RustNsp`).
-    static func configKey(for container: URL) -> String? {
+    nonisolated static func configKey(for container: URL) -> String? {
         switch container.pathExtension.lowercased() {
         case "nup": return "nup"
         case "nsp", "xci", "nsz", "xcz": return "nsp"
@@ -168,7 +167,7 @@ final class ChainRunner: ObservableObject {
     }
 
     /// Builds an `UpdateSelectionLogic.Candidate` for a local file, reading its CNMT patch version when requested and keys are present.
-    static func updateCandidate(for url: URL, metaVersion: UInt32? = nil, readMeta: Bool = true) -> UpdateSelectionLogic.Candidate {
+    nonisolated static func updateCandidate(for url: URL, metaVersion: UInt32? = nil, readMeta: Bool = true) -> UpdateSelectionLogic.Candidate {
         let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         let size = vals?.fileSize.map(Int64.init) ?? 0
         let mod = vals?.contentModificationDate
@@ -184,7 +183,7 @@ final class ChainRunner: ObservableObject {
 
     /// Selects the newest update for `titleId` across `passed` (e.g. an external bookmark or caller-chosen file)
     /// and local update containers in `games/`, `imports/`, and `Documents/`.
-    static func resolveNewestUpdate(
+    nonisolated static func resolveNewestUpdate(
         for titleId: String?,
         container: URL?,
         passed: URL?,
@@ -242,13 +241,30 @@ final class ChainRunner: ObservableObject {
         return UpdateSelectionLogic.selectNewest(candidates)
     }
 
+    /// What a build reads from the disk before it starts: the game's id (its name, else the container's metas), the newest update and the
+    /// container's metas (`writeConfig`).  Blocking (every CNMT of games/, imports/, Documents/): off the main thread (`startInner`).
+    nonisolated static func resolveBuildInputs(gameID: String?, container: URL?, update: URL?, titleId: String?)
+        -> (effectiveID: String?, selectedUpdate: UpdateSelectionLogic.Candidate?, containerMetas: [PackageMeta]?) {
+        // the keys the container's mounts and metas decrypt with (a no-op once loaded this launch)
+        Engine.loadDirectKeys(reason: "chaîne")
+        let isNsp = container.flatMap(configKey(for:)) == "nsp"
+        let named = (gameID ?? titleId ?? container.flatMap { FolderScan.titleId(in: $0.lastPathComponent) })?.uppercased()
+        let metas = (isNsp || named == nil) ? container.flatMap { Engine.readContentMetas(path: $0.path) } : nil
+        // Always pick the newest update for this title across `passed` and local `games/`/`imports/`/`Documents/`,
+        // so a newer update (even a smaller `.nsz`) wins over an older one regardless of caller ordering.
+        let effectiveID = named ?? metas.flatMap(PackageMetaLogic.primary)?.applicationHex
+        let selected = isNsp ? Self.resolveNewestUpdate(for: effectiveID, container: container, passed: update) : nil
+        return (effectiveID, selected, metas)
+    }
+
     /// Mirrors `GameAppMain.ConfigText` of the reference app: same keys, same order, same paths.
     /// `container` is what lets the chain read the game itself, with no extractor: a `.nup` as `nup=`,
     /// a `.nsp`/`.xci`/`.nsz` as `nsp=` with `keys=` (Documents/prod.keys) and, when given, the update
     /// to superpose as `nsp_update=`.  With `IBUILDER_ROMFS_SOURCE=1` (set by `startInner`) a
     /// `.nsp`/`.xci` under Documents (games/ is) gets a DirectArchive descriptor instead of a multi-GB
     /// RomFS.img; one outside it (opened in place) is extracted in full, the log says why.
-    func writeConfig(game: GameEntry?, container: URL?, update: URL? = nil, titleId: String? = nil, extraDLCs: [URL] = []) -> URL {
+    func writeConfig(game: GameEntry?, container: URL?, update: URL? = nil, titleId: String? = nil, extraDLCs: [URL] = [],
+                     containerMetas: [PackageMeta]? = nil) -> URL {
         let docs = Engine.documents
         let extract = docs.appendingPathComponent("extract")
         try? FileManager.default.createDirectory(at: extract, withIntermediateDirectories: true)
@@ -294,7 +310,7 @@ final class ChainRunner: ObservableObject {
                 lines.append("keys=\(Engine.keysURL.path)")
                 if let update { lines.append("nsp_update=\(update.path)") }
                 // a collection of several games in one file: the game this build is for (a rebuild keeps its game), its own update merged (PackageMetaLogic.buildTitle)
-                if let t = PackageMetaLogic.buildTitle(metas: Engine.readContentMetas(path: container.path) ?? [], titleId: titleId) {
+                if let t = PackageMetaLogic.buildTitle(metas: containerMetas ?? Engine.readContentMetas(path: container.path) ?? [], titleId: titleId) {
                     lines.append("nsp_title=\(t)")
                 }
                 // each file is paired with the game by title id by stage 1 (docs/DLC.md); `|` separates them
@@ -342,6 +358,11 @@ final class ChainRunner: ObservableObject {
     private nonisolated let logLock = NSLock()
     private nonisolated(unsafe) var pendingLines: [String] = []
     private nonisolated(unsafe) var flushScheduled = false
+    /// `progress`: the newest report of the current stage waiting to be published (under `logLock`), at most ~4 times a second: every change re-renders
+    /// the views that observe the runner.  A new stage is published at once.
+    private nonisolated(unsafe) var pendingProgress: (k: Int, n: Int, text: String, fraction: Double)?
+    private nonisolated(unsafe) var progressScheduled = false
+    private nonisolated(unsafe) var progressStage = -1
     /// The stop asked for this run (1 pause, 2 cancel; under `logLock`).  `ibuilder_run_chain` withdraws a request made before it started
     /// (`stop::clear`), so one asked during the shader quiesce or the NAS download would be lost: the chain's callbacks ask it again.
     private nonisolated(unsafe) var stopWanted: Int32 = 0
@@ -374,6 +395,8 @@ final class ChainRunner: ObservableObject {
     private func clearPendingLines() {
         logLock.lock()
         pendingLines.removeAll()
+        pendingProgress = nil
+        progressStage = -1
         logLock.unlock()
     }
 
@@ -409,6 +432,11 @@ final class ChainRunner: ObservableObject {
         // `setenv` / `unsetenv` while another thread calls `getenv` is undefined behaviour, and the shader preparation's workers (Metal compiles, the core) read the environment:
         // they are stopped for real (cancelled and joined, not merely asked to pause) before the switches below are written.
         Task { @MainActor in
+            // the update and the container's metas are read off the main thread first (every CNMT on the disk): the interface stays live.
+            // Before the quiesce, so nothing awaits between it and the switches; a stop asked meanwhile is seen by `startAfterQuiesce`
+            let inputs = await Task.detached(priority: .userInitiated) {
+                Self.resolveBuildInputs(gameID: game?.id, container: container, update: update, titleId: titleId)
+            }.value
             guard await ShaderPrep.shared.quiesceForEnvironmentChange() else {
                 // the preparation's workers still run: the environment is not written (undefined behaviour), the build does not start
                 self.stageText = String(localized: "la préparation des shaders ne s'arrête pas : réessaie dans un instant")
@@ -420,12 +448,13 @@ final class ChainRunner: ObservableObject {
                 self.running = false
                 return
             }
-            self.startAfterQuiesce(game: game, container: container, update: update, titleId: titleId, extraDLCs: extraDLCs)
+            self.startAfterQuiesce(game: game, container: container, update: update, extraDLCs: extraDLCs, inputs: inputs)
         }
     }
 
     /// The second half of `startInner`: the engine's switches, the config, the chain.  Runs only once the shader preparation is stopped.
-    private func startAfterQuiesce(game: GameEntry?, container: URL?, update: URL?, titleId: String? = nil, extraDLCs: [URL] = []) {
+    private func startAfterQuiesce(game: GameEntry?, container: URL?, update: URL?, extraDLCs: [URL] = [],
+                                   inputs: (effectiveID: String?, selectedUpdate: UpdateSelectionLogic.Candidate?, containerMetas: [PackageMeta]?)) {
         // DirectArchive: the container's RomFS is mounted, not unpacked (the host must be the patched
         // one; an unpatched host refuses a DMROMFS2 image outright, it never serves zeros).
         let gentleBg = AppSettings.bool("build_gentle_bg", default: false)
@@ -451,20 +480,15 @@ final class ChainRunner: ObservableObject {
         buildOpts.shader_pull = AppSettings.bool("shader_pull", default: false) ? 1 : 0
         buildOpts.apple_silicon_turbo = AppSettings.bool("apple_silicon_turbo", default: false) ? 1 : 0
         _ = ibuilder_set_build_options(&buildOpts)
-        // ... and the keys its .nsp/.xci mounts decrypt with (a no-op once loaded this launch).
-        Engine.loadDirectKeys(reason: "chaîne")
-        // Always pick the newest update for this title across `passed` and local `games/`/`imports/`/`Documents/`,
-        // so a newer update (even a smaller `.nsz`) wins over an older one regardless of caller ordering.
-        let effectiveID: String? = (game?.id ?? titleId ?? container.flatMap { FolderScan.titleId(in: $0.lastPathComponent) })?.uppercased()
-            ?? container.flatMap { Engine.readContentMetas(path: $0.path).flatMap(PackageMetaLogic.primary)?.applicationHex }
-        let selectedUpdate: UpdateSelectionLogic.Candidate? = (container.flatMap(Self.configKey(for:)) == "nsp")
-            ? Self.resolveNewestUpdate(for: effectiveID, container: container, passed: update)
-            : nil
+        // the keys, the game's id and the newest update were resolved off the main thread (`resolveBuildInputs`)
+        let effectiveID = inputs.effectiveID
+        let selectedUpdate = inputs.selectedUpdate
         let effectiveUpdateURL = selectedUpdate.map { URL(fileURLWithPath: $0.path) } ?? update
         // Host-consumed pre-launch env vars (DM_*/MTL_*): set here strictly before ibuilder_run_chain / boot,
         // after ShaderPrep has quiesced, and never mutated once a game is running.
         setAccelerators(word: game?.flags ?? 0, gameID: game?.id)
-        let config = writeConfig(game: game, container: container, update: effectiveUpdateURL, titleId: effectiveID, extraDLCs: extraDLCs)
+        let config = writeConfig(game: game, container: container, update: effectiveUpdateURL, titleId: effectiveID, extraDLCs: extraDLCs,
+                                 containerMetas: inputs.containerMetas)
         if let container {
             lines.append("entrée : \(container.lastPathComponent) → \(Self.configKey(for: container).map { "\($0)=" } ?? "type inconnu")")
         }
@@ -625,7 +649,6 @@ final class ChainRunner: ObservableObject {
                 self.stageText = rc == 0 ? String(localized: "terminé") : rc == 75 ? String(localized: "prêt à continuer") : String(localized: "arrêté")
                 self.running = false
                 self.cleanupBuildResources(success: rc == 0)
-                self.lastRunLog = RunJournal.tail(RunJournal.chainLog, bytes: 64 * 1024)
             }
         }
     }
@@ -1042,16 +1065,47 @@ final class ChainRunner: ObservableObject {
     }
 
     nonisolated fileprivate func progress(k: Int, n: Int, text: String, fraction: Double) {
-        Task { @MainActor in
-            if k > 0, self.stageStarts[k] == nil { self.stageStarts[k] = Date() }
-            self.stageIndex = k
-            self.stageCount = n
-            self.stageText = text
-            self.lastProgressText = text
-            self.stageFraction = fraction
-            if let c = BuildClock.shaderCounter(text) {
-                self.shaderPace.record(done: c.done, total: c.total, at: Date())
+        logLock.lock()
+        let newStage = k != progressStage
+        progressStage = k
+        var schedule = false
+        if newStage {
+            pendingProgress = nil
+        } else {
+            pendingProgress = (k, n, text, fraction)
+            if !progressScheduled { progressScheduled = true; schedule = true }
+        }
+        logLock.unlock()
+        if newStage {
+            Task { @MainActor in self.applyProgress(k: k, n: n, text: text, fraction: fraction) }
+        } else if schedule {
+            Task.detached(priority: .utility) { [weak self] in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                await self?.flushProgressNow()
             }
+        }
+    }
+
+    private func flushProgressNow() {
+        logLock.lock()
+        let p = pendingProgress
+        pendingProgress = nil
+        progressScheduled = false
+        logLock.unlock()
+        // a report held back past the end of the run does not overwrite what the end said
+        guard let p, running else { return }
+        applyProgress(k: p.k, n: p.n, text: p.text, fraction: p.fraction)
+    }
+
+    private func applyProgress(k: Int, n: Int, text: String, fraction: Double) {
+        if k > 0, stageStarts[k] == nil { stageStarts[k] = Date() }
+        stageIndex = k
+        stageCount = n
+        stageText = text
+        lastProgressText = text
+        stageFraction = fraction
+        if let c = BuildClock.shaderCounter(text) {
+            shaderPace.record(done: c.done, total: c.total, at: Date())
         }
     }
 }
