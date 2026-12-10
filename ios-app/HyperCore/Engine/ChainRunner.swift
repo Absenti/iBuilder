@@ -469,6 +469,12 @@ final class ChainRunner: ObservableObject {
             lines.append("entrée : \(container.lastPathComponent) → \(Self.configKey(for: container).map { "\($0)=" } ?? "type inconnu")")
         }
         configPath = config.path
+        // A build request supersedes any pending play request: the chain checks `gameapp.boot-only` before anything else, and a marker left
+        // by a play that was killed (never consumed) made every build boot the old framework in the background instead (2026-12-10: "rebuild
+        // Mario" and "build Hogwarts" both booted the 12-08 Mario framework). Same removal as `ResumeBuild`'s continuation.
+        if (try? FileManager.default.removeItem(at: Engine.documents.appendingPathComponent("gameapp.boot-only"))) != nil {
+            RunJournal.app("construction : une demande de lancement restée en attente (gameapp.boot-only) est retirée")
+        }
         // The marker + the screen assertion: the next launch can say why this run stopped, and iOS
         // is asked to keep the process alive while it builds.
         // the marker names the container's FILE (what `gameapp.config`'s `game=` says): the resume after a kill looks it up
