@@ -116,6 +116,10 @@ pub fn game_setting(key: &str, value: &str) -> Option<(&'static str, String)> {
         ("touch_stick", s @ ("corner" | "higher" | "inward")) => hit("DM_TOUCH_STICK", s),
         // the touch layout in portrait (DmGamepad.m parse_pad_layout_mode, read at the start; a layout picked in the in-game menu wins): `auto` sets nothing, the landscape one is used
         ("pad_layout_portrait", s @ ("2d" | "3d" | "tap")) => hit("DM_PAD_LAYOUT_PORTRAIT", s),
+        // the Switch 2 controllers' GL / GR back buttons (nxnative 12809b7: DM_PAD_MAP's source-only names, unassigned by default; DmGamepad.m reads it at the start)
+        ("pad_back", "zlzr") => hit("DM_PAD_MAP", "GL=ZL,GR=ZR"),
+        ("pad_back", "lr") => hit("DM_PAD_MAP", "GL=L,GR=R"),
+        ("pad_back", "l3r3") => hit("DM_PAD_MAP", "GL=LS,GR=RS"),
         // shaders missing from the library, translated while the game runs (paches/0008): the settings sheet and the in-game menu both write DM_LIVE_SHADERS
         ("DM_LIVE_SHADERS", m @ ("pause" | "skip" | "off")) => hit("DM_LIVE_SHADERS", m),
         _ => None,
@@ -127,7 +131,7 @@ pub const LAUNCHER_DROP_UNLESS_PULLING: [&str; 2] = ["DM_PSO_MTL4", "DM_PSO_PREB
 /// A line under each row of the settings sheet that the engine's catalogue leaves without one (GameApp's words, from docs/env_switches.tsv's meaning of each switch).
 // table rows are kept one per line as written (rustfmt would put every field of every row on its own line)
 #[rustfmt::skip]
-pub const LAUNCHER_NOTES: [(&str, &str); 14] = [
+pub const LAUNCHER_NOTES: [(&str, &str); 15] = [
     ("DM_FPS_TARGET", "The frame-rate cap. Each frame stays on screen a whole number of refreshes, so the rate is steady (30, 60 or 120) instead of uneven."),
     ("DM_PRESENT_INTERVAL", "30 fps follows the rate the game sets for itself; 60 fps shows a frame at every refresh."),
     ("DM_RENDER_SCALE", "The size of the game's 3D image. Lower is faster and keeps the phone cooler; the picture is scaled up to the screen."),
@@ -139,6 +143,7 @@ pub const LAUNCHER_NOTES: [(&str, &str); 14] = [
     ("DM_RUMBLE_GAIN", "How strong the vibrations are: 1 is the game's own strength, 0 is silent, 3 is three times stronger."),
     ("DM_RUMBLE_MIN", "Vibrations fainter than this level are dropped, and the rest keep their full range. Raise it if a controller keeps humming in a game that sends constant faint rumble (Mario Kart 8 Deluxe: 0.45). The phone is not affected."),
     ("DM_PAD_PRESS_TO_JOIN", "With several controllers: a controller becomes a player only when you press one of its buttons, and takes the first free player number. Off, each controller gets a player number when it connects."),
+    ("DM_PAD_LETTERS", "A controller that is not Nintendo's: its face buttons do what their letter says (Xbox A is A) instead of keeping their place (the bottom button is B)."),
     ("DM_NVN_ENC_THREAD", "Prepares the GPU's work on a second thread while the game goes on. Faster in most games; turn it off only if a game shows glitches."),
     ("DM_FPS_HOLD", "When frames come late, each one stays on screen one more refresh: a steady 30 instead of an uneven 40 to 55 that stutters. Off, every frame aims for the cap: more frames, less even."),
     ("DM_METAL_HUD", "Apple's Metal overlay over the game: frame rate, frame and GPU time, memory. For checking performance."),
@@ -356,6 +361,7 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
         "touch_size" => &["DM_TOUCH_SIZE"],
         "touch_stick" => &["DM_TOUCH_STICK"],
         "pad_layout_portrait" => &["DM_PAD_LAYOUT_PORTRAIT"],
+        "pad_back" => &["DM_PAD_MAP"],
         _ => &[],
     }
 }
@@ -364,7 +370,7 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
 /// Add a row here with every new arm of those two functions.
 // table rows are kept one per line as written
 #[rustfmt::skip]
-pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 48] = [
+pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 49] = [
     ("mode", &["handheld", "docked"]),
     ("fps", &["30", "40", "60"]),
     ("picture", &["fill", "fit"]),
@@ -413,6 +419,7 @@ pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 48] = [
     ("touch_size", &["small", "medium", "large"]),
     ("touch_stick", &["corner", "higher", "inward"]),
     ("pad_layout_portrait", &["2d", "3d", "tap"]),
+    ("pad_back", &["zlzr", "lr", "l3r3"]),
 ];
 
 /// The names of [`gameapp_rows`] that are read by the app itself and not by the engine (`DM_METALFX` is expanded into engine switches, `DM_EXTERNAL_DISPLAY` is GameAppExternal's)
@@ -1780,6 +1787,22 @@ mod generic_settings_tests {
             setting_owned_envs("pad_layout_portrait"),
             &["DM_PAD_LAYOUT_PORTRAIT"]
         );
+    }
+
+    #[test]
+    fn switch2_back_buttons_write_dm_pad_map() {
+        // GL / GR are DM_PAD_MAP's source-only names (input_map.h im_pad_source): each choice assigns both, `auto` leaves them unassigned
+        for (v, m) in [
+            ("zlzr", "GL=ZL,GR=ZR"),
+            ("lr", "GL=L,GR=R"),
+            ("l3r3", "GL=LS,GR=RS"),
+        ] {
+            assert_eq!(game_setting("pad_back", v), Some(("DM_PAD_MAP", m.into())));
+        }
+        assert_eq!(game_setting("pad_back", "auto"), None);
+        assert_eq!(game_setting("pad_back", "a"), None);
+        assert_eq!(setting_owned_envs("pad_back"), &["DM_PAD_MAP"]);
+        assert!(LAUNCHER_NOTES.iter().any(|(k, _)| *k == "DM_PAD_LETTERS"));
     }
 
     #[test]

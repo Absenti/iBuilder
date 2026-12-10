@@ -2304,3 +2304,10 @@
 "Le jeu dessine une image à la forme de l'écran au lieu du 16:9. Plus haute : plus de pixels, un peu plus de GPU et de chaleur. « Portrait plein » étend l'image en portrait jusqu'en haut de l'écran." = "The game draws a picture shaped like the screen instead of 16:9. Taller: more pixels, a little more GPU and heat. « Full portrait » extends the portrait picture to the top of the screen.";
 "Les autres réglages de commandes apparaissent une fois le jeu construit : seuls ceux que le jeu et cet appareil gèrent sont proposés." = "The other control settings appear once the game is built: only those the game and this device support are offered.";
 "Les vibrations que le jeu envoie, sur une manette connectée ou sur le téléphone. « Vibrations (Haptics) » ne règle que le téléphone." = "The rumble the game sends, on a connected controller or on the phone. « Haptics » only sets the phone.";
+"Boutons arrière GL / GR" = "GL / GR back buttons";
+"Boutons par lettre" = "Buttons by letter";
+"Manette non Nintendo : ses boutons font ce que dit leur lettre (le A d'une manette Xbox fait A). « Non » : ils gardent leur place (le bouton du bas fait B)." = "A controller that is not Nintendo's: its buttons do what their letter says (an Xbox controller's A does A). « No »: they keep their place (the bottom button does B).";
+"Manettes Switch 2 : ce que font les deux boutons à l'arrière." = "Switch 2 controllers: what the two back buttons do.";
+"L / R" = "L / R";
+"L3 / R3" = "L3 / R3";
+"ZL / ZR" = "ZL / ZR";

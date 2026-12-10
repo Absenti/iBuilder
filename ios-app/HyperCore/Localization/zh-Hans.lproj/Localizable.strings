@@ -2304,3 +2304,10 @@
 "Le jeu dessine une image à la forme de l'écran au lieu du 16:9. Plus haute : plus de pixels, un peu plus de GPU et de chaleur. « Portrait plein » étend l'image en portrait jusqu'en haut de l'écran." = "游戏按屏幕比例绘制画面，而非 16:9。画面越高：像素越多，GPU 负载和发热略增。« 竖屏全屏 » 将竖屏画面延伸到屏幕顶部。";
 "Les autres réglages de commandes apparaissent une fois le jeu construit : seuls ceux que le jeu et cet appareil gèrent sont proposés." = "其他控制设置在游戏构建后出现：只提供游戏和本设备支持的设置。";
 "Les vibrations que le jeu envoie, sur une manette connectée ou sur le téléphone. « Vibrations (Haptics) » ne règle que le téléphone." = "游戏发出的振动，作用于已连接的手柄或手机。« 触觉反馈 (Haptics) » 只控制手机。";
+"Boutons arrière GL / GR" = "GL / GR 背键";
+"Boutons par lettre" = "按字母对应按键";
+"Manette non Nintendo : ses boutons font ce que dit leur lettre (le A d'une manette Xbox fait A). « Non » : ils gardent leur place (le bouton du bas fait B)." = "非 Nintendo 手柄：按键按其字母生效（Xbox 手柄的 A 就是 A）。« 否 »：按键保持位置（下方按键为 B）。";
+"Manettes Switch 2 : ce que font les deux boutons à l'arrière." = "Switch 2 手柄：两个背键的功能。";
+"L / R" = "L / R";
+"L3 / R3" = "L3 / R3";
+"ZL / ZR" = "ZL / ZR";

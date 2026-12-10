@@ -1300,13 +1300,14 @@ fn a_launcher_toggle_or_range_takes_only_its_values() {
         r#"{"settings":[
             {"env":"DM_RUMBLE","kind":"toggle","on":"1","off":"0","default":"1"},
             {"env":"DM_RUMBLE_GAIN","kind":"range","min":0.0,"max":16.0,"step":0.5,"default":"1.0"},
-            {"env":"DM_RUMBLE_MIN","kind":"range","min":0.0,"max":0.9,"step":0.05,"default":"0"}
+            {"env":"DM_RUMBLE_MIN","kind":"range","min":0.0,"max":0.9,"step":0.05,"default":"0"},
+            {"env":"DM_PAD_LETTERS","kind":"toggle","on":"1","off":"0","default":"0"}
         ]}"#,
     )
     .unwrap();
     write(
         fx.p(&format!("games/{tid}/settings.tsv")),
-        "DM_RUMBLE\t0\nDM_RUMBLE_GAIN\t2.0\nDM_RUMBLE_MIN\t0.35\npad_layout_portrait\t3d\n",
+        "DM_RUMBLE\t0\nDM_RUMBLE_GAIN\t2.0\nDM_RUMBLE_MIN\t0.35\npad_layout_portrait\t3d\nDM_PAD_LETTERS\t1\npad_back\tzlzr\n",
     );
     let got = apply_game_settings(&fx.ctx);
     assert_eq!(got.get("DM_RUMBLE").map(String::as_str), Some("0"));
@@ -1317,12 +1318,18 @@ fn a_launcher_toggle_or_range_takes_only_its_values() {
         got.get("DM_PAD_LAYOUT_PORTRAIT").map(String::as_str),
         Some("3d")
     );
+    // nxnative 12809b7's « Buttons by letter » row, and the Switch 2 back buttons (the app's own row, DM_PAD_MAP)
+    assert_eq!(got.get("DM_PAD_LETTERS").map(String::as_str), Some("1"));
+    assert_eq!(
+        got.get("DM_PAD_MAP").map(String::as_str),
+        Some("GL=ZL,GR=ZR")
+    );
     for k in got.keys() {
         fx.env.remove(k);
     }
     write(
         fx.p(&format!("games/{tid}/settings.tsv")),
-        "DM_RUMBLE\tyes\nDM_RUMBLE_GAIN\t40\nDM_RUMBLE_MIN\tlots\npad_layout_portrait\tauto\n",
+        "DM_RUMBLE\tyes\nDM_RUMBLE_GAIN\t40\nDM_RUMBLE_MIN\tlots\npad_layout_portrait\tauto\nDM_PAD_LETTERS\tmaybe\npad_back\tauto\n",
     );
     let got = apply_game_settings(&fx.ctx);
     assert!(got.is_empty(), "{got:?}");

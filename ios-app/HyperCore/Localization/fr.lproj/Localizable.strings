@@ -1270,6 +1270,12 @@
 "Bouton menu en jeu" = "Bouton menu en jeu";
 
 /* Library/GameSettingsCard.swift */
+"Boutons arrière GL / GR" = "Boutons arrière GL / GR";
+
+/* Library/GameSettingsCard.swift */
+"Boutons par lettre" = "Boutons par lettre";
+
+/* Library/GameSettingsCard.swift */
 "Bridage thermique 30 FPS" = "Bridage thermique 30 FPS";
 
 /* App/AppShortcuts.swift */
@@ -3009,6 +3015,9 @@
 /* System/DrawNothing.swift */
 "Jouer quand même (son et manettes)" = "Jouer quand même (son et manettes)";
 
+/* Library/GameSettingsCard.swift */
+"L / R" = "L / R";
+
 /* Engine/QualityAdvisor.swift */
 "L'%@ est chaud. Limiter ce jeu à 30 images par seconde et passer l'upscaling en MetalFX Performance." = "L'%@ est chaud. Limiter ce jeu à 30 images par seconde et passer l'upscaling en MetalFX Performance.";
 
@@ -3032,6 +3041,9 @@
 
 /* Settings/EngineHostCard.swift */
 "L'état du moteur est illisible." = "L'état du moteur est illisible.";
+
+/* Library/GameSettingsCard.swift */
+"L3 / R3" = "L3 / R3";
 
 /* Settings/SettingsHome.swift */
 "La barre en haut de l'écran pendant la partie : temps GPU, thermique, chemin MetalFX et état de CoolBoost. Éteinte par défaut ; le compteur d'images par seconde a son propre réglage. Un toucher en jeu affiche aussi un bouton pour la masquer ou la montrer." = "La barre en haut de l'écran pendant la partie : temps GPU, thermique, chemin MetalFX et état de CoolBoost. Éteinte par défaut ; le compteur d'images par seconde a son propre réglage. Un toucher en jeu affiche aussi un bouton pour la masquer ou la montrer.";
@@ -3542,6 +3554,12 @@
 
 /* Build/PlayerView.swift */
 "Manette" = "Manette";
+
+/* Library/GameSettingsCard.swift */
+"Manette non Nintendo : ses boutons font ce que dit leur lettre (le A d'une manette Xbox fait A). « Non » : ils gardent leur place (le bouton du bas fait B)." = "Manette non Nintendo : ses boutons font ce que dit leur lettre (le A d'une manette Xbox fait A). « Non » : ils gardent leur place (le bouton du bas fait B).";
+
+/* Library/GameSettingsCard.swift */
+"Manettes Switch 2 : ce que font les deux boutons à l'arrière." = "Manettes Switch 2 : ce que font les deux boutons à l'arrière.";
 
 /* Build/PreFlightCard.swift */
 "Manquantes" = "Manquantes";
@@ -5744,6 +5762,9 @@
 
 /* Settings/UpstreamProfilesCard.swift */
 "Vérifier tout seul, au plus une fois par jour" = "Vérifier tout seul, au plus une fois par jour";
+
+/* Library/GameSettingsCard.swift */
+"ZL / ZR" = "ZL / ZR";
 
 /* Build/BuildToolsView.swift */
 "absent" = "absent";

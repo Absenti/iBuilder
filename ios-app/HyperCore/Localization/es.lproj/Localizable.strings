@@ -2304,3 +2304,10 @@
 "Le jeu dessine une image à la forme de l'écran au lieu du 16:9. Plus haute : plus de pixels, un peu plus de GPU et de chaleur. « Portrait plein » étend l'image en portrait jusqu'en haut de l'écran." = "El juego dibuja una imagen con la forma de la pantalla en lugar de 16:9. Más alta: más píxeles, algo más de GPU y de calor. « Vertical completo » extiende la imagen vertical hasta arriba de la pantalla.";
 "Les autres réglages de commandes apparaissent une fois le jeu construit : seuls ceux que le jeu et cet appareil gèrent sont proposés." = "Los demás ajustes de controles aparecen una vez creado el build del juego: solo se ofrecen los que el juego y este dispositivo admiten.";
 "Les vibrations que le jeu envoie, sur une manette connectée ou sur le téléphone. « Vibrations (Haptics) » ne règle que le téléphone." = "Las vibraciones que envía el juego, en un mando conectado o en el teléfono. « Vibración (Háptica) » solo ajusta el teléfono.";
+"Boutons arrière GL / GR" = "Botones traseros GL / GR";
+"Boutons par lettre" = "Botones por letra";
+"Manette non Nintendo : ses boutons font ce que dit leur lettre (le A d'une manette Xbox fait A). « Non » : ils gardent leur place (le bouton du bas fait B)." = "Mando que no es de Nintendo: sus botones hacen lo que dice su letra (la A de un mando Xbox hace A). « No »: mantienen su posición (el botón de abajo hace B).";
+"Manettes Switch 2 : ce que font les deux boutons à l'arrière." = "Mandos de Switch 2: lo que hacen los dos botones traseros.";
+"L / R" = "L / R";
+"L3 / R3" = "L3 / R3";
+"ZL / ZR" = "ZL / ZR";

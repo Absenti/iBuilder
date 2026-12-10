@@ -72,12 +72,16 @@ enum GameSettingsFile {
         "DM_RUMBLE_MIN": ["0", "0.2", "0.35", "0.45", "0.6"],
         "DM_TOUCH_HAPTICS": ["1", "0"],
         "DM_PAD_PRESS_TO_JOIN": ["1", "0"],
+        // nxnative 12809b7: a controller that is not Nintendo's presses by letter (Xbox A is A) instead of by place
+        "DM_PAD_LETTERS": ["1", "0"],
         "DM_MENU_BUTTON": ["dim", "fade", "off"],
         "DM_DISPLAY_RES": ["auto", "720", "1080", "1440", "2160"],
         "DM_SCREEN_ASPECT": ["auto", "portrait-full", "1.43", "0"],
         "DM_VARIABLE_STEP": ["1", "0"],
         // the touch layout in portrait (DM_PAD_LAYOUT_PORTRAIT, read by DmGamepad.m at the start): `auto` follows the landscape one
         "pad_layout_portrait": ["auto", "2d", "3d", "tap"],
+        // the Switch 2 controllers' back buttons GL/GR (DM_PAD_MAP source-only, nxnative 12809b7): what they press, `auto` nothing
+        "pad_back": ["auto", "zlzr", "lr", "l3r3"],
     ]
 
     static func accepts(key: String, value: String) -> Bool { accepted[key]?.contains(value) ?? false }
@@ -226,7 +230,7 @@ enum GameSettingsFile {
     /// Rows no profile covers nor clears (`replaceAll`).
     static let keptAcrossProfiles = [GameLanguageLogic.key, GameHDRLogic.key, "touch_size", "touch_stick", "pad_layout_portrait",
                                      "DM_RUMBLE", "DM_RUMBLE_GAIN", "DM_RUMBLE_MIN", "DM_TOUCH_HAPTICS", "DM_PAD_PRESS_TO_JOIN", "DM_MENU_BUTTON",
-                                     "DM_SCREEN_ASPECT"]
+                                     "DM_SCREEN_ASPECT", "DM_PAD_LETTERS", "pad_back"]
 
     private static func launcherJSON(_ id: String) -> Data? {
         try? Data(contentsOf: Engine.gameDir(id).appendingPathComponent("launcher.json"))
@@ -789,6 +793,14 @@ struct GameSettingsCard: View {
                       env: "DM_TOUCH_HAPTICS", rows: lr, fallback: coolMax ? "0" : nil, [("1", "Activé"), ("0", "Coupé")])
             engineRow("Appuyer pour rejoindre", caption: "Avec plusieurs manettes : une manette devient un joueur quand tu appuies sur un de ses boutons. « Non » : chaque manette reçoit un numéro de joueur dès sa connexion.",
                       env: "DM_PAD_PRESS_TO_JOIN", rows: lr, [("0", "Non"), ("1", "Oui")])
+            engineRow("Boutons par lettre", caption: "Manette non Nintendo : ses boutons font ce que dit leur lettre (le A d'une manette Xbox fait A). « Non » : ils gardent leur place (le bouton du bas fait B).",
+                      env: "DM_PAD_LETTERS", rows: lr, [("0", "Non"), ("1", "Oui")])
+            // the back buttons need an engine that knows GL/GR: the same build offers « Buttons by letter »
+            if lr["DM_PAD_LETTERS"] != nil {
+                row("Boutons arrière GL / GR", caption: "Manettes Switch 2 : ce que font les deux boutons à l'arrière.",
+                    key: "pad_back", fallback: "auto",
+                    [("auto", "Aucun"), ("zlzr", "ZL / ZR"), ("lr", "L / R"), ("l3r3", "L3 / R3")])
+            }
             engineRow("Bouton menu en jeu", caption: "Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran).",
                       env: "DM_MENU_BUTTON", rows: lr, [("dim", "Atténué"), ("fade", "Auto"), ("off", "Caché")])
             row("Disposition tactile en portrait", caption: "La manette à l'écran quand l'\(DeviceCompat.deviceWord) est tenu en portrait. « Auto » : la même qu'en paysage. Un choix fait dans le menu en jeu l'emporte.",
