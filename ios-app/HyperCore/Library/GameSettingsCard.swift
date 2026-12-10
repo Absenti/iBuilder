@@ -166,6 +166,11 @@ enum GameSettingsFile {
             if let v = presetRows(preset(id), for: id)["qos_map"] { return (v, true) }
             return nil
         }
+        if key == GameHDRLogic.key {
+            // a mode the game no longer offers (or a hand-edited value) shows as Off: what the boot then does (apply_game_settings drops it)
+            guard let v = value(id, key) else { return nil }
+            return (GameHDRLogic.effective(chosen: v, modes: hdrModes(id)), false)
+        }
         if key == "coolboost", value(id, "coolboost") == "qos" {
             return ("balanced", false)
         }

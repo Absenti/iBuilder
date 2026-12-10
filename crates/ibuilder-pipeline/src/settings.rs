@@ -1110,6 +1110,40 @@ pub fn launcher_envs(ctx: &Ctx, tid: &str) -> BTreeSet<String> {
     out
 }
 
+/// The values each `choice` row of the game's launcher.json lists, by switch: a value the row does not list (a mode the game stopped offering after a
+/// rebuild, a hand-edited or imported settings.tsv) must not reach the engine, which then keeps its own default, as the settings sheet shows.
+fn launcher_choices(ctx: &Ctx, tid: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out = BTreeMap::new();
+    let Ok(text) = read_text(&launcher_json_path(ctx, tid)) else {
+        return out;
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+        return out;
+    };
+    for r in doc
+        .get("settings")
+        .and_then(|s| s.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let (Some(env), Some(opts)) = (
+            r.get("env").and_then(|e| e.as_str()),
+            r.get("options").and_then(|o| o.as_array()),
+        ) else {
+            continue;
+        };
+        if r.get("kind").and_then(|k| k.as_str()) != Some("choice") || opts.is_empty() {
+            continue;
+        }
+        let values = opts
+            .iter()
+            .filter_map(|o| o.get(0).unwrap_or(o).as_str().map(str::to_string))
+            .collect();
+        out.insert(env.to_string(), values);
+    }
+    out
+}
+
 /// `launcher_catalogue`: a digest of what a launcher.json is made from: the bundled settings catalogue (`dm/games/settings.tsv`, which an engine patch can
 /// extend: 0203's Skip draws, 0205's Frame generation) and GameApp's own notes and rows. A game built by an older app keeps its rows until this changes;
 /// then its next boot writes them again (`launcher_stale`). The player's choices live apart from launcher.json and are kept.
@@ -1224,6 +1258,7 @@ pub fn apply_game_settings(ctx: &Ctx) -> BTreeMap<String, String> {
         return out;
     };
     let offered = launcher_envs(ctx, &tid);
+    let choices = launcher_choices(ctx, &tid);
     let mut extra_pairs: Vec<(&'static str, &'static str)> = Vec::new();
     for line in text.lines() {
         if line.trim().is_empty() || line.starts_with('#') {
@@ -1239,6 +1274,9 @@ pub fn apply_game_settings(ctx: &Ctx) -> BTreeMap<String, String> {
             && offered.contains(&key.to_uppercase())
             && !value.is_empty()
             && !value.contains('\n')
+            && choices
+                .get(&key.to_uppercase())
+                .is_none_or(|listed| listed.contains(value))
         {
             hit = Some((key.to_uppercase(), value.to_string())); // a row of the game's own launcher.json, by its switch's name
         }

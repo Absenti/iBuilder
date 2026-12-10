@@ -1267,6 +1267,15 @@ fn a_launcher_row_the_player_set_reaches_the_boot_as_its_switch() {
     for k in got.keys() {
         fx.env.remove(k);
     }
+    // a value the launcher's choice row does not list (« du jeu » after a rebuild that no longer offers it, a hand-edited file) stays out: the engine keeps
+    // its default, as GameHDRLogic.effective shows
+    write(
+        fx.p(&format!("games/{tid}/settings.tsv")),
+        "DM_HDR\t2\nDM_LANG\tzz\n",
+    );
+    let got = apply_game_settings(&fx.ctx);
+    assert!(!got.contains_key("DM_HDR"), "{got:?}");
+    assert!(!got.contains_key("DM_LANG"), "{got:?}");
     write(
         fx.p(&format!("games/{tid}/settings.tsv")),
         "DM_PRESENT_DRAIN\t1\n",
