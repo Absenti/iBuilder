@@ -47,6 +47,7 @@ const REC_FIXED: usize = 8 + 4 + 2 + 8;
 const TOUCH_BATCH: usize = 4096;
 
 pub type PackEntry = (Meta, Vec<(String, Vec<u8>)>);
+pub type PackHeader = (Meta, Vec<(String, u64, u64)>);
 
 /// Summary of a differential CAS export (`PackCas::export_delta`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -132,6 +133,7 @@ struct Inner {
     /// records in the log (live and superseded): a log with many superseded records is rewritten
     idx_records: usize,
     limit: u64,
+    next_compact_at: u64,
     pinned: HashSet<[u8; 32]>,
 }
 
@@ -240,6 +242,7 @@ impl PackCas {
                 dirty: 0,
                 idx_records,
                 limit: 0,
+                next_compact_at: 0,
                 pinned: HashSet::new(),
             }),
             pack_written: AtomicU64::new(0),
@@ -267,6 +270,7 @@ impl PackCas {
         let over = {
             let mut st = self.inner.lock().unwrap();
             st.limit = max_bytes;
+            st.next_compact_at = max_bytes.saturating_add(max_bytes / 4);
             max_bytes > 0 && st.end_offset > max_bytes
         };
         if over {
@@ -407,7 +411,7 @@ impl PackCas {
         }
         // bounded like `put`: past the limit by a quarter the pack is compacted (the imported entries are the newest)
         let limit = st.limit;
-        if limit > 0 && st.end_offset > limit + limit / 4 {
+        if limit > 0 && st.end_offset > st.next_compact_at {
             let _ = self.compact_locked(&mut st, limit);
         }
         Ok(DeltaImportStats {
@@ -449,15 +453,25 @@ impl PackCas {
     }
 
     pub fn get(&self, digest: &str) -> Result<Option<PackEntry>, PackError> {
-        self.get_inner(digest, false)
+        self.get_inner(digest, false, decode_record)
     }
 
     /// Reads `digest` and pins it atomically under the same lock so no concurrent compaction can evict it before the caller uses it.
     pub fn get_and_pin(&self, digest: &str) -> Result<Option<PackEntry>, PackError> {
-        self.get_inner(digest, true)
+        self.get_inner(digest, true, decode_record)
     }
 
-    fn get_inner(&self, digest: &str, pin: bool) -> Result<Option<PackEntry>, PackError> {
+    /// Verifies `digest` integrity and parses its metadata and file table without copying file payloads, pinning it atomically.
+    pub fn get_header_and_pin(&self, digest: &str) -> Result<Option<PackHeader>, PackError> {
+        self.get_inner(digest, true, decode_record_header)
+    }
+
+    fn get_inner<T>(
+        &self,
+        digest: &str,
+        pin: bool,
+        decode: impl FnOnce(&str, &[u8]) -> Result<T, PackError>,
+    ) -> Result<Option<T>, PackError> {
         let now = self.now();
         let (file, offset, total_len) = {
             let mut guard = self.inner.lock().unwrap();
@@ -493,7 +507,7 @@ impl PackCas {
                 }
                 Err(e) => return Err(e.into()),
             }
-            decode_record(digest, &raw)
+            decode(digest, &raw)
         })();
         match res {
             Ok(entry) => Ok(Some(entry)),
@@ -594,7 +608,7 @@ impl PackCas {
         }
         self.append_index(&mut st, &line, 1);
         let limit = st.limit;
-        if limit > 0 && st.end_offset > limit + limit / 4 {
+        if limit > 0 && st.end_offset > st.next_compact_at {
             let _ = self.compact_locked(&mut st, limit);
         }
         Ok(())
@@ -656,7 +670,9 @@ impl PackCas {
 
     /// Releases all pinned digests.
     pub fn clear_pins(&self) {
-        self.inner.lock().unwrap().pinned.clear();
+        let mut st = self.inner.lock().unwrap();
+        st.pinned.clear();
+        st.next_compact_at = st.limit.saturating_add(st.limit / 4);
     }
 
     /// Compacts the pack to its configured limit if currently over it.
@@ -703,6 +719,9 @@ impl PackCas {
             keep_list.push((digest, entry));
         }
         if dropped == 0 && out_bytes == st.end_offset {
+            if st.limit > 0 {
+                st.next_compact_at = st.end_offset.saturating_add(st.limit / 4);
+            }
             return Ok((0, st.end_offset));
         }
         // Re-sort kept records by original offset ascending for sequential I/O.
@@ -759,6 +778,13 @@ impl PackCas {
         self.idx_written.fetch_add(n, Ordering::Relaxed);
         st.idx_records = st.entries.len();
         st.idx = Some(OpenOptions::new().append(true).open(&self.idx_path)?);
+        if st.limit > 0 {
+            if dropped == 0 {
+                st.next_compact_at = st.end_offset.max(st.limit).saturating_add(st.limit / 4);
+            } else {
+                st.next_compact_at = st.limit.saturating_add(st.limit / 4);
+            }
+        }
         self.compactions.fetch_add(1, Ordering::Relaxed);
         Ok((dropped, out_off))
     }
@@ -817,7 +843,7 @@ impl<'a> Cur<'a> {
     }
 }
 
-fn decode_record(want: &str, raw: &[u8]) -> Result<PackEntry, PackError> {
+fn unpack_record_plain(want: &str, raw: &[u8]) -> Result<Vec<u8>, PackError> {
     let mut c = Cur { b: raw, pos: 0 };
     if c.take(8, "short record")? != PACK_MAGIC {
         return corrupt("bad pack magic");
@@ -832,9 +858,50 @@ fn decode_record(want: &str, raw: &[u8]) -> Result<PackEntry, PackError> {
     let clen = c.u64("truncated pack")?;
     let clen = usize::try_from(clen).map_err(|_| PackError::Corrupt("short zstd frame"))?;
     let zbytes = c.take(clen, "short zstd frame")?;
-    let plain = crate::cache::unpack_frame(zbytes, MAX_ENTRY_BYTES)
-        .map_err(|_| PackError::Corrupt("zstd frame does not decode"))?;
+    crate::cache::unpack_frame(zbytes, MAX_ENTRY_BYTES)
+        .map_err(|_| PackError::Corrupt("zstd frame does not decode"))
+}
+
+fn decode_record(want: &str, raw: &[u8]) -> Result<PackEntry, PackError> {
+    let plain = unpack_record_plain(want, raw)?;
     decode_plain_dmsbcas1(&plain)
+}
+
+fn decode_record_header(want: &str, raw: &[u8]) -> Result<PackHeader, PackError> {
+    let plain = unpack_record_plain(want, raw)?;
+    decode_plain_dmsbcas1_header(&plain)
+}
+
+fn decode_plain_dmsbcas1_header(plain: &[u8]) -> Result<PackHeader, PackError> {
+    let mut c = Cur { b: plain, pos: 0 };
+    if c.take(8, "bad CAS1 magic")? != crate::cache::MAGIC {
+        return corrupt("bad CAS1 magic");
+    }
+    let mlen = c.u32("bad meta")? as usize;
+    let meta =
+        Meta::from_json(c.take(mlen, "bad meta")?).ok_or(PackError::Corrupt("bad meta json"))?;
+    let count = c.u32("bad count")? as usize;
+    if count > c.left() / 10 {
+        return corrupt("file count exceeds the entry");
+    }
+    let mut hdrs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let nl = c.u16("bad name")? as usize;
+        let name = String::from_utf8(c.take(nl, "bad name")?.to_vec())
+            .map_err(|_| PackError::Corrupt("bad name"))?;
+        let len = c.u64("bad length")?;
+        hdrs.push((name, len));
+    }
+    let mut files = Vec::with_capacity(count);
+    let mut off = 0u64;
+    for (name, len) in hdrs {
+        let len_usize =
+            usize::try_from(len).map_err(|_| PackError::Corrupt("truncated payload"))?;
+        let _ = c.take(len_usize, "truncated payload")?;
+        files.push((name, off, len));
+        off += len;
+    }
+    Ok((meta, files))
 }
 
 fn decode_plain_dmsbcas1(plain: &[u8]) -> Result<PackEntry, PackError> {
@@ -1740,6 +1807,65 @@ mod tests {
         assert!(cas.import_delta(&bad_delta).is_err());
         assert_eq!(cas.len(), 1);
         assert!(cas.get(&d0).unwrap().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_pack_advances_next_compact_at_and_resets_on_clear_pins() {
+        let dir = tmpdir("next-compact-at");
+        let cas = PackCas::open(&dir, "chain1").unwrap();
+        let limit = 1024u64;
+        cas.set_limit(limit);
+        assert_eq!(
+            cas.inner.lock().unwrap().next_compact_at,
+            limit.saturating_add(limit / 4)
+        );
+        // Insert pinned entries until we pass limit + limit / 4
+        for i in 0..8u32 {
+            let d = format!("{i:064x}");
+            let body: Vec<u8> = (0..512u32)
+                .map(|j| (j.wrapping_mul(2654435761).wrapping_add(i) >> 13) as u8)
+                .collect();
+            cas.put_pinned(&d, &meta(), &[("s.metal".into(), body)])
+                .unwrap();
+        }
+        {
+            let st = cas.inner.lock().unwrap();
+            assert!(st.end_offset > limit + limit / 4);
+            assert!(
+                st.next_compact_at >= st.end_offset,
+                "next_compact_at ({}) should advance past end_offset ({}) when all entries are pinned",
+                st.next_compact_at,
+                st.end_offset
+            );
+        }
+        assert_eq!(cas.compactions(), 0);
+        cas.clear_pins();
+        assert_eq!(
+            cas.inner.lock().unwrap().next_compact_at,
+            limit.saturating_add(limit / 4)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_header_and_pin_verifies_and_pins_without_payload_copies() {
+        let dir = tmpdir("header-and-pin");
+        let cas = PackCas::open(&dir, "chain1").unwrap();
+        let d = format!("{:064x}", 42u32);
+        let files = vec![
+            ("a.metal".to_string(), b"hello".to_vec()),
+            ("b.json".to_string(), b"world!!!".to_vec()),
+        ];
+        cas.put(&d, &meta(), &files).unwrap();
+        let (m, tbl) = cas.get_header_and_pin(&d).unwrap().unwrap();
+        assert_eq!(m.c1, meta().c1);
+        assert_eq!(m.cb, meta().cb);
+        assert_eq!(
+            tbl,
+            vec![("a.metal".to_string(), 0, 5), ("b.json".to_string(), 5, 8),]
+        );
+        assert!(cas.inner.lock().unwrap().pinned.contains(&pin_key(&d)));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -22,6 +22,6 @@ pub fn is_oodle_error(err: &SplitError) -> bool {
         SplitError::Unsupported(s) | SplitError::Red(s) => {
             s.contains("Oodle") || s.contains("DM_OODLE_HOST") || s.contains("LZ5")
         }
-        SplitError::Io(_) | SplitError::Input(_) => false,
+        SplitError::Io(_) | SplitError::Input(_) | SplitError::Cancelled => false,
     }
 }

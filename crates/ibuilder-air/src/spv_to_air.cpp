@@ -651,22 +651,34 @@ std::string msl_type_name(const IdTable<SpvType> &types, uint32_t tid, int depth
   }
 }
 
+static uint8_t int_mtl_base(uint32_t width, bool is_signed) {
+  switch (width) {
+    case 8: return is_signed ? 45 : 49;   // Char / UChar
+    case 16: return is_signed ? 37 : 41;  // Short / UShort
+    case 64: return is_signed ? 81 : 85;  // Long / ULong
+    default: return is_signed ? 29 : 33;  // Int / UInt
+  }
+}
+
 uint8_t mtl_data_type(const IdTable<SpvType> &types, uint32_t tid) {
   auto it = types.find(tid);
   if (it == types.end()) return 6;  // Float4
   const auto &t = it->second;
   if (t.kind == SpvType::Bool) return 53;
   if (t.kind == SpvType::Float) return t.width == 16 ? 16 : 3;
-  if (t.kind == SpvType::Int) return t.is_signed ? 29 : 33;
-  if (t.kind == SpvType::Vector) {
+  if (t.kind == SpvType::Int) return int_mtl_base(t.width, t.is_signed);
+  if (t.kind == SpvType::Vector && t.count >= 2 && t.count <= 4) {
     auto eit = types.find(t.elem_id);
     if (eit != types.end()) {
-      if (eit->second.kind == SpvType::Float) {
-        if (eit->second.width == 32 && t.count >= 2 && t.count <= 4) return static_cast<uint8_t>(2 + t.count);
-        if (eit->second.width == 16 && t.count >= 2 && t.count <= 4) return static_cast<uint8_t>(15 + t.count);
+      if (eit->second.kind == SpvType::Bool) {
+        return static_cast<uint8_t>(52 + t.count);  // Bool2..Bool4 (54..56)
       }
-      if (eit->second.kind == SpvType::Int && t.count >= 2 && t.count <= 4) {
-        return static_cast<uint8_t>((eit->second.is_signed ? 28 : 32) + t.count);
+      if (eit->second.kind == SpvType::Float) {
+        if (eit->second.width == 32) return static_cast<uint8_t>(2 + t.count);
+        if (eit->second.width == 16) return static_cast<uint8_t>(15 + t.count);
+      }
+      if (eit->second.kind == SpvType::Int) {
+        return static_cast<uint8_t>(int_mtl_base(eit->second.width, eit->second.is_signed) - 1 + t.count);
       }
     }
   }
@@ -2304,7 +2316,32 @@ int translate_single_module(
     if (!gty) { set_err(err_buf, err_cap, "spec constant missing type"); return 2; }
     std::string tname = is_bool ? "bool" : msl_type_name(types, c.type_id);
     uint8_t mdt = mtl_data_type(types, c.type_id);
-    std::string sfx = is_bool ? "_b" : (tname == "float" ? "_f" : tname == "half" ? "_Dh" : tname == "int" ? "_i" : "_j");
+    std::string sfx;
+    if (is_bool) {
+      sfx = "_b";
+    } else if (tname == "float") {
+      sfx = "_f";
+    } else if (tname == "half") {
+      sfx = "_Dh";
+    } else if (tname == "int") {
+      sfx = "_i";
+    } else if (tname == "uint") {
+      sfx = "_j";
+    } else if (tname == "short") {
+      sfx = "_s";
+    } else if (tname == "ushort") {
+      sfx = "_t";
+    } else if (tname == "char") {
+      sfx = "_c";
+    } else if (tname == "uchar") {
+      sfx = "_h";
+    } else if (tname == "long") {
+      sfx = "_l";
+    } else if (tname == "ulong") {
+      sfx = "_m";
+    } else {
+      sfx = "_j";
+    }
     std::string sym = "_Z" + std::to_string(cname.size()) + cname + ".MTL_FC_INIT_" + std::to_string(c.spec_id) + sfx;
     uint32_t align = is_bool ? 1 : std::max(1u, type_byte_size(types, c.type_id));
     auto *gv = m.addGlobal(sym, gty, 2, m.constUndef(gty), align, airbc::Link_Internal, 1, true);

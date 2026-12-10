@@ -51,6 +51,8 @@ pub enum SplitError {
     /// a container this port does not read: see the module docs of the crate for the list
     Unsupported(String),
     Io(String),
+    /// stopped by a pause or cancel request
+    Cancelled,
 }
 
 impl fmt::Display for SplitError {
@@ -58,6 +60,7 @@ impl fmt::Display for SplitError {
         match self {
             SplitError::Input(s) | SplitError::Red(s) | SplitError::Io(s) => f.write_str(s),
             SplitError::Unsupported(s) => write!(f, "unsupported container: {s}"),
+            SplitError::Cancelled => f.write_str("shader split cancelled"),
         }
     }
 }

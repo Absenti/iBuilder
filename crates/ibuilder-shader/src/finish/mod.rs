@@ -991,10 +991,14 @@ fn finish_inner(
         BTreeSet::new()
     };
     let mut fin = finalize(ctx, key, refl, outputs, ps_locs, cut);
-    if matches!(stage.as_str(), "vs" | "ps" | "cs") {
+    if keeps_final_spv(stage.as_str()) {
         fin.final_spv = Some(spv_buf.into_owned());
     }
     Ok(fin)
+}
+
+fn keeps_final_spv(stage: &str) -> bool {
+    matches!(stage, "vs" | "ps" | "cs" | "ds")
 }
 
 /// `partner_reads(key)`: {location: component mask} the pixel shaders paired with a mesh shader read (`dmsh_meshstage.to_stage`'s reads), from their SPH input maps; None without pairs.
@@ -1132,5 +1136,18 @@ mod mem_tests {
         assert_eq!(first, "FIRST-MODULE");
         assert_eq!(second, "SECOND-MODULE");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keeps_final_spv_includes_domain_stage() {
+        for stage in ["vs", "ps", "cs", "ds"] {
+            assert!(keeps_final_spv(stage), "expected {stage} to keep final_spv");
+        }
+        for stage in ["gs", "hs", "ms", "ts"] {
+            assert!(
+                !keeps_final_spv(stage),
+                "expected {stage} not to keep final_spv"
+            );
+        }
     }
 }

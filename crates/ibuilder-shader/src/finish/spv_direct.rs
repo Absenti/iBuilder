@@ -1679,8 +1679,8 @@ pub fn try_direct_air_plan(
                 .with("discard", i64::from(has_discard))
                 .with("sample_mask", i64::from(has_sample_mask_out))
                 .with("primitive_id", i64::from(has_primitive_id_in))
-                // nxnative 5a4e444f; this path never declares [[early_fragment_tests]]
-                .with("early_z", 0)
+                // Reflect OpExecutionMode EarlyFragmentTests so raster.early_z matches early_fragment_tests
+                .with("early_z", i64::from(spv_early_fragment_tests))
                 .with("writes_depth", i64::from(has_depth_out))
                 .with(
                     "colors",
@@ -2208,5 +2208,44 @@ struct spvDescriptorSetBuffer0 {\n\
         // 1-index OpAccessChain on fp_c3 bails
         let spv_ptr = minimal_ps_spv(Some(OP_PTR_ACCESS_CHAIN), false);
         assert!(try_direct_air_plan(&ctx, key, &job, &[], &spv_ptr, res, &[], true).is_none());
+    }
+
+    #[test]
+    fn ps_early_fragment_tests_sets_raster_early_z() {
+        let key = "0123456789abcdef";
+        let ctx = test_ctx(key);
+        let job = serde_json::json!({ "stage": "ps" });
+        let res = br#"{"cbufs":[],"notes":[]}"#;
+
+        let build_ps = |early_z: bool| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend(insn(OP_ENTRY_POINT, &[4, 1, 0x6E69_616D, 0]));
+            if early_z {
+                b.extend(insn(OP_EXECUTION_MODE, &[1, 9])); // EarlyFragmentTests = 9
+            }
+            b.extend(op_name_words(8, "m_0"));
+            b.extend(insn(OP_DECORATE, &[8, DEC_LOCATION, 0]));
+            b.extend(insn(OP_TYPE_VOID, &[2]));
+            b.extend(insn(OP_TYPE_FLOAT, &[4, 32]));
+            b.extend(insn(OP_TYPE_VECTOR, &[5, 4, 4]));
+            b.extend(insn(OP_TYPE_POINTER, &[6, SC_OUTPUT, 5]));
+            b.extend(insn(33, &[3, 2]));
+            b.extend(insn(OP_VARIABLE, &[6, 8, SC_OUTPUT]));
+            b.extend(insn(OP_FUNCTION, &[2, 1, 0, 3]));
+            b.extend(insn(248, &[9]));
+            b.extend(insn(253, &[]));
+            b.extend(insn(OP_FUNCTION_END, &[]));
+            spv_bytes(10, &b)
+        };
+
+        let plan_off = try_direct_air_plan(&ctx, key, &job, &[], &build_ps(false), res, &[], true)
+            .expect("PS without EarlyFragmentTests should plan");
+        assert_eq!(plan_off.refl["raster"]["early_z"], 0);
+        assert!(!plan_off.flags.early_fragment_tests);
+
+        let plan_on = try_direct_air_plan(&ctx, key, &job, &[], &build_ps(true), res, &[], true)
+            .expect("PS with EarlyFragmentTests should plan");
+        assert_eq!(plan_on.refl["raster"]["early_z"], 1);
+        assert!(plan_on.flags.early_fragment_tests);
     }
 }
