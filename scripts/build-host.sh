@@ -197,6 +197,13 @@ for KIND in "${KINDS[@]}"; do
   rc=$?
   DYL="$HOST_WORK/out-$PLAT/host-prebuilt-loadable-$PLAT.dylib"
   [ $rc -eq 0 ] && [ -f "$DYL" ] || { tail -30 "$HOST_WORK/logs/prebuild-$PLAT.log" >&2; die "prebuild_loadable.sh $KIND failed (rc=$rc), log $HOST_WORK/logs/prebuild-$PLAT.log"; }
+  # the recipe turns every symbol the link misses into a generated 'return 0' stand-in: the runtime SPIR-V -> MSL path (vk_spirv_*, SPIRV-Cross, the C++ runtime) must never be one,
+  # or a missing libspirv-cross archive silently turns the Vulkan fallback off (C-1.26)
+  STUBS="$HOST_WORK/out-$PLAT/embed/gfx_stubs-$PLAT.c"
+  if [ -f "$STUBS" ] && grep -E '^long (vk_spirv_|_ZN11spirv_cross|_ZNSt|_ZNKSt|__cxa_|_Znwm|_ZdlPv)' "$STUBS" > "$HOST_WORK/logs/forbidden-stubs-$PLAT.txt"; then
+    head -5 "$HOST_WORK/logs/forbidden-stubs-$PLAT.txt" >&2
+    die "$KIND: the recipe made stand-ins for SPIR-V/C++ symbols ($(wc -l < "$HOST_WORK/logs/forbidden-stubs-$PLAT.txt" | tr -d ' ')): libspirv-cross-$PLAT.a missing or not linked"
+  fi
   ELAPSED=$((SECONDS - K0))
   say "   built $DYL in ${ELAPSED}s ($(stat -f %z "$DYL") bytes); $(grep -m1 'host objects:' "$HOST_WORK/logs/prebuild-$PLAT.log" | sed 's/^-- //'), compiled: $(grep -m1 'compiled OK' "$HOST_WORK/out-$PLAT/host-build-$PLAT.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g')"
 
