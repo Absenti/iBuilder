@@ -446,28 +446,11 @@ pub fn validate_dir(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(ibuilder_pipeline::seedlist::SEED_TSV);
-        let bytes = ibuilder_pipeline::seedlist::read_list(&pso)
-            .ok_or_else(|| format!("{pso_name} could not be read or inflated"))?;
-        let t = String::from_utf8(bytes).map_err(|_| format!("{pso_name} is not UTF-8 text"))?;
-        let (mut keyed, mut unread, mut other) = (0usize, 0usize, 0usize);
-        for line in t.lines() {
-            let mut c = line.split('\t');
-            match c.next().unwrap_or("") {
-                "R" | "M" => {
-                    keyed += 1;
-                    let hex = c.next_back().unwrap_or("");
-                    if !PSO_KEY_HEX_LENGTHS.contains(&hex.len()) {
-                        unread += 1;
-                    }
-                }
-                "S" | "C" | "G" | "" => {}
-                k if k.starts_with('#') => {}
-                _ => other += 1,
-            }
-        }
-        if unread > 0 || other > 0 {
+        let st = crate::refresh::table_stats(&pso, pso_name)?;
+        if st.unread > 0 || st.other > 0 {
             notes.push(format!(
-                "{pso_name}: {unread} of {keyed} pipeline rows have a key layout this host does not read, {other} rows of an unknown kind: the host skips them (prewarm only)"
+                "{pso_name}: {} of {} pipeline rows have a key layout this host does not read, {} rows of an unknown kind: the host skips them (prewarm only)",
+                st.unread, st.keyed, st.other
             ));
         }
     }
@@ -622,8 +605,9 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 /// Every file a provenance lists is there, with its size and blob SHA-1.
 fn cache_intact(dir: &Path, p: &Provenance) -> std::result::Result<(), String> {
     for f in &p.files {
-        let b = fs::read(dir.join(&f.name)).map_err(|e| format!("{}: {e}", f.name))?;
-        if b.len() as u64 != f.size || git_blob_sha1(&b) != f.blob {
+        let (sz, blob) =
+            git_blob_sha1_file(&dir.join(&f.name)).map_err(|e| format!("{}: {e}", f.name))?;
+        if sz != f.size || blob != f.blob {
             return Err(format!("{} does not match its record", f.name));
         }
     }
@@ -892,11 +876,11 @@ pub fn lookup(
             200 => {}
             s => return Err(http_miss(&url, s, &scratch)),
         }
-        let b = fs::read(&scratch).map_err(|e| Miss::Failed(format!("{url}: {e}")))?;
-        if b.len() as u64 != f.size || git_blob_sha1(&b) != f.blob {
+        let (sz, blob) =
+            git_blob_sha1_file(&scratch).map_err(|e| Miss::Failed(format!("{url}: {e}")))?;
+        if sz != f.size || blob != f.blob {
             return Err(Miss::Failed(format!(
-                "{url}: {} bytes arrived that are not the listed file ({} bytes, blob {})",
-                b.len(),
+                "{url}: {sz} bytes arrived that are not the listed file ({} bytes, blob {})",
                 f.size,
                 &f.blob[..12]
             )));
