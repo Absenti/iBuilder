@@ -52,7 +52,9 @@ pub use chain::{
     ModPlan, apply_module, is_module_name, mark_applied, plan, record_build_ids, remove_patched,
 };
 pub use error::{ModsError, Result};
-pub use nso::{Patched, apply_writes, build_nso, nso_build_id, nso_image, patch_nso};
+pub use nso::{
+    Patched, apply_writes, build_nso, grow_into_gaps, nso_build_id, nso_image, patch_nso,
+};
 pub use patch::{Patch, bid_matches, exefs_patches, parse_ips, parse_pchtxt, stem_bid};
 pub use store::{ModState, enabled_mods, exefs_signature, list_mods, read_state};
 

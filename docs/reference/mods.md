@@ -32,6 +32,17 @@ cargo test --release -p ibuilder-mods -p ibuilder-pipeline -p ibuilder-cli
 feature `diff`, binary `mods_diff`, needs a Python reference environment) compares randomized scenarios, every log
 line and the final file tree against the Python; it is a development tool, not part of `cargo test`.
 
+## Deviation from the Python: padding between segments
+
+`mods.py` counts a write that lands in the zero padding between two segments as outside and does not make it. iBuilder now makes it
+(`nso::grow_into_gaps`, run by `patch_nso` before the writes): when any enabled patch of a module writes into the padding that follows a
+segment, that segment is zero-padded up to the start of the next one (text up to rodata, rodata up to data; a gap over 64 KiB is left alone;
+bss, the header and the space past the last segment stay outside). A Switch maps whole pages, so Atmosphere makes these writes too, and a
+code "cave" after the end of text is where a native mod keeps its stubs (Snail's Character Select patch for Ocarina of Time fills the 0xE30
+bytes after text and writes strings after rodata). The grown text segment lies inside `Module::text_end()`, so the rewriter translates the
+cave like the rest of the code. A patch that writes nowhere in the padding builds the same NSO as before. The differential harness
+(`tools/diff`) compares against the Python, so scenarios with writes into a gap differ on purpose.
+
 ## Known limits
 
 * Only synthetic mods were tested; no real game's mod set.

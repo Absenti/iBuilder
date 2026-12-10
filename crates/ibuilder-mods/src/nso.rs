@@ -105,8 +105,37 @@ pub fn nso_image(data: &[u8]) -> Result<(Vec<u8>, Vec<Segment>)> {
     Ok((data[..NSO_HEADER].to_vec(), segs))
 }
 
+/// The largest padding between two segments that [`grow_into_gaps`] fills (a segment ends at its own size, the next one starts on a page: 4 KiB on a Switch,
+/// 16 KiB for an Apple host; anything wider is not alignment padding).
+const GAP_MAX: u64 = 0x1_0000;
+
+/// Deviation from `mods.py`, on purpose: a write that lands in the zero padding which follows a segment (the "cave" between the end of text and the start of
+/// rodata, or between rodata and data) is made, as Atmosphere makes it (a Switch maps whole pages, so the padding is part of the loaded image). The segment is
+/// zero-padded up to the start of the next one, so the written bytes are in the NSO that `build_nso` writes and, for text, inside `Module::text_end()`, which
+/// the rewriter translates (iBuilder never executes code that is outside that range). A segment whose padding no write touches is left as it is, byte for
+/// byte, so every patch that stays inside the segments builds the NSO it always did. The decision is made over all the writes together: the result does not
+/// depend on the order of the patches. A gap wider than [`GAP_MAX`] is not alignment padding and is left alone; bss, the header and the space past the last
+/// segment stay outside.
+pub fn grow_into_gaps(segs: &mut [(u32, Vec<u8>)], writes: &[(i128, Vec<u8>)]) {
+    for i in 0..segs.len().saturating_sub(1) {
+        let end = segs[i].0 as i128 + segs[i].1.len() as i128;
+        let next = segs[i + 1].0 as i128;
+        if end >= next || (next - end) as u64 > GAP_MAX {
+            continue;
+        }
+        let touched = writes
+            .iter()
+            .any(|(off, data)| !data.is_empty() && *off < next && *off + data.len() as i128 > end);
+        if touched {
+            let want = (next - segs[i].0 as i128) as usize;
+            segs[i].1.resize(want, 0);
+        }
+    }
+}
+
 /// `apply_writes`: write `[(module offset, bytes)]` into the segments. Returns `(segments, applied, outside)`: a write that lies in the header (offset < 0),
-/// in bss or in a gap between segments is counted in `outside` and not made, as the part of a write that leaves a segment is.
+/// in bss or in a gap between segments is counted in `outside` and not made, as the part of a write that leaves a segment is. ([`grow_into_gaps`] runs first in
+/// `patch_nso`, so a write into the padding that follows a segment is inside its segment by then.)
 pub fn apply_writes(
     segs: Vec<(u32, Vec<u8>)>,
     writes: &[(i128, Vec<u8>)],
@@ -192,6 +221,9 @@ pub fn patch_nso<'a>(data: &[u8], patches: &'a [Patch]) -> Result<Option<Patched
         return Ok(None);
     }
     let (header, mut segs) = nso_image(data)?;
+    let all_writes: Vec<(i128, Vec<u8>)> =
+        mine.iter().flat_map(|p| p.writes.iter().cloned()).collect();
+    grow_into_gaps(&mut segs, &all_writes);
     let mut notes = Vec::new();
     for p in &mine {
         let (s, _n, outside) = apply_writes(segs, &p.writes);

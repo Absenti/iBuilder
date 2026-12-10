@@ -978,3 +978,119 @@ fn the_patched_copy_replaces_the_old_one_and_a_module_name_cannot_leave_its_fold
     );
     assert!(is_module_name("main") && is_module_name("subsdk0") && !is_module_name("a/b"));
 }
+
+/// An NSO whose segments end before the next one starts (text 0..0xF00, rodata 0x1000..0x1E00, data 0x2000..0x2100): the padding after text is 0x100 bytes
+/// (the "cave"), the padding after rodata 0x200. Same build id as `make_nso(&bid(), false)`.
+fn make_gapped_nso() -> Vec<u8> {
+    let (header, _) = nso_image(&make_nso(&bid(), false)).unwrap();
+    let segs = vec![
+        (0u32, vec![0xAAu8; 0xF00]),
+        (0x1000u32, vec![0xBBu8; 0xE00]),
+        (0x2000u32, vec![0xCCu8; 0x100]),
+    ];
+    build_nso(&header, &segs).unwrap()
+}
+
+/// Deviation from `mods.py` (see `grow_into_gaps`): a write into the padding that follows a segment is made and the segment grows to the next one's start.
+#[test]
+fn writes_into_the_padding_after_a_segment_are_made_and_the_segment_grows() {
+    let b = bid();
+    let nso = make_gapped_nso();
+    let stub = [0x1fu8, 0x20, 0x03, 0xd5]; // nop, as a word of the cave
+    let patch = |writes: Vec<(i128, Vec<u8>)>| {
+        vec![Patch::new("m", "c.ips", "cave", &hexu(&b), true, writes)]
+    };
+    // text cave at 0xF00 and a rodata gap write at 0x1E10: both are made, neither is counted outside
+    let p = patch(vec![w(0xF00, &stub), w(0x1E10, b"strings")]);
+    let r = patch_nso(&nso, &p).unwrap().unwrap();
+    assert!(r.notes.is_empty(), "{:?}", r.notes.len());
+    let (_, segs) = nso_image(&r.data).unwrap();
+    assert_eq!(segs[0].0, 0);
+    assert_eq!(segs[0].1.len(), 0x1000, "text grows to the start of rodata");
+    assert_eq!(&segs[0].1[0xF00..0xF04], &stub);
+    assert!(
+        segs[0].1[0xF04..].iter().all(|&x| x == 0),
+        "the rest of the cave is zero"
+    );
+    assert!(
+        segs[0].1[..0xF00].iter().all(|&x| x == 0xAA),
+        "the code is as it was"
+    );
+    assert_eq!(segs[1].1.len(), 0x1000, "rodata grows to the start of data");
+    assert_eq!(&segs[1].1[0xE10..0xE17], b"strings");
+    assert_eq!(
+        segs[2].1.len(),
+        0x100,
+        "data has no padding written: unchanged"
+    );
+
+    // a write that starts in the code and ends in the cave is whole
+    let p = patch(vec![w(0xEFE, b"abcd")]);
+    let r = patch_nso(&nso, &p).unwrap().unwrap();
+    assert!(r.notes.is_empty());
+    let (_, segs) = nso_image(&r.data).unwrap();
+    assert_eq!(&segs[0].1[0xEFE..0xF02], b"abcd");
+
+    // no write in the padding: every segment keeps its size and the NSO is what it was without the change
+    let p = patch(vec![w(0x10, b"zz")]);
+    let r = patch_nso(&nso, &p).unwrap().unwrap();
+    let (_, segs) = nso_image(&r.data).unwrap();
+    assert_eq!(
+        (segs[0].1.len(), segs[1].1.len(), segs[2].1.len()),
+        (0xF00, 0xE00, 0x100)
+    );
+    assert_eq!(&segs[0].1[0x10..0x12], b"zz");
+
+    // the header, bss and the space after the last segment stay outside, and a mix counts only what it must
+    let p = patch(vec![
+        w(-4, b"abcd"),
+        w(0x2100, b"yy"),
+        w(0x5000, b"xx"),
+        w(0xF10, b"ok"),
+    ]);
+    let r = patch_nso(&nso, &p).unwrap().unwrap();
+    assert_eq!(r.notes[0].1, 3);
+    let (_, segs) = nso_image(&r.data).unwrap();
+    assert_eq!(segs[0].1.len(), 0x1000);
+    assert_eq!(
+        segs[2].1.len(),
+        0x100,
+        "the padding after the last segment is not grown into"
+    );
+
+    // order of the patches does not matter: the same NSO from [a, b] and [b, a]
+    let a = Patch::new("m", "a.ips", "a", &hexu(&b), true, vec![w(0xF20, b"A")]);
+    let c = Patch::new(
+        "m",
+        "c.ips",
+        "c",
+        &hexu(&b),
+        true,
+        vec![w(0x10, b"C"), w(0x1E20, b"R")],
+    );
+    let x = patch_nso(&nso, &[a, c]).unwrap().unwrap().data;
+    let a = Patch::new("m", "a.ips", "a", &hexu(&b), true, vec![w(0xF20, b"A")]);
+    let c = Patch::new(
+        "m",
+        "c.ips",
+        "c",
+        &hexu(&b),
+        true,
+        vec![w(0x10, b"C"), w(0x1E20, b"R")],
+    );
+    let y = patch_nso(&nso, &[c, a]).unwrap().unwrap().data;
+    assert_eq!(x, y);
+}
+
+/// A gap wider than the alignment padding of a loader is not grown into (a segment table with a hole is not a padded image).
+#[test]
+fn a_wide_gap_is_not_grown_into() {
+    let mut segs = vec![(0u32, vec![1u8; 0x100]), (0x20_0000u32, vec![2u8; 0x100])];
+    grow_into_gaps(&mut segs, &[(0x200, b"x".to_vec())]);
+    assert_eq!(segs[0].1.len(), 0x100);
+    let mut segs = vec![(0u32, vec![1u8; 0x100]), (0x1000u32, vec![2u8; 0x100])];
+    grow_into_gaps(&mut segs, &[(0x200, Vec::new())]); // an empty write touches nothing
+    assert_eq!(segs[0].1.len(), 0x100);
+    grow_into_gaps(&mut segs, &[(0x200, b"x".to_vec())]);
+    assert_eq!(segs[0].1.len(), 0x1000);
+}
