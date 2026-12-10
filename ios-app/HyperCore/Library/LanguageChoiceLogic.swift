@@ -121,6 +121,73 @@ enum GameHDRLogic {
     static func screenSupportsHDR(potentialHeadroom: Double) -> Bool { potentialHeadroom > 1.0 }
 }
 
+/// One row of the game's launcher.json: the engine catalogue's switch as this game and this platform offer it (launcher.rs keeps only the rows whose
+/// condition holds: `vi-res`, `fixups:KEY`, `platform:ios`). A settings row built on one is shown only when the game lists its switch.
+struct LauncherRow: Equatable {
+    let env: String
+    let kind: String
+    /// `choice`: the values listed; `toggle`: on then off
+    let values: [String]
+    let min: Double?
+    let max: Double?
+    let defaultValue: String?
+}
+
+enum LauncherRowLogic {
+    /// The rows of a launcher.json, by switch; none before the first build (no file) or for an unreadable one.
+    static func rows(launcherJSON data: Data?) -> [String: LauncherRow] {
+        guard let data,
+              let doc = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let settings = doc["settings"] as? [[String: Any]] else { return [:] }
+        var out: [String: LauncherRow] = [:]
+        for r in settings {
+            guard let env = r["env"] as? String, let kind = r["kind"] as? String else { continue }
+            var values: [String] = []
+            switch kind {
+            case "choice":
+                values = (r["options"] as? [[Any]] ?? []).compactMap { $0.first as? String }
+            case "toggle":
+                if let on = r["on"] as? String, let off = r["off"] as? String { values = [on, off] }
+            default:
+                break
+            }
+            out[env] = LauncherRow(env: env, kind: kind, values: values,
+                                   min: (r["min"] as? NSNumber)?.doubleValue, max: (r["max"] as? NSNumber)?.doubleValue,
+                                   defaultValue: r["default"] as? String)
+        }
+        return out
+    }
+
+    /// The candidates the row takes: a choice's listed values, a toggle's on / off, a range's numbers within its bounds; none without the row.
+    static func usable(_ candidates: [String], row: LauncherRow?) -> [String] {
+        guard let row else { return [] }
+        switch row.kind {
+        case "choice", "toggle":
+            return candidates.filter { row.values.contains($0) }
+        case "range":
+            guard let lo = row.min, let hi = row.max else { return [] }
+            return candidates.filter { Double($0).map { $0 >= lo && $0 <= hi } ?? false }
+        default:
+            return []
+        }
+    }
+
+    /// The console mode the game starts in: the player's `mode` row, else (`auto`) the game's own (launcher.json's DM_OPMODE default, `1` docked).
+    static func docked(mode: String?, rows: [String: LauncherRow]) -> Bool {
+        switch mode {
+        case "docked": return true
+        case "handheld": return false
+        default: return rows["DM_OPMODE"]?.defaultValue == "1"
+        }
+    }
+
+    /// The frame-rate cap the game starts with: the player's `fps` row, else (`auto`) the game's own (DM_FPS_TARGET's default; no row: unknown).
+    static func fpsTarget(fps: String?, rows: [String: LauncherRow]) -> String? {
+        if let fps, fps != "auto" { return fps }
+        return rows["DM_FPS_TARGET"]?.defaultValue
+    }
+}
+
 enum AppLanguageLogic {
     /// The languages the app ships (`Localization/<code>.lproj`), in the picker's order.
     static let codes = ["fr", "en", "es", "zh-Hans"]

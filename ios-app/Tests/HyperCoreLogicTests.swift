@@ -2448,6 +2448,33 @@ func testLanguageChoice() {
     check(!H.screenSupportsHDR(potentialHeadroom: 1.0) && H.screenSupportsHDR(potentialHeadroom: 8.0), "an LCD screen (headroom 1): no HDR row")
     check(!G.valid("") && !G.valid("a\tb") && !G.valid("a\nb") && G.valid("zh-Hans") && G.valid("es-419"), "switch values: no tab, no line break")
 
+    typealias LR = LauncherRowLogic
+    let engineRows = #"""
+    {"settings":[
+      {"env":"DM_RUMBLE","kind":"toggle","on":"1","off":"0","default":"1"},
+      {"env":"DM_RUMBLE_GAIN","kind":"range","min":0,"max":16,"step":0.5,"default":"1.0"},
+      {"env":"DM_RUMBLE_MIN","kind":"range","min":0.0,"max":0.9,"step":0.05,"default":"0"},
+      {"env":"DM_SCREEN_ASPECT","kind":"choice","options":[["auto","Match screen"],["portrait-full","Portrait full screen"],["1.43","Duo"],["0","16:9"]],"default":"auto"},
+      {"env":"DM_OPMODE","kind":"choice","options":[["1","Docked"],["0","Handheld"]],"default":"1"},
+      {"env":"DM_FPS_TARGET","kind":"choice","options":[["30","30 fps"],["60","60 fps"]],"default":"30"}
+    ]}
+    """#.data(using: .utf8)
+    let lr = LR.rows(launcherJSON: engineRows)
+    check(LR.rows(launcherJSON: nil).isEmpty && LR.rows(launcherJSON: Data("x".utf8)).isEmpty, "before the build (or an unreadable file): no engine rows")
+    checkEqual(LR.usable(["1", "0", "yes"], row: lr["DM_RUMBLE"]), ["1", "0"], "a toggle: its on / off words")
+    checkEqual(LR.usable(["0.5", "3.0", "20", "x"], row: lr["DM_RUMBLE_GAIN"]), ["0.5", "3.0"], "a range: numbers within its bounds")
+    checkEqual(LR.usable(["0.35", "0.95"], row: lr["DM_RUMBLE_MIN"]), ["0.35"], "the rumble cutoff stops at 0.9")
+    checkEqual(LR.usable(["auto", "portrait-full", "1.6", "0"], row: lr["DM_SCREEN_ASPECT"]), ["auto", "portrait-full", "0"], "a choice: the values the game lists (no Mac shape)")
+    checkEqual(LR.usable(["720", "1080"], row: lr["DM_DISPLAY_RES"]), [], "a switch the game does not offer: no row")
+    check(LR.docked(mode: "auto", rows: lr) && LR.docked(mode: "docked", rows: [:]) && !LR.docked(mode: "handheld", rows: lr), "docked: the player's mode, else the game's")
+    check(!LR.docked(mode: nil, rows: [:]), "no mode and no launcher row: handheld")
+    checkEqual(LR.fpsTarget(fps: "auto", rows: lr), "30", "fps auto: the game's own cap")
+    checkEqual(LR.fpsTarget(fps: "60", rows: lr), "60", "the player's cap")
+    check(LR.fpsTarget(fps: nil, rows: [:]) == nil, "no cap known")
+    for (k, vals) in [("DM_RUMBLE_GAIN", ["0.5", "1.0", "1.5", "2.0", "3.0"]), ("DM_RUMBLE_MIN", ["0", "0.2", "0.35", "0.45", "0.6"])] {
+        checkEqual(LR.usable(vals, row: lr[k]), vals, "every value the sheet offers for \(k) is within the engine's range")
+    }
+
     typealias A = AppLanguageLogic
     check(A.choice(nil) == nil && A.choice("de") == nil, "Système, and an unshipped code, are no choice")
     checkEqual(A.choice("es"), "es", "a shipped language")

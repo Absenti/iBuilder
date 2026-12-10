@@ -114,6 +114,8 @@ pub fn game_setting(key: &str, value: &str) -> Option<(&'static str, String)> {
         // the touch controls of the iPhone front end (DmGamepad.m reads both when the game starts): the game sheet's « Commandes » screen writes them
         ("touch_size", s @ ("small" | "medium" | "large")) => hit("DM_TOUCH_SIZE", s),
         ("touch_stick", s @ ("corner" | "higher" | "inward")) => hit("DM_TOUCH_STICK", s),
+        // the touch layout in portrait (DmGamepad.m parse_pad_layout_mode, read at the start; a layout picked in the in-game menu wins): `auto` sets nothing, the landscape one is used
+        ("pad_layout_portrait", s @ ("2d" | "3d" | "tap")) => hit("DM_PAD_LAYOUT_PORTRAIT", s),
         // shaders missing from the library, translated while the game runs (paches/0008): the settings sheet and the in-game menu both write DM_LIVE_SHADERS
         ("DM_LIVE_SHADERS", m @ ("pause" | "skip" | "off")) => hit("DM_LIVE_SHADERS", m),
         _ => None,
@@ -353,6 +355,7 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
         "res_trickle" => &["DM_NVN_RES_TRICKLE_MB"],
         "touch_size" => &["DM_TOUCH_SIZE"],
         "touch_stick" => &["DM_TOUCH_STICK"],
+        "pad_layout_portrait" => &["DM_PAD_LAYOUT_PORTRAIT"],
         _ => &[],
     }
 }
@@ -361,7 +364,7 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
 /// Add a row here with every new arm of those two functions.
 // table rows are kept one per line as written
 #[rustfmt::skip]
-pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 47] = [
+pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 48] = [
     ("mode", &["handheld", "docked"]),
     ("fps", &["30", "40", "60"]),
     ("picture", &["fill", "fit"]),
@@ -409,6 +412,7 @@ pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 47] = [
     ("res_trickle", &["0", "1", "2", "4"]),
     ("touch_size", &["small", "medium", "large"]),
     ("touch_stick", &["corner", "higher", "inward"]),
+    ("pad_layout_portrait", &["2d", "3d", "tap"]),
 ];
 
 /// The names of [`gameapp_rows`] that are read by the app itself and not by the engine (`DM_METALFX` is expanded into engine switches, `DM_EXTERNAL_DISPLAY` is GameAppExternal's)
@@ -1126,10 +1130,21 @@ fn launcher_choices(ctx: &Ctx, tid: &str) -> BTreeMap<String, BTreeSet<String>> 
         .into_iter()
         .flatten()
     {
-        let (Some(env), Some(opts)) = (
-            r.get("env").and_then(|e| e.as_str()),
-            r.get("options").and_then(|o| o.as_array()),
-        ) else {
+        let Some(env) = r.get("env").and_then(|e| e.as_str()) else {
+            continue;
+        };
+        // a toggle takes its two words (`on` / `off`), nothing else
+        if r.get("kind").and_then(|k| k.as_str()) == Some("toggle") {
+            let words: BTreeSet<String> = ["on", "off"]
+                .iter()
+                .filter_map(|k| r.get(*k).and_then(|v| v.as_str()).map(str::to_string))
+                .collect();
+            if words.len() == 2 {
+                out.insert(env.to_string(), words);
+            }
+            continue;
+        }
+        let Some(opts) = r.get("options").and_then(|o| o.as_array()) else {
             continue;
         };
         if r.get("kind").and_then(|k| k.as_str()) != Some("choice") || opts.is_empty() {
@@ -1140,6 +1155,36 @@ fn launcher_choices(ctx: &Ctx, tid: &str) -> BTreeMap<String, BTreeSet<String>> 
             .filter_map(|o| o.get(0).unwrap_or(o).as_str().map(str::to_string))
             .collect();
         out.insert(env.to_string(), values);
+    }
+    out
+}
+
+/// The bounds of each `range` row of the game's launcher.json, by switch: a value that is not a number within them (a hand-edited or imported
+/// settings.tsv) does not reach the engine, which keeps its default.
+fn launcher_ranges(ctx: &Ctx, tid: &str) -> BTreeMap<String, (f64, f64)> {
+    let mut out = BTreeMap::new();
+    let Ok(text) = read_text(&launcher_json_path(ctx, tid)) else {
+        return out;
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+        return out;
+    };
+    for r in doc
+        .get("settings")
+        .and_then(|s| s.as_array())
+        .into_iter()
+        .flatten()
+    {
+        if r.get("kind").and_then(|k| k.as_str()) != Some("range") {
+            continue;
+        }
+        if let (Some(env), Some(lo), Some(hi)) = (
+            r.get("env").and_then(|e| e.as_str()),
+            r.get("min").and_then(|v| v.as_f64()),
+            r.get("max").and_then(|v| v.as_f64()),
+        ) {
+            out.insert(env.to_string(), (lo, hi));
+        }
     }
     out
 }
@@ -1259,6 +1304,7 @@ pub fn apply_game_settings(ctx: &Ctx) -> BTreeMap<String, String> {
     };
     let offered = launcher_envs(ctx, &tid);
     let choices = launcher_choices(ctx, &tid);
+    let ranges = launcher_ranges(ctx, &tid);
     let mut extra_pairs: Vec<(&'static str, &'static str)> = Vec::new();
     for line in text.lines() {
         if line.trim().is_empty() || line.starts_with('#') {
@@ -1277,6 +1323,11 @@ pub fn apply_game_settings(ctx: &Ctx) -> BTreeMap<String, String> {
             && choices
                 .get(&key.to_uppercase())
                 .is_none_or(|listed| listed.contains(value))
+            && ranges.get(&key.to_uppercase()).is_none_or(|(lo, hi)| {
+                value
+                    .parse::<f64>()
+                    .is_ok_and(|x| x.is_finite() && x >= *lo && x <= *hi)
+            })
         {
             hit = Some((key.to_uppercase(), value.to_string())); // a row of the game's own launcher.json, by its switch's name
         }
@@ -1717,6 +1768,18 @@ mod generic_settings_tests {
         assert_eq!(game_setting("touch_stick", "huge"), None);
         assert_eq!(setting_owned_envs("touch_size"), &["DM_TOUCH_SIZE"]);
         assert_eq!(setting_owned_envs("touch_stick"), &["DM_TOUCH_STICK"]);
+        // the portrait layout (DmGamepad.m parse_pad_layout_mode's words); `auto` leaves the landscape one
+        for s in ["2d", "3d", "tap"] {
+            assert_eq!(
+                game_setting("pad_layout_portrait", s),
+                Some(("DM_PAD_LAYOUT_PORTRAIT", s.into()))
+            );
+        }
+        assert_eq!(game_setting("pad_layout_portrait", "auto"), None);
+        assert_eq!(
+            setting_owned_envs("pad_layout_portrait"),
+            &["DM_PAD_LAYOUT_PORTRAIT"]
+        );
     }
 
     #[test]

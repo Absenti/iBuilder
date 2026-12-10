@@ -1290,6 +1290,45 @@ fn a_launcher_row_the_player_set_reaches_the_boot_as_its_switch() {
 }
 
 #[test]
+fn a_launcher_toggle_or_range_takes_only_its_values() {
+    // the game sheet's « Commandes » rows (DM_RUMBLE, DM_RUMBLE_GAIN...): a toggle passes its on / off word, a range a number within its bounds; anything
+    // else (a hand-edited or imported settings.tsv) stays out and the engine keeps its default
+    let (fx, _doc, out) = launcher_fixture();
+    let tid = "0100B8E016F76000";
+    fs::write(
+        &out,
+        r#"{"settings":[
+            {"env":"DM_RUMBLE","kind":"toggle","on":"1","off":"0","default":"1"},
+            {"env":"DM_RUMBLE_GAIN","kind":"range","min":0.0,"max":16.0,"step":0.5,"default":"1.0"},
+            {"env":"DM_RUMBLE_MIN","kind":"range","min":0.0,"max":0.9,"step":0.05,"default":"0"}
+        ]}"#,
+    )
+    .unwrap();
+    write(
+        fx.p(&format!("games/{tid}/settings.tsv")),
+        "DM_RUMBLE\t0\nDM_RUMBLE_GAIN\t2.0\nDM_RUMBLE_MIN\t0.35\npad_layout_portrait\t3d\n",
+    );
+    let got = apply_game_settings(&fx.ctx);
+    assert_eq!(got.get("DM_RUMBLE").map(String::as_str), Some("0"));
+    assert_eq!(got.get("DM_RUMBLE_GAIN").map(String::as_str), Some("2.0"));
+    assert_eq!(got.get("DM_RUMBLE_MIN").map(String::as_str), Some("0.35"));
+    // the portrait touch layout is the app's own row, offered by every game
+    assert_eq!(
+        got.get("DM_PAD_LAYOUT_PORTRAIT").map(String::as_str),
+        Some("3d")
+    );
+    for k in got.keys() {
+        fx.env.remove(k);
+    }
+    write(
+        fx.p(&format!("games/{tid}/settings.tsv")),
+        "DM_RUMBLE\tyes\nDM_RUMBLE_GAIN\t40\nDM_RUMBLE_MIN\tlots\npad_layout_portrait\tauto\n",
+    );
+    let got = apply_game_settings(&fx.ctx);
+    assert!(got.is_empty(), "{got:?}");
+}
+
+#[test]
 fn the_games_graphics_api() {
     // py: "the game gfx API: vulkan without nvnBootstrapLoader, nvn when unreadable"
     let fx = Fx::new();

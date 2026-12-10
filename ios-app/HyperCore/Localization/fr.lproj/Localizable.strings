@@ -426,6 +426,18 @@
 /* Settings/ObsidianStorageView.swift */
 "0 octet utilisé" = "0 octet utilisé";
 
+/* Library/GameSettingsCard.swift */
+"0,2" = "0,2";
+
+/* Library/GameSettingsCard.swift */
+"0,35" = "0,35";
+
+/* Library/GameSettingsCard.swift */
+"0,45" = "0,45";
+
+/* Library/GameSettingsCard.swift */
+"0,6" = "0,6";
+
 /* Library/SessionHistoryChart.swift */
 "0m" = "0m";
 
@@ -549,6 +561,9 @@
 /* Library/ShaderPrepViews.swift */
 "1 tâche en Mode doux" = "1 tâche en Mode doux";
 
+/* Library/GameSettingsCard.swift */
+"1,43:1" = "1,43:1";
+
 /* Library/ShaderPrepViews.swift */
 "1,8 Go" = "1,8 Go";
 
@@ -556,10 +571,19 @@
 "10 dernières minutes, un zip" = "10 dernières minutes, un zip";
 
 /* Library/GameSettingsCard.swift */
+"1080p" = "1080p";
+
+/* Library/GameSettingsCard.swift */
+"1440p" = "1440p";
+
+/* Library/GameSettingsCard.swift */
 "16 ms" = "16 ms";
 
 /* Library/GameSettingsCard.swift */
 "16:10" = "16:10";
+
+/* Library/GameSettingsCard.swift */
+"16:9" = "16:9";
 
 /* Build/PlayerView.swift */
 "16:9 : conserve toute l'image du jeu" = "16:9 : conserve toute l'image du jeu";
@@ -572,6 +596,9 @@
 
 /* Library/GameSettingsCard.swift */
 "21:9" = "21:9";
+
+/* Library/GameSettingsCard.swift */
+"2D" = "2D";
 
 /* Library/GameSettingsCard.swift */
 "2× Perf." = "2× Perf.";
@@ -595,6 +622,9 @@
 "33 ms" = "33 ms";
 
 /* Library/GameSettingsCard.swift */
+"3D" = "3D";
+
+/* Library/GameSettingsCard.swift */
 "3D rendue à %lld %% de la taille du jeu, pour les jeux qui acceptent une taille de rendu." = "3D rendue à %lld %% de la taille du jeu, pour les jeux qui acceptent une taille de rendu.";
 
 /* Build/PlayerView.swift */
@@ -610,6 +640,9 @@
 "400 Mo" = "400 Mo";
 
 /* Library/GameSettingsCard.swift */
+"4K" = "4K";
+
+/* Library/GameSettingsCard.swift */
 "50 ms" = "50 ms";
 
 /* Library/GameSettingsCard.swift */
@@ -620,6 +653,9 @@
 
 /* Library/ShaderPrepViews.swift */
 "700 Mo" = "700 Mo";
+
+/* Library/GameSettingsCard.swift */
+"720p" = "720p";
 
 /* Library/GameSettingsCard.swift */
 "768 Mo" = "768 Mo";
@@ -948,6 +984,9 @@
 /* Settings/AccessibilityCard.swift */
 "Appui maintenu → interrupteur (manette physique)" = "Appui maintenu → interrupteur (manette physique)";
 
+/* Library/GameSettingsCard.swift */
+"Appuyer pour rejoindre" = "Appuyer pour rejoindre";
+
 /* System/CrashDoctor.swift */
 "Archive compressée en flux continu" = "Archive compressée en flux continu";
 
@@ -1001,6 +1040,9 @@
 
 /* System/FlagDoctor.swift */
 "Attends que le jeu ait fini de se préparer." = "Attends que le jeu ait fini de se préparer.";
+
+/* Library/GameSettingsCard.swift */
+"Atténué" = "Atténué";
 
 /* Settings/SettingsHome.swift */
 "Au lieu d'environ 42 000 petits fichiers : les scans d'iOS sont plus rapides. S'applique au prochain build." = "Au lieu d'environ 42 000 petits fichiers : les scans d'iOS sont plus rapides. S'applique au prochain build.";
@@ -1179,6 +1221,9 @@
 /* Settings/SettingsHome.swift */
 "Avec cette signature (FlareStore), iOS refuse d'ouvrir un dossier sur place. Dépose les jeux dans Fichiers › iBuilderNX › games, ou utilise le NAS SFTP." = "Avec cette signature (FlareStore), iOS refuse d'ouvrir un dossier sur place. Dépose les jeux dans Fichiers › iBuilderNX › games, ou utilise le NAS SFTP.";
 
+/* Library/GameSettingsCard.swift */
+"Avec plusieurs manettes : une manette devient un joueur quand tu appuies sur un de ses boutons. « Non » : chaque manette reçoit un numéro de joueur dès sa connexion." = "Avec plusieurs manettes : une manette devient un joueur quand tu appuies sur un de ses boutons. « Non » : chaque manette reçoit un numéro de joueur dès sa connexion.";
+
 /* Library/GameSheet.swift */
 "BP −50 %" = "BP −50 %";
 
@@ -1220,6 +1265,9 @@
 
 /* Settings/AccessibilityCard.swift */
 "Bouton %@ en mode interrupteur" = "Bouton %@ en mode interrupteur";
+
+/* Library/GameSettingsCard.swift */
+"Bouton menu en jeu" = "Bouton menu en jeu";
 
 /* Library/GameSettingsCard.swift */
 "Bridage thermique 30 FPS" = "Bridage thermique 30 FPS";
@@ -1309,10 +1357,16 @@
 "Cache temporaire" = "Cache temporaire";
 
 /* Library/GameSettingsCard.swift */
+"Caché" = "Caché";
+
+/* Library/GameSettingsCard.swift */
 "Cadence & Latence" = "Cadence & Latence";
 
 /* Settings/SettingsHome.swift */
 "Cadence de build" = "Cadence de build";
+
+/* Library/GameSettingsCard.swift */
+"Cadence variable" = "Cadence variable";
 
 /* Settings/SettingsHome.swift */
 "Cadence équilibrée, cache conservé et gouverneur thermique activés ; options expérimentales coupées." = "Cadence équilibrée, cache conservé et gouverneur thermique activés ; options expérimentales coupées.";
@@ -2029,6 +2083,9 @@
 "Disposition tactile" = "Disposition tactile";
 
 /* Library/GameSettingsCard.swift */
+"Disposition tactile en portrait" = "Disposition tactile en portrait";
+
+/* Library/GameSettingsCard.swift */
 "Distance d'affichage (Unreal)" = "Distance d'affichage (Unreal)";
 
 /* Library/GameSettingsCard.swift */
@@ -2580,6 +2637,9 @@
 /* Library/DLCSheet.swift */
 "Fonctionnement des DLC" = "Fonctionnement des DLC";
 
+/* Library/GameSettingsCard.swift */
+"Force des vibrations" = "Force des vibrations";
+
 /* Library/GameSheet.swift */
 "Forcé .metal" = "Forcé .metal";
 
@@ -2588,6 +2648,9 @@
 
 /* Library/ModsSheet.swift */
 "Formats & application des mods" = "Formats & application des mods";
+
+/* Library/GameSettingsCard.swift */
+"Forme de l'image" = "Forme de l'image";
 
 /* Library/GameSettingsCard.swift */
 "Forte" = "Forte";
@@ -2705,6 +2768,9 @@
 
 /* Settings/SettingsView.swift */
 "Identité" = "Identité";
+
+/* Library/GameSettingsCard.swift */
+"Ignore les vibrations plus faibles que ce niveau, utile si une manette bourdonne sans arrêt (Mario Kart 8 Deluxe : 0,45). Sans effet sur le téléphone." = "Ignore les vibrations plus faibles que ce niveau, utile si une manette bourdonne sans arrêt (Mario Kart 8 Deluxe : 0,45). Sans effet sur le téléphone.";
 
 /* Build/PlayerView.swift */
 "Ignorer" = "Ignorer";
@@ -3000,6 +3066,9 @@
 /* Library/GameSettingsCard.swift */
 "La langue de la console que le jeu voit au lancement : menus, textes et, dans la plupart des jeux, voix et sous-titres. Certains jeux ont en plus leurs propres options de voix ou de sous-titres dans leur menu." = "La langue de la console que le jeu voit au lancement : menus, textes et, dans la plupart des jeux, voix et sous-titres. Certains jeux ont en plus leurs propres options de voix ou de sous-titres dans leur menu.";
 
+/* Library/GameSettingsCard.swift */
+"La manette à l'écran quand l'%@ est tenu en portrait. « Auto » : la même qu'en paysage. Un choix fait dans le menu en jeu l'emporte." = "La manette à l'écran quand l'%@ est tenu en portrait. « Auto » : la même qu'en paysage. Un choix fait dans le menu en jeu l'emporte.";
+
 /* System/DecisionJournalLogic.swift */
 "La partie précédente avait été interrompue : rien ne repart tout seul, pour éviter une boucle." = "La partie précédente avait été interrompue : rien ne repart tout seul, pour éviter une boucle.";
 
@@ -3014,6 +3083,9 @@
 
 /* Library/FlagDoctorCard.swift */
 "La recherche est terminée." = "La recherche est terminée.";
+
+/* Library/GameSettingsCard.swift */
+"La résolution de télé que le jeu croit avoir en mode Dock. Plus haut : plus de pixels, plus lent et plus chaud." = "La résolution de télé que le jeu croit avoir en mode Dock. Plus haut : plus de pixels, plus lent et plus chaud.";
 
 /* Library/SaveTimeline.swift */
 "La sauvegarde actuelle devient ce profil. Elle n'est pas modifiée." = "La sauvegarde actuelle devient ce profil. Elle n'est pas modifiée.";
@@ -3074,6 +3146,9 @@
 
 /* Engine/MemoryFitLogic.swift */
 "Le bloc d'adresses de %@ sera pris dès le lancement et peut être réduit (%@ libres d'un seul tenant maintenant)." = "Le bloc d'adresses de %@ sera pris dès le lancement et peut être réduit (%@ libres d'un seul tenant maintenant).";
+
+/* Library/GameSettingsCard.swift */
+"Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran)." = "Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran).";
 
 /* Build/BuildView.swift */
 "Le build continue si tu quittes l'app (progression sur l'écran verrouillé)." = "Le build continue si tu quittes l'app (progression sur l'écran verrouillé).";
@@ -3147,8 +3222,14 @@
 /* System/CrashDoctor.swift */
 "Le jeu a voulu charger un module dynamique (.nro) que le build n'a pas préparé. Reconstruis le jeu ; si cela revient, partage les logs." = "Le jeu a voulu charger un module dynamique (.nro) que le build n'a pas préparé. Reconstruis le jeu ; si cela revient, partage les logs.";
 
+/* Library/GameSettingsCard.swift */
+"Le jeu avance selon le temps pris par chaque image : une scène lourde tourne entre 30 et 60 images/s au lieu de ralentir." = "Le jeu avance selon le temps pris par chaque image : une scène lourde tourne entre 30 et 60 images/s au lieu de ralentir.";
+
 /* Engine/ChainRunner.swift */
 "Le jeu construit est introuvable : relance un build." = "Le jeu construit est introuvable : relance un build.";
+
+/* Library/GameSettingsCard.swift */
+"Le jeu dessine une image à la forme de l'écran au lieu du 16:9. Plus haute : plus de pixels, un peu plus de GPU et de chaleur. « Portrait plein » étend l'image en portrait jusqu'en haut de l'écran." = "Le jeu dessine une image à la forme de l'écran au lieu du 16:9. Plus haute : plus de pixels, un peu plus de GPU et de chaleur. « Portrait plein » étend l'image en portrait jusqu'en haut de l'écran.";
 
 /* System/DecisionJournalLogic.swift */
 "Le jeu déjà construit a été démarré." = "Le jeu déjà construit a été démarré.";
@@ -3336,6 +3417,9 @@
 /* Library/DLCSheet.swift */
 "Les DLC attachés sont lus au prochain build : chacun devient une image que le jeu voit comme son contenu additionnel. Un fichier d'un autre jeu est automatiquement refusé." = "Les DLC attachés sont lus au prochain build : chacun devient une image que le jeu voit comme son contenu additionnel. Un fichier d'un autre jeu est automatiquement refusé.";
 
+/* Library/GameSettingsCard.swift */
+"Les autres réglages de commandes apparaissent une fois le jeu construit : seuls ceux que le jeu et cet appareil gèrent sont proposés." = "Les autres réglages de commandes apparaissent une fois le jeu construit : seuls ceux que le jeu et cet appareil gèrent sont proposés.";
+
 /* Library/ControlsSheet.swift */
 "Les boutons choisis dans le menu en jeu pour une manette précise sont retirés. Les choix de cet écran restent." = "Les boutons choisis dans le menu en jeu pour une manette précise sont retirés. Les choix de cet écran restent.";
 
@@ -3377,6 +3461,9 @@
 
 /* Settings/SettingsHome.swift */
 "Les shaders qui manquent se traduisent pendant la partie. S'applique au prochain build." = "Les shaders qui manquent se traduisent pendant la partie. S'applique au prochain build.";
+
+/* Library/GameSettingsCard.swift */
+"Les vibrations que le jeu envoie, sur une manette connectée ou sur le téléphone. « Vibrations (Haptics) » ne règle que le téléphone." = "Les vibrations que le jeu envoie, sur une manette connectée ou sur le téléphone. « Vibrations (Haptics) » ne règle que le téléphone.";
 
 /* Settings/SettingsHome.swift */
 "Libre" = "Libre";
@@ -4176,6 +4263,9 @@
 /* Build/PlayerView.swift */
 "Portable : moins de chauffe et meilleure autonomie" = "Portable : moins de chauffe et meilleure autonomie";
 
+/* Library/GameSettingsCard.swift */
+"Portrait plein" = "Portrait plein";
+
 /* Library/ShaderPrepViews.swift */
 "Portée de la préparation" = "Portée de la préparation";
 
@@ -4632,6 +4722,9 @@
 /* Build/PlayerView.swift */
 "Retour haptique déclenché par le jeu" = "Retour haptique déclenché par le jeu";
 
+/* Library/GameSettingsCard.swift */
+"Retour tactile" = "Retour tactile";
+
 /* Build/PlayerView.swift */
 "Retour tactile boutons" = "Retour tactile boutons";
 
@@ -4830,6 +4923,9 @@
 /* Settings/SettingsHome.swift */
 "Réseau local" = "Réseau local";
 
+/* Library/GameSettingsCard.swift */
+"Résolution TV" = "Résolution TV";
+
 /* Build/BuildToolsView.swift */
 "Résultat du test" = "Résultat du test";
 
@@ -4937,6 +5033,9 @@
 
 /* Library/ModsSheet.swift */
 "Ses fichiers sont retirés de cet %@. L'archive ou le dossier d'où il vient n'est pas touché." = "Ses fichiers sont retirés de cet %@. L'archive ou le dossier d'où il vient n'est pas touché.";
+
+/* Library/GameSettingsCard.swift */
+"Seuil des vibrations" = "Seuil des vibrations";
 
 /* Engine/Sources.swift */
 "Seuls les %lld premiers sous-dossiers (par nom) ont été lus : choisis un dossier plus étroit." = "Seuls les %lld premiers sous-dossiers (par nom) ont été lus : choisis un dossier plus étroit.";
@@ -5481,6 +5580,9 @@
 /* App/SiriShortcuts.swift */
 "Un lecteur exporté ne prépare pas de shaders : fais-le dans iBuilderNX." = "Un lecteur exporté ne prépare pas de shaders : fais-le dans iBuilderNX.";
 
+/* Library/GameSettingsCard.swift */
+"Un léger tap quand tu appuies sur un bouton à l'écran." = "Un léger tap quand tu appuies sur un bouton à l'écran.";
+
 /* Settings/EnginePublishers.swift */
 "Un moteur est du code natif : une fois installé, il s'exécute dans cette app, avec ses droits (tes jeux, tes fichiers, le réseau). Lui faire confiance autorise cet éditeur à fournir du code natif à cette app, pour ce moteur et pour tous les suivants signés par la même clé, sans te reposer la question. Tu peux le retirer de la liste à tout moment (Réglages › Avancé › Moteur)." = "Un moteur est du code natif : une fois installé, il s'exécute dans cette app, avec ses droits (tes jeux, tes fichiers, le réseau). Lui faire confiance autorise cet éditeur à fournir du code natif à cette app, pour ce moteur et pour tous les suivants signés par la même clé, sans te reposer la question. Tu peux le retirer de la liste à tout moment (Réglages › Avancé › Moteur).";
 
@@ -5588,6 +5690,9 @@
 
 /* Build/PlayerView.swift */
 "Vibrations du jeu" = "Vibrations du jeu";
+
+/* Library/GameSettingsCard.swift */
+"Vibrations, retour tactile, bouton menu, manettes" = "Vibrations, retour tactile, bouton menu, manettes";
 
 /* Settings/ObsidianStorageView.swift */
 "Vider" = "Vider";
@@ -6624,6 +6729,9 @@
 /* Library/GameSettingsCard.swift */
 "Éco 8 Go" = "Éco 8 Go";
 
+/* Library/GameSettingsCard.swift */
+"Écran" = "Écran";
+
 /* Settings/SettingsView.swift */
 "Écran (pixels)" = "Écran (pixels)";
 
@@ -6683,6 +6791,15 @@
 
 /* Library/GameSettingsCard.swift */
 "Étend le ratio 16:9 natif vers un format plus large (expérimental, selon le jeu). Nécessite de reconstruire le jeu (étape 2)." = "Étend le ratio 16:9 natif vers un format plus large (expérimental, selon le jeu). Nécessite de reconstruire le jeu (étape 2).";
+
+/* Library/GameSettingsCard.swift */
+"×0,5" = "×0,5";
+
+/* Library/GameSettingsCard.swift */
+"×1 : la force voulue par le jeu." = "×1 : la force voulue par le jeu.";
+
+/* Library/GameSettingsCard.swift */
+"×1,5" = "×1,5";
 
 /* Build/BuildView.swift */
 "à continuer" = "à continuer";

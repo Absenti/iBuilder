@@ -66,6 +66,18 @@ enum GameSettingsFile {
         "touch_stick": ["auto", "corner", "higher", "inward"],
         // HDR output (DM_HDR, passed through as a switch the game's launcher.json offers): 0 off, 1 SDR shown as HDR (BT.2446), 2 the game's own HDR
         "DM_HDR": ["0", "1", "2"],
+        // engine switches passed through when the game's launcher.json offers them (apply_game_settings): the « Commandes » and display rows
+        "DM_RUMBLE": ["1", "0"],
+        "DM_RUMBLE_GAIN": ["0.5", "1.0", "1.5", "2.0", "3.0"],
+        "DM_RUMBLE_MIN": ["0", "0.2", "0.35", "0.45", "0.6"],
+        "DM_TOUCH_HAPTICS": ["1", "0"],
+        "DM_PAD_PRESS_TO_JOIN": ["1", "0"],
+        "DM_MENU_BUTTON": ["dim", "fade", "off"],
+        "DM_DISPLAY_RES": ["auto", "720", "1080", "1440", "2160"],
+        "DM_SCREEN_ASPECT": ["auto", "portrait-full", "1.43", "0"],
+        "DM_VARIABLE_STEP": ["1", "0"],
+        // the touch layout in portrait (DM_PAD_LAYOUT_PORTRAIT, read by DmGamepad.m at the start): `auto` follows the landscape one
+        "pad_layout_portrait": ["auto", "2d", "3d", "tap"],
     ]
 
     static func accepts(key: String, value: String) -> Bool { accepted[key]?.contains(value) ?? false }
@@ -212,10 +224,17 @@ enum GameSettingsFile {
     }
 
     /// Rows no profile covers nor clears (`replaceAll`).
-    static let keptAcrossProfiles = [GameLanguageLogic.key, GameHDRLogic.key, "touch_size", "touch_stick"]
+    static let keptAcrossProfiles = [GameLanguageLogic.key, GameHDRLogic.key, "touch_size", "touch_stick", "pad_layout_portrait",
+                                     "DM_RUMBLE", "DM_RUMBLE_GAIN", "DM_RUMBLE_MIN", "DM_TOUCH_HAPTICS", "DM_PAD_PRESS_TO_JOIN", "DM_MENU_BUTTON",
+                                     "DM_SCREEN_ASPECT"]
 
     private static func launcherJSON(_ id: String) -> Data? {
         try? Data(contentsOf: Engine.gameDir(id).appendingPathComponent("launcher.json"))
+    }
+
+    /// The rows of the game's launcher.json by switch (`LauncherRowLogic`): the engine settings this game offers on this device; none before the first build.
+    static func launcherRows(_ id: String) -> [String: LauncherRow] {
+        LauncherRowLogic.rows(launcherJSON: launcherJSON(id))
     }
 
     /// The game's `DM_LANG` row of its launcher.json (the languages it lists), or nil.
@@ -714,6 +733,7 @@ struct GameSettingsCard: View {
     let id: String
     @StateObject private var vm = GameSettingsViewModel()
     @State private var advancedOpen = false
+    @State private var controlsOpen = false
     @State private var experimentalOpen = false
     /// bumped when something wrote rows behind the segments' back (the advice, the diagnostic): they read their value again
     @Binding var refresh: Int
@@ -732,6 +752,50 @@ struct GameSettingsCard: View {
         guard usable.count >= 2 else { return AnyView(EmptyView()) }
         let onDone = after ?? { refresh += 1 }
         return AnyView(Segmented(label: label, caption: caption, options: usable, id: id, key: key, fallback: fallback, implied: implied, after: onDone))
+    }
+
+    /// A row on one of the engine's own switches: shown only when the game's launcher.json offers it on this device (the engine keeps the row for the
+    /// games that read it: `vi-res`, `fixups:…`, `platform:ios`), with only the values it lists. Before the first build there is no row. The setting
+    /// is in settings.tsv, so an exported game takes it along (its launcher.json too).
+    private func engineRow(_ label: LocalizedStringKey, caption: LocalizedStringKey? = nil, env: String, rows: [String: LauncherRow],
+                           fallback: String? = nil, _ options: [(String, LocalizedStringKey)]) -> AnyView {
+        let listed = Set(LauncherRowLogic.usable(options.map(\.0), row: rows[env]))
+        let usable = options.filter { listed.contains($0.0) }
+        return row(label, caption: caption, key: env, fallback: fallback ?? rows[env]?.defaultValue ?? usable.first?.0 ?? "", usable)
+    }
+
+    /// « Commandes » : the game's rumble, the touch controls' feedback and menu button, the controllers joining, the portrait layout.
+    private func controlsSection(_ lr: [String: LauncherRow]) -> some View {
+        // CoolBoost « Max Éco » turns the touch feedback off and raises the rumble cutoff unless a row says otherwise: the rows show that
+        let coolMax = GameSettingsFile.effective(id, "coolboost")?.value == "max"
+        let rumble = lr["DM_RUMBLE"]
+        let rumbleOn = rumble != nil && (GameSettingsFile.effective(id, "DM_RUMBLE")?.value ?? rumble?.defaultValue) != rumble?.values.last
+        let docked = LauncherRowLogic.docked(mode: GameSettingsFile.effective(id, "mode")?.value, rows: lr)
+        return VStack(alignment: .leading, spacing: 16) {
+            if lr.isEmpty {
+                Text("Les autres réglages de commandes apparaissent une fois le jeu construit : seuls ceux que le jeu et cet appareil gèrent sont proposés.")
+                    .font(Theme.body(11)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
+            }
+            engineRow("Vibrations du jeu", caption: "Les vibrations que le jeu envoie, sur une manette connectée ou sur le téléphone. « Vibrations (Haptics) » ne règle que le téléphone.",
+                      env: "DM_RUMBLE", rows: lr, [("1", "Activées"), ("0", "Coupées")])
+            if rumbleOn {
+                engineRow("Force des vibrations", caption: "×1 : la force voulue par le jeu.",
+                          env: "DM_RUMBLE_GAIN", rows: lr, [("0.5", "×0,5"), ("1.0", "×1"), ("1.5", "×1,5"), ("2.0", "×2"), ("3.0", "×3")])
+                engineRow("Seuil des vibrations", caption: "Ignore les vibrations plus faibles que ce niveau, utile si une manette bourdonne sans arrêt (Mario Kart 8 Deluxe : 0,45). Sans effet sur le téléphone.",
+                          env: "DM_RUMBLE_MIN", rows: lr, fallback: coolMax ? "0.35" : nil,
+                          [("0", "Aucun"), ("0.2", "0,2"), ("0.35", "0,35"), ("0.45", "0,45"), ("0.6", "0,6")])
+            }
+            engineRow("Retour tactile", caption: "Un léger tap quand tu appuies sur un bouton à l'écran.",
+                      env: "DM_TOUCH_HAPTICS", rows: lr, fallback: coolMax ? "0" : nil, [("1", "Activé"), ("0", "Coupé")])
+            engineRow("Appuyer pour rejoindre", caption: "Avec plusieurs manettes : une manette devient un joueur quand tu appuies sur un de ses boutons. « Non » : chaque manette reçoit un numéro de joueur dès sa connexion.",
+                      env: "DM_PAD_PRESS_TO_JOIN", rows: lr, [("0", "Non"), ("1", "Oui")])
+            engineRow("Bouton menu en jeu", caption: "Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran).",
+                      env: "DM_MENU_BUTTON", rows: lr, [("dim", "Atténué"), ("fade", "Auto"), ("off", "Caché")])
+            row("Disposition tactile en portrait", caption: "La manette à l'écran quand l'\(DeviceCompat.deviceWord) est tenu en portrait. « Auto » : la même qu'en paysage. Un choix fait dans le menu en jeu l'emporte.",
+                key: "pad_layout_portrait", fallback: "auto",
+                [("auto", "Auto"), ("2d", "2D"), ("3d", "3D")] + (docked ? [] : [("tap", "Tactile")]))
+        }
+        .padding(16)
     }
 
     /// « HDR »'s choices: « Du jeu » only for a game that renders HDR itself (its launcher.json lists `2`).
@@ -781,16 +845,27 @@ struct GameSettingsCard: View {
             if id.isEmpty {
                 Text("Ce fichier n'a pas d'identifiant de titre : ses réglages ne peuvent pas être enregistrés.").font(Theme.body(12)).foregroundStyle(Theme.warn)
             } else {
+                let lr = GameSettingsFile.launcherRows(id)
                 GroupCard {
                     VStack(alignment: .leading, spacing: 16) {
                         ProfilePicker(id: id, refresh: $refresh)
                         row("Images par seconde", caption: inGame(.fpsCap), key: "fps", fallback: "auto",
                             [("auto", "Du jeu"), ("30", "30")] + (GameSettingsFile.supports40(id) ? [("40", "40")] : []) + [("60", "60")])
+                        // DM_VARIABLE_STEP needs DM_FPS_TARGET=60 (the catalogue's `needs`): the row is there only at 60
+                        if LauncherRowLogic.fpsTarget(fps: GameSettingsFile.effective(id, "fps")?.value, rows: lr) == "60" {
+                            engineRow("Cadence variable", caption: "Le jeu avance selon le temps pris par chaque image : une scène lourde tourne entre 30 et 60 images/s au lieu de ralentir.",
+                                      env: "DM_VARIABLE_STEP", rows: lr, [("0", "Non"), ("1", "Oui")])
+                        }
                         row("Upscaling MetalFX", caption: upscalerCaption(), key: "upscaler", fallback: "off",
                             implied: { GameSettingsFile.metalFXImpliedByFramegen(id) }, after: modeChosen,
                             [("off", "Aucun"), ("metalfx_quality", "Qualité"), ("metalfx_balanced", "Équil."), ("metalfx_performance", "Perf."), ("metalfx_game", "Du jeu")]
                                 + (GameSettingsFile.supportsDynamicResolution(id) ? [("metalfx_auto", "Auto")] : []))
                         row("Mode de la console", caption: inGame(.consoleMode), key: "mode", fallback: "auto", [("auto", "Auto"), ("handheld", "Portable"), ("docked", "Dock")])
+                        // DM_DISPLAY_RES needs DM_OPMODE=1: the TV resolution counts only docked
+                        if LauncherRowLogic.docked(mode: GameSettingsFile.effective(id, "mode")?.value, rows: lr) {
+                            engineRow("Résolution TV", caption: "La résolution de télé que le jeu croit avoir en mode Dock. Plus haut : plus de pixels, plus lent et plus chaud.",
+                                      env: "DM_DISPLAY_RES", rows: lr, [("auto", "Auto"), ("720", "720p"), ("1080", "1080p"), ("1440", "1440p"), ("2160", "4K")])
+                        }
                         GameLanguagePicker(id: id)
                         if GameSettingsFile.screenSupportsHDR {
                             row("HDR", caption: "Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement.",
@@ -798,6 +873,9 @@ struct GameSettingsCard: View {
                                 hdrOptions)
                         }
                         row("Cadrage de l'image", caption: inGame(.pictureFit), key: "picture", fallback: "fit", [("fit", "Ajustée"), ("fill", "Remplie")])
+                        engineRow("Forme de l'image", caption: "Le jeu dessine une image à la forme de l'écran au lieu du 16:9. Plus haute : plus de pixels, un peu plus de GPU et de chaleur. « Portrait plein » étend l'image en portrait jusqu'en haut de l'écran.",
+                                  env: "DM_SCREEN_ASPECT", rows: lr,
+                                  [("auto", "Écran"), ("portrait-full", "Portrait plein"), ("1.43", "1,43:1"), ("0", "16:9")])
                         row("Afficher les images par seconde", key: "show_fps", fallback: "1", [("0", "Non"), ("1", "Oui")])
                         row("Vibrations (Haptics)", caption: inGame(.rumble),
                             key: "phone_haptics", fallback: "1",
@@ -807,6 +885,24 @@ struct GameSettingsCard: View {
                             [("0", "Non"), ("1", "Oui")])
                     }
                     .padding(16)
+                    Hairline()
+                    Button { withAnimation(.easeInOut(duration: 0.2)) { controlsOpen.toggle() } } label: {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Commandes").font(Theme.display(16, .medium)).foregroundStyle(Theme.text)
+                                Text("Vibrations, retour tactile, bouton menu, manettes").font(Theme.body(12)).foregroundStyle(Theme.muted)
+                            }
+                            Spacer(minLength: 8)
+                            Image(systemName: controlsOpen ? "chevron.up" : "chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.dim)
+                        }
+                        .padding(.horizontal, 16).padding(.vertical, 13).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("game-settings-controls")
+                    if controlsOpen {
+                        Hairline()
+                        controlsSection(lr)
+                    }
                     Hairline()
                     Button { withAnimation(.easeInOut(duration: 0.2)) { advancedOpen.toggle() } } label: {
                         HStack(spacing: 12) {
