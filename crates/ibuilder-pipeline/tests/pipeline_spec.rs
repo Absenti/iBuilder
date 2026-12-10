@@ -1313,11 +1313,8 @@ fn a_launcher_toggle_or_range_takes_only_its_values() {
     assert_eq!(got.get("DM_RUMBLE").map(String::as_str), Some("0"));
     assert_eq!(got.get("DM_RUMBLE_GAIN").map(String::as_str), Some("2.0"));
     assert_eq!(got.get("DM_RUMBLE_MIN").map(String::as_str), Some("0.35"));
-    // the portrait touch layout is the app's own row, offered by every game
-    assert_eq!(
-        got.get("DM_PAD_LAYOUT_PORTRAIT").map(String::as_str),
-        Some("3d")
-    );
+    // the old portrait layout row is gone with nxnative 12809b7 (one touch layout): a settings.tsv that still has it sends nothing
+    assert_eq!(got.get("DM_PAD_LAYOUT_PORTRAIT"), None);
     // nxnative 12809b7's « Buttons by letter » row, and the Switch 2 back buttons (the app's own row, DM_PAD_MAP)
     assert_eq!(got.get("DM_PAD_LETTERS").map(String::as_str), Some("1"));
     assert_eq!(

@@ -2275,8 +2275,6 @@
 "1440p" = "1440p";
 "4K" = "4K";
 "16:9" = "16:9";
-"2D" = "2D";
-"3D" = "3D";
 "×0,5" = "×0.5";
 "×1,5" = "×1.5";
 "Appuyer pour rejoindre" = "按键加入";
@@ -2286,7 +2284,6 @@
 "Portrait plein" = "竖屏全屏";
 "Bouton menu en jeu" = "游戏内菜单按钮";
 "Cadence variable" = "可变帧率";
-"Disposition tactile en portrait" = "竖屏触控布局";
 "Force des vibrations" = "振动强度";
 "Seuil des vibrations" = "振动阈值";
 "Forme de l'image" = "画面比例";
@@ -2297,7 +2294,6 @@
 "Un léger tap quand tu appuies sur un bouton à l'écran." = "按下屏幕按钮时的轻微震动。";
 "Avec plusieurs manettes : une manette devient un joueur quand tu appuies sur un de ses boutons. « Non » : chaque manette reçoit un numéro de joueur dès sa connexion." = "多个手柄时：按下手柄上的任一按钮后，该手柄才成为玩家。« 否 »：每个手柄连接后立即获得玩家编号。";
 "Ignore les vibrations plus faibles que ce niveau, utile si une manette bourdonne sans arrêt (Mario Kart 8 Deluxe : 0,45). Sans effet sur le téléphone." = "忽略低于此强度的振动，适用于手柄持续嗡嗡作响的情况（Mario Kart 8 Deluxe：0.45）。对手机无效。";
-"La manette à l'écran quand l'%@ est tenu en portrait. « Auto » : la même qu'en paysage. Un choix fait dans le menu en jeu l'emporte." = "%@ 竖持时的屏幕手柄。« 自动 »：与横屏相同。在游戏内菜单中的选择优先。";
 "La résolution de télé que le jeu croit avoir en mode Dock. Plus haut : plus de pixels, plus lent et plus chaud." = "游戏在底座模式下认为的电视分辨率。越高：像素越多，越慢、越热。";
 "Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran)." = "游戏中的 ⚙︎ 按钮：半透明、触摸屏幕前不可见，或隐藏（此时无法再从屏幕打开游戏内菜单）。";
 "Le jeu avance selon le temps pris par chaque image : une scène lourde tourne entre 30 et 60 images/s au lieu de ralentir." = "游戏按每帧实际耗时推进：繁重场景在 30 到 60 fps 之间运行，而不是变慢。";

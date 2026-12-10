@@ -2275,8 +2275,6 @@
 "1440p" = "1440p";
 "4K" = "4K";
 "16:9" = "16:9";
-"2D" = "2D";
-"3D" = "3D";
 "×0,5" = "×0.5";
 "×1,5" = "×1.5";
 "Appuyer pour rejoindre" = "Press to join";
@@ -2286,7 +2284,6 @@
 "Portrait plein" = "Full portrait";
 "Bouton menu en jeu" = "In-game menu button";
 "Cadence variable" = "Variable frame rate";
-"Disposition tactile en portrait" = "Touch layout in portrait";
 "Force des vibrations" = "Rumble strength";
 "Seuil des vibrations" = "Rumble cutoff";
 "Forme de l'image" = "Picture shape";
@@ -2297,7 +2294,6 @@
 "Un léger tap quand tu appuies sur un bouton à l'écran." = "A light tap when you press an on-screen button.";
 "Avec plusieurs manettes : une manette devient un joueur quand tu appuies sur un de ses boutons. « Non » : chaque manette reçoit un numéro de joueur dès sa connexion." = "With several controllers: a controller becomes a player when you press one of its buttons. « No »: each controller gets a player number as soon as it connects.";
 "Ignore les vibrations plus faibles que ce niveau, utile si une manette bourdonne sans arrêt (Mario Kart 8 Deluxe : 0,45). Sans effet sur le téléphone." = "Ignores rumble fainter than this level, useful when a controller keeps humming (Mario Kart 8 Deluxe: 0.45). No effect on the phone.";
-"La manette à l'écran quand l'%@ est tenu en portrait. « Auto » : la même qu'en paysage. Un choix fait dans le menu en jeu l'emporte." = "The on-screen controller when the %@ is held in portrait. « Auto »: the same as in landscape. A choice made in the in-game menu wins.";
 "La résolution de télé que le jeu croit avoir en mode Dock. Plus haut : plus de pixels, plus lent et plus chaud." = "The TV resolution the game believes it has when docked. Higher: more pixels, slower and warmer.";
 "Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran)." = "The ⚙︎ button during play: dimmed, invisible until you touch the screen, or hidden (the in-game menu can then no longer be opened on screen).";
 "Le jeu avance selon le temps pris par chaque image : une scène lourde tourne entre 30 et 60 images/s au lieu de ralentir." = "The game advances by the time each frame took: a heavy scene runs between 30 and 60 fps instead of slowing down.";

@@ -78,8 +78,6 @@ enum GameSettingsFile {
         "DM_DISPLAY_RES": ["auto", "720", "1080", "1440", "2160"],
         "DM_SCREEN_ASPECT": ["auto", "portrait-full", "1.43", "0"],
         "DM_VARIABLE_STEP": ["1", "0"],
-        // the touch layout in portrait (DM_PAD_LAYOUT_PORTRAIT, read by DmGamepad.m at the start): `auto` follows the landscape one
-        "pad_layout_portrait": ["auto", "2d", "3d", "tap"],
         // the Switch 2 controllers' back buttons GL/GR (DM_PAD_MAP source-only, nxnative 12809b7): what they press, `auto` nothing
         "pad_back": ["auto", "zlzr", "lr", "l3r3"],
     ]
@@ -228,7 +226,7 @@ enum GameSettingsFile {
     }
 
     /// Rows no profile covers nor clears (`replaceAll`).
-    static let keptAcrossProfiles = [GameLanguageLogic.key, GameHDRLogic.key, "touch_size", "touch_stick", "pad_layout_portrait",
+    static let keptAcrossProfiles = [GameLanguageLogic.key, GameHDRLogic.key, "touch_size", "touch_stick",
                                      "DM_RUMBLE", "DM_RUMBLE_GAIN", "DM_RUMBLE_MIN", "DM_TOUCH_HAPTICS", "DM_PAD_PRESS_TO_JOIN", "DM_MENU_BUTTON",
                                      "DM_SCREEN_ASPECT", "DM_PAD_LETTERS", "pad_back"]
 
@@ -768,13 +766,12 @@ struct GameSettingsCard: View {
         return row(label, caption: caption, key: env, fallback: fallback ?? rows[env]?.defaultValue ?? usable.first?.0 ?? "", usable)
     }
 
-    /// « Commandes » : the game's rumble, the touch controls' feedback and menu button, the controllers joining, the portrait layout.
+    /// « Commandes » : the game's rumble, the touch controls' feedback and menu button, the controllers joining, the letters and the Switch 2 back buttons.
     private func controlsSection(_ lr: [String: LauncherRow]) -> some View {
         // CoolBoost « Max Éco » turns the touch feedback off and raises the rumble cutoff unless a row says otherwise: the rows show that
         let coolMax = GameSettingsFile.effective(id, "coolboost")?.value == "max"
         let rumble = lr["DM_RUMBLE"]
         let rumbleOn = rumble != nil && (GameSettingsFile.effective(id, "DM_RUMBLE")?.value ?? rumble?.defaultValue) != rumble?.values.last
-        let docked = LauncherRowLogic.docked(mode: GameSettingsFile.effective(id, "mode")?.value, rows: lr)
         return VStack(alignment: .leading, spacing: 16) {
             if lr.isEmpty {
                 Text("Les autres réglages de commandes apparaissent une fois le jeu construit : seuls ceux que le jeu et cet appareil gèrent sont proposés.")
@@ -803,9 +800,6 @@ struct GameSettingsCard: View {
             }
             engineRow("Bouton menu en jeu", caption: "Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran).",
                       env: "DM_MENU_BUTTON", rows: lr, [("dim", "Atténué"), ("fade", "Auto"), ("off", "Caché")])
-            row("Disposition tactile en portrait", caption: "La manette à l'écran quand l'\(DeviceCompat.deviceWord) est tenu en portrait. « Auto » : la même qu'en paysage. Un choix fait dans le menu en jeu l'emporte.",
-                key: "pad_layout_portrait", fallback: "auto",
-                [("auto", "Auto"), ("2d", "2D"), ("3d", "3D")] + (docked ? [] : [("tap", "Tactile")]))
         }
         .padding(16)
     }

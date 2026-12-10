@@ -598,9 +598,6 @@
 "21:9" = "21:9";
 
 /* Library/GameSettingsCard.swift */
-"2D" = "2D";
-
-/* Library/GameSettingsCard.swift */
 "2× Perf." = "2× Perf.";
 
 /* Library/GameSettingsCard.swift */
@@ -620,9 +617,6 @@
 
 /* Library/GameSettingsCard.swift */
 "33 ms" = "33 ms";
-
-/* Library/GameSettingsCard.swift */
-"3D" = "3D";
 
 /* Library/GameSettingsCard.swift */
 "3D rendue à %lld %% de la taille du jeu, pour les jeux qui acceptent une taille de rendu." = "3D rendue à %lld %% de la taille du jeu, pour les jeux qui acceptent une taille de rendu.";
@@ -2089,9 +2083,6 @@
 "Disposition tactile" = "Disposition tactile";
 
 /* Library/GameSettingsCard.swift */
-"Disposition tactile en portrait" = "Disposition tactile en portrait";
-
-/* Library/GameSettingsCard.swift */
 "Distance d'affichage (Unreal)" = "Distance d'affichage (Unreal)";
 
 /* Library/GameSettingsCard.swift */
@@ -3077,9 +3068,6 @@
 
 /* Library/GameSettingsCard.swift */
 "La langue de la console que le jeu voit au lancement : menus, textes et, dans la plupart des jeux, voix et sous-titres. Certains jeux ont en plus leurs propres options de voix ou de sous-titres dans leur menu." = "La langue de la console que le jeu voit au lancement : menus, textes et, dans la plupart des jeux, voix et sous-titres. Certains jeux ont en plus leurs propres options de voix ou de sous-titres dans leur menu.";
-
-/* Library/GameSettingsCard.swift */
-"La manette à l'écran quand l'%@ est tenu en portrait. « Auto » : la même qu'en paysage. Un choix fait dans le menu en jeu l'emporte." = "La manette à l'écran quand l'%@ est tenu en portrait. « Auto » : la même qu'en paysage. Un choix fait dans le menu en jeu l'emporte.";
 
 /* System/DecisionJournalLogic.swift */
 "La partie précédente avait été interrompue : rien ne repart tout seul, pour éviter une boucle." = "La partie précédente avait été interrompue : rien ne repart tout seul, pour éviter une boucle.";

@@ -2275,8 +2275,6 @@
 "1440p" = "1440p";
 "4K" = "4K";
 "16:9" = "16:9";
-"2D" = "2D";
-"3D" = "3D";
 "×0,5" = "×0,5";
 "×1,5" = "×1,5";
 "Appuyer pour rejoindre" = "Pulsar para unirse";
@@ -2286,7 +2284,6 @@
 "Portrait plein" = "Vertical completo";
 "Bouton menu en jeu" = "Botón de menú en el juego";
 "Cadence variable" = "Frecuencia variable";
-"Disposition tactile en portrait" = "Disposición táctil en vertical";
 "Force des vibrations" = "Intensidad de la vibración";
 "Seuil des vibrations" = "Umbral de vibración";
 "Forme de l'image" = "Forma de la imagen";
@@ -2297,7 +2294,6 @@
 "Un léger tap quand tu appuies sur un bouton à l'écran." = "Un ligero toque al pulsar un botón en pantalla.";
 "Avec plusieurs manettes : une manette devient un joueur quand tu appuies sur un de ses boutons. « Non » : chaque manette reçoit un numéro de joueur dès sa connexion." = "Con varios mandos: un mando se convierte en jugador al pulsar uno de sus botones. « No »: cada mando recibe un número de jugador en cuanto se conecta.";
 "Ignore les vibrations plus faibles que ce niveau, utile si une manette bourdonne sans arrêt (Mario Kart 8 Deluxe : 0,45). Sans effet sur le téléphone." = "Ignora las vibraciones más débiles que este nivel, útil si un mando zumba sin parar (Mario Kart 8 Deluxe: 0,45). Sin efecto en el teléfono.";
-"La manette à l'écran quand l'%@ est tenu en portrait. « Auto » : la même qu'en paysage. Un choix fait dans le menu en jeu l'emporte." = "El mando en pantalla cuando el %@ está en vertical. « Auto »: el mismo que en horizontal. Una elección hecha en el menú del juego tiene prioridad.";
 "La résolution de télé que le jeu croit avoir en mode Dock. Plus haut : plus de pixels, plus lent et plus chaud." = "La resolución de TV que el juego cree tener en modo Dock. Más alta: más píxeles, más lento y más calor.";
 "Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran)." = "El botón ⚙︎ durante la partida: atenuado, invisible hasta que tocas la pantalla, u oculto (el menú del juego ya no se puede abrir en pantalla).";
 "Le jeu avance selon le temps pris par chaque image : une scène lourde tourne entre 30 et 60 images/s au lieu de ralentir." = "El juego avanza según el tiempo de cada fotograma: una escena pesada va entre 30 y 60 fps en lugar de ralentizarse.";

@@ -114,8 +114,7 @@ pub fn game_setting(key: &str, value: &str) -> Option<(&'static str, String)> {
         // the touch controls of the iPhone front end (DmGamepad.m reads both when the game starts): the game sheet's « Commandes » screen writes them
         ("touch_size", s @ ("small" | "medium" | "large")) => hit("DM_TOUCH_SIZE", s),
         ("touch_stick", s @ ("corner" | "higher" | "inward")) => hit("DM_TOUCH_STICK", s),
-        // the touch layout in portrait (DmGamepad.m parse_pad_layout_mode, read at the start; a layout picked in the in-game menu wins): `auto` sets nothing, the landscape one is used
-        ("pad_layout_portrait", s @ ("2d" | "3d" | "tap")) => hit("DM_PAD_LAYOUT_PORTRAIT", s),
+        // no `pad_layout_portrait` any more: nxnative 12809b7's DmGamepad.m has one touch layout (+ Tap, the in-game menu's) and reads no DM_PAD_LAYOUT_PORTRAIT
         // the Switch 2 controllers' GL / GR back buttons (nxnative 12809b7: DM_PAD_MAP's source-only names, unassigned by default; DmGamepad.m reads it at the start)
         ("pad_back", "zlzr") => hit("DM_PAD_MAP", "GL=ZL,GR=ZR"),
         ("pad_back", "lr") => hit("DM_PAD_MAP", "GL=L,GR=R"),
@@ -360,7 +359,6 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
         "res_trickle" => &["DM_NVN_RES_TRICKLE_MB"],
         "touch_size" => &["DM_TOUCH_SIZE"],
         "touch_stick" => &["DM_TOUCH_STICK"],
-        "pad_layout_portrait" => &["DM_PAD_LAYOUT_PORTRAIT"],
         "pad_back" => &["DM_PAD_MAP"],
         _ => &[],
     }
@@ -370,7 +368,7 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
 /// Add a row here with every new arm of those two functions.
 // table rows are kept one per line as written
 #[rustfmt::skip]
-pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 49] = [
+pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 48] = [
     ("mode", &["handheld", "docked"]),
     ("fps", &["30", "40", "60"]),
     ("picture", &["fill", "fit"]),
@@ -418,7 +416,6 @@ pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 49] = [
     ("res_trickle", &["0", "1", "2", "4"]),
     ("touch_size", &["small", "medium", "large"]),
     ("touch_stick", &["corner", "higher", "inward"]),
-    ("pad_layout_portrait", &["2d", "3d", "tap"]),
     ("pad_back", &["zlzr", "lr", "l3r3"]),
 ];
 
@@ -1775,18 +1772,9 @@ mod generic_settings_tests {
         assert_eq!(game_setting("touch_stick", "huge"), None);
         assert_eq!(setting_owned_envs("touch_size"), &["DM_TOUCH_SIZE"]);
         assert_eq!(setting_owned_envs("touch_stick"), &["DM_TOUCH_STICK"]);
-        // the portrait layout (DmGamepad.m parse_pad_layout_mode's words); `auto` leaves the landscape one
-        for s in ["2d", "3d", "tap"] {
-            assert_eq!(
-                game_setting("pad_layout_portrait", s),
-                Some(("DM_PAD_LAYOUT_PORTRAIT", s.into()))
-            );
-        }
-        assert_eq!(game_setting("pad_layout_portrait", "auto"), None);
-        assert_eq!(
-            setting_owned_envs("pad_layout_portrait"),
-            &["DM_PAD_LAYOUT_PORTRAIT"]
-        );
+        // the old portrait layout row sets nothing: the engine no longer reads DM_PAD_LAYOUT_PORTRAIT (a settings.tsv that has it stays harmless)
+        assert_eq!(game_setting("pad_layout_portrait", "3d"), None);
+        assert!(setting_owned_envs("pad_layout_portrait").is_empty());
     }
 
     #[test]

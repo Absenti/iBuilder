@@ -62,9 +62,9 @@ index b439b1c..dd94136 100644
      kbd_load_keymap_locked();
      pthread_mutex_unlock(&g_mu);
      pad_map_default(&g_padmap);
-+    for (int p = 0; p < DM_PLAYERS; p++) g_slotmap[p] = g_padmap;
      const char *pm = getenv("DM_PAD_MAP");
      if (pm && *pm) { int bad = pad_map_parse(&g_padmap, pm); LOG("front end: controller buttons from DM_PAD_MAP (%s)%s", pm, bad ? ", malformed entries left out" : ""); }
++    for (int p = 0; p < DM_PLAYERS; p++) g_slotmap[p] = g_padmap;   // after DM_PAD_MAP: a slot not loaded yet still has it
      const char *e = getenv("DM_PAD_MERGE"); g_merge = e && atoi(e);
 @@ -1469,7 +1485,7 @@ static BOOL pads_merged(GCController *gone) {
      BOOL any_gc = NO; int motion = 0;
