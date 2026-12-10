@@ -109,7 +109,14 @@ pub struct Profile {
 
 impl Profile {
     pub fn from_game(game: Game) -> Result<Profile, String> {
-        let groups = game.pairs("shader_groups")?;
+        // A game that draws through the host's GL / Vulkan layer has no NVN shader to group (Hades: its profile has `shader_note` and no `shader_groups`):
+        // no groups, every file falls in "other", the split finds 0 NVN shaders and the pipeline makes the layer library (ibuilder_pipeline::layers).
+        // Upstream's build skips the split for such a game; failing here instead stopped stage 3 before the layer path ("has no key shader_groups", 2026-12-10).
+        let groups = if game.get("shader_groups").is_some() {
+            game.pairs("shader_groups")?
+        } else {
+            Vec::new()
+        };
         let note = game.get("shader_note").ok_or_else(|| {
             format!(
                 "{} has no key shader_note",
@@ -138,5 +145,34 @@ impl Profile {
             }
         }
         "other"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_profile_without_shader_groups_has_no_groups() {
+        // Hades (Vulkan, no NVN shader): `shader_note` only; the split must not stop before the GL / Vulkan layer path
+        let g = Game::from_text(
+            PathBuf::from("/x/0100535012974000"),
+            "0100535012974000".into(),
+            "title_id\t0100535012974000\nshader_note\tHades has no NVN shaders\n",
+        );
+        let p = Profile::from_game(g).expect("no shader_groups is no group, not an error");
+        assert!(p.groups.is_empty());
+        assert_eq!(p.group("romfs/Content/x.vert"), "other");
+        assert_eq!(p.group("main"), "main");
+    }
+
+    #[test]
+    fn a_malformed_shader_groups_is_still_an_error() {
+        let g = Game::from_text(
+            PathBuf::from("/x/0100TESTTEST0000"),
+            "0100TESTTEST0000".into(),
+            "shader_groups\tnoequals\nshader_note\tx\n",
+        );
+        assert!(Profile::from_game(g).is_err());
     }
 }
