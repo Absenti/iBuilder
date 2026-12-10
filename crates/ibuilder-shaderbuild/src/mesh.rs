@@ -161,12 +161,13 @@ fn mesh_one(stored: &HashMap<String, Arc<Stored>>, vk: &str, gk: &str) -> One {
     };
     match compose(&vs, &gs, &reads) {
         // the final mesh code: the raw lookup's search and the sparse storage helpers inline again, as a mesh stage keeps them
-        // (`dmsh_rewrite.sparse_storage_inline(dmsh_rewrite.raw_noinline(msl, 'ms'), 'ms')`, nxnative 100a5f2)
+        // (`dmsh_rewrite.sparse_storage_inline(dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_noinline(msl, 'ms')), 'ms')`, nxnative 12809b7d)
         Ok(msl) => {
             let raw = ibuilder_shader::steps::raw_noinline(&msl, "ms");
+            let cached = ibuilder_shader::steps::raw_cache_by_value(&raw);
             One::Built(
                 format!("{vk}_{gk}_m3.metal"),
-                ibuilder_shader::steps::sparse_storage_inline(&raw, "ms")
+                ibuilder_shader::steps::sparse_storage_inline(&cached, "ms")
                     .into_owned()
                     .into_bytes(),
             )

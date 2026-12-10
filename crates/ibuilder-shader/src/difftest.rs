@@ -125,10 +125,12 @@ fn rewrites(msl: &str, args: &Value) -> Option<Outcome> {
         }
         step!(steps::precise(&cur));
         step!(bit0::bit0_mask(&cur));
+        step!(steps::const_subgroup_shuffle(&cur));
         step!(guards::select_guards(&cur)?);
         step!(ampere::mul_extended(&cur));
         step!(ampere::float_add_msl(&cur)?);
         step!(ampere::gather_offsets(&cur)?);
+        step!(steps::ldsm_barriers(&cur));
         step!(hmma::hmma_msl(&cur)?);
         step!(ampere::shared_store_msl(&cur)?);
         step!(pool::pool_arrays(&cur)?);
@@ -167,12 +169,10 @@ fn rewrites(msl: &str, args: &Value) -> Option<Outcome> {
         }
         if text.contains("dmsh_raw_find") {
             text = steps::raw_noinline(&text, mesh_kind.unwrap_or(stage)).into_owned();
+            text = steps::raw_cache_by_value(&text).into_owned();
         }
         if text.contains("dmsh_sparse_storage_") {
             text = steps::sparse_storage_inline(&text, mesh_kind.unwrap_or(stage)).into_owned();
-        }
-        if mesh_kind == Some("ms") {
-            text = steps::mesh_subgroup_noinline(&text).into_owned();
         }
         Ok((
             text,
@@ -251,7 +251,8 @@ fn tessmesh(step: &str, msl: &str, args: &Value) -> Option<Outcome> {
     match step {
         "tess_hull" => {
             let spv = std::fs::read(args["spv"].as_str()?).ok()?;
-            match tess::hull(msl, &spv) {
+            let mode = args.get("mode").and_then(tess::Mode::from_json);
+            match tess::hull(msl, &spv, mode.as_ref()) {
                 Ok((t, f)) => ok(
                     t,
                     json!({"facts": serde_json::from_str::<Value>(&f.to_j().dumps_compact()).ok()}),
@@ -272,7 +273,8 @@ fn tessmesh(step: &str, msl: &str, args: &Value) -> Option<Outcome> {
         }
         "tess_mode" => {
             let ctl = unhex(args["ctl"].as_str()?);
-            match tess::control_mode(&ctl) {
+            let stage = args.get("stage").and_then(|v| v.as_str()).unwrap_or("ds");
+            match tess::control_mode(&ctl, stage) {
                 Some(m) => ok(
                     "",
                     json!({"mode": m.to_json(), "bits": tess::mode_bits(&m).ok()}),

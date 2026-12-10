@@ -6,7 +6,7 @@
 //! Also [`lz4_frame`]: `lz4.frame.LZ4FrameDecompressor().decompress(data, max_length)` with its `eof` and `unused_data`, which the PPKG reader shares.
 
 use crate::bytes::*;
-use crate::ctl::{St, check, glslc_stage};
+use crate::ctl::{St, check, glslc_stage, nvn2_ctl};
 use crate::error::{Failure, Res};
 use crate::red;
 use crate::scan_types::Shader;
@@ -162,12 +162,18 @@ pub fn fxp_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
                     u32le(body, 8)? as usize,
                     u32le(body, 12)? as usize,
                 );
-                if co != 16 || cn < 0x760 || ko != co + cn || kn == 0 || ko + kn != body.len() {
+                if co != 16 || ko != co + cn || kn == 0 || ko + kn != body.len() {
                     red!("{wh}: inconsistent control and code ranges");
                 }
                 let (ctl, code) = (&body[co..ko], &body[ko..]);
-                field_ok(ctl, 0x20, 4, &wh)?;
-                if u32le(ctl, 0x20)? as usize != cn || glslc_stage(ctl, code)? != Some(stage) {
+                let nvn2 = nvn2_ctl(ctl);
+                if !nvn2 && cn < 0x760 {
+                    red!("{wh}: NVN1 control section is too short");
+                }
+                let length_at = if nvn2 { 0x30 } else { 0x20 };
+                field_ok(ctl, length_at, 4, &wh)?;
+                if u32le(ctl, length_at)? as usize != cn || glslc_stage(ctl, code)? != Some(stage)
+                {
                     red!("{wh}: control length or stage disagrees with the record");
                 }
                 if let Some(why) = check(stage, ctl, code)? {
@@ -204,12 +210,18 @@ pub fn bsa_shaders(src: &dyn Source, label: &str) -> Res<Vec<Shader>> {
     let index_data = src
         .read(index, (names_at + names_size - index) as usize)
         .map_err(io)?;
-    let names: Vec<&[u8]> = index_data[(names_at - index) as usize..]
-        .split(|&b| b == 0)
+    // The declared filename table can include zero padding after its last name.
+    let mut parts: Vec<&[u8]> = index_data[(names_at - index) as usize..]
+        .splitn(nfiles as usize + 1, |&b| b == 0)
         .collect();
-    if names.len() as u64 != nfiles + 1 || !names[names.len() - 1].is_empty() {
+    let padding = parts.pop();
+    if parts.len() as u64 != nfiles
+        || !parts.iter().all(|n| !n.is_empty())
+        || padding.is_none_or(|p| p.iter().any(|&b| b != 0))
+    {
         red!("{label}: invalid BSA filename table");
     }
+    let names = parts;
     let (dirs_rel, names_rel) = ((dirs_end - index) as i64, (names_at - index) as i64);
     let mut files = 0usize;
     let mut out = Vec::new();
@@ -624,5 +636,71 @@ mod tests {
             lz4_frame(b"abcdefgh", 100).unwrap_err(),
             "LZ4F_decompress failed with code: ERROR_frameType_unknown"
         );
+    }
+
+    #[test]
+    fn fxp_nvn2_and_bsa_padded_names() {
+        let fxp_rec = |header: usize, ctl: &[u8], code: &[u8]| -> Vec<u8> {
+            let mut body = Vec::new();
+            for w in [
+                16u32,
+                ctl.len() as u32,
+                16 + ctl.len() as u32,
+                code.len() as u32,
+            ] {
+                body.extend_from_slice(&w.to_le_bytes());
+            }
+            body.extend_from_slice(ctl);
+            body.extend_from_slice(code);
+            let mut r = vec![0u8; header];
+            put32(&mut r, 0, FXP_RECORD);
+            put32(&mut r, 4, body.len() as u32);
+            r.extend_from_slice(&body);
+            r
+        };
+        // Switch 2 NVN2 FXP records (control < 0x760, length at +0x30)
+        let (vs_ctl, vs_code) = nvn2(101, St::Vs, 0x100, 0x80);
+        let (ps_ctl, ps_code) = nvn2(102, St::Ps, 0x100, 0x80);
+        let (cs_ctl, cs_code) = nvn2(103, St::Cs, 0x100, 0x80);
+        let mut pack = Vec::new();
+        // VS + PS group
+        pack.extend_from_slice(&1u32.to_le_bytes());
+        pack.extend_from_slice(&1u32.to_le_bytes());
+        pack.extend_from_slice(&fxp_rec(0x28, &vs_ctl, &vs_code));
+        pack.extend_from_slice(&fxp_rec(0x50, &ps_ctl, &ps_code));
+        // CS group
+        pack.extend_from_slice(&1u32.to_le_bytes());
+        pack.extend_from_slice(&fxp_rec(0x30, &cs_ctl, &cs_code));
+
+        let got = fxp_shaders(&pack, "/nvn2.fxp").unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].st, St::Vs);
+        assert_eq!(got[1].st, St::Ps);
+        assert_eq!(got[2].st, St::Cs);
+
+        // BSA v105 with trailing zero padding in the filename table
+        let mut raw_bsa = bsa(&[("a.fxp", pack.clone(), false)], 0);
+        let names_size = u32::from_le_bytes(raw_bsa[28..32].try_into().unwrap()) as usize;
+        let ndirs = u32::from_le_bytes(raw_bsa[16..20].try_into().unwrap()) as usize;
+        let nfiles = u32::from_le_bytes(raw_bsa[20..24].try_into().unwrap()) as usize;
+        let dirs_size = u32::from_le_bytes(raw_bsa[24..28].try_into().unwrap()) as usize;
+        let index = u32::from_le_bytes(raw_bsa[8..12].try_into().unwrap()) as usize;
+        let dirs_end = index + 24 * ndirs;
+        let names_at = dirs_end + ndirs + dirs_size + 16 * nfiles;
+        let pad = 8usize;
+        // Insert 8 trailing NUL bytes at end of filename table and shift dir offset + file data offset
+        raw_bsa.splice(names_at + names_size..names_at + names_size, vec![0u8; pad]);
+        put32(&mut raw_bsa, 28, (names_size + pad) as u32);
+        // Folder offset is biased by names_size; update it by +pad
+        let dir_off = u64::from_le_bytes(raw_bsa[index + 16..index + 24].try_into().unwrap());
+        raw_bsa[index + 16..index + 24].copy_from_slice(&(dir_off + pad as u64).to_le_bytes());
+        // File record data offset is after names table; update it by +pad
+        let folder = (dir_off as usize) - names_size;
+        let rec_off = folder + 1 + raw_bsa[folder] as usize + 12;
+        let f_at = u32::from_le_bytes(raw_bsa[rec_off..rec_off + 4].try_into().unwrap());
+        put32(&mut raw_bsa, rec_off, f_at + pad as u32);
+
+        let bsa_got = bsa_shaders(&MemSource(&raw_bsa), "/padded.bsa").unwrap();
+        assert_eq!(bsa_got.len(), 3);
     }
 }

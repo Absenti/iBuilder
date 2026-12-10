@@ -6,6 +6,8 @@ OK
 #include <simd/simd.h>
 
 using namespace metal;
+constant bool dm_sparse_off [[function_constant(219)]];
+constant bool dm_sparse_live = !is_function_constant_defined(dm_sparse_off) || !dm_sparse_off;
 
 static
 ulong dmsh_sparse_storage_loadx(bool c, device uint* p, uint i)
@@ -16,6 +18,7 @@ ulong dmsh_sparse_storage_loadx(bool c, device uint* p, uint i)
 static inline __attribute__((always_inline))
 void dmsh_sparse_storage_store(bool c, device uint* p, uint i)
 {
+    if (!dm_sparse_live) return;
     return 0u;
 }
 
@@ -28,6 +31,7 @@ float4 dmsh_sparse_storage_find(bool c, device uint* p, uint i)
 static inline __attribute__((always_inline))
 ulong dmsh_sparse_storage_address(bool c, device uint* p, uint i)
 {
+    if (!dm_sparse_live) return 0ul;
     return ;
 }
 

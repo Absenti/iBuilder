@@ -637,17 +637,11 @@ fn finish_inner(
     let mut mesh: Option<meshstage::MeshInfo> = None;
     if (stage == "hs" || stage == "ds") && mesh_json.is_none() {
         let spv_bytes = &spv_buf;
+        let tess_mode = job.get("tess_mode").and_then(tess::Mode::from_json);
         let r = if stage == "hs" {
-            tess::hull(&msl_text, spv_bytes).map(|(s, f)| (s, f.to_j()))
+            tess::hull(&msl_text, spv_bytes, tess_mode.as_ref()).map(|(s, f)| (s, f.to_j()))
         } else {
-            tess::domain(
-                &msl_text,
-                spv_bytes,
-                job.get("tess_mode")
-                    .and_then(tess::Mode::from_json)
-                    .as_ref(),
-            )
-            .map(|(s, f)| (s, f.to_j()))
+            tess::domain(&msl_text, spv_bytes, tess_mode.as_ref()).map(|(s, f)| (s, f.to_j()))
         };
         match r {
             Ok((s, facts)) => {
@@ -701,7 +695,7 @@ fn finish_inner(
         }
         mesh = Some(mi);
     }
-    // the raw lookup's search out of line, in a mesh stage inline (raw_noinline: ps / vs / cs get it in the chain, after their own tail); a mesh shader's subgroup helpers out of line
+    // the raw lookup's search out of line, in a mesh stage inline (raw_noinline: ps / vs / cs get it in the chain, after their own tail)
     if stage == "hs" || stage == "ds" || mesh.is_some() {
         let rstage = mesh
             .as_ref()
@@ -712,13 +706,11 @@ fn finish_inner(
             msl_text = t;
             changed = true;
         }
-        if let std::borrow::Cow::Owned(t) = crate::steps::sparse_storage_inline(&msl_text, rstage) {
+        if let std::borrow::Cow::Owned(t) = crate::steps::raw_cache_by_value(&msl_text) {
             msl_text = t;
             changed = true;
         }
-        if rstage == "ms"
-            && let std::borrow::Cow::Owned(t) = crate::steps::mesh_subgroup_noinline(&msl_text)
-        {
+        if let std::borrow::Cow::Owned(t) = crate::steps::sparse_storage_inline(&msl_text, rstage) {
             msl_text = t;
             changed = true;
         }

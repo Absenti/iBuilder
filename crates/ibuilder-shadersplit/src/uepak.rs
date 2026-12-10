@@ -1647,7 +1647,10 @@ pub fn legacy_jobs(
             let pk = Pak::open(path, &src, k)?;
             let mut v = Vec::new();
             for name in pk.names() {
-                if *archives && name.ends_with(".ushaderbytecode") {
+                // Unreal config files hold no GPU code. Some paks encrypt those entries even when the index and shaders are in the clear.
+                if name.to_ascii_lowercase().ends_with(".ini")
+                    || (*archives && name.ends_with(".ushaderbytecode"))
+                {
                     continue;
                 }
                 let e = pk.entry(&name)?;
@@ -1895,6 +1898,46 @@ pub fn lslg(s: &[u8]) -> Option<(String, &[u8], &[u8])> {
     let (ctl, code) = maxwell_sections(s, k, None)?;
     let tag: String = sl(s, 4, 6).iter().map(|&c| c as char).collect();
     Some((tag, ctl, code))
+}
+
+/// `lslg_rt_records(s)`: sequential code areas and control sections in an Unreal LSLG ray shader.
+/// A hit group can contain two modules. Each RT control section ends with 16 bytes after its metadata.
+pub fn lslg_rt_records(s: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
+    let first = find(s, &CTL_NVN2, 0)?;
+    if first < 8 {
+        return None;
+    }
+    let end = first.checked_add(rd32(s, first as i128 - 4)? as usize)?;
+    if end > s.len() {
+        return None;
+    }
+    let mut controls: Vec<(&[u8], usize)> = Vec::new();
+    let mut pos = first;
+    while pos < end {
+        if end - pos < 0x68 || !eq_at(s, pos, &CTL_NVN2) || s[pos + 0x56] != 8 {
+            return None;
+        }
+        let nmeta = rd32(s, pos as i128 + 0x5c)? as usize;
+        let pmeta = rd32(s, pos as i128 + 0x60)? as usize;
+        let ncode = rd32(s, pos as i128 + 0x64)? as usize;
+        let limit = pos.checked_add(pmeta)?.checked_add(nmeta)?.checked_add(16)?;
+        if pmeta < 0x68 || nmeta == 0 || ncode == 0 || limit > end {
+            return None;
+        }
+        controls.push((&s[pos..limit], ncode));
+        pos = limit;
+    }
+    let total: usize = controls.iter().try_fold(0usize, |acc, &(_, n)| acc.checked_add(n))?;
+    let mut pos = first.checked_sub(4)?.checked_sub(total)?;
+    if controls.is_empty() || pos < 4 || rd32(s, pos as i128 - 4)? as usize != total {
+        return None;
+    }
+    let mut records = Vec::with_capacity(controls.len());
+    for (ctl, ncode) in controls {
+        records.push((ctl, &s[pos..pos + ncode]));
+        pos += ncode;
+    }
+    Some(records)
 }
 
 /// `raw_record(s)`: an untagged Switch record with a 0x880-byte control section, when exactly one layout fits
@@ -2298,7 +2341,7 @@ pub fn decoded_shaders(
         } else if let Some(d) = (raw as u64 <= 255 * c.len() as u64)
             .then(|| lz4_block(c, raw as usize).ok())
             .flatten()
-            .filter(|d| d.len() == raw as usize && starts(d, b"LSLG"))
+            .filter(|d| d.len() == raw as usize && (starts(d, b"LSLG") || sage_record(d).is_some()))
         {
             d
         } else if let Some(dec) = oodle {
@@ -2325,6 +2368,35 @@ pub fn ue_shaders(shaders: &[(u8, Vec<u8>)], label: &str) -> Res<Vec<Shader>> {
     let mut out = Vec::new();
     for (i, (fr, s)) in shaders.iter().enumerate() {
         let fr = *fr;
+        let rt_frequency = if starts(s, b"LSLG") {
+            match sl(s, 4, 6) {
+                b"S3" => Some(6u8),
+                b"S2" => Some(7u8),
+                b"S1" => Some(8u8),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(rt_freq) = rt_frequency {
+            if rt_freq != fr {
+                red!(
+                    "{label}: shader {i} has ray tag {:?} but frequency {fr}",
+                    sl(s, 4, 6)
+                );
+            }
+            let Some(modules) = lslg_rt_records(s) else {
+                red!("{label}: shader {i} has invalid LSLG ray module ranges");
+            };
+            for (j, (ctl, code)) in modules.into_iter().enumerate() {
+                let wh = format!("{label}#UE{i}#RT{j}");
+                if let Some(w) = check(St::Rt, ctl, code)? {
+                    red!("{wh}: {w}");
+                }
+                out.push(Shader::new(wh, St::Rt, ctl, code));
+            }
+            continue;
+        }
         let (st, ctl, code): (Option<St>, &[u8], &[u8]);
         if let Some((tag, c, k)) = lslg(s) {
             st = ue_tag(&tag);
@@ -2571,4 +2643,190 @@ pub fn archives(
         }
     }
     Ok(by_name.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bethesda::testkit::nvn2;
+
+    fn make_valid_rt_module() -> (Vec<u8>, Vec<u8>) {
+        struct W(Vec<u8>);
+        impl W {
+            fn align(&mut self, a: usize) {
+                while !self.0.len().is_multiple_of(a) {
+                    self.0.push(0);
+                }
+            }
+            fn zeros(&mut self, n: usize) {
+                self.0.extend(std::iter::repeat_n(0, n));
+            }
+            fn u32(&mut self, v: u32) {
+                self.align(4);
+                self.0.extend_from_slice(&v.to_le_bytes());
+            }
+            fn u64(&mut self, v: u64) {
+                self.align(8);
+                self.0.extend_from_slice(&v.to_le_bytes());
+            }
+            fn name(&mut self, s: &[u8]) {
+                self.u64(s.len() as u64);
+                self.0.extend_from_slice(s);
+            }
+        }
+        let mut m = vec![0u8; 128];
+        m[120] = b'r';
+        let mut w = W(m);
+        w.zeros(16);
+        w.u64(0);
+        w.align(8);
+        w.zeros(0xc5);
+        w.u64(0);
+        w.zeros(3);
+        w.u32(0);
+        w.u64(0);
+        w.u32(0);
+        w.name(b"m");
+        w.align(8);
+        w.zeros(0x24);
+        w.u32(0);
+        w.u64(0);
+        w.u64(1);
+        w.name(b"e");
+        w.align(4);
+        let at = w.0.len();
+        w.zeros(36);
+        w.0[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+        w.zeros(9);
+        w.u32(0);
+        w.u64(1);
+        w.name(b"r");
+        w.align(4);
+        w.zeros(68);
+        w.align(8);
+        w.zeros(64);
+        w.u64(0);
+        w.u64(0);
+        w.zeros(1);
+        w.u32(0);
+        w.u64(0);
+        w.zeros(2);
+        w.u32(0);
+        w.u64(0);
+        w.align(4);
+        w.zeros(6);
+        w.u32(0);
+        w.u64(0);
+        w.zeros(1);
+        w.u64(0);
+        w.u64(0);
+        w.u64(0);
+        w.u32(0);
+        w.u32(0);
+        w.u64(0);
+        w.zeros(1);
+        w.u32(0);
+        w.u64(0);
+        let mut m = w.0;
+        let inner = (m.len() - 128) as u32;
+        let h: [u32; 14] = [0, 0, inner, 128, 1, 56, 60, 64, 68, 1, 80, 1, 72, 0];
+        for (i, v) in h.iter().enumerate() {
+            m[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        m[56..60].copy_from_slice(&0x10u32.to_le_bytes());
+        m[60..64].copy_from_slice(&0x10u32.to_le_bytes());
+        m[64..68].copy_from_slice(&120u32.to_le_bytes());
+        m[72..76].copy_from_slice(&1u32.to_le_bytes());
+        m[108..112].copy_from_slice(&0x10u32.to_le_bytes());
+        (m, vec![0u8; 0x20])
+    }
+
+    fn make_rt_ctl(meta: &[u8], ncode: u32) -> Vec<u8> {
+        let pmeta = 0x70usize;
+        let nmeta = meta.len();
+        let len = pmeta + nmeta + 16;
+        let mut ctl = vec![0u8; len];
+        ctl[..8].copy_from_slice(&CTL_NVN2);
+        ctl[0x30..0x34].copy_from_slice(&(len as u32).to_le_bytes());
+        ctl[0x44..0x48].copy_from_slice(&ncode.to_le_bytes());
+        ctl[0x56] = 8; // RT stage
+        ctl[0x5c..0x60].copy_from_slice(&(nmeta as u32).to_le_bytes());
+        ctl[0x60..0x64].copy_from_slice(&(pmeta as u32).to_le_bytes());
+        ctl[0x64..0x68].copy_from_slice(&ncode.to_le_bytes());
+        ctl[pmeta..pmeta + nmeta].copy_from_slice(meta);
+        ctl
+    }
+
+    #[test]
+    fn lslg_rt_multi_module_and_ue_shaders() {
+        let (meta0, code0) = make_valid_rt_module();
+        let (meta1, mut code1) = make_valid_rt_module();
+        code1[0] = 0x22;
+        let ctl0 = make_rt_ctl(&meta0, code0.len() as u32);
+        let ctl1 = make_rt_ctl(&meta1, code1.len() as u32);
+        let total_code = (code0.len() + code1.len()) as u32;
+        let total_ctl = (ctl0.len() + ctl1.len()) as u32;
+
+        let mut rec = Vec::new();
+        rec.extend_from_slice(b"LSLGS1");
+        rec.extend_from_slice(&total_code.to_le_bytes());
+        rec.extend_from_slice(&code0);
+        rec.extend_from_slice(&code1);
+        rec.extend_from_slice(&total_ctl.to_le_bytes());
+        rec.extend_from_slice(&ctl0);
+        rec.extend_from_slice(&ctl1);
+
+        let mods = lslg_rt_records(&rec).unwrap();
+        assert_eq!(mods.len(), 2);
+        assert_eq!(mods[0], (ctl0.as_slice(), code0.as_slice()));
+        assert_eq!(mods[1], (ctl1.as_slice(), code1.as_slice()));
+
+        let shaders = ue_shaders(&[(8, rec)], "/rt.ushaderbytecode").unwrap();
+        assert_eq!(shaders.len(), 2);
+        assert_eq!(shaders[0].label, "/rt.ushaderbytecode#UE0#RT0");
+        assert_eq!(shaders[0].st, St::Rt);
+        assert_eq!(shaders[1].label, "/rt.ushaderbytecode#UE0#RT1");
+        assert_eq!(shaders[1].st, St::Rt);
+    }
+
+    #[test]
+    fn lz4_sage_record_decodes_without_oodle() {
+        // Build a Switch 2 sage_record: [u32 ncode][code][u32 nctl][ctl]
+        let (ctl, code) = nvn2(201, St::Vs, 0x100, 0x80);
+        let mut raw_rec = Vec::new();
+        raw_rec.extend_from_slice(&[0u8; 8]); // prefix before code length
+        raw_rec.extend_from_slice(&(code.len() as u32).to_le_bytes());
+        raw_rec.extend_from_slice(&code);
+        raw_rec.extend_from_slice(&(ctl.len() as u32).to_le_bytes());
+        raw_rec.extend_from_slice(&ctl);
+        assert!(sage_record(&raw_rec).is_some());
+
+        let comp = lz4_flex::block::compress(&raw_rec);
+        // Minimal v2 shader code archive: version=2, 1 map hash, 1 shader hash, 1 map (16B), 1 shader (17B), 0 preloads, 1 shader index
+        let mut arch = Vec::new();
+        arch.extend_from_slice(&2u32.to_le_bytes()); // version
+        arch.extend_from_slice(&1u32.to_le_bytes()); // map hash count
+        arch.extend_from_slice(&[0u8; 20]); // 1 map hash
+        arch.extend_from_slice(&1u32.to_le_bytes()); // shader hash count
+        arch.extend_from_slice(&[0u8; 20]); // 1 shader hash
+        arch.extend_from_slice(&1u32.to_le_bytes()); // map count
+        arch.extend_from_slice(&[0u8; 16]); // 1 shader map (<IIII)
+        arch.extend_from_slice(&1u32.to_le_bytes()); // shader count
+        // 1 shader entry: <QIIB (off=0, size=comp.len(), raw=raw_rec.len(), freq=0 VS)
+        arch.extend_from_slice(&0u64.to_le_bytes());
+        arch.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        arch.extend_from_slice(&(raw_rec.len() as u32).to_le_bytes());
+        arch.push(0u8);
+        arch.extend_from_slice(&0u32.to_le_bytes()); // preload count
+        arch.extend_from_slice(&1u32.to_le_bytes()); // shader_indices count
+        arch.extend_from_slice(&0u32.to_le_bytes()); // index 0
+        arch.extend_from_slice(&comp);
+
+        let dec = decoded_shaders(&arch, "sage.ushaderbytecode", None).unwrap();
+        assert_eq!(dec.len(), 1);
+        assert_eq!(dec[0].1, raw_rec);
+        let shaders = ue_shaders(&dec, "/sage.ushaderbytecode").unwrap();
+        assert_eq!(shaders.len(), 1);
+        assert_eq!(shaders[0].st, St::Vs);
+    }
 }

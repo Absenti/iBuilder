@@ -22,10 +22,11 @@ const('MEMBAR', 'threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_thre
 const('MEMBAR_FENCE', 'atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);   // MEMBAR (membar_fence)')
 const('BLEND_ZERO_PARAM', rw.BLEND_ZERO_PARAM)
 bits, rb = abi.BLEND_ZERO_BITS, abi.BLEND_ROUND_BITS
-# nxnative 34a7b06 (59fc8445, 3cf75061): the 16-bit float rounding (ROUND_F16) and the blend-off function constant (BLEND_OFF_FC) are format arguments too
-full = rw.BLEND_ZERO % ((1 << bits) - 1, (1 << rb) - 1, abi.ROUND_F16, abi.ROUND_8, abi.ROUND_16, abi.BLEND_OFF_FC, '@@COLS@@')
+# nxnative 12809b7d: per-pipeline BLEND_ZERO_FC, BLEND_ROUND_FC and BLEND_FC_DYNAMIC replace BLEND_OFF_FC
+full = rw.BLEND_ZERO % ((1 << bits) - 1, (1 << rb) - 1, abi.ROUND_F16, abi.ROUND_8, abi.ROUND_16, abi.BLEND_ZERO_FC, abi.BLEND_ROUND_FC, abi.BLEND_FC_DYNAMIC, abi.BLEND_FC_DYNAMIC, '@@COLS@@')
 pre, post = full.split('@@COLS@@')
 const('BLEND_ZERO_PRE', pre); const('BLEND_ZERO_POST', post)
+const('SPARSE_LIVE_FC', rw.SPARSE_LIVE_FC)
 out.append(f'pub const BLEND_ZERO_BITS: u32 = {bits};\npub const BLEND_ROUND_BITS: u32 = {rb};\n')
 out.append(f'pub const UINT_FC: u32 = {abi.UINT_FC};\npub const TG_MAX: u32 = {abi.TG_MAX};\npub const CBSIZE_BANK: u32 = {abi.CBSIZE_BANK};\npub const SBLEN_BANK: u32 = {abi.SBLEN_BANK};\n')
 out.append(f'pub const BORDER_SAMPLERS: usize = {abi.BORDER_SAMPLERS};\npub const BORDER_FC: u32 = {abi.BORDER_FC};\npub const CAPTURE_SLOT: u32 = {geo.CAPTURE_SLOT};\npub const CAPTURE_WORDS: usize = {geo.WORDS};\n')

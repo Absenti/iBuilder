@@ -56,10 +56,12 @@ def head_rewrites(msl, stage, read_only, mode, local, mesh_kind):
     if stage == 'ps': src = rw.per_vertex(src)
     src = rw.precise(src)
     src = rw.bit0_mask(src)
+    if hasattr(rw, 'const_subgroup_shuffle'): src = rw.const_subgroup_shuffle(src)
     src = rw.select_guards(src)
     src = rw.mul_extended(src)
     src = rw.float_add_msl(src)
     src = rw.gather_offsets(src)
+    if hasattr(rw, 'ldsm_barriers'): src = rw.ldsm_barriers(src)
     src = rw.hmma_msl(src)
     src = rw.shared_store_msl(src)
     src = dmsh_reflect.pool_arrays(src)
@@ -80,9 +82,11 @@ def head_rewrites(msl, stage, read_only, mode, local, mesh_kind):
         src, spill = rw.tg_spill(src)
         src, loop_sites = rw.compute_loops(src)
         src = rw.max_threads(src, local)
-    if 'dmsh_raw_find' in src: src = rw.raw_noinline(src, mesh_kind or stage)
+    if 'dmsh_raw_find' in src:
+        src = rw.raw_noinline(src, mesh_kind or stage)
+        if hasattr(rw, 'raw_cache_by_value'): src = rw.raw_cache_by_value(src)
     if 'dmsh_sparse_storage_' in src and hasattr(rw, 'sparse_storage_inline'): src = rw.sparse_storage_inline(src, mesh_kind or stage)   # 100a5f2 (dmsh_build.py l.987)
-    if mesh_kind == 'ms': src = rw.mesh_subgroup_noinline(src)
+    if mesh_kind == 'ms' and hasattr(rw, 'mesh_subgroup_noinline'): src = rw.mesh_subgroup_noinline(src)
     return src, blend0, first, spill, loop_sites
 
 def rewrites(msl, a):   # the `rewrites` step: args {stage, local, read_only, mode, mesh_kind}

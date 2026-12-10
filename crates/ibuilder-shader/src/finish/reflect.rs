@@ -670,6 +670,7 @@ re!(
 pub fn ssbo_base(stage: &str) -> Option<i64> {
     match stage {
         "vs" => Some(abi::C0_SSBO_VS),
+        "ds" => Some(abi::C0_SSBO_DS),
         "cs" => Some(abi::C0_SSBO_CS),
         "gs" => Some(abi::C0_SSBO_GS),
         "ps" => Some(abi::C0_SSBO_PS),
@@ -1696,11 +1697,13 @@ fn drv_fill(bank: i64) -> Vec<(i64, i64)> {
         0 => {
             let mut v = vec![
                 abi::C0_SSBO_VS,
+                abi::C0_SSBO_DS,
                 abi::C0_SSBO_CS,
                 abi::C0_SSBO_GS,
                 abi::C0_SSBO_PS,
             ];
             v.sort();
+            v.dedup();
             v.into_iter().map(|b| (b, b + row)).collect()
         }
         _ => vec![

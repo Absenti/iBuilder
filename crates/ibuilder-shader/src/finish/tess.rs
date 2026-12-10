@@ -27,12 +27,18 @@ pub const INFO_BUFFER: u32 = 15;
 pub const INDEX_BUFFER: u32 = 24;
 pub const CAPTURE_BUFFER: u32 = 25;
 
-/// `{'mode', 'spacing', 'winding'}` of the domain shader's control section
-#[derive(Clone, Debug, PartialEq, Eq)]
+pub const TESS_M_MODE: u32 = 0x11; // bits 0 (triangles) and 4 (isolines)
+pub const TESS_M_SPACING: u32 = 0x06; // bits 1..2 (0 equal, 1 fractional_odd, 2 fractional_even)
+pub const TESS_M_WINDING: u32 = 0x08; // bit 3 (clockwise)
+pub const TESS_M_POINT: u32 = 0x20; // bit 5 (point_mode)
+
+/// Declared tessellation fields from a hull or domain control section (partial or complete).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Mode {
-    pub mode: String,
-    pub spacing: String,
-    pub winding: String,
+    pub mode: Option<String>,
+    pub spacing: Option<String>,
+    pub winding: Option<String>,
+    pub point_mode: Option<bool>,
 }
 
 impl Mode {
@@ -41,25 +47,86 @@ impl Mode {
         let o = v.as_object()?;
         let g = |k: &str| o.get(k).and_then(|x| x.as_str()).map(|s| s.to_string());
         Some(Mode {
-            mode: g("mode")?,
-            spacing: g("spacing")?,
-            winding: g("winding")?,
+            mode: g("mode"),
+            spacing: g("spacing"),
+            winding: g("winding"),
+            point_mode: o.get("point_mode").and_then(|x| x.as_bool()),
         })
     }
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({"mode": self.mode, "spacing": self.spacing, "winding": self.winding})
+        let mut m = serde_json::Map::new();
+        if let Some(ref v) = self.mode {
+            m.insert("mode".into(), serde_json::json!(v));
+        }
+        if let Some(ref v) = self.spacing {
+            m.insert("spacing".into(), serde_json::json!(v));
+        }
+        if let Some(v) = self.point_mode {
+            m.insert("point_mode".into(), serde_json::json!(v));
+        }
+        if let Some(ref v) = self.winding {
+            m.insert("winding".into(), serde_json::json!(v));
+        }
+        serde_json::Value::Object(m)
     }
 }
 
 /// `mode_bits(mode)`: bit 0 triangles, bits 1-2 the spacing (0 equal, 1 fractional_odd, 2 fractional_even), bit 3 clockwise
 pub fn mode_bits(m: &Mode) -> Result<u32, String> {
-    let sp = match m.spacing.as_str() {
+    let sp = match m.spacing.as_deref().unwrap_or("") {
         "equal" => 0,
         "fractional_odd" => 1,
         "fractional_even" => 2,
         other => return Err(format!("KeyError: '{other}'")),
     };
-    Ok((m.mode == "triangles") as u32 | sp << 1 | ((m.winding == "cw") as u32) << 3)
+    Ok((m.mode.as_deref() == Some("triangles")) as u32
+        | sp << 1
+        | ((m.winding.as_deref() == Some("cw")) as u32) << 3)
+}
+
+/// `mode_bits_mask(mode)`: partial or complete control_mode dict -> `(md, md_mask)` for draw-time ds > hs > default resolution.
+pub fn mode_bits_mask(mode: Option<&Mode>) -> Result<(u32, u32), String> {
+    let mut md = 0u32;
+    let mut mask = 0u32;
+    let Some(m) = mode else {
+        return Ok((md, mask));
+    };
+    if let Some(ref mode) = m.mode {
+        mask |= TESS_M_MODE;
+        if mode == "triangles" {
+            md |= 0x01;
+        } else if mode == "isolines" {
+            md |= 0x10;
+        }
+    }
+    if let Some(ref spacing) = m.spacing {
+        mask |= TESS_M_SPACING;
+        let sp = match spacing.as_str() {
+            "equal" => 0,
+            "fractional_odd" => 1,
+            "fractional_even" => 2,
+            other => return Err(format!("KeyError: '{other}'")),
+        };
+        md |= sp << 1;
+    }
+    if let Some(ref winding) = m.winding {
+        mask |= TESS_M_WINDING;
+        if winding == "cw" {
+            md |= 0x08;
+        }
+    }
+    if let Some(pm) = m.point_mode {
+        mask |= TESS_M_POINT;
+        if pm {
+            md |= 0x20;
+        }
+    }
+    Ok((md, mask))
+}
+
+/// `resolve_mode(ds_md, ds_mask, hs_md, hs_mask)`: combine domain and hull mode bits with NVN2 precedence (domain > hull > OpenGL default: triangles, equal, ccw).
+pub fn resolve_mode(ds_md: u32, ds_mask: u32, hs_md: u32, hs_mask: u32) -> u32 {
+    (ds_md & ds_mask) | (hs_md & hs_mask & !ds_mask) | (1 & !(ds_mask | hs_mask))
 }
 
 /// `dmsh_ampere.is_nvn2(ctl)`: an NVN2 control section (magic 0x98761234, version 0xc9)
@@ -68,35 +135,73 @@ fn is_nvn2(ctl: &[u8]) -> bool {
     ctl.len() >= 0x48 && u(0) == 0x9876_1234 && u(4) == 0xc9
 }
 
-/// `control_mode(ctl)`: a domain shader's own tessellation mode from its control section, as OpenGL enums: primitive mode, spacing, (a word), vertex order from +0x738, or
-/// from +0x58 in an NVN2 control section (nxnative 99417aac: The Witcher 3 Switch 2 Edition)
-pub fn control_mode(ctl: &[u8]) -> Option<Mode> {
-    let base = if is_nvn2(ctl) { 0x58 } else { 0x738 };
-    if ctl.len() < base + 0x10 {
+/// `control_mode(ctl, stage)`: hull or domain control section -> declared tessellation fields, or None if invalid/truncated.
+pub fn control_mode(ctl: &[u8], stage: &str) -> Option<Mode> {
+    let u = |o: usize| u32::from_le_bytes([ctl[o], ctl[o + 1], ctl[o + 2], ctl[o + 3]]);
+    if is_nvn2(ctl) {
+        if ctl.len() < 0x78 {
+            return None;
+        }
+        let (mode, spacing, point_mode, order) = (u(0x58), u(0x5c), u(0x60), u(0x64));
+        let (has_mode, has_spacing, has_point, has_order) = (u(0x68), u(0x6c), u(0x70), u(0x74));
+        let mut out = Mode::default();
+        if has_mode != 0 {
+            out.mode = Some(match mode {
+                0x0004 => "triangles",
+                0x0007 => "quads",
+                0x8E7A => "isolines",
+                _ => return None,
+            }.into());
+        }
+        if has_spacing != 0 {
+            out.spacing = Some(match spacing {
+                0x0202 => "equal",
+                0x8E7B => "fractional_odd",
+                0x8E7C => "fractional_even",
+                _ => return None,
+            }.into());
+        }
+        if has_point != 0 {
+            out.point_mode = Some(point_mode != 0);
+        }
+        if has_order != 0 {
+            out.winding = Some(match order {
+                0x0900 => "cw",
+                0x0901 => "ccw",
+                _ => return None,
+            }.into());
+        }
+        return Some(out);
+    }
+    if stage != "ds" {
+        return Some(Mode::default());
+    }
+    if ctl.len() < 0x748 {
         return None;
     }
-    let u = |o: usize| u32::from_le_bytes([ctl[o], ctl[o + 1], ctl[o + 2], ctl[o + 3]]);
-    let mode = match u(base) {
+    let mode = match u(0x738) {
         0x0004 => "triangles",
         0x0007 => "quads",
         0x8E7A => "isolines",
         _ => return None,
     };
-    let spacing = match u(base + 4) {
+    let spacing = match u(0x73c) {
         0x0202 => "equal",
         0x8E7B => "fractional_odd",
         0x8E7C => "fractional_even",
         _ => return None,
     };
-    let order = match u(base + 0xc) {
+    let point_mode = u(0x740);
+    let order = match u(0x744) {
         0x0900 => "cw",
         0x0901 => "ccw",
         _ => return None,
     };
     Some(Mode {
-        mode: mode.into(),
-        spacing: spacing.into(),
-        winding: order.into(),
+        mode: Some(mode.into()),
+        spacing: Some(spacing.into()),
+        winding: Some(order.into()),
+        point_mode: if point_mode != 0 { Some(true) } else { None },
     })
 }
 
@@ -312,25 +417,45 @@ re!(
 re!(RE_HULL_BODY, r"kernel void main0\([^{]*\)\s*\{\n");
 re!(RE_GL_IN, r"\bgl_in\[(_\d+)\]");
 
-/// what `hull` reports: `{'out_cp', 'in_bytes', 'cp_slots', 'patch_slots'}`
+/// what `hull` reports: `{'out_cp', 'in_bytes', 'cp_slots', 'patch_slots', 'md', 'md_mask', ...}`
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HullFacts {
     pub out_cp: i64,
     pub in_bytes: i64,
+    pub md: u32,
+    pub md_mask: u32,
+    pub mode: Option<Mode>,
 }
 
 impl HullFacts {
     pub fn to_j(&self) -> J {
-        J::obj()
+        let mut j = J::obj()
             .with("out_cp", self.out_cp)
             .with("in_bytes", self.in_bytes)
             .with("cp_slots", CP_SLOTS)
             .with("patch_slots", PATCH_SLOTS)
+            .with("md", self.md)
+            .with("md_mask", self.md_mask);
+        if let Some(ref m) = self.mode {
+            if let Some(ref v) = m.mode {
+                j = j.with("mode", v.as_str());
+            }
+            if let Some(ref v) = m.spacing {
+                j = j.with("spacing", v.as_str());
+            }
+            if let Some(ref v) = m.winding {
+                j = j.with("winding", v.as_str());
+            }
+            if let Some(v) = m.point_mode {
+                j = j.with("point_mode", v);
+            }
+        }
+        j
     }
 }
 
-/// `hull(src, spv)`: rewrite a SPIRV-Cross tessellation-control kernel
-pub fn hull(src: &str, spv: &[u8]) -> Result<(String, HullFacts), String> {
+/// `hull(src, spv, mode)`: rewrite a SPIRV-Cross tessellation-control kernel
+pub fn hull(src: &str, spv: &[u8], mode: Option<&Mode>) -> Result<(String, HullFacts), String> {
     let io = spirv_io(spv)?;
     if !RE_HULL_ENTRY.is_match(src) {
         return Err("tessellation: hull kernel without a stage_in control point".into());
@@ -437,7 +562,17 @@ pub fn hull(src: &str, spv: &[u8]) -> Result<(String, HullFacts), String> {
     if !src.contains("gl_in[gl_InvocationID] = in;") {
         return Err("tessellation: hull without its control point store".into());
     }
-    Ok((src, HullFacts { out_cp, in_bytes }))
+    let (md, md_mask) = mode_bits_mask(mode)?;
+    Ok((
+        src,
+        HullFacts {
+            out_cp,
+            in_bytes,
+            md,
+            md_mask,
+            mode: mode.cloned(),
+        },
+    ))
 }
 
 re!(
@@ -454,41 +589,48 @@ re!(
 /// what `domain` reports
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DomainFacts {
-    pub mode: String,
-    pub spacing: String,
-    pub winding: String,
     pub md: u32,
+    pub md_mask: u32,
+    pub mode: Mode,
 }
 
 impl DomainFacts {
     pub fn to_j(&self) -> J {
-        J::obj()
-            .with("mode", self.mode.as_str())
-            .with("spacing", self.spacing.as_str())
-            .with("winding", self.winding.as_str())
+        let mut j = J::obj()
             .with("md", self.md)
+            .with("md_mask", self.md_mask)
             .with("cp_slots", CP_SLOTS)
-            .with("patch_slots", PATCH_SLOTS)
+            .with("patch_slots", PATCH_SLOTS);
+        if let Some(ref v) = self.mode.mode {
+            j = j.with("mode", v.as_str());
+        }
+        if let Some(ref v) = self.mode.spacing {
+            j = j.with("spacing", v.as_str());
+        }
+        if let Some(ref v) = self.mode.winding {
+            j = j.with("winding", v.as_str());
+        }
+        if let Some(v) = self.mode.point_mode {
+            j = j.with("point_mode", v);
+        }
+        j
     }
 }
 
-/// `domain(src, spv, mode)`: rewrite a SPIRV-Cross post-tessellation vertex function into a plain vertex function. `mode_repr` is what the Python's message prints for a missing mode (`None`)
+/// `domain(src, spv, mode)`: rewrite a SPIRV-Cross post-tessellation vertex function into a plain vertex function.
 pub fn domain(src: &str, spv: &[u8], mode: Option<&Mode>) -> Result<(String, DomainFacts), String> {
-    let mode = match mode {
-        Some(m) if m.mode == "quads" || m.mode == "triangles" => m,
-        Some(m) => {
-            return Err(format!(
-                "tessellation: domain mode {} is not implemented (quads and triangles)",
-                m.mode
-            ));
-        }
-        None => {
-            return Err(
-                "tessellation: domain mode None is not implemented (quads and triangles)".into(),
-            );
-        }
+    let Some(mode) = mode else {
+        return Err("tessellation: domain mode is missing".into());
     };
-    let md = mode_bits(mode)?;
+    if mode.mode.as_deref() == Some("isolines") {
+        return Err(
+            "tessellation: domain mode isolines is not implemented (quads and triangles)".into(),
+        );
+    }
+    if mode.point_mode == Some(true) {
+        return Err("tessellation: domain point mode is not implemented".into());
+    }
+    let (md, md_mask) = mode_bits_mask(Some(mode))?;
     let io = spirv_io(spv)?;
     let Some(entry) = RE_DOM_ENTRY.captures(src) else {
         return Err("tessellation: domain without a patch vertex entry".into());
@@ -628,7 +770,7 @@ pub fn domain(src: &str, spv: &[u8], mode: Option<&Mode>) -> Result<(String, Dom
         "    uint dm_e = ((device const uint*)((device const uchar*)dm_tbuf + dm_tinfo[1].y))[dm_vid / 6u];".into(),
         "    uint gl_PrimitiveID = dm_e >> 12, dm_k = dm_vid % 6u;".into(),
         "    device const half* dm_lev = (device const half*)((device const uchar*)dm_tbuf + dm_tinfo[1].x) + ulong(gl_PrimitiveID) * 6u;".into(),
-        format!("    float3 gl_TessCoord = dm_tvert(dm_e & 4095u, dm_k, dm_lev, float(dm_tinfo[1].w), {md}u);"),
+        "    float3 gl_TessCoord = dm_tvert(dm_e & 4095u, dm_k, dm_lev, float(dm_tinfo[1].w), dm_tinfo[1].z);".into(),
     ];
     // the patch's loads only where there is a patch input (nxnative 2b67b381)
     if has_patch {
@@ -679,10 +821,9 @@ pub fn domain(src: &str, spv: &[u8], mode: Option<&Mode>) -> Result<(String, Dom
     Ok((
         out,
         DomainFacts {
-            mode: mode.mode.clone(),
-            spacing: mode.spacing.clone(),
-            winding: mode.winding.clone(),
             md,
+            md_mask,
+            mode: mode.clone(),
         },
     ))
 }
@@ -726,26 +867,38 @@ mod tests {
         d[0x738..0x73c].copy_from_slice(&7u32.to_le_bytes());
         d[0x73c..0x740].copy_from_slice(&0x8E7Cu32.to_le_bytes());
         d[0x744..0x748].copy_from_slice(&0x0900u32.to_le_bytes());
-        let m = control_mode(&d).unwrap();
+        let m = control_mode(&d, "ds").unwrap();
         assert_eq!(
-            (m.mode.as_str(), m.spacing.as_str(), m.winding.as_str()),
-            ("quads", "fractional_even", "cw")
+            (
+                m.mode.as_deref(),
+                m.spacing.as_deref(),
+                m.winding.as_deref()
+            ),
+            (Some("quads"), Some("fractional_even"), Some("cw"))
         );
         assert_eq!(mode_bits(&m).unwrap(), 2 << 1 | 8);
-        assert!(control_mode(&d[..0x747]).is_none());
-        // NVN2 (nxnative 99417aac): the same words from +0x58
-        let mut n = vec![0u8; 0x68];
+        assert!(control_mode(&d[..0x747], "ds").is_none());
+        assert_eq!(control_mode(&d, "hs"), Some(Mode::default()));
+        // NVN2 (nxnative 12809b7d): fields at +0x58..+0x64 with presence flags at +0x68..+0x74
+        let mut n = vec![0u8; 0x78];
         n[0..4].copy_from_slice(&0x9876_1234u32.to_le_bytes());
         n[4..8].copy_from_slice(&0xc9u32.to_le_bytes());
         n[0x58..0x5c].copy_from_slice(&0x8E7Au32.to_le_bytes());
         n[0x5c..0x60].copy_from_slice(&0x0202u32.to_le_bytes());
         n[0x64..0x68].copy_from_slice(&0x0901u32.to_le_bytes());
-        let m = control_mode(&n).unwrap();
+        n[0x68..0x6c].copy_from_slice(&1u32.to_le_bytes());
+        n[0x6c..0x70].copy_from_slice(&1u32.to_le_bytes());
+        n[0x74..0x78].copy_from_slice(&1u32.to_le_bytes());
+        let m = control_mode(&n, "ds").unwrap();
         assert_eq!(
-            (m.mode.as_str(), m.spacing.as_str(), m.winding.as_str()),
-            ("isolines", "equal", "ccw")
+            (
+                m.mode.as_deref(),
+                m.spacing.as_deref(),
+                m.winding.as_deref()
+            ),
+            (Some("isolines"), Some("equal"), Some("ccw"))
         );
-        assert!(control_mode(&n[..0x67]).is_none());
+        assert!(control_mode(&n[..0x77], "ds").is_none());
     }
 
     #[test]
