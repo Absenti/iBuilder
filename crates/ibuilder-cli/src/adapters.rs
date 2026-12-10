@@ -1814,6 +1814,10 @@ pub mod shaders {
             #[cfg(feature = "shadersplit")]
             {
                 use ibuilder_shadersplit::{Ruzstd, SplitOptions, split};
+                // a pause or cancel asked before the split starts: do not start it (C-2.5)
+                if ibuilder_pipeline::stop::requested() != ibuilder_pipeline::stop::NONE {
+                    return Err(PipelineError::Cancelled);
+                }
                 super::build_pool();
                 struct Gate<'a>(&'a Arc<ibuilder_pipeline::gate::ShaderMemoryGate>);
                 impl ibuilder_shadersplit::JobGate for Gate<'_> {

@@ -438,6 +438,7 @@ impl RomFs {
             depth_limit: 24,
             entries: Vec::new(),
             seen: BTreeSet::new(),
+            seen_files: BTreeSet::new(),
         };
         walker.directory(0, "", 0);
         let mut entries = walker.entries;
@@ -466,6 +467,8 @@ struct Walker<'a> {
     entries: Vec<Entry>,
     /// Directory offsets already visited, so a corrupt sibling chain cannot loop.
     seen: BTreeSet<u64>,
+    /// File record offsets already listed, so a corrupt file sibling chain cannot loop (C-2.6).
+    seen_files: BTreeSet<u32>,
 }
 
 impl Walker<'_> {
@@ -503,6 +506,9 @@ impl Walker<'_> {
         let mut guard = 0;
         while file != u32::MAX && guard < 100_000 {
             guard += 1;
+            if !self.seen_files.insert(file) {
+                break; // a file record already listed: the sibling chain loops
+            }
             let at = self.header.file_meta.0.saturating_add(file as u64);
             let (sibling, file_offset, size, name_len) = match self.slice(at, 0x20) {
                 Some(entry) => (
@@ -526,6 +532,9 @@ impl Walker<'_> {
         let mut guard = 0;
         while directory != u32::MAX && guard < 100_000 {
             guard += 1;
+            if self.seen.contains(&(directory as u64)) {
+                break; // a directory already visited: the sibling chain loops
+            }
             let at = self.header.dir_meta.0.saturating_add(directory as u64);
             let sibling = match self.slice(at, 0x18) {
                 Some(entry) => u32at(entry, 0x04).unwrap_or(u32::MAX),
@@ -723,6 +732,20 @@ mod tests {
             b"XYZ"
         );
         assert_eq!(romfs.total_size(), 8);
+    }
+
+    /// C-2.6: a file sibling chain that loops back on itself, and a directory sibling chain that
+    /// loops, are each walked once instead of up to 100 000 times.
+    #[test]
+    fn sibling_cycles_are_walked_once() {
+        let mut image = image();
+        let file_meta = 0x50 + 0x34;
+        // a.bin's sibling is itself; sub's sibling is itself
+        put32(&mut image, file_meta + 0x04, 0);
+        put32(&mut image, 0x50 + 0x18 + 0x04, 0x18);
+        let romfs = RomFs::parse(&image).unwrap();
+        let paths: Vec<&str> = romfs.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["/a.bin", "/sub/b.bin"]);
     }
 
     /// The image is only findable through the fs-header's IVFC levels: the section starts with the
