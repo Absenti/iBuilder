@@ -80,10 +80,10 @@
 # Apply with: `patch -p1` at the root of the next engine tree, after 0546 (scripts/build-host-next.sh does, in name order).
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index c2ca791..ebd4e60 100644
+index 9419747..2843994 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -3068,6 +3068,7 @@ void mtl_prepare(void) {
+@@ -3079,6 +3079,7 @@ void mtl_prepare(void) {
  // switch is unset (read at the first pass that attaches a depth target) and g_mlz_watch / g_mlz_pn / g_mlz_att stay 0 while no range is watched, so each hook below is one int test
  static int g_mlz_mode = -1, g_mlz_watch, g_mlz_pn; static uint32_t g_mlz_att;   // watch: ranges observed or memoryless; pn: ranges attached by the pass being encoded; att: its memoryless planes
  static int g_mlz_force_private;   // 0544 (DM_NVN_MEMLESS_AB): frames drawn private on purpose, the A of the A/B; the private twins they make are expected (mlz_made)
@@ -91,7 +91,7 @@ index c2ca791..ebd4e60 100644
  static int mlz_depth(MTL4RenderPassDescriptor *pd, int clear_only);           // rp_begin_ex_: 1 when it attached the depth target's memoryless twin itself (attach not called)
  static int mlz_color(MTL4RenderPassDescriptor *pd, int slot, int clear_only); // the same for a multisample colour slot whose resolve 0542 fuses
  static void mlz_pass(MTL4RenderPassDescriptor *pd, int clear_only);          // rp_begin_ex_, after msf_attach: what the pass does to the watched ranges, the twins' load actions
-@@ -3079,6 +3080,7 @@ void mtl_prepare(void) {
+@@ -3090,6 +3091,7 @@ void mtl_prepare(void) {
  static void mlz_frame(uint64_t f);                                            // mtl_set_frame
  // 0544, DM_NVN_MEMLESS_AB (the mab_* block after the mlz_* block): the A/B capture. g_mab_n is -1 when unset (read at the first frame), so each hook is one int test
  static long g_mab_n = -2;
@@ -99,7 +99,7 @@ index c2ca791..ebd4e60 100644
  static void mab_frame(uint64_t f); static void mab_pass(MTL4RenderPassDescriptor *pd);
  enum { MLZ_W_NONE, MLZ_W_LOAD, MLZ_W_LOAD_S, MLZ_W_OWN_CLEAR, MLZ_W_CLEAR_ONLY, MLZ_W_VIEW, MLZ_W_POOL, MLZ_W_SAMPLE, MLZ_W_COPY_SRC, MLZ_W_COPY_DST, MLZ_W_CLEAR_TEX,
         MLZ_W_CPU, MLZ_W_DLSS, MLZ_W_NOT_FUSED, MLZ_W_REMADE, MLZ_W_AHEAD, MLZ_W_PASS, MLZ_W_RELEASE, MLZ_W_MAKE, MLZ_W_HEAP, MLZ_W_N };
-@@ -27923,7 +27925,7 @@ static int msf_fused(int slot) {   // the pass opening (0543's mlz_pass, before
+@@ -27943,7 +27945,7 @@ static int msf_fused(int slot) {   // the pass opening (0543's mlz_pass, before
      uint64_t serial, seen, born;     // the last serial attached over it; the frame it was last attached in, first seen in
      int state, kind, why;            // kind 0 depth / depth-stencil, 1 multisample colour (0542-fused)
      uint32_t clean;                  // frames that used it with no fault, while observed
@@ -108,7 +108,7 @@ index c2ca791..ebd4e60 100644
      uint64_t passes, bytes;          // its memoryless passes; the bytes of the private texture it gave back
      __strong id<MTLTexture> m;       // the memoryless twin
  } mlz_rec;
-@@ -27933,6 +27935,9 @@ static int msf_fused(int slot) {   // the pass opening (0543's mlz_pass, before
+@@ -27953,6 +27955,9 @@ static int msf_fused(int slot) {   // the pass opening (0543's mlz_pass, before
  static int g_mlz_pr[1 + 8];      // the pass being encoded: record + 1 of its depth target, of colour slot i
  static int g_mlz_nocolor;        // a diagnostic reads colour attachments (DM_NVN_MAGSCAN / TEXDUMP / TEXSNAP): colour twins off
  static uint64_t g_mlz_passes, g_mlz_fpasses, g_mlz_last_fpasses, g_mlz_promos, g_mlz_demos, g_mlz_lossy, g_mlz_rejects, g_mlz_released, g_mlz_saved;
@@ -118,7 +118,7 @@ index c2ca791..ebd4e60 100644
  static uint64_t g_mlz_dwhy[MLZ_W_N], g_mlz_rwhy[MLZ_W_N]; static int g_mlz_nlog;
  static int mlz_on(void) {
      if (g_mlz_mode < 0) {
-@@ -28005,7 +28010,7 @@ static id mlz_demote_locked(mlz_rec *r, int why, int lossy) {
+@@ -28025,7 +28030,7 @@ static id mlz_demote_locked(mlz_rec *r, int why, int lossy) {
          MLOG("[RED] memoryless audit (DM_MEMORYLESS_AUDIT=%d): a promoted range met an operation the promotion did not foresee (%s, ser=%llu): stopping here", mla_mode(), k_mlz_why[why], (unsigned long long)r->serial);
          abort();
      }
@@ -127,7 +127,7 @@ index c2ca791..ebd4e60 100644
      return m;
  }
  static int mlz_find(const tex_t *t, int kind) {
-@@ -28086,6 +28091,25 @@ static int mlz_ahead(const mlz_rec *r) {
+@@ -28106,6 +28111,25 @@ static int mlz_ahead(const mlz_rec *r) {
  }
  // rp_begin_ex_, before the range's slot is attached (slot -1: the depth target): 1 when the twin is attached in a (attach() is not called), 0 for attach (private). A candidate is
  // promoted here, at a pass the twin can take, before the encoder opens; a memoryless range that this pass cannot take goes private here, attach then making its texture again
@@ -153,7 +153,7 @@ index c2ca791..ebd4e60 100644
  static int mlz_take(int i, int slot, int clear_only, MTLRenderPassAttachmentDescriptor *a, const tex_t *t, int has_v, const view_t *v) {
      mlz_rec *r = &g_mlz[i];
      os_unfair_lock_lock(&g_mlz_lk); int st = r->state, kind = r->kind, gdv = r->g_dv, gsv = r->g_sv, twin = r->twin, clean = (int)r->clean; id<MTLTexture> m = r->m; os_unfair_lock_unlock(&g_mlz_lk);
-@@ -28116,9 +28140,11 @@ static int mlz_take(int i, int slot, int clear_only, MTLRenderPassAttachmentDesc
+@@ -28136,9 +28160,11 @@ static int mlz_take(int i, int slot, int clear_only, MTLRenderPassAttachmentDesc
      } else {
          if (why) { os_unfair_lock_lock(&g_mlz_lk); id drop = mlz_demote_locked(r, why, why == MLZ_W_LOAD || why == MLZ_W_LOAD_S); mlz_recount_locked(); os_unfair_lock_unlock(&g_mlz_lk);
              defer_obj_unref(drop); return 0; }
@@ -166,7 +166,7 @@ index c2ca791..ebd4e60 100644
      a.texture = m; a.level = 0; a.slice = 0; a.depthPlane = 0;
      return 1;
  }
-@@ -28145,11 +28171,13 @@ static void mlz_pass(MTL4RenderPassDescriptor *pd, int clear_only) {
+@@ -28165,11 +28191,13 @@ static void mlz_pass(MTL4RenderPassDescriptor *pd, int clear_only) {
      if (di >= 0) {
          mlz_rec *r = &g_mlz[di]; g_mlz_pr[0] = di + 1; g_mlz_pn++;
          os_unfair_lock_lock(&g_mlz_lk);
@@ -181,7 +181,7 @@ index c2ca791..ebd4e60 100644
          } else if (r->state == MLZ_OBSERVE) {
              int dl = pd.depthAttachment.texture && pd.depthAttachment.loadAction == MTLLoadActionLoad && !R.clear_d;   // (with R.clear_d the clear went to a pass of its own: no read)
              int sl = pd.stencilAttachment.texture && pd.stencilAttachment.loadAction == MTLLoadActionLoad && !R.clear_s;
-@@ -28227,7 +28255,8 @@ static void mlz_made(const tex_t *t) {   // tex_mtl_ makes a host texture over a
+@@ -28247,7 +28275,8 @@ static void mlz_made(const tex_t *t) {   // tex_mtl_ makes a host texture over a
      os_unfair_lock_lock(&g_mlz_lk);
      for (int i = 0; i < MLZ_MAX; i++) { mlz_rec *r = &g_mlz[i];
          if (r->state != MLZ_MEMLESS || !mlz_key_eq(r, t)) continue;   // (another surface over the bytes is another host texture: mlz_tex_op)
@@ -191,7 +191,7 @@ index c2ca791..ebd4e60 100644
          id m = mlz_demote_locked(r, MLZ_W_REMADE, 1); if (m) drop[nd++] = m; }
      mlz_recount_locked();
      os_unfair_lock_unlock(&g_mlz_lk);
-@@ -28237,20 +28266,21 @@ static void mlz_made(const tex_t *t) {   // tex_mtl_ makes a host texture over a
+@@ -28257,20 +28286,21 @@ static void mlz_made(const tex_t *t) {   // tex_mtl_ makes a host texture over a
      if (!t || !g_mlz_watch || !t->pool || !mlz_quick(t)) return nil;
      id<MTLTexture> m = nil;
      os_unfair_lock_lock(&g_mlz_lk);
@@ -215,7 +215,7 @@ index c2ca791..ebd4e60 100644
      g_mlz_saved = saved; mlz_recount_locked();
      os_unfair_lock_unlock(&g_mlz_lk);
      for (int i = 0; i < nd; i++) defer_obj_unref(drop[i]);
-@@ -28260,8 +28290,10 @@ static void mlz_frame(uint64_t f) {   // a frame boundary (mtl_set_frame, the su
+@@ -28280,8 +28310,10 @@ static void mlz_frame(uint64_t f) {   // a frame boundary (mtl_set_frame, the su
          if (g_mlz_dwhy[k] && o < sizeof dw - 1) { int n = snprintf(dw + o, sizeof dw - o, "%s%s %llu", o ? "; " : "", k_mlz_why[k], (unsigned long long)g_mlz_dwhy[k]); if (n > 0) o = MIN(o + (size_t)n, sizeof dw - 1); }
          if (g_mlz_rwhy[k] && p < sizeof rw - 1) { int n = snprintf(rw + p, sizeof rw - p, "%s%s %llu", p ? "; " : "", k_mlz_why[k], (unsigned long long)g_mlz_rwhy[k]); if (n > 0) p = MIN(p + (size_t)n, sizeof rw - 1); } }
      MLOG("[memless] frame %llu: %d ranges memoryless (%.1f MB of private storage given back), %d observed; memless_passes %llu (%llu in the last frame), saved_bytes %llu; "
@@ -226,7 +226,7 @@ index c2ca791..ebd4e60 100644
           (unsigned long long)g_mlz_promos, (unsigned long long)g_mlz_demos, (unsigned long long)g_mlz_lossy, o ? " (" : "", dw, o ? ")" : "",
           (unsigned long long)g_mlz_rejects, p ? " (" : "", rw, p ? ")" : "");
  }
-@@ -28275,7 +28307,7 @@ static void mlz_frame(uint64_t f) {   // a frame boundary (mtl_set_frame, the su
+@@ -28295,7 +28327,7 @@ static void mlz_frame(uint64_t f) {   // a frame boundary (mtl_set_frame, the su
  // attachments (formats, sizes, samples, cleared or not: not their storage), gpu_ms / gpu_t0_ns / gpu_t1_ns the frame's GPU time and span as its command buffers' GPU times give
  // them (mtl_gpu_ms / mtl_gpu_span), gpu_ts the DM_NVN_GPU_TS mode of the run. hc-validate's `ab-check --memless-ab <dir>` reads exactly these files.
  // <dir>: DM_NVN_MEMLESS_AB_DIR, else the app's Documents on iOS ($HOME/Documents, which the app's ProofCard lists), else the working directory. Unset or negative: off
@@ -235,7 +235,7 @@ index c2ca791..ebd4e60 100644
  static int present_crop_rect(id<MTLTexture> src, const int crop[4], NSUInteger r[4]);
  static mab_shot g_mab[4];
  static pthread_mutex_t g_mab_mu = PTHREAD_MUTEX_INITIALIZER;   // g_mab between the present thread (the copies) and the writer
-@@ -28373,8 +28405,9 @@ static void mab_write(void) {   // frame N+4 begins: the files, on a queue of th
+@@ -28393,8 +28425,9 @@ static void mab_write(void) {   // frame N+4 begins: the files, on a queue of th
              if (!k) sig0 = s->sig; else if (s->sig != sig0) same = 0;
              char gbuf[32]; if (gms >= 0) snprintf(gbuf, sizeof gbuf, "%.3f", gms); else strlcpy(gbuf, "na", sizeof gbuf);
              char line[768];
@@ -247,7 +247,7 @@ index c2ca791..ebd4e60 100644
                       (unsigned long)s->x, (unsigned long)s->y, (unsigned long)s->w, (unsigned long)s->h, (unsigned long)s->w, (unsigned long)s->h, (unsigned long)s->pf, gbuf,
                       (unsigned long long)t0, (unsigned long long)t1, ts, ok ? "" : " missing=", ok ? "" : s->why);
              s->buf = nil;
-@@ -28383,8 +28416,8 @@ static void mab_write(void) {   // frame N+4 begins: the files, on a queue of th
+@@ -28403,8 +28436,8 @@ static void mab_write(void) {   // frame N+4 begins: the files, on a queue of th
              MLOG("%s", line); if (lf) fprintf(lf, "%s\n", line);
          }
          char line[512];
@@ -258,7 +258,7 @@ index c2ca791..ebd4e60 100644
          MLOG("%s", line); if (lf) { fprintf(lf, "%s\n", line); fclose(lf); }
          atomic_store(&g_mab_written, 1);
      } });
-@@ -28394,7 +28427,7 @@ static void mab_frame(uint64_t f) {   // frame f begins (mtl_set_frame, after 05
+@@ -28414,7 +28447,7 @@ static void mab_frame(uint64_t f) {   // frame f begins (mtl_set_frame, after 05
      uint64_t n = (uint64_t)g_mab_n;
      if (f >= n + 1 && f <= n + 4) {   // frame f - 1 of the four has ended: its counts
          int k = (int)(f - 1 - n);
@@ -267,7 +267,7 @@ index c2ca791..ebd4e60 100644
      }
      g_mab_sig = 1469598103934665603ull; g_mab_npass = 0;
      g_mlz_force_private = f >= n + 1 && f <= n + 3;   // A1 A2 A3: the promoted targets drawn private (0543 makes their twins, then gives them back)
-@@ -33514,8 +33547,9 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
+@@ -33534,8 +33567,9 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
  // format. Each texture of its own is made when a present first needs it. Queue barriers serialize both the frame's rendering and reuse of the scaler's textures across presents.
  // Replacing the scaler waits for earlier presents; throttle replacement during resizing, and keep standard scaling for refused sizes. Offscreen captures own separate state.
  #define FX_REMAKE_PRESENTS 30
@@ -279,7 +279,7 @@ index c2ca791..ebd4e60 100644
  static fx_state g_fx_present;   // only the present thread encodes or replaces the scaler
  static id<MTL4Compiler> g_fx_comp;
  static int g_fx_mode = -1;   // 1 = metalfx, 0 = off
-@@ -33531,6 +33565,18 @@ static int fx_mode(void) {
+@@ -33551,6 +33585,18 @@ static int fx_mode(void) {
      MLOG("present upscaling (DM_PRESENT_UPSCALE): %s", v ? "metalfx, MetalFX's spatial scaler where the picture is shown larger than the game renders it" : "off, bilinear");
      return g_fx_mode = v;
  }
@@ -298,7 +298,7 @@ index c2ca791..ebd4e60 100644
  // MetalFX scales the content (cw x ch) to its rectangle on the canvas (vp) when the rectangle is at least as large in both directions and larger in one
  static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
      NSUInteger w = (NSUInteger)vp.width, h = (NSUInteger)vp.height;
-@@ -33546,6 +33592,23 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
+@@ -33566,6 +33612,23 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
      t.label = label; res_add(t); res_commit();
      return *slot = t;
  }
@@ -322,7 +322,7 @@ index c2ca791..ebd4e60 100644
  // Encodes the upscale of the rectangle r of raw into cb (see above). Returns the scaled picture, which the present pass draws 1:1 into vp; or the canvas, when the scaler wrote it
  // (*wrote = 1: no pass); or nil (the bilinear pass). canvas: the present's target when the picture fills it unflipped (else nil), written by the scaler where it takes it.
  // remake_wait: fx is the present thread's, whose textures presents still on the GPU may read: a new scaler waits for them and for FX_REMAKE_PRESENTS presents since the last.
-@@ -33553,9 +33616,12 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
+@@ -33573,9 +33636,12 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
  static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteger r[4], MTLViewport vp, MTLPixelFormat out_pf, int remake_wait, id<MTLTexture> canvas, int *wrote) {
      NSUInteger cw = r[2], ch = r[3], ow = (NSUInteger)vp.width, oh = (NSUInteger)vp.height;
      if (fx_mode() != 1 || !fx_wanted(vp, cw, ch)) return nil;
@@ -337,7 +337,7 @@ index c2ca791..ebd4e60 100644
          if (!memcmp(key, fx->refused, sizeof key)) return nil;
          if (remake_wait && fx->made && g_present_n < fx->made_at + FX_REMAKE_PRESENTS) return nil;
          if (remake_wait) { pthread_mutex_lock(&g_pq_mu); while (g_pq_inflight) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu); }
-@@ -33563,29 +33629,33 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
+@@ -33583,29 +33649,33 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
          uint64_t t0 = now_ns(); NSError *e = nil;
          if (!g_fx_comp) g_fx_comp = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&e];
          MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];

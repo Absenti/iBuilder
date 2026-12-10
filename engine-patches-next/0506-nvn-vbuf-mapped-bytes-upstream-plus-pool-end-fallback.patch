@@ -83,10 +83,10 @@ index cfef668..d25976e 100644
      enc_r_draw_instanced(en, MTLPrimitiveTypePoint, lo, span, 1, (uint32_t)info[3]); enc_r_end(en);
      mdi_wait();
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 6c444cb..94565f6 100644
+index 3d33baa..c1b0ed1 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -2462,6 +2462,54 @@ static int mtl_gpu_addr_len_why(uint64_t addr, uint64_t len, void **buf, uint64_
+@@ -2473,6 +2473,54 @@ static int mtl_gpu_addr_len_why(uint64_t addr, uint64_t len, void **buf, uint64_
      return mtl_lookup_why(addr, len, why, buf, off, gpu, blen);
  }
  
@@ -141,7 +141,7 @@ index 6c444cb..94565f6 100644
  // ---------- Submission ----------
  // For visibility (kind 3), vis holds the slot list, or v = 1 marks a single buffer in vis and slot index in type. seg records the segment at encoding (sub_cut).
  typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; void *vis; uint32_t seg; uint64_t copy_end; } post_op;
-@@ -14318,9 +14366,18 @@ static int bind_vbufs_(__unsafe_unretained id<MTL4RenderCommandEncoder> en, cons
+@@ -14329,9 +14377,18 @@ static int bind_vbufs_(__unsafe_unretained id<MTL4RenderCommandEncoder> en, cons
                      g_vbuf_prefix_bytes[s] = bytes;
                      PD("v %llu stream %d at %#llx: mapped %llu of %llu declared bytes for this draw", g_stat_pass, s,
                         (unsigned long long)addr, (unsigned long long)bytes, (unsigned long long)size);
@@ -160,7 +160,7 @@ index 6c444cb..94565f6 100644
                  if (bad < 0 && used >> s & 1) bad = s;   // a stale stream no input reads is no matter
                  continue;
              }
-@@ -14368,7 +14425,11 @@ static void pull_layout_fill(pull_layout *Lp, const nvn_refl *rf, const p_draw *
+@@ -14379,7 +14436,11 @@ static void pull_layout_fill(pull_layout *Lp, const nvn_refl *rf, const p_draw *
                      const pc_ent *c = pc_get(addr, size); if (c && c->buf == (__bridge id<MTLBuffer>)mb) { m->pc = *c; vbp_insert(gen, c); } else m->pc.hi = 0; }
              } else {
                  uint64_t bytes = !(addr & 3) ? vbuf_draw_bytes(st, rf, dw, di) : 0;
@@ -173,7 +173,7 @@ index 6c444cb..94565f6 100644
              }
          }
          uint32_t l = (uint32_t)(gpu & 3);
-@@ -27990,7 +28051,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -28001,7 +28062,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
      else if (!g_mtk.on) {
          int bad = bind_vbufs_(en, vertex, g_geo_vrange ? g_geo_vrange : dw, g_geo_vrange ? NULL : di, vbuf_bias);
          if (bad >= 0) {

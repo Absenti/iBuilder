@@ -10,10 +10,10 @@
 # of the archive). dm/gfx/tests/t_pso_tail_workers.m: case 6. Chain identity unchanged.
 #
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index a20ecff..7f65545 100644
+index 9ee94b9..55ff4d7 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -20740,9 +20740,10 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+@@ -20753,9 +20753,10 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
      // one worker's walk: the tail's loop of 0412 / 0415, for any number of them
      void (^walk)(void) = ^{
          for (;;) {
@@ -26,7 +26,7 @@ index a20ecff..7f65545 100644
              long i = warm_claim_index(&r->next, n); if (i < 0) break;
              WarmTask *t = tasks[(NSUInteger)i];
              if (t->src == seed) {
-@@ -20751,7 +20752,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+@@ -20764,7 +20765,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
                      int th = warm_thermal(); uint64_t w0 = bp_now();
                      if (th >= 2 && !atomic_exchange(&r->hot_said, 1)) MLOG("pipeline prewarm tail: the device is hot (thermal state %d): the seed list's rows wait (this device's rows do not; DM_PSO_TAIL_HOT=1: no wait)", th);
                      while (th >= 2 && !atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) { usleep((useconds_t)g_warm_tail_poll_ms * 1000); th = warm_thermal(); }
@@ -35,7 +35,7 @@ index a20ecff..7f65545 100644
                      if (bp_now() - w0 > 1000000000ull && atomic_exchange(&r->hot_said, 0)) MLOG("pipeline prewarm tail: cool again after %.0f s: the seed list's rows go on", (bp_now() - w0) / 1e9);
                  }
              }
-@@ -20759,7 +20760,8 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+@@ -20772,7 +20773,8 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
              @autoreleasepool { warm_task(t); }
              int k = t->kind & 3; atomic_fetch_add(&r->ns[k], bp_now() - a); atomic_fetch_add(&r->cnt[k], 1);
              atomic_fetch_add(&r->ran, 1);
@@ -45,7 +45,7 @@ index a20ecff..7f65545 100644
              uint64_t now = bp_now(), last = atomic_load(&r->last);
              if (now - last >= 60 * NSEC_PER_SEC && atomic_compare_exchange_strong(&r->last, &last, now)) {
                  long at = warm_tail_position(r, tasks, seed, seed_end);
-@@ -20779,7 +20781,15 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+@@ -20792,7 +20794,15 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
          long ran = atomic_load(&r->ran), left_out = atomic_load(&r->left_out), at = warm_tail_position(r, tasks, seed, seed_end);
          char per[160] = ""; size_t o = 0;
          for (int j = 0; j < 4; j++) { uint64_t c = atomic_load(&r->cnt[j]); if (c && o < sizeof per) o += (size_t)snprintf(per + o, sizeof per - o, " %s %llu (%.0f ms each)", kname[j], (unsigned long long)c, atomic_load(&r->ns[j]) / 1e6 / (double)c); }

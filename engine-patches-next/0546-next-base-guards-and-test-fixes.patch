@@ -25,11 +25,12 @@
 #   chain (6c53446391cc) built: shader_load logs "[RED] shader <name> has translation chain version <old>, but this host expects <new>" and returns nil; shmap_read, with no folder b-<chain> for
 #   the host's chain, logs "[RED] shader library <dir>/b-<new> (a folder or a .img file) does not exist: translation chain version <new> ..." and does not use the old chain's folder. 7 checks, 0 failed.
 
+# FIX 2026-12-11 (C-2.13, C-2.16): pso_nw_get compiles on a pool of serial queues (no semaphore wait inside a concurrent queue); tu_env reads DM_NVN_RT_DEAD_MAX/EVERY once.
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index c1d0b05..c2ca791 100644
+index db1be09..9419747 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -563,6 +563,7 @@ static void dva_save(int wait_ms, int ending) {
+@@ -574,6 +574,7 @@ static void dva_save(int wait_ms, int ending) {
  }
  // The MTLDevice's pipeline builds, through the archive (paches/0009's dev_* above are not reached from here on)
  static id<MTLComputePipelineState> dva_cps(id<MTLFunction> f, NSError **out) {
@@ -37,7 +38,7 @@ index c1d0b05..c2ca791 100644
      plain_compile_begin(); NSError *e = nil;
      MTLComputePipelineDescriptor *cd = nil; id ps = nil;
      if (f && dva_on()) { cd = [MTLComputePipelineDescriptor new]; cd.computeFunction = f; ps = dva_lookup(1, cd); }
-@@ -570,11 +571,14 @@ static void dva_save(int wait_ms, int ending) {
+@@ -581,11 +582,14 @@ static void dva_save(int wait_ms, int ending) {
      return compile_done(ps, e, out);
  }
  static id<MTLRenderPipelineState> dva_rps(MTLRenderPipelineDescriptor *d, NSError **out) {
@@ -52,7 +53,7 @@ index c1d0b05..c2ca791 100644
      plain_compile_begin(); NSError *e = nil; id ps = nil; int arch = 0;
      if (@available(iOS 18.0, macOS 15.0, *)) arch = dva_on();
      if (arch) ps = dva_lookup(2, d);
-@@ -1768,7 +1772,7 @@ static void rop_f16_probe(void) {
+@@ -1779,7 +1783,7 @@ static void rop_f16_probe(void) {
          d.vertexFunction = [lib newFunctionWithName:@"clr_vs"];
          d.fragmentFunction = [lib newFunctionWithName:@"clr_fs_0_float"];
          d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
@@ -61,6 +62,58 @@ index c1d0b05..c2ca791 100644
          if (!ps) return;
          MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1 height:1 mipmapped:NO];
          td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared;
+@@ -18683,24 +18687,26 @@ static uint64_t nw_left_ns(void) {
+     uint64_t b = (uint64_t)(nw_budget_ms() * 1e6); return g_nw_spent < b ? b - g_nw_spent : 0;
+ }
+ static void nw_spend_ns(uint64_t ns) { g_nw_spent += ns; }
+-static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at once as Metal compiles side by side, at user-initiated QoS (a draw is missing meanwhile)
+-    static dispatch_queue_t q; static dispatch_once_t once;
+-    dispatch_once(&once, ^{ q = dispatch_queue_create("dm.nvn.pso-nowait", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0)); });
+-    return q;
++// The builds' own queues: as many serial queues as Metal compiles side by side (the performance cores), taken in turn, at user-initiated QoS (a draw is missing meanwhile).
++// engine-patches-next/0546: no build waits on a semaphore inside a concurrent queue any more, which parked one GCD thread per waiting build (up to GCD's 64) and starved the others
++enum { NW_QUEUES_MAX = 16 };
++static dispatch_queue_t nw_queue(void) {
++    static dispatch_queue_t q[NW_QUEUES_MAX]; static int nq; static _Atomic unsigned next; static dispatch_once_t once;
++    dispatch_once(&once, ^{ int pc = 0; size_t sz = sizeof pc; if (sysctlbyname("hw.perflevel0.physicalcpu", &pc, &sz, NULL, 0) || pc < 2) pc = 2; nq = pc < NW_QUEUES_MAX ? pc : NW_QUEUES_MAX;
++        dispatch_queue_attr_t a = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
++        for (int i = 0; i < nq; i++) q[i] = dispatch_queue_create("dm.nvn.pso-nowait", a); });
++    return q[atomic_fetch_add_explicit(&next, 1, memory_order_relaxed) % (unsigned)nq];
+ }
+ static id<MTLRenderPipelineState> pso_nw_get(const pso_key *k, NvShader *vs, NvShader *fs, int *fresh) {   // the submit thread
+-    static dispatch_semaphore_t sem; static dispatch_once_t once;
+-    dispatch_once(&once, ^{ int pc = 0; size_t sz = sizeof pc; if (sysctlbyname("hw.perflevel0.physicalcpu", &pc, &sz, NULL, 0) || pc < 2) pc = 2;
+-        sem = dispatch_semaphore_create(pc); g_nw = [NSMutableDictionary dictionary]; g_nw_failed = @0; });
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ g_nw = [NSMutableDictionary dictionary]; g_nw_failed = @0; });
+     NSData *kd = [NSData dataWithBytes:k length:sizeof *k]; *fresh = 0;
+     pthread_mutex_lock(&g_nw_mu); id v = g_nw[kd];
+     if (!v) {
+         g_nw[kd] = NSNull.null; *fresh = 1;
+         MTLRenderPipelineDescriptor *d = pso_desc(k, vs, fs, nil, 0); int off = !k->border;
+         bg_async(nw_queue(), ^{
+-            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+             NSError *e = nil; id<MTLRenderPipelineState> built = pso_build(d, off, &e);
+-            dispatch_semaphore_signal(sem);
+             pthread_mutex_lock(&g_nw_mu); g_nw[kd] = built ? (id)built : (id)g_nw_failed; pthread_cond_broadcast(&g_nw_cv); pthread_mutex_unlock(&g_nw_mu);
+         });
+         v = NSNull.null;
+@@ -21384,7 +21390,14 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
+ enum { TU_IDLE = 30, TU_MAX_DEF = 256, TU_EVERY_DEF = 10 };
+ #endif
+ // DM_NVN_RT_DEAD_MAX / DM_NVN_RT_DEAD_EVERY override the two (for A/B runs: 256 and 10 are the pacing before L6.3, 32 and 2 iOS's now)
+-static uint32_t tu_env(const char *name, uint32_t def) { const char *e = getenv(name); int v = e && *e ? atoi(e) : 0; return v > 0 ? (uint32_t)v : def; }
++// engine-patches-next/0546: read once (tu_tick runs at every submission; a getenv there raced the front end's setenv on the main thread), 0 when unset
++static uint32_t tu_env_read(const char *name) { const char *e = getenv(name); int v = e && *e ? atoi(e) : 0; return v > 0 ? (uint32_t)v : 0; }
++static uint32_t tu_env(const char *name, uint32_t def) {
++    static uint32_t max_v, every_v; static dispatch_once_t once;
++    dispatch_once(&once, ^{ max_v = tu_env_read("DM_NVN_RT_DEAD_MAX"); every_v = tu_env_read("DM_NVN_RT_DEAD_EVERY"); });
++    uint32_t v = !strcmp(name, "DM_NVN_RT_DEAD_MAX") ? max_v : every_v;
++    return v ? v : def;
++}
+ #define TU_MAX (tu_env("DM_NVN_RT_DEAD_MAX", TU_MAX_DEF))
+ #define TU_EVERY (tu_env("DM_NVN_RT_DEAD_EVERY", TU_EVERY_DEF))
+ // DM_LOW_MEMORY: unused for 1 s (tu_idle) and looked for every 100 ms (tu_period, tu_tick) instead of 3 s and every TU_EVERY, so a target another drew over goes about 2.9 s
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
 index 5ace11b..bd2f209 100644
 --- a/dm/gfx/tests/Makefile

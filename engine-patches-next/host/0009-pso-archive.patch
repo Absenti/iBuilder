@@ -7,7 +7,7 @@ iOSBuilder paches/0009: a per-game MTLBinaryArchive for the pipelines built thro
 nvn_mtl.m: load/prebuild_loadable.sh step 1b). Bounded: size cap, pending cap, batches on a utility queue. See docs/DECISIONS.md trap 83.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 5719dfc..73c2427 100644
+index 4d0457d..b2d6cf7 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -142,6 +142,160 @@ static id compile_done(id result, NSError *error, NSError **out) {

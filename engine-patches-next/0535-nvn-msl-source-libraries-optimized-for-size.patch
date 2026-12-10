@@ -41,10 +41,10 @@
 # Apply with: patch -p1, to the tree out-stage/out-engine/engine + engine-patches/0401..0534, in the order of the numbers of this folder (scripts/build-host.sh does).
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 446fa45..21da188 100644
+index 987b6d2..e6418f4 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -11756,6 +11756,32 @@ static void pso_user_record(const char *fmt, ...) {
+@@ -11767,6 +11767,32 @@ static void pso_user_record(const char *fmt, ...) {
      if (lib && path.lastPathComponent.length) objc_setAssociatedObject(lib, &g_lib_file, path.lastPathComponent, OBJC_ASSOCIATION_COPY_NONATOMIC);
      return lib;
  }
@@ -77,7 +77,7 @@ index 446fa45..21da188 100644
  // Metal retains a library's input data while its functions live. Borrowing one file mapping per library kept tens of thousands of separate VM regions in #2965's restricted iOS task
  // map. For packed shader images (b-<chain>.img), msl_image_whole_init maps the image once when the task map fits it plus a 2 GiB reserve and hands Metal dispatch_data subranges:
  // one VM mapping and clean reclaimable file pages on both macOS and iOS. Loose files (--shader-files, partial rebuilds) and images that do not fit whole follow lib_borrow: on iOS,
-@@ -11859,6 +11885,7 @@ static int lib_copy_mode(void) {
+@@ -11870,6 +11896,7 @@ static int lib_copy_mode(void) {
      if (m == MAP_FAILED) { if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:map_errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"mmap failed %@", path]}]; return nil; }
      return lib_mark_file(lib_from_map((msl_map){.data = m, .size = len, .base = m, .base_len = len}, err), path);
  }

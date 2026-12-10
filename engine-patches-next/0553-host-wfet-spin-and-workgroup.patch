@@ -2,7 +2,7 @@
 # engine-patches-next only: Apple Silicon FEAT_WFxT power-saving spin pause (dm_spin.h, DM_WFET) and frame workgroup coordination (frame_wg.h, DM_FRAME_WG); test t_wfet_wg.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index f454026..519dfa0 100644
+index 52e5730..0b9b391 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -25,6 +25,8 @@
@@ -14,7 +14,7 @@ index f454026..519dfa0 100644
  #if TARGET_OS_IPHONE
  #include <os/proc.h>   // os_proc_available_memory: for the memory readout line
  #endif
-@@ -3194,6 +3196,7 @@ void mtl_prepare(void) {
+@@ -3205,6 +3207,7 @@ void mtl_prepare(void) {
  enum { MLZ_W_NONE, MLZ_W_LOAD, MLZ_W_LOAD_S, MLZ_W_OWN_CLEAR, MLZ_W_CLEAR_ONLY, MLZ_W_VIEW, MLZ_W_POOL, MLZ_W_SAMPLE, MLZ_W_COPY_SRC, MLZ_W_COPY_DST, MLZ_W_CLEAR_TEX,
         MLZ_W_CPU, MLZ_W_DLSS, MLZ_W_NOT_FUSED, MLZ_W_REMADE, MLZ_W_AHEAD, MLZ_W_PASS, MLZ_W_RELEASE, MLZ_W_MAKE, MLZ_W_HEAP, MLZ_W_N };
  void mtl_sub_begin(void) {
@@ -22,7 +22,7 @@ index f454026..519dfa0 100644
      mtl_init(); g_sub_serial++; g_seg = 0; g_vis_need = 1; g_fb_tiled_bar = 0;   // until its first samples-passed reset or report (vis_need_scan)
      g_msf_n = 0;   // 0542: a plan names an op of one submission's command memory (freed after it; a new one can reuse the address)
      treg_sparse_notes();   // the mappings made before this submission
-@@ -34332,6 +34335,7 @@ static void hud_layer(CAMetalLayer *layer) {
+@@ -34352,6 +34355,7 @@ static void hud_layer(CAMetalLayer *layer) {
      });
  }
  static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint64_t frame, uint64_t ticket, const int crop[4], uint64_t ev_val, unsigned flags, id<CAMetalDrawable> supplied, double target_ts, double latch_ts, uint64_t snap_v, uint64_t pin_serial, int *pin_handed) {

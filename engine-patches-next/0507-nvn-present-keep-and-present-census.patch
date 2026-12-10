@@ -51,10 +51,10 @@ index 777beef..771b798 100644
          trow(f, "@rt_load_mb", (l - pl) / 1048576.0); trow(f, "@rt_store_mb", (st - pst) / 1048576.0); trow(f, "@pass_full_rw", (double)(fu - pf));
          uint64_t udc = mtl_udc_saved_bytes(); trow(f, "@unwritten_dc_mb", (udc - pudc) / 1048576.0);
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 94565f6..a30b2bf 100644
+index c1b0ed1..bf2509d 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -9994,6 +9994,49 @@ void mtl_ab_gpu(uint64_t f, double gpu_ms, double frame_ms) {
+@@ -10005,6 +10005,49 @@ void mtl_ab_gpu(uint64_t f, double gpu_ms, double frame_ms) {
  }
  
  static uint64_t g_sd_dead_bytes, g_sd_n_dead, g_sd_n_all;
@@ -104,7 +104,7 @@ index 94565f6..a30b2bf 100644
  static void sd_finish(void);
  static int pf_is_float(MTLPixelFormat f) {   // Float color formats that can store NaN (sentinel choice for the load-elision probe; RGB9E5 cannot store NaN and does not count)
      switch (f) { case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float: case MTLPixelFormatR32Float:
-@@ -23350,6 +23393,9 @@ static void sd_finish(void) {
+@@ -23361,6 +23404,9 @@ static void sd_finish(void) {
      if (ds_tex) for (int i = 0; i < g_nsd; i++) { sd_att *t = &g_sd[i]; if (t->depth && t->fam_tex == ds_tex && !(udc_on() && t->load && !t->wrote)) ds_store = 1; }
      for (int i = 0; i < g_nsd; i++) {
          sd_att *t = &g_sd[i]; int udc_dead = udc_on() && t->load && !t->wrote;
@@ -114,7 +114,7 @@ index 94565f6..a30b2bf 100644
          // A loaded color tile with no raster output or clear holds only the old memory contents. Storing it can overwrite image writes to the same texture
          // (Dark Souls' image-only AO pass). This is required for correctness even when store optimizations are disabled; mixed tile/image writers retain their store.
          int img_dead = t->depth == 0 && t->load && t->img && !t->rast;
-@@ -31587,15 +31633,15 @@ void mtl_exec(const uint8_t *p) {
+@@ -31598,15 +31644,15 @@ void mtl_exec(const uint8_t *p) {
                  state_op(h.op, a); tf_state_gpu(b); break; }
              case OP_PRIM_RESTART: state_op(h.op, a); break;
              case OP_RAST_DISCARD: PD("Y rasterizer discard %d", ((const p_rast_discard *)a)->on); state_op(h.op, a); break;
@@ -133,7 +133,7 @@ index 94565f6..a30b2bf 100644
                  break; }
              case OP_DLSS: g_fb_tiled_bar = 0; dlss_eval(a); break;
              case OP_AS_BUILD: as_exec_build(a); break;
-@@ -34311,6 +34357,9 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
+@@ -34322,6 +34368,9 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
          src = tex_made(t);
      }
      if (!src) { pres_seen_frame(atomic_load(&g_cur_frame)); return 0; }

@@ -81,10 +81,10 @@
 # that tree moves: the index lines below are the blobs it was cut against.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 21da188..d3d6326 100644
+index e6418f4..a35c7fa 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -4910,7 +4910,81 @@ static void gpu_capture_frame(uint64_t f) {
+@@ -4921,7 +4921,81 @@ static void gpu_capture_frame(uint64_t f) {
          else MLOG("[RED] DM_GPU_CAPTURE: the capture did not start: %s", err.localizedDescription.UTF8String);
      } else if (g_cap_on && f >= (uint64_t)g_cap_f0 + (uint64_t)g_cap_n) { [m stopCapture]; g_cap_on = 0; g_cap_f0 = -1; gpu_thr = 0; MLOG("DM_GPU_CAPTURE: capture stopped at frame %llu (the trace is written in the background)", (unsigned long long)f); }
  }
@@ -167,7 +167,7 @@ index 21da188..d3d6326 100644
  // GPU timing registration: gpu_tag_begin(frame) before commit, gpu_tag_done(frame, GPU start, GPU end) on completion (seconds on the CACurrentMediaTime base).
  // g_gpu[k].frame stores frame + 1 (0 = empty slot, distinct from frame 0). When a new frame claims slot k, frame is cleared to 0 while fields reset and published with pending = 1
  // last (release), so readers never observe a newly claimed slot with pending = 0.
-@@ -9987,7 +10061,7 @@ static void pass_dims(MTL4RenderPassDescriptor *pd, NSUInteger nc, NSUInteger *w
+@@ -9998,7 +10072,7 @@ static void pass_dims(MTL4RenderPassDescriptor *pd, NSUInteger nc, NSUInteger *w
  void ms_after(void);
  // ---------- Attachment stores: at pass end, an attachment this pass did not change is not written back ----------
  // On TBDR every attachment is written back to memory in full when the pass ends; Switch (Maxwell immediate-mode rendering) has no such cost.
@@ -176,7 +176,7 @@ index 21da188..d3d6326 100644
  // Depth and stencil have independent store decisions, even in one combined texture.
  // Eight color targets therefore need ten records (XC2 uses the full set).
  enum { SD_ATT_MAX = 8 + 2 };
-@@ -11006,6 +11080,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -11017,6 +11091,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
          }
      }
      // Bandwidth ledger: attachments with Load count as load, all attachments count as store (currently always Store)
@@ -184,7 +184,7 @@ index 21da188..d3d6326 100644
      int nload = 0, natt = 0;
      for (int i = 0; i < R.rt.n; i++) {
          MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i];
-@@ -11033,20 +11108,22 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -11044,20 +11119,22 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
      {
          // A standalone clear has already stored before this pass; only a clear load action here writes this pass's tiles.
          for (int i = 0; i < R.rt.n && i < 8; i++) { MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i]; if (!c.texture || bcrt_is(c.texture)) continue;
@@ -211,7 +211,7 @@ index 21da188..d3d6326 100644
                     if (!g_sd[g_nsd].wrote) g_sd_pend |= 1u << 9;
                     g_sd_pend |= 1u << 10;
                     g_nsd++;
-@@ -23536,6 +23613,7 @@ static void sd_finish(void) {
+@@ -23547,6 +23624,7 @@ static void sd_finish(void) {
          int img_dead = t->depth == 0 && t->load && t->img && !t->rast;
          int dead = (udc_dead || img_dead) && !(ds_store && t->depth && t->fam_tex == ds_tex);
          MTLStoreAction sa = dead ? MTLStoreActionDontCare : MTLStoreActionStore;
@@ -219,7 +219,7 @@ index 21da188..d3d6326 100644
          if (t->depth == 1) [g_enc setDepthStoreAction:sa]; else if (t->depth == 2) [g_enc setStencilStoreAction:sa]; else [g_enc setColorStoreAction:sa atIndex:(NSUInteger)t->idx];
          if (!dead && t->fam_tex) {
              fam_mark_valid((__bridge id<MTLTexture>)t->fam_tex);
-@@ -30191,6 +30269,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+@@ -30202,6 +30280,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
      }
      if (!fam_full_d && fam_owner(s, NULL) != fam_owner(d, NULL)) fam_prepare_write(d, 0);
      if (c->flags & DM_COPY_RESOLVE) {   // Downsample: multisample resolve into the single-sample destination (depth takes sample 0); with equal sample counts it is a plain whole copy

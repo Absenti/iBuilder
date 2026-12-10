@@ -5,10 +5,10 @@
 # --- header of the shipped patch (iOSBuilder paches/0006-guest-as-at.patch), unchanged ---
 
 diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
-index 39c2f11..91bcecd 100644
+index f3199ca..fb6bfa9 100644
 --- a/dm/host/hle_svc.c
 +++ b/dm/host/hle_svc.c
-@@ -529,24 +529,42 @@ static void mem_init_once(void) {
+@@ -535,24 +535,42 @@ static void mem_init_once(void) {
  #else
      int expand_stack = 0, expand_alias = 0;
  #endif

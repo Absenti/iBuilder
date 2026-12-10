@@ -16,10 +16,10 @@
 # also runs host/0014's prog_pend_skip cases (that code is not in this tree; see host/0014). Chain identity unchanged. Not verified on the iPhone.
 #
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 7df2d41..d6cd3e0 100644
+index 8fc354a..7b226eb 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -10278,7 +10278,14 @@ static int tex_once_target(id<MTLTexture> t) {
+@@ -10289,7 +10289,14 @@ static int tex_once_target(id<MTLTexture> t) {
      if (!t) return 0;
      id<MTLTexture> root = t; while (root.parentTexture) root = root.parentTexture;
      MTLTextureType tt = root.textureType;
@@ -35,7 +35,7 @@ index 7df2d41..d6cd3e0 100644
  }
  static struct { uint32_t cfmt[8], dfmt, sfmt, samples; int hd, hs; NSUInteger tw, th; uint64_t serial; int layered; uint8_t bare, has_color, once_target;
      const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
-@@ -11011,6 +11018,14 @@ static int bcrt_view(id<MTLTexture> base, const view_t *v, MTLPixelFormat *pf_ou
+@@ -11022,6 +11029,14 @@ static int bcrt_view(id<MTLTexture> base, const view_t *v, MTLPixelFormat *pf_ou
  static bcrt_t g_bcrt[8];
  static __strong id<MTLTexture> g_bcrt_sh[8]; static __strong id<MTLBuffer> g_bcrt_buf[8];
  static int bcrt_is(id<MTLTexture> t) { for (int i = 0; i < g_nbcrt; i++) if (t && g_bcrt[i].shadow == t) return 1; return 0; }
@@ -50,7 +50,7 @@ index 7df2d41..d6cd3e0 100644
  static void bcrt_flush(void) {
      int n = g_nbcrt; g_nbcrt = 0;
      for (int i = 0; i < n; i++) { bcrt_t e = g_bcrt[i]; g_bcrt[i] = (bcrt_t){0};
-@@ -11491,7 +11506,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -11502,7 +11517,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
          g_pass.bare = (uint8_t)bare;
          for (int i = 0; i < R.rt.n && i < 8; i++) { id<MTLTexture> t = R.rt.color[i] ? pd.colorAttachments[i].texture : nil;
              if (t) { g_pass.cfmt[i] = (uint32_t)t.pixelFormat; g_pass.samples = (uint32_t)t.sampleCount; g_pass.has_color = 1;

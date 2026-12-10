@@ -22,10 +22,10 @@
 #   entries, and a source guard that pool_census holds no double, no "%.0f", no "1e9"; `make -C dm/gfx/tests GAME=<profile> check_t_pool_census`).
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 600b1ea..6c444cb 100644
+index 7fbebae..3d33baa 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -9559,7 +9559,37 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
+@@ -9570,7 +9570,37 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
  };
  static dispatch_data_t g_msl_slot_data[MSL_MAX_LIBS];
  #define g_msl_img_whole_state (g_msl_slots[0].whole_state)

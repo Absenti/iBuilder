@@ -112,10 +112,10 @@ index 3b6734b..029d868 100644
      pthread_mutex_lock(&g_vp_mu);
      for (int i = 0; i < g_nvp; i++) {
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index e52936e..600b1ea 100644
+index 1dd3ae8..7fbebae 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -16473,7 +16473,16 @@ static int arch_recent_present(void) {
+@@ -16484,7 +16484,16 @@ static int arch_recent_present(void) {
  static pthread_cond_t g_ser_cv = PTHREAD_COND_INITIALIZER;
  static int g_ser_compiles, g_ser_plain, g_ser_want;   // compiles under way, those without a capture period, serializations waiting or under way
  static _Atomic uint64_t g_ser_held_ns, g_ser_holds;   // compiles held back by a serialization: time in all, how many
@@ -132,7 +132,7 @@ index e52936e..600b1ea 100644
      pthread_mutex_lock(&g_ser_mu);
      if (g_ser_want) {
          uint64_t t0 = bp_now(); while (g_ser_want) pthread_cond_wait(&g_ser_cv, &g_ser_mu);
-@@ -16483,7 +16492,7 @@ static void ser_compile_enter(int plain) {
+@@ -16494,7 +16503,7 @@ static void ser_compile_enter(int plain) {
  }
  static void ser_compile_begin(void) { ser_compile_enter(0); }
  static void plain_compile_begin(void) { ser_compile_enter(1); }

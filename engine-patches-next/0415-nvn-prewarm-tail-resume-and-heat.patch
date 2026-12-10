@@ -62,6 +62,7 @@
 #   quitting is SIGTERM then _exit) no longer writes its rows into the first game's file. NOT done, not trivial: the pipeline archive of 0414 (made once per process, with its observer and
 #   atexit handler) and the prewarm's lists (g_warm_started), which a second game would still share. Test: t_session_reset (9 checks, through dm_gfx_teardown itself).
 
+# FIX 2026-12-11 (C-2.14): dva_drop_files and the 'cannot be opened: started again' path also remove pso_tail.tsv (dva_drop_tail_state), so tail resume state never outlives its archive.
 diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
 index c2d50d9..537add9 100644
 --- a/dm/gfx/nvn/hle_nvn.c
@@ -91,7 +92,7 @@ index 3004df2..b668e83 100644
  // External producers (the Vulkan layer, dm/gfx/vk): the shared Metal device; a serial for one of their textures; present it once their event reaches ev_val (ticket for mtl_present_wait)
  void *mtl_device(void);
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index a614827..82b53b8 100644
+index 9305689..2fc9631 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -87,6 +87,7 @@ static inline uint64_t tex_slot_h(const uint64_t *tex, const uint64_t *img, unsi
@@ -102,7 +103,28 @@ index a614827..82b53b8 100644
  #import <CommonCrypto/CommonDigest.h>
  #include <stdarg.h>
  #include <mach-o/dyld.h>
-@@ -18403,7 +18404,7 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
+@@ -283,7 +284,10 @@ static uint64_t dva_avail(void) {
+     return [id_ isEqualToString:g_dva_hdr];
+ }
+ static NSString *dva_fail_path(void) { return [g_dva_path stringByAppendingString:@".fail"]; }
+-static void dva_drop_files(void) { NSFileManager *fm = NSFileManager.defaultManager; [fm removeItemAtPath:g_dva_path error:nil]; [fm removeItemAtPath:g_dva_hdr_path error:nil]; [fm removeItemAtPath:dva_fail_path() error:nil]; }
++static NSString *warm_tail_state_path(void);
++// 0415: the prewarm tail's progress (pso_tail.tsv) goes with the archive: the pipelines it built are no longer kept, so the next start walks the seed list again
++static void dva_drop_tail_state(void) { NSString *t = warm_tail_state_path(); if (t) [NSFileManager.defaultManager removeItemAtPath:t error:nil]; }
++static void dva_drop_files(void) { NSFileManager *fm = NSFileManager.defaultManager; [fm removeItemAtPath:g_dva_path error:nil]; [fm removeItemAtPath:g_dva_hdr_path error:nil]; [fm removeItemAtPath:dva_fail_path() error:nil]; dva_drop_tail_state(); }
+ static void dva_tick(void); static void dva_write(int now);
+ static void dva_schedule(uint64_t ms) {   // g_dva_lk held
+     if (g_dva_tick_set || g_dva_manual) return; g_dva_tick_set = 1;
+@@ -349,7 +353,7 @@ static int dva_on(void) {
+                 atomic_store(&g_dva_count, existed ? had : 0);
+                 if (!g_dva_ar && existed) {   // unreadable: started again
+                     MLOG("pipeline binary archive: %s cannot be opened (%s): started again", name.UTF8String, err.localizedDescription.UTF8String);
+-                    [fm removeItemAtPath:g_dva_path error:nil]; [fm removeItemAtPath:g_dva_hdr_path error:nil]; existed = 0; err = nil;
++                    [fm removeItemAtPath:g_dva_path error:nil]; [fm removeItemAtPath:g_dva_hdr_path error:nil]; dva_drop_tail_state(); existed = 0; err = nil;
+                     g_dva_ar = dva_open_file(nil, &err);
+                 }
+                 if (!g_dva_ar) dva_off(err ? err.localizedDescription.UTF8String : "no archive made");
+@@ -18411,7 +18415,7 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
  // The prewarm runs the lines of its lists as tasks: a compute pipeline (C), every render pipeline (R) of one shader pair, or a native mesh pipeline (M). The pipelines of a pair share their
  // bases, so one worker builds them one after the other. The tasks keep the lists' order (a render pair at its first line). Legacy S rows are ignored; each pipeline loads its own shaders.
  // Shaders share one dictionary. Only one worker prepares a key, including its pulling entry; a failed warm load stays NSNull for this prewarm only.
@@ -111,7 +133,7 @@ index a614827..82b53b8 100644
  @implementation WarmTask @end
  static NSMutableDictionary *g_warm_dict; static os_unfair_lock g_warm_dict_lock = OS_UNFAIR_LOCK_INIT;
  @interface WarmLoad : NSObject { @public dispatch_group_t done; id shader; } @end
-@@ -18637,10 +18638,11 @@ static void warm_enqueue(WarmItem *item) {
+@@ -18645,10 +18649,11 @@ static void warm_enqueue(WarmItem *item) {
      NSMutableSet<NSString *> *seen_c = [NSMutableSet set], *stale = [NSMutableSet set]; long n = 0, drop = 0;
      NSMutableSet<NSData *> *seen_k = [NSMutableSet set];   // rows recorded before pso_key_norm that are one pipeline now
      NSMutableDictionary<NSString *, NSMutableSet<NSData *> *> *seen_mesh = [NSMutableDictionary dictionary];
@@ -124,7 +146,7 @@ index a614827..82b53b8 100644
          @autoreleasepool {
              NSData *data = pso_manifest_read_data(path);
              if (!data) { MLOG("[RED] cannot read prewarm list: %s", path.UTF8String); continue; }
-@@ -18651,6 +18653,7 @@ static void warm_enqueue(WarmItem *item) {
+@@ -18659,6 +18664,7 @@ static void warm_enqueue(WarmItem *item) {
                  const char *eol = memchr(p, '\n', (size_t)(end - p));
                  const char *le = eol ? eol : end;
                  p = eol ? eol + 1 : end;
@@ -132,7 +154,7 @@ index a614827..82b53b8 100644
                  size_t len = (size_t)(le - line);
                  if (!len || line[0] == '#') continue;
                  nl++;
-@@ -18667,7 +18670,7 @@ static void warm_enqueue(WarmItem *item) {
+@@ -18675,7 +18681,7 @@ static void warm_enqueue(WarmItem *item) {
                      [seen_c addObject:ckey];
                      if (warm_stale(ckey, stale) || stage_of(warm_map_stage(ckey)) != 5) continue;
                      if (max_lines > 0 && n >= max_lines) { capped = 1; drop++; continue; }
@@ -141,7 +163,7 @@ index a614827..82b53b8 100644
                  } else if (line[0] == 'R') {
                      if (!c1_len || c1_len > sizeof(pso_skey) * 2) continue;
                      memcpy(hex, c1, c1_len); hex[c1_len] = 0;
-@@ -18679,7 +18682,7 @@ static void warm_enqueue(WarmItem *item) {
+@@ -18687,7 +18693,7 @@ static void warm_enqueue(WarmItem *item) {
                      if (max_lines > 0 && n >= max_lines) { capped = 1; drop++; continue; }
                      NSString *pk = [NSString stringWithFormat:@"%@|%@", vkey, fkey];
                      t = pairs[pk];
@@ -150,7 +172,7 @@ index a614827..82b53b8 100644
                      [t->rs addObject:kd];
                  } else if (line[0] == 'M' && tab2) {
                      const char *c2 = tab2 + 1;
-@@ -18704,7 +18707,7 @@ static void warm_enqueue(WarmItem *item) {
+@@ -18712,7 +18718,7 @@ static void warm_enqueue(WarmItem *item) {
                      if ([seen_for_task containsObject:kd]) continue;
                      [seen_for_task addObject:kd];
                      if (max_lines > 0 && n >= max_lines) { capped = 1; drop++; continue; }
@@ -159,7 +181,7 @@ index a614827..82b53b8 100644
                      t->rs = [NSMutableArray arrayWithObject:kd];
                      [tasks addObject:t];
                  } else continue;
-@@ -18783,11 +18786,12 @@ static void warm_task(WarmTask *t) {
+@@ -18791,11 +18797,12 @@ static void warm_task(WarmTask *t) {
  // The end of a prewarm. walked_all: every line of the lists was asked for (warm_finish: the prewarm that ran whole, before the first frame, in the background, or as the tail of a split one),
  // and only then may the archive's sweep run: with DM_PSO_PREPARE_PERCENT the head alone is not "the lists' pipelines were asked for", and a file only a tail pipeline lives in would go.
  // keep_dict: the head of a split prewarm ends here and its tail goes on with warm_shader, whose dictionary and load table must stay until the tail has joined (the tail's own end drops them)
@@ -173,7 +195,7 @@ index a614827..82b53b8 100644
      if (g_warm_mps) MLOG("pipeline prewarm: %llu native task / mesh pipelines; so far %llu taken from the pipeline archive, %llu built and captured for it, %llu built without it",
                           (unsigned long long)g_warm_mps, (unsigned long long)g_mtk_arch, (unsigned long long)g_mtk_built, (unsigned long long)g_mtk_dev);
      char again[96] = "";   // only a compacting start captures bases again
-@@ -18859,7 +18863,12 @@ static int prepare_percent(void) {
+@@ -18867,7 +18874,12 @@ static int prepare_percent(void) {
      if (!p) { MLOG("DM_PSO_PREPARE_PERCENT=%s is not a whole number from 1 to 100: ignored, every line of the prewarm lists is built before the first frame", e); return 100; }
      return p;
  }
@@ -187,7 +209,7 @@ index a614827..82b53b8 100644
  // The lines a task stands for: a render task is one line per pipeline of its pair (every one is counted into g_warm_done), any other task one line
  static long warm_task_lines(const WarmTask *t) { return t->kind == 1 ? (long)t->rs.count : 1; }
  // head: how many of the tasks, from the first, this step builds (all of them unless DM_PSO_PREPARE_PERCENT split the list); lines: the lines those tasks stand for, the screen's total
-@@ -19571,29 +19580,100 @@ int mtl_pso_prebuild_tool(void) {
+@@ -19579,29 +19591,100 @@ int mtl_pso_prebuild_tool(void) {
  //    says every line was asked for. The head's end cleared g_warm_running, so the prebuild that follows it ran as it always did
  // A draw that comes before the worker reached its pipeline builds it on demand, as for any pipeline the lists do not hold: the pipeline the worker builds later is claimed only if no
  // one is there yet (warm_claim)
@@ -294,7 +316,7 @@ index a614827..82b53b8 100644
      } });
  }
  static void warm_start(void) {
-@@ -19601,6 +19681,11 @@ static void warm_start(void) {
+@@ -19609,6 +19692,11 @@ static void warm_start(void) {
      const char *manifest_env = getenv("DM_PSO_MANIFEST");
      NSArray<NSString *> *paths = warm_paths(manifest_env);
      if (!paths) return;

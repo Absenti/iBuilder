@@ -15,10 +15,10 @@
 # Tests (M1 Pro): t_mem_headroom 18 checks x 3 (on, DM_MEM_PRESSURE=0, DM_NVN_MEM_PRESSURE=0), 0 failed; in HOST_TESTS_EXTRA of the switch (scripts/lib-engine-next.sh).
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 4b0ee5b..f29591d 100644
+index abfcee2..5ef48ce 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -1368,6 +1368,43 @@ static void mem_pressure_start(void) {
+@@ -1379,6 +1379,43 @@ static void mem_pressure_start(void) {
      } });
      dispatch_resume(src);
  }
@@ -62,7 +62,7 @@ index 4b0ee5b..f29591d 100644
  // The R32 storage under a 32-bit colour texture that takes image atomics (tex_upgrade): resident as long as the colour view over it lives, which is what the game's names hold
  @interface NvAtomicRaw : NSObject { @public id<MTLTexture> raw; } @end
  @implementation NvAtomicRaw
-@@ -5014,7 +5051,7 @@ static void mla_frame(uint64_t f) {
+@@ -5025,7 +5062,7 @@ static void mla_frame(uint64_t f) {
               (unsigned long long)g_mla.resolve, (unsigned long long)g_mla.resolve_later, (unsigned long long)g_mla.resolve_same,
               (unsigned long long)g_mla.load_undef, (unsigned long long)g_mla.alias, (unsigned long long)g_mla.alias_same, (unsigned long long)g_mla.clean);
  }

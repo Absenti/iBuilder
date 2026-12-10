@@ -19,10 +19,10 @@
 # Use: DM_NVN_UP_BATCH_MB=48 in app/profiles/0400486024DEC000.env.txt.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 3c5cb16..e52936e 100644
+index ea690f9..1dd3ae8 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -6183,7 +6183,13 @@ static int bcd_fmt(uint32_t f) {
+@@ -6194,7 +6194,13 @@ static int bcd_fmt(uint32_t f) {
  static size_t g_up_staging_bytes;
  // DM_LOW_MEMORY: 16 MiB a batch (two 8 MiB blocks), so a loading burst holds at most about three batches of staging in flight instead of three of 128 MiB. The cost: such a burst is
  // cut into more batches, each its own upload command buffer, and the fourth waits for its slot's previous batch on the GPU (up_begin, WS_UPALLOC): slower loading and streaming

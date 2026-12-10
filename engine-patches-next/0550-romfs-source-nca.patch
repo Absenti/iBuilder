@@ -26,8 +26,9 @@ tables that changed...), a file past the mapped range (EINVAL).  A DMSRC001 imag
                            romfs_image_has_src, the seam's close in romfs_image_close
   dm/host/hle_fs.c         dm_romfs_set_fs_ops, ReadFile through romfs_image_has_src, img_open's log lines
 
+# FIX 2026-12-11 (C-2.10): vf_build_pair and the AR base segment read through the source seam (romfs_image_src_pread) when the image has one, not the fd.
 diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
-index c9a0bbf..329b27d 100644
+index c9a0bbf..0e5f266 100644
 --- a/dm/host/hle_fs.c
 +++ b/dm/host/hle_fs.c
 @@ -170,11 +170,23 @@ static int rm_tree(const char *p);
@@ -56,7 +57,63 @@ index c9a0bbf..329b27d 100644
  // The entry a path names in an image: each component is a binary search of its directory's children, which the packer sorted by name (bytes, a shorter prefix first)
  static int64_t img_find(const romfs_img *m, const char *rest) {
      uint64_t k = 0;
-@@ -2096,7 +2108,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
+@@ -1413,6 +1425,7 @@ HLE_FORCE("_ZN2nn2fs7UnmountEPKc", "fsp-srv; releases save, add-on content and c
+ typedef struct {
+     uint64_t at, n, src;
+     int fd;               // base ARD fd (borrowed if base_is_img, owned by pair->base_fd if !base_is_img), or -1 for mod segments
++    const romfs_img *src_img;   // engine-patches/0550: the base image when its data region is a hole (DirectArchive): the base segment is read through its container or the app's seam
+     char *path;           // mod file host path (owned; NULL for base segment)
+ } vf_seg;
+ 
+@@ -1750,6 +1763,11 @@ static void vf_members_free(vf_member *mem, int nmem) {
+     for (int i = 0; i < nmem; i++) free(mem[i].path);
+     free(mem);
+ }
++// engine-patches/0550: n bytes of an image's data at its offset `at`; a DirectArchive image (DMSRC001 / DMSRC002) has a hole there, its bytes are in the container (or behind the app's seam)
++static int vf_img_read(const romfs_img *img, int fd, void *buf, size_t n, uint64_t at) {
++    if (img && romfs_image_has_src(img)) return romfs_image_src_pread(img, at, buf, n) == (ssize_t)n;
++    return romfs_image_read(fd, buf, n, (off_t)at);
++}
+ // Build a refcounted virtual archive pair off g_path_lock and g_vf_lock. Returns NULL when the archive is not ARH1, has no matching mod files, or fails validation.
+ static vf_pair_t *vf_build_pair(int mi, uint64_t mount_gen, const char *mnt_name, const char *mnt_dir, const romfs_img *img,
+                                 const char *stem, const char *arh_rest, const char *ard_rest,
+@@ -1766,7 +1784,7 @@ static vf_pair_t *vf_build_pair(int mi, uint64_t mount_gen, const char *mnt_name
+     }
+     // Check magic before allocating the full index buffer: non-ARH1 .arh files exit quietly without a large read
+     uint8_t hdr[4];
+-    if (an < ARH1_HEADER || an > (1u << 30) || !romfs_image_read(afd, hdr, 4, (off_t)asrc) || memcmp(hdr, "arh1", 4)) {
++    if (an < ARH1_HEADER || an > (1u << 30) || !vf_img_read(img, afd, hdr, 4, asrc) || memcmp(hdr, "arh1", 4)) {
+         if (!img) close(afd);
+         return NULL;
+     }
+@@ -1776,7 +1794,7 @@ static vf_pair_t *vf_build_pair(int mi, uint64_t mount_gen, const char *mnt_name
+         if (!img) close(afd);
+         return NULL;
+     }
+-    if (!romfs_image_read(afd, idx, an, (off_t)asrc) || arh1_open(idx, an, &a)) {
++    if (!vf_img_read(img, afd, idx, an, asrc) || arh1_open(idx, an, &a)) {
+         LOG("[RED] fs archive %s:%s: not an ARH1 index the host can read; its mod folders' files are not packed in", mnt_name, arh_rest);
+         free(idx); if (!img) close(afd);
+         return NULL;
+@@ -1872,7 +1890,7 @@ static vf_pair_t *vf_build_pair(int mi, uint64_t mount_gen, const char *mnt_name
+     p->idx = idx; p->idx_size = an;
+     p->ard_seg = segs; p->nard_seg = nmem + 1;
+     p->base_fd = base_fd; p->base_is_img = img != NULL;
+-    segs[0] = (vf_seg){ .at = 0, .n = dn, .src = dsrc, .fd = img ? img->fd : base_fd, .path = NULL };
++    segs[0] = (vf_seg){ .at = 0, .n = dn, .src = dsrc, .fd = img ? img->fd : base_fd, .src_img = img && romfs_image_has_src(img) ? img : NULL, .path = NULL };
+     uint64_t at = (dn + 15) & ~15ull, added = 0;
+     p->ard_size = dn;
+     for (int i = 0; i < nmem; i++) {
+@@ -2077,7 +2095,7 @@ static Result vf_read_ard(const vf_pair_t *p, int64_t off, void *buf, size_t sz,
+             vf_mod_fd_put(mfd, fd_slot);
+             if (e != RES_OK) return e;
+         } else {
+-            Result e = read_at(g->fd, NULL, (int64_t)(g->src + (pos - g->at)), (uint8_t *)buf + got, n, &r, &reprep);
++            Result e = read_at(g->fd, g->src_img, (int64_t)(g->src + (pos - g->at)), (uint8_t *)buf + got, n, &r, &reprep);
+             if (e != RES_OK) return e;
+         }
+         got += r;
+@@ -2096,7 +2114,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
          const img_ent *x = &g_mnt[IMG_M(h)].img->e[IMG_K(h)];
          fd = g_mnt[IMG_M(h)].img->fd; base = (int64_t)x->a;
          // DirectArchive: the data region is a hole, the bytes are in the container.

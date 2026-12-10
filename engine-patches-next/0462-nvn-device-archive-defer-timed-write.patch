@@ -28,7 +28,7 @@
 #   return; the success path's log line is the same. Applies after 0461, as before.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 82b53b8..cd3fd11 100644
+index 2fc9631..e3edf5d 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -179,9 +179,11 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
@@ -53,7 +53,7 @@ index 82b53b8..cd3fd11 100644
  static int (*g_dva_thermal)(void);   // the thermal state (NSProcessInfoThermalState's values); tests set it, NULL: the system's
  static uint64_t (*g_dva_avail)(void);   // available memory in bytes; tests set it, NULL: os_proc_available_memory on iOS, unlimited on the Mac
  static int g_dva_fail_next;   // tests: the next write fails as a failed serialization would
-@@ -377,11 +379,26 @@ static void dva_write(int now) {
+@@ -387,11 +389,26 @@ static void dva_write(int now) {
      if (!dirty) return;
      uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), iv = dva_interval_ns();
      if (!now && t - g_dva_last_ser_ns < iv) { os_unfair_lock_lock(&g_dva_lk); dva_schedule((iv - (t - g_dva_last_ser_ns)) / 1000000ull + 50); os_unfair_lock_unlock(&g_dva_lk); return; }
@@ -82,7 +82,7 @@ index 82b53b8..cd3fd11 100644
      @autoreleasepool { ok = !g_dva_fail_next && [g_dva_ar serializeToURL:[NSURL fileURLWithPath:tmp] error:&err]; }
      if (g_dva_fail_next) { g_dva_fail_next = 0; err = [NSError errorWithDomain:@"dm" code:1 userInfo:@{NSLocalizedDescriptionKey: @"a test's failed write"}]; }
      ser_end();
-@@ -395,8 +412,8 @@ static void dva_write(int now) {
+@@ -406,8 +423,8 @@ static void dva_write(int now) {
          os_unfair_lock_lock(&g_dva_lk); g_dva_dirty = 0; unsigned waiting = (unsigned)g_dva_pend.count;
          if (sz >= g_dva_cap && !g_dva_capped) { g_dva_capped = 1; atomic_fetch_add(&g_dva_dropped, g_dva_pend.count); [g_dva_pend removeAllObjects]; MLOG("pipeline binary archive: %.1f MB reached the %.0f MB cap: nothing more is added, the archive stays in use", sz / 1048576.0, g_dva_cap / 1048576.0); }
          os_unfair_lock_unlock(&g_dva_lk);

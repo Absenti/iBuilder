@@ -13,7 +13,7 @@ index 5db611d..fd156db 100644
  
  // The choice is kept for the next start too: the game's settings file (Documents/games/<id>/settings.tsv, what the
  // settings sheet writes and the boot reads), found beside DM_SAVE (Documents/games/<id>/save).
-@@ -277,6 +279,26 @@ static BOOL env_on(const char *env, BOOL fallback)
+@@ -277,6 +279,25 @@ static BOOL env_on(const char *env, BOOL fallback)
      if (mtl_low_latency_set != NULL && mtl_low_latency_on != NULL)
          [items addObject:toggle(@"Low latency", @"bolt", mtl_low_latency_on() != 0, ^(BOOL on) {
              mtl_low_latency_set(on); setting_keep("DM_PRESENT_DRAIN", on ? "1" : "0"); setting_keep("DM_PRESENT_LATCH", on ? "1" : "0"); })];
@@ -29,7 +29,6 @@ index 5db611d..fd156db 100644
 +            UIAction *a = [UIAction actionWithTitle:labels[i] image:nil identifier:nil handler:^(UIAction *x) {
 +                (void)x;
 +                mtl_present_sharp_milli_set(milli);
-+                setenv("DM_PRESENT_SHARP", str, 1);
 +                setting_keep("present_sharp", str);
 +            }];
 +            a.state = abs(cur - milli) < 80 ? UIMenuElementStateOn : UIMenuElementStateOff;
@@ -40,7 +39,7 @@ index 5db611d..fd156db 100644
      // A shader the game's library lacks is translated while the game runs (paches/0008, the app's shim reads the choice at
      // each new shader): pause the game a moment so the object is drawn from its first frame, keep playing (it appears a
      // moment later), or draw without it.
-@@ -299,6 +321,21 @@ static BOOL env_on(const char *env, BOOL fallback)
+@@ -299,6 +320,21 @@ static BOOL env_on(const char *env, BOOL fallback)
      return [UIMenu menuWithTitle:@"Game" image:[UIImage systemImageNamed:@"slider.horizontal.3"] identifier:nil options:0 children:items];
  }
  
@@ -62,7 +61,7 @@ index 5db611d..fd156db 100644
  // The gear's menu (GameMenu.swift in the official front end): the controller layout, the game's live settings, then Quit game.
  DM_EXPORT void *dm_game_menu(void)
  {
-@@ -321,6 +358,15 @@ static BOOL env_on(const char *env, BOOL fallback)
+@@ -321,6 +357,15 @@ static BOOL env_on(const char *env, BOOL fallback)
              fps_set(on);
          }];
          fps.state = fps_wanted() ? UIMenuElementStateOn : UIMenuElementStateOff;
@@ -78,7 +77,7 @@ index 5db611d..fd156db 100644
          UIAction *quit = [UIAction actionWithTitle:@"Quit game" image:nil identifier:nil handler:^(UIAction *x) {
              (void) x;
              [NSNotificationCenter.defaultCenter postNotificationName:@"GameAppQuitRequested" object:nil];
-@@ -330,7 +376,7 @@ static BOOL env_on(const char *env, BOOL fallback)
+@@ -330,7 +375,7 @@ static BOOL env_on(const char *env, BOOL fallback)
          [top addObjectsFromArray:front_edit_menu_elements()];       // Edit controls (load/front_edit.m)
          [top addObjectsFromArray:front_pads_menu_elements()];       // Controllers (load/front_pads.m)
          [top addObjectsFromArray:front_capture_menu_elements()];    // Capture (load/front_capture.m)

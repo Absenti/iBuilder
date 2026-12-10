@@ -42,11 +42,12 @@
 #
 # Apply with: `patch -p1` at the root of the engine tree, after 0543 (scripts/build-host.sh does, in name order).
 
+# FIX 2026-12-11 (C-2.20): DM_NVN_MEMLESS_AB is parsed with strtol and an end check; junk or negative values mean off (-1).
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 7574a62..63b7836 100644
+index 12ce9c8..78d24b8 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -3073,6 +3073,9 @@ void mtl_prepare(void) {
+@@ -3084,6 +3084,9 @@ void mtl_prepare(void) {
  static void mlz_made(const tex_t *t);                                         // tex_mtl_ makes a host texture: over a memoryless range, an engine path asked for its private texture
  static id<MTLTexture> mlz_twin(const tex_t *t);                               // the twin a memoryless range is attached as (rt_dims, msf_plan, geo_color_omit_): its size and format
  static void mlz_frame(uint64_t f);                                            // mtl_set_frame
@@ -56,7 +57,7 @@ index 7574a62..63b7836 100644
  enum { MLZ_W_NONE, MLZ_W_LOAD, MLZ_W_LOAD_S, MLZ_W_OWN_CLEAR, MLZ_W_CLEAR_ONLY, MLZ_W_VIEW, MLZ_W_POOL, MLZ_W_SAMPLE, MLZ_W_COPY_SRC, MLZ_W_COPY_DST, MLZ_W_CLEAR_TEX,
         MLZ_W_CPU, MLZ_W_DLSS, MLZ_W_NOT_FUSED, MLZ_W_REMADE, MLZ_W_AHEAD, MLZ_W_PASS, MLZ_W_RELEASE, MLZ_W_MAKE, MLZ_W_HEAP, MLZ_W_N };
  void mtl_sub_begin(void) {
-@@ -5005,8 +5008,7 @@ static void mla_frame(uint64_t f) {
+@@ -5016,8 +5019,7 @@ static void mla_frame(uint64_t f) {
               (unsigned long long)g_mla.resolve, (unsigned long long)g_mla.resolve_later, (unsigned long long)g_mla.resolve_same,
               (unsigned long long)g_mla.load_undef, (unsigned long long)g_mla.alias, (unsigned long long)g_mla.alias_same, (unsigned long long)g_mla.clean);
  }
@@ -66,7 +67,7 @@ index 7574a62..63b7836 100644
  // GPU timing registration: gpu_tag_begin(frame) before commit, gpu_tag_done(frame, GPU start, GPU end) on completion (seconds on the CACurrentMediaTime base).
  // g_gpu[k].frame stores frame + 1 (0 = empty slot, distinct from frame 0). When a new frame claims slot k, frame is cleared to 0 while fields reset and published with pending = 1
  // last (release), so readers never observe a newly claimed slot with pending = 0.
-@@ -11106,6 +11108,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -11117,6 +11119,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
      }
      if (g_msf_mode) msf_attach(pd);   // 0542 DM_NVN_MS_FUSE: the resolve this pass ends with rides on its store (before the audit and the store bookkeeping below, which see it)
      if (g_mlz_mode) mlz_pass(pd, clear_only);   // 0543 DM_NVN_MEMLESS: the watched ranges this pass attaches, the twins' load actions (after the fusion, which a colour twin needs)
@@ -74,7 +75,7 @@ index 7574a62..63b7836 100644
      // Bandwidth ledger: attachments with Load count as load, all attachments count as store (currently always Store)
      mla_pass(pd);   // DM_MEMORYLESS_AUDIT: does this pass resolve its own multisample attachments?
      int nload = 0, natt = 0;
-@@ -28134,6 +28137,142 @@ static void mlz_frame(uint64_t f) {   // a frame boundary (mtl_set_frame, the su
+@@ -28145,6 +28148,142 @@ static void mlz_frame(uint64_t f) {   // a frame boundary (mtl_set_frame, the su
           (unsigned long long)g_mlz_promos, (unsigned long long)g_mlz_demos, (unsigned long long)g_mlz_lossy, o ? " (" : "", dw, o ? ")" : "",
           (unsigned long long)g_mlz_rejects, p ? " (" : "", rw, p ? ")" : "");
  }
@@ -96,7 +97,7 @@ index 7574a62..63b7836 100644
 +static char g_mab_dir[1024], g_mab_run[48];
 +static int mab_on(void) {
 +    if (g_mab_n == -2) {
-+        const char *e = getenv("DM_NVN_MEMLESS_AB"); g_mab_n = e && *e ? atol(e) : -1; if (g_mab_n < 0) g_mab_n = -1;
++        const char *e = getenv("DM_NVN_MEMLESS_AB"); char *end = NULL; g_mab_n = e && *e ? strtol(e, &end, 10) : -1; if (g_mab_n < 0 || (end && *end)) g_mab_n = -1;   // a frame number; off / no / a typo: off (atol made them frame 0)
 +        if (g_mab_n >= 0) {
 +            const char *d = getenv("DM_NVN_MEMLESS_AB_DIR");
 +#if TARGET_OS_IPHONE
@@ -217,7 +218,7 @@ index 7574a62..63b7836 100644
  // Whether a dispatch comes before the first op that would stop cs_hoist_try's scan, looking at op codes only. Most passes have none: the scan then saved and restored the
  // whole replay state (S, R) and marked every argument table dirty at each pass's first draw for nothing (BotW: 2.5% of the submit thread in those copies alone).
  // Ops it cannot rule out (draws whose reads may stop the full scan) count as passable, so a 1 here only means the full scan may move something
-@@ -33887,6 +34026,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
+@@ -33898,6 +34037,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
      for (int i = 0; i < g_nshotq;) if (g_present_n >= g_shotq[i].frame) { present_shot(src, g_shotq[i].path, crop, ev_val, &shot_ready); g_shotq[i] = g_shotq[--g_nshotq]; } else i++;
      pthread_mutex_unlock(&g_shotq_mu);
  

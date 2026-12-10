@@ -1,6 +1,6 @@
 # RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 3f7b1db..e4b558f 100644
+index 9ff5d9b..3940ba7 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -122,6 +122,9 @@ static inline uint64_t tex_slot_h(const uint64_t *tex, const uint64_t *img, unsi
@@ -21,7 +21,7 @@ index 3f7b1db..e4b558f 100644
  static _Atomic uint64_t g_dva_nofrag; static int dva_storable(int kind, id d);   // draft 0509: pipelines without a fragment stage left out of the archive
  static _Atomic uint64_t g_dva_waited, g_dva_busy;   // lookups that waited for an add and then looked; lookups that missed because the archive was being written or the wait ran out
  static NSMutableArray<NSArray *> *g_dva_since;   // the descriptors added since the last good write (g_dva_lk): back to the waiting list when a write fails (M3)
-@@ -356,6 +360,7 @@ static int dva_on(void) {
+@@ -366,6 +370,7 @@ static int dva_on(void) {
                      g_dva_pend = [NSMutableArray array]; g_dva_since = [NSMutableArray array]; g_dva_saves = dispatch_group_create();
                      g_dva_q = dispatch_queue_create("dm.nvn.pso-binary-archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
                      g_dva_size = dva_file_size(g_dva_path); g_dva_capped = g_dva_size >= g_dva_cap || atomic_load(&g_dva_count) >= g_dva_count_cap; g_dva_last_ser_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -29,7 +29,7 @@ index 3f7b1db..e4b558f 100644
                      DVA_ST_SET(1);
                      MLOG("pipeline binary archive (engine-patches/0414): %s, %.1f MB of the %.0f MB cap, %llu of the %llu pipelines cap%s; written %llu s after the first pipeline added, then at most "
                           "every size / 512 KB/s, and at every background or end; render, compute and mesh pipelines, none dropped for heat", name.UTF8String, g_dva_size / 1048576.0, g_dva_cap / 1048576.0,
-@@ -475,9 +480,17 @@ static void dva_cap_reached(void) {   // g_dva_lk held: nothing more is added, t
+@@ -486,9 +491,17 @@ static void dva_cap_reached(void) {   // g_dva_lk held: nothing more is added, t
  static void dva_tick(void) {
      os_unfair_lock_lock(&g_dva_lk); g_dva_tick_set = 0; os_unfair_lock_unlock(&g_dva_lk);
      if (DVA_ST() != 1) return;
@@ -48,7 +48,7 @@ index 3f7b1db..e4b558f 100644
          os_unfair_lock_lock(&g_dva_lk);
          NSArray *it = done < allow && g_dva_pend.count && !g_dva_capped ? g_dva_pend[0] : nil;
          if (it) [g_dva_pend removeObjectAtIndex:0];
-@@ -486,6 +499,7 @@ static void dva_tick(void) {
+@@ -497,6 +510,7 @@ static void dva_tick(void) {
          if (done) usleep(DVA_ADD_GAP_US);   // M1: room for the lookups between two adds
          dva_add(it); done++;
      }
@@ -56,7 +56,7 @@ index 3f7b1db..e4b558f 100644
      os_unfair_lock_lock(&g_dva_lk);
      unsigned left = g_dva_capped ? 0 : (unsigned)g_dva_pend.count;
      if (left) { if (!allow) atomic_fetch_add(&g_dva_held, 1); dva_schedule(allow ? DVA_TICK_MS : 5 * DVA_TICK_MS); }
-@@ -495,6 +509,7 @@ static void dva_tick(void) {
+@@ -506,6 +520,7 @@ static void dva_tick(void) {
  // A pipeline from the archive, or nil (the caller then builds it as before and offers it with dva_offer). kind 0 render, 1 compute, 2 mesh (d: its descriptor)
  static id dva_lookup(int kind, id d) {
      if (!dva_on()) return nil;
@@ -64,7 +64,7 @@ index 3f7b1db..e4b558f 100644
      int got = !atomic_load(&g_dva_writing) && !pthread_rwlock_tryrdlock(&g_dva_rw);
      if (!got && !atomic_load(&g_dva_writing)) {   // M1: an add holds the lock: wait for it (up to DVA_LOOKUP_WAIT_US), a compile costs far more; a write: miss at once
          uint64_t w0 = bp_now();
-@@ -546,19 +561,27 @@ static void dva_offer(int kind, id d) {
+@@ -557,19 +572,27 @@ static void dva_offer(int kind, id d) {
  // heat: an end is short), then the write, and the caller waits for it (the timer's ticks are not waited for)
  static void dva_save(int wait_ms, int ending) {
      if (DVA_ST() != 1) return;
@@ -94,7 +94,7 @@ index 3f7b1db..e4b558f 100644
          dva_bg_end(task);
      } });
      if (wait_ms <= 0) return;
-@@ -11949,9 +11972,6 @@ static void c1_store(NvShader *o) {
+@@ -11960,9 +11983,6 @@ static void c1_store(NvShader *o) {
  static os_unfair_lock g_warm_lock = OS_UNFAIR_LOCK_INIT;
  static _Atomic int g_warm_ready;
  static uint64_t g_warm_t0;
@@ -104,7 +104,7 @@ index 3f7b1db..e4b558f 100644
  static _Atomic uint64_t g_warm_shaders, g_warm_rps, g_warm_mps, g_warm_cps, g_warm_skip_fz, g_warm_skip_stale;   // the prewarm's workers count into them
  static id<MTLRenderPipelineState> mtk_build(const pso_key *, NvShader *, NvShader *, NvShader *, NSError **, int *);
  static id<MTLFunction> mtk_nop_fragment(void);
-@@ -19672,13 +19692,19 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long head, long lines) {
+@@ -19685,13 +19705,19 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long head, long lines) {
          os_unfair_lock_unlock(&st->lock);
      });
      int shown = 0, detached = 0;
@@ -128,7 +128,7 @@ index 3f7b1db..e4b558f 100644
          if (shown) front_progress("Preparing shaders", done, lines);
          int stopping = atomic_load(&g_warm_stop) || atomic_load(&g_gfx_teardown);
          if (stopping && !stop_t0) stop_t0 = now;
-@@ -20622,13 +20648,37 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+@@ -20635,13 +20661,37 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
          }
      } });
  }
@@ -167,7 +167,7 @@ index 3f7b1db..e4b558f 100644
          NSUInteger ix = sp ? [paths indexOfObject:sp] : NSNotFound; g_warm_seed_src = ix == NSNotFound ? -1 : (int)ix;
          g_warm_seed_path = g_warm_seed_src >= 0 ? sp : nil;
      }
-@@ -20649,7 +20699,7 @@ static void warm_start(void) {
+@@ -20662,7 +20712,7 @@ static void warm_start(void) {
      warm_budget_begin(!g_pre_tool);
      atomic_store(&g_warm_running, 1);
      if (prepare_on()) {
@@ -176,7 +176,7 @@ index 3f7b1db..e4b558f 100644
          if (skipped_community) atomic_store(&g_warm_capped, 1);
          if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
              MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
-@@ -20676,7 +20726,7 @@ static void warm_start(void) {
+@@ -20689,7 +20739,7 @@ static void warm_start(void) {
      dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-warm", attr);
      atomic_store(&g_warm_bg, 1);
      bg_async(q, ^{ @autoreleasepool {

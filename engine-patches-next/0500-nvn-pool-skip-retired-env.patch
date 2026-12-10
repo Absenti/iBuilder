@@ -24,10 +24,10 @@
 # Use: DM_NVN_POOL_SKIP_RETIRED=1 in app/profiles/0400486024DEC000.env.txt.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index cd3fd11..3c5cb16 100644
+index e3edf5d..ea690f9 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -20416,6 +20416,7 @@ void mtl_pool_stats(uint64_t s[POOL_STATS]) {
+@@ -20427,6 +20427,7 @@ void mtl_pool_stats(uint64_t s[POOL_STATS]) {
      r->palt_rid[k] = *rid = v.gpuResourceID._impl;
      return v;
  }
@@ -35,7 +35,7 @@ index cd3fd11..3c5cb16 100644
  static uint64_t pool_entry(int samp, int dtt, int dpf, int id_, uint64_t limit, int *gone, int *left, int *left_req, int *transient, int *dead, uint32_t *lead) {
      if (id_ < 0 || (samp && !id_)) return 0;
      if (samp) return id_ < g_nsreg && g_sreg_ok[id_] && samp_fast(id_) ? g_srid[id_] : 0;
-@@ -20424,6 +20425,7 @@ static uint64_t pool_entry(int samp, int dtt, int dpf, int id_, uint64_t limit,
+@@ -20435,6 +20436,7 @@ static uint64_t pool_entry(int samp, int dtt, int dpf, int id_, uint64_t limit,
      if (dtt == MTLTextureTypeTextureBuffer && r->t.d.target != NVN_TEXTURE_TARGET_BUFFER) return 0;
      if (r->gone) { ++*gone; return 0; }
      if (!r->view && !tex_storage_live(&r->t)) { ++*gone; *dead = 1; return 0; }
@@ -43,7 +43,7 @@ index cd3fd11..3c5cb16 100644
      if (r->tt1 && r->tt1 - 1 != dtt && !(pool_bridge_pair(r->tt1 - 1, dtt) && pool_seen_t(id_, dtt))) { pool_type_note(id_, r->tt1 - 1, dtt); return 0; }   // an ID of another texture type, seen before (the table holds only its own type, or a view of an ID read through it: pool_fit): nothing to look up or charge (the idea is from PR 1428)
      if (!r->view) {
          const int sparse = r->t.pool && nvn_sparse_pool(r->t.pool);
-@@ -20630,6 +20632,13 @@ static void tex_query_row(const treg_t *r, uint32_t row[DMSH_TEX_QUERY_WORDS]) {
+@@ -20641,6 +20643,13 @@ static void tex_query_row(const treg_t *r, uint32_t row[DMSH_TEX_QUERY_WORDS]) {
  }
  
  static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretained id<MTLBuffer> *out);

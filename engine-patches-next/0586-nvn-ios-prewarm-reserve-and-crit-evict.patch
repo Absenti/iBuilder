@@ -16,10 +16,10 @@
 # dm/gfx/tests/t_pso_warm.m. Chain identity unchanged.
 #
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 54e5b42..ffa3ebb 100644
+index 1b73f9c..7efbfa1 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -6939,7 +6939,7 @@ static int oom_trim_retry(const char *what) {
+@@ -6950,7 +6950,7 @@ static int oom_trim_retry(const char *what) {
      if (on_sub_thread()) {
          spare_trim(1, &sn);
          movie_trim(1);
@@ -29,7 +29,7 @@ index 54e5b42..ffa3ebb 100644
          for (unsigned s = 0; s < 3; s++) {
              if ((g_up_cb && s == g_up_cur_slot) || atomic_load(&g_up_alloc_busy[s])) continue;
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 25c29e0..f3ab402 100644
+index 1d3776d..2152d76 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
 @@ -596,6 +596,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {

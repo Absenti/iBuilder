@@ -2,10 +2,10 @@
 # engine-patches-next only: OOM allocation trim+retry (DM_MEMORY_OOM_TRIM), malloc_zone_pressure_relief on critical memory pressure (DM_MEMORY_RELIEF), and chunked residency commits (DM_NVN_RES_TRICKLE_MB); test t_oom_relief.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index f29591d..f454026 100644
+index 5ef48ce..52e5730 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -1202,6 +1202,7 @@ static inline void fam_mark_valid(id<MTLTexture> t) {
+@@ -1213,6 +1213,7 @@ static inline void fam_mark_valid(id<MTLTexture> t) {
      uint64_t wh = 0; NvImageHeap *o = fam_owner(t, &wh);
      if (o) fam_set_valid(o, wh);
  }
@@ -13,7 +13,7 @@ index f29591d..f454026 100644
  // A waiting heap can cover a nearby dynamic-resolution size. For new heaps, cap the extra space so a single large target does not keep tens of MB resident for reuse (RH_SLACK in nvn_rt_recycle.h).
  static id<MTLHeap> rh_heap(uint64_t size, MTLStorageMode sm, MTLCPUCacheMode cm, MTLHazardTrackingMode hm, int *reused) {
      *reused = 0;
-@@ -1227,6 +1228,7 @@ static inline void fam_mark_valid(id<MTLTexture> t) {
+@@ -1238,6 +1239,7 @@ static inline void fam_mark_valid(id<MTLTexture> t) {
      MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.type = MTLHeapTypePlacement; hd.size = on ? rh_alloc_size(size, p.exact_alloc) : size;
      hd.storageMode = sm; hd.cpuCacheMode = cm; hd.hazardTrackingMode = hm;
      id<MTLHeap> h = [g_dev newHeapWithDescriptor:hd];
@@ -21,7 +21,7 @@ index f29591d..f454026 100644
      if (h && on) atomic_fetch_add(&g_rh_made, 1);
      return h;
  }
-@@ -1315,6 +1317,53 @@ static sys_mem_t sys_mem(void) {
+@@ -1326,6 +1328,53 @@ static sys_mem_t sys_mem(void) {
  static _Atomic int g_mp_want;   // the level a trim was asked at (1 warn, 2 critical), taken by mem_trim
  static _Atomic int g_mp_cur;    // current OS memory pressure level (0 normal, 1 warn, 2 critical), for sustained pkg_sweep
  static _Atomic uint64_t g_mp_n[3], g_mp_trims, g_mp_freed;   // events by level (0 back to normal), trims made, bytes they gave back
@@ -75,7 +75,7 @@ index f29591d..f454026 100644
  static _Atomic uint64_t g_sweep_n, g_sweep_bytes;   // idle uploaded textures freed without memory pressure (pkg_sweep)
  static uint32_t g_sweep_last;   // g_tu_now of the last pkg_evict_idle scan (mem_trim or pkg_sweep)
  static int g_mp_act_lv = -1;
-@@ -1451,11 +1500,34 @@ static void res_commit_retiring(NSArray<id<MTLAllocation>> *staging) { @autorele
+@@ -1462,11 +1511,34 @@ static void res_commit_retiring(NSArray<id<MTLAllocation>> *staging) { @autorele
      uint64_t dt = 0;
      if (n) {
          uint64_t t0 = commit_now();
@@ -115,7 +115,7 @@ index f29591d..f454026 100644
      }
      file_unwire(fw, nfw);   // after the commit that made those buffers resident; under g_res_commit_mu, so a later commit cannot run before them
      uint64_t slow = n && dt >= g_slow_commit_ns ? slow_commit_log_number(&g_slow_res_commits) : 0;
-@@ -3156,7 +3228,9 @@ void mtl_sub_begin(void) {
+@@ -3167,7 +3239,9 @@ void mtl_sub_begin(void) {
      if (alloc_share) alloc_i = g_alloc_cur;
      for (int i = 0; alloc_i < 0 && i < g_alloc_n; i++) if (g_alloc_fence[i] <= done) { alloc_i = i; break; }
      if (alloc_i < 0 && g_alloc_n < alloc_cap()) { NSError *ae = nil; MTL4CommandAllocatorDescriptor *ad = [MTL4CommandAllocatorDescriptor new];
@@ -126,7 +126,7 @@ index f29591d..f454026 100644
          alloc_i = g_alloc_n++; g_alloc_grown++; }
      if (alloc_i < 0) { alloc_i = 0; for (int i = 1; i < g_alloc_n; i++) if (g_alloc_fence[i] < g_alloc_fence[alloc_i]) alloc_i = i; g_alloc_waits++; mtl_wait_at(g_alloc_fence[alloc_i], UINT64_MAX, WS_ALLOC); }
      if (allocprof_level() == 2) {   // the GPU is done with this allocator (picked free, or waited for): what it holds is the last submission encoded with it
-@@ -6627,7 +6701,7 @@ static void up_diag(void) { @autoreleasepool {
+@@ -6638,7 +6712,7 @@ static void up_diag(void) { @autoreleasepool {
          size_t demand = up_reuse() ? MAX(need, g_up_slot_want[g_up_cur_slot]) : need;
          size_t want = up_slot_block_size(demand);
          if (*sb && (*sb).length < want) { defer_obj_release(*sb); *sb = nil; up_slot_held_sync(); }   // the slot's previous batch has finished (up_begin waited for it)
@@ -135,7 +135,7 @@ index f29591d..f454026 100644
          g_up_block = *sb; g_up_block_size = (*sb).length; g_up_block_off = 0;
          g_up_staging_bytes += (*sb).length;
      }
-@@ -6639,12 +6713,13 @@ static void up_diag(void) { @autoreleasepool {
+@@ -6650,12 +6724,13 @@ static void up_diag(void) { @autoreleasepool {
              if (!up_retained(g_up_block, g_up_cur_slot)) { if (!g_up_keep) g_up_keep = [NSMutableArray array]; [g_up_keep addObject:g_up_block]; } }
          if (up_reuse() && need <= UP_BLOCK_SIZE && !g_up_over_used) {
              __strong id<MTLBuffer> *sb = &g_up_slot_over[g_up_cur_slot];
@@ -151,7 +151,7 @@ index f29591d..f454026 100644
          }
          if (!g_up_block) MDIE("failed to create the swizzled-upload staging block %#zx", g_up_block_size);
          g_up_staging_bytes += g_up_block_size;
-@@ -6688,6 +6763,8 @@ static void mem_trim(void) {
+@@ -6699,6 +6774,8 @@ static void mem_trim(void) {
      defer_drain();
      pthread_mutex_lock(&g_deferred_mu); unsigned long d1 = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
      res_commit();
@@ -160,7 +160,7 @@ index f29591d..f454026 100644
      atomic_fetch_add(&g_mp_trims, 1); atomic_fetch_add(&g_mp_freed, rb + sb + eb + gb + ub);
      sys_mem_t m = sys_mem();
      MLOG("[mem] memory pressure trim (%s): recycled render-target heaps %u, %llu MB; packaged textures' spares %u, %llu MB; uploaded textures idle %u s %u, %llu MB (of %u packages: used lately %u, sparse / placed / a view %u, GPU-written %u, held %u); geometry scratch %u, %llu MB; upload staging blocks %u, %llu MB (freed when their submission completes); deferred releases drained %lu, still waiting for the GPU %lu; %.1f ms; system free %llu MB, wired %llu MB, residency set %llu MB",
-@@ -6695,6 +6772,43 @@ static void mem_trim(void) {
+@@ -6706,6 +6783,43 @@ static void mem_trim(void) {
           (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20));
  }
  
@@ -204,7 +204,7 @@ index f29591d..f454026 100644
  // Deswizzle parameter blocks and sparse page tables: cut sequentially from a 64 KB (or larger) shared-storage block; a full block is replaced by a new one, and the old block is released lazily by fence
  static id<MTLBuffer> g_up_pblock; static size_t g_up_pblock_off;
  static id<MTLBuffer> up_shared_alloc(size_t n, size_t *off) {
-@@ -6703,6 +6817,7 @@ static void mem_trim(void) {
+@@ -6714,6 +6828,7 @@ static void mem_trim(void) {
          if (g_up_pblock) defer_obj_release(g_up_pblock);
          size_t len = MAX(need, (size_t)(64 << 10));
          g_up_pblock = [g_dev newBufferWithLength:len options:MTLResourceStorageModeShared];
@@ -212,7 +212,7 @@ index f29591d..f454026 100644
          if (!g_up_pblock) MDIE("failed to create the deswizzle parameter block");
          res_add(g_up_pblock); g_up_pblock_off = 0;
      }
-@@ -9777,7 +9892,12 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
+@@ -9788,7 +9903,12 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
          mt = pair_texture(t, d);   // (neither filled: their storage is shared)
          if (!mt) mt = image_texture(t, d);
          if (mt) tex_meta_set(mt, t, TEX_META_GPU_ONLY, 0);
@@ -226,7 +226,7 @@ index f29591d..f454026 100644
              if (mt) { res_add(mt); int filled = 0; if (!bcp_up_fill(t, mt)) { filled = tex_init_fill(t, mt); if (!filled) { uint32_t apf; tex_zero_fill(mt, bc_astc(t, &apf)); } }
                  tex_meta_set(mt, t, filled ? TEX_META_INIT_FILL : TEX_META_GPU_ONLY, 0); } }   // a side of a compressed-alias pair takes the other side's bytes (bcp_up_fill)
          if (!mt) { RED_ONCE(2, "failed to create MTLTexture %ux%u format %#x target %d", t->d.width, t->d.height, t->d.format, t->d.target); return NULL; }
-@@ -11677,7 +11797,18 @@ @implementation WarmItem @end
+@@ -11688,7 +11808,18 @@ @implementation WarmItem @end
      if (!g_c1_banks) g_c1_banks = [NSMutableArray array];
      if (!g_c1_banks.count || g_c1_bank_off + room > C1_BANK_SIZE) {
          id<MTLBuffer> b = [g_dev newBufferWithLength:C1_BANK_SIZE options:MTLResourceStorageModeShared];
@@ -246,7 +246,7 @@ index f29591d..f454026 100644
          res_add(b);
          memset(b.contents, 0, C1_BANK_SIZE);
          [g_c1_banks addObject:b];
-@@ -33625,6 +33756,7 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
+@@ -33645,6 +33776,7 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO];
      td.storageMode = MTLStorageModePrivate; td.usage = usage;
      id<MTLTexture> t = [g_dev newTextureWithDescriptor:td];
@@ -254,7 +254,7 @@ index f29591d..f454026 100644
      if (!t) { MLOG("[RED] present upscaling: cannot create the %s (%lux%lu format %lu)", label.UTF8String, (unsigned long)w, (unsigned long)h, (unsigned long)pf); return nil; }
      t.label = label; res_add(t); res_commit();
      return *slot = t;
-@@ -34144,7 +34276,9 @@ static void present_shot(id<MTLTexture> src, const char *path, const int crop[4]
+@@ -34164,7 +34296,9 @@ static void present_shot(id<MTLTexture> src, const char *path, const int crop[4]
          g_pring[k].tex = g_pring[k].view = nil;
          MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width height:src.height mipmapped:NO];
          d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead | (need_view ? MTLTextureUsagePixelFormatView : 0);
