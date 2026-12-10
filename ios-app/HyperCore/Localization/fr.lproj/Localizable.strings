@@ -84,6 +84,9 @@
 /* System/JKSV.swift */
 "%@ Rien n'a été remplacé." = "%@ Rien n'a été remplacé.";
 
+/* System/IncomingFileRouter.swift */
+"%@ ajouté sans copie (%@)" = "%@ ajouté sans copie (%@)";
+
 /* Engine/BuildQueue.swift */
 "%@ attend dans la file : il démarre après le build en cours." = "%@ attend dans la file : il démarre après le build en cours.";
 
@@ -1260,6 +1263,9 @@
 /* Engine/MemoryFitLogic.swift */
 "Bloc d'adresses de %@ : OK (%@ libres d'un seul tenant)." = "Bloc d'adresses de %@ : OK (%@ libres d'un seul tenant).";
 
+/* System/IncomingFileRouter.swift */
+"Bookmark impossible : %@" = "Bookmark impossible : %@";
+
 /* Settings/AccessibilityCard.swift */
 "Bouton %@ en mode interrupteur" = "Bouton %@ en mode interrupteur";
 
@@ -1908,6 +1914,9 @@
 /* Engine/SourceTransfers.swift */
 "Copie impossible." = "Copie impossible.";
 
+/* System/IncomingFileRouter.swift */
+"Copie supprimée" = "Copie supprimée";
+
 /* Library/SaveTimeline.swift */
 "Copie supprimée." = "Copie supprimée.";
 
@@ -2190,8 +2199,14 @@
 /* Engine/Heat.swift */
 "Démarrer quand même" = "Démarrer quand même";
 
+/* System/IncomingFileRouter.swift */
+"Déplacement impossible : %@" = "Déplacement impossible : %@";
+
 /* App/RootView.swift */
 "Déplacer dans la bibliothèque" = "Déplacer dans la bibliothèque";
+
+/* System/IncomingFileRouter.swift */
+"Déplacé dans imports/ (instantané)" = "Déplacé dans imports/ (instantané)";
 
 /* Settings/SettingsHome.swift */
 "Dépôt de packs de shaders (.shaders.tar)" = "Dépôt de packs de shaders (.shaders.tar)";
@@ -2579,6 +2594,9 @@
 
 /* Build/PlayerView.swift */
 "Fichier invalide : un dump Amiibo NTAG215 brut (.bin, 520–4096 octets) est requis." = "Fichier invalide : un dump Amiibo NTAG215 brut (.bin, 520–4096 octets) est requis.";
+
+/* App/RootView.swift */
+"Fichier reçu" = "Fichier reçu";
 
 /* Engine/Sources.swift */
 "Fichiers" = "Fichiers";
@@ -3195,6 +3213,9 @@
 /* Engine/ChainRunner.swift */
 "Le démarrage a été interrompu." = "Le démarrage a été interrompu.";
 
+/* Settings/SettingsView.swift */
+"Le fichier .p12 n'a pas pu être lu." = "Le fichier .p12 n'a pas pu être lu.";
+
 /* Settings/EngineHostCard.swift */
 "Le fichier n'a pas pu être lu." = "Le fichier n'a pas pu être lu.";
 
@@ -3410,6 +3431,9 @@
 
 /* Build/BuildScreen.swift */
 "Lecture et profil" = "Lecture et profil";
+
+/* System/IncomingFileRouter.swift */
+"Lecture refusée : %@" = "Lecture refusée : %@";
 
 /* Settings/EngineHostCard.swift */
 "Les %lld moteurs installés de cet éditeur restent listés mais ne pourront plus être activés tant que tu ne lui refais pas confiance ; si l'un est actif, l'app revient au dernier moteur confirmé d'un éditeur de confiance, sinon à l'intégré, au prochain build ou lancement." = "Les %lld moteurs installés de cet éditeur restent listés mais ne pourront plus être activés tant que tu ne lui refais pas confiance ; si l'un est actif, l'app revient au dernier moteur confirmé d'un éditeur de confiance, sinon à l'intégré, au prochain build ou lancement.";
@@ -5576,6 +5600,9 @@
 
 /* Settings/ObsidianStorageView.swift */
 "Un envoi d'un export est en cours : les exports ne sont pas vidés." = "Un envoi d'un export est en cours : les exports ne sont pas vidés.";
+
+/* Settings/ObsidianStorageView.swift */
+"Un envoi de ce fichier est en cours : il n'est pas supprimé." = "Un envoi de ce fichier est en cours : il n'est pas supprimé.";
 
 /* Settings/SettingsView.swift */
 "Un fichier déposé dans Sur mon %@ › iBuilderNX › Games apparaît dans la Bibliothèque, sans sélecteur ni copie." = "Un fichier déposé dans Sur mon %@ › iBuilderNX › Games apparaît dans la Bibliothèque, sans sélecteur ni copie.";

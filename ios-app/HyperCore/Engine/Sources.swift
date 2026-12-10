@@ -448,9 +448,13 @@ final class SourceStore: ObservableObject {
         return id
     }
 
-    /// Edits a NAS: an empty `secret` keeps the one in the Keychain; an empty `name` shows the host, as `addSFTP` does.
+    /// Edits a NAS: an empty `secret` keeps the one in the Keychain (a passphrase typed alone still replaces the stored key's); an empty `name`
+    /// shows the host, as `addSFTP` does.
     func updateSFTP(_ id: String, _ cfg: SFTPConfig, secret: String, passphrase: String, name: String) {
         guard let i = sources.firstIndex(where: { $0.id == id }) else { return }
+        if secret.isEmpty, cfg.auth == "key", !passphrase.isEmpty {
+            SFTPSecrets.set(passphrase, source: id, field: "passphrase")
+        }
         if !secret.isEmpty {
             let stored = SFTPSecrets.set(secret, source: id, field: "secret")
             SFTPSecrets.set(passphrase, source: id, field: "passphrase")

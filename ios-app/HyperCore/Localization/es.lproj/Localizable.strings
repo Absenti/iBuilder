@@ -2309,3 +2309,12 @@
 "ZL / ZR" = "ZL / ZR";
 "Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans un de ses sous-dossiers directs. Sinon, passe par « Depuis Fichiers »." = "Ninguna actualización ni ningún DLC de este juego en tus fuentes. El nombre del archivo debe contener el title ID entre corchetes, y el archivo debe estar en la raíz de la fuente o en una de sus subcarpetas directas. Si no, usa «Desde Archivos».";
 "« %@ » ne démarre pas : un build ou un jeu est déjà en cours." = "«%@» no se inicia: ya hay un build o un juego en curso.";
+"%@ ajouté sans copie (%@)" = "%@ añadido sin copia (%@)";
+"Bookmark impossible : %@" = "No se pudo crear el bookmark: %@";
+"Copie supprimée" = "Copia eliminada";
+"Déplacement impossible : %@" = "No se pudo mover: %@";
+"Déplacé dans imports/ (instantané)" = "Movido a imports/ (instantáneo)";
+"Fichier reçu" = "Archivo recibido";
+"Le fichier .p12 n'a pas pu être lu." = "No se pudo leer el archivo .p12.";
+"Lecture refusée : %@" = "Lectura denegada: %@";
+"Un envoi de ce fichier est en cours : il n'est pas supprimé." = "Se está enviando este archivo: no se ha eliminado.";

@@ -44,9 +44,9 @@ final class IncomingFileRouter: ObservableObject {
 
         guard openInPlace && !inInbox else {
             // iOS copied it (or dropped it in Inbox): the app says so and offers the instantaneous
-            // APFS move, never a silent duplicate.
+            // APFS move, never a silent duplicate.  The Inbox alert says it (RootView): no second message on top of it.
             pendingInbox = url
-            lastResult = "\(url.lastPathComponent) est arrivé par copie (pas en place)."
+            lastResult = nil
             return
         }
 
@@ -54,7 +54,7 @@ final class IncomingFileRouter: ObservableObject {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
 
         guard let probe = Self.probe(url) else {
-            lastResult = "lecture refusée : \(url.lastPathComponent)"
+            lastResult = String(localized: "Lecture refusée : \(url.lastPathComponent)")
             PickerLog.shared.add("open() a échoué (errno \(errno)) sur \(url.lastPathComponent)")
             return
         }
@@ -70,10 +70,10 @@ final class IncomingFileRouter: ObservableObject {
                 bookmark: bookmark,
                 added: Date())
             ExternalLibrary.add(game)
-            lastResult = "\(game.name) ajouté sans copie (\(ByteCountFormatter.string(fromByteCount: probe.size, countStyle: .file)))"
+            lastResult = String(localized: "\(game.name) ajouté sans copie (\(ByteCountFormatter.string(fromByteCount: probe.size, countStyle: .file)))")
             PickerLog.shared.add("bookmark enregistré (\(bookmark.count) octets) · \(lastResult ?? "")")
         } catch {
-            lastResult = "bookmark impossible : \(error.localizedDescription)"
+            lastResult = String(localized: "Bookmark impossible : \(error.localizedDescription)")
             PickerLog.shared.add("bookmarkData a échoué : \(error)")
         }
     }
@@ -100,8 +100,12 @@ final class IncomingFileRouter: ObservableObject {
                 }
                 try? fm.removeItem(at: part)
                 try fm.copyItem(at: url, to: part)
-                try? fm.removeItem(at: dest)
-                try fm.moveItem(at: part, to: dest)
+                // an older pack is replaced in one step: it is never deleted before the new one is in place
+                if fm.fileExists(atPath: dest.path) {
+                    _ = try fm.replaceItemAt(dest, withItemAt: part)
+                } else {
+                    try fm.moveItem(at: part, to: dest)
+                }
                 message = String(localized: "Pack de shaders importé : \(dest.lastPathComponent) (installé au prochain build)")
             } catch {
                 try? FileManager.default.removeItem(at: part)
@@ -119,13 +123,18 @@ final class IncomingFileRouter: ObservableObject {
     func moveFromInbox() {
         guard let url = pendingInbox else { return }
         let dest = Engine.importsDir.appendingPathComponent(url.lastPathComponent)
+        let fm = FileManager.default
         do {
-            try? FileManager.default.removeItem(at: dest)
-            try FileManager.default.moveItem(at: url, to: dest)   // rename on the same volume
-            lastResult = "déplacé dans imports/ (instantané)"
+            // a game of the same name is replaced in one step, never deleted first (a failed move would lose both)
+            if fm.fileExists(atPath: dest.path) {
+                _ = try fm.replaceItemAt(dest, withItemAt: url)
+            } else {
+                try fm.moveItem(at: url, to: dest)   // rename on the same volume
+            }
+            lastResult = String(localized: "Déplacé dans imports/ (instantané)")
             PickerLog.shared.add("Inbox -> imports : \(url.lastPathComponent)")
         } catch {
-            lastResult = "déplacement impossible : \(error.localizedDescription)"
+            lastResult = String(localized: "Déplacement impossible : \(error.localizedDescription)")
         }
         pendingInbox = nil
     }
@@ -135,7 +144,12 @@ final class IncomingFileRouter: ObservableObject {
         try? FileManager.default.removeItem(at: url)
         PickerLog.shared.add("Inbox supprimé : \(url.lastPathComponent)")
         pendingInbox = nil
-        lastResult = "copie supprimée"
+        lastResult = String(localized: "Copie supprimée")
+    }
+
+    /// The message of the last incoming file was read (RootView's alert).
+    func clearLastResult() {
+        lastResult = nil
     }
 
     /// Dismisses the Inbox prompt without deleting the copy (the "Plus tard" button).

@@ -4258,9 +4258,9 @@ private func testQuitSilencesGameLifecycle() {
 /// G-4.1: every way to delete from the storage pages (category « Vider », per-entry trash, shader-cache « Vider » of Réglages)
 /// is disabled while a build, a game or a shader preparation runs, and checks again after the confirmation.
 private func testStorageDeletesWaitForIdle() {
-    let busyRule = "private var busy: Bool { prep.busyElsewhere || prep.current != nil || RunJournal.running }"
+    let busyRule = "private var busy: Bool { prep.busyElsewhere || prep.current != nil || prep.clearing || RunJournal.running }"
     let entry = hyperCoreSourceSlice("Settings/ObsidianStorageView.swift", from: "if entry.deletablePath != nil {", to: ".accessibilityLabel(\"Supprimer \\(entry.title)\")")
-    check(entry.contains(".disabled(busy)"), "the per-entry trash is disabled while busy")
+    check(entry.contains(".disabled(busy(for: entry))"), "the per-entry trash is disabled while busy (or while that export uploads)")
     let alert = hyperCoreSourceSlice("Settings/ObsidianStorageView.swift", from: "Button(\"Supprimer\", role: .destructive) {", to: "Button(\"Annuler\", role: .cancel) { deletingEntry = nil }")
     if let guardBusy = alert.range(of: "guard !busy else {"), let delete = alert.range(of: "Storage.deleteEntry(") {
         check(guardBusy.lowerBound < delete.lowerBound, "the per-entry delete checks busy again after its confirmation")
@@ -4270,7 +4270,7 @@ private func testStorageDeletesWaitForIdle() {
     let home = hyperCoreSourceSlice("Settings/SettingsHome.swift", from: "struct SettingsHome: View {", to: "private struct MailComposerSheet")
     check(home.contains(busyRule), "Réglages uses the storage page's busy rule")
     let clear = hyperCoreSourceSlice("Settings/SettingsHome.swift", from: ".alert(\"Vider le cache de shaders ?\"", to: "Button(\"Annuler\", role: .cancel) {}")
-    if let guardBusy = clear.range(of: "guard !busy else {"), let wipe = clear.range(of: "Storage.clearShaderCache()") {
+    if let guardBusy = clear.range(of: "guard !busy else {"), let wipe = clear.range(of: "Storage.clearShaderCache(") {
         check(guardBusy.lowerBound < wipe.lowerBound, "the shader-cache « Vider » checks busy again after its confirmation")
     } else {
         check(false, "the shader-cache « Vider » is guarded by busy")
@@ -4335,17 +4335,17 @@ private func testSettingsStorageFeedbackIsShown() {
 /// a shader preparation or an upload of one of its files runs.
 private func testSettingsClearExportsConfirmsAndWaits() {
     let card = hyperCoreSourceSlice("Settings/SettingsView.swift", from: "SectionHeader(title: \"Sauvegardes\"", to: "label: { pill(\"Vider les exports\") }")
-    check(!card.contains("Storage.clearExports()"), "« Vider les exports » does not empty the folder at the first tap")
+    check(!card.contains("Storage.clearExports("), "« Vider les exports » does not empty the folder at the first tap")
     check(card.contains("clearingExports = Storage.size(of: Saves.exportsDir)"), "« Vider les exports » asks for a confirmation")
     let confirm = hyperCoreSourceSlice("Settings/SettingsView.swift", from: ".alert(\"Vider « \\(String(localized: \"Exports\")) » ?\"", to: "Button(\"Annuler\", role: .cancel) { clearingExports = nil }")
-    if let guardBusy = confirm.range(of: "guard !exportsBusy else {"), let wipe = confirm.range(of: "Storage.clearExports()") {
+    if let guardBusy = confirm.range(of: "guard !exportsBusy else {"), let wipe = confirm.range(of: "Storage.clearExports(") {
         check(guardBusy.lowerBound < wipe.lowerBound, "the exports' « Vider » checks busy again after its confirmation")
     } else {
         check(false, "the exports are emptied only after a confirmation guarded by busy")
     }
     let rule = hyperCoreSourceSlice("Settings/SettingsView.swift", from: "private var exportsBusy: Bool {", to: "private static var exportsBusyText")
     check(rule.contains("uploads.jobs.values.contains") && rule.contains("hasPrefix(dir)"), "an upload of a file of Exports keeps the exports")
-    check(rule.contains("chain.running || RunJournal.running || prep.busyElsewhere || prep.current != nil || uploading"), "a build, a game or a preparation keeps the exports")
+    check(rule.contains("chain.running || RunJournal.running || prep.busyElsewhere || prep.current != nil || prep.clearing || uploading"), "a build, a game or a preparation keeps the exports")
     let view = hyperCoreSourceSlice("Settings/SettingsView.swift", from: "label: { pill(\"Vider les exports\") }", to: "Theme.card(")
     check(view.contains(".disabled(exportsBusy)"), "« Vider les exports » is disabled while busy")
 }

@@ -2309,3 +2309,12 @@
 "ZL / ZR" = "ZL / ZR";
 "Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans un de ses sous-dossiers directs. Sinon, passe par « Depuis Fichiers »." = "你的来源中没有此游戏的更新或 DLC。文件名必须在方括号中包含 title ID，且文件必须位于来源的根目录或其直接子文件夹中。否则，请选择从“文件”添加。";
 "« %@ » ne démarre pas : un build ou un jeu est déjà en cours." = "“%@”无法启动：已有一个 build 或游戏正在运行。";
+"%@ ajouté sans copie (%@)" = "已添加 %@，未复制（%@）";
+"Bookmark impossible : %@" = "无法创建 bookmark：%@";
+"Copie supprimée" = "副本已删除";
+"Déplacement impossible : %@" = "无法移动：%@";
+"Déplacé dans imports/ (instantané)" = "已移至 imports/（即时）";
+"Fichier reçu" = "已收到文件";
+"Le fichier .p12 n'a pas pu être lu." = "无法读取 .p12 文件。";
+"Lecture refusée : %@" = "读取被拒绝：%@";
+"Un envoi de ce fichier est en cours : il n'est pas supprimé." = "此文件正在上传：未删除。";

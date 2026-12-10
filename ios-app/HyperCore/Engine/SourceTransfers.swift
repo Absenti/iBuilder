@@ -696,24 +696,55 @@ enum AutoSaveSync {
     static let sourceKey = "auto_save_backup_source"
     private static let stampsKey = "auto_save_backup_stamps"
 
+    /// At most this many auto-save uploads at once (one SFTP session each).
+    private static let maxConcurrent = 2
+    /// A pass is under way (its listing, or its uploads): a second trigger (back to the foreground) waits for the next one.
+    private static var syncing = false
+
     static func syncPendingSavesIfEnabled(library: LibraryStore, chain: ChainRunner) {
-        guard !chain.running, !ExportedGame.isPlayer else { return }
+        guard !chain.running, !ExportedGame.isPlayer, !syncing else { return }
         let targetId = AppSettings.string(sourceKey) ?? ""
         guard !targetId.isEmpty,
               UploadStore.shared.targets.contains(where: { $0.id == targetId }) else { return }
         let stamps = (UserDefaults.standard.dictionary(forKey: stampsKey) as? [String: TimeInterval]) ?? [:]
-        for game in library.games {
-            guard let snap = Saves.snapshots(for: game.id).first else { continue }
-            let key = AutoSaveSyncLogic.stampKey(targetId: targetId, titleID: game.id)
-            guard AutoSaveSyncLogic.needsSync(titleID: game.id, latestSnapDate: snap.date, lastSyncedStamp: stamps[key]) else { continue }
-            guard !UploadStore.shared.isRunning(file: snap.payload, kind: .save) else { continue }
-            let snapStamp = snap.date.timeIntervalSince1970
-            UploadStore.shared.upload(file: snap.payload, kind: .save, title: game.name, components: UploadStore.components(for: snap), to: targetId) { ok in
-                guard ok else { return }
-                var current = (UserDefaults.standard.dictionary(forKey: stampsKey) as? [String: TimeInterval]) ?? [:]
-                current[key] = snapStamp
-                UserDefaults.standard.set(current, forKey: stampsKey)
+        let games = library.games.map { (id: $0.id, name: $0.name) }
+        syncing = true
+        Task {
+            // every game's manifests are read off the main thread (this runs at each return to the foreground)
+            let latest = await Task.detached(priority: .utility) {
+                games.compactMap { g in Saves.snapshots(for: g.id).first.map { (game: g, snap: $0) } }
+            }.value
+            var pending = latest.filter { item in
+                let key = AutoSaveSyncLogic.stampKey(targetId: targetId, titleID: item.game.id)
+                return AutoSaveSyncLogic.needsSync(titleID: item.game.id, latestSnapDate: item.snap.date, lastSyncedStamp: stamps[key])
+                    && !UploadStore.shared.isRunning(file: item.snap.payload, kind: .save)
             }
+            guard !pending.isEmpty else { syncing = false; return }
+            var inFlight = 0
+            // the next one starts when one ends: never more than `maxConcurrent` sessions to the NAS
+            @MainActor func next() {
+                while inFlight < maxConcurrent, !pending.isEmpty {
+                    let item = pending.removeFirst()
+                    let key = AutoSaveSyncLogic.stampKey(targetId: targetId, titleID: item.game.id)
+                    let snapStamp = item.snap.date.timeIntervalSince1970
+                    // `upload` refuses without calling back (the same upload already running, the source gone, a refused file): not waited for
+                    guard !UploadStore.shared.isRunning(file: item.snap.payload, kind: .save) else { continue }
+                    inFlight += 1
+                    UploadStore.shared.upload(file: item.snap.payload, kind: .save, title: item.game.name,
+                                              components: UploadStore.components(for: item.snap), to: targetId) { ok in
+                        inFlight -= 1
+                        if ok {
+                            var current = (UserDefaults.standard.dictionary(forKey: stampsKey) as? [String: TimeInterval]) ?? [:]
+                            current[key] = snapStamp
+                            UserDefaults.standard.set(current, forKey: stampsKey)
+                        }
+                        next()
+                    }
+                    if !UploadStore.shared.isRunning(file: item.snap.payload, kind: .save) { inFlight -= 1 }
+                }
+                if inFlight == 0, pending.isEmpty { syncing = false }
+            }
+            next()
         }
     }
 }

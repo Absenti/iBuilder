@@ -154,6 +154,14 @@ struct RootView: View {
         } message: {
             Text("iOS a copié ce fichier au lieu de l'ouvrir sur place. Le déplacer est instantané (renommage APFS) ; le supprimer libère l'espace.")
         }
+        // what became of the last incoming file (added in place, a refused read, a shader pack, the Inbox move): after the Inbox alert, never on top of it
+        .alert("Fichier reçu", isPresented: Binding(
+            get: { router.pendingInbox == nil && router.lastResult != nil },
+            set: { if !$0 { router.clearLastResult() } })) {
+            Button("OK", role: .cancel) { router.clearLastResult() }
+        } message: {
+            Text(router.lastResult ?? "")
+        }
         .onChange(of: shelf.playing) { _, game in
             // Set before the fullScreenCover constructs GameView/GameMetalView so framebufferOnly starts aligned.
             if let game { GameLayerRegistry.requestedMode = Engine.metalFXRequestedMode(word: game.flags, gameID: game.id) }

@@ -121,7 +121,8 @@ struct SettingsHome: View {
                     note = String(localized: "Un build, un jeu ou une préparation de shaders est en cours : rien n'est vidé.")
                     return
                 }
-                let n = Storage.clearShaderCache(); note = String(localized: "Cache libéré : \(byteText(n))"); reload()
+                // off the main thread, the size shown on the tile (not walked again)
+                Task { let n = await Storage.clearShaderCache(bytes: shaderCache); note = String(localized: "Cache libéré : \(byteText(n))"); reload() }
             }
             Button("Annuler", role: .cancel) {}
         } message: { Text("Libère \(byteText(shaderCache)). Les jeux déjà construits gardent leurs shaders ; les prochains builds retraduisent chaque shader.") }
@@ -132,7 +133,7 @@ struct SettingsHome: View {
     }
 
     /// Same rule as the storage page (G-1.27): a build, a game or a shader preparation reads the shader cache, so it is not emptied under them.
-    private var busy: Bool { prep.busyElsewhere || prep.current != nil || RunJournal.running }
+    private var busy: Bool { prep.busyElsewhere || prep.current != nil || prep.clearing || RunJournal.running }
     @State private var showAdvanced = false
     @State private var showLog = false
 

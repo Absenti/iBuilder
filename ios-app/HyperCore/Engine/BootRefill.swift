@@ -54,8 +54,8 @@ final class BootRefill: ObservableObject {
         defer { inFlight = false; skipping = false }
         let id = game.id
         let hasPrep = FileManager.default.fileExists(atPath: Engine.gameDir(id).appendingPathComponent("prepare.tsv").path)
-        // a build or a game running is not the refill's moment (the engine and the shader queue are busy with it)
-        guard hasPrep, !ShaderPrep.shared.busyElsewhere else { return }
+        // a build or a game running is not the refill's moment (the engine and the shader queue are busy with it), nor a storage delete under way
+        guard hasPrep, !ShaderPrep.shared.busyElsewhere, !ShaderPrep.shared.clearing else { return }
         let plan = await ShaderPrep.shared.planNow(id)
         guard ShaderPrep.shared.isStartReady(plan) || ShaderPrep.shared.isComplete(plan) else { return }
         let (docs, root, chain, _, size) = ShaderPrep.shared.inputs(for: id)

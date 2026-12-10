@@ -14,8 +14,9 @@ struct ObsidianStorageSection: View {
     @ObservedObject private var prep = ShaderPrep.shared
     @ObservedObject private var uploads = UploadStore.shared
 
-    /// A build, a game or a shader preparation runs: they read `extract/`, the shader cache and write the exports, so nothing is emptied under them.
-    private var busy: Bool { prep.busyElsewhere || prep.current != nil || RunJournal.running }
+    /// A build, a game or a shader preparation runs: they read `extract/`, the shader cache and write the exports, so nothing is emptied under them
+    /// (nor while an earlier delete still runs, `prep.clearing`).
+    private var busy: Bool { prep.busyElsewhere || prep.current != nil || prep.clearing || RunJournal.running }
 
     /// `busy`, and for the exports an upload of one of their files (IPA, save copy, JKSV zip) too: « Vider » deleted the file it was sending.
     private func busy(for kind: Storage.CategoryKind) -> Bool {
@@ -26,6 +27,19 @@ struct ObsidianStorageSection: View {
             // an upload's key is `<kind>|<path>` (`UploadStore.key`)
             guard let bar = job.key.firstIndex(of: "|") else { return false }
             return URL(fileURLWithPath: String(job.key[job.key.index(after: bar)...])).resolvingSymlinksInPath().path.hasPrefix(dir)
+        }
+    }
+
+    /// `busy`, and for one export an upload of that file (or of a file inside that folder): the trash deleted the file it was sending.
+    private func busy(for entry: Storage.GameBreakdownEntry) -> Bool {
+        guard !busy else { return true }
+        guard entry.id.hasPrefix("export:"), let path = entry.deletablePath else { return false }
+        let target = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        return uploads.jobs.values.contains { job in
+            // an upload's key is `<kind>|<path>` (`UploadStore.key`)
+            guard let bar = job.key.firstIndex(of: "|") else { return false }
+            let sent = URL(fileURLWithPath: String(job.key[job.key.index(after: bar)...])).resolvingSymlinksInPath().path
+            return sent == target || sent.hasPrefix(target + "/")
         }
     }
 
@@ -111,11 +125,17 @@ struct ObsidianStorageSection: View {
                     return
                 }
                 if let e = deletingEntry {
-                    let freed = Storage.deleteEntry(e)
-                    notice = String(localized: "Libéré : \(byteText(freed))")
                     deletingEntry = nil
-                    reload()
-                    onChanged?()
+                    guard !busy(for: e) else {
+                        notice = String(localized: "Un envoi de ce fichier est en cours : il n'est pas supprimé.")
+                        return
+                    }
+                    Task {
+                        let freed = await Storage.deleteEntry(e)
+                        notice = String(localized: "Libéré : \(byteText(freed))")
+                        reload()
+                        onChanged?()
+                    }
                 }
             }
             Button("Annuler", role: .cancel) { deletingEntry = nil }
@@ -125,7 +145,7 @@ struct ObsidianStorageSection: View {
         .alert("Vider « \(clearing?.title ?? "") » ?",
                isPresented: Binding(get: { clearing != nil }, set: { if !$0 { clearing = nil } })) {
             Button("Vider", role: .destructive) {
-                if let c = clearing { clearCategory(c.kind) }
+                if let c = clearing { clearCategory(c) }
                 clearing = nil
             }
             Button("Annuler", role: .cancel) { clearing = nil }
@@ -214,8 +234,8 @@ struct ObsidianStorageSection: View {
                                         .background(Circle().fill(Theme.error.opacity(0.12)))
                                 }
                                 .buttonStyle(.plain)
-                                .disabled(busy)
-                                .opacity(busy ? 0.4 : 1)
+                                .disabled(busy(for: entry))
+                                .opacity(busy(for: entry) ? 0.4 : 1)
                                 .accessibilityLabel("Supprimer \(entry.title)")
                             }
                         }
@@ -255,7 +275,8 @@ struct ObsidianStorageSection: View {
         }
     }
 
-    private func clearCategory(_ kind: Storage.CategoryKind) {
+    private func clearCategory(_ cat: Storage.CategoryBreakdown) {
+        let kind = cat.kind
         // the state may have changed while the confirmation was up
         guard !busy else {
             notice = String(localized: "Un build, un jeu ou une préparation de shaders est en cours : rien n'est vidé.")
@@ -265,16 +286,20 @@ struct ObsidianStorageSection: View {
             notice = String(localized: "Un envoi d'un export est en cours : les exports ne sont pas vidés.")
             return
         }
-        let freed: Int64
-        switch kind {
-        case .shaders: freed = Storage.clearShaderCache()
-        case .builds: freed = Storage.clearExtract()
-        case .exports: freed = Storage.clearExports()
-        default: freed = 0
+        // the size the alert announced, not walked again
+        let bytes = clearableBytes(cat)
+        Task {
+            let freed: Int64
+            switch kind {
+            case .shaders: freed = await Storage.clearShaderCache(bytes: bytes)
+            case .builds: freed = await Storage.clearExtract(bytes: bytes)
+            case .exports: freed = await Storage.clearExports(bytes: bytes)
+            default: freed = 0
+            }
+            notice = String(localized: "Libéré : \(byteText(freed))")
+            reload()
+            onChanged?()
         }
-        notice = String(localized: "Libéré : \(byteText(freed))")
-        reload()
-        onChanged?()
     }
 
     private func reload() {

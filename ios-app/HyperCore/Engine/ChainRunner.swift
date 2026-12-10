@@ -328,6 +328,15 @@ final class ChainRunner: ObservableObject {
     /// for the whole run (the chain reads the container; nothing is copied).
     func start(game: GameEntry?, container: URL?, update: URL? = nil, external: ExternalGame? = nil, titleId: String? = nil, externalUpdate: ExternalGame? = nil, externalDLCs: [ExternalGame] = []) {
         guard !running else { return }
+        // a storage « Vider » deletes `extract/` or the shader cache off the main thread: the build starts once it is done, not under it
+        if ShaderPrep.shared.clearing {
+            Task { @MainActor [weak self] in
+                while ShaderPrep.shared.clearing { try? await Task.sleep(nanoseconds: 200_000_000) }
+                self?.start(game: game, container: container, update: update, external: external, titleId: titleId,
+                            externalUpdate: externalUpdate, externalDLCs: externalDLCs)
+            }
+            return
+        }
         lastStartParams = (game, container, update, external, titleId, externalUpdate, externalDLCs)
         func resolve(_ ext: ExternalGame) -> URL? {
             var stale = false
@@ -681,6 +690,8 @@ final class ChainRunner: ObservableObject {
         // otherwise the first frames go to a surface nothing displays (a black screen that the log
         // reports as frames presented).
         Task { @MainActor in
+            // a storage delete under way (`ShaderPrep.clearing`) ends first
+            while ShaderPrep.shared.clearing { try? await Task.sleep(nanoseconds: 200_000_000) }
             guard await GameLayerRegistry.attach() else {
                 PerfMeter.shared.stop()
                 self.stageText = String(localized: "surface Metal absente : le jeu n'a pas démarré")

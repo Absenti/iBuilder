@@ -2309,3 +2309,12 @@
 "ZL / ZR" = "ZL / ZR";
 "Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans un de ses sous-dossiers directs. Sinon, passe par « Depuis Fichiers »." = "No update or DLC of this game on your sources. The file name must contain the title ID in square brackets, and the file must be at the root of the source or in one of its direct subfolders. Otherwise, use \"From Files\".";
 "« %@ » ne démarre pas : un build ou un jeu est déjà en cours." = "\"%@\" does not start: a build or a game is already running.";
+"%@ ajouté sans copie (%@)" = "%@ added without a copy (%@)";
+"Bookmark impossible : %@" = "Could not create bookmark: %@";
+"Copie supprimée" = "Copy deleted";
+"Déplacement impossible : %@" = "Could not move: %@";
+"Déplacé dans imports/ (instantané)" = "Moved to imports/ (instant)";
+"Fichier reçu" = "File received";
+"Le fichier .p12 n'a pas pu être lu." = "The .p12 file could not be read.";
+"Lecture refusée : %@" = "Read refused: %@";
+"Un envoi de ce fichier est en cours : il n'est pas supprimé." = "This file is being uploaded: it was not deleted.";

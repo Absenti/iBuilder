@@ -419,15 +419,26 @@ struct EngineHostCard: View {
             say(String(localized: "Un build ou un réassemblage est en cours : réessaie quand il sera fini."), error: true)
             return
         }
-        let scoped = url.startAccessingSecurityScopedResource()
-        // a copy outside the picker's scope: the core reads the file by path, and a signature can take a moment
+        // a copy outside the picker's scope: the core reads the file by path, and a signature can take a moment.  Off the main thread, through a
+        // file coordinator (as ProfilePacksCard does): a pack of a few hundred MB, or an iCloud one not on the device yet, does not freeze the page.
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("engine-\(UUID().uuidString).ibhost")
-        let copied: Bool = (try? FileManager.default.copyItem(at: url, to: tmp)) != nil
-        if scoped { url.stopAccessingSecurityScopedResource() }
-        guard copied else { say(String(localized: "Le fichier n'a pas pu être lu."), error: true); return }
         working = true
-        // 1. examine the pack, writing nothing: authentic, compatible, and whose publisher?
         Task.detached(priority: .userInitiated) {
+            let scoped = url.startAccessingSecurityScopedResource()
+            var err: NSError?
+            var copied = false
+            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &err) { u in
+                copied = (try? FileManager.default.copyItem(at: u, to: tmp)) != nil
+            }
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            guard copied else {
+                await MainActor.run {
+                    working = false
+                    say(String(localized: "Le fichier n'a pas pu être lu."), error: true)
+                }
+                return
+            }
+            // 1. examine the pack, writing nothing: authentic, compatible, and whose publisher?
             let (assessment, message) = HostStore.assess(pack: tmp)
             await MainActor.run {
                 guard let assessment else {

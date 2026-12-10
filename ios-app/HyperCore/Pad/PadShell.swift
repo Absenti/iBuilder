@@ -10,7 +10,6 @@ struct PadShell: View {
     @EnvironmentObject private var sources: SourceStore
     @EnvironmentObject private var queue: BuildQueue
     @EnvironmentObject private var shelf: Shelf
-    @ObservedObject private var prep = ShaderPrep.shared
 
     var body: some View {
         HStack(spacing: 0) {

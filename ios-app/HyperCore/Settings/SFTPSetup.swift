@@ -367,7 +367,8 @@ struct SFTPSetupSheet: View {
         let cfg = config
         let stored = secretInHand.isEmpty && hasStoredSecret
         let secret = stored ? (editing.flatMap { SFTPSecrets.get(source: $0.id, field: "secret") } ?? "") : secretInHand
-        let pass = stored ? editing.flatMap { SFTPSecrets.get(source: $0.id, field: "passphrase") } : passphrase
+        // a passphrase typed alone (the stored key re-encrypted) is the one tried, not the stored one
+        let pass = stored && passphrase.isEmpty ? editing.flatMap { SFTPSecrets.get(source: $0.id, field: "passphrase") } : passphrase
         Task.detached {
             let r = SFTP.listDirs(cfg, secret: secret, passphrase: pass, folder: path)
             await MainActor.run {

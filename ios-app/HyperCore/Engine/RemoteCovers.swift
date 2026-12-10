@@ -70,13 +70,24 @@ final class RemoteCovers: ObservableObject {
     nonisolated static let shrinkAbove = 400 << 10
 
     /// The cover file of a key, else nil. One larger than `shrinkAbove` (a NAS cover can be 3 MB) is shrunk once and written back, so the
-    /// memory cache holds many and no render reads megabytes again.
+    /// memory cache holds many and no render reads megabytes again.  The re-encode runs off the main thread (this is read while SwiftUI
+    /// renders): the full file is shown meanwhile, and the small one takes its place in memory when it is ready.
     private func loadDisk(_ k: String) -> Data? {
         let url = Self.dir.appendingPathComponent(k + ".jpg")
         guard let d = try? Data(contentsOf: url), !d.isEmpty else { return nil }
-        guard d.count > Self.shrinkAbove, let small = Self.shrunk(d) else { return d }
-        Task.detached(priority: .utility) { try? small.write(to: url, options: .atomic) }
-        return small
+        guard d.count > Self.shrinkAbove else { return d }
+        Task.detached(priority: .utility) { [weak self] in
+            guard let small = Self.shrunk(d) else { return }
+            let current = await MainActor.run { () -> Bool in
+                // only the bytes this read put there (a cover persisted meanwhile, or evicted, stays as it is)
+                guard let self, self.memory[k] == d else { return false }
+                self.memory[k] = small
+                self.revision &+= 1
+                return true
+            }
+            if current { try? small.write(to: url, options: .atomic) }
+        }
+        return d
     }
 
     /// The picture re-encoded as a JPEG whose longest side is `CoverImageCache.maxPixels`; nil when it cannot be read or would not be smaller.
@@ -163,6 +174,7 @@ final class RemoteCovers: ObservableObject {
         let keysPath = Engine.keysURL.path
         let outDir = Self.dir.path
         let itemsSpec = todo.map { "\($0.cacheKey)\t\($0.path)\t\($0.size)\t\($0.ext)\n" }.joined()
+        let todoKeys = todo.map(\.cacheKey)
         Task.detached(priority: .utility) {
             try? FileManager.default.createDirectory(at: Self.dir, withIntermediateDirectories: true)
             var buf = [CChar](repeating: 0, count: 64 * 1024)
@@ -174,9 +186,12 @@ final class RemoteCovers: ObservableObject {
                 }
             }
             let outText = rc >= 0 ? String(cString: buf) : ""
+            // the report did not fit (a few hundred games): the covers are on disk all the same, so the ones written count as read
+            let overflowKeys = Int(rc) >= buf.count
+                ? todoKeys.filter { FileManager.default.fileExists(atPath: Self.dir.appendingPathComponent($0 + ".jpg").path) } : []
             await MainActor.run {
                 self.scanningLocal = false
-                var iconKeys: [String] = []
+                var iconKeys: [String] = overflowKeys
                 for line in outText.split(separator: "\n") {
                     let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
                     if f.count >= 2, f[1] == "icon" {

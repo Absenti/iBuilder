@@ -89,6 +89,9 @@ final class ShaderPrep: ObservableObject {
     @Published private(set) var userPaused = false
     /// a build or a game is running: nothing starts, a run under way waits
     @Published private(set) var busyElsewhere = false
+    /// a storage « Vider » or trash deletes off the main thread (`Storage.removeOffMain`): nothing starts until it is done (a build or a game waits too,
+    /// `ChainRunner.start` / `play`), and the delete buttons stay off
+    @Published private(set) var clearing = false
     /// the queue stopped (a cancel, or it was loaded at launch): « Reprendre la file » starts it
     @Published private(set) var stopped = true
     @Published private(set) var notice: String?
@@ -630,9 +633,15 @@ final class ShaderPrep: ObservableObject {
         return (Engine.documents.path, root, engine.chain, stamp, ShaderPrepCompile.sizeLevelFromEnvironment() ? 1 : 0)
     }
 
+    func setClearing(_ on: Bool) {
+        guard on != clearing else { return }
+        clearing = on
+        if !on { pump() }
+    }
+
     /// Starts the head of the queue when nothing runs and nothing is in the way.
     private func pump() {
-        guard current == nil, !starting, !stopped, !busyElsewhere, !refillHold, let head = queue.first else { return }
+        guard current == nil, !starting, !stopped, !busyElsewhere, !refillHold, !clearing, let head = queue.first else { return }
         let (docs, root, chain, stamp, _) = inputs(for: head.id)
         var flags = ShaderPrepCompile.flags
         if head.scope == Scope.start.rawValue { flags |= 16 }   // IBUILDER flags bit 4: « Début du jeu » (played + seen)
@@ -702,7 +711,8 @@ final class ShaderPrep: ObservableObject {
 
     private func poll() {
         tick += 1
-        thermal = BuildHeat.state
+        let s = BuildHeat.state
+        if thermal != s { thermal = s }   // a @Published write re-renders every observer, even with the same value
         // the heat is read every second while it can pause the run (it resumes as soon as the phone is back to « tiède »); otherwise every three seconds, for Low performance and the chip
         if heatPause || tick % 3 == 1 { ibuilder_prepare_set_heat(Int32(thermal), lowPerformance ? 1 : 0) }
         ibuilder_prepare_set_cooling(cooling ? 1 : 0)

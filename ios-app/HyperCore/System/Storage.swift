@@ -111,10 +111,11 @@ enum Storage {
         let docs = Engine.documents
         let gamesDir = docs.appendingPathComponent("games")
 
-        // 1. Games (.nsp/.xci/.nsz/.nup)
+        // 1. Games (.nsp/.xci/.nsz/.nup), in games/ and in imports/ (where the Inbox move puts them)
         var gameEntries: [GameBreakdownEntry] = []
         let gameFiles = (try? fm.contentsOfDirectory(at: gamesDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
-        for url in gameFiles {
+        let importFiles = (try? fm.contentsOfDirectory(at: Engine.importsDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+        for url in gameFiles + importFiles {
             let ext = url.pathExtension.lowercased()
             guard ["nsp", "xci", "nsz", "nup"].contains(ext) else { continue }
             let sz = entrySize(url)
@@ -266,43 +267,47 @@ enum Storage {
         return categories
     }
 
+    /// Runs a delete off the main thread (`shadercache/` holds tens of thousands of files, `extract/` tens of GB): `ShaderPrep.clearing` is up meanwhile,
+    /// so no build, game or shader preparation starts under it, and the delete buttons stay off.
+    private static func removeOffMain(_ body: @escaping @Sendable () -> Int64) async -> Int64 {
+        let prep = ShaderPrep.shared
+        prep.setClearing(true)
+        defer { prep.setClearing(false) }
+        return await Task.detached(priority: .userInitiated, operation: body).value
+    }
+
+    /// `entry.bytes`, the size the page shows, is what it frees (not walked again).
     @discardableResult
-    static func deleteEntry(_ entry: GameBreakdownEntry) -> Int64 {
+    static func deleteEntry(_ entry: GameBreakdownEntry) async -> Int64 {
         guard let path = entry.deletablePath else { return 0 }
         let url = URL(fileURLWithPath: path)
+        let bytes = entry.bytes
         // an exported IPA takes the RomFS.img / shader pack its export left in Exports/<game>/ with it
+        let exportsDir = IPAExport.exportsDir
         if url.pathExtension.lowercased() == "ipa",
-           url.deletingLastPathComponent().standardizedFileURL.path == IPAExport.exportsDir.standardizedFileURL.path {
-            return ExportedAppsModel.deleteIPA(at: url)
+           url.deletingLastPathComponent().standardizedFileURL.path == exportsDir.standardizedFileURL.path {
+            return await removeOffMain { ExportedAppsModel.deleteIPA(at: url, exportsDir: exportsDir) }
         }
-        let sz = size(of: url)
-        try? FileManager.default.removeItem(at: url)
-        return sz
+        return await removeOffMain { try? FileManager.default.removeItem(at: url); return bytes }
     }
 
-    /// Frees `extract/`: the RomFS image and the rewritten modules are rebuilt from the container.
+    /// Frees `extract/`: the RomFS image and the rewritten modules are rebuilt from the container.  `bytes`: the size the page showed.
     @discardableResult
-    static func clearExtract() -> Int64 {
+    static func clearExtract(bytes: Int64) async -> Int64 {
         let url = Engine.documents.appendingPathComponent("extract")
-        let before = size(of: url)
-        try? FileManager.default.removeItem(at: url)
-        return before
+        return await removeOffMain { try? FileManager.default.removeItem(at: url); return bytes }
     }
 
     @discardableResult
-    static func clearShaderCache() -> Int64 {
+    static func clearShaderCache(bytes: Int64) async -> Int64 {
         let url = Engine.documents.appendingPathComponent("shadercache")
-        let before = size(of: url)
-        try? FileManager.default.removeItem(at: url)
-        return before
+        return await removeOffMain { try? FileManager.default.removeItem(at: url); return bytes }
     }
 
     @discardableResult
-    static func clearExports() -> Int64 {
+    static func clearExports(bytes: Int64) async -> Int64 {
         let url = Engine.documents.appendingPathComponent("Exports")
-        let before = size(of: url)
-        try? FileManager.default.removeItem(at: url)
-        return before
+        return await removeOffMain { try? FileManager.default.removeItem(at: url); return bytes }
     }
 
     static func openExports() {
@@ -389,8 +394,8 @@ enum Saves {
     }
 
     static var exportsDir: URL { Engine.documents.appendingPathComponent("Exports", isDirectory: true) }
-    static var snapshotsDir: URL { Engine.documents.appendingPathComponent("Saves", isDirectory: true) }
-    static func snapshotsDir(for titleID: String) -> URL {
+    nonisolated static var snapshotsDir: URL { Engine.documents.appendingPathComponent("Saves", isDirectory: true) }
+    nonisolated static func snapshotsDir(for titleID: String) -> URL {
         snapshotsDir.appendingPathComponent(titleID, isDirectory: true)
     }
 
@@ -444,7 +449,7 @@ enum Saves {
         snapshot(titleID: entry.id, origin: origin, label: label)
     }
 
-    static func store(for titleID: String) -> SaveVault.Store { SaveVault.Store(root: snapshotsDir(for: titleID)) }
+    nonisolated static func store(for titleID: String) -> SaveVault.Store { SaveVault.Store(root: snapshotsDir(for: titleID)) }
 
     /// `auto`: nothing is made when the save holds what the newest snapshot already holds (whatever that snapshot's origin), and the
     /// retention runs after.  Manual, before-restore and before-import snapshots are always made (a manifest only, when nothing changed).
@@ -473,7 +478,8 @@ enum Saves {
     }
 
     /// Newest first.  A legacy snapshot directory without a readable manifest still lists: its date comes from the filesystem.
-    static func snapshots(for titleID: String) -> [Snapshot] {
+    /// Reads the manifests only: callable off the main thread (`AutoSaveSync`).
+    nonisolated static func snapshots(for titleID: String) -> [Snapshot] {
         SaveVault.list(store(for: titleID)).map { make($0, titleID: titleID) }
     }
 
@@ -481,9 +487,9 @@ enum Saves {
         Array(snapshots(for: titleID).prefix(limit))
     }
 
-    private static func make(_ s: SaveVault.Stored, titleID: String) -> Snapshot {
+    nonisolated private static func make(_ s: SaveVault.Stored, titleID: String) -> Snapshot {
         let m = s.manifest
-        let bytes = m?.bytes ?? (s.legacyPayload ? Storage.size(of: s.payload) : 0)
+        let bytes = m?.bytes ?? (s.legacyPayload ? Storage.sizeOffMain(s.payload) : 0)
         let files = m?.entries?.count ?? m?.files ?? 0
         return Snapshot(titleID: titleID, folder: s.folder, url: s.dir, date: s.date, bytes: bytes, fileCount: files,
                         origin: Origin(rawValue: s.origin ?? "") ?? (s.manifestUnreadable ? .manuelle : .auto),

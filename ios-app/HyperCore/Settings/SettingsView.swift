@@ -8,6 +8,8 @@ struct SettingsView: View {
     @State private var identifier: String = "—"
     @State private var pickingP12 = false
     @State private var pendingP12: Data?
+    /// the picked .p12 is being read (an iCloud file evicted from the device is downloaded first)
+    @State private var readingP12 = false
     @State private var passphrase = ""
     @State private var askingPassphrase = false
     @State private var identityStatus = ""
@@ -241,6 +243,7 @@ struct SettingsView: View {
                                         .foregroundStyle(Theme.text)
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(readingP12)
                                 Button {
                                     sideStoreCert.openSideStore()
                                 } label: {
@@ -267,11 +270,25 @@ struct SettingsView: View {
                         })
                     .safeFileImporter(isPresented: $pickingP12, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
                         if case .success(let urls) = result, let url = urls.first {
-                            let scoped = url.startAccessingSecurityScopedResource()
-                            pendingP12 = try? Data(contentsOf: url)
-                            if scoped { url.stopAccessingSecurityScopedResource() }
-                            askingPassphrase = pendingP12 != nil
-                            passphrase = ""
+                            // read off the main thread through a file coordinator (as ProfilePacksCard does): an iCloud .p12 not on the device is downloaded first
+                            readingP12 = true
+                            Task {
+                                let data: Data? = await Task.detached { () -> Data? in
+                                    let scoped = url.startAccessingSecurityScopedResource()
+                                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                                    var err: NSError?
+                                    var read: Data?
+                                    NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &err) { u in
+                                        read = try? Data(contentsOf: u)
+                                    }
+                                    return read
+                                }.value
+                                readingP12 = false
+                                pendingP12 = data
+                                passphrase = ""
+                                if data == nil { identityNote = String(localized: "Le fichier .p12 n'a pas pu être lu.") }
+                                askingPassphrase = data != nil
+                            }
                         }
                     }
                     .alert("Phrase du .p12", isPresented: $askingPassphrase) {
@@ -349,12 +366,16 @@ struct SettingsView: View {
             .alert("Vider « \(String(localized: "Exports")) » ?",
                    isPresented: Binding(get: { clearingExports != nil }, set: { if !$0 { clearingExports = nil } })) {
                 Button("Vider", role: .destructive) {
+                    let bytes = clearingExports ?? 0
                     clearingExports = nil
                     // the state may have changed while the confirmation was up
                     guard !exportsBusy else { freed = (Self.exportsBusyText, false); return }
-                    let n = Storage.clearExports()
-                    freed = (String(localized: "Exports supprimés : \(ByteCountFormatter.string(fromByteCount: n, countStyle: .file))"), true)
-                    reloadSaves()
+                    // off the main thread, the size the alert announced (not walked again)
+                    Task {
+                        let n = await Storage.clearExports(bytes: bytes)
+                        freed = (String(localized: "Exports supprimés : \(ByteCountFormatter.string(fromByteCount: n, countStyle: .file))"), true)
+                        reloadSaves()
+                    }
                 }
                 Button("Annuler", role: .cancel) { clearingExports = nil }
             } message: {
@@ -772,7 +793,7 @@ struct SettingsView: View {
             guard let bar = job.key.firstIndex(of: "|") else { return false }
             return URL(fileURLWithPath: String(job.key[job.key.index(after: bar)...])).resolvingSymlinksInPath().path.hasPrefix(dir)
         }
-        return chain.running || RunJournal.running || prep.busyElsewhere || prep.current != nil || uploading
+        return chain.running || RunJournal.running || prep.busyElsewhere || prep.current != nil || prep.clearing || uploading
     }
 
     private static var exportsBusyText: String {
