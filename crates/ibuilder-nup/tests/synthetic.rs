@@ -1843,5 +1843,39 @@ fn pack_dlc_keeps_direct_archive_sidecar_and_repacks_when_missing() {
     let (_, segs2) = ibuilder_nup::romfs_src::read_sidecar_within(&d, &sidecar).unwrap();
     assert_eq!(segs2, segs);
 
+    // The same container moved: the digest is the same, but the sidecar names the old path, so the image is made again.
+    let moved = d.join("moved.nup");
+    std::fs::copy(&nup_path, &moved).unwrap();
+    let src_m = ibuilder_nup::FileSource::open(&moved).unwrap();
+    let n_m = Nup::from_source(Box::new(src_m), Path::new("moved.nup")).unwrap();
+    assert_eq!(
+        ibuilder_nup::extract::pack(&n_m, dlc_romfs, &img, &o).unwrap(),
+        How::Packed
+    );
+    let (resolved, _) = ibuilder_nup::romfs_src::read_sidecar_within(&d, &sidecar).unwrap();
+    assert_eq!(PathBuf::from(resolved), moved);
+    assert_eq!(
+        ibuilder_nup::extract::pack(&n_m, dlc_romfs, &img, &o).unwrap(),
+        How::Kept
+    );
+
+    // DirectArchive switched off, then on again: each switch makes the image of the mode now asked for.
+    let mut o_full = opts_with(1);
+    o_full.romfs_source = false;
+    assert_eq!(
+        ibuilder_nup::extract::pack(&n_m, dlc_romfs, &img, &o_full).unwrap(),
+        How::Packed
+    );
+    assert_eq!(&std::fs::read(&img).unwrap()[..8], b"DMROMFS1");
+    assert_eq!(
+        ibuilder_nup::extract::pack(&n_m, dlc_romfs, &img, &o_full).unwrap(),
+        How::Kept
+    );
+    assert_eq!(
+        ibuilder_nup::extract::pack(&n_m, dlc_romfs, &img, &o).unwrap(),
+        How::Packed
+    );
+    assert_eq!(&std::fs::read(&img).unwrap()[..8], b"DMROMFS2");
+
     let _ = std::fs::remove_dir_all(&d);
 }

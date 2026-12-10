@@ -255,23 +255,28 @@ pub fn format_mismatches(img: &Path) -> Result<(usize, Vec<FormatMismatch>)> {
     Ok((looked, bad))
 }
 
-/// SHA-256 of the file's bytes `[off, off+size)` of an image, read with positioned reads
+/// SHA-256 of the file's bytes `[off, off+size)` of an image, read with positioned reads.  `buf` is the caller's (one per thread, kept
+/// across files), grown to at most 8 MiB.
 pub(crate) fn hash_range(
     f: &std::fs::File,
     off: u64,
     size: u64,
     cancel: &std::sync::atomic::AtomicBool,
+    buf: &mut Vec<u8>,
 ) -> Result<Option<[u8; 32]>> {
     use std::os::unix::fs::FileExt;
     let mut h = Sha256::new();
-    let mut buf = vec![0u8; size.min(8 << 20) as usize];
+    let want = size.min(8 << 20) as usize;
+    if buf.len() < want {
+        buf.resize(want, 0);
+    }
     let mut left = size;
     let mut p = off;
     while left > 0 {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
-        let k = left.min(buf.len() as u64) as usize;
+        let k = left.min(want as u64) as usize;
         let mut got = 0;
         while got < k {
             let r = f.read_at(&mut buf[got..k], p + got as u64)?;

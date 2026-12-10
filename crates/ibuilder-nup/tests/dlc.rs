@@ -281,10 +281,29 @@ fn directarchive_descriptors_are_written_mounted_and_read_back_by_index() {
         assert_eq!(m.read_image_at(v.2, &mut buf).unwrap(), buf.len());
         assert_eq!(buf, tag.as_bytes());
     }
+    // a repeat build with the same DLC keeps the descriptors as they are, with the same report
+    let inode = |p: &std::path::Path| {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(p).unwrap();
+        (m.ino(), m.mtime(), m.mtime_nsec())
+    };
+    let before = inode(&aoc.join("1.img"));
+    let again = dlc::write(&chosen, &aoc, &k, Some(&d), &say_nothing, &|| false).unwrap();
+    assert_eq!(inode(&aoc.join("1.img")), before, "kept, not rewritten");
+    for (a, w) in again.iter().zip(&written) {
+        assert_eq!(
+            (a.direct, a.files, a.image_len, &a.ivfc_master),
+            (w.direct, w.files, w.image_len, &w.ivfc_master)
+        );
+    }
     // the image of a DLC no longer attached goes, and so does its sidecar; the others stay
     let gone = dlc::prune(&aoc, &[2]);
     assert_eq!(gone, vec![1]);
-    assert!(!aoc.join("1.img").exists() && !aoc.join("1.img.src").exists());
+    assert!(
+        !aoc.join("1.img").exists()
+            && !aoc.join("1.img.src").exists()
+            && !aoc.join("1.img.inputs.json").exists()
+    );
     assert!(aoc.join("2.img").exists() && aoc.join("2.img.src").exists());
     std::fs::remove_dir_all(&d).unwrap();
 }

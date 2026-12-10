@@ -1024,7 +1024,8 @@ impl<'a> SectionReader<'a> {
     /// Streams `len` bytes at `rel` into `w`, one decrypted chunk at a time.
     fn copy_range(&self, rel: u64, len: u64, w: &mut dyn Write) -> Result<u64, Error> {
         let align = self.align();
-        let mut scratch = vec![0u8; CHUNK + 0x200 + 16];
+        // Sized for this range, not a whole chunk: most ranges are a few KiB (IVFC, DirectArchive).
+        let mut scratch = vec![0u8; len.min(CHUNK as u64) as usize + 0x200 + 16];
         let mut done = 0u64;
         while done < len {
             let n = (len - done).min(CHUNK as u64) as usize;
