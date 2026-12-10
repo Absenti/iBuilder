@@ -107,8 +107,17 @@ pub fn vs_tf(src: &str, tf: &Value, geometry: bool) -> Result<String, PostError>
             .unwrap_or(&[])
         {
             let o = out.get(0).and_then(|v| v.as_i64()).unwrap_or(0);
-            let n = out.get(1).and_then(|v| v.as_i64()).unwrap_or(0);
-            for (i, c) in "xyzw".chars().take(n.max(0) as usize).enumerate() {
+            let (start, n) = if out.as_array().is_some_and(|a| a.len() == 2) {
+                (0i64, out.get(1).and_then(|v| v.as_i64()).unwrap_or(0))
+            } else {
+                (
+                    out.get(1).and_then(|v| v.as_i64()).unwrap_or(0),
+                    out.get(2).and_then(|v| v.as_i64()).unwrap_or(0),
+                )
+            };
+            let s = start.max(0) as usize;
+            let e = (start + n).clamp(0, 4) as usize;
+            for (i, c) in "xyzw"[s.min(4)..e].chars().enumerate() {
                 let value = match names.iter().find(|(k, _)| *k == o) {
                     Some((_, nm)) => format!("as_type<uint>(out.{nm}.{c})"),
                     None => {
@@ -210,9 +219,58 @@ pub fn tf_layout(key: &str, ctl: &[u8]) -> Result<(Option<Value>, Option<String>
         let outputs: Vec<Value> = locs
             .iter()
             .zip(sizes.iter())
-            .map(|(&o, &n)| serde_json::json!([o as i64 - 0x20, n]))
+            .map(|(&o, &n)| serde_json::json!([o as i64 - 0x20, 0, n]))
             .collect();
         out.push(serde_json::json!({"stride": strides[b], "outputs": outputs}));
     }
     Ok((Some(Value::Array(out)), None))
+}
+
+/// `dmsh_ampere.transform_feedback(ctl)` (nxnative 12809b7d): read the single-buffer NVN2 layout whose entries name scalar varying components.
+pub fn nvn2_transform_feedback(ctl: &[u8]) -> Result<Option<Value>, String> {
+    if ctl.len() < 0xcc {
+        return Ok(None);
+    }
+    let start = u32::from_le_bytes([ctl[0xc4], ctl[0xc5], ctl[0xc6], ctl[0xc7]]) as usize;
+    let end = u32::from_le_bytes([ctl[0xc8], ctl[0xc9], ctl[0xca], ctl[0xcb]]) as usize;
+    if start == 0 || end == 0 || start == end {
+        return Ok(None);
+    }
+    if !(0xcc <= start && start <= end.saturating_sub(8) && end <= ctl.len()) {
+        return Err("transform feedback table extends outside its control section".into());
+    }
+    let buffers = u32::from_le_bytes([ctl[start], ctl[start + 1], ctl[start + 2], ctl[start + 3]]);
+    let stride = u16::from_le_bytes([ctl[start + 4], ctl[start + 5]]) as usize;
+    let stream = ctl[start + 6];
+    let count = ctl[start + 7] as usize;
+    if buffers != 1
+        || stream != 0
+        || count == 0
+        || stride != count * 4
+        || start + 8 + count * 3 > end
+    {
+        return Err(format!(
+            "unsupported transform feedback layout ({buffers} buffers, stream {stream}, stride {stride}, {count} scalar outputs)"
+        ));
+    }
+    let table = start + 8;
+    let attributes = &ctl[table..table + count];
+    if attributes.iter().any(|&a| !(0x20..0xa0).contains(&a))
+        || ctl[table + count..table + 2 * count].iter().any(|&b| b != 0)
+        || ctl[table + 2 * count..table + 3 * count]
+            .iter()
+            .any(|&b| b != 1)
+    {
+        return Err("unsupported transform feedback varying table".into());
+    }
+    let outputs: Vec<Value> = attributes
+        .iter()
+        .map(|&a| serde_json::json!([(a as i64 - 0x20) / 4, a as i64 % 4, 1]))
+        .collect();
+    Ok(Some(serde_json::json!([
+        {"stride": stride, "outputs": outputs},
+        [],
+        [],
+        []
+    ])))
 }

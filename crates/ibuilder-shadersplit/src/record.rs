@@ -82,7 +82,7 @@ pub const READERS: &[Reader] = &[
     // Bethesda's Creation Engine BSA v105 archives: their .fxp shader packs (2b67b381)
     Reader {
         name: "bethesda",
-        rev: 1,
+        rev: 2, // 2: Switch 2 NVN2 FXP records, BSA trailing zero padding (12809b7d)
         claims: &["#42534100"],
         tags: &["#FXP@"],
     },
@@ -120,6 +120,13 @@ pub const READERS: &[Reader] = &[
         claims: &["#53484144"],
         tags: &["#SHDR#"],
     },
+    // Diesel Switch bundles (PAYDAY 2: bundle_db.blb + *_h.bundle + *_N.bundle, 12809b7d)
+    Reader {
+        name: "diesel",
+        rev: 1,
+        claims: &[".blb"],
+        tags: &[],
+    },
     // Bandai Namco DRP v4 archives (100a5f2)
     Reader {
         name: "drp",
@@ -146,6 +153,13 @@ pub const READERS: &[Reader] = &[
         rev: 2, // 2: Oodle blocks
         claims: &["#7363696d", ".forge", "#47505543"],
         tags: &["#GPUCODEONLY@", "#SCIMITAR:"],
+    },
+    // FromSoftware Switch 2 DCX (DFLT/KRAK) + BND4 + CGSB shader bundles (ELDEN RING Tarnished Edition, 12809b7d)
+    Reader {
+        name: "fromsoft",
+        rev: 1,
+        claims: &["#44435800"],
+        tags: &["#CGSB@"],
     },
     // Frostbite's superbundle tables: every .toc starts with the toc magic (the .cas files they name are taken with them)
     Reader {
@@ -217,7 +231,7 @@ pub const READERS: &[Reader] = &[
     },
     Reader {
         name: "kpka",
-        rev: 1,
+        rev: 2, // 2: 4th SDF layout (Kunitsu-Gami NVN2) and stage disambiguation (12809b7d)
         claims: &["#4b504b41"],
         tags: &[],
     },
@@ -284,7 +298,7 @@ pub const READERS: &[Reader] = &[
     // Super Evil Megacorp's PAK2 v1.1 archives: RSC0 resources holding whole GLSLC outputs (2b67b381)
     Reader {
         name: "pak2",
-        rev: 1,
+        rev: 2, // 2: 8-byte PAK2 v1.1 magic + zero high count word, u64 count (12809b7d)
         claims: &["#50414b32"],
         tags: &["#RSC0@"],
     },
@@ -407,7 +421,7 @@ pub const READERS: &[Reader] = &[
     // every library with any unknown .dat again)
     Reader {
         name: "ttdat",
-        rev: 3, // 2: OODL chunks; 3: layout -11 and RFPK compression (100a5f2)
+        rev: 4, // 2: OODL chunks; 3: layout -11 and RFPK compression (100a5f2); 4: layout -12 (12809b7d)
         claims: &[],
         tags: &[],
     },
@@ -419,13 +433,13 @@ pub const READERS: &[Reader] = &[
     },
     Reader {
         name: "unity",
-        rev: 3, // 2: the Unity 2017.2 Shader layout (de4ca24d); 3: 2020.1 / 5.5 compute / 5.6 trees, compute variants of other renderers left out (2b67b381)
+        rev: 4, // 2: the Unity 2017.2 Shader layout (de4ca24d); 3: 2020.1 / 5.5 compute / 5.6 trees, compute variants of other renderers left out (2b67b381); 4: Switch 2 NVN2 0x94-byte header (12809b7d)
         claims: &["#556e6974"],
         tags: &[],
     },
     Reader {
         name: "unreal-pak",
-        rev: 6, // 5: Oodle / LZ5; 6: v5/v6 + compact v6, deleted entries, encrypted IoStore key_guid, Oodle {u64,u32} framing (100a5f2)
+        rev: 7, // 5: Oodle / LZ5; 6: v5/v6 + compact v6, deleted entries, encrypted IoStore key_guid, Oodle {u64,u32} framing (100a5f2); 7: LSLG RT modules, LZ4 sage_record, .ini skip (12809b7d)
         claims: &[".pak", ".ushaderbytecode", ".utoc", ".ucas"],
         tags: &["#UE"],
     },
@@ -699,8 +713,14 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
         out.push("bethesda");
     } else if h(0, 8) == crate::ppkg::PPKG2 {
         out.push("ppkg");
-    } else if h4 == crate::pak2::PAK2 {
+    } else if h(0, 8) == crate::pak2::PAK2 && h(12, 16) == [0, 0, 0, 0] {
         out.push("pak2");
+    } else if h4 == b"DCX\0"
+        && (lower.ends_with(".shaderbnd.dcx") || lower.ends_with(".shaderbdlebnd.dcx"))
+    {
+        out.push("fromsoft");
+    } else if lower.rsplit('/').next() == Some("bundle_db.blb") {
+        out.push("diesel");
     } else if h(0, 8) == crate::renderdragon::RENDERDRAGON_MATERIAL {
         out.push("renderdragon");
     } else if lower.rsplit('/').next() == Some("0a") && h4 == crate::vc::INDEX {
@@ -882,7 +902,7 @@ mod tests {
         r.add_unknown("", "00000000");
         assert_eq!(r.unknown_text(), "#00000000 .bin#*");
         assert!(r.text().starts_with(
-            "revs\tapf=2 bahs=2 bethesda=1 bl=1 bpak=1 casc=1 cpk=2 cra=2 d3cpk=1 datnx=2 dbx=1 drp=1 ea=2 falcom=1 forge=2 frostbite=2 generic=1 glslcobj=1 halley=1 hbh1=1 hvp=1 idcl=1 iga=1 ipk=2 kit=1 kpka=1 ktgl-databin=1 liquid=1 lspk=1 mtarc=1 mvgl=2 nlg=1 nsgz=1 nxcx=1 nxsd=1 pak2=1 parc=1 pdat=1 phyre=3 ppkg=1 rage-wad=1 redengine=3 renderdragon=1 rpf6=2 saber=1 shadercache-nx=1 sharc=1 smash-arc=1 snowdrop=3 spelunky=1 telltale=1 tiger=1 trinity=2 ttdat=3 ue3=6 unity=3 unreal-pak=6 vbf=1 vc=2 vfs2=1 vfs3=1 zip=4 zxnb=2"
+            "revs\tapf=2 bahs=2 bethesda=2 bl=1 bpak=1 casc=1 cpk=2 cra=2 d3cpk=1 datnx=2 dbx=1 diesel=1 drp=1 ea=2 falcom=1 forge=2 fromsoft=1 frostbite=2 generic=1 glslcobj=1 halley=1 hbh1=1 hvp=1 idcl=1 iga=1 ipk=2 kit=1 kpka=2 ktgl-databin=1 liquid=1 lspk=1 mtarc=1 mvgl=2 nlg=1 nsgz=1 nxcx=1 nxsd=1 pak2=2 parc=1 pdat=1 phyre=3 ppkg=1 rage-wad=1 redengine=3 renderdragon=1 rpf6=2 saber=1 shadercache-nx=1 sharc=1 smash-arc=1 snowdrop=3 spelunky=1 telltale=1 tiger=1 trinity=2 ttdat=4 ue3=6 unity=4 unreal-pak=7 vbf=1 vc=2 vfs2=1 vfs3=1 zip=4 zxnb=2"
         ));
         assert_eq!(ext_of("Data/x.Fx.PHYRE"), ".phyre");
         assert_eq!(ext_of("Data/.hidden"), "");

@@ -220,7 +220,7 @@ fn finish_vertex_section_and_libraries() {
         return ibuilder_testkit::skip("no vflow cases");
     };
     let res = json!({"sbufs": [], "textures": [], "images": [], "notes": []});
-    let tfj = json!([{"stride": 16, "outputs": [[1, 4]]}, [], [], []]);
+    let tfj = json!([{"stride": 16, "outputs": [[1, 0, 4]]}, [], [], []]);
     let (mut t, mut tl) = (
         Tally::new("finish vertex section"),
         Tally::new("vs_libraries (source mode)"),

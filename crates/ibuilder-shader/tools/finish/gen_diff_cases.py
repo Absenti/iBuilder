@@ -431,7 +431,7 @@ def geo_case():
     return {'msl': m, 'topology_pointer': attempt(G.topology_pointer, m), 'capture_input': attempt(G.capture_input, m)}
 OUT['geo'] = [geo_case() for _ in range(N(80))]
 def reader_msl():
-    mask = rnd.choice(['gl_BuiltIn_5253', 'gl_BuiltIn_5253', 'other'])
+    mask = rnd.choice(['gl_ViewportMask', 'gl_ViewportMask', 'other'])
     s = ['struct main0_out', '{', '    float4 gl_Position [[position, invariant]];', '};', '', 'vertex main0_out main0(uint vid [[vertex_id]])', '{', '    main0_out out = {};', '    float _5 = 1.0;']
     for _ in range(rnd.randrange(0, 3)): s.append(f'    spvArrayCopyFromStackToStack({mask}, as_type<int>(_5).elements);')
     if rnd.random() < 0.2: s.append(f'    spvArrayCopyFromStackToStack({mask}, other(_5).elements);')
@@ -560,17 +560,17 @@ def vsrc(types=None, ids=None, ret=None, mask=None, layer=None, write=None, psiz
         head = 'struct Words { float4 _m0[64]; };\nstruct Descriptors { ' + ('device' if mask == 'bad_device' else 'constant') + ' Words* vp_c5 [[id(1)]]; };\n\n'
         params += ', constant Descriptors& spvDescriptorSet0 [[buffer(1)]]'
         word = {'cbuf': '_m0[50].y', 'cbuf_hex': '_m0[0x3fu].w', 'bad_device': '_m0[5].x', 'bad_index': '_m0[64].x'}[mask]
-        st = f'    gl_BuiltIn_5253[0] = as_type<int>((*spvDescriptorSet0.vp_c5).{word});\n'
+        st = f'    gl_ViewportMask[0] = as_type<int>((*spvDescriptorSet0.vp_c5).{word});\n'
     elif mask in ('arg', 'bad_two', 'bad_cond', 'bad_return', 'bad_local', 'cmt'):
         params += ', constant uint& mask [[buffer(2)]]'
-        st = '    gl_BuiltIn_5253[0] = as_type<int>(mask);\n'
+        st = '    gl_ViewportMask[0] = as_type<int>(mask);\n'
         if mask == 'bad_two': st += st
         if mask == 'bad_cond': st = '    if (acc.x > 0.0) { ' + st.strip() + ' }\n'
         if mask == 'bad_return': st = '    if (acc.y > 2.0) { return out; }\n' + st
         if mask == 'bad_local': st += '    int dm_vertex_viewport_mask = 0;\n'
-        if mask == 'cmt': st = '    // a note: gl_BuiltIn_5253 é\n' + st.replace(';', ' /* ü */;')
-    elif mask == 'lit': st = f'    gl_BuiltIn_5253[0] = {VR.choice(["1", "0u", "0x3fU", "-1", "int(1)", "uint(63)"])};\n'
-    elif mask == 'bad_vid': st = '    gl_BuiltIn_5253[0] = int(acc.x);\n'
+        if mask == 'cmt': st = '    // a note: gl_ViewportMask é\n' + st.replace(';', ' /* ü */;')
+    elif mask == 'lit': st = f'    gl_ViewportMask[0] = {VR.choice(["1", "0u", "0x3fU", "-1", "int(1)", "uint(63)"])};\n'
+    elif mask == 'bad_vid': st = '    gl_ViewportMask[0] = int(acc.x);\n'
     if VR.random() < 0.05: params += ', constant bool& fc [[buffer(3), function_constant(dm_fc)]]'
     if write:
         params += ', texture2d<uint, access::write> image [[texture(0)]]'
@@ -592,7 +592,7 @@ _wrap.body = [*_fin.body[_a:_b], *_ast.parse('return full, locals()').body]
 _flow = {'re': re, 'sys': sys, 'dmsh_entry': EN, 'dmsh_geometry': G, 'dmsh_reflect': _R, 'key': 'fixture', 'PAIRS': {}, 'msl': os.path.join(TMP, '_vflow.metal'), 'TF_SLOT': 8, 'tess': None}
 exec(compile(_ast.fix_missing_locations(_ast.Module(body=[_tf, _wrap], type_ignores=[])), 'dmsh_build.py', 'exec'), _flow)
 RES = {'sbufs': [], 'textures': [], 'images': [], 'notes': []}
-TFJ = [{'stride': 16, 'outputs': [[1, 4]]}, [], [], []]
+TFJ = [{'stride': 16, 'outputs': [[1, 0, 4]]}, [], [], []]
 # vs_libraries, vin_finish, pull_finish with source mode's Metal cache (the MSL under each library name), the iOS target only
 _libs = {n.name: n for n in _tree.body if isinstance(n, _ast.FunctionDef) and n.name in ('vs_libraries', 'vin_finish', 'pull_finish')}
 class _SrcMTL:

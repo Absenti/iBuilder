@@ -22,6 +22,7 @@ pub mod cra;
 pub mod ctl;
 pub mod datnx;
 pub mod dbx;
+pub mod diesel;
 pub mod drp;
 pub mod easf;
 pub mod error;

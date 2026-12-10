@@ -35,7 +35,8 @@ use std::time::{Duration, Instant};
 /// 5: nxnative 2b67b381 (main: Tomodachi Life's 0x28-byte raw_shaders records, Visual Concepts' / BL's / Spelunky 2's readers; the pixel cover reads an NVN2 SPH at its own place;
 ///    the new readers of docs/SHADER-SPLIT-PORT-v153.md)
 /// 6: nxnative 100a5f2 (NX2Apple v1.5.4: separable unpaired BNSH cover, MVGL _vp/_fp pairing, main embedded SLLZ, Team Ninja GLSLC metadata, 14 new/updated formats of docs/SHADER-SPLIT-PORT-v154.md)
-pub const SPLIT_REV: u32 = 6;
+/// 7: nxnative 12809b7d (main CGSB + NVN2 FXP raw_shaders, loose .nvn + #NVN@, roulibr bare tables + SARC CTL_MAGIC, Diesel bundles, FromSoftware DCX KRAK/BND4/CGSB, Unity Switch 2 NVN2, UE LSLG RT + LZ4 sage_record, KPKA 4th SDF layout, TT CC4 -12, Bethesda NVN2 FXP + BSA padding, PAK2 v1.1 header)
+pub const SPLIT_REV: u32 = 7;
 
 /// The shader split this build runs, as a short digest (`ShaderBackend::split_version`): the GLOBAL revision. A change to one reader bumps its revision in
 /// `record::READERS` instead, and only the games that need that reader are split again. The crate version in the digest is the one it started with (0.1.0): a release of the
@@ -51,7 +52,7 @@ fn memo_version() -> String {
 }
 
 /// `shader_split.py`'s `SINGLE_STAGE`: sources whose every shader is a program of one stage
-const SINGLE_STAGE: [&str; 30] = [
+const SINGLE_STAGE: [&str; 31] = [
     "#GLSLC@",
     "#VIPER",
     "#CIVBSF@",
@@ -82,6 +83,7 @@ const SINGLE_STAGE: [&str; 30] = [
     "#HBH1@",     // 100a5f2: Level-5 HBH1 / NXGL
     "#SDC@",      // 100a5f2: Saber Interactive Switch shader caches
     "#BPAK@",     // 100a5f2: Jade Engine BPAK .sbc records
+    "#NVN@",      // 12809b7d: loose .nvn program files (Vengeance Hunters)
 ];
 
 /// Lets a job through when the memory allows (the pipeline's `ShaderMemoryGate::run`)
@@ -504,6 +506,8 @@ enum Work {
     Halley(crate::halley_pack::HalleyJob),
     /// 100a5f2: id Tech 6/7 IDCL v12 resource archive (Wolfenstein II)
     Idcl(crate::idcl::IdclJob),
+    /// 12809b7d: Diesel Switch bundle (PAYDAY 2)
+    Diesel(crate::diesel::DieselJob),
 }
 
 type Results = Vec<FileResult>;
@@ -528,6 +532,7 @@ fn work_file(w: &Work) -> Option<&FileRef> {
         Work::Liquid(j) => &j.file,
         Work::Halley(j) => &j.file,
         Work::Idcl(j) => &j.file,
+        Work::Diesel(j) => &j.file,
     })
 }
 
@@ -1042,6 +1047,8 @@ pub fn split(
     let ea = crate::easf::EaShared::new(crate::easf::Keyring::new(
         opts.versions.iter().map(|(_, m)| m.to_path_buf()).collect(),
     ));
+    // Diesel bundles (PAYDAY 2: `bundle_db.blb` + `*_h.bundle` + `*_N.bundle`)
+    let (diesel_jobs, diesel_taken) = crate::diesel::plan(&files);
     let plain: Vec<FileRef> = files
         .iter()
         .filter(|f| {
@@ -1051,6 +1058,7 @@ pub fn split(
                 && !mvgl_taken.contains(&k)
                 && !pka_taken.contains(&k)
                 && !ea_taken.contains(&k)
+                && !diesel_taken.contains(&k)
                 && !fb_taken.contains(&k)
                 && !tt_taken.contains(&k)
                 && !dn_taken.contains(&k)
@@ -1067,6 +1075,7 @@ pub fn split(
         .iter()
         .position(|j| !matches!(j, crate::jobs::Special::Linkdata(..)))
         .unwrap_or(plan.jobs.len());
+    batches.splice(ea_at..ea_at, diesel_jobs.into_iter().map(Work::Diesel));
     batches.splice(ea_at..ea_at, ea_jobs.into_iter().map(Work::Ea));
     // `big = liquid + linkdata + halley + vc_work + ea_work + ...`
     batches.splice(ea_at..ea_at, vc_jobs.into_iter().map(Work::Vc));
@@ -1163,6 +1172,7 @@ pub fn split(
                 Work::Liquid(j) => Ok(vec![crate::liquid::scan(&cx, j)?]),
                 Work::Halley(j) => Ok(vec![crate::halley_pack::run(&cx, j)?]),
                 Work::Idcl(j) => Ok(vec![crate::idcl::run(&cx, j)?]),
+                Work::Diesel(j) => Ok(vec![crate::diesel::scan(&cx, j)?]),
             }
         };
     let job_key = |kind: &str, fs_: &[FileRef]| -> String {
@@ -1245,6 +1255,12 @@ pub fn split(
                     JobMemo::key(&refs)
                 }
                 Work::Idcl(j) => {
+                    let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
+                    parts.extend(j.identity());
+                    let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
+                    JobMemo::key(&refs)
+                }
+                Work::Diesel(j) => {
                     let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
                     parts.extend(j.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();

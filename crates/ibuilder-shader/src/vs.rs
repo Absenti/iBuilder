@@ -814,7 +814,7 @@ lazy_re!(
 );
 lazy_re!(
     RE_VM_STORE,
-    r"\bgl_BuiltIn_5253\s*\[\s*0u?\s*\]\s*=\s*([^;\n]+);"
+    r"\bgl_ViewportMask\s*\[\s*0u?\s*\]\s*=\s*([^;\n]+);"
 );
 lazy_re!(RE_VM_TAIL, r"(?:^|[;}])\s*$");
 lazy_re!(RE_VM_RETURN_WORD, r"\breturn\b");
@@ -833,7 +833,7 @@ lazy_re!(
     r"\A\(\*(\w+)\.(\w+)\)\.(\w+)\[(0[xX][0-9a-fA-F]+|[0-9]+)[uU]?\]\.([xyzw])\z"
 );
 
-const VM_BUILTIN: &str = "gl_BuiltIn_5253";
+const VM_BUILTIN: &str = "gl_ViewportMask";
 const VM_LOCAL: &str = "dm_vertex_viewport_mask";
 
 fn vm_err(msg: &str) -> PostError {

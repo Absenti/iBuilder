@@ -83,6 +83,7 @@ pub struct MeshInfo {
     pub threads: i64,
     pub payload: i64,
     // mesh shaders only (the Python dict has these keys only for `ms`)
+    pub shared: Option<i64>,
     pub task: Option<bool>,
     pub verts: Option<i64>,
     pub max_v: i64,
@@ -106,6 +107,9 @@ impl MeshInfo {
         m.insert("threads".into(), json!(self.threads));
         m.insert("payload".into(), json!(self.payload));
         if self.kind == "ms" {
+            if let Some(s) = self.shared {
+                m.insert("shared".into(), json!(s));
+            }
             if let Some(t) = self.task {
                 m.insert("task".into(), json!(t));
             }
@@ -162,6 +166,7 @@ impl MeshInfo {
             ..Default::default()
         };
         if i.kind == "ms" {
+            i.shared = int("shared");
             i.task = o.get("task").and_then(|x| x.as_bool());
             i.verts = int("verts");
             i.max_v = int("max_v").ok_or("KeyError: 'max_v'")?;
@@ -275,7 +280,7 @@ pub fn info(ctl: &[u8], area: &[u8]) -> Result<MeshInfo, String> {
                 "struct.error: unpack_from requires a buffer of at least 92 bytes".to_string()
             })
     };
-    let (threads, payload) = (u16at(0x58)?, u16at(0x5a)?);
+    let (threads, payload, shared) = (u16at(0x58)?, u16at(0x5a)?, u16at(0x5c)?);
     let Some(kind) = kind else {
         // the Python's dict has kind None; every later use of it raises
         return Ok(MeshInfo {
@@ -307,6 +312,7 @@ pub fn info(ctl: &[u8], area: &[u8]) -> Result<MeshInfo, String> {
         } else {
             vec![]
         };
+        out.shared = Some(shared);
         out.task = Some(*ctl.get(0x5e).ok_or("IndexError: index out of range")? != 0);
         let v = *ctl.get(0x5f).ok_or("IndexError: index out of range")?;
         out.verts = Some(if v != 0 { v as i64 } else { 3 });
@@ -357,11 +363,10 @@ pub fn memory(i: &MeshInfo) -> (Vec<i64>, i64) {
         INPUT + ((i.payload + 15) & !15)
     };
     let (v_blocks, p_blocks) = (blocks_of(i.max_v), blocks_of(i.max_p));
-    let prim =
-        out + (v_blocks * i.vertex.len() as i64 + p_blocks * per_primitive(i)).max(1) * BLOCK * 4;
-    let n = (i.vertex.len() as i64).max(1);
+    let soa = (v_blocks * i.vertex.len() as i64 + p_blocks * per_primitive(i)).max(1) * BLOCK * 4;
+    let prim = out + soa + ((i.shared.unwrap_or(0) + 3) & !3);
     (
-        vec![WORKGROUP, INPUT, out, prim, prim - out, n, i.max_v * 4 * n],
+        vec![WORKGROUP, INPUT, out, prim],
         prim + ((4 + i.verts.unwrap_or(3) * p_blocks * BLOCK + 3) & !3),
     )
 }

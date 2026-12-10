@@ -793,9 +793,45 @@ pub fn raw_shaders(
         skip.push((m, m + u32le(d, m + 0x1c)? as usize));
     }
     let in_skip = |c: usize| skip.iter().any(|&(a, b)| a <= c && c < b);
+    let mut out: Vec<Shader> = Vec::new();
     let mut ctls: Vec<usize> = Vec::new();
     for c in find_all(d, &CTL_MAGIC) {
-        if c + 0x708 > d.len() || in_skip(c) {
+        if in_skip(c) {
+            continue;
+        }
+        if nvn2_ctl(at(d, c, NVN2_KEY_CTL)) {
+            // Creation Engine also embeds individual NVN2 payloads in main. The
+            // four FXP range words immediately precede the control, at any alignment.
+            if c < 16 {
+                continue;
+            }
+            let cn = u32le(d, c + 0x30)? as usize;
+            let kn = u32le(d, c + 0x44)? as usize;
+            if cn < NVN2_KEY_CTL
+                || kn == 0
+                || c.checked_add(cn).and_then(|e| e.checked_add(kn)).is_none_or(|e| e > d.len())
+            {
+                continue;
+            }
+            let hdr = (
+                u32le(d, c - 16)? as usize,
+                u32le(d, c - 12)? as usize,
+                u32le(d, c - 8)? as usize,
+                u32le(d, c - 4)? as usize,
+            );
+            if hdr != (16, cn, 16 + cn, kn) {
+                continue;
+            }
+            let (ctl, code) = (&d[c..c + cn], &d[c + cn..c + cn + kn]);
+            if let Some(st) = glslc_stage(ctl, code)?
+                && !known.contains(ctl)
+                && check(st, ctl, code)?.is_none()
+            {
+                out.push(Shader::new(format!("{label}#RAW@{c:#x}"), st, ctl, code));
+            }
+            continue;
+        }
+        if c + 0x708 > d.len() {
             continue;
         }
         // an unaligned control section only when the code area that ends at it, or a unique neighbour (48781edc: The Ezio Collection packs its shaders byte by byte), is found
@@ -812,7 +848,7 @@ pub fn raw_shaders(
         ctls.push(c);
     }
     if ctls.is_empty() {
-        return Ok(vec![]);
+        return Ok(out);
     }
     let rel = rel_targets(d)?;
     let rel_map: HashMap<u64, u64> = rel.iter().copied().collect();
@@ -860,7 +896,7 @@ pub fn raw_shaders(
         HashMap::new()
     };
     let targets: HashSet<u64> = rel.iter().map(|&(_, c)| c).collect();
-    let (mut out, mut prev_end) = (Vec::new(), 0usize);
+    let mut prev_end = 0usize;
     for &c in &ctls {
         let (nctl, n) = (u32le(d, c + 0x20)? as usize, u32le(d, c + 0x704)? as usize);
         let r = c as i64 - n as i64 - 0x14; // a SHAD record's start (shad_record), when this control section ends one
@@ -1231,4 +1267,56 @@ pub fn rfrm_shaders(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<Shader>> {
         out.extend(snvn_shaders(cx, r, &format!("{label}/{guid}"))?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bethesda::testkit::nvn2;
+    use crate::ctl::KeyRules;
+    use crate::split::FileIndex;
+    use crate::unity::Trees;
+    use crate::zstd::Ruzstd;
+
+    #[test]
+    fn raw_shaders_nvn2_fxp_in_main() {
+        let (ctl, code) = nvn2(601, St::Ps, 0x100, 0x80);
+        // Place at an unaligned offset (17) with the 16-byte FXP range header immediately preceding ctl
+        let mut img = vec![0u8; 17];
+        img.extend_from_slice(&16u32.to_le_bytes());
+        img.extend_from_slice(&(ctl.len() as u32).to_le_bytes());
+        img.extend_from_slice(&((16 + ctl.len()) as u32).to_le_bytes());
+        img.extend_from_slice(&(code.len() as u32).to_le_bytes());
+        let ctl_at = img.len();
+        img.extend_from_slice(&ctl);
+        img.extend_from_slice(&code);
+
+        let rules = KeyRules::default();
+        let zstd = Ruzstd;
+        let trees = Trees::new();
+        let dicts = HashMap::new();
+        let files = FileIndex::empty();
+        let log = |_: &str| {};
+        let cx = Ctx {
+            rules: &rules,
+            zstd: &zstd,
+            common: None,
+            borrowed: &trees,
+            zdicts: &dicts,
+            log: &log,
+            files: &files,
+            oodle: None,
+            bahs_var: std::cell::RefCell::new(HashMap::new()),
+        };
+
+        let got = raw_shaders(&cx, &img, "main", &HashSet::new()).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].label, format!("main#RAW@{ctl_at:#x}"));
+        assert_eq!(got[0].st, St::Ps);
+
+        // Skipping when already in known
+        let known = HashSet::from([ctl]);
+        let got2 = raw_shaders(&cx, &img, "main", &known).unwrap();
+        assert!(got2.is_empty());
+    }
 }

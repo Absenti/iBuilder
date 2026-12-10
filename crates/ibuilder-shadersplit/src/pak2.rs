@@ -13,7 +13,7 @@ use crate::inflate::{Wrap, run_as_zlib};
 use crate::red;
 use crate::scan_types::Shader;
 
-pub const PAK2: &[u8; 4] = b"PAK2";
+pub const PAK2: &[u8; 8] = b"PAK2\x01\0\x01\0";
 const ENTRY: usize = 32;
 pub const PAK2_SHADER_MAX: u64 = 16 << 20;
 
@@ -60,7 +60,7 @@ pub fn pak2_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
     let (major, minor, count, index) = (
         u16le(d, 4)?,
         u16le(d, 6)?,
-        u32le(d, 8)? as u64,
+        u64le(d, 8)?,
         u64le(d, 0x10)?,
     );
     if (major, minor) != (1, 1) {
@@ -166,7 +166,7 @@ mod tests {
     /// a PAK2 v1.1 archive: (resource bytes, entry zlib-compressed)
     fn pak2(entries: &[(Vec<u8>, bool)]) -> Vec<u8> {
         let mut d = vec![0u8; 0x28];
-        d[..4].copy_from_slice(PAK2);
+        d[..8].copy_from_slice(PAK2);
         d[4..6].copy_from_slice(&1u16.to_le_bytes());
         d[6..8].copy_from_slice(&1u16.to_le_bytes());
         put32(&mut d, 8, entries.len() as u32);

@@ -49,14 +49,18 @@ static inline __attribute__((always_inline)) float4 dm_rop(float4 c, uint m)
     float4 s = m == 1u ? float4(255.0f) : (m == 2u ? float4(65535.0f) : float4(1023.0f, 1023.0f, 1023.0f, 3.0f));
     return rint(precise::clamp(c, 0.0f, 1.0f) * s) / s;   // precise: NaN goes to 0, as both store it; the product is float32's, rint rounds it to nearest even
 }
-constant bool dm_blend_off [[function_constant(217)]];   // abi.BLEND_OFF_FC: the pipeline's blend words are both 0 (nvn_mtl.m fn_off), so nothing to fix up
+constant uint dm_bz_fc [[function_constant(217)]];   // abi.BLEND_ZERO_FC: per-pipeline zero-weight mask, or bit 31 set (abi.BLEND_FC_DYNAMIC) / undefined to read dm_s.zero
+constant uint dm_rop_fc [[function_constant(221)]];   // abi.BLEND_ROUND_FC: per-pipeline ROP rounding mask, or bit 31 set (abi.BLEND_FC_DYNAMIC) / undefined to read dm_s.round
 static inline __attribute__((always_inline)) void dm_blend0(thread main0_out& dm_o, constant dm_blend_state& dm_s)
 {
-    if (is_function_constant_defined(dm_blend_off) && dm_blend_off) return;
-    uint m = dm_s.zero, r = dm_s.round;
+    uint m = (is_function_constant_defined(dm_bz_fc) && !(dm_bz_fc & 0x80000000u)) ? dm_bz_fc : dm_s.zero;
+    uint r = (is_function_constant_defined(dm_rop_fc) && !(dm_rop_fc & 0x80000000u)) ? dm_rop_fc : dm_s.round;
     if ((m | r) == 0u) return;
 "######;
 pub const BLEND_ZERO_POST: &str = r######"}
+"######;
+pub const SPARSE_LIVE_FC: &str = r######"constant bool dm_sparse_off [[function_constant(219)]];
+constant bool dm_sparse_live = !is_function_constant_defined(dm_sparse_off) || !dm_sparse_off;
 "######;
 pub const BLEND_ZERO_BITS: u32 = 2;
 pub const BLEND_ROUND_BITS: u32 = 3;
@@ -169,10 +173,16 @@ static inline __attribute__((always_inline)) bool dm_lg_cap(thread uint& n, devi
     }
     return false;
 }
+// Metal 32023.922 on the M6 can generate a quadratic slowdown when an inline atomic
+// load shares a loop with device writes, even before the first poll.
+static __attribute__((noinline)) uint dm_lg_read_abort(device atomic_uint* abort)
+{
+    return atomic_load_explicit(abort, memory_order_relaxed);
+}
 static inline __attribute__((always_inline)) bool dm_lg_go(thread uint& n, device dm_loop_state& s, uint site)
 {
     if (!dm_lg_cap(n, s, site)) return false;
-    return (n & 1023u) != 0u || atomic_load_explicit(s.abort, memory_order_relaxed) == 0u;
+    return (n & 1023u) != 0u || dm_lg_read_abort(s.abort) == 0u;
 }
 "######;
 pub const BUFFER_POOL_READ: &str = r######"template<typename P> static inline __attribute__((always_inline)) auto dm_buffer_read(constant P* p, uint i, uint c)

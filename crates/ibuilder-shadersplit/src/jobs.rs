@@ -655,34 +655,83 @@ fn kpka_data(
 
 const SDF_STAGES: [St; 6] = [St::Vs, St::Hs, St::Ds, St::Gs, St::Ps, St::Cs];
 /// (first entry, entry length, the stage record's lengths at, its control section at)
-const SDF_LAYOUTS: [(usize, usize, usize, usize); 3] = [
+const SDF_LAYOUTS: [(usize, usize, usize, usize); 4] = [
     (0x10, 0x108, 0, 8),
+    (0x10, 0x110, 8, 0x58),
     (0x18, 0x110, 8, 0x58),
     (0x18, 0x110, 8, 0x60),
 ];
 
+fn sdf_stage_matches(st: St, ctl: &[u8], code: &[u8]) -> bool {
+    if nvn2_ctl(ctl) {
+        let got = nvn2_stage(ctl, code);
+        got == Some(st) || (st == St::Hs && got == Some(St::Ms))
+    } else {
+        st == St::Cs || sph_stage(code) == Some(st)
+    }
+}
+
 fn sdf_layout(d: &[u8], n: usize, label: &str) -> Res<(usize, usize, usize, usize)> {
-    let fits = |lay: &(usize, usize, usize, usize)| -> bool {
-        let (base, size, _, at) = *lay;
-        if base + size * n > d.len() {
+    let fits = |lay: &(usize, usize, usize, usize), check_stage: bool| -> bool {
+        let (base, size, lens, at) = *lay;
+        let Some(end) = size.checked_mul(n).and_then(|s| base.checked_add(s)) else {
+            return false;
+        };
+        if end > d.len() {
             return false;
         }
-        let mut offs = Vec::new();
+        let mut any_off = false;
         for i in 0..n {
-            for k in 0..6 {
-                match u64le(d, base + size * i + 0x10 + 8 * k) {
-                    Ok(o) if o != 0 => offs.push(o as usize),
-                    Ok(_) => {}
-                    Err(_) => return false,
+            for (k, &st) in SDF_STAGES.iter().enumerate() {
+                let Ok(o_u64) = u64le(d, base + size * i + 0x10 + 8 * k) else {
+                    return false;
+                };
+                if o_u64 == 0 {
+                    continue;
+                }
+                let Ok(o) = usize::try_from(o_u64) else {
+                    return false;
+                };
+                any_off = true;
+                if o < end || o.saturating_add(at + 4) > d.len() || !eq_at(d, o + at, &CTL_MAGIC) {
+                    return false;
+                }
+                if check_stage {
+                    if o.saturating_add(lens + 8) > d.len() {
+                        return false;
+                    }
+                    let (Ok(nctl), Ok(ncode)) = (u32le(d, o + lens), u32le(d, o + lens + 4)) else {
+                        return false;
+                    };
+                    let (nctl, ncode) = (nctl as usize, ncode as usize);
+                    let Some(ctl_start) = o.checked_add(at) else {
+                        return false;
+                    };
+                    let Some(code_start) = ctl_start.checked_add(nctl) else {
+                        return false;
+                    };
+                    let Some(code_end) = code_start.checked_add(ncode) else {
+                        return false;
+                    };
+                    if code_end > d.len() {
+                        return false;
+                    }
+                    let (ctl, code) = (&d[ctl_start..code_start], &d[code_start..code_end]);
+                    if !sdf_stage_matches(st, ctl, code) {
+                        return false;
+                    }
                 }
             }
         }
-        !offs.is_empty()
-            && offs
-                .iter()
-                .all(|&o| o.saturating_add(at + 4) <= d.len() && eq_at(d, o + at, &CTL_MAGIC))
+        any_off
     };
-    let lay: Vec<_> = SDF_LAYOUTS.iter().filter(|l| fits(l)).collect();
+    let lay: Vec<_> = SDF_LAYOUTS.iter().filter(|l| fits(l, false)).collect();
+    if lay.len() > 1 {
+        let narrowed: Vec<_> = lay.iter().copied().filter(|l| fits(l, true)).collect();
+        if narrowed.len() == 1 {
+            return Ok(*narrowed[0]);
+        }
+    }
     if lay.len() != 1 {
         red!(
             "{label}: the SDF entries fit {} of the {} known layouts",
@@ -805,18 +854,31 @@ pub fn ocio_shaders(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<Shader>> {
     Ok(out)
 }
 
-// ---- FromSoftware dvdbnd ---------------------------------------------------------------------------------------------------------
+// ---- FromSoftware dvdbnd / BND4 / CGSB -------------------------------------------------------------------------------------------
 
-fn undcx(d: &[u8], label: &str) -> Res<Vec<u8>> {
+pub const BND4: &[u8; 4] = b"BND4";
+pub const CGSB: &[u8; 4] = b"CGSB";
+
+fn undcx(d: &[u8], label: &str, oodle: Option<&dyn crate::oodle::OodleDecoder>) -> Res<Vec<u8>> {
     let (n, csz) = (u32be(d, 0x1c)? as usize, u32be(d, 0x20)? as usize);
-    if !eq_at(d, 0x28, b"DFLT") || !eq_at(d, 0x44, b"DCA\0") {
-        red!(
-            "{label}: DCX method {:?}: only DFLT is known",
-            at(d, 0x28, 4)
-        );
+    let method = at(d, 0x28, 4);
+    if !eq_at(d, 0x44, b"DCA\0") || (method != b"DFLT" && method != b"KRAK") {
+        red!("{label}: DCX method {method:?}: only DFLT and KRAK are known");
     }
-    let out = crate::inflate::zlib_decompress(at(d, 0x4c, csz))
-        .map_err(|e| Failure::Red(format!("zlib.error: {e}")))?;
+    let body = at(d, 0x4c, csz);
+    let out = if method == b"DFLT" {
+        crate::inflate::zlib_decompress(body)
+            .map_err(|e| Failure::Red(format!("zlib.error: {e}")))?
+    } else {
+        match oodle {
+            Some(dec) => dec
+                .decode(body, n, false)
+                .map_err(|e| Failure::Red(format!("{label}: DCX KRAK Oodle: {e}")))?,
+            None => unsupported!(
+                "FromSoftware DCX KRAK (Oodle Kraken) container ({label}): requires an Oodle decoder"
+            ),
+        }
+    };
     if out.len() != n {
         red!(
             "{label}: DCX holds {:#x} bytes, its header says {n:#x}",
@@ -824,6 +886,144 @@ fn undcx(d: &[u8], label: &str) -> Res<Vec<u8>> {
         );
     }
     Ok(out)
+}
+
+/// `bnd4_members(d, label)`: FromSoftware's BND4 archive (ELDEN RING Tarnished Edition)
+pub fn bnd4_members(d: &[u8], label: &str) -> Res<Vec<(String, Vec<u8>)>> {
+    field_ok(d, 0x0c, 0x26, label)?;
+    let cnt = u32le(d, 0x0c)? as usize;
+    let hdr_sz = u64le(d, 0x10)? as usize;
+    let ent_sz = u64le(d, 0x20)? as usize;
+    let (uni, fmt) = (u8at(d, 0x30)?, u8at(d, 0x31)?);
+    if (fmt != 0x54 && fmt != 0x74) || ent_sz != 0x24 {
+        red!(
+            "{label}: BND4 format {fmt:#x}, entry size {ent_sz:#x}: only formats 0x54 / 0x74 with 0x24-byte entries are known"
+        );
+    }
+    if hdr_sz.saturating_add(cnt.saturating_mul(ent_sz)) > d.len() {
+        red!("{label}: BND4 entry table past end");
+    }
+    let mut out = Vec::with_capacity(cnt);
+    for i in 0..cnt {
+        let base = hdr_sz + ent_sz * i;
+        let csz = u64le(d, base + 8)? as usize;
+        let usz = u64le(d, base + 16)? as usize;
+        let off = u32le(d, base + 24)? as usize;
+        let nm = u32le(d, base + 32)? as usize;
+        if csz != usz {
+            red!("{label}: BND4 entry {i} is compressed ({csz:#x} of {usz:#x} bytes)");
+        }
+        if off.checked_add(csz).is_none_or(|e| e > d.len()) {
+            red!(
+                "{label}: BND4 entry {i} past end ({off:#x}+{csz:#x} > {:#x})",
+                d.len()
+            );
+        }
+        let name = if uni != 0 {
+            let mut end = nm;
+            while end + 1 < d.len() && (d[end] != 0 || d[end + 1] != 0) {
+                end += 2;
+            }
+            let units: Vec<u16> = d[nm.min(d.len())..end.min(d.len())]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units).replace('\\', "/")
+        } else {
+            let end = find(d, &[0], nm).unwrap_or(d.len());
+            String::from_utf8_lossy(sl(d, nm, end)).replace('\\', "/")
+        };
+        out.push((name, d[off..off + csz].to_vec()));
+    }
+    Ok(out)
+}
+
+/// `cgsb_shader(d, label)`: FromSoftware's Switch 2 shader container (ELDEN RING Tarnished Edition)
+pub fn cgsb_shader(d: &[u8], label: &str) -> Res<Vec<Shader>> {
+    if d.len() < 0x68 || !starts(d, CGSB) {
+        return Ok(vec![]);
+    }
+    let bom = u32le(d, 4)?;
+    let nvn_off = u64le(d, 0x10)? as usize;
+    if bom != 0x0011_2233
+        || nvn_off.checked_add(0x50).is_none_or(|e| e > d.len())
+        || !eq_at(d, nvn_off, b"NVN ")
+    {
+        red!("{label}: unsupported CGSB header");
+    }
+    let code_off = u64le(d, nvn_off + 0x10)? as usize;
+    let code_sz = u64le(d, nvn_off + 0x18)? as usize;
+    let ctl_off = u64le(d, nvn_off + 0x20)? as usize;
+    let ctl_sz = u64le(d, nvn_off + 0x28)? as usize;
+    let ctl = span(d, ctl_off, ctl_sz, label)?;
+    let code = span(d, code_off, code_sz, label)?;
+    if !nvn2_ctl(ctl) {
+        red!("{label}: CGSB control section is not NVN2");
+    }
+    let Some(st) = nvn2_stage(ctl, code) else {
+        red!("{label}: CGSB shader stage unknown");
+    };
+    if let Some(why) = check(st, ctl, code)? {
+        red!("{label}: {why}");
+    }
+    Ok(vec![Shader::new(label.to_string(), st, ctl, code)])
+}
+
+/// `cgsb_scan(d, label)`: embedded CGSB NVN2 shaders in a code module
+pub fn cgsb_scan(d: &[u8], label: &str) -> Res<Vec<Shader>> {
+    const SIG: &[u8; 8] = b"CGSB\x33\x22\x11\x00";
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(p) = find(d, SIG, pos) {
+        pos = p + 4;
+        if p + 0x68 > d.len() {
+            break;
+        }
+        let nvn_off = u64le(d, p + 0x10)? as usize;
+        if nvn_off != 0x18 || !eq_at(d, p + nvn_off, b"NVN ") {
+            continue;
+        }
+        let code_off = u64le(d, p + nvn_off + 0x10)? as usize;
+        let code_sz = u64le(d, p + nvn_off + 0x18)? as usize;
+        let ctl_off = u64le(d, p + nvn_off + 0x20)? as usize;
+        let ctl_sz = u64le(d, p + nvn_off + 0x28)? as usize;
+        let end = code_off
+            .saturating_add(code_sz)
+            .max(ctl_off.saturating_add(ctl_sz));
+        if end <= d.len() - p {
+            out.extend(cgsb_shader(&d[p..p + end], &format!("{label}#CGSB@{p:#x}"))?);
+        }
+    }
+    Ok(out)
+}
+
+/// `dcx_bnd4_shaders(d, label, out)`: FromSoftware's Switch 2 shader bundles (`.shaderbnd.dcx`, `.shaderbdlebnd.dcx`)
+pub fn dcx_bnd4_shaders(
+    cx: &Ctx<'_>,
+    d: &[u8],
+    label: &str,
+    out: &mut Vec<Shader>,
+) -> Res<()> {
+    let d = undcx(d, label, cx.oodle)?;
+    if !starts(&d, BND4) {
+        return Ok(());
+    }
+    for (nm, b) in bnd4_members(&d, label)? {
+        if starts(&b, BND4) {
+            for (snm, sb) in bnd4_members(&b, &format!("{label}/{nm}"))? {
+                if starts(&sb, CGSB) {
+                    out.extend(cgsb_shader(&sb, &format!("{label}/{nm}/{snm}"))?);
+                } else if starts(&sb, &GLSLC_MAGIC) {
+                    out.extend(glslc_shaders(&sb, &format!("{label}/{nm}/{snm}"), true, &[])?);
+                }
+            }
+        } else if starts(&b, CGSB) {
+            out.extend(cgsb_shader(&b, &format!("{label}/{nm}"))?);
+        } else if starts(&b, &GLSLC_MAGIC) {
+            out.extend(glslc_shaders(&b, &format!("{label}/{nm}"), true, &[])?);
+        }
+    }
+    Ok(())
 }
 
 fn bnd3_members(d: &[u8], label: &str) -> Res<Vec<(String, Vec<u8>)>> {
@@ -1489,7 +1689,7 @@ pub fn run(cx: &Ctx<'_>, job: &Special) -> Result<FileResult, Failure> {
                     .read(*off, *n as usize)
                     .map_err(|e| Failure::Red(format!("OSError: {e}")))?;
                 if starts(&d, b"DCX\0") {
-                    d = undcx(&d, &label)?;
+                    d = undcx(&d, &label, cx.oodle)?;
                 }
                 if !starts(&d, b"BND3") || !contains(&d, &GLSLC_MAGIC) {
                     continue; // the game's other BND3 archives use other formats (0x78) and hold no shaders
@@ -1589,4 +1789,162 @@ pub fn run(cx: &Ctx<'_>, job: &Special) -> Result<FileResult, Failure> {
     };
     // the arh job is named after its ARD: `rel[:-4] + '.ard'` is the file's own rel here
     finish(cx, &f.rel, found, std::iter::empty(), Trees::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bethesda::testkit::nvn2;
+    use std::io::Write;
+
+    fn zlib(d: &[u8]) -> Vec<u8> {
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(d).unwrap();
+        z.finish().unwrap()
+    }
+
+    #[test]
+    fn sdf_fourth_layout_kunitsu_gami_nvn2() {
+        // Layout (0x10, 0x110, 8, 0x58): 1 entry starting at +0x10, 0x110 bytes, stage record header 0x58 with lengths at +8
+        let (vs_ctl, vs_code) = nvn2(301, St::Vs, 0x100, 0x80);
+        let (ps_ctl, ps_code) = nvn2(302, St::Ps, 0x100, 0x80);
+        let mut d = vec![0u8; 0x10 + 0x110];
+        d[0..4].copy_from_slice(b"SDF\0");
+        d[4..6].copy_from_slice(&1u16.to_le_bytes()); // version 1
+        d[6..8].copy_from_slice(&1u16.to_le_bytes()); // 1 entry
+
+        let vs_off = d.len();
+        d.extend_from_slice(&[0u8; 8]); // hash
+        d.extend_from_slice(&(vs_ctl.len() as u32).to_le_bytes());
+        d.extend_from_slice(&(vs_code.len() as u32).to_le_bytes());
+        d.extend_from_slice(&vec![0u8; 0x58 - 16]);
+        d.extend_from_slice(&vs_ctl);
+        d.extend_from_slice(&vs_code);
+
+        let ps_off = d.len();
+        d.extend_from_slice(&[0u8; 8]);
+        d.extend_from_slice(&(ps_ctl.len() as u32).to_le_bytes());
+        d.extend_from_slice(&(ps_code.len() as u32).to_le_bytes());
+        d.extend_from_slice(&vec![0u8; 0x58 - 16]);
+        d.extend_from_slice(&ps_ctl);
+        d.extend_from_slice(&ps_code);
+
+        // Entry 0 at +0x10: stage offsets at +0x10 + 0x10 = +0x20 (slot 0 = VS, slot 4 = PS)
+        d[0x20..0x28].copy_from_slice(&(vs_off as u64).to_le_bytes());
+        d[0x20 + 4 * 8..0x20 + 5 * 8].copy_from_slice(&(ps_off as u64).to_le_bytes());
+
+        let got = sdf_shaders(&d, "/kg.sdf").unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].st, St::Vs);
+        assert_eq!(got[1].st, St::Ps);
+    }
+
+    fn make_cgsb(ctl: &[u8], code: &[u8]) -> Vec<u8> {
+        let nvn_off = 0x18usize;
+        let code_off = nvn_off + 0x50;
+        let ctl_off = code_off + code.len();
+        let mut d = vec![0u8; ctl_off + ctl.len()];
+        d[0..4].copy_from_slice(CGSB);
+        d[4..8].copy_from_slice(&0x0011_2233u32.to_le_bytes());
+        d[0x10..0x18].copy_from_slice(&(nvn_off as u64).to_le_bytes());
+        d[nvn_off..nvn_off + 4].copy_from_slice(b"NVN ");
+        d[nvn_off + 0x10..nvn_off + 0x18].copy_from_slice(&(code_off as u64).to_le_bytes());
+        d[nvn_off + 0x18..nvn_off + 0x20].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        d[nvn_off + 0x20..nvn_off + 0x28].copy_from_slice(&(ctl_off as u64).to_le_bytes());
+        d[nvn_off + 0x28..nvn_off + 0x30].copy_from_slice(&(ctl.len() as u64).to_le_bytes());
+        d[code_off..code_off + code.len()].copy_from_slice(code);
+        d[ctl_off..ctl_off + ctl.len()].copy_from_slice(ctl);
+        d
+    }
+
+    fn make_bnd4(entries: &[(&str, &[u8])], unicode: bool) -> Vec<u8> {
+        let hdr_sz = 0x40usize;
+        let ent_sz = 0x24usize;
+        let mut names_blob = Vec::new();
+        let mut name_offs = Vec::new();
+        for (nm, _) in entries {
+            name_offs.push(hdr_sz + entries.len() * ent_sz + names_blob.len());
+            if unicode {
+                for u in nm.encode_utf16() {
+                    names_blob.extend_from_slice(&u.to_le_bytes());
+                }
+                names_blob.extend_from_slice(&[0, 0]);
+            } else {
+                names_blob.extend_from_slice(nm.as_bytes());
+                names_blob.push(0);
+            }
+        }
+        let data_start = hdr_sz + entries.len() * ent_sz + names_blob.len();
+        let mut data_blob = Vec::new();
+        let mut data_offs = Vec::new();
+        for (_, body) in entries {
+            data_offs.push(data_start + data_blob.len());
+            data_blob.extend_from_slice(body);
+        }
+        let mut out = vec![0u8; hdr_sz];
+        out[0..4].copy_from_slice(BND4);
+        out[0x0c..0x10].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        out[0x10..0x18].copy_from_slice(&(hdr_sz as u64).to_le_bytes());
+        out[0x20..0x28].copy_from_slice(&(ent_sz as u64).to_le_bytes());
+        out[0x28..0x30].copy_from_slice(&(data_start as u64).to_le_bytes());
+        out[0x30] = unicode as u8;
+        out[0x31] = 0x74;
+        for (i, (_, body)) in entries.iter().enumerate() {
+            let mut e = vec![0u8; ent_sz];
+            let sz = body.len() as u64;
+            e[8..16].copy_from_slice(&sz.to_le_bytes());
+            e[16..24].copy_from_slice(&sz.to_le_bytes());
+            e[24..28].copy_from_slice(&(data_offs[i] as u32).to_le_bytes());
+            e[32..36].copy_from_slice(&(name_offs[i] as u32).to_le_bytes());
+            out.extend_from_slice(&e);
+        }
+        out.extend_from_slice(&names_blob);
+        out.extend_from_slice(&data_blob);
+        out
+    }
+
+    fn make_dcx_dflt(raw: &[u8]) -> Vec<u8> {
+        let z = zlib(raw);
+        let mut d = vec![0u8; 0x4c];
+        d[0..4].copy_from_slice(b"DCX\0");
+        d[0x18..0x1c].copy_from_slice(b"DCS\0");
+        d[0x1c..0x20].copy_from_slice(&(raw.len() as u32).to_be_bytes());
+        d[0x20..0x24].copy_from_slice(&(z.len() as u32).to_be_bytes());
+        d[0x24..0x28].copy_from_slice(b"DCP\0");
+        d[0x28..0x2c].copy_from_slice(b"DFLT");
+        d[0x44..0x48].copy_from_slice(b"DCA\0");
+        d.extend_from_slice(&z);
+        d
+    }
+
+    #[test]
+    fn fromsoft_cgsb_bnd4_and_dcx() {
+        let (ctl, code) = nvn2(401, St::Vs, 0x100, 0x80);
+        let cgsb = make_cgsb(&ctl, &code);
+
+        // Direct cgsb_shader + embedded cgsb_scan
+        let sh = cgsb_shader(&cgsb, "/a.cgsb").unwrap();
+        assert_eq!(sh.len(), 1);
+        assert_eq!(sh[0].st, St::Vs);
+
+        let mut img = vec![0u8; 0x20];
+        img.extend_from_slice(&cgsb);
+        let scanned = cgsb_scan(&img, "main").unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].label, "main#CGSB@0x20");
+
+        // Nested BND4 inside BND4 inside DCX DFLT
+        let inner = make_bnd4(&[("sub\\v.cgsb", &cgsb)], false);
+        let outer = make_bnd4(&[("bundle.shaderbdle", &inner)], true);
+        let dcx = make_dcx_dflt(&outer);
+
+        let dec = undcx(&dcx, "/all.shaderbdlebnd.dcx", None).unwrap();
+        assert_eq!(dec, outer);
+        let outer_m = bnd4_members(&dec, "/all.shaderbdlebnd.dcx").unwrap();
+        assert_eq!(outer_m.len(), 1);
+        assert_eq!(outer_m[0].0, "bundle.shaderbdle");
+        let inner_m = bnd4_members(&outer_m[0].1, "/inner").unwrap();
+        assert_eq!(inner_m[0].0, "sub/v.cgsb");
+        assert_eq!(cgsb_shader(&inner_m[0].1, "/sub").unwrap().len(), 1);
+    }
 }
