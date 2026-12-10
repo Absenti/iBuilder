@@ -146,30 +146,39 @@ pub fn control_mode(ctl: &[u8], stage: &str) -> Option<Mode> {
         let (has_mode, has_spacing, has_point, has_order) = (u(0x68), u(0x6c), u(0x70), u(0x74));
         let mut out = Mode::default();
         if has_mode != 0 {
-            out.mode = Some(match mode {
-                0x0004 => "triangles",
-                0x0007 => "quads",
-                0x8E7A => "isolines",
-                _ => return None,
-            }.into());
+            out.mode = Some(
+                match mode {
+                    0x0004 => "triangles",
+                    0x0007 => "quads",
+                    0x8E7A => "isolines",
+                    _ => return None,
+                }
+                .into(),
+            );
         }
         if has_spacing != 0 {
-            out.spacing = Some(match spacing {
-                0x0202 => "equal",
-                0x8E7B => "fractional_odd",
-                0x8E7C => "fractional_even",
-                _ => return None,
-            }.into());
+            out.spacing = Some(
+                match spacing {
+                    0x0202 => "equal",
+                    0x8E7B => "fractional_odd",
+                    0x8E7C => "fractional_even",
+                    _ => return None,
+                }
+                .into(),
+            );
         }
         if has_point != 0 {
             out.point_mode = Some(point_mode != 0);
         }
         if has_order != 0 {
-            out.winding = Some(match order {
-                0x0900 => "cw",
-                0x0901 => "ccw",
-                _ => return None,
-            }.into());
+            out.winding = Some(
+                match order {
+                    0x0900 => "cw",
+                    0x0901 => "ccw",
+                    _ => return None,
+                }
+                .into(),
+            );
         }
         return Some(out);
     }
