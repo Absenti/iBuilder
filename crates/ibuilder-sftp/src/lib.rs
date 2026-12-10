@@ -334,14 +334,21 @@ async fn session_with(
     tokio::time::timeout(STEP_TIMEOUT, authenticate(&mut h, login.user, login.auth))
         .await
         .map_err(|_| Error::Timeout("authentification"))??;
-    let channel = h.channel_open_session().await.map_err(ssh_err)?;
-    channel
-        .request_subsystem(true, "sftp")
+    let channel = tokio::time::timeout(STEP_TIMEOUT, h.channel_open_session())
         .await
+        .map_err(|_| Error::Timeout("canal SSH"))?
         .map_err(ssh_err)?;
-    let sftp = SftpSession::new_with_config(channel.into_stream(), cfg)
+    tokio::time::timeout(STEP_TIMEOUT, channel.request_subsystem(true, "sftp"))
         .await
-        .map_err(|e| Error::Sftp(e.to_string()))?;
+        .map_err(|_| Error::Timeout("sous-système SFTP"))?
+        .map_err(ssh_err)?;
+    let sftp = tokio::time::timeout(
+        STEP_TIMEOUT,
+        SftpSession::new_with_config(channel.into_stream(), cfg),
+    )
+    .await
+    .map_err(|_| Error::Timeout("session SFTP"))?
+    .map_err(|e| Error::Sftp(e.to_string()))?;
     Ok((h, sftp))
 }
 

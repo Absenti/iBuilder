@@ -22,18 +22,23 @@ const TABLE: [u32; 256] = {
     table
 };
 
+/// Incremental CRC-32 update (`crc32(a || b) == crc32_update(crc32(a), b)`).
+pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
+    let mut c = crc ^ 0xFFFF_FFFF;
+    for &b in data {
+        c = TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+    }
+    c ^ 0xFFFF_FFFF
+}
+
 /// `zlib.crc32(data)`.
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    crc ^ 0xFFFF_FFFF
+    crc32_update(0, data)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::crc32;
+    use super::{crc32, crc32_update};
 
     #[test]
     fn matches_the_zlib_vector() {
@@ -43,5 +48,12 @@ mod tests {
             crc32(b"The quick brown fox jumps over the lazy dog"),
             0x414F_A339
         );
+    }
+
+    #[test]
+    fn incremental_update_matches_whole_buffer() {
+        let full = b"The quick brown fox jumps over the lazy dog";
+        let split = crc32_update(crc32(&full[..10]), &full[10..]);
+        assert_eq!(split, crc32(full));
     }
 }

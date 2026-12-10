@@ -575,37 +575,43 @@ pub fn verify_source<S: Source + ?Sized>(src: &S) -> Result<VerifyInfo, Error> {
     let n_code = v.n_code as usize;
     let chunk_slots = (CHUNK_PAGES * PAGE / page as usize).max(1);
     let n_chunks = n_code.div_ceil(chunk_slots);
+    let buf_len = (chunk_slots as u64 * page)
+        .min(v.code_limit as u64)
+        .min(len) as usize;
     let counts: Vec<Result<u32, Error>> = (0..n_chunks)
         .into_par_iter()
-        .map(|c| {
-            let s0 = c * chunk_slots;
-            let s1 = (s0 + chunk_slots).min(n_code);
-            let lo = (s0 as u64 * page).min(len);
-            let hi = (s1 as u64 * page).min(v.code_limit as u64).min(len).max(lo);
-            let mut buf = vec![0u8; (hi - lo) as usize];
-            src.read_at(lo, &mut buf)?;
-            let mut ok = 0u32;
-            for slot in s0..s1 {
-                let a = (slot as u64 * page).min(len);
-                let b = ((slot as u64 + 1) * page)
-                    .min(v.code_limit as u64)
-                    .min(len)
-                    .max(a);
-                let p = &buf[(a - lo) as usize..(b - lo) as usize];
-                let w0 = (v.hash_offset as usize)
-                    .saturating_add(slot * hs)
-                    .min(cd.len());
-                let w1 = (v.hash_offset as usize)
-                    .saturating_add((slot + 1) * hs)
-                    .min(cd.len());
-                let want = &cd[w0..w1];
-                let got = Sha256::digest(p);
-                if want == &got[..hs.min(32)] {
-                    ok += 1;
+        .map_init(
+            || vec![0u8; buf_len],
+            |buf, c| {
+                let s0 = c * chunk_slots;
+                let s1 = (s0 + chunk_slots).min(n_code);
+                let lo = (s0 as u64 * page).min(len);
+                let hi = (s1 as u64 * page).min(v.code_limit as u64).min(len).max(lo);
+                let chunk = &mut buf[..(hi - lo) as usize];
+                src.read_at(lo, chunk)?;
+                let mut ok = 0u32;
+                for slot in s0..s1 {
+                    let a = (slot as u64 * page).min(len);
+                    let b = ((slot as u64 + 1) * page)
+                        .min(v.code_limit as u64)
+                        .min(len)
+                        .max(a);
+                    let p = &chunk[(a - lo) as usize..(b - lo) as usize];
+                    let w0 = (v.hash_offset as usize)
+                        .saturating_add(slot * hs)
+                        .min(cd.len());
+                    let w1 = (v.hash_offset as usize)
+                        .saturating_add((slot + 1) * hs)
+                        .min(cd.len());
+                    let want = &cd[w0..w1];
+                    let got = Sha256::digest(p);
+                    if want == &got[..hs.min(32)] {
+                        ok += 1;
+                    }
                 }
-            }
-            Ok(ok)
-        })
+                Ok(ok)
+            },
+        )
         .collect();
     let mut ok = 0u32;
     for c in counts {

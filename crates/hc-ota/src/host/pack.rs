@@ -141,18 +141,24 @@ pub fn write_pack(
     Ok(bytes.len() as u64)
 }
 
-/// La vérification complète d'un pack non fiable: la signature est vérifiée avec la clé que le pack porte. Qu'elle soit **de confiance**
-/// est une autre question (`trust`): cette fonction n'en sait rien.
-pub fn verify_bytes(bytes: &[u8]) -> Result<VerifiedHostPack> {
-    if bytes.len() < HEADER {
+struct ParsedHeader {
+    mlen: u32,
+    hlen: u64,
+    mstored: u32,
+    publisher: [u8; 32],
+    sig: [u8; 64],
+}
+
+fn parse_header(header: &[u8], file_len: u64) -> Result<ParsedHeader> {
+    if header.len() < HEADER {
         return Err(Error::Truncated {
             what: "pack moteur: en-tête".into(),
             need: HEADER as u64,
-            have: bytes.len() as u64,
+            have: header.len() as u64,
         });
     }
     let mut magic = [0u8; 8];
-    magic.copy_from_slice(&bytes[..8]);
+    magic.copy_from_slice(&header[..8]);
     if magic == LEGACY_MAGIC {
         return Err(Error::bad(
             "pack moteur au format IBHOST01 (sans clé d'éditeur) : refusé. Ce format n'est plus accepté ; l'éditeur doit refaire le pack avec `hc-ota-host pack` (IBHOST02, qui porte sa clé)",
@@ -164,7 +170,7 @@ pub fn verify_bytes(bytes: &[u8]) -> Result<VerifiedHostPack> {
             String::from_utf8_lossy(&magic)
         )));
     }
-    let version = u32_at(bytes, 8);
+    let version = u32_at(header, 8);
     if version != VERSION {
         return Err(Error::Version {
             what: "pack moteur".into(),
@@ -172,11 +178,11 @@ pub fn verify_bytes(bytes: &[u8]) -> Result<VerifiedHostPack> {
             supported: VERSION,
         });
     }
-    if u32_at(bytes, 12) != 0 || u32_at(bytes, 44) != 0 {
+    if u32_at(header, 12) != 0 || u32_at(header, 44) != 0 {
         return Err(Error::bad("pack moteur: champ réservé non nul"));
     }
-    let stored = u32_at(bytes, HEADER_CRC_OFF);
-    let computed = hc_core::crc32(&bytes[..HEADER_CRC_OFF]);
+    let stored = u32_at(header, HEADER_CRC_OFF);
+    let computed = hc_core::crc32(&header[..HEADER_CRC_OFF]);
     if stored != computed {
         return Err(Error::Checksum {
             what: "pack moteur: en-tête".into(),
@@ -184,20 +190,19 @@ pub fn verify_bytes(bytes: &[u8]) -> Result<VerifiedHostPack> {
             stored,
         });
     }
-    let total = u64_at(bytes, TOTAL_OFF);
-    if total != bytes.len() as u64 {
+    let total = u64_at(header, TOTAL_OFF);
+    if total != file_len {
         return Err(Error::bad(format!(
-            "pack moteur: {} octets, l'en-tête en annonce {total}",
-            bytes.len()
+            "pack moteur: {file_len} octets, l'en-tête en annonce {total}",
         )));
     }
-    let mlen = u32_at(bytes, MANIFEST_LEN_OFF);
+    let mlen = u32_at(header, MANIFEST_LEN_OFF);
     if mlen == 0 || mlen > MAX_MANIFEST {
         return Err(Error::bad(format!(
             "pack moteur: manifest_len {mlen} hors de 1..={MAX_MANIFEST}"
         )));
     }
-    let hlen = u64_at(bytes, HOST_LEN_OFF);
+    let hlen = u64_at(header, HOST_LEN_OFF);
     if hlen == 0 || hlen > MAX_HOST_BYTES {
         return Err(Error::bad(format!(
             "pack moteur: host_len {hlen} hors de 1..={MAX_HOST_BYTES}"
@@ -208,36 +213,46 @@ pub fn verify_bytes(bytes: &[u8]) -> Result<VerifiedHostPack> {
             "pack moteur: en-tête + manifeste + dylib ne font pas la taille du fichier",
         ));
     }
-    let mstart = HEADER;
-    let mend = mstart + mlen as usize;
-    let mbytes = &bytes[mstart..mend];
-    let mcrc = hc_core::crc32(mbytes);
-    let mstored = u32_at(bytes, MANIFEST_CRC_OFF);
-    if mcrc != mstored {
-        return Err(Error::Checksum {
-            what: "pack moteur: manifeste".into(),
-            expected: mcrc,
-            stored: mstored,
-        });
-    }
+    let mstored = u32_at(header, MANIFEST_CRC_OFF);
     let mut publisher = [0u8; 32];
-    publisher.copy_from_slice(&bytes[KEY_OFF..KEY_OFF + 32]);
+    publisher.copy_from_slice(&header[KEY_OFF..KEY_OFF + 32]);
     if publisher.iter().all(|&b| b == 0) {
         return Err(Error::bad(
             "pack moteur sans clé d'éditeur (32 zéros) : refusé",
         ));
     }
     let mut sig = [0u8; 64];
-    sig.copy_from_slice(&bytes[SIG_OFF..SIG_OFF + 64]);
+    sig.copy_from_slice(&header[SIG_OFF..SIG_OFF + 64]);
     if sig.iter().all(|&b| b == 0) {
         return Err(Error::sig("absente du pack (64 zéros)"));
     }
+    Ok(ParsedHeader {
+        mlen,
+        hlen,
+        mstored,
+        publisher,
+        sig,
+    })
+}
+
+fn verify_manifest(hdr: &ParsedHeader, mbytes: &[u8]) -> Result<HostManifest> {
+    let mcrc = hc_core::crc32(mbytes);
+    if mcrc != hdr.mstored {
+        return Err(Error::Checksum {
+            what: "pack moteur: manifeste".into(),
+            expected: mcrc,
+            stored: hdr.mstored,
+        });
+    }
     // la signature, par la clé du pack, avant toute lecture du JSON
-    ed25519::verify(&publisher, &payload(&publisher, mbytes), &sig)
+    ed25519::verify(&hdr.publisher, &payload(&hdr.publisher, mbytes), &hdr.sig)
         .map_err(|_| Error::sig("la signature du pack ne correspond pas à la clé d'éditeur qu'il porte (pack altéré ou clé falsifiée)"))?;
     let manifest = HostManifest::from_json(mbytes)?;
     manifest.validate()?;
-    let host = &bytes[mend..];
+    Ok(manifest)
+}
+
+fn verify_host_slice(manifest: &HostManifest, host: &[u8]) -> Result<()> {
     if host.len() as u64 != manifest.host.size {
         return Err(Error::Size {
             path: manifest.host.file.clone(),
@@ -253,22 +268,67 @@ pub fn verify_bytes(bytes: &[u8]) -> Result<VerifiedHostPack> {
             found,
         });
     }
+    Ok(())
+}
+
+/// La vérification complète d'un pack non fiable: la signature est vérifiée avec la clé que le pack porte. Qu'elle soit **de confiance**
+/// est une autre question (`trust`): cette fonction n'en sait rien.
+pub fn verify_bytes(bytes: &[u8]) -> Result<VerifiedHostPack> {
+    let hdr = parse_header(bytes, bytes.len() as u64)?;
+    let mstart = HEADER;
+    let mend = mstart + hdr.mlen as usize;
+    let manifest = verify_manifest(&hdr, &bytes[mstart..mend])?;
+    let host = &bytes[mend..];
+    verify_host_slice(&manifest, host)?;
     Ok(VerifiedHostPack {
-        publisher,
+        publisher: hdr.publisher,
         manifest,
         host: host.to_vec(),
     })
 }
 
-/// Lit un fichier `.ibhost` (borné) et le vérifie.
+/// Lit un fichier `.ibhost` (borné) et le vérifie sans dupliquer la charge utile en mémoire.
 pub fn verify(path: &Path) -> Result<VerifiedHostPack> {
-    let meta = std::fs::metadata(path)
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| Error::io(format!("lecture de {}", path.display()), e))?;
+    let meta = file
+        .metadata()
         .map_err(|e| Error::io(format!("lecture de {}", path.display()), e))?;
     let limit = HEADER as u64 + MAX_MANIFEST as u64 + MAX_HOST_BYTES;
     if meta.len() > limit {
         return Err(Error::TooLarge { bytes: meta.len() });
     }
-    let bytes =
-        std::fs::read(path).map_err(|e| Error::io(format!("lecture de {}", path.display()), e))?;
-    verify_bytes(&bytes)
+    if meta.len() < HEADER as u64 {
+        return Err(Error::Truncated {
+            what: "pack moteur: en-tête".into(),
+            need: HEADER as u64,
+            have: meta.len(),
+        });
+    }
+    let mut header = [0u8; HEADER];
+    file.read_exact(&mut header)
+        .map_err(|e| Error::io(format!("lecture de {}", path.display()), e))?;
+    let hdr = parse_header(&header, meta.len())?;
+    let mut mbytes = vec![0u8; hdr.mlen as usize];
+    file.read_exact(&mut mbytes)
+        .map_err(|e| Error::io(format!("lecture de {}", path.display()), e))?;
+    let manifest = verify_manifest(&hdr, &mbytes)?;
+    drop(mbytes);
+    if hdr.hlen != manifest.host.size {
+        return Err(Error::Size {
+            path: manifest.host.file.clone(),
+            expected: manifest.host.size,
+            found: hdr.hlen,
+        });
+    }
+    let mut host = vec![0u8; hdr.hlen as usize];
+    file.read_exact(&mut host)
+        .map_err(|e| Error::io(format!("lecture de {}", path.display()), e))?;
+    verify_host_slice(&manifest, &host)?;
+    Ok(VerifiedHostPack {
+        publisher: hdr.publisher,
+        manifest,
+        host,
+    })
 }

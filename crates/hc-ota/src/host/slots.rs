@@ -72,6 +72,22 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+fn sha256_file(path: &Path) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
 // ---- errors -----------------------------------------------------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -541,8 +557,8 @@ impl Store {
 
     fn slot_verified(&self, e: &Entry) -> Result<(), String> {
         self.slot_present(e)?;
-        match fs::read(self.host_path(&e.sha)) {
-            Ok(b) if hex_lower(&sha256(&b)) == e.signed_sha256 => Ok(()),
+        match sha256_file(&self.host_path(&e.sha)) {
+            Ok(h) if hex_lower(&h) == e.signed_sha256 => Ok(()),
             Ok(_) => Err(
                 "l'empreinte du fichier du moteur ne correspond plus à celle de l'installation"
                     .into(),
@@ -757,7 +773,11 @@ impl Store {
             compat,
             fp,
         } = self.check(r.pack, r.app)?;
-        let m = &verified.manifest;
+        let pack::VerifiedHostPack {
+            publisher,
+            manifest: m,
+            host,
+        } = verified;
         if !r.trust.trusts(&fp) {
             return Err(HostError::Untrusted(format!(
                 "éditeur inconnu ({}) : il faut d'abord lui faire confiance (« Faire confiance à cet éditeur ? »). Rien n'a été écrit.",
@@ -780,10 +800,12 @@ impl Store {
         let cleanup = |p: &Path| {
             let _ = fs::remove_dir_all(p);
         };
-        if let Err(e) = write_atomic(&stage.join(HOST_FILE), &verified.host) {
+        if let Err(e) = write_atomic(&stage.join(HOST_FILE), &host) {
             cleanup(&stage);
             return Err(HostError::Io(e.to_string()));
         }
+        // Release the unsigned dylib buffer (~200 MiB) before signing and reading back the signed copy.
+        drop(host);
         let mode = match r.signer.sign(&stage, HOST_FILE) {
             Ok(m) => m,
             Err(msg) => {
@@ -811,14 +833,17 @@ impl Store {
                 return Err(HostError::Image(format!("après signature : {e}")));
             }
         }
+        let signed_size = signed.len() as u64;
         let signed_sha = hex_lower(&sha256(&signed));
+        drop(signed);
+        let publisher_key = hex_lower(&publisher);
         let slot_json = serde_json::json!({
             "manifest": serde_json::from_slice::<serde_json::Value>(&m.to_json()?).unwrap_or_default(),
             "signed_sha256": signed_sha,
             "sign_mode": mode,
             "installed_at": r.now,
             "publisher": fp,
-            "publisher_key": hex_lower(&verified.publisher),
+            "publisher_key": publisher_key,
         });
         if let Err(e) = write_atomic(
             &stage.join("slot.json"),
@@ -854,11 +879,11 @@ impl Store {
                 engine_label: m.engine.label.clone(),
                 compat,
                 installed_at: r.now,
-                size: signed.len() as u64,
+                size: signed_size,
                 signed_sha256: signed_sha,
                 sign_mode: mode.clone(),
                 publisher: fp.clone(),
-                publisher_key: hex_lower(&verified.publisher),
+                publisher_key,
                 status: Status::Pending,
                 status_reason: String::new(),
                 pinned: false,

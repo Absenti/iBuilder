@@ -403,7 +403,7 @@ fn serve_get(
         if read == 0 {
             break;
         }
-        Frame::data(req.offset + sent, &buf[..read])?.write_to(stream)?;
+        Frame::write_data(stream, req.offset + sent, &buf[..read])?;
         sent += read as u64;
     }
     let complete = req.offset + sent == size;

@@ -184,11 +184,12 @@ impl Client {
         };
         Frame::get(&req)?.write_to(&mut self.stream)?;
         let mut out: Vec<u8> = Vec::with_capacity(len.min(1 << 20) as usize);
+        let mut frame_buf = Vec::new();
         loop {
-            let f = self.expect_frame()?;
-            match f.kind {
+            let kind = self.expect_frame_into(&mut frame_buf)?;
+            match kind {
                 Kind::Data => {
-                    let d = Data::decode(&f.payload)?;
+                    let d = Data::decode_ref(&frame_buf)?;
                     if d.offset != offset + out.len() as u64 {
                         return Err(Error::Protocol(format!(
                             "DATA at offset {} while the range is at {}",
@@ -199,10 +200,10 @@ impl Client {
                     if out.len() as u64 + d.bytes.len() as u64 > len {
                         return Err(Error::Protocol("DATA past the range asked for".into()));
                     }
-                    out.extend_from_slice(&d.bytes);
+                    out.extend_from_slice(d.bytes);
                 }
                 Kind::End => {
-                    let e = End::decode(&f.payload)?;
+                    let e = End::decode(&frame_buf)?;
                     if e.bytes != out.len() as u64 {
                         return Err(Error::Protocol(format!(
                             "END reports {} bytes, received {}",
@@ -212,7 +213,7 @@ impl Client {
                     }
                     return Ok(out);
                 }
-                Kind::Error => return Err(protocol_error(&f.payload)),
+                Kind::Error => return Err(protocol_error(&frame_buf)),
                 other => {
                     return Err(Error::Protocol(format!(
                         "expected DATA/END, got {}",
@@ -363,6 +364,7 @@ impl Client {
         let mut have = resumed_from;
         let mut fetched = 0u64;
         let mut chunks = 0u32;
+        let mut frame_buf = Vec::new();
         while have < entry.size {
             if cancel.load(Ordering::Relaxed) {
                 file.sync_all().ok();
@@ -382,16 +384,16 @@ impl Client {
             }
             let mut range_got = 0u64;
             loop {
-                let f = match self.expect_frame() {
-                    Ok(f) => f,
+                let kind = match self.expect_frame_into(&mut frame_buf) {
+                    Ok(k) => k,
                     Err(e) => {
                         file.sync_all().ok();
                         return Err(e);
                     }
                 };
-                match f.kind {
+                match kind {
                     Kind::Data => {
-                        let d = Data::decode(&f.payload)?;
+                        let d = Data::decode_ref(&frame_buf)?;
                         if d.offset != have {
                             return Err(Error::Protocol(format!(
                                 "DATA at offset {} while the file is at {}",
@@ -403,7 +405,7 @@ impl Client {
                                 "DATA would write past the announced file size".into(),
                             ));
                         }
-                        file.write_all(&d.bytes)?;
+                        file.write_all(d.bytes)?;
                         have += d.bytes.len() as u64;
                         fetched += d.bytes.len() as u64;
                         range_got += d.bytes.len() as u64;
@@ -414,7 +416,7 @@ impl Client {
                         }
                     }
                     Kind::End => {
-                        let e = End::decode(&f.payload)?;
+                        let e = End::decode(&frame_buf)?;
                         if e.total != entry.size {
                             return Err(Error::Protocol(format!(
                                 "server file size changed: LIST said {}, END says {}",
@@ -429,7 +431,7 @@ impl Client {
                         }
                         break;
                     }
-                    Kind::Error => return Err(protocol_error(&f.payload)),
+                    Kind::Error => return Err(protocol_error(&frame_buf)),
                     other => {
                         return Err(Error::Protocol(format!(
                             "expected DATA/END, got {}",
@@ -502,6 +504,20 @@ impl Client {
     fn expect_frame(&mut self) -> Result<Frame> {
         match Frame::read_from(&mut self.stream) {
             Ok(f) => Ok(f),
+            Err(Error::Closed) => {
+                let _ = self.stream.shutdown(Shutdown::Both);
+                Err(Error::Closed)
+            }
+            Err(e) => {
+                let _ = self.stream.shutdown(Shutdown::Both);
+                Err(e)
+            }
+        }
+    }
+
+    fn expect_frame_into(&mut self, buf: &mut Vec<u8>) -> Result<Kind> {
+        match Frame::read_into(&mut self.stream, buf) {
+            Ok((kind, _)) => Ok(kind),
             Err(Error::Closed) => {
                 let _ = self.stream.shutdown(Shutdown::Both);
                 Err(Error::Closed)
