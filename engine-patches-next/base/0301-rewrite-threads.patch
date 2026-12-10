@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: paches/engine (the shipped base tree); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
 #
@@ -26,10 +27,10 @@ Applies to the engine tree before paches/0002, 0004 and 0005 (none of its hunks 
 DM_REWRITE_JOBS (tools/pyrewrite_driver.run_once puts its env into os.environ for the run).
 
 diff --git a/dm/tools/patch_nso.py b/dm/tools/patch_nso.py
-index 4b96bc8..5e628a0 100644
+index 4537236..8cd0505 100644
 --- a/dm/tools/patch_nso.py
 +++ b/dm/tools/patch_nso.py
-@@ -1049,16 +1049,46 @@ elif trinity:
+@@ -1069,16 +1069,46 @@ elif trinity:
      trinity_completer_barrier(IMG, trinity[0])
      stat('trinity_completer')
  md_lite = Cs(CS_ARCH_ARM64, CS_MODE_ARM)   # no details: the x18 scan reads only the operand text
@@ -79,7 +80,7 @@ index 4b96bc8..5e628a0 100644
          a = last + 4 if last + 4 >= end else last + 8   # the chunk is done, or the word after the last decoded one is no instruction
      return out
  # The x18 scan and the spin wait search only read the original image, so they can run in worker processes.
-@@ -1087,6 +1117,16 @@ def in_parallel(fn, jobs):
+@@ -1107,6 +1137,16 @@ def in_parallel(fn, jobs):
          pool = None   # its destructors run here, still blocked
          signal.pthread_sigmask(signal.SIG_SETMASK, mask)
  
@@ -96,7 +97,7 @@ index 4b96bc8..5e628a0 100644
  def find_x18_words():
      """x18_words over all the code, in 1 MB pieces"""
      pieces = []
-@@ -1094,7 +1134,7 @@ def find_x18_words():
+@@ -1114,7 +1154,7 @@ def find_x18_words():
          for lo in range(start, end, 0x100000):
              pieces.append((lo, min(lo + 0x100000, end)))
      words = set()
@@ -105,7 +106,7 @@ index 4b96bc8..5e628a0 100644
          words |= found
      return words
  
-@@ -1103,26 +1143,35 @@ kinds = {}
+@@ -1123,26 +1163,35 @@ kinds = {}
  # Spin wait candidates (see "Spin waits" below): backward direct branches (b, b.cond, cbz / cbnz, tbz / tbnz) at most SPIN_WIN bytes back, by target
  SPIN_WIN, SPIN_TOPS = 512, {0x16, 0x17, 0x54, 0x34, 0x35, 0xB4, 0xB5, 0x36, 0x37, 0xB6, 0xB7}
  spin_cand = {}
@@ -161,7 +162,7 @@ index 4b96bc8..5e628a0 100644
  
  # Take the instruction table per function, find the windows and jump tables
  import bisect
-@@ -1759,14 +1808,16 @@ SPIN_BAD = {'bl', 'blr', 'br', 'ret', 'eret', 'svc', 'hvc', 'smc', 'brk', 'hlt',
+@@ -1828,14 +1877,16 @@ SPIN_BAD = {'bl', 'blr', 'br', 'ret', 'eret', 'svc', 'hvc', 'smc', 'brk', 'hlt',
  # so cross-head reuse is effectively zero). Returned regions keep the instruction objects they need, and spin_emit decodes nothing.
  spin_dec = {}
  def spin_ins(a):
@@ -182,7 +183,7 @@ index 4b96bc8..5e628a0 100644
      return 'v' + m.group(1) if m else n
  def spin_rw(ins):
      """(registers read, registers written), w / x and the vector views merged. Capstone's own lists are not enough: it lists a compare's first operand as written and the flags
-@@ -1874,14 +1925,15 @@ SPIN_STOP = ((0xFC000000, 0x94000000), (0xFE000000, 0xD6000000), (0xFF000000, 0x
+@@ -1943,14 +1994,15 @@ SPIN_STOP = ((0xFC000000, 0x94000000), (0xFE000000, 0xD6000000), (0xFF000000, 0x
  def spin_quick(T, hi):
      """a back-edge to T can be reached from T without passing a word of SPIN_STOP (only such heads get the full check, which decodes)"""
      seen, todo = set(), [T]
@@ -200,7 +201,7 @@ index 4b96bc8..5e628a0 100644
          else: succ = (a + 4,)
          if T in succ: return True
          todo.extend(succ)
-@@ -1917,7 +1969,7 @@ def spin_region1(T, bes, ban, stores, head):
+@@ -1986,7 +2038,7 @@ def spin_region1(T, bes, ban, stores, head):
          a = todo.pop()
          if a in nodes or a in bad: continue
          if a in ban: bad.add(a); continue
@@ -209,7 +210,7 @@ index 4b96bc8..5e628a0 100644
          lk = None if rmw else spin_lock(a)
          if lk and a == T and (lk[0] == 'tst' or not head): lk = None   # the region's own test loop, or a lock sequence taken as plain instructions (spin_region)
          if rmw:
-@@ -2047,9 +2099,9 @@ def find_spin_regions():
+@@ -2116,9 +2168,9 @@ def find_spin_regions():
      """spin_region for every candidate head that has one, in address order. Each job takes every nth head, so the slow stretches
      of code are spread across the workers. A region holds capstone objects, which can't be sent back from a worker, so the workers
      only say which heads have one and the regions are built again here."""

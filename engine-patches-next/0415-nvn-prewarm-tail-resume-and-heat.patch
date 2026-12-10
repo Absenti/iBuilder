@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): dm/gfx/tests/Makefile: our rules after upstream's object-style test rules
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: suspend path re-fitted: mtl_warm_pause call in the new dm_gfx_suspend, seen_mesh keyed per task keeps src/line, rh_mem teardown dropped (upstream g_mp_src covers it)
 #
@@ -62,7 +63,7 @@
 #   atexit handler) and the prewarm's lists (g_warm_started), which a second game would still share. Test: t_session_reset (9 checks, through dm_gfx_teardown itself).
 
 diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
-index c66f5cc..cc080e9 100644
+index c2d50d9..537add9 100644
 --- a/dm/gfx/nvn/hle_nvn.c
 +++ b/dm/gfx/nvn/hle_nvn.c
 @@ -2253,7 +2253,11 @@ static void gfx_archive_worker(void *unused) {
@@ -78,7 +79,7 @@ index c66f5cc..cc080e9 100644
      pthread_mutex_lock(&g_susp_mu);
      if (!on) {
 diff --git a/dm/gfx/nvn/nvn_mtl.h b/dm/gfx/nvn/nvn_mtl.h
-index 067b240..6f473c7 100644
+index 3004df2..b668e83 100644
 --- a/dm/gfx/nvn/nvn_mtl.h
 +++ b/dm/gfx/nvn/nvn_mtl.h
 @@ -89,6 +89,7 @@ void mtl_drop_queued_presents(void);                 // Release queued frames wi
@@ -90,10 +91,10 @@ index 067b240..6f473c7 100644
  // External producers (the Vulkan layer, dm/gfx/vk): the shared Metal device; a serial for one of their textures; present it once their event reaches ev_val (ticket for mtl_present_wait)
  void *mtl_device(void);
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 2bc08ce..bca077d 100644
+index a614827..82b53b8 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -84,6 +84,7 @@ static inline uint64_t tex_slot_h(const uint64_t *tex, const uint64_t *img, unsi
+@@ -87,6 +87,7 @@ static inline uint64_t tex_slot_h(const uint64_t *tex, const uint64_t *img, unsi
  #include "nvn_hmap.h"
  #include "nvn_owner.h"   // the serial tables (serial_put, tex_put, tex_get, the pins, the held counts) and their lock g_smu
  #include "../../host/dm.h"
@@ -101,7 +102,7 @@ index 2bc08ce..bca077d 100644
  #import <CommonCrypto/CommonDigest.h>
  #include <stdarg.h>
  #include <mach-o/dyld.h>
-@@ -17770,7 +17771,7 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
+@@ -18403,7 +18404,7 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
  // The prewarm runs the lines of its lists as tasks: a compute pipeline (C), every render pipeline (R) of one shader pair, or a native mesh pipeline (M). The pipelines of a pair share their
  // bases, so one worker builds them one after the other. The tasks keep the lists' order (a render pair at its first line). Legacy S rows are ignored; each pipeline loads its own shaders.
  // Shaders share one dictionary. Only one worker prepares a key, including its pulling entry; a failed warm load stays NSNull for this prewarm only.
@@ -110,7 +111,7 @@ index 2bc08ce..bca077d 100644
  @implementation WarmTask @end
  static NSMutableDictionary *g_warm_dict; static os_unfair_lock g_warm_dict_lock = OS_UNFAIR_LOCK_INIT;
  @interface WarmLoad : NSObject { @public dispatch_group_t done; id shader; } @end
-@@ -17996,10 +17997,11 @@ static void warm_enqueue(WarmItem *item) {
+@@ -18637,10 +18638,11 @@ static void warm_enqueue(WarmItem *item) {
      NSMutableSet<NSString *> *seen_c = [NSMutableSet set], *stale = [NSMutableSet set]; long n = 0, drop = 0;
      NSMutableSet<NSData *> *seen_k = [NSMutableSet set];   // rows recorded before pso_key_norm that are one pipeline now
      NSMutableDictionary<NSString *, NSMutableSet<NSData *> *> *seen_mesh = [NSMutableDictionary dictionary];
@@ -123,7 +124,7 @@ index 2bc08ce..bca077d 100644
          @autoreleasepool {
              NSData *data = pso_manifest_read_data(path);
              if (!data) { MLOG("[RED] cannot read prewarm list: %s", path.UTF8String); continue; }
-@@ -18010,6 +18012,7 @@ static void warm_enqueue(WarmItem *item) {
+@@ -18651,6 +18653,7 @@ static void warm_enqueue(WarmItem *item) {
                  const char *eol = memchr(p, '\n', (size_t)(end - p));
                  const char *le = eol ? eol : end;
                  p = eol ? eol + 1 : end;
@@ -131,7 +132,7 @@ index 2bc08ce..bca077d 100644
                  size_t len = (size_t)(le - line);
                  if (!len || line[0] == '#') continue;
                  nl++;
-@@ -18026,7 +18029,7 @@ static void warm_enqueue(WarmItem *item) {
+@@ -18667,7 +18670,7 @@ static void warm_enqueue(WarmItem *item) {
                      [seen_c addObject:ckey];
                      if (warm_stale(ckey, stale) || stage_of(warm_map_stage(ckey)) != 5) continue;
                      if (max_lines > 0 && n >= max_lines) { capped = 1; drop++; continue; }
@@ -140,7 +141,7 @@ index 2bc08ce..bca077d 100644
                  } else if (line[0] == 'R') {
                      if (!c1_len || c1_len > sizeof(pso_skey) * 2) continue;
                      memcpy(hex, c1, c1_len); hex[c1_len] = 0;
-@@ -18038,7 +18041,7 @@ static void warm_enqueue(WarmItem *item) {
+@@ -18679,7 +18682,7 @@ static void warm_enqueue(WarmItem *item) {
                      if (max_lines > 0 && n >= max_lines) { capped = 1; drop++; continue; }
                      NSString *pk = [NSString stringWithFormat:@"%@|%@", vkey, fkey];
                      t = pairs[pk];
@@ -149,7 +150,7 @@ index 2bc08ce..bca077d 100644
                      [t->rs addObject:kd];
                  } else if (line[0] == 'M' && tab2) {
                      const char *c2 = tab2 + 1;
-@@ -18063,7 +18066,7 @@ static void warm_enqueue(WarmItem *item) {
+@@ -18704,7 +18707,7 @@ static void warm_enqueue(WarmItem *item) {
                      if ([seen_for_task containsObject:kd]) continue;
                      [seen_for_task addObject:kd];
                      if (max_lines > 0 && n >= max_lines) { capped = 1; drop++; continue; }
@@ -158,7 +159,7 @@ index 2bc08ce..bca077d 100644
                      t->rs = [NSMutableArray arrayWithObject:kd];
                      [tasks addObject:t];
                  } else continue;
-@@ -18142,11 +18145,12 @@ static void warm_task(WarmTask *t) {
+@@ -18783,11 +18786,12 @@ static void warm_task(WarmTask *t) {
  // The end of a prewarm. walked_all: every line of the lists was asked for (warm_finish: the prewarm that ran whole, before the first frame, in the background, or as the tail of a split one),
  // and only then may the archive's sweep run: with DM_PSO_PREPARE_PERCENT the head alone is not "the lists' pipelines were asked for", and a file only a tail pipeline lives in would go.
  // keep_dict: the head of a split prewarm ends here and its tail goes on with warm_shader, whose dictionary and load table must stay until the tail has joined (the tail's own end drops them)
@@ -172,7 +173,7 @@ index 2bc08ce..bca077d 100644
      if (g_warm_mps) MLOG("pipeline prewarm: %llu native task / mesh pipelines; so far %llu taken from the pipeline archive, %llu built and captured for it, %llu built without it",
                           (unsigned long long)g_warm_mps, (unsigned long long)g_mtk_arch, (unsigned long long)g_mtk_built, (unsigned long long)g_mtk_dev);
      char again[96] = "";   // only a compacting start captures bases again
-@@ -18218,7 +18222,12 @@ static int prepare_percent(void) {
+@@ -18859,7 +18863,12 @@ static int prepare_percent(void) {
      if (!p) { MLOG("DM_PSO_PREPARE_PERCENT=%s is not a whole number from 1 to 100: ignored, every line of the prewarm lists is built before the first frame", e); return 100; }
      return p;
  }
@@ -186,7 +187,7 @@ index 2bc08ce..bca077d 100644
  // The lines a task stands for: a render task is one line per pipeline of its pair (every one is counted into g_warm_done), any other task one line
  static long warm_task_lines(const WarmTask *t) { return t->kind == 1 ? (long)t->rs.count : 1; }
  // head: how many of the tasks, from the first, this step builds (all of them unless DM_PSO_PREPARE_PERCENT split the list); lines: the lines those tasks stand for, the screen's total
-@@ -18526,29 +18535,100 @@ int mtl_pso_prebuild_tool(void) {
+@@ -19571,29 +19580,100 @@ int mtl_pso_prebuild_tool(void) {
  //    says every line was asked for. The head's end cleared g_warm_running, so the prebuild that follows it ran as it always did
  // A draw that comes before the worker reached its pipeline builds it on demand, as for any pipeline the lists do not hold: the pipeline the worker builds later is claimed only if no
  // one is there yet (warm_claim)
@@ -293,7 +294,7 @@ index 2bc08ce..bca077d 100644
      } });
  }
  static void warm_start(void) {
-@@ -18556,6 +18636,11 @@ static void warm_start(void) {
+@@ -19601,6 +19681,11 @@ static void warm_start(void) {
      const char *manifest_env = getenv("DM_PSO_MANIFEST");
      NSArray<NSString *> *paths = warm_paths(manifest_env);
      if (!paths) return;
@@ -306,7 +307,7 @@ index 2bc08ce..bca077d 100644
      pso4_init();   // the pipeline archive opens before the prewarm builds from it
      g_warm_t0 = bp_now();
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 305655f..91a2f31 100644
+index 269518d..9332fb2 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
 @@ -39,6 +39,16 @@ static void cpu_pool_free_cb(void *v) {
@@ -335,10 +336,10 @@ index 305655f..91a2f31 100644
      if (g_q) {
          if (on_sub_thread()) up_flush();
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index fa45861..3931837 100644
+index b2ef0cd..f192d7e 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -742,6 +742,16 @@ t_pso_binary_archive: t_pso_binary_archive.m $(MTL_T_DEP) ../../host/hle_lifecyc
+@@ -842,6 +842,16 @@ t_pso_binary_archive: t_pso_binary_archive.m $(MTL_T_DEP) ../../host/hle_lifecyc
  .PHONY: check_t_pso_binary_archive
  check_t_pso_binary_archive: t_pso_binary_archive
  	MTL_DEBUG_LAYER=1 ./t_pso_binary_archive
@@ -354,11 +355,11 @@ index fa45861..3931837 100644
 +	clang -O1 -Wall -Wextra -Werror -o $@ t_env_flag.c
  t_pso_skey: t_pso_skey.m ../nvn/nvn_pso_skey.h ../nvn/nvn_obj.h
  	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_skey.m -framework Foundation
- t_view_swizzle: t_view_swizzle.m $(MTL_T_DEP)
-@@ -1335,3 +1345,7 @@ check_t_bc_cpu: t_bc_cpu
- t_mip_skip: t_mip_skip.m $(MTL_T_DEP)
- 	clang $(CFLAGS) -fobjc-arc -o $@ t_mip_skip.m $(MTL_T_SRC) $(FW)
- check_t_mip_skip: RUN_ENV = MTL_DEBUG_LAYER=1
+ t_view_swizzle: $(OBJ_DIR)/t/t_view_swizzle.m.o $(MTL_T_OBJ)
+@@ -1460,3 +1470,7 @@ check_t_mip_skip: RUN_ENV = MTL_DEBUG_LAYER=1
+ .PHONY: clean
+ clean:
+ 	rm -rf build
 +check_t_bc_cpu: RUN_ENV = MTL_DEBUG_LAYER=1
 +# engine-patches/0415 revision 3 (review L8): the learned list's state is set back at graphics teardown
 +t_session_reset: t_session_reset.m $(MTL_T_DEP)

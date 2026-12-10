@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): docs/settings.md: the Low memory section on upstream's reorganised settings page
 # RE-CUT 2026-12-06 for engine-patches-next/: paches/engine (the shipped base tree); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: tu_period() merged into the new time-update gate
 #
@@ -8,10 +9,10 @@
 # freed after 120 idle submissions (32 MiB, 600); each site's comment says what it costs. Dropping textures' finest mip levels was assessed and not done.
 
 diff --git a/dm/games/settings.tsv b/dm/games/settings.tsv
-index d13079f..762d362 100644
+index 683af45..0e9bace 100644
 --- a/dm/games/settings.tsv
 +++ b/dm/games/settings.tsv
-@@ -64,5 +64,6 @@ DM_PSO_WARM_MAX	choice	0=No limit,3000=3000,6000=6000,12000=12000,20000=20000,30
+@@ -65,5 +65,6 @@ DM_PSO_WARM_MAX	choice	0=No limit,3000=3000,6000=6000,12000=12000,20000=20000,30
  DM_NVN_ENC_THREAD	toggle	-	1	gfxapi:nvn	Performance	Encode thread
  DM_NVN_PREFETCH	toggle	-	DM_GAME_NVN_PREFETCH|1	gfxapi:nvn	Performance	Shader prefetch	Loads each program's shader libraries in the background, whether a draw uses them or not.
  DM_BC6H_RGB9E5	toggle	-	0	DM_GAME_TEX_BC_CPU==1&platform:ios&gfxapi:nvn	Performance	Downsample HDR textures	Saves memory on devices without hardware BC textures, with slightly less precise HDR textures.
@@ -19,10 +20,10 @@ index d13079f..762d362 100644
  DM_FPS_HOLD	toggle	on/off	DM_GAME_FPS_HOLD	DM_GAME_FPS_TARGET!=0	Performance	Hold frames when late
  DM_METAL_HUD	toggle	-	0	always	Performance	Performance HUD
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index caeec01..cad5ca7 100644
+index 8c29ccd..adf6f9a 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -180,7 +180,23 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+@@ -183,7 +183,23 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
  static dispatch_queue_t g_feedback_q;
  static dispatch_group_t g_present_readbacks;   // Asynchronous screenshot and luminance work on the classic queue
  static _Atomic uint32_t g_present_qos;
@@ -46,7 +47,7 @@ index caeec01..cad5ca7 100644
  enum { ALLOC_SHARE = 64 };   // submissions one allocator serves before the next takes another (see g_alloc_fence)
  // The most submissions mtl_sub_begin lets stand uncompleted: ALLOC_MAX allocators of ALLOC_SHARE submissions each. It sizes what is held per submission in flight (POST_RING, VIS_RING)
  enum { SUB_FLIGHT_MAX = ALLOC_MAX * ALLOC_SHARE };
-@@ -631,7 +647,11 @@ static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
+@@ -635,7 +651,11 @@ static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
  #include "nvn_rt_recycle.inc"
  #undef RH_RECYCLE_DECL
  static int sw_mode(const char *name, int dflt); static inline int sw_on(int m);
@@ -59,7 +60,7 @@ index caeec01..cad5ca7 100644
  // A heap whose texture was freed waits for the next texture it fits (with the switch off it is freed). Runs where the texture's last reference goes (defer_drain: the submit thread or a
  // completion handler)
  static void rh_wait(id<MTLHeap> heap) {
-@@ -1426,13 +1446,13 @@ static void mtl_init_once(void) {
+@@ -1430,13 +1450,13 @@ static void mtl_init_once(void) {
      }
      // Devices without hardware BC texture compression are supported globally via GPU BC1-3 -> ASTC 4x4 transcoding and GPU/CPU BC decompression (no_bc / bc_astc / bc_unpack).
      { void crash_set_wait_dump(void (*fn)(void)); void mtl_wait_state_dump(void); crash_set_wait_dump(mtl_wait_state_dump); }
@@ -76,7 +77,7 @@ index caeec01..cad5ca7 100644
          g_up_alloc4[i] = [g_dev newCommandAllocatorWithDescriptor:ad error:&ae];
          if (!g_up_alloc4[i]) MDIE("failed to create upload MTL4CommandAllocator[%d]: %s", i, ae.localizedDescription.UTF8String);
          MTL4CommandAllocatorDescriptor *pad = [MTL4CommandAllocatorDescriptor new];
-@@ -2537,7 +2557,7 @@ void mtl_sub_begin(void) {
+@@ -2546,7 +2566,7 @@ void mtl_sub_begin(void) {
      int alloc_share = g_alloc_used && g_alloc_frame == alloc_frame && g_alloc_shared < ALLOC_SHARE && allocprof_level() != 2;
      if (alloc_share) alloc_i = g_alloc_cur;
      for (int i = 0; alloc_i < 0 && i < g_alloc_n; i++) if (g_alloc_fence[i] <= done) { alloc_i = i; break; }
@@ -85,7 +86,7 @@ index caeec01..cad5ca7 100644
          g_alloc4[g_alloc_n] = [g_dev newCommandAllocatorWithDescriptor:ad error:&ae]; if (!g_alloc4[g_alloc_n]) MDIE("failed to create a new MTL4CommandAllocator: %s", ae.localizedDescription.UTF8String);
          alloc_i = g_alloc_n++; g_alloc_grown++; }
      if (alloc_i < 0) { alloc_i = 0; for (int i = 1; i < g_alloc_n; i++) if (g_alloc_fence[i] < g_alloc_fence[alloc_i]) alloc_i = i; g_alloc_waits++; mtl_wait_at(g_alloc_fence[alloc_i], UINT64_MAX, WS_ALLOC); }
-@@ -5432,7 +5452,10 @@ static void up_wait_zero(_Atomic int *v, int site) {
+@@ -5571,7 +5591,10 @@ static void up_wait_zero(_Atomic int *v, int site) {
      if (ws_on()) ws_put(site, w0, 1);
  }
  static unsigned g_up_seq;
@@ -97,7 +98,7 @@ index caeec01..cad5ca7 100644
  // Each upload slot keeps its staging resident until its next batch (up_begin waits for the previous batch). Grow the first block to the slot's previous batch demand, not just its first texture:
  // a small first texture followed by a large one otherwise allocates and retires a fresh 32 MB overflow every frame. Keep one overflow as well, at most 64 MB per slot / 192 MB across all three.
  // Bursts beyond that budget and individual uploads larger than UP_BLOCK_SIZE still use temporary blocks, retired only after their GPU work. DM_NVN_UPLOAD_REUSE=0 keeps the original one-block policy.
-@@ -5616,7 +5639,10 @@ static int bcd_fmt(uint32_t f) {
+@@ -5755,7 +5778,10 @@ static int bcd_fmt(uint32_t f) {
  // batches through staging retirement; up_begin publishes queued commits before waiting for a slot. A single
  // texture larger than the budget gets its own block (uploads are not tiled here).
  static size_t g_up_staging_bytes;
@@ -109,7 +110,7 @@ index caeec01..cad5ca7 100644
  
  
  // The upload command buffer was discarded by the system (dropped along during GPU error recovery; the first frame on entering Travincal drops one every run): the objects of this batch of textures are built and the timestamps updated, but the content was never written in,
-@@ -12716,14 +12742,19 @@ @implementation NvArena @end
+@@ -13296,14 +13322,19 @@ @implementation NvArena @end
  // rest of the run, as before. A block goes only once the GPU has completed the last submission that used it (its fence, g_done), and never the one a submission is writing
  // (g_sub_arenas holds those, not g_arenas)
  enum { ARENA_KEEP = 32 << 20, ARENA_IDLE = 600, ARENA_KEEP_BLOCKS = 4 };
@@ -133,7 +134,7 @@ index caeec01..cad5ca7 100644
          if (!big && (!trim || usual <= ARENA_KEEP_BLOCKS)) continue;
          if (a == g_arena_next) g_arena_next = nil;
          res_remove(a->buf); g_arena_live--; g_arena_live_bytes -= a->len; n++;
-@@ -12784,9 +12815,9 @@ void arena_begin(void) {
+@@ -13364,9 +13395,9 @@ void arena_begin(void) {
      g_arena_epoch++;
      if (!g_arenas) { g_arenas = [NSMutableArray array]; g_sub_arenas = [NSMutableArray array]; }
      g_cur_arena = nil;
@@ -146,7 +147,7 @@ index caeec01..cad5ca7 100644
      if (g_arena_next) { NvArena *a = g_arena_next; g_arena_next = nil; [g_arenas removeObjectIdenticalTo:a]; [g_sub_arenas addObject:a]; g_cur_arena = a; }
  }
  void arena_commit(uint64_t fence) {
-@@ -19038,6 +19069,11 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
+@@ -20102,6 +20133,11 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
  // (pool_unwritten_target), as for a target never written, rather than making it again; a binding or a write makes it again (tex_mtl_), filled as a new texture is. TU_MAX a pass at
  // most: each serial that goes is a note, and past SER_LOG of them every texture ID takes the slow path once
  enum { TU_IDLE = 30, TU_MAX = 256 };   // deciseconds; textures a pass
@@ -158,7 +159,7 @@ index caeec01..cad5ca7 100644
  static uint32_t g_tu_last;   // g_tu_now at the last pass
  static uint64_t g_tu_n, g_tu_bytes, g_tu_serials, g_tu_pinned, g_tu_ns, g_tu_passes;
  static int tu_use_of(id o, own_use *u) {   // own_use_fn; the pass's mark keeps the record (the sweep below)
-@@ -19063,7 +19099,7 @@ static void tu_pass(void) { @autoreleasepool {
+@@ -20127,7 +20163,7 @@ static void tu_pass(void) { @autoreleasepool {
      if (!g_tu.n) return;
      uint64_t *sers = NULL; uint32_t nser = 0;
      pthread_mutex_lock(&g_smu);
@@ -167,7 +168,7 @@ index caeec01..cad5ca7 100644
      pthread_mutex_unlock(&g_smu);
      if (nser) {
          os_unfair_lock_lock(&g_rmu);
-@@ -19086,7 +19122,7 @@ static void tu_pass(void) { @autoreleasepool {
+@@ -20150,7 +20186,7 @@ static void tu_pass(void) { @autoreleasepool {
      static uint64_t at, was; uint64_t f = atomic_load(&g_cur_frame);
      if (f >= at + 300 && g_tu_n != was) { at = f; was = g_tu_n;
          MLOG("render targets drawn over and unused for %u s, released up to frame %llu: %llu textures, %llu MB (%llu serial entries with them; %llu kept by a pin), %llu made again; %u covered now; %llu passes, %.2f ms in all",
@@ -176,7 +177,7 @@ index caeec01..cad5ca7 100644
               (unsigned long long)g_tu_passes, g_tu_ns / 1e6); }
  } }
  static uint32_t g_nua_bdirty;
-@@ -19108,7 +19144,7 @@ static int pool_mark_off(void) {
+@@ -20172,7 +20208,7 @@ static int pool_mark_off(void) {
      if (g_tu_manual) return;
      static uint64_t t0; uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = ns;
      g_tu_now = (uint32_t)((ns - t0) / 100000000ull) + 1;
@@ -186,7 +187,7 @@ index caeec01..cad5ca7 100644
              // Run one complete frame with pool read marks enabled if no periodic/warm probe ran in the last 1.5 s (half of TU_IDLE).
              g_pm_tu_probe_frame = atomic_load(&g_cur_frame) + 1;
 diff --git a/dm/tools/tests/test_launcher_settings.py b/dm/tools/tests/test_launcher_settings.py
-index aec3616..5ff14e3 100644
+index eb07b12..7f91209 100644
 --- a/dm/tools/tests/test_launcher_settings.py
 +++ b/dm/tools/tests/test_launcher_settings.py
 @@ -16,7 +16,7 @@ settings = importlib.util.module_from_spec(spec)
@@ -198,7 +199,7 @@ index aec3616..5ff14e3 100644
  
  
  def build(gid, api, platform=None):
-@@ -212,6 +212,13 @@ class LauncherSettingsTests(unittest.TestCase):
+@@ -220,6 +220,13 @@ class LauncherSettingsTests(unittest.TestCase):
          self.assertNotIn('DM_BC6H_RGB9E5', build(BOTW, 'nvn'))   # no tex_bc_cpu in its profile
          self.assertNotIn('DM_BC6H_RGB9E5', build('0100F2C0115B6000', 'vulkan'))
  
@@ -213,10 +214,10 @@ index aec3616..5ff14e3 100644
          rows = build(BOTW, 'nvn')
          size, stick = rows['DM_TOUCH_SIZE'], rows['DM_TOUCH_STICK']
 diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
-index 61d686b..037d7b1 100644
+index 1f8f369..09d9e40 100644
 --- a/docs/env_switches.tsv
 +++ b/docs/env_switches.tsv
-@@ -159,6 +159,7 @@ DM_MAC_COMPOSITED	switch	`auto` (default, Mac): sets `CAMetalLayer.opaque = NO`
+@@ -160,6 +160,7 @@ DM_MAC_COMPOSITED	switch	`auto` (default, Mac): sets `CAMetalLayer.opaque = NO`
  DM_MAC_MENU_L10N	path	`=<file>` overrides the bundled `mac_menu_l10n.json` catalog used by the Mac host for its 10-language menu bar, Cheats panel, Amiibo picker and Controller Mapping panel
  DM_MAC_MENU_LANG	player	`=<lang>` selects the language code (`en`, `zh`, `ja`, `ko`, `de`, `es`, `fr`, `it`, `pt-br`, `sv`) for the Mac in-game menu bar and panels, overriding `NSLocale.preferredLanguages`
  DM_MAC_MENU_TEXT	switch	JSON object of localized `macMenu.*` strings (stripped of the `macMenu.` prefix) passed by the NX2Apple Mac launcher to the game process, with missing keys falling back to `mac_menu_l10n.json` and English
@@ -225,21 +226,21 @@ index 61d686b..037d7b1 100644
  DM_MEMSTAT	diagnostic	`=<tsv>` writes one line per second of memory accounting: footprint, Metal allocation and resident and charged memory by region class (guest, code, malloc, gpu, …); on iOS a relative path is under `Documents`, and `Documents/env.txt` can set it
  DM_MEMSTAT_DUMP	diagnostic	`=<seconds>`: with `DM_MEMSTAT`, at that second writes every VM region of 1 MiB or more to `<tsv>.regions`
 diff --git a/docs/settings.md b/docs/settings.md
-index 42d9707..d4c8622 100644
+index 1d11773..270d195 100644
 --- a/docs/settings.md
 +++ b/docs/settings.md
 @@ -5,7 +5,7 @@ The screen before the game starts shows the settings the game supports. A settin
  - [Tested defaults](#tested-defaults)
- - [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter), [Mix with other audio](#mix-with-other-audio)
- - [Controls](#controls): [Touch feedback](#touch-feedback), [Touch controls size and left stick](#touch-controls-size-and-left-stick), [Menu button](#menu-button), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join), [Keyboard mode](#keyboard-mode), [Controllers in the background](#controllers-in-the-background)
--- [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Shader prefetch](#shader-prefetch), [Downsample HDR textures](#downsample-hdr-textures), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
-+- [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Shader prefetch](#shader-prefetch), [Downsample HDR textures](#downsample-hdr-textures), [Low memory](#low-memory), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
+ - [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
+ - [Controls](#controls): [Touch feedback](#touch-feedback), [Menu button](#menu-button), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join), [Buttons by letter](#buttons-by-letter), [Keyboard mode](#keyboard-mode), [Controllers in the background](#controllers-in-the-background)
+-- [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
++- [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Low memory](#low-memory), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
  - [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode), [Pause when the game window loses focus](#pause-when-the-game-window-loses-focus)
  - [In-game menu](#in-game-menu)
  - [TV](#tv)
-@@ -285,6 +285,13 @@ On an iPhone or iPad whose GPU does not read block-compressed (BC) textures itse
- - **Cost:** negative values (signed BC6H) become 0 and each colour keeps 9 bits of mantissa, so HDR gradients can show slight banding.
- - **When to change it:** turn it on only for a game that the system ends for lack of memory in scenes with many HDR textures.
+@@ -266,6 +266,13 @@ The app turns the game's graphics commands into Metal commands on a thread of it
+ 
+ - **When to change it:** leave it on unless a game misbehaves with it; turning it off is a diagnostic step.
  
 +### Low memory
 +
@@ -251,7 +252,7 @@ index 42d9707..d4c8622 100644
  ### Hold frames when late
  
  For games whose frame rate the app controls ([Frame rate](#frame-rate)). With 60 fps chosen, each frame is meant to stay on screen for one refresh. When a frame comes late, the app can either slow the game down to 30 fps for a while, or keep 60 and show late frames as they come.
-@@ -417,6 +424,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under
+@@ -396,6 +403,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under
  | Pipeline prebuild | `DM_PSO_PREBUILD` | `1`, `0` |
  | Startup shader limit | `DM_PSO_WARM_MAX` | `0` no limit (default), or a positive row cap (launcher offers `3000` to `30000`) |
  | Encode thread | `DM_NVN_ENC_THREAD` | `1`, `0` |

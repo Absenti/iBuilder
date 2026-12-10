@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: paches/engine (the shipped base tree); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: pso_nowait block kept, pso_get_ keeps upstream's void* signature
 #
@@ -10,10 +11,10 @@
 # (DM_PSO_NOWAIT follows the prepare step: on in an app); the Mac keeps every old value (DM_PSO_NOWAIT off, 0.9 / 0.9, 256 a second, its queues). Settings row: Skip draws while they compile.
 
 diff --git a/dm/games/settings.tsv b/dm/games/settings.tsv
-index 762d362..bddcd41 100644
+index 0e9bace..9a319fb 100644
 --- a/dm/games/settings.tsv
 +++ b/dm/games/settings.tsv
-@@ -63,6 +63,7 @@ DM_PSO_PREBUILD	toggle	-	1	gfxapi:nvn	Performance	Pipeline prebuild	The first st
+@@ -64,6 +64,7 @@ DM_PSO_PREBUILD	toggle	-	1	gfxapi:nvn	Performance	Pipeline prebuild	The first st
  DM_PSO_WARM_MAX	choice	0=No limit,3000=3000,6000=6000,12000=12000,20000=20000,30000=30000	0	gfxapi:nvn	Performance	Startup shader limit	Caps how many shaders prepare before the first frame (your device's list warms first and memory limits still stop prewarm early even with No limit). Lower values save startup time and memory, with more shader compilation during play.
  DM_NVN_ENC_THREAD	toggle	-	1	gfxapi:nvn	Performance	Encode thread
  DM_NVN_PREFETCH	toggle	-	DM_GAME_NVN_PREFETCH|1	gfxapi:nvn	Performance	Shader prefetch	Loads each program's shader libraries in the background, whether a draw uses them or not.
@@ -22,7 +23,7 @@ index 762d362..bddcd41 100644
  DM_LOW_MEMORY	toggle	-	0	gfxapi:nvn	Performance	Low memory	Keeps less graphics memory in reserve (smaller upload buffers, render targets freed sooner): for games the phone stops for memory; can cost some smoothness.
  DM_FPS_HOLD	toggle	on/off	DM_GAME_FPS_HOLD	DM_GAME_FPS_TARGET!=0	Performance	Hold frames when late
 diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
-index c3f2d03..c66f5cc 100644
+index 9fabf46..c2d50d9 100644
 --- a/dm/gfx/nvn/hle_nvn.c
 +++ b/dm/gfx/nvn/hle_nvn.c
 @@ -3079,9 +3079,28 @@ static rt_thr *rt_register(const char *name, int acq) {   // on the thread itsel
@@ -56,10 +57,10 @@ index c3f2d03..c66f5cc 100644
      thread_time_constraint_policy_data_t p = {
          .period = (uint32_t)(period_ns * tb.denom / tb.numer), .computation = (uint32_t)(comp_ns * tb.denom / tb.numer),
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index cad5ca7..59536bf 100644
+index adf6f9a..547d123 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -16569,16 +16569,34 @@ static int pso_predict_due(int fresh) {
+@@ -17200,16 +17200,34 @@ static int pso_predict_due(int fresh) {
  // robin. At user-initiated QoS on the global queue, a cold start's burst (777 builds on entering Zora's Domain, Breath of the Wild) ran on every core, beside the game's own threads,
  // for the seconds it took. The prediction's builds (pso_pend_kick_next, and the guesses of pso_pend_kick: at most PSO_PEND_ACTIVE at a time) keep the global queue: they are draws
  // of this submission that would wait, and a draw that reaches its build while still queued makes it itself (pso_pend_take)
@@ -98,7 +99,7 @@ index cad5ca7..59536bf 100644
  // Draws that waited for their pipeline on the submit thread, by why no stand-in served them: 0 hybrid pipelines off, 1 merged pass or readable-tile fragment, 2 diagnostic fragment,
  // 3 no pulling entry (layer-writing or transform feedback vertex shader, or no pulling library), 4 pulling base not made yet; count and time (prediction walks left out)
  static uint64_t g_pw_n[5], g_pw_ns[5];
-@@ -17160,6 +17178,78 @@ static void pso_prebuild_bg(void) {   // after the prewarm, in the app without a
+@@ -17793,6 +17811,78 @@ static void pso_prebuild_bg(void) {   // after the prewarm, in the app without a
          os_unfair_lock_lock(&g_sm_amp_lock); g_sm_amp[i].ps = ps; g_sm_amp[i].done = 1; os_unfair_lock_unlock(&g_sm_amp_lock); } });
      return nil;
  }
@@ -177,7 +178,7 @@ index cad5ca7..59536bf 100644
  static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, unsigned vbuf_bias) {
      g_pso_pull = 0;   // set again only where a pulling pipeline is returned: a stale 1 made the next draw, whose pipeline came from the cache, bind the layout block instead of its streams
      __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
-@@ -17212,9 +17302,27 @@ static void pso_prebuild_bg(void) {   // after the prewarm, in the app without a
+@@ -17845,9 +17935,27 @@ static void pso_prebuild_bg(void) {   // after the prewarm, in the app without a
                      if (pso_predict_due(st == 0)) { uint64_t t0 = bp_now(); pso_predict_rest(); g_bp_pso_ns += bp_now() - t0; }
                      return (__bridge void *)h;
                  }
@@ -205,7 +206,7 @@ index cad5ca7..59536bf 100644
      if (!ps && !took) ps = g_pso_lmap || ms_fn ? nil : pso_pend_take(&k);
      if (ps) g_pp_taken++;
      else {
-@@ -19067,13 +19175,25 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
+@@ -20131,13 +20239,25 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
  // Once a second, when a submission begins: the shared render targets another one drew over and that have not been used since go (nvn_owner.m, own_alias_dead_locked). Unused for
  // TU_IDLE, a target the game still reads every frame stays. Their texture IDs drop their views, so a pool walk gives them the dummy until a pass writes the texture again
  // (pool_unwritten_target), as for a target never written, rather than making it again; a binding or a write makes it again (tex_mtl_), filled as a new texture is. TU_MAX a pass at
@@ -235,7 +236,7 @@ index cad5ca7..59536bf 100644
  static uint32_t g_tu_last;   // g_tu_now at the last pass
  static uint64_t g_tu_n, g_tu_bytes, g_tu_serials, g_tu_pinned, g_tu_ns, g_tu_passes;
  static int tu_use_of(id o, own_use *u) {   // own_use_fn; the pass's mark keeps the record (the sweep below)
-@@ -26043,7 +26163,7 @@ void mtl_prog_prefetch(const prog_t *cp) {
+@@ -27414,7 +27534,7 @@ void mtl_prog_prefetch(const prog_t *cp) {
          uint32_t gen = atomic_load(&g_depth_dev_gen);
          NSString *pc = [k stringByAppendingString:@"_b"], *ck = shcache_key(pc, st, zero);
          if (!progpf_first(ck)) continue;
@@ -258,7 +259,7 @@ index fcf1056..4b2a56e 100644
          printf("a pass over %u covered targets: %.3f ms (%lld passes released %llu)\n", g_tu.n + (unsigned)(g_tu_n - n0), ms, (long long)rounds, (unsigned long long)(g_tu_n - n0));
          CHECK(g_tu_n - n0 == N, "every target drawn over goes, TU_MAX a pass");
 diff --git a/dm/tools/tests/test_launcher_settings.py b/dm/tools/tests/test_launcher_settings.py
-index 5ff14e3..4bc1f36 100644
+index 7f91209..16a4bfd 100644
 --- a/dm/tools/tests/test_launcher_settings.py
 +++ b/dm/tools/tests/test_launcher_settings.py
 @@ -16,7 +16,7 @@ settings = importlib.util.module_from_spec(spec)
@@ -270,7 +271,7 @@ index 5ff14e3..4bc1f36 100644
  
  
  def build(gid, api, platform=None):
-@@ -219,6 +219,13 @@ class LauncherSettingsTests(unittest.TestCase):
+@@ -227,6 +227,13 @@ class LauncherSettingsTests(unittest.TestCase):
              self.assertIn('smoothness', s['note'])   # a setting with a cost says it
          self.assertNotIn('DM_LOW_MEMORY', build(BOTW, 'vulkan'))   # nvn_mtl.m reads it
  
@@ -285,10 +286,10 @@ index 5ff14e3..4bc1f36 100644
          rows = build(BOTW, 'nvn')
          size, stick = rows['DM_TOUCH_SIZE'], rows['DM_TOUCH_STICK']
 diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
-index 037d7b1..a6b9001 100644
+index 09d9e40..f335e50 100644
 --- a/docs/env_switches.tsv
 +++ b/docs/env_switches.tsv
-@@ -159,7 +159,7 @@ DM_MAC_COMPOSITED	switch	`auto` (default, Mac): sets `CAMetalLayer.opaque = NO`
+@@ -160,7 +160,7 @@ DM_MAC_COMPOSITED	switch	`auto` (default, Mac): sets `CAMetalLayer.opaque = NO`
  DM_MAC_MENU_L10N	path	`=<file>` overrides the bundled `mac_menu_l10n.json` catalog used by the Mac host for its 10-language menu bar, Cheats panel, Amiibo picker and Controller Mapping panel
  DM_MAC_MENU_LANG	player	`=<lang>` selects the language code (`en`, `zh`, `ja`, `ko`, `de`, `es`, `fr`, `it`, `pt-br`, `sv`) for the Mac in-game menu bar and panels, overriding `NSLocale.preferredLanguages`
  DM_MAC_MENU_TEXT	switch	JSON object of localized `macMenu.*` strings (stripped of the `macMenu.` prefix) passed by the NX2Apple Mac launcher to the game process, with missing keys falling back to `mac_menu_l10n.json` and English
@@ -297,7 +298,7 @@ index 037d7b1..a6b9001 100644
  DM_MEASURE_LOCK	path	`=<file>`: `scripts/regress.py`'s default `--lock`, the measuring lock `scripts/bench.py --lock` shares: held only while a game runs, and the harness's shader builds pause while another process holds it
  DM_MEMSTAT	diagnostic	`=<tsv>` writes one line per second of memory accounting: footprint, Metal allocation and resident and charged memory by region class (guest, code, malloc, gpu, …); on iOS a relative path is under `Documents`, and `Documents/env.txt` can set it
  DM_MEMSTAT_DUMP	diagnostic	`=<seconds>`: with `DM_MEMSTAT`, at that second writes every VM region of 1 MiB or more to `<tsv>.regions`
-@@ -291,7 +291,9 @@ DM_NVN_ROP_F16	diagnostic	`=0` or `1` overrides the startup `rop_f16_probe` chec
+@@ -293,7 +293,9 @@ DM_NVN_ROP_F16	diagnostic	`=0` or `1` overrides the startup `rop_f16_probe` chec
  DM_NVN_ROP_ROUND	switch	`0` leaves float colours going into 8-bit, 16-bit and RGB10A2 normalized targets to Apple's conversion (the exact product rounded to nearest); by default a pixel shader rounds them as NVIDIA's colour unit does (the float32 product rounded to nearest even) where blending is off, MIN or MAX, or a logic operation
  DM_NVN_RP_AREA	switch	`0` makes passes on targets of 16 M pixels or more cover the whole target, as before; by default a draw pass that loads what it keeps stops at the far corner of its scissor when that is at most half the target
  DM_NVN_RT_CONTINUE	switch	`0` ends the pass whenever the game sets render targets, as before; by default SetRenderTargets naming the open pass's targets continues the pass
@@ -308,16 +309,16 @@ index 037d7b1..a6b9001 100644
  DM_NVN_RT_RECYCLE	switch	`0` makes each render target in a GPU-only pool, each feedback snapshot and each resolution family heap its own exact Metal allocation, freed with its texture, as before; by default they are placed in heaps from one free list, and a freed one's heap waits, resident, for the next texture it fits (`ab` alternates it with the `DM_AB` phases)
  DM_NVN_RT_SUBSET	switch	`0` begins a pass of its own for targets that are the first ones of the open pass's, as before; by default the pass goes on with the others attached, unwritten (`rt_prefix`); `ab` alternates it with `DM_AB`
  DM_NVN_RUNTIME_COMPILER	path	Mac development runs: `dmsh_live.py` from the same checkout as the host. Compiles missing NVN1 vertex and pixel stages with the packer's toolchain and caches them under `DM_TEMP/nvn-shaders`.
-@@ -430,6 +432,8 @@ DM_PSO_HYBRID	switch	`0`: a draw whose pipeline is not built yet waits for it in
+@@ -432,6 +434,8 @@ DM_PSO_HYBRID	switch	`0`: a draw whose pipeline is not built yet waits for it in
  DM_PSO_IOS_MIN	switch	`build_ipa.sh`: the minimum iOS version of the offline pipeline archives (default the SDK's major version); a device of another major version cannot open them and builds the bases itself
  DM_PSO_MANIFEST	path	The prewarm manifest (plain `.tsv` or `.tsv.gz`) to use instead of the profile's `pso_manifest.tsv.gz` / `pso_manifest.tsv` and the device's `pso_user.tsv` (also the list the prebuild tool, `DM_PSO_PREBUILD=tool`, builds); `off` turns the prewarm off
  DM_PSO_MTL4	player	`0` builds render pipelines through the `MTLDevice` with no bases and no archive; `1` requests MTL4Compiler with the archive, hybrid pipelines and prebuild (default on on the Mac, the profile's `pso_mtl4` on iOS); archive admission falls back to `MTLDevice` when the selected archives plus 2 GiB of runtime headroom cannot fit the task map's largest free gap, or the map cannot be read
 +DM_PSO_NOWAIT	player	`0`: a draw whose pipeline needs a compile and has no stand-in (hybrid pipelines off, as on iOS without `pso_mtl4`; its pair's pulling base not made yet; or its vertex shader has none) waits for it on the submit thread, as before; `1` (default on iOS in an app, which has a window; off on the Mac) builds the pipeline on a worker, the draw waits for it up to what is left of `DM_PSO_NOWAIT_MS` this frame and is skipped after that until it is built (`nvn_mtl.m` `pso_get_`, from HookLink's kid-with-sword-remake L5, GameApp paches/engine/0203); in GameApp a shader library compiled from Metal source at its first use follows it too, within the same budget (paches/0007); launcher setting
 +DM_PSO_NOWAIT_MS	switch	`=<ms>` (default 50): with `DM_PSO_NOWAIT`, how long a frame's draws may wait in all for pipelines (and, in GameApp, shader libraries) built in the background before the rest are skipped until built (`0` never waits)
  DM_PSO_PAIRS	path	The prebuild's second shader pair table (default: `pso_pairs.tsv` beside the shader map)
- DM_PSO_PREBUILD	player	`0` turns off the prebuild of every known shader pair's pulling base into the pipeline archive (on by default); `tool` runs on the Mac what a first start would build and exits: the pairs' bases, then the prewarm lists' pipelines
+ DM_PSO_PREBUILD	player	`0` turns off the prebuild of every known shader pair's pulling base into the pipeline archive (on by default); `tool` runs on the Mac what a first start would build and exits: the pairs' bases, then the prewarm lists' pipelines; `export` resolves the prewarm lists' Metal 4 descriptors and `arch_key` values into `DM_PSO_PREBUILD_OUT/prewarm_export.json` without compiling any pipeline, for `pso_offline.py` to compile in cached `metal-tt` batches
  DM_PSO_PREBUILD_DEPTH	switch	`zero`: the prebuild tool (`DM_PSO_PREBUILD=tool`) builds bases for the near = 0 depth mode; the NSP script sets it from the profile's `depth_mode`
-@@ -473,6 +477,7 @@ DM_ROTATION	player	iPhone and iPad orientation lock (`auto` follows the device a
+@@ -475,6 +479,7 @@ DM_ROTATION	player	iPhone and iPad orientation lock (`auto` follows the device a
  DM_RT	diagnostic	`0` leaves every host thread on its QoS only, with no Mach time-constraint policy declaring the frame deadline: the thread that acquires the window, the queue replay thread and the encode thread (on by default; for power A/B)
  DM_RT_COMP	switch	`=<ms>` fixes the computation the acquiring thread's time-constraint policy declares; default `auto` re-declares it every 120 frames from that thread's per-frame CPU time (p90 and peak). The replay and encode threads always measure their own
  DM_RT_FRAME	diagnostic	`0` keeps the time-constraint policy on the thread that acquires the window only; the queue replay and encode threads stay on their QoS (on by default; for phone A/B)
@@ -326,21 +327,12 @@ index 037d7b1..a6b9001 100644
  DM_RUMBLE_GAIN	player	`=0..16` scales the rumble strength (default 1, `0` is silent); launcher setting
  DM_RUMBLE_LOG	diagnostic	`=1` logs the game's vibration handle requests, once-a-second send totals and peak amplitude, and (on Mac) pre-suspend guest levels and dual-ERM HID report on/off/error transitions
 diff --git a/docs/settings.md b/docs/settings.md
-index d4c8622..be42564 100644
+index 270d195..75cc88d 100644
 --- a/docs/settings.md
 +++ b/docs/settings.md
-@@ -5,7 +5,7 @@ The screen before the game starts shows the settings the game supports. A settin
- - [Tested defaults](#tested-defaults)
- - [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter), [Mix with other audio](#mix-with-other-audio)
- - [Controls](#controls): [Touch feedback](#touch-feedback), [Touch controls size and left stick](#touch-controls-size-and-left-stick), [Menu button](#menu-button), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join), [Keyboard mode](#keyboard-mode), [Controllers in the background](#controllers-in-the-background)
--- [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Shader prefetch](#shader-prefetch), [Downsample HDR textures](#downsample-hdr-textures), [Low memory](#low-memory), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
-+- [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Shader prefetch](#shader-prefetch), [Skip draws while they compile](#skip-draws-while-they-compile), [Downsample HDR textures](#downsample-hdr-textures), [Low memory](#low-memory), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
- - [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode), [Pause when the game window loses focus](#pause-when-the-game-window-loses-focus)
- - [In-game menu](#in-game-menu)
- - [TV](#tv)
-@@ -278,6 +278,13 @@ When the game makes a program, the app loads its shader libraries in the backgro
- - **When to change it:** off for a game that iOS ends after a few minutes of play. Each library is then loaded at its first draw, which costs a short stall there instead.
- - **Tests:** off, Persona 5 Royal held 30 fps for 34 minutes on an iPhone 17 Pro (61,200 frames, no crash, 1,773 MiB), against 5 minutes 33 seconds with it on.
+@@ -266,6 +266,13 @@ The app turns the game's graphics commands into Metal commands on a thread of it
+ 
+ - **When to change it:** leave it on unless a game misbehaves with it; turning it off is a diagnostic step.
  
 +### Skip draws while they compile
 +
@@ -349,10 +341,10 @@ index d4c8622..be42564 100644
 +- **Cost:** an object can be missing, or drawn without one of its passes, for the frame or two its compile takes, the first time it is seen.
 +- **When to change it:** off if a game shows something wrong that stays (a draw the game makes only once is left out for good); first-sight stalls come back.
 +
- ### Downsample HDR textures
+ ### Low memory
  
- On an iPhone or iPad whose GPU does not read block-compressed (BC) textures itself (before the A17 Pro and the M1), a game whose profile decodes BC textures on the CPU (`tex_bc_cpu`) expands each BC6H HDR texture into 16-bit floats, 8 bytes a pixel. A scene with many of them can pass the memory the system allows and end the app. This setting decodes them into the shared-exponent format RGB9E5 instead, 4 bytes a pixel, half the memory. It is off by default and the row is only shown for such games on such devices.
-@@ -424,6 +431,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under
+ An iPhone ends an app whose memory passes what the system allows (about 6 GB on the largest phones; Ocarina of Time reached it). This setting makes the app keep less graphics memory in reserve: smaller buffers for loading textures, render targets that went unused for a second freed sooner, fewer command buffers in flight and large scratch buffers freed sooner. What the game draws does not change. It is off by default.
+@@ -403,6 +410,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under
  | Pipeline prebuild | `DM_PSO_PREBUILD` | `1`, `0` |
  | Startup shader limit | `DM_PSO_WARM_MAX` | `0` no limit (default), or a positive row cap (launcher offers `3000` to `30000`) |
  | Encode thread | `DM_NVN_ENC_THREAD` | `1`, `0` |

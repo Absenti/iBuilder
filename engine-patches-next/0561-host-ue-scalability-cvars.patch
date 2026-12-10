@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # host/ue: expose r.ViewDistanceScale, foliage.LODDistanceScale, r.Shadow.DistanceScale, and r.MipMapLODBias via DM_UE_VIEW_DISTANCE / DM_UE_FOLIAGE_DISTANCE / DM_UE_SHADOW_DISTANCE / DM_UE_LOD_BIAS
 
 diff --git a/dm/host/hle_uecvar.c b/dm/host/hle_uecvar.c

@@ -1,18 +1,19 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): DmGamepad.m: upstream applies DM_PAD_MAP (with GL / GR) before the slot; here the per-slot map (g_slotmap) after it
 # RE-CUT 2026-12-06 for engine-patches-next/host/: iOSBuilder paches/0013 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: slot_map_load / capture / per-slot maps / Share button re-hooked into upstream's pad_report, pad_listen and controller connect paths
 #
 # --- header of the shipped patch (iOSBuilder paches/0013-controllers-players-remap.patch), unchanged ---
 
 diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
-index 5257be6..7abfec3 100644
+index b439b1c..dd94136 100644
 --- a/dm/ios/Sources/DmGamepad.m
 +++ b/dm/ios/Sources/DmGamepad.m
-@@ -1171,6 +1171,17 @@ - (void)windowResignedKey:(NSNotification *)note {
+@@ -1321,6 +1321,17 @@ - (void)windowResignedKey:(NSNotification *)note {
+ static pad_map g_padmap;   // DM_PAD_MAP (input_map.h): standard button remaps and Switch 2 GL / GR back buttons
  static GCController *g_held[DM_PLAYERS];   // the controller of each slot, kept alive while it holds it (the slot table keys on its pointer)
  static int g_merge, g_press_to_join;
- static pad_map g_padmap;   // DM_PAD_MAP affects physical controllers only
 +// paches/0013: the player's own button assignment per controller (load/front_pads.m, load/pad_remap.h), one map per player slot,
-+// on top of DM_PAD_MAP. The host fills it from the game's controller_map.json by the controller's name.
++// on top of DM_PAD_MAP (applied per player slot in pad_report, after the slot is known). The host fills it from the game's controller_map.json by the controller's name.
 +int dm_pad_user_map(const char *vendor, signed char to[16]);   // host: overlays the player's entries on to[]
 +int dm_pad_capture(int player, uint64_t buttons);              // host: 1 while the remap screen waits for a press (the game gets nothing)
 +void dm_pad_share_pressed(void);                               // host: a controller's Share / Capture button went down
@@ -25,7 +26,14 @@ index 5257be6..7abfec3 100644
  static const char *pad_name(GCController *c);
  static void pad_lights(GCController *c, int p);
  static void npad_name(int p, char *out, size_t cap);
-@@ -1185,13 +1196,14 @@ static void pad_report(GCController *c, uint64_t m, float lx, float ly, float rx
+@@ -1330,18 +1341,20 @@ - (void)windowResignedKey:(NSNotification *)note {
+ static int g_merge_s2_rumble;   // DM_PAD_MERGE: player 1's rumble goes to the Switch 2 pads (merge_rumble_to_s2)
+ static void merge_rumble_to_s2(int on);
+ static void pad_report(GCController *c, uint64_t m, float lx, float ly, float rx, float ry) {
+-    m = pad_map_apply(&g_padmap, m);
++    // paches/0013: DM_PAD_MAP and the player's own map are applied below, per player slot (g_slotmap), once the slot is known
+     int p = g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)c); if (p < 0 && !g_press_to_join) return;
+     if (p < 0) {   // DM_PAD_PRESS_TO_JOIN=1: it joins at its first button, a press the game also gets
          char nb[16];
          if (!m) return;
          if ((p = pad_slot_take_lowest(&g_slots, (__bridge const void *)c, pad_name(c))) < 0) { LOG("controller '%s': a button pressed, but all %d players are taken", pad_name(c), DM_PLAYERS); return; }
@@ -36,13 +44,12 @@ index 5257be6..7abfec3 100644
      if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
      if (g_merge_s2_rumble && m) merge_rumble_to_s2(0);   // DM_PAD_MERGE: a button on this controller takes player 1's rumble back from a Switch 2 pad
      dm_haptics_apple_controller(p, c);
--    m = pad_map_apply(&g_padmap, m);
 +    if (dm_pad_capture(p, m)) { dm_pad_set_player(p, 0, 0, 0, 0, 0); return; }   // paches/0013: the remap screen reads this press, not the game
 +    m = pad_map_apply(&g_slotmap[p], m);
      int left_side = !c.extendedGamepad && [c.productCategory isEqualToString:@"Nintendo Switch Joy-Con (R)"] ? 1 : 0;
      int32_t st[4];
      stick_deadzone_stick_f(lx, ly, stick_deadzone_for(left_side, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
-@@ -1256,6 +1268,8 @@ static BOOL pad_listen(GCController *c) {
+@@ -1406,6 +1419,8 @@ static BOOL pad_listen(GCController *c) {
              if (down) dispatch_async(dispatch_get_main_queue(), ^{ if (!s2pad_blocked()) front_screenshot_take(); });
          };
          g.buttonHome.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) { (void)b; (void)v; (void)down; front_ios_quit_poll(); };
@@ -51,7 +58,7 @@ index 5257be6..7abfec3 100644
          if (g.valueChangedHandler) return NO;
          g.valueChangedHandler = ^(GCExtendedGamepad *profile, GCControllerElement *el) {
              (void)el;
-@@ -1297,6 +1311,7 @@ static void pads_start(void) {
+@@ -1447,6 +1462,7 @@ static void pads_start(void) {
      kbd_load_keymap_locked();
      pthread_mutex_unlock(&g_mu);
      pad_map_default(&g_padmap);
@@ -59,7 +66,7 @@ index 5257be6..7abfec3 100644
      const char *pm = getenv("DM_PAD_MAP");
      if (pm && *pm) { int bad = pad_map_parse(&g_padmap, pm); LOG("front end: controller buttons from DM_PAD_MAP (%s)%s", pm, bad ? ", malformed entries left out" : ""); }
      const char *e = getenv("DM_PAD_MERGE"); g_merge = e && atoi(e);
-@@ -1318,7 +1333,7 @@ static BOOL pads_merged(GCController *gone) {
+@@ -1469,7 +1485,7 @@ static BOOL pads_merged(GCController *gone) {
      BOOL any_gc = NO; int motion = 0;
      for (GCController *c in GCController.controllers) if (c != gone && pad_usable(c)) {
          if (c.motion.hasRotationRate) motion = 1;
@@ -68,7 +75,7 @@ index 5257be6..7abfec3 100644
          dm_motion_attach(c, 0);   // every controller is player 1: the last one moved drives its six-axis sensor
          read_pad(c);
      }
-@@ -1353,7 +1368,7 @@ static BOOL pads_slotted(GCController *gone) {
+@@ -1504,7 +1520,7 @@ static BOOL pads_slotted(GCController *gone) {
              LOG("controller '%s' connected: all %d players are taken, not used", pad_name(c), DM_PLAYERS);
              continue;
          }
@@ -77,10 +84,10 @@ index 5257be6..7abfec3 100644
          dm_motion_attach(c, p);
          npad_name(p, nb, sizeof nb); LOG("controller '%s' connected: player %d (npad %s)%s", pad_name(c), p + 1, nb, c.motion.hasRotationRate ? ", with motion (gyro)" : "");
          read_pad(c);
-@@ -1585,6 +1600,35 @@ static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
- int dm_pad_layout(void) { return g_view ? [g_view padLayout] : 0; }
- bool dm_pad_layout_offered(int layout) { return layout == 0 || layout == 1 || (layout == 2 && dm_opmode() == 0); }
- void dm_pad_layout_set(int layout) { [g_view setPadLayout:layout]; }
+@@ -1747,6 +1763,35 @@ static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
+ void dm_pad_opacity_set(int pct) { [g_view setPadOpacity:pct]; }
+ bool dm_pad_custom_changed(void) { return g_view && [g_view customChanged]; }
+ void dm_pad_custom_reset(void) { [g_view resetCustomPrefs]; }
 +// ---- paches/0013: the players, for the in-game menu (load/front_pads.m) ----
 +// A held slot's controller name, 1 when slot p holds one. Main thread.
 +int dm_pad_player_info(int p, char *name, size_t cap) {

@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
 #
@@ -82,10 +83,10 @@
 #   Test: t_pso_binary_archive session --race (8 threads start the archive together: each that gets 1 sees every object; a compile-time check that the type stays atomic). 22 sessions now.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 15baf18..2bc08ce 100644
+index 70509a3..a614827 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -157,6 +157,390 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+@@ -160,6 +160,390 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
  static id<MTLLibrary> dev_lib(NSString *source, NSError **out) {
      plain_compile_begin(); NSError *e = nil; id lib = [g_dev newLibraryWithSource:source options:nil error:&e]; return compile_done(lib, e, out);
  }
@@ -476,7 +477,7 @@ index 15baf18..2bc08ce 100644
  // The shaders the host writes itself (built-in kernels, clears, copies, index conversions, geometry packing, the present: dm/gfx/msl), compiled when the host is built and loaded by
  // name (host_msl_lib), so none is compiled at run time. The diagnostic overrides (DM_NVN_HILITE, DM_NVN_MAGSCAN, DM_NVN_TEXDUMP) still compile theirs from source
  static id<MTLLibrary> host_lib_from(id<MTL4Compiler> compiler, const char *name, NSError **out) {
-@@ -16224,6 +16608,7 @@ static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
+@@ -16829,6 +17213,7 @@ static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
  // 4-9 s). A write the exit then cuts short is not a compaction that crashed Metal: its marker goes, and none is written from here on (arch_mark). A wait (wait_ms > 0) first lets the
  // harvest queue capture what it holds (arch_harvest_wait), within the same time. Every end the host controls stops the prewarm first (mtl_warm_stop) and waits MTL_QUIT_ARCH_MS
  void mtl_arch_save(int wait_ms, int ending) {
@@ -485,10 +486,10 @@ index 15baf18..2bc08ce 100644
      uint64_t t0 = bp_now(); dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ms * NSEC_PER_MSEC);
      long late = wait_ms > 0 && arch_harvest_wait(until);
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index c43ed25..fa45861 100644
+index 3639d07..b2ef0cd 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -736,6 +736,12 @@ t_pso_user_first: t_pso_user_first.m $(MTL_T_DEP)
+@@ -836,6 +836,12 @@ t_pso_user_first: t_pso_user_first.m $(MTL_T_DEP)
  check_t_pso_user_first: t_pso_user_first
  	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_user_first
  	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_user_first
@@ -500,7 +501,7 @@ index c43ed25..fa45861 100644
 +	MTL_DEBUG_LAYER=1 ./t_pso_binary_archive
  t_pso_skey: t_pso_skey.m ../nvn/nvn_pso_skey.h ../nvn/nvn_obj.h
  	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_skey.m -framework Foundation
- t_view_swizzle: t_view_swizzle.m $(MTL_T_DEP)
+ t_view_swizzle: $(OBJ_DIR)/t/t_view_swizzle.m.o $(MTL_T_OBJ)
 diff --git a/dm/gfx/tests/t_pso_binary_archive.m b/dm/gfx/tests/t_pso_binary_archive.m
 new file mode 100644
 index 0000000..2bd56e2

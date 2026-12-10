@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
 #
@@ -26,7 +27,7 @@ tables that changed...), a file past the mapped range (EINVAL).  A DMSRC001 imag
   dm/host/hle_fs.c         dm_romfs_set_fs_ops, ReadFile through romfs_image_has_src, img_open's log lines
 
 diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
-index 220e9cf..6c840f5 100644
+index c9a0bbf..329b27d 100644
 --- a/dm/host/hle_fs.c
 +++ b/dm/host/hle_fs.c
 @@ -170,11 +170,23 @@ static int rm_tree(const char *p);
@@ -55,7 +56,7 @@ index 220e9cf..6c840f5 100644
  // The entry a path names in an image: each component is a binary search of its directory's children, which the packer sorted by name (bytes, a shorter prefix first)
  static int64_t img_find(const romfs_img *m, const char *rest) {
      uint64_t k = 0;
-@@ -2097,7 +2109,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
+@@ -2096,7 +2108,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
          const img_ent *x = &g_mnt[IMG_M(h)].img->e[IMG_K(h)];
          fd = g_mnt[IMG_M(h)].img->fd; base = (int64_t)x->a;
          // DirectArchive: the data region is a hole, the bytes are in the container.

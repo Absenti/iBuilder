@@ -1,10 +1,11 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # engine-patches-next only: DM_PSO_SKIP_SAFE guard preventing skips on SSBO/image/bare/depth-only/TF passes and lock-free anti-starvation GPU watchdog (DM_GPU_WD_MS); test t_pso_skip_safe.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index cb58433..c5254cf 100644
+index a89872a..53ee0b8 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -5198,7 +5198,98 @@ static void fence_ev_raise(uint64_t f) {
+@@ -5329,7 +5329,98 @@ static void fence_ev_raise(uint64_t f) {
  }
  // Both GPU feedback and an early waiter complete records in submission order.
  // Delayed callbacks carry their fence, never the identity of a recyclable slot.
@@ -103,7 +104,7 @@ index cb58433..c5254cf 100644
      uint64_t now = guest_ns();
      for (uint64_t f = g_done + 1; f <= fence; f++) {
          post_rec *r = &g_postr[f % POST_RING];
-@@ -5257,6 +5348,7 @@ uint64_t mtl_sub_commit(void) {
+@@ -5389,6 +5480,7 @@ uint64_t mtl_sub_commit(void) {
      rt_preserve_bound();   // The game may reuse completed command memory; queue bindings must not point into its texture snapshots.
      queue_program_preserve(); // Submitted metadata may retire while these programs remain bound.
      uint64_t fence = ++g_fence;
@@ -111,7 +112,7 @@ index cb58433..c5254cf 100644
      if (g_nvs) vis_post(VIS_FOLD, 0);   // this submission's slots after its last report: read at its completion (Occlusion queries)
      gw_commit(fence); rc_commit(fence);
      if (g_vis_ring_i >= 0) g_vis_ring[g_vis_ring_i].fence = fence;
-@@ -9840,7 +9932,7 @@ static void ts_boundary(void) {   // the end of a segment and the start of the n
+@@ -10124,7 +10216,7 @@ static void ts_boundary(void) {   // the end of a segment and the start of the n
  }
  static int enc_open(void) { return g_enc != nil; }
  // Target info of the current render pass: determined once from the attachments at rp_begin and shared by all draws in the pass (pipeline key, depth-stencil, viewport / scissor all depend only on it)
@@ -120,7 +121,7 @@ index cb58433..c5254cf 100644
      const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
  static int g_rp_layered;   // the pass about to open is for a vertex shader that writes the layer (draw → rp_begin_ex)
  // Slice-merged passes (DM_NVN_SLICE_MERGE, on by default; 0 off): consecutive passes that each draw into another layer of one level of the same array or cube texture,
-@@ -10870,8 +10962,9 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -11330,8 +11422,9 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
      memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
      {   // Pass info (same convention as the former per-draw fetch: colors take each attachment's base texture format; sample count takes the last color attachment, or depth if there is depth)
          uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser; g_pass.dup_omit = dup_omit;
@@ -131,7 +132,7 @@ index cb58433..c5254cf 100644
          id<MTLTexture> dt = R.rt.depth ? pd.depthAttachment.texture : nil, stt = R.rt.depth ? pd.stencilAttachment.texture : nil;   // Depth / stencil attachments are fetched separately (possibly only one of them is attached)
          g_pass.hd = dt != nil; g_pass.hs = stt != nil;
          g_pass.dfmt = dt ? (uint32_t)dt.pixelFormat : 0; g_pass.sfmt = stt ? (uint32_t)stt.pixelFormat : 0;
-@@ -18207,7 +18300,22 @@ static int pso_nowait_on(void) {
+@@ -18841,7 +18934,22 @@ static int pso_nowait_on(void) {
  // The wait: a draw waits for its build up to what is left of the frame's budget (DM_PSO_NOWAIT_MS, default 50 ms a frame, all draws together), then is skipped until it is built.
  // A skipped draw can leave an object half drawn for the frames its compile takes (a pass of its, as the colour or the lighting of a character, missing), so a compile that ends
  // within the budget is waited for; one that does not (a base compile on a hot iPhone, 0.3-1.0 s) no longer stops the game for it
@@ -155,7 +156,7 @@ index cb58433..c5254cf 100644
  // The frame's budget on the submit thread, shared by every wait it bounds: the pipelines here and, in GameApp, the shader libraries compiled from Metal source (paches/0007)
  static uint64_t g_nw_frame = UINT64_MAX, g_nw_spent;
  static uint64_t nw_left_ns(void) {
-@@ -18249,6 +18357,21 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
+@@ -18883,6 +18991,21 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
      if (v == g_nw_failed) { *fresh = -1; return nil; }
      return v == NSNull.null ? nil : v;
  }
@@ -177,7 +178,7 @@ index cb58433..c5254cf 100644
  // A draw's DM_PSO_NOWAIT: the pipeline when its build ended within the budget; nil with *skip = 1 while it is built (the draw is skipped), nil with *skip = 0 when the build failed
  // (the draw builds it itself, for its message)
  static id<MTLRenderPipelineState> pso_nw_draw(const pso_key *k, NvShader *vs, NvShader *fs, int why, int *skip) {
-@@ -18315,9 +18438,14 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
+@@ -18949,9 +19072,14 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
                  // the background and the draw is skipped until it is there, as a task / mesh draw is (DM_MESH_ASYNC). Before, the draw waited for the compile on the submit thread:
                  // an iPhone 18 Pro in its serious thermal state compiled a base in 0.3-1.0 s, and frames of 361, 570, 982 and 472 ms were such waits
                  if (pso_nowait_on()) {
@@ -195,7 +196,7 @@ index cb58433..c5254cf 100644
                  }
              }
          }
-@@ -18326,10 +18454,13 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
+@@ -18960,10 +19088,13 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
      // would compile its pipeline here, or wait for the prediction's build of it (pso_pend_take, which waits however long it takes), takes it once built, else is skipped
      if (!ps && !took && why == 0 && pso_nowait_on()) {
          if (pso_pend_try(&k, &ps) == 2) took = 1;   // the prediction built it (nil: it failed, and is built again below for its message)
@@ -211,10 +212,10 @@ index cb58433..c5254cf 100644
      }
      if (!ps && !took) ps = g_pso_lmap || ms_fn ? nil : pso_pend_take(&k);
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index d8d765e..23499b5 100644
+index 2c1cbc9..b5b5fa1 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -145,6 +145,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -146,6 +146,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      pthread_mutex_unlock(&g_shotq_mu);
  
      rec_teardown();
@@ -222,7 +223,7 @@ index d8d765e..23499b5 100644
      live_teardown();
      geo_teardown();
      tess_teardown();
-@@ -567,6 +568,8 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -610,6 +611,8 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      atomic_store(&g_slow_res_commits, 0); atomic_store(&g_slow_queue_commits, 0);
      atomic_store(&g_link_presenting, 0); atomic_store(&g_present_suspended, 0); atomic_store(&g_present_discard, 0);
      dm_frame_wg_teardown();
@@ -232,10 +233,10 @@ index d8d765e..23499b5 100644
      atomic_store(&g_fstep_fine, 0);
      g_link_applied = 0; g_link_vrr_was = 0; g_link_gvrr_was = 0; g_link_hz_was = 0; g_link_waited = 0;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 8b4049c..1bdc3fb 100644
+index e248837..b97f39f 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -109,6 +109,12 @@ t_oom_relief: t_oom_relief.m $(MTL_T_DEP)
+@@ -202,6 +202,12 @@ t_oom_relief: t_oom_relief.m $(MTL_T_DEP)
  .PHONY: check_t_oom_relief
  check_t_oom_relief: t_oom_relief
  	MTL_DEBUG_LAYER=1 ./t_oom_relief && MTL_DEBUG_LAYER=1 ./t_oom_relief off && MTL_DEBUG_LAYER=1 ./t_oom_relief trickle
@@ -245,9 +246,9 @@ index 8b4049c..1bdc3fb 100644
 +.PHONY: check_t_pso_skip_safe
 +check_t_pso_skip_safe: t_pso_skip_safe
 +	MTL_DEBUG_LAYER=1 ./t_pso_skip_safe && DM_PSO_SKIP_SAFE=0 MTL_DEBUG_LAYER=1 ./t_pso_skip_safe off
- t_gfx_suspend: t_gfx_suspend.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
- 	clang $(CFLAGS) -fobjc-arc -o $@ t_gfx_suspend.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
- t_mtl_init: t_mtl_init.m $(MTL_T_DEP)
+ .PHONY: check_t_mtl_init
+ check_t_mtl_init: t_mtl_init
+ 	./t_mtl_init
 diff --git a/dm/gfx/tests/t_pso_skip_safe.m b/dm/gfx/tests/t_pso_skip_safe.m
 new file mode 100644
 index 0000000..715f9cf

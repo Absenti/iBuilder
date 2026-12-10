@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: include line only
 #
@@ -77,7 +78,7 @@
 # Roll back: remove this file from engine-patches/ and run scripts/build-host.sh again (docs/BUILDING.md, "The engine host"); the two variables do nothing without it.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 6ce1aaa..560441f 100644
+index 87ec4f0..eafa3bc 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -57,6 +57,7 @@
@@ -88,7 +89,7 @@ index 6ce1aaa..560441f 100644
  #include "msl_image.h"
  #include "../msl_mount.h"
  static NSData *msl_trailer_data(NSString *path); static int msl_trailer_log_missing(void); static int msl_trailer_lib_map(NSString *path, msl_map *out_map, int *out_in_trailer); static int msl_trailer_has_path(NSString *path);
-@@ -17669,6 +17670,11 @@ static void warm_task(WarmTask *t) {
+@@ -18310,6 +18311,11 @@ static void warm_task(WarmTask *t) {
      @autoreleasepool {
          int zero = atomic_load(&g_depth_zero);
          uint32_t gen = atomic_load(&g_depth_dev_gen);
@@ -98,9 +99,9 @@ index 6ce1aaa..560441f 100644
 +            g_warm_done++; return;
 +        }
          if (t->kind == 2) {
-             NvShader *cs = warm_shader_z(t->key, 5, zero, gen); NSError *e = nil; id ps = cs ? cps_new_b(cs->fn, 1, &e) : nil;   // the common pipeline (g_cps)
+             NvShader *cs = warm_shader_z(t->key, 5, zero, gen); NSError *e = nil; id ps = cs ? cps_new_b(cs->fn, FN_OFF_BORDER | FN_OFF_SPARSE, &e) : nil;   // the common pipeline (g_cps)
              if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
-@@ -17720,11 +17726,14 @@ static void warm_task(WarmTask *t) {
+@@ -18361,11 +18367,14 @@ static void warm_task(WarmTask *t) {
          }
      }
  }
@@ -119,7 +120,7 @@ index 6ce1aaa..560441f 100644
      if (g_warm_mps) MLOG("pipeline prewarm: %llu native task / mesh pipelines; so far %llu taken from the pipeline archive, %llu built and captured for it, %llu built without it",
                           (unsigned long long)g_warm_mps, (unsigned long long)g_mtk_arch, (unsigned long long)g_mtk_built, (unsigned long long)g_mtk_dev);
      char again[96] = "";   // only a compacting start captures bases again
-@@ -17736,7 +17745,7 @@ static void warm_finish(void) {
+@@ -18377,7 +18386,7 @@ static void warm_finish(void) {
                                           (unsigned long long)g_cps_arch, (unsigned long long)g_cps_run, (unsigned long long)g_cps_built, g_cps_look_ns / 1e6, g_cps_build_ns / 1e6);
      // All warm tasks have joined. WarmItems retain published shaders until the submit thread claims them.
      // Drop negative results too: demand loading keeps its existing retry behavior, independent of the warm dictionary.
@@ -128,7 +129,7 @@ index 6ce1aaa..560441f 100644
      if (!g_pre_tool && !atomic_load(&g_warm_bg)) {
          uint64_t trimmed_bases = pbase_trim_archived();
          if (trimmed_bases) MLOG("pipeline prewarm: released %llu archived base pipelines after specialization (Metal's working set under 6 GB)", (unsigned long long)trimmed_bases);
-@@ -17745,6 +17754,7 @@ static void warm_finish(void) {
+@@ -18386,6 +18395,7 @@ static void warm_finish(void) {
      arch_flush();   // the period of the recaptured bases (compaction finishes once it is written), after the prewarm stops recapturing them; recaptures still queued close it (arch_harvest)
      @autoreleasepool { pso_prebuild_bg(); }   // then, once, the bases every shader pair's hybrid draws need
  }
@@ -136,7 +137,7 @@ index 6ce1aaa..560441f 100644
  // The process is ending (dm_gfx_quit_begin, atexit): the prewarm and the pairs' prebuild take nothing more, so the archive's write does not share the compiler with them and no
  // capture joins a period after the exit handed it over; what they had not built is built at the next start. The compiles under way finish (the period's write waits for them)
  void mtl_warm_stop(void) {
-@@ -17768,6 +17778,11 @@ int mtl_warm_wait(int timeout_ms) {
+@@ -18409,6 +18419,11 @@ int mtl_warm_wait(int timeout_ms) {
  // Each start runs it: when everything is in the Metal shader cache and the pipeline archive it takes well under a second, and only past 0.5 s (with 0.3 s or more still to go) does the front end show its screen
  // ("Preparing shaders", a bar and a count: front_progress). A stamp that says the step ran would skip it exactly when the system dropped the Metal cache (an OS update, storage
  // pressure on iOS), which is when it is needed. DM_PSO_PREPARE=0: the prewarm runs in the background as before (as it does without a window); DM_PSO_PREPARE_THREADS=<n> sets the workers
@@ -148,7 +149,7 @@ index 6ce1aaa..560441f 100644
  void front_progress(const char *title, long done, long total);
  __attribute__((weak)) void front_progress(const char *title, long done, long total) { (void)title; (void)done; (void)total; }   // the front ends' (front.h); none in the unit tests
  static int prepare_on(void) {
-@@ -17782,14 +17797,26 @@ static int prepare_workers(void) {
+@@ -18423,14 +18438,26 @@ static int prepare_workers(void) {
      if (n <= 0) { size_t sz = sizeof n; if (sysctlbyname("hw.activecpu", &n, &sz, NULL, 0) || n < 2) n = 2; }
      return n;
  }
@@ -178,7 +179,7 @@ index 6ce1aaa..560441f 100644
      });
      int shown = 0;
      while (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 50 * (int64_t)NSEC_PER_MSEC))) {
-@@ -18075,6 +18102,42 @@ int mtl_pso_prebuild_tool(void) {
+@@ -19120,6 +19147,42 @@ int mtl_pso_prebuild_tool(void) {
      if (!g_comp4 || !g_arch_cap) { MLOG("[RED] pipeline prebuild: no Metal 4 compiler or pipeline serializer: nothing for the app"); return 2; }
      return pre_bundle_out(g_pre_out, lines);
  }
@@ -221,7 +222,7 @@ index 6ce1aaa..560441f 100644
  static void warm_start(void) {
      if (g_warm_started++) return;
      const char *manifest_env = getenv("DM_PSO_MANIFEST");
-@@ -18101,11 +18164,22 @@ static void warm_start(void) {
+@@ -19146,11 +19209,22 @@ static void warm_start(void) {
          if (skipped_community) atomic_store(&g_warm_capped, 1);
          if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
              MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
@@ -292,10 +293,10 @@ index 0000000..a5158fd
 +}
 +#endif
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 0594ce0..aeb31fb 100644
+index 703097f..c917374 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -719,6 +719,16 @@ t_pso_warm: t_pso_warm.m $(MTL_T_DEP)
+@@ -819,6 +819,16 @@ t_pso_warm: $(OBJ_DIR)/t/t_pso_warm.m.o $(MTL_T_OBJ)
  check_t_pso_warm: t_pso_warm
  	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_warm
  	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_warm
@@ -311,7 +312,7 @@ index 0594ce0..aeb31fb 100644
 +	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_head
  t_pso_skey: t_pso_skey.m ../nvn/nvn_pso_skey.h ../nvn/nvn_obj.h
  	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_skey.m -framework Foundation
- t_view_swizzle: t_view_swizzle.m $(MTL_T_DEP)
+ t_view_swizzle: $(OBJ_DIR)/t/t_view_swizzle.m.o $(MTL_T_OBJ)
 diff --git a/dm/gfx/tests/t_pso_head.m b/dm/gfx/tests/t_pso_head.m
 new file mode 100644
 index 0000000..e728127

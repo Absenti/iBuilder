@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): hle_thread.c: comment beside upstream's
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
 #
@@ -49,7 +50,7 @@
 #   t_submit_compile (11 checks: the counter over nested compiles, a host thread's compile, a real library build).
 
 diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
-index af59213..f979e0b 100644
+index c52f79b..06545ab 100644
 --- a/dm/gfx/nvn/hle_nvn.c
 +++ b/dm/gfx/nvn/hle_nvn.c
 @@ -10,6 +10,7 @@
@@ -99,7 +100,7 @@ index af59213..f979e0b 100644
  void dm_gfx_quit_begin(void) { mtl_warm_stop(); mtl_arch_save(0, 0); }   // the end's first step: no more prewarm compiles, and what the archive holds starts writing beside the drain (which can wait on a draw that compiles)
  _Static_assert(DM_QUIT_ARCH_MS == MTL_QUIT_ARCH_MS, "a graceful exit gives the pipeline archive the time a quit does");
 diff --git a/dm/gfx/nvn/hle_nvn_teardown.inc b/dm/gfx/nvn/hle_nvn_teardown.inc
-index 993c602..f861891 100644
+index 3b6734b..029d868 100644
 --- a/dm/gfx/nvn/hle_nvn_teardown.inc
 +++ b/dm/gfx/nvn/hle_nvn_teardown.inc
 @@ -30,6 +30,7 @@ static void pk_free_cb(const void *key, const void *value, void *context) {
@@ -111,10 +112,10 @@ index 993c602..f861891 100644
      pthread_mutex_lock(&g_vp_mu);
      for (int i = 0; i < g_nvp; i++) {
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 8fb03c9..3d1e7eb 100644
+index e52936e..600b1ea 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -15868,7 +15868,16 @@ static int arch_recent_present(void) {
+@@ -16473,7 +16473,16 @@ static int arch_recent_present(void) {
  static pthread_cond_t g_ser_cv = PTHREAD_COND_INITIALIZER;
  static int g_ser_compiles, g_ser_plain, g_ser_want;   // compiles under way, those without a capture period, serializations waiting or under way
  static _Atomic uint64_t g_ser_held_ns, g_ser_holds;   // compiles held back by a serialization: time in all, how many
@@ -131,7 +132,7 @@ index 8fb03c9..3d1e7eb 100644
      pthread_mutex_lock(&g_ser_mu);
      if (g_ser_want) {
          uint64_t t0 = bp_now(); while (g_ser_want) pthread_cond_wait(&g_ser_cv, &g_ser_mu);
-@@ -15878,7 +15887,7 @@ static void ser_compile_enter(int plain) {
+@@ -16483,7 +16492,7 @@ static void ser_compile_enter(int plain) {
  }
  static void ser_compile_begin(void) { ser_compile_enter(0); }
  static void plain_compile_begin(void) { ser_compile_enter(1); }
@@ -167,10 +168,10 @@ index 0000000..4c36d59
 +}
 +#endif
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 3931837..6163333 100644
+index f192d7e..142034c 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1349,3 +1349,8 @@ check_t_bc_cpu: RUN_ENV = MTL_DEBUG_LAYER=1
+@@ -1474,3 +1474,8 @@ check_t_bc_cpu: RUN_ENV = MTL_DEBUG_LAYER=1
  # engine-patches/0415 revision 3 (review L8): the learned list's state is set back at graphics teardown
  t_session_reset: t_session_reset.m $(MTL_T_DEP)
  	clang $(CFLAGS) -fobjc-arc -o $@ t_session_reset.m $(MTL_T_SRC) $(FW)
@@ -303,7 +304,7 @@ index 0000000..3e46c54
 +}
 +#endif
 diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
-index 32c4fec..792362e 100644
+index 3511458..0fa169c 100644
 --- a/dm/host/hle_thread.c
 +++ b/dm/host/hle_thread.c
 @@ -11,6 +11,7 @@
@@ -425,10 +426,10 @@ index 32c4fec..792362e 100644
  // Same-core wake handoffs apply to every game. core_preempt additionally checks
  // already-runnable peers after every thread SVC; DM_PREEMPT overrides that option.
  // These are cooperative boundaries, not an asynchronous guest-core scheduler.
-@@ -1397,7 +1470,9 @@ static int svc_thread_impl(int num, uint64_t *regs) {
+@@ -1396,7 +1469,9 @@ static int svc_thread_impl(int num, uint64_t *regs) {
+             // Horizon (KConditionVariable::WaitForAddress) waits only behind the thread the owner handle names, looked up without the current-thread pseudo handle: a handle that names
              // no thread (0, a closed handle, another object's) answers InvalidHandle at once, with no wait; what the caller does next is its own code's choice. The host used to block
-             // on the tag match alone, so a lock word with owner 0 and the waiters bit (0x40000000) held its caller until some thread released that address
-             // (Digimon Story Time Stranger's PoseWorker threads on an iPhone, issue #872)
+             // on the tag match alone, so a lock word whose owner handle named no thread held its caller until some thread released that address
 +            // The lock word's owner is the thread's handle up to SDK 21 and its kernel ID from SDK 22: a handle lookup alone found no owner on SDK 22 games (Ocarina of Time, SDK 22.2.8)
              thr_t *o = owner == H_CUR_THREAD ? NULL : h_peek(owner, O_THREAD);
 +            if (!o && owner && owner != H_CUR_THREAD) for (thr_t *c = g_all; c; c = c->all) if (!c->exited && (uint32_t)c->id == owner) { o = c; break; }

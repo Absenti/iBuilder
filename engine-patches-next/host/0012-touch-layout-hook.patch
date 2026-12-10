@@ -1,13 +1,14 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): DmGamepad.m: on upstream's pad scale / opacity (the player's opacity multiplies upstream's colour scaling, _controls.opacity stays 1); dm_pad_geo always full
 # RE-CUT 2026-12-06 for engine-patches-next/host/: iOSBuilder paches/0012 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: dm_pad_geo_user after the new portrait-aware dm_pad_geo; user_layout_changed next to upstream's pads_reread
 #
 # --- header of the shipped patch (iOSBuilder paches/0012-touch-layout-hook.patch), unchanged ---
 
 diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
-index d44dd67..5257be6 100644
+index 519f3ae..b439b1c 100644
 --- a/dm/ios/Sources/DmGamepad.m
 +++ b/dm/ios/Sources/DmGamepad.m
-@@ -42,6 +42,11 @@
+@@ -41,6 +41,11 @@
  #import "DmLayout.h"
  #import "DmPadGeometry.h"
  #import "DmGameMenu.h"
@@ -19,28 +20,36 @@ index d44dd67..5257be6 100644
  
  enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, B_N };
  enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8)
-@@ -671,6 +676,7 @@ - (const DmPadGeo *)geo {   // DmPadGeometry.h, computed again whenever the boun
-     BOOL portraitOpts = _layout.separated && b.size.height > b.size.width;
-     if (!_geoValid || !CGRectEqualToRect(b, _geoBounds) || !UIEdgeInsetsEqualToEdgeInsets(i, _geoInsets) || _geoFull != _full || _geoPortraitOpts != portraitOpts) {
-         _geo = dm_pad_geo(b, i, _layout, _full, portraitOpts ? _optsPortrait : _opts);
-+        dm_pad_geo_user(&_geo, _full, _layout.separated, b);   // paches/0012
-         _geoBounds = b; _geoInsets = i; _geoFull = _full; _geoPortraitOpts = portraitOpts; _geoValid = YES;
+@@ -559,7 +564,7 @@ - (void)saveShowPrefs {
+     if (any) [d setObject:a forKey:k_show_key]; else [d removeObjectForKey:k_show_key];
+ }
+ - (void)applyOpacity {   // scale each leaf layer's colors directly so _controls.opacity stays 1 (no full-screen off-screen compositing pass)
+-    CGFloat op = _padOpacity / 100.0;
++    CGFloat op = _padOpacity / 100.0 * dm_pad_user_opacity();   // paches/0012: times the player's own opacity (load/front_edit.m)
+     _cIdle = [UIColor colorWithWhite:1 alpha:0.14 * op];
+     _cOn = [UIColor colorWithWhite:1 alpha:0.45 * op];
+     _cLine = [UIColor colorWithWhite:1 alpha:0.38 * op];
+@@ -792,6 +797,7 @@ - (const DmPadGeo *)geo {   // DmPadGeometry.h, computed again whenever the boun
+     if (_padScaleOverride > 0) eff.scale = _padScaleOverride / 100.0;
+     if (!_geoValid || !CGRectEqualToRect(b, _geoBounds) || !UIEdgeInsetsEqualToEdgeInsets(i, _geoInsets) || fabs(_geoScale - eff.scale) > 1e-6 || _geoPortraitOpts != portraitOpts) {
+         _geo = dm_pad_geo(b, i, _layout, YES, eff);
++        dm_pad_geo_user(&_geo, YES, _layout.separated, b);   // paches/0012
+         _geoBounds = b; _geoInsets = i; _geoScale = eff.scale; _geoPortraitOpts = portraitOpts; _geoValid = YES;
          if (_geo.dropped != _loggedDropped) {   // a moved control with no room on this screen: said once per change, for the log a player sends
              _loggedDropped = _geo.dropped;
-@@ -681,6 +687,7 @@ - (const DmPadGeo *)geo {   // DmPadGeometry.h, computed again whenever the boun
+@@ -802,6 +808,7 @@ - (const DmPadGeo *)geo {   // DmPadGeometry.h, computed again whenever the boun
      }
      return &_geo;
  }
-+- (void)userLayoutChanged { _geoValid = NO; [self setNeedsLayout]; }   // paches/0012: the host's arrangement or opacity changed
++- (void)userLayoutChanged { _geoValid = NO; [self applyOpacity]; [self setNeedsLayout]; }   // paches/0012: the host's arrangement or opacity changed
  - (CGFloat)u { return self.geo->u; }   // 1 = 430 points tall (iPhone Pro Max landscape), times the player's size
  - (CGPoint)faceCenter { return self.geo->face; }
  - (CGFloat)faceGap { return self.geo->faceGap; }
-@@ -991,16 +998,17 @@ - (void)layoutSubviews {
+@@ -1141,16 +1148,16 @@ - (void)layoutSubviews {
          _label[b].contentsScale = scale; [_label[b] setNeedsDisplay];
      }
      _controls.frame = self.layer.bounds;
 -    for (int b = B_A; b <= B_Y; b++) { CGPoint c = [self facePos:b]; setPath(_key[b], circlePath(c, self.faceR)); placeLabel(_label[b], c, 20 * u); }
-+    _controls.opacity = (float)dm_pad_user_opacity();
 +    for (int b = B_A; b <= B_Y; b++) { CGPoint c = [self facePos:b]; setPath(_key[b], circlePath(c, self.faceR)); placeLabel(_label[b], c, 20 * u * (self.faceR / (DM_PAD_FACE_R * u))); }   // a label follows its key's size (paches/0012)
      for (int i = 0; i < (int)(sizeof k_btns / sizeof *k_btns); i++) { int b = k_btns[i];
          if (isDrop(b)) {
@@ -57,10 +66,10 @@ index d44dd67..5257be6 100644
          }
      }
      static const struct { int b; CGFloat angle; } arms[] = {{B_UP, 0}, {B_RIGHT, M_PI_2}, {B_DOWN, M_PI}, {B_LEFT, -M_PI_2}};   // the same arm in 90° steps
-@@ -1577,6 +1585,9 @@ static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
- int dm_pad_layout(void) { return g_view ? [g_view padLayout] : 0; }
- bool dm_pad_layout_offered(int layout) { return layout == 0 || layout == 1 || (layout == 2 && dm_opmode() == 0); }
- void dm_pad_layout_set(int layout) { [g_view setPadLayout:layout]; }
+@@ -1740,6 +1747,9 @@ static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
+ void dm_pad_opacity_set(int pct) { [g_view setPadOpacity:pct]; }
+ bool dm_pad_custom_changed(void) { return g_view && [g_view customChanged]; }
+ void dm_pad_custom_reset(void) { [g_view resetCustomPrefs]; }
 +void dm_gamepad_user_layout_changed(void) {   // paches/0012: load/front_edit.m changed the arrangement or the opacity
 +    if ([NSThread isMainThread]) [g_view userLayoutChanged]; else dispatch_async(dispatch_get_main_queue(), ^{ [g_view userLayoutChanged]; });
 +}

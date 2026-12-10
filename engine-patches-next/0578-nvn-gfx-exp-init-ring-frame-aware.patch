@@ -1,10 +1,11 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # engine-patches-next only: gfx/nvn: make shadow/cubemap init rings frame-aware (G-1.29b).
 #
 # WHY: 0565's nvn_serial_ring_has recorded a target's serial on its first draw, so subsequent draws in the same first frame were immediately skipped, leaving partially-populated shadow maps and cubemaps.
 # WHAT IT CHANGES: dm/gfx/nvn/nvn_gfx_exp.h, dm/gfx/nvn/nvn_mtl.m, dm/gfx/tests/t_perf_tuning.m: record the first-seen frame per serial and only treat the target as initialized in frames strictly after its first frame. Chain identity unchanged.
 #
 diff --git a/dm/gfx/nvn/nvn_gfx_exp.h b/dm/gfx/nvn/nvn_gfx_exp.h
-index a2fb6360..c6b75cd6 100644
+index a2fb636..c6b75cd 100644
 --- a/dm/gfx/nvn/nvn_gfx_exp.h
 +++ b/dm/gfx/nvn/nvn_gfx_exp.h
 @@ -134,6 +134,7 @@ static inline int nvn_should_skip_cubemap_draw(int is_cube_target, int has_color
@@ -41,10 +42,10 @@ index a2fb6360..c6b75cd6 100644
      r->pos = (uint8_t)((r->pos + 1u) % (sizeof r->serials / sizeof r->serials[0]));
  }
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 6dd42259..d31bf625 100644
+index efb86e2..86bb02f 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -28191,19 +28191,20 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -29559,19 +29559,20 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
                  gfx_feat_note(NVN_FEAT_SHADOWS);
                  if (skip_shadow_draw_enabled()) { drop_note(DR_DIAG, "DM_NVN_SKIP_SHADOWS"); return; }
                  if (shadow_rate() >= 2) {
@@ -70,7 +71,7 @@ index 6dd42259..d31bf625 100644
                  }
              }
              if (R.rt_exp_mask & RT_EXP_BLOOM) {
-@@ -31855,7 +31856,7 @@ void mtl_exec(const uint8_t *p) {
+@@ -33339,7 +33340,7 @@ void mtl_exec(const uint8_t *p) {
                  if (g_rc_skip) { PD("c %llu depth-stencil clear skipped by conditional rendering", g_stat_pass); break; }
                  if (__builtin_expect((R.rt_exp_mask & RT_EXP_SHADOW) && !skip_shadow_draw_enabled() && shadow_rate() >= 2, 0) &&
                      R.rt.depth && c->depth_mask && !c->stencil_mask && !g_vis_counting && !S.rast_discard &&
@@ -80,7 +81,7 @@ index 6dd42259..d31bf625 100644
                      R.clear_d = 0;
                      PD("c %llu shadow clear skipped (DM_NVN_SHADOW_RATE)", g_stat_pass); break;
 diff --git a/dm/gfx/tests/t_perf_tuning.m b/dm/gfx/tests/t_perf_tuning.m
-index 9b86450e..d3599fd3 100644
+index 9b86450..d3599fd 100644
 --- a/dm/gfx/tests/t_perf_tuning.m
 +++ b/dm/gfx/tests/t_perf_tuning.m
 @@ -137,6 +137,12 @@ int main(void) {

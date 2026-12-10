@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/host/: iOSBuilder paches/0009 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: upstream's missing-vertex guard kept before the archive lookup
 #
@@ -6,10 +7,10 @@ iOSBuilder paches/0009: a per-game MTLBinaryArchive for the pipelines built thro
 nvn_mtl.m: load/prebuild_loadable.sh step 1b). Bounded: size cap, pending cap, batches on a utility queue. See docs/DECISIONS.md trap 83.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 2161ec1..fc637c8 100644
+index d85c006..4e98efb 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -139,6 +139,160 @@ static id compile_done(id result, NSError *error, NSError **out) {
+@@ -142,6 +142,160 @@ static id compile_done(id result, NSError *error, NSError **out) {
      if (!result) { arch_died(error); if (out) *out = error; }
      plain_compile_end(); return result;
  }
@@ -170,7 +171,7 @@ index 2161ec1..fc637c8 100644
  static id missing_pipeline_function(NSString *stage, NSError **out) {
      if (out) *out = [NSError errorWithDomain:@"nxnative.NVN.Pipeline" code:3
          userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"missing %@ function", stage]}];
-@@ -146,11 +300,17 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+@@ -149,11 +303,17 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
  }
  static id<MTLComputePipelineState> dev_cps(id<MTLFunction> f, NSError **out) {
      if (!f) return missing_pipeline_function(@"compute", out);

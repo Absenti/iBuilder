@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): lan_discovery.m: on upstream's LocalCommunicationId list (lcid_set)
 # engine-patches-next only: host/lan: the LAN room is the running game's title ID (the runtime profile's), not the generic host's DM_GAME_ID of zeros (ours, from the release review).
 #
 # Upstream: none (iBuilderNX; a Mac game host is built per game, its DM_GAME_ID is right). Follows 0566 (lan_discovery.m).
@@ -11,40 +12,37 @@
 # the Mac launcher (no game_profile.h) is unchanged. Default: on. Chain identity unchanged (no shader-chain file is touched).
 #
 diff --git a/dm/host/lan_discovery.m b/dm/host/lan_discovery.m
-index f26be935..47efce2d 100644
+index af452a9..1304546 100644
 --- a/dm/host/lan_discovery.m
 +++ b/dm/host/lan_discovery.m
-@@ -8,6 +8,7 @@
- #include "dm_lan_peers.h"
+@@ -9,6 +9,7 @@
  #if __has_include("game_profile.h")
  #include "game_profile.h"   // the game host has a profile (DM_GAME_ID); the separate Mac launcher does not
+ #include "hle.h"            // dm_control_read: the game's control data
 +#include "hle_profile.h"    // and links hle_profile.c: the runtime profile's title ID (ensure_instance)
  #endif
  #include <stdio.h>
  #include <arpa/inet.h>
-@@ -170,16 +171,22 @@ static void republish(void) {
-     }
- }
- 
--// The instance name and TXT: a random ID for this process, and the title ID the host was built for (DM_GAME_ID, the
--// base game's, which the app's DMTitleID repeats; a bare dmhost on the Mac has no bundle). Peers of another game, or
--// another protocol version, are not this room. The Mac launcher has no profile: it only asks for access.
-+// The instance name and TXT: a random ID for this process, and the title ID of the game that runs: the runtime profile's
-+// (dm_profile()->id, which DM_PROFILE sets; a generic host built for every game, as the iOS app's, is compiled with
-+// DM_GAME_ID 0000000000000000 and would otherwise put every game in one room, or none), else the one the host was built
-+// for (DM_GAME_ID, the base game's, which the app's DMTitleID repeats; a bare dmhost on the Mac has no bundle). An ID of
-+// zeros is no title. Peers of another game, or another protocol version, are not this room. The Mac launcher has no
-+// profile: it only asks for access.
+@@ -198,6 +199,8 @@ static void lcid_set(const uint64_t *ids, int n) {
+ // by the program ID when it is 0 or there is no control data, as hle_ldn.c resolves it. Peers of another protocol
+ // version are not this room, nor those of another game unless the two share a LocalCommunicationId (lcid_shared). The
+ // Mac launcher has no profile: it only asks for access.
++// engine-patches/0576: the title is the runtime profile's (dm_profile()->id, which DM_PROFILE sets) when the host is a generic one built for every game (DM_GAME_ID of
++// zeros, as the iOS app's), and that ID stands for the program ID when the control data names no LocalCommunicationId. An ID of zeros is no title.
  static void ensure_instance(void) {
      if (g_instance[0]) return;
      snprintf(g_id, sizeof g_id, "%08x%08x", arc4random(), arc4random());
-     snprintf(g_instance, sizeof g_instance, "nxnative-%s", g_id);
+@@ -205,9 +208,13 @@ static void ensure_instance(void) {
+     uint64_t ids[LAN_LCID_MAX] = { 0 };
  #ifdef DM_GAME_ID
      snprintf(g_title, sizeof g_title, "%s", DM_GAME_ID);
-+    const char *pid = dm_profile()->id;
++    const char *pid = dm_profile()->id;   // engine-patches/0576
 +    if (pid[0] && strspn(pid, "0") != strlen(pid)) snprintf(g_title, sizeof g_title, "%s", pid);
+     if (dm_control_read(LAN_NACP_LCID, ids, sizeof ids, NULL, 0)) memset(ids, 0, sizeof ids);
+     if (!ids[0]) ids[0] = DM_GAME_PROGRAM_ID;
++    if (!ids[0] && g_title[0]) ids[0] = strtoull(g_title, NULL, 16);   // engine-patches/0576: a generic host's program ID is the runtime profile's
  #endif
 +    if (strspn(g_title, "0") == strlen(g_title)) g_title[0] = 0;
+     lcid_set(ids, LAN_LCID_MAX);
      if (strlen(g_title) != 16 || strspn(g_title, "0123456789abcdefABCDEF") != 16) g_title[0] = 0;
      for (char *p = g_title; *p; p++) if (*p >= 'a' && *p <= 'f') *p -= 'a' - 'A';
- }

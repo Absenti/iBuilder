@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: pool_census() moved before the new mtl_mem_stat (sys_mem); its call added
 #
@@ -21,10 +22,10 @@
 #   entries, and a source guard that pool_census holds no double, no "%.0f", no "1e9"; `make -C dm/gfx/tests GAME=<profile> check_t_pool_census`).
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 3d1e7eb..90f8d15 100644
+index 600b1ea..6c444cb 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -9276,7 +9276,37 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
+@@ -9559,7 +9559,37 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
  };
  static dispatch_data_t g_msl_slot_data[MSL_MAX_LIBS];
  #define g_msl_img_whole_state (g_msl_slots[0].whole_state)
@@ -63,10 +64,10 @@ index 3d1e7eb..90f8d15 100644
      sys_mem_t sm = sys_mem();
      unsigned long long dr = rss_mb > last_rss ? rss_mb - last_rss : last_rss - rss_mb, dg = gpu > last_gpu ? gpu - last_gpu : last_gpu - gpu, dw = sm.wired > last_wired ? sm.wired - last_wired : last_wired - sm.wired;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 6163333..1f3367e 100644
+index 142034c..8318a91 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -752,6 +752,9 @@ check_t_pso_tail_resume: t_pso_tail_resume
+@@ -852,6 +852,9 @@ check_t_pso_tail_resume: t_pso_tail_resume
  # dm/host/dm_envflag.h (engine-patches/0415, review L7): one reading of on / off switches, no GPU
  t_env_flag: t_env_flag.c ../../host/dm_envflag.h
  	clang -O1 -Wall -Wextra -Werror -o $@ t_env_flag.c
@@ -75,7 +76,7 @@ index 6163333..1f3367e 100644
 +	clang $(CFLAGS) -fobjc-arc -o $@ t_pool_census.m $(MTL_T_SRC) $(FW)
  t_pso_skey: t_pso_skey.m ../nvn/nvn_pso_skey.h ../nvn/nvn_obj.h
  	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_skey.m -framework Foundation
- t_view_swizzle: t_view_swizzle.m $(MTL_T_DEP)
+ t_view_swizzle: $(OBJ_DIR)/t/t_view_swizzle.m.o $(MTL_T_OBJ)
 diff --git a/dm/gfx/tests/t_pool_census.m b/dm/gfx/tests/t_pool_census.m
 new file mode 100644
 index 0000000..12cc978

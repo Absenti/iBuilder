@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # engine-patches-next only: an add-on content (DLC) image the host cannot read is a DLC the player does not have, not the end of the process (docs/DLC.md).
 #
 # WHY: a DLC the app builds from a .nsp / .xci is a DirectArchive image (aoc/<index>.img, a DMROMFS2 whose aoc/<index>.img.src names the container, 0550): its data stays in the
@@ -17,7 +18,7 @@
 #
 
 diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
-index 6c840f5..5cdcc8f 100644
+index 329b27d..8bb757c 100644
 --- a/dm/host/hle_fs.c
 +++ b/dm/host/hle_fs.c
 @@ -29,6 +29,7 @@
@@ -71,7 +72,7 @@ index 6c840f5..5cdcc8f 100644
  // Unmount of a host mount: returns 1 if the host owns the name (releasing it when releasable; the entry and any open image stay so handles left open still read),
  // 0 when the name is not in the host's table (so h_fs_Unmount may release an SDK-owned mount with no host lock held)
  static int host_unmount(const char *name) {
-@@ -652,7 +664,6 @@ HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory",
+@@ -651,7 +663,6 @@ HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory",
  }
  // Add-on content (DLC) RomFS: DM_AOC_DIR/<index>/, extracted from the player's DLC NSPs by the packing script; mounted read-only, using the directory index like rom.
  // The owned index list is reported by the aoc calls in hle_misc.c from the same directory; the game only mounts indices it was given, and a missing directory answers "target not found" (fs 2-1002, as on hardware without that DLC)
@@ -79,7 +80,7 @@ index 6c840f5..5cdcc8f 100644
  // The cache a Query…CacheSize asks for is, on Horizon, the RomFS's file table as RomFsFileSystem::GetRequiredWorkingMemorySize sizes it: the directory and file hash tables (4 bytes a bucket)
  // and entries (0x18 / 0x20 bytes plus the name, padded to 4). The host reads the files directly and needs no cache, but games take it from heaps sized for the real answer:
  // Mario Kart 8 Deluxe mounts its add-on content (two files) with a cache from its 0x3130-byte AocHeap, and with a 4 KB answer the decryption buffer that follows came back null (main+0x87376c).
-@@ -712,7 +723,7 @@ HLE_FORCE("_ZN2nn2fs17MountAddOnContentEPKciPvm", "fsp-srv; add-on content → D
+@@ -711,7 +722,7 @@ HLE_FORCE("_ZN2nn2fs17MountAddOnContentEPKciPvm", "fsp-srv; add-on content → D
          LOG("fs mount add-on content %s: index %d does not exist (DM_AOC_DIR=%s)", name, index, getenv("DM_AOC_DIR") ? getenv("DM_AOC_DIR") : "unset");
          return RES_TARGET_NOT_FOUND;
      }

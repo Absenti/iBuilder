@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): hle_vk.m: spec_fn takes upstream's library argument; a runtime-compiled module (1b7ed330) keeps its own library; vk_rt_teardown kept
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: layer_fn on the new sh_library / sh_function / geom_vp / capture code of both layers
 #
@@ -39,7 +40,7 @@
 # Apply with: patch -p1, to the tree out-stage/out-engine/engine + engine-patches/0401..0537, in the order of the numbers of this folder (scripts/build-host.sh does).
 
 diff --git a/dm/gfx/gl/hle_gl.m b/dm/gfx/gl/hle_gl.m
-index e9493e7..1f277c5 100644
+index 6d6633e..ccc8706 100644
 --- a/dm/gfx/gl/hle_gl.m
 +++ b/dm/gfx/gl/hle_gl.m
 @@ -27,6 +27,8 @@
@@ -84,7 +85,7 @@ index e9493e7..1f277c5 100644
  
  
  static void dev_init_once(void) {
-@@ -4148,7 +4167,7 @@ static void sh_capture(shader_t *s) {
+@@ -4164,7 +4183,7 @@ static void sh_capture(shader_t *s) {
      s->si = sh_find(s->key, frag);
      @autoreleasepool {
          s->no_depth = nil;
@@ -94,10 +95,10 @@ index e9493e7..1f277c5 100644
      }
      s->compiled = s->fn != nil;
 diff --git a/dm/gfx/gl/hle_gl_teardown.inc b/dm/gfx/gl/hle_gl_teardown.inc
-index f4c9499..ebeb5f3 100644
+index 682341c..1abe253 100644
 --- a/dm/gfx/gl/hle_gl_teardown.inc
 +++ b/dm/gfx/gl/hle_gl_teardown.inc
-@@ -114,7 +114,7 @@ void dm_gl_teardown(void) { @autoreleasepool {
+@@ -116,7 +116,7 @@ void dm_gl_teardown(void) { @autoreleasepool {
      g_map_wait_ns = 10000000000ull;
      g_gl_error = 0; g_compiles = 0;
  
@@ -208,13 +209,13 @@ index 0000000..a78ce5b
 +}
 +#endif
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 7c3a959..f6ca714 100644
+index 75b440a..0b6b818 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1046,6 +1046,16 @@ t_vk_compute: t_vk_compute.m ../vk/hle_vk.m $(MTL_T_DEP)
- 	clang $(CFLAGS) -I../../third_party/vulkan-headers/include -fobjc-arc -o $@ t_vk_compute.m $(MTL_T_SRC) ../nvn/nvn_mtl.m $(FW)
- t_vk_argbuf: t_vk_argbuf.m ../vk/hle_vk.m $(MTL_T_DEP)
- 	clang $(CFLAGS) -I../../third_party/vulkan-headers/include -fobjc-arc -o $@ t_vk_argbuf.m $(MTL_T_SRC) ../nvn/nvn_mtl.m $(FW)
+@@ -1154,6 +1154,16 @@ t_vk_argbuf: $(OBJ_DIR)/vk/t/t_vk_argbuf.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
+ $(OBJ_DIR)/t/t_gl_imports.m.o: ../gl/hle_gl.m ../gl/gl_aliases.h ../../host/hle.h
+ t_gl_imports: $(OBJ_DIR)/t/t_gl_imports.m.o $(OBJ_DIR)/up2/host/hle.c.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 +# engine-patches/0538: the GL and Vulkan layers' shaders from Metal source (dm/gfx/layer_msl.h: <DM_MSL_DIR>/<api>/msl/<name>.metal, no metallib), with DM_MTL_OPT_SIZE unset and 0
 +t_vk_msl_src: t_vk_msl_src.m ../vk/hle_vk.m ../layer_msl.h $(MTL_T_DEP)
 +	clang $(CFLAGS) -I../../third_party/vulkan-headers/include -fobjc-arc -o $@ t_vk_msl_src.m $(MTL_T_SRC) ../nvn/nvn_mtl.m $(FW)
@@ -225,9 +226,9 @@ index 7c3a959..f6ca714 100644
 +	clang $(CFLAGS) -fobjc-arc -o $@ t_gl_msl_src.m ../../host/hle.c $(MTL_T_SRC) ../nvn/nvn_mtl.m $(FW)
 +check_t_gl_msl_src: t_gl_msl_src
 +	MTL_DEBUG_LAYER=1 ./t_gl_msl_src && MTL_DEBUG_LAYER=1 ./t_gl_msl_src off
- t_gl_imports: t_gl_imports.m ../gl/hle_gl.m ../gl/gl_aliases.h ../../host/hle.c ../../host/hle.h $(MTL_T_DEP)
- 	clang $(CFLAGS) -fobjc-arc -o $@ t_gl_imports.m ../../host/hle.c $(MTL_T_SRC) ../nvn/nvn_mtl.m $(FW)
  .PHONY: check_t_gl_imports gl-imports gl-imports-cpu gl-arguments
+ check_t_gl_imports: t_gl_imports
+ 	MTL_DEBUG_LAYER=1 ./t_gl_imports
 diff --git a/dm/gfx/tests/t_gl_msl_src.m b/dm/gfx/tests/t_gl_msl_src.m
 new file mode 100644
 index 0000000..75add13
@@ -442,10 +443,10 @@ index 0000000..5662353
 +    return fails != 0;
 +}}
 diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
-index 1561cb6..1f32073 100644
+index e794bb5..0db59fd 100644
 --- a/dm/gfx/vk/hle_vk.m
 +++ b/dm/gfx/vk/hle_vk.m
-@@ -28,6 +28,8 @@
+@@ -29,6 +29,8 @@
  #include <CommonCrypto/CommonDigest.h>
  #include <CoreFoundation/CoreFoundation.h>
  #include "../msl_mount.h"
@@ -454,7 +455,7 @@ index 1561cb6..1f32073 100644
  #include <math.h>
  #include <stdatomic.h>
  #include <time.h>
-@@ -356,6 +358,9 @@ static void sh_load(void) {
+@@ -357,6 +359,9 @@ static void sh_load(void) {
      if (d && *d && !access(p, F_OK)) {
          g_lib = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:@(p)] error:&err];
          if (!g_lib) LOG("[vk] [RED] shader library failed to load %s: %s", p, err.localizedDescription.UTF8String);
@@ -464,7 +465,7 @@ index 1561cb6..1f32073 100644
      } else {
          int mapped = 0;
          g_lib = dm_msl_trailer_new_library(g_dev, "vk/vk_shaders.metallib", &mapped, &err);
-@@ -365,6 +370,20 @@ static void sh_load(void) {
+@@ -366,6 +371,20 @@ static void sh_load(void) {
      }
  }
  static const shinfo *sh_find(const char *key) { shinfo k; memcpy(k.key, key, 16); return g_nsh ? bsearch(&k, g_sh, g_nsh, sizeof *g_sh, sh_cmp) : NULL; }
@@ -485,8 +486,8 @@ index 1561cb6..1f32073 100644
  
  static id<MTLCounterSet> g_ts_set;
  static id<MTLBuffer> g_ts_scratch;
-@@ -1385,8 +1404,8 @@ static void sh_capture(const char *key, const void *code, size_t n) {
-     sh_capture(m->key, ci->pCode, ci->codeSize);
+@@ -1549,8 +1568,8 @@ static int sh_capture(const char *key, const void *code, size_t n) {
+     int capturing = sh_capture(m->key, ci->pCode, ci->codeSize);
      m->si = sh_find(m->key);
      @autoreleasepool {
 -        if (m->si && !m->si->entry[0] && !m->si->geom_vp && (!m->si->tess_domain || m->si->tess_points) && g_lib) {
@@ -495,17 +496,18 @@ index 1561cb6..1f32073 100644
 +            m->fn = layer_fn([NSString stringWithFormat:@"vk_%s", m->key]);   // engine-patches/0538: the metallib's, or compiled from vk/msl/<key>.metal
          }
      }
-     if (!m->fn && !(m->si && (m->si->geom_vp || m->si->entry[0] || m->si->tess_domain))) LOG("[vk] [RED] shader %s (%zu bytes of SPIR-V) is not in the library", m->key, ci->codeSize);
-@@ -1445,7 +1464,7 @@ static int dual_source(const VkPipelineColorBlendStateCreateInfo *cb) {   // a b
+     char rterr[256] = "";
+@@ -1624,7 +1643,8 @@ static int dual_source(const VkPipelineColorBlendStateCreateInfo *cb) {   // a b
              else RED1("specialization constant of Metal type %lu not handled", (unsigned long)c.type);
          }
      NSError *err = nil;
--    id<MTLFunction> f = [g_lib newFunctionWithName:fn.name constantValues:cv error:&err];
-+    id<MTLFunction> f = layer_fn_cv(fn.name, cv, &err);   // engine-patches/0538
+-    id<MTLFunction> f = [lib newFunctionWithName:fn.name constantValues:cv error:&err];
++    // engine-patches/0538: a function of the game's library goes through layer_fn_cv (metallib or Metal source); a runtime-compiled module (upstream 1b7ed330) has its own library
++    id<MTLFunction> f = (lib && lib != g_lib) ? [lib newFunctionWithName:fn.name constantValues:cv error:&err] : layer_fn_cv(fn.name, cv, &err);
      if (!f) LOG("[vk] [RED] shader %s with its specialization constants: %s", fn.name.UTF8String, err.localizedDescription.UTF8String);
      return f;
  }
-@@ -1597,7 +1616,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
+@@ -1781,7 +1801,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                      variant = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_d", si->metal]];
                  else if (dual && fn) {   // pipelines may be built on several threads
                      static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&mu);
@@ -515,13 +517,13 @@ index 1561cb6..1f32073 100644
                      pthread_mutex_unlock(&mu);
                  }
 diff --git a/dm/gfx/vk/hle_vk_teardown.inc b/dm/gfx/vk/hle_vk_teardown.inc
-index d8a01ac..13dd867 100644
+index 140af3a..dc984ef 100644
 --- a/dm/gfx/vk/hle_vk_teardown.inc
 +++ b/dm/gfx/vk/hle_vk_teardown.inc
-@@ -117,7 +117,7 @@ void dm_vk_teardown(void) { @autoreleasepool {
-     g_vk_now_ns = vk_now_default; g_vk_ticket_ready = vk_ticket_ready_default;
+@@ -118,7 +118,7 @@ void dm_vk_teardown(void) { @autoreleasepool {
      g_vk_ticket_wait = vk_ticket_wait_default; g_vk_sleep_ns = vk_sleep_default;
      g_vk_link_active = mtl_link_active; g_vk_link_wait_tick = mtl_link_wait_tick;
+     vk_rt_teardown();
 -    g_lib = nil;
 +    g_lib = nil; lmsl_teardown();   // engine-patches/0538
      dm_msl_trailer_teardown();

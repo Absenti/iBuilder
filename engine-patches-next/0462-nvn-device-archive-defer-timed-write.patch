@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
 #
@@ -27,10 +28,10 @@
 #   return; the success path's log line is the same. Applies after 0461, as before.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index bca077d..2c99b15 100644
+index 82b53b8..cd3fd11 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -176,9 +176,11 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+@@ -179,9 +179,11 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
  // The three device wrappers below take the place of dev_rps / dev_cps / dev_mps for every caller after this point (the #defines): paches/0009's code above stays compiled but is never
  // reached (its pa_on is called only from its own dev_rps / dev_cps), so the two never write the same file. DM_PSO_BINARY_ARCHIVE=0 (or off) turns this one off, as it did 0009's.
  // It is a cache, never a condition of drawing: a lookup that misses (or finds the archive busy) is the compile made before, and any failure but a write turns it off for the run.
@@ -43,7 +44,7 @@ index bca077d..2c99b15 100644
  static uint64_t bp_now(void);
  static _Atomic int g_dva_state;   // 0 not tried, 1 on, 2 off
  // Read with acquire, written with release (review L2): a thread that sees 1 sees the queue, the waiting list and the archive that were made before it. Plain reads are seq_cst loads too; the named
-@@ -189,7 +191,7 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+@@ -192,7 +194,7 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
  static pthread_rwlock_t g_dva_rw = PTHREAD_RWLOCK_INITIALIZER;   // lookups try-read (a miss while an add or the write holds it: the compile that follows is today's); adds, the write and a reopen take it
  static id<MTLBinaryArchive> g_dva_ar; static NSString *g_dva_path, *g_dva_hdr_path, *g_dva_hdr; static dispatch_queue_t g_dva_q; static dispatch_group_t g_dva_saves;   // g_dva_saves: dva_save's blocks
  static NSMutableArray<NSArray *> *g_dva_pend; static int g_dva_tick_set, g_dva_dirty, g_dva_capped, g_dva_fails; static uint64_t g_dva_cap, g_dva_last_ser_ns, g_dva_secs;
@@ -52,7 +53,7 @@ index bca077d..2c99b15 100644
  static int (*g_dva_thermal)(void);   // the thermal state (NSProcessInfoThermalState's values); tests set it, NULL: the system's
  static uint64_t (*g_dva_avail)(void);   // available memory in bytes; tests set it, NULL: os_proc_available_memory on iOS, unlimited on the Mac
  static int g_dva_fail_next;   // tests: the next write fails as a failed serialization would
-@@ -374,11 +376,26 @@ static void dva_write(int now) {
+@@ -377,11 +379,26 @@ static void dva_write(int now) {
      if (!dirty) return;
      uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), iv = dva_interval_ns();
      if (!now && t - g_dva_last_ser_ns < iv) { os_unfair_lock_lock(&g_dva_lk); dva_schedule((iv - (t - g_dva_last_ser_ns)) / 1000000ull + 50); os_unfair_lock_unlock(&g_dva_lk); return; }
@@ -81,7 +82,7 @@ index bca077d..2c99b15 100644
      @autoreleasepool { ok = !g_dva_fail_next && [g_dva_ar serializeToURL:[NSURL fileURLWithPath:tmp] error:&err]; }
      if (g_dva_fail_next) { g_dva_fail_next = 0; err = [NSError errorWithDomain:@"dm" code:1 userInfo:@{NSLocalizedDescriptionKey: @"a test's failed write"}]; }
      ser_end();
-@@ -392,8 +409,8 @@ static void dva_write(int now) {
+@@ -395,8 +412,8 @@ static void dva_write(int now) {
          os_unfair_lock_lock(&g_dva_lk); g_dva_dirty = 0; unsigned waiting = (unsigned)g_dva_pend.count;
          if (sz >= g_dva_cap && !g_dva_capped) { g_dva_capped = 1; atomic_fetch_add(&g_dva_dropped, g_dva_pend.count); [g_dva_pend removeAllObjects]; MLOG("pipeline binary archive: %.1f MB reached the %.0f MB cap: nothing more is added, the archive stays in use", sz / 1048576.0, g_dva_cap / 1048576.0); }
          os_unfair_lock_unlock(&g_dva_lk);
@@ -93,10 +94,10 @@ index bca077d..2c99b15 100644
      }
      remove(tmp.fileSystemRepresentation); atomic_store(&g_dva_writing, 0);
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 91a2f31..166e2fb 100644
+index 9332fb2..294d87b 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -458,8 +458,10 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -497,8 +497,10 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      g_warm_claim_shaders = g_warm_claim_rps = g_warm_claim_cps = 0;
      if (g_pso_record) { fclose(g_pso_record); g_pso_record = NULL; }
      g_pso_record_checked = 0;

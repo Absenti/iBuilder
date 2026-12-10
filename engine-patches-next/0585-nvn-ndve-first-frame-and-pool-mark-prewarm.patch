@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): nvn_ndve.inc: on upstream's NDVE models (k_ndve_m); nvn_mtl.m: pipelines keyed with upstream's FN_OFF_SPARSE
 # engine-patches-next only: gfx/nvn: no compute pipeline the first movie frame needs is compiled on the submit thread (Ocarina of Time: ~50 s of black screen).
 #
 # WHY (Gemini's diagnosis of the logs logs-1796602465, Ocarina of Time 0400486024DEC000, iPhone): the game showed a black screen for about 50 s at launch, frame 88,
@@ -15,10 +16,10 @@
 # compute_pool_variants_case. Chain identity unchanged.
 #
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index fe0e8ee..4d21cae 100644
+index 1a8734c..06f9a7b 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -18993,6 +18993,11 @@ static void warm_enqueue(WarmItem *item) {
+@@ -19635,6 +19635,11 @@ static void warm_enqueue(WarmItem *item) {
  static NSArray<WarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) {
      return warm_parse_cap(paths, 0, lines, NULL);
  }
@@ -30,7 +31,7 @@ index fe0e8ee..4d21cae 100644
  static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
      @autoreleasepool {
          if (warm_task_abort(st)) return;
-@@ -19004,12 +19009,23 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+@@ -19646,12 +19651,23 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
              g_warm_done++; return;
          }
          if (t->kind == 2) {
@@ -39,14 +40,14 @@ index fe0e8ee..4d21cae 100644
 +            if (ndve_prewarm_skip(t->key.UTF8String)) { g_warm_done++; return; }
              NvShader *cs = warm_shader_z(t->key, 5, zero, gen);
              if (warm_task_abort_mid(st)) return;
--            NSError *e = nil; id ps = cs ? cps_new_b(cs->fn, 1, &e) : nil;   // the common pipeline (g_cps)
+-            NSError *e = nil; id ps = cs ? cps_new_b(cs->fn, FN_OFF_BORDER | FN_OFF_SPARSE, &e) : nil;   // the common pipeline (g_cps)
 -            if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
 -            if (ps && g_pre_tool) g_warm_cps++;   // the prebuild tool: captured for the archive, nothing kept
 -            else if (ps && !warm_task_abort_mid(st)) { WarmItem *item = [WarmItem new]; item->kind = 2; item->key = t->key; item->shader = cs; item->object = ps; warm_enqueue(item); g_warm_cps++; }
 +            // engine-patches-next/0585: the pipelines dispatch_pso looks up. A kernel that reads the global pool is dispatched without the pool marking (FN_OFF_POOL_MARK)
 +            // on every frame but the marking's probes (pool_mark_off): the prewarm built only the common one (off 1), so the first dispatch of such a kernel compiled
 +            // on the submit thread under the submission lock (Ocarina of Time: ~50 s of black screen on the first movie frame). Both are built, the probes' first.
-+            const int offs[2] = {FN_OFF_BORDER, FN_OFF_BORDER | FN_OFF_POOL_MARK};
++            const int offs[2] = {FN_OFF_BORDER | FN_OFF_SPARSE, FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_POOL_MARK};   // upstream: without the sparse storage fallback
 +            const int n = cs && cs->rf.pool && sw_on(pool_mark_skip_mode()) ? 2 : 1;
 +            for (int v = 0; v < n; v++) {
 +                NSError *e = nil; id ps = cs ? cps_new_b(cs->fn, offs[v], &e) : nil;   // the pipeline g_cps keys by (shader, off)
@@ -58,22 +59,22 @@ index fe0e8ee..4d21cae 100644
              g_warm_done++; return;
          }
          pso_skey sk; [t->rs[0] getBytes:&sk length:sizeof sk];
-@@ -28665,7 +28681,7 @@ static void warm_claim(void) {
+@@ -30037,7 +30053,7 @@ static void warm_claim(void) {
          } else {
              NvShader *cs = g_shcache[item->key];
              if (!cs) { cs = item->shader; if (!g_shcache) g_shcache = [NSMutableDictionary dictionary]; g_shcache[item->key] = cs; g_warm_claim_shaders++; }
--            cps_key key = {(__bridge const void *)cs, 1};   // warm_task built the common function, without the border corrections
-+            cps_key key = {(__bridge const void *)cs, (uintptr_t)([item isKindOfClass:WarmCpsItem.class] ? ((WarmCpsItem *)item)->off : FN_OFF_BORDER)};   // the variant warm_task built (0585: with or without the pool marking)
+-            cps_key key = {(__bridge const void *)cs, FN_OFF_BORDER | FN_OFF_SPARSE};   // warm_task built the common function, without border corrections or sparse storage fallback
++            cps_key key = {(__bridge const void *)cs, (uintptr_t)([item isKindOfClass:WarmCpsItem.class] ? ((WarmCpsItem *)item)->off : FN_OFF_BORDER | FN_OFF_SPARSE)};   // the variant warm_task built (0585: with or without the pool marking)
              if (!hm_get_id(&g_cps, &key)) { hm_put_id(&g_cps, &key, item->object); g_warm_claim_cps++; }
          }
      }
 diff --git a/dm/gfx/nvn/nvn_ndve.inc b/dm/gfx/nvn/nvn_ndve.inc
-index 859a6ca..f86bec6 100644
+index 56c9927..a2bd3bd 100644
 --- a/dm/gfx/nvn/nvn_ndve.inc
 +++ b/dm/gfx/nvn/nvn_ndve.inc
-@@ -208,6 +208,30 @@ static int ndve_dispatch_index(NvShader *cs) {
-     if ((!ndve_mode() && !chk) || g_nd.off) return -1;
-     return ndve_index(cs, 0);
+@@ -249,6 +249,32 @@ static int ndve_dispatch_index(NvShader *cs) {
+     for (int m = 0; m < NDVE_NM; m++) { const int i = ndve_index(cs, m, 0); if (i >= 0) return m * 16 + i; }
+     return -1;
  }
 +// engine-patches-next/0585: the first movie frame's network waits for the host's pipelines. ndve_build starts at the colour conversion (dispatch 0) and is ready a
 +// moment later, but dispatch 1 came first: the whole first frame then ran the game's eleven HMMA convolutions, compiled from source on the submit thread (Ocarina of Time:
@@ -93,26 +94,27 @@ index 859a6ca..f86bec6 100644
 +    static int once; if (!once++) MLOG("NDVE engine: the first movie frame waited %.0f ms for the host's network (%s)", (bp_now() - t0) / 1e6,
 +                                      g_nd.state == 2 ? "ready" : g_nd.state == 1 ? "still building: the game's network runs this frame" : "failed");
 +}
-+// engine-patches-next/0585: the prewarm does not build the network's convolutions (k_ndve_keys 1..12) while the host runs them; under DM_NDVE_ENGINE=check or 0 it does
++// engine-patches-next/0585: the prewarm does not build a model's network convolutions (its NDVE_L layers from M->first) while the host runs them; under DM_NDVE_ENGINE=check
++// or 0 it does. The colour conversion and the resampler stay prewarmed
 +static int ndve_prewarm_skip(const char *key) {
 +    if (!key || ndve_check() || !sw_on(ndve_mode())) return 0;
-+    for (int i = 1; i < NDVE_N - 1; i++) if (!strncmp(key, k_ndve_keys[i], 16)) return 1;
++    for (int m = 0; m < NDVE_NM; m++) { const ndve_model *M = &k_ndve_m[m];
++        for (int i = M->first; i < M->first + NDVE_L && i < M->n; i++) if (!strncmp(key, M->keys[i], 16)) return 1; }
 +    return 0;
 +}
  // 1 when the dispatch was taken (skipped or replaced by the engine), 0 to run it
- static int ndve_engine_dispatch(NvShader *cs, int i) {
-     const int chk = ndve_check();
-@@ -230,7 +254,7 @@ static int ndve_engine_dispatch(NvShader *cs, int i) {
-         return !chk;
-     }
-     // dispatch i of the sequence: the keys repeat (a8b4, e6be, 0a56 twice), so position decides
--    if (g_nd.pos == 0) { if (i != 1) return 0; if (g_nd.state != 2) return 0; }
-+    if (g_nd.pos == 0) { if (i != 1) return 0; if (g_nd.state == 1) ndve_wait_ready(); if (g_nd.state != 2) return 0; }
-     else if (ndve_index(cs, g_nd.pos) != g_nd.pos) return ndve_fail(cs, "a dispatch out of the network's order");
-     const int p = g_nd.pos ? g_nd.pos : 1;
-     const p_bind_buf *w = &S.ssbo[5][2], *b = &S.ssbo[5][3];
+ static int ndve_engine_dispatch(NvShader *cs, int mi) {
+     const int m = mi >> 4, i = mi & 15; const ndve_model *M = &k_ndve_m[m];
+@@ -276,6 +302,7 @@ static int ndve_engine_dispatch(NvShader *cs, int mi) {
+         // a model whose resampler is the game's: the game's image of the last frame is there now, against the engine's
+         if (chk && g_nd.game_out && g_nd.state == 2 && i == M->first) { ndve_compare(g_nd.game_out, g_nd.shadow, 0); g_nd.game_out = nil; }
+         if (i != M->first) return 0;
++        if (g_nd.state == 1) ndve_wait_ready();   // engine-patches-next/0585: the first movie frame waits for the host's network
+         if (g_nd.state != 2) return 0;
+         g_nd.model = m;
+     } else if (g_nd.model != m || g_nd.pos >= NDVE_L || ndve_index(cs, m, g_nd.pos + M->first) != g_nd.pos + M->first) return ndve_fail(cs, "a dispatch out of the network's order");
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
-index 77abbd9..59a6400 100644
+index 8ee99f4..94b14cd 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
 @@ -461,6 +461,67 @@ static void tail_floor_case(void) {
@@ -155,11 +157,11 @@ index 77abbd9..59a6400 100644
 +    NvShader *plain = g_shcache[@"warm-cs"], *pool = g_shcache[@"warm-csp"];
 +    EXPECT("both kernels cached", 1, plain && pool && !plain->rf.pool && pool->rf.pool);
 +    if (plain && pool) {
-+        cps_key k = {(__bridge const void *)plain, FN_OFF_BORDER};
++        cps_key k = {(__bridge const void *)plain, FN_OFF_BORDER | FN_OFF_SPARSE};
 +        EXPECT("plain kernel: the common pipeline", 1, hm_get_id(&g_cps, &k) != nil);
-+        k.off = FN_OFF_BORDER | FN_OFF_POOL_MARK; EXPECT("plain kernel: no pool-mark variant", 1, hm_get_id(&g_cps, &k) == nil);
-+        k.cs = (__bridge const void *)pool; k.off = FN_OFF_BORDER; EXPECT("pool kernel: the probes' pipeline", 1, hm_get_id(&g_cps, &k) != nil);
-+        k.off = FN_OFF_BORDER | FN_OFF_POOL_MARK; EXPECT("pool kernel: the pipeline dispatch_pso asks for with the marking off", 1, hm_get_id(&g_cps, &k) != nil);
++        k.off = FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_POOL_MARK; EXPECT("plain kernel: no pool-mark variant", 1, hm_get_id(&g_cps, &k) == nil);
++        k.cs = (__bridge const void *)pool; k.off = FN_OFF_BORDER | FN_OFF_SPARSE; EXPECT("pool kernel: the probes' pipeline", 1, hm_get_id(&g_cps, &k) != nil);
++        k.off = FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_POOL_MARK; EXPECT("pool kernel: the pipeline dispatch_pso asks for with the marking off", 1, hm_get_id(&g_cps, &k) != nil);
 +    }
 +    EXPECT("no NDVE convolution cached", 1, g_shcache[@"ba079f68ae288dba"] == nil);
 +    EXPECT("NDVE: colour conversion still prewarmed", 0, ndve_prewarm_skip("49dff010b9832251"));

@@ -1,10 +1,11 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # engine-patches-next only: games/0400A3A01EE4C000: fix cbz w17 jump offset in Pokopia patch (G-1.29a).
 #
 # WHY: 0565 encoded `cbz w17, +0x44` (0x34000231), jumping 8 bytes early onto the middle of the replacement sequence instead of +0x4c (0x34000271).
 # WHAT IT CHANGES: dm/games/0400A3A01EE4C000/patches.py: replace 0x34000231 with 0x34000271. Chain identity unchanged.
 #
 diff --git a/dm/games/0400A3A01EE4C000/patches.py b/dm/games/0400A3A01EE4C000/patches.py
-index 1f2100cf..ab5d766d 100644
+index 1f2100c..ab5d766 100644
 --- a/dm/games/0400A3A01EE4C000/patches.py
 +++ b/dm/games/0400A3A01EE4C000/patches.py
 @@ -22,7 +22,7 @@ def render_scale(ctx):

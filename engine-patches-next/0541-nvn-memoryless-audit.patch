@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: mla_* hooks re-applied to sd_att with upstream's fam_san / fam_tex
 #
@@ -80,10 +81,10 @@
 # that tree moves: the index lines below are the blobs it was cut against.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index a3f1848..c44816e 100644
+index 21da188..d3d6326 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -4780,7 +4780,81 @@ static void gpu_capture_frame(uint64_t f) {
+@@ -4910,7 +4910,81 @@ static void gpu_capture_frame(uint64_t f) {
          else MLOG("[RED] DM_GPU_CAPTURE: the capture did not start: %s", err.localizedDescription.UTF8String);
      } else if (g_cap_on && f >= (uint64_t)g_cap_f0 + (uint64_t)g_cap_n) { [m stopCapture]; g_cap_on = 0; g_cap_f0 = -1; gpu_thr = 0; MLOG("DM_GPU_CAPTURE: capture stopped at frame %llu (the trace is written in the background)", (unsigned long long)f); }
  }
@@ -166,7 +167,7 @@ index a3f1848..c44816e 100644
  // GPU timing registration: gpu_tag_begin(frame) before commit, gpu_tag_done(frame, GPU start, GPU end) on completion (seconds on the CACurrentMediaTime base).
  // g_gpu[k].frame stores frame + 1 (0 = empty slot, distinct from frame 0). When a new frame claims slot k, frame is cleared to 0 while fields reset and published with pending = 1
  // last (release), so readers never observe a newly claimed slot with pending = 0.
-@@ -9704,7 +9778,7 @@ static void pass_dims(MTL4RenderPassDescriptor *pd, NSUInteger nc, NSUInteger *w
+@@ -9987,7 +10061,7 @@ static void pass_dims(MTL4RenderPassDescriptor *pd, NSUInteger nc, NSUInteger *w
  void ms_after(void);
  // ---------- Attachment stores: at pass end, an attachment this pass did not change is not written back ----------
  // On TBDR every attachment is written back to memory in full when the pass ends; Switch (Maxwell immediate-mode rendering) has no such cost.
@@ -175,7 +176,7 @@ index a3f1848..c44816e 100644
  // Depth and stencil have independent store decisions, even in one combined texture.
  // Eight color targets therefore need ten records (XC2 uses the full set).
  enum { SD_ATT_MAX = 8 + 2 };
-@@ -10547,6 +10621,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -11006,6 +11080,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
          }
      }
      // Bandwidth ledger: attachments with Load count as load, all attachments count as store (currently always Store)
@@ -183,7 +184,7 @@ index a3f1848..c44816e 100644
      int nload = 0, natt = 0;
      for (int i = 0; i < R.rt.n; i++) {
          MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i];
-@@ -10574,20 +10649,22 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -11033,20 +11108,22 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
      {
          // A standalone clear has already stored before this pass; only a clear load action here writes this pass's tiles.
          for (int i = 0; i < R.rt.n && i < 8; i++) { MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i]; if (!c.texture || bcrt_is(c.texture)) continue;
@@ -210,7 +211,7 @@ index a3f1848..c44816e 100644
                     if (!g_sd[g_nsd].wrote) g_sd_pend |= 1u << 9;
                     g_sd_pend |= 1u << 10;
                     g_nsd++;
-@@ -22425,6 +22502,7 @@ static void sd_finish(void) {
+@@ -23536,6 +23613,7 @@ static void sd_finish(void) {
          int img_dead = t->depth == 0 && t->load && t->img && !t->rast;
          int dead = (udc_dead || img_dead) && !(ds_store && t->depth && t->fam_tex == ds_tex);
          MTLStoreAction sa = dead ? MTLStoreActionDontCare : MTLStoreActionStore;
@@ -218,7 +219,7 @@ index a3f1848..c44816e 100644
          if (t->depth == 1) [g_enc setDepthStoreAction:sa]; else if (t->depth == 2) [g_enc setStencilStoreAction:sa]; else [g_enc setColorStoreAction:sa atIndex:(NSUInteger)t->idx];
          if (!dead && t->fam_tex) {
              fam_mark_valid((__bridge id<MTLTexture>)t->fam_tex);
-@@ -28813,6 +28891,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+@@ -30191,6 +30269,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
      }
      if (!fam_full_d && fam_owner(s, NULL) != fam_owner(d, NULL)) fam_prepare_write(d, 0);
      if (c->flags & DM_COPY_RESOLVE) {   // Downsample: multisample resolve into the single-sample destination (depth takes sample 0); with equal sample counts it is a plain whole copy
@@ -227,10 +228,10 @@ index a3f1848..c44816e 100644
          if (s.sampleCount == d.sampleCount && s.pixelFormat == d.pixelFormat && sw == dw && sh == dh) {
              enc_b_copy_texture(blit(), s, sz0, sl, MTLOriginMake(0, 0, 0), MTLSizeMake(sw, sh, 1), d, dz0, dl, MTLOriginMake(0, 0, 0));
 diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
-index a6b9001..fdafe5c 100644
+index f335e50..7fb58c0 100644
 --- a/docs/env_switches.tsv
 +++ b/docs/env_switches.tsv
-@@ -161,6 +161,7 @@ DM_MAC_MENU_LANG	player	`=<lang>` selects the language code (`en`, `zh`, `ja`, `
+@@ -162,6 +162,7 @@ DM_MAC_MENU_LANG	player	`=<lang>` selects the language code (`en`, `zh`, `ja`, `
  DM_MAC_MENU_TEXT	switch	JSON object of localized `macMenu.*` strings (stripped of the `macMenu.` prefix) passed by the NX2Apple Mac launcher to the game process, with missing keys falling back to `mac_menu_l10n.json` and English
  DM_LOW_MEMORY	player	`=1` keeps less GPU memory in reserve, for a game the phone stops for its footprint, at some cost in smoothness and loading time (GameApp, paches/engine/0202): upload staging blocks of 8 MiB and batches of 16 MiB (32 and 128 by default), render-target heaps not recycled (the default of `DM_NVN_RT_RECYCLE` becomes `0`; an explicit value wins), shared render targets drawn over released after 1 s unused, looked for every 100 ms (`DM_NVN_RT_DEAD`: 3 s, every `DM_NVN_RT_DEAD_EVERY`; a `DM_NVN_RT_DEAD_EVERY` set wins), at most 2 command allocators for the main submissions (8), and scratch arenas over 8 MiB released after 120 idle submissions (over 32 MiB after 600); `0` or unset: all as before
  DM_MEASURE_LOCK	path	`=<file>`: `scripts/regress.py`'s default `--lock`, the measuring lock `scripts/bench.py --lock` shares: held only while a game runs, and the harness's shader builds pause while another process holds it

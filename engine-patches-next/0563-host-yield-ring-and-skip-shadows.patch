@@ -1,5 +1,6 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 7212ad9..d228a8f 100644
+index 82bd01c..cbca6aa 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -59,6 +59,7 @@
@@ -10,7 +11,7 @@ index 7212ad9..d228a8f 100644
  #include "nvn_warm_head.h"   // DM_PSO_PREPARE_PERCENT: the head of the prewarm lists built before the first frame (pure C, dm/gfx/tests/t_warm_head.c)
  #include "msl_image.h"
  #include "../msl_mount.h"
-@@ -26409,6 +26410,14 @@ static int mdx_next(const p_draw *dw, const p_draw_idx *di) {
+@@ -27661,6 +27662,14 @@ static int mdx_next(const p_draw *dw, const p_draw_idx *di) {
  #include "nvn_feedback.inc"
  
  static int g_skip_fs_n = -1;
@@ -25,9 +26,9 @@ index 7212ad9..d228a8f 100644
  static __attribute__((noinline, cold)) int skip_fs_draw_slow(__unsafe_unretained NvProg *pr);
  static inline int skip_fs_draw(__unsafe_unretained NvProg *pr) {   // DM_NVN_SKIP_FS (diagnostic), also for task / mesh draws
      if (__builtin_expect(g_skip_fs_n == 0 && g_ub_n == 0, 1)) return 0;
-@@ -28063,6 +28072,22 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
-     if (S.rast_discard && (!pr->sh[0] || !pr->sh[0]->discard_fn)) { PD("Z %llu draw skipped: rasterizer discard with no vertex storage or image writes vs=%s", g_stat_pass + !g_enc, pr->sh[0] ? pr->sh[0]->key : "-"); drop_note(DR_RASTDISC, NULL); return; }
+@@ -29432,6 +29441,22 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
      if (g_nubd && (g_enc || ubd_lazy()) && ubd_conflict(pr, dw, di)) { g_ubd_conflicts++; rp_end(); ubd_land(); }   // land the deferred inline updates before this draw (see ubd_conflict)
+     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_conflict_prog(pr, dw, di)) rt_mirror_drain();
      if (__builtin_expect(g_vsdump_on != 0, 0)) vertex_dump(pr->sh[0], dw, di);
 +    if (__builtin_expect(skip_shadow_draw_enabled(), 0) && R.rt.depth) {
 +        int has_color = 0;
@@ -120,7 +121,7 @@ index 5936e53..377670a 100644
      return 0;
  }
 diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
-index eabd1b9..d6bc8c1 100644
+index 20fcd00..32704d4 100644
 --- a/dm/host/hle_thread.c
 +++ b/dm/host/hle_thread.c
 @@ -85,7 +85,8 @@ typedef struct thr {

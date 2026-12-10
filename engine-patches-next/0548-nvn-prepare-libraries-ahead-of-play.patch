@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # engine-patches-next only (new, 2026-11-29): dm_prep_compile, a game's Metal libraries compiled BEFORE it is played, for the system's compile cache (the app's "Préparer les shaders"). Applies after 0550.
 #
 # Origin:  written in this repository (docs/SHADERS-PREPARE.md: the app's preparation compiles with the host's own options, which an earlier
@@ -32,10 +33,10 @@
 # Apply with: patch -p1, to the tree after engine-patches-next/0550, in the order of the numbers of this folder (scripts/build-host.sh does).
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 63bb3ae..feb0cb7 100644
+index 3f0509a..8bc0ae7 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -34893,3 +34893,70 @@ static int msf_cut(void) {
+@@ -36447,3 +36447,70 @@ static int msf_cut(void) {
      return msf_prove(&x, end, ndraw) != 0;
  }
  #pragma clang attribute pop
@@ -107,10 +108,10 @@ index 63bb3ae..feb0cb7 100644
 +    }
 +}
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 0c4084b..fc125dc 100644
+index 87eb37b..043f7cb 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1445,3 +1445,10 @@ t_stall_watch: t_stall_watch.c ../nvn/hle_nvn.c ../nvn/nvn_stall_watch.h ../../h
+@@ -1569,3 +1569,10 @@ t_stall_watch: t_stall_watch.c ../nvn/hle_nvn.c ../nvn/nvn_stall_watch.h ../../h
  	clang $(CFLAGS) -DDM_TEST_NVN_SDK -fobjc-arc -o $@ t_stall_watch.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
  t_submit_compile: t_submit_compile.m $(MTL_T_DEP)
  	clang $(CFLAGS) -fobjc-arc -o $@ t_submit_compile.m $(MTL_T_SRC) $(FW)

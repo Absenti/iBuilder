@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): hle_svc.c: upstream's BSS fstatfs path with our mincore skip
 # nvn/host: skip mincore() scan when ample disk is free, encode MetalFX upscaler before compiling replaced compute PSO, reserve DVA slots for compute/mesh, add DM_NVN_LOD_BIAS and DM_NVN_TEX_MIP_SKIP=3
 
 diff --git a/dm/gfx/nvn/nvn_aniso.h b/dm/gfx/nvn/nvn_aniso.h
@@ -69,10 +70,10 @@ index c636fba..dd3dd44 100644
          return s;
      }
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index f154de8..7212ad9 100644
+index 68aef8d..82bd01c 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -215,7 +215,7 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+@@ -218,7 +218,7 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
  //    DVA_FAIL_SESSIONS such runs in a row the next start begins with an empty archive;
  //  * L1: DM_PSO_ARCHIVE_MB and DM_PSO_ARCHIVE_SECS (1..86400) are bounded, so no shift or multiplication overflows.
  enum { DVA_LOOKUP_WAIT_US = 30000, DVA_ADD_GAP_US = 1000, DVA_BG_FIRST_ADD_MS = 500, DVA_FAIL_SESSIONS = 2, DVA_MB_DEFAULT = 24, DVA_COUNT_DEFAULT = 400, DVA_GUARD_MB_DEFAULT = 150 };
@@ -81,7 +82,7 @@ index f154de8..7212ad9 100644
  static _Atomic uint64_t g_dva_count, g_dva_since_write;   // pipelines in the archive (the file's, from its .hdr, + those added in this run); added since the last good write
  static _Atomic int g_dva_writing;   // dva_write holds or wants g_dva_rw: a lookup misses at once
  static _Atomic int g_dva_ending, g_dva_saving;
-@@ -312,6 +312,7 @@ static int dva_on(void) {
+@@ -315,6 +315,7 @@ static int dva_on(void) {
                  g_dva_secs = dva_env_u("DM_PSO_ARCHIVE_SECS", 60, 1, 86400);
                  g_dva_count_cap = dva_env_u("DM_PSO_ARCHIVE_COUNT", DVA_COUNT_DEFAULT, 1, 100000);
                  g_dva_guard = dva_env_u("DM_PSO_ARCHIVE_GUARD_MB", DVA_GUARD_MB_DEFAULT, 0, 65536) << 20;
@@ -89,7 +90,7 @@ index f154de8..7212ad9 100644
                  NSMutableString *gpu = [NSMutableString string];
                  NSString *an = nil; if (@available(iOS 14.0, macOS 11.0, *)) an = g_dev.architecture.name;
                  NSString *w = an ?: g_dev.name; for (NSUInteger i = 0; i < w.length && gpu.length < 24; i++) { unichar c = [w characterAtIndex:i]; if (isalnum(c)) [gpu appendFormat:@"%C", c]; }
-@@ -456,12 +457,17 @@ static void dva_cap_reached(void) {   // g_dva_lk held: nothing more is added, t
+@@ -459,12 +460,17 @@ static void dva_cap_reached(void) {   // g_dva_lk held: nothing more is added, t
           (unsigned long long)atomic_load(&g_dva_count), (unsigned long long)g_dva_count_cap, atomic_load(&g_dva_size) / 1048576.0, g_dva_cap / 1048576.0);
  }
  static int dva_add(NSArray *it) {   // one descriptor into the archive, under the write lock; 1 when added
@@ -111,7 +112,7 @@ index f154de8..7212ad9 100644
      @autoreleasepool {
          if (kind == 0) ok = [g_dva_ar addRenderPipelineFunctionsWithDescriptor:it[1] error:&err];
          else if (kind == 1) ok = [g_dva_ar addComputePipelineFunctionsWithDescriptor:it[1] error:&err];
-@@ -548,9 +554,30 @@ static void dva_offer(int kind, id d) {
+@@ -551,9 +557,30 @@ static void dva_offer(int kind, id d) {
      if (!dva_storable(kind, d)) return;
      os_unfair_lock_lock(&g_dva_lk);
      if (g_dva_capped) { os_unfair_lock_unlock(&g_dva_lk); return; }
@@ -145,7 +146,7 @@ index f154de8..7212ad9 100644
      os_unfair_lock_unlock(&g_dva_lk);
  }
  // mtl_arch_save's part (going to the background, the graceful exit, atexit). Going to the background (wait_ms <= 0, nothing waits for it): inside a background task, what is already
-@@ -13764,7 +13791,14 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
+@@ -14345,7 +14372,14 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
      d.sAddressMode = wrapm(p.ws); d.tAddressMode = wrapm(p.wt); d.rAddressMode = wrapm(p.wr);
      float lod_min, lod_max; samp_lod_clamp(p.lod_min, p.lod_max, &lod_min, &lod_max);
      d.lodMinClamp = lod_min; d.lodMaxClamp = lod_max;
@@ -161,7 +162,7 @@ index f154de8..7212ad9 100644
      if (g_aniso_floor < 0) {
          g_aniso_floor = nvn_aniso_env(getenv("DM_NVN_ANISO"));
          if (g_aniso_floor) MLOG("DM_NVN_ANISO: surface samplers filter with anisotropy %d or more", g_aniso_floor);
-@@ -28680,8 +28714,8 @@ static void dispatch_(const p_dispatch *dp) {
+@@ -30054,8 +30088,8 @@ static void dispatch_(const p_dispatch *dp) {
      image_prepare(pr, 0x20);
      // NDVE needs the prepared bindings and sees the whole sequence even when a translated pipeline is unavailable.
      if (ndve >= 0 && ndve_engine_dispatch(cs, ndve)) return;
@@ -172,10 +173,10 @@ index f154de8..7212ad9 100644
      // in the frame: the replay waits for the GPU (as an indirect-count multi-draw does, mdi_wait) and reads it. Mario Kart World's spilled dispatches are all direct, of 1 to 3 workgroups
      uint64_t tg_groups = 0;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 1323a37..86c889d 100644
+index 9d5a0d7..7d7ac8a 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1490,3 +1490,10 @@ t_pso_seed_gz: t_pso_seed_gz.m $(MTL_T_DEP)
+@@ -1614,3 +1614,10 @@ t_pso_seed_gz: t_pso_seed_gz.m $(MTL_T_DEP)
  .PHONY: check_t_pso_seed_gz
  check_t_pso_seed_gz: t_pso_seed_gz
  	MTL_DEBUG_LAYER=1 ./t_pso_seed_gz
@@ -237,29 +238,38 @@ index 0000000..5936e53
 +    return 0;
 +}
 diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
-index 309a8f1..41afab3 100644
+index 4bfeae3..39c2f11 100644
 --- a/dm/host/hle_svc.c
 +++ b/dm/host/hle_svc.c
-@@ -170,13 +170,18 @@ static void *guest_file_thread(void *arg) {
+@@ -215,12 +215,6 @@ static void *guest_file_thread(void *arg) {
      for (unsigned sec = 1; !bg_sleep(1); sec++) {
          struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st; struct timespec t0, t1;
-         if (sec % 10 == 0) guest_file_sweep();
+         if (g_gf_n && sec % 10 == 0) guest_file_sweep();
 -        if (sec % 10 == 1) {   // every 10 s, from the first second (a burst of new dirty pages between two counts is what the margin's other half is for)
 -            clock_gettime(CLOCK_MONOTONIC, &t0);
--            dirty = vec ? guest_file_dirty(vec, pg) : -1;
+-            dirty = (!g_gf_n || vec) ? guest_file_dirty(vec, pg) : -1;
 -            clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-+        int fs_ok = !fstatfs(g_gf_tab[0], &fs); double avail = fs_ok ? (double)fs.f_bavail * fs.f_bsize : -1;
-+        if (sec % 10 == 1) {   // every 10 s, from the first second; skip the multi-GB mincore() scan when free disk exceeds min_free + g_reserve
+-        }
+-        double need = dirty > 0 ? dirty : 0, held = 0;
+         int fs_ok = 0;
+         if (g_gf_n) fs_ok = !fstatfs(g_gf_tab[0], &fs);
+         else {
+@@ -229,7 +223,18 @@ static void *guest_file_thread(void *arg) {
+             if (nb > 0 && g_gf_bss[0].nfds > 0) fs_ok = !fstatfs(g_gf_bss[0].fds[0], &fs);
+             pthread_mutex_unlock(&g_gf_bss_mu);
+         }
+-        double avail = fs_ok ? (double)fs.f_bavail * fs.f_bsize : -1, room = avail - need;
++        double avail = fs_ok ? (double)fs.f_bavail * fs.f_bsize : -1;
++        if (sec % 10 == 1) {   // every 10 s, from the first second; skip the multi-GB mincore() scan when free disk exceeds min_free + g_reserve (engine-patches/0560)
 +            if (scan || !fs_ok || (g_gf_min_free && avail < (double)g_gf_min_free + (double)g_reserve)) {
 +                clock_gettime(CLOCK_MONOTONIC, &t0);
-+                dirty = vec ? guest_file_dirty(vec, pg) : -1;
++                dirty = (!g_gf_n || vec) ? guest_file_dirty(vec, pg) : -1;
 +                clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
 +            } else {
 +                dirty = 0; count_ms = 0;
 +            }
-         }
-         double need = dirty > 0 ? dirty : 0, held = 0;
--        int fs_ok = !fstatfs(g_gf_tab[0], &fs); double avail = fs_ok ? (double)fs.f_bavail * fs.f_bsize : -1, room = avail - need;
++        }
++        double need = dirty > 0 ? dirty : 0, held = 0;
 +        double room = avail - need;
          if (fs_ok && g_gf_min_free && room < (double)g_gf_min_free) {
              if (imp < 0 || sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }

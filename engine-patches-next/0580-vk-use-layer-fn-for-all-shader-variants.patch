@@ -1,22 +1,26 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): hle_vk.m: layer_fn unless the module is runtime-compiled (upstream 1b7ed330: m->rt, shader_lib, rt_dual_function)
 # engine-patches-next only: gfx/vk: route multi-entry, geom_vp, and dual-source shader lookups through layer_fn (G-1.30c).
 #
 # WHY: On iOS with on-device MSL compilation (g_lib == nil), three direct [g_lib newFunctionWithName:] calls returned nil instead of compiling from vk/msl/<name>.metal via layer_fn.
 # WHAT IT CHANGES: dm/gfx/vk/hle_vk.m: call layer_fn in shader_function, geom_vp vertex lookup, and dual-source multi-entry fragment lookup. Chain identity unchanged.
 #
 diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
-index 1f32073..1cc096d 100644
+index 0db59fd..d4d0857 100644
 --- a/dm/gfx/vk/hle_vk.m
 +++ b/dm/gfx/vk/hle_vk.m
-@@ -462,7 +462,7 @@ static uint32_t max_viewports(void) {
-     return s && s->entry[0] ? s->metal : m->key;
+@@ -625,7 +625,10 @@ static __attribute__((unused)) void vk_rt_teardown(void) {
+     return g_lib;
  }
  static id<MTLFunction> shader_function(VkShaderModule m, const shinfo *s) {
--    if (s && s->entry[0]) return [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s", s->metal]];
-+    if (s && s->entry[0]) return layer_fn([NSString stringWithFormat:@"vk_%s", s->metal]);
+-    if (s && s->entry[0]) return [shader_lib(m, s) newFunctionWithName:[NSString stringWithFormat:@"vk_%s", s->metal]];
++    if (s && s->entry[0]) {   // engine-patches/0580: the game's library through layer_fn (metallib or Metal source); a runtime-compiled module's own library (upstream 1b7ed330)
++        NSString *name = [NSString stringWithFormat:@"vk_%s", s->metal];
++        return m->rt ? [shader_lib(m, s) newFunctionWithName:name] : layer_fn(name);
++    }
      return m->fn;
  }
  struct VkPipelineCache_T { int unused; };
-@@ -1604,7 +1604,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
+@@ -1784,7 +1787,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                  id<MTLFunction> fn = shader_function(m, si);
                  if (geom_vp) {
                      fn = fn && topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && max_viewports() > 1
@@ -24,13 +28,13 @@ index 1f32073..1cc096d 100644
 +                        ? layer_fn([NSString stringWithFormat:@"vk_%s_vp%d", shader_metal_key(m, si), geom_vp - 1]) : nil;
                      if (!fn) LOG("[vk] [RED] geometry viewport lowering unavailable for vertex shader %s at location %d (topology %d)", m->key, geom_vp - 1, topology);
                  }
-                 pd.vertexFunction = spec_fn(fn, st->pSpecializationInfo); p->vs = si;
-@@ -1613,7 +1613,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
-                 const shinfo *si = shader_entry(m, st);
-                 id<MTLFunction> fn = shader_function(m, si), variant = nil;
-                 if (dual && si && si->entry[0])
+                 pd.vertexFunction = spec_fn(shader_lib(m, si), fn, st->pSpecializationInfo); p->vs = si;
+@@ -1798,7 +1801,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
+                     variant = rt_dual_function(m->rt, si, &dlib);
+                     if (variant && dlib) flib = dlib;
+                 } else if (dual && si && si->entry[0])
 -                    variant = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_d", si->metal]];
-+                    variant = layer_fn([NSString stringWithFormat:@"vk_%s_d", si->metal]);
++                    variant = layer_fn([NSString stringWithFormat:@"vk_%s_d", si->metal]);   // engine-patches/0580
                  else if (dual && fn) {   // pipelines may be built on several threads
                      static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&mu);
                      if (!m->tried_d) { m->tried_d = 1; m->fn_d = layer_fn([NSString stringWithFormat:@"vk_%s_d", m->key]); }

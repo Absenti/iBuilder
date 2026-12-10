@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # engine-patches-next only: 5-tap RCAS present sharpening in present.metal (DM_PRESENT_SHARP=0..1, compatible with MetalFX); test t_present_rcas.
 
 diff --git a/dm/gfx/msl/present.metal b/dm/gfx/msl/present.metal
@@ -48,10 +49,10 @@ index 2adef02..27e7ff2 100644
      float2 lo = min(c.edge.xy, c.edge.zw) * size, hi = max(c.edge.xy, c.edge.zw) * size;   // first and last texel centres of the crop, texel units
      float3 px, wx, py, wy;
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index c5254cf..04c72c0 100644
+index 53ee0b8..73b9df1 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -32202,8 +32202,40 @@ static double hdr_itm_lhdr(void) {
+@@ -33686,8 +33686,40 @@ static double hdr_itm_lhdr(void) {
      if (!(h > 0)) { pthread_mutex_lock(&g_hdr_mu); h = hdr_headroom_locked(now_ns()); pthread_mutex_unlock(&g_hdr_mu); }
      return fmin(HDR_ITM_MAX, fmax(h, 1.0) * MTL_HDR_PAPER_WHITE);
  }
@@ -93,7 +94,7 @@ index c5254cf..04c72c0 100644
  static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, const NSUInteger r[4], int flipped, int route) {
      NSUInteger tw = tex.width, th = tex.height, cx = r[0], cy = r[1], cw = r[2], ch = r[3];
      memset(u, 0, sizeof(float) * PRESENT_UNIFORMS);
-@@ -32220,6 +32252,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
+@@ -33704,6 +33736,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
          u[8] = (float)l; u[9] = (float)p; u[10] = (float)log2(p); u[11] = (float)(1 / (p - 1));
      }
      u[12] = MTL_HDR_PAPER_WHITE;
@@ -101,7 +102,7 @@ index c5254cf..04c72c0 100644
  }
  // The layer the present wants (front_layer_hdr): HDR with DM_HDR=1 or 2 on a screen with EDR headroom, one layer for both HDR routes
  static int hdr_layer_want(void) { return !hdr_mode() || !hdr_capable() ? HDR_LAYER_SDR : HDR_LAYER_HDR; }
-@@ -32778,11 +32811,11 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
+@@ -34273,11 +34306,11 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
      // The picture fills dst unflipped: MetalFX may write dst itself, as the pass would only copy its output 1:1 (fx_encode). Not on another route: MetalFX scales the window's
      // own (perceptual) values, which the route's pass then decodes, from a scaler output of half floats (an 8-bit one would band the PQ values)
      MTLPixelFormat fx_pf = route == ROUTE_COPY ? dst.pixelFormat : MTLPixelFormatRGBA16Float;
@@ -116,10 +117,10 @@ index c5254cf..04c72c0 100644
      if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
      MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 23499b5..fae6643 100644
+index b5b5fa1..616766c 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -570,6 +570,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -613,6 +613,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      dm_frame_wg_teardown();
      g_pso_skip_safe_m = -1; atomic_store(&g_nw_unsafe_waits, 0);
      atomic_store_explicit(&g_nw_budget_milli, -1, memory_order_release);
@@ -128,10 +129,10 @@ index 23499b5..fae6643 100644
      atomic_store(&g_fstep_fine, 0);
      g_link_applied = 0; g_link_vrr_was = 0; g_link_gvrr_was = 0; g_link_hz_was = 0; g_link_waited = 0;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 1bdc3fb..2e34754 100644
+index b97f39f..65a7097 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -115,6 +115,12 @@ t_pso_skip_safe: t_pso_skip_safe.m $(MTL_T_DEP)
+@@ -208,6 +208,12 @@ t_pso_skip_safe: t_pso_skip_safe.m $(MTL_T_DEP)
  .PHONY: check_t_pso_skip_safe
  check_t_pso_skip_safe: t_pso_skip_safe
  	MTL_DEBUG_LAYER=1 ./t_pso_skip_safe && DM_PSO_SKIP_SAFE=0 MTL_DEBUG_LAYER=1 ./t_pso_skip_safe off
@@ -141,9 +142,9 @@ index 1bdc3fb..2e34754 100644
 +.PHONY: check_t_present_rcas
 +check_t_present_rcas: t_present_rcas
 +	MTL_DEBUG_LAYER=1 ./t_present_rcas
- t_gfx_suspend: t_gfx_suspend.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
- 	clang $(CFLAGS) -fobjc-arc -o $@ t_gfx_suspend.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
- t_mtl_init: t_mtl_init.m $(MTL_T_DEP)
+ .PHONY: check_t_mtl_init
+ check_t_mtl_init: t_mtl_init
+ 	./t_mtl_init
 diff --git a/dm/gfx/tests/t_present_rcas.m b/dm/gfx/tests/t_present_rcas.m
 new file mode 100644
 index 0000000..d52518f

@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # engine-patches-next only: gfx/nvn: review fixes of 0590: a block-compressed cube / array / 3D target drawn through its shadow, and the multisample-array and 1D-array types, are once targets too.
 #
 # WHY (iBuilderNX, review of 0590 by Gemini, validated by the lead): 0590 (Mario Kart 8 Deluxe: black race in the app's "Auto" = DM_PSO_NOWAIT) refuses to skip a draw while its pipeline compiles when
@@ -15,10 +16,10 @@
 # also runs host/0014's prog_pend_skip cases (that code is not in this tree; see host/0014). Chain identity unchanged. Not verified on the iPhone.
 #
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 3336d2e..3999fa9 100644
+index 1406aa5..092e76d 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -9999,7 +9999,14 @@ static int tex_once_target(id<MTLTexture> t) {
+@@ -10280,7 +10280,14 @@ static int tex_once_target(id<MTLTexture> t) {
      if (!t) return 0;
      id<MTLTexture> root = t; while (root.parentTexture) root = root.parentTexture;
      MTLTextureType tt = root.textureType;
@@ -34,7 +35,7 @@ index 3336d2e..3999fa9 100644
  }
  static struct { uint32_t cfmt[8], dfmt, sfmt, samples; int hd, hs; NSUInteger tw, th; uint64_t serial; int layered; uint8_t bare, has_color, once_target;
      const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
-@@ -10559,6 +10566,14 @@ static int bcrt_view(id<MTLTexture> base, const view_t *v, MTLPixelFormat *pf_ou
+@@ -11013,6 +11020,14 @@ static int bcrt_view(id<MTLTexture> base, const view_t *v, MTLPixelFormat *pf_ou
  static bcrt_t g_bcrt[8];
  static __strong id<MTLTexture> g_bcrt_sh[8]; static __strong id<MTLBuffer> g_bcrt_buf[8];
  static int bcrt_is(id<MTLTexture> t) { for (int i = 0; i < g_nbcrt; i++) if (t && g_bcrt[i].shadow == t) return 1; return 0; }
@@ -49,7 +50,7 @@ index 3336d2e..3999fa9 100644
  static void bcrt_flush(void) {
      int n = g_nbcrt; g_nbcrt = 0;
      for (int i = 0; i < n; i++) { bcrt_t e = g_bcrt[i]; g_bcrt[i] = (bcrt_t){0};
-@@ -11034,7 +11049,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -11493,7 +11508,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
          g_pass.bare = (uint8_t)bare;
          for (int i = 0; i < R.rt.n && i < 8; i++) { id<MTLTexture> t = R.rt.color[i] ? pd.colorAttachments[i].texture : nil;
              if (t) { g_pass.cfmt[i] = (uint32_t)t.pixelFormat; g_pass.samples = (uint32_t)t.sampleCount; g_pass.has_color = 1;
@@ -59,10 +60,10 @@ index 3336d2e..3999fa9 100644
          g_pass.hd = dt != nil; g_pass.hs = stt != nil;
          g_pass.dfmt = dt ? (uint32_t)dt.pixelFormat : 0; g_pass.sfmt = stt ? (uint32_t)stt.pixelFormat : 0;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 86c889d..27d0d72 100644
+index 067f1c8..eb919f5 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -110,8 +110,10 @@ t_oom_relief: t_oom_relief.m $(MTL_T_DEP)
+@@ -203,8 +203,10 @@ t_oom_relief: t_oom_relief.m $(MTL_T_DEP)
  check_t_oom_relief: t_oom_relief
  	MTL_DEBUG_LAYER=1 ./t_oom_relief && MTL_DEBUG_LAYER=1 ./t_oom_relief off && MTL_DEBUG_LAYER=1 ./t_oom_relief trickle
  # engine-patches-next/0554: DM_PSO_SKIP_SAFE guard and lock-free GPU watchdog (DM_GPU_WD_MS)

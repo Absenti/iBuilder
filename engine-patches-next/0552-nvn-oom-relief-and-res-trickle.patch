@@ -1,10 +1,11 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): nvn_mtl.m: trickle residency keeps upstream's g_res_alloc_bytes
 # engine-patches-next only: OOM allocation trim+retry (DM_MEMORY_OOM_TRIM), malloc_zone_pressure_relief on critical memory pressure (DM_MEMORY_RELIEF), and chunked residency commits (DM_NVN_RES_TRICKLE_MB); test t_oom_relief.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 3dda175..d85764b 100644
+index 4eaa244..345a534 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -1200,6 +1200,7 @@ static inline void fam_mark_valid(id<MTLTexture> t) {
+@@ -1202,6 +1202,7 @@ static inline void fam_mark_valid(id<MTLTexture> t) {
      uint64_t wh = 0; NvImageHeap *o = fam_owner(t, &wh);
      if (o) fam_set_valid(o, wh);
  }
@@ -12,7 +13,7 @@ index 3dda175..d85764b 100644
  // A waiting heap can cover a nearby dynamic-resolution size. For new heaps, cap the extra space so a single large target does not keep tens of MB resident for reuse (RH_SLACK in nvn_rt_recycle.h).
  static id<MTLHeap> rh_heap(uint64_t size, MTLStorageMode sm, MTLCPUCacheMode cm, MTLHazardTrackingMode hm, int *reused) {
      *reused = 0;
-@@ -1225,6 +1226,7 @@ static inline void fam_mark_valid(id<MTLTexture> t) {
+@@ -1227,6 +1228,7 @@ static inline void fam_mark_valid(id<MTLTexture> t) {
      MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.type = MTLHeapTypePlacement; hd.size = on ? rh_alloc_size(size, p.exact_alloc) : size;
      hd.storageMode = sm; hd.cpuCacheMode = cm; hd.hazardTrackingMode = hm;
      id<MTLHeap> h = [g_dev newHeapWithDescriptor:hd];
@@ -20,7 +21,7 @@ index 3dda175..d85764b 100644
      if (h && on) atomic_fetch_add(&g_rh_made, 1);
      return h;
  }
-@@ -1312,6 +1314,53 @@ static sys_mem_t sys_mem(void) {
+@@ -1315,6 +1317,53 @@ static sys_mem_t sys_mem(void) {
  static _Atomic int g_mp_want;   // the level a trim was asked at (1 warn, 2 critical), taken by mem_trim
  static _Atomic int g_mp_cur;    // current OS memory pressure level (0 normal, 1 warn, 2 critical), for sustained pkg_sweep
  static _Atomic uint64_t g_mp_n[3], g_mp_trims, g_mp_freed;   // events by level (0 back to normal), trims made, bytes they gave back
@@ -74,18 +75,20 @@ index 3dda175..d85764b 100644
  static _Atomic uint64_t g_sweep_n, g_sweep_bytes;   // idle uploaded textures freed without memory pressure (pkg_sweep)
  static uint32_t g_sweep_last;   // g_tu_now of the last pkg_evict_idle scan (mem_trim or pkg_sweep)
  static int g_mp_act_lv = -1;
-@@ -1448,10 +1497,32 @@ static void res_commit_retiring(NSArray<id<MTLAllocation>> *staging) { @autorele
+@@ -1451,11 +1500,34 @@ static void res_commit_retiring(NSArray<id<MTLAllocation>> *staging) { @autorele
      uint64_t dt = 0;
      if (n) {
          uint64_t t0 = commit_now();
 -        for (size_t i = 0; i < n; i++) { if (q[i].add) [g_res addAllocation:(__bridge id<MTLAllocation>)q[i].o]; else [g_res removeAllocation:(__bridge id<MTLAllocation>)q[i].o]; }
 -        [g_res commit];
+-        atomic_store_explicit(&g_res_alloc_bytes, (uint64_t)g_res.allocatedSize, memory_order_relaxed);
 -        dt = commit_now() - t0;
 -        pthread_mutex_lock(&g_res_mu); g_rs_commits++; g_rs_commit_ns += dt; pthread_mutex_unlock(&g_res_mu);
 +        uint64_t trickle = res_trickle_limit();
 +        if (!trickle) {
 +            for (size_t i = 0; i < n; i++) { if (q[i].add) [g_res addAllocation:(__bridge id<MTLAllocation>)q[i].o]; else [g_res removeAllocation:(__bridge id<MTLAllocation>)q[i].o]; }
 +            [g_res commit];
++            atomic_store_explicit(&g_res_alloc_bytes, (uint64_t)g_res.allocatedSize, memory_order_relaxed);
 +            dt = commit_now() - t0;
 +            pthread_mutex_lock(&g_res_mu); g_rs_commits++; g_rs_commit_ns += dt; pthread_mutex_unlock(&g_res_mu);
 +        } else {
@@ -105,13 +108,14 @@ index 3dda175..d85764b 100644
 +                }
 +            }
 +            if (dirty) { [g_res commit]; commits++; }
++            atomic_store_explicit(&g_res_alloc_bytes, (uint64_t)g_res.allocatedSize, memory_order_relaxed);
 +            dt = commit_now() - t0;
 +            pthread_mutex_lock(&g_res_mu); g_rs_commits += commits; g_rs_commit_ns += dt; pthread_mutex_unlock(&g_res_mu);
 +        }
      }
      file_unwire(fw, nfw);   // after the commit that made those buffers resident; under g_res_commit_mu, so a later commit cannot run before them
      uint64_t slow = n && dt >= g_slow_commit_ns ? slow_commit_log_number(&g_slow_res_commits) : 0;
-@@ -3147,7 +3218,9 @@ void mtl_sub_begin(void) {
+@@ -3156,7 +3228,9 @@ void mtl_sub_begin(void) {
      if (alloc_share) alloc_i = g_alloc_cur;
      for (int i = 0; alloc_i < 0 && i < g_alloc_n; i++) if (g_alloc_fence[i] <= done) { alloc_i = i; break; }
      if (alloc_i < 0 && g_alloc_n < alloc_cap()) { NSError *ae = nil; MTL4CommandAllocatorDescriptor *ad = [MTL4CommandAllocatorDescriptor new];
@@ -122,7 +126,7 @@ index 3dda175..d85764b 100644
          alloc_i = g_alloc_n++; g_alloc_grown++; }
      if (alloc_i < 0) { alloc_i = 0; for (int i = 1; i < g_alloc_n; i++) if (g_alloc_fence[i] < g_alloc_fence[alloc_i]) alloc_i = i; g_alloc_waits++; mtl_wait_at(g_alloc_fence[alloc_i], UINT64_MAX, WS_ALLOC); }
      if (allocprof_level() == 2) {   // the GPU is done with this allocator (picked free, or waited for): what it holds is the last submission encoded with it
-@@ -6488,7 +6561,7 @@ static void up_diag(void) { @autoreleasepool {
+@@ -6627,7 +6701,7 @@ static void up_diag(void) { @autoreleasepool {
          size_t demand = up_reuse() ? MAX(need, g_up_slot_want[g_up_cur_slot]) : need;
          size_t want = up_slot_block_size(demand);
          if (*sb && (*sb).length < want) { defer_obj_release(*sb); *sb = nil; up_slot_held_sync(); }   // the slot's previous batch has finished (up_begin waited for it)
@@ -131,7 +135,7 @@ index 3dda175..d85764b 100644
          g_up_block = *sb; g_up_block_size = (*sb).length; g_up_block_off = 0;
          g_up_staging_bytes += (*sb).length;
      }
-@@ -6500,12 +6573,13 @@ static void up_diag(void) { @autoreleasepool {
+@@ -6639,12 +6713,13 @@ static void up_diag(void) { @autoreleasepool {
              if (!up_retained(g_up_block, g_up_cur_slot)) { if (!g_up_keep) g_up_keep = [NSMutableArray array]; [g_up_keep addObject:g_up_block]; } }
          if (up_reuse() && need <= UP_BLOCK_SIZE && !g_up_over_used) {
              __strong id<MTLBuffer> *sb = &g_up_slot_over[g_up_cur_slot];
@@ -147,7 +151,7 @@ index 3dda175..d85764b 100644
          }
          if (!g_up_block) MDIE("failed to create the swizzled-upload staging block %#zx", g_up_block_size);
          g_up_staging_bytes += g_up_block_size;
-@@ -6547,6 +6621,8 @@ static void mem_trim(void) {
+@@ -6688,6 +6763,8 @@ static void mem_trim(void) {
      defer_drain();
      pthread_mutex_lock(&g_deferred_mu); unsigned long d1 = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
      res_commit();
@@ -155,9 +159,9 @@ index 3dda175..d85764b 100644
 +    if (rel_m >= 2 || (rel_m == 1 && lv >= 2)) { malloc_zone_pressure_relief(NULL, 0); atomic_fetch_add(&g_mp_relief_n, 1); }
      atomic_fetch_add(&g_mp_trims, 1); atomic_fetch_add(&g_mp_freed, rb + sb + eb + gb + ub);
      sys_mem_t m = sys_mem();
-     MLOG("[mem] memory pressure trim (%s): recycled render-target heaps %u, %llu MB; packaged textures' spares %u, %llu MB; uploaded textures idle 30 s %u, %llu MB (of %u packages: used lately %u, sparse / placed / a view %u, GPU-written %u, held %u); geometry scratch %u, %llu MB; upload staging blocks %u, %llu MB (freed when their submission completes); deferred releases drained %lu, still waiting for the GPU %lu; %.1f ms; system free %llu MB, wired %llu MB, residency set %llu MB",
-@@ -6554,6 +6630,43 @@ static void mem_trim(void) {
-          (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)(g_res ? g_res.allocatedSize >> 20 : 0));
+     MLOG("[mem] memory pressure trim (%s): recycled render-target heaps %u, %llu MB; packaged textures' spares %u, %llu MB; uploaded textures idle %u s %u, %llu MB (of %u packages: used lately %u, sparse / placed / a view %u, GPU-written %u, held %u); geometry scratch %u, %llu MB; upload staging blocks %u, %llu MB (freed when their submission completes); deferred releases drained %lu, still waiting for the GPU %lu; %.1f ms; system free %llu MB, wired %llu MB, residency set %llu MB",
+@@ -6695,6 +6772,43 @@ static void mem_trim(void) {
+          (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20));
  }
  
 +static __thread int t_oom_trim_scoped;
@@ -200,7 +204,7 @@ index 3dda175..d85764b 100644
  // Deswizzle parameter blocks and sparse page tables: cut sequentially from a 64 KB (or larger) shared-storage block; a full block is replaced by a new one, and the old block is released lazily by fence
  static id<MTLBuffer> g_up_pblock; static size_t g_up_pblock_off;
  static id<MTLBuffer> up_shared_alloc(size_t n, size_t *off) {
-@@ -6562,6 +6675,7 @@ static void mem_trim(void) {
+@@ -6703,6 +6817,7 @@ static void mem_trim(void) {
          if (g_up_pblock) defer_obj_release(g_up_pblock);
          size_t len = MAX(need, (size_t)(64 << 10));
          g_up_pblock = [g_dev newBufferWithLength:len options:MTLResourceStorageModeShared];
@@ -208,7 +212,7 @@ index 3dda175..d85764b 100644
          if (!g_up_pblock) MDIE("failed to create the deswizzle parameter block");
          res_add(g_up_pblock); g_up_pblock_off = 0;
      }
-@@ -9494,7 +9608,12 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
+@@ -9777,7 +9892,12 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
          mt = pair_texture(t, d);   // (neither filled: their storage is shared)
          if (!mt) mt = image_texture(t, d);
          if (mt) tex_meta_set(mt, t, TEX_META_GPU_ONLY, 0);
@@ -222,7 +226,7 @@ index 3dda175..d85764b 100644
              if (mt) { res_add(mt); int filled = 0; if (!bcp_up_fill(t, mt)) { filled = tex_init_fill(t, mt); if (!filled) { uint32_t apf; tex_zero_fill(mt, bc_astc(t, &apf)); } }
                  tex_meta_set(mt, t, filled ? TEX_META_INIT_FILL : TEX_META_GPU_ONLY, 0); } }   // a side of a compressed-alias pair takes the other side's bytes (bcp_up_fill)
          if (!mt) { RED_ONCE(2, "failed to create MTLTexture %ux%u format %#x target %d", t->d.width, t->d.height, t->d.format, t->d.target); return NULL; }
-@@ -11217,7 +11336,18 @@ @implementation WarmItem @end
+@@ -11677,7 +11797,18 @@ @implementation WarmItem @end
      if (!g_c1_banks) g_c1_banks = [NSMutableArray array];
      if (!g_c1_banks.count || g_c1_bank_off + room > C1_BANK_SIZE) {
          id<MTLBuffer> b = [g_dev newBufferWithLength:C1_BANK_SIZE options:MTLResourceStorageModeShared];
@@ -242,7 +246,7 @@ index 3dda175..d85764b 100644
          res_add(b);
          memset(b.contents, 0, C1_BANK_SIZE);
          [g_c1_banks addObject:b];
-@@ -32140,6 +32270,7 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
+@@ -33623,6 +33754,7 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO];
      td.storageMode = MTLStorageModePrivate; td.usage = usage;
      id<MTLTexture> t = [g_dev newTextureWithDescriptor:td];
@@ -250,7 +254,7 @@ index 3dda175..d85764b 100644
      if (!t) { MLOG("[RED] present upscaling: cannot create the %s (%lux%lu format %lu)", label.UTF8String, (unsigned long)w, (unsigned long)h, (unsigned long)pf); return nil; }
      t.label = label; res_add(t); res_commit();
      return *slot = t;
-@@ -32648,7 +32779,9 @@ static void present_shot(id<MTLTexture> src, const char *path, const int crop[4]
+@@ -34142,7 +34274,9 @@ static void present_shot(id<MTLTexture> src, const char *path, const int crop[4]
          g_pring[k].tex = g_pring[k].view = nil;
          MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width height:src.height mipmapped:NO];
          d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead | (need_view ? MTLTextureUsagePixelFormatView : 0);
@@ -262,10 +266,10 @@ index 3dda175..d85764b 100644
          MLOG("present: copy ring slot %d %lux%lu format %lu", k, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat);
      }
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index a36b0ae..47f0e8d 100644
+index 6ba5839..bbfe4cc 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -543,6 +543,9 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -586,6 +586,9 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      atomic_store(&g_mp_cur, 0);
      for (int i = 0; i < 3; i++) atomic_store(&g_mp_n[i], 0);
      atomic_store(&g_mp_trims, 0); atomic_store(&g_mp_freed, 0);
@@ -276,22 +280,22 @@ index a36b0ae..47f0e8d 100644
      ks_reset();
      g_ks_seq_cur = 0; g_ks_frame = 0; g_ks_pass = 0;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 4b7a344..8b4049c 100644
+index 18d158d..e248837 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -103,6 +103,12 @@ t_mtl_teardown: t_mtl_teardown.m $(MTL_T_DEP)
- .PHONY: check_t_mtl_teardown
- check_t_mtl_teardown: t_mtl_teardown
- 	./t_mtl_teardown
+@@ -196,6 +196,12 @@ t_gfx_suspend: $(OBJ_DIR)/t/t_gfx_suspend.c.o $(MTL_T_NOHLE_OBJ) $(NVN_MTL_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ t_mtl_init: $(OBJ_DIR)/t/t_mtl_init.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 +# engine-patches-next/0552: OOM trim+retry, malloc_zone_pressure_relief, and DM_NVN_RES_TRICKLE_MB
 +t_oom_relief: t_oom_relief.m $(MTL_T_DEP)
 +	clang $(CFLAGS) -fobjc-arc -o $@ t_oom_relief.m $(MTL_T_SRC) $(FW)
 +.PHONY: check_t_oom_relief
 +check_t_oom_relief: t_oom_relief
 +	MTL_DEBUG_LAYER=1 ./t_oom_relief && MTL_DEBUG_LAYER=1 ./t_oom_relief off && MTL_DEBUG_LAYER=1 ./t_oom_relief trickle
- t_gfx_suspend: t_gfx_suspend.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
- 	clang $(CFLAGS) -fobjc-arc -o $@ t_gfx_suspend.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
- t_mtl_init: t_mtl_init.m $(MTL_T_DEP)
+ .PHONY: check_t_mtl_init
+ check_t_mtl_init: t_mtl_init
+ 	./t_mtl_init
 diff --git a/dm/gfx/tests/t_oom_relief.m b/dm/gfx/tests/t_oom_relief.m
 new file mode 100644
 index 0000000..8a65eb8

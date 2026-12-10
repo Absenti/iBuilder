@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # engine-patches-next only: host/net: reset native/peer to -1 on teardown and guard against eventfd peer leak (G-2.10).
 #
 # WHY: Upstream 2863bbd9 (in v1.5.4) already closes g_net[i].peer for NET_EVENT in dm_net_backend_teardown, but still zero-initializes slots with .native = 0, .peer = 0 instead of -1.

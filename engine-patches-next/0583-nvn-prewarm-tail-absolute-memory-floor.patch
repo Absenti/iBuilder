@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # engine-patches-next only: gfx/nvn: the prewarm tail stops at an absolute memory floor (DM_PSO_TAIL_FLOOR_MB, default 1024 MB), not at the head's 25% one.
 #
 # WHY: warm_budget_begin sets the prewarm's floor 25% below the headroom at its start (os_proc_available_memory, before the first frame), and warm_budget_exceeded
@@ -9,10 +10,10 @@
 # head (before the first frame) keeps its 25% floor. dm/gfx/tests/t_pso_warm.m: tail_floor_case. Chain identity unchanged.
 #
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index dee427b..a086857 100644
+index dd7eff8..ae5ec00 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -18811,6 +18811,28 @@ static int warm_budget_exceeded(void) {
+@@ -19453,6 +19453,28 @@ static int warm_budget_exceeded(void) {
      }
      return 0;
  }
@@ -41,7 +42,7 @@ index dee427b..a086857 100644
  static void warm_load_begin(void) {
      warm_dict_reset();
      atomic_store(&g_warm_done, 0);
-@@ -19638,6 +19660,7 @@ static void warm_tail_save(long next) {   // crash-safe: a .tmp renamed over the
+@@ -20684,6 +20706,7 @@ static void warm_tail_save(long next) {   // crash-safe: a .tmp renamed over the
  static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent, long head_lines, long total_lines) {
      long n = (long)tasks.count, tail_lines = total_lines - head_lines;
      if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) return;   // the process or the graphics are ending: the tail is built at the next start
@@ -50,7 +51,7 @@ index dee427b..a086857 100644
      if (bad_w) MLOG("pipeline prewarm tail: DM_PSO_TAIL_THREADS=%s is not a whole number from 1 to 8: %d worker(s)", getenv("DM_PSO_TAIL_THREADS"), workers);
      if (bad_q) MLOG("pipeline prewarm tail: DM_PSO_TAIL_QOS=%s is not utility or background: %s", getenv("DM_PSO_TAIL_QOS"), qos == QOS_CLASS_BACKGROUND ? "background" : "utility");
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
-index 8db0fd8..77abbd9 100644
+index 8db0fd8..8ee99f4 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
 @@ -426,6 +426,41 @@ static void budget_stop_case(NSString *dir) {
