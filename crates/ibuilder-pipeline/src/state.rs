@@ -501,7 +501,9 @@ pub fn begin_run(
             docs.boot_only().display()
         ));
     }
-    let _ = write_run_marker(docs, game, boot_only, pid, now_micros);
+    if let Err(e) = write_run_marker(docs, game, boot_only, pid, now_micros) {
+        notes.push(format!("could not write {}: {e}", docs.running().display()));
+    }
     notes
 }
 
@@ -897,6 +899,22 @@ pub fn decide_launch(docs: &Docs, facts: &LaunchFacts<'_>) -> LaunchPlan {
     if interrupted {
         if had_args {
             notes.push("gameapp.args present, but the previous run was interrupted — not starting again; tap Set up and play on a game to start one".into());
+        }
+        // An armed boot-only request that outlived an interrupted run (killed before the boot marked it attempted) would boot at the NEXT launch: one launch in two a
+        // retry. It is the interrupted boot's request: marked attempted here, so a tap boots again and a launch does not.
+        if classify_boot_request(
+            docs.boot_only().exists(),
+            read_text(&docs.boot_only()).ok().as_deref(),
+        ) == BootRequestState::Armed
+        {
+            let text = format!(
+                "{BOOT_ONLY_ATTEMPTED} pid {}: the run that held this request was interrupted. A tap boots again; a launch does not\n",
+                std::process::id()
+            );
+            match crate::util::write_atomic(&docs.boot_only(), text.as_bytes()) {
+                Ok(()) => notes.push("gameapp.boot-only marked attempted: the previous run was interrupted — not starting it at a later launch; tap Play to boot the framework".into()),
+                Err(e) => notes.push(format!("gameapp.boot-only: could not mark the request attempted after the interrupted run: {e}")),
+            }
         }
     } else if docs.args().exists() {
         notes.push("gameapp.args present — starting once (one launch, one process)".into());
@@ -1668,6 +1686,39 @@ mod tests {
         assert!(!docs.running().exists());
     }
 
+    /// An armed boot-only request found with an interrupted run is marked attempted: the launch after does not boot it again.
+    #[test]
+    fn an_interrupted_run_disarms_the_boot_only_request() {
+        let d = TempDir::new("launch-kill-bootonly");
+        let docs = Docs::new(d.path());
+        let (fw, flat) = (
+            docs.join("DmGameProbe.framework/DmGameProbe"),
+            docs.join("extract/flat"),
+        );
+        write(&fw, "x");
+        std::fs::create_dir_all(&flat).unwrap();
+        write(docs.framework_stamp(), "app_build=B1\ngame=G\n");
+        write(
+            docs.boot_only(),
+            "boot the framework that is already built and signed\n",
+        );
+        write(
+            docs.running(),
+            "2026-11-19T10:00:00.0000000Z pid 5\ngame=G\nbootonly=1",
+        );
+        let plan = decide_launch(&docs, &facts(&fw, &flat, "B1"));
+        assert!(plan.interrupted);
+        assert_eq!(plan.action, LaunchAction::Nothing);
+        let req = std::fs::read_to_string(docs.boot_only()).unwrap();
+        assert!(req.starts_with(BOOT_ONLY_ATTEMPTED), "{req}");
+        let plan = decide_launch(&docs, &facts(&fw, &flat, "B1"));
+        assert_eq!(
+            plan.action,
+            LaunchAction::Nothing,
+            "the launch after the interrupted one does not boot it again"
+        );
+    }
+
     #[test]
     fn boot_only_request_on_launch() {
         let d = TempDir::new("launch-boot");
@@ -1840,6 +1891,14 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(docs.boot_only()).unwrap(),
             "attempted pid 1"
+        );
+        // a marker that cannot be written is a note (the FFI's E_IO), not silence
+        std::fs::remove_file(docs.running()).ok();
+        std::fs::create_dir_all(docs.running().join("x")).unwrap();
+        let notes = begin_run(&docs, "x", false, 1, 0);
+        assert!(
+            notes.iter().any(|n| n.contains("gameapp.running")),
+            "{notes:?}"
         );
     }
 

@@ -441,8 +441,7 @@ impl NupReader for RustNup {
                 .unwrap_or(0),
             cancel: cancel.clone(),
             progress_ms: 5000,
-            romfs_source: v.env.get("IBUILDER_ROMFS_SOURCE").is_some()
-                || ibuilder_pipeline::env::rust_option("IBUILDER_ROMFS_SOURCE").is_some(),
+            romfs_source: romfs_source_asked(v),
             ..Options::default()
         };
         let (log, docs) = (v.log, v.docs);
@@ -652,9 +651,23 @@ pub fn prepare_romfs(_romfs: &Path, _v: &View<'_>) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// The switch DirectArchive answers to, for a `.nup` (`ibuilder_nup::Options::romfs_source`) and for a `.nsp` / `.xci` alike: set (any value) in the run's environment or the process's.
-#[cfg(feature = "nsp")]
+/// The switch DirectArchive answers to, for a `.nup` (`ibuilder_nup::Options::romfs_source`) and for a `.nsp` / `.xci` alike: set in the run's environment or the process's
+/// to a value other than empty or `0` (`romfs_source_asked`).
+#[cfg(any(feature = "nup", feature = "nsp"))]
 pub const ROMFS_SOURCE_ENV: &str = "IBUILDER_ROMFS_SOURCE";
+
+/// A value of `ROMFS_SOURCE_ENV` that asks for DirectArchive: `IBUILDER_ROMFS_SOURCE=0` (or empty) is off, not on.
+#[cfg(any(feature = "nup", feature = "nsp"))]
+fn romfs_source_on(value: Option<&str>) -> bool {
+    value.is_some_and(|s| !matches!(s.trim(), "" | "0"))
+}
+
+/// Whether the run asks for DirectArchive (`ROMFS_SOURCE_ENV`), in its environment or the process's.
+#[cfg(any(feature = "nup", feature = "nsp"))]
+fn romfs_source_asked(v: &View<'_>) -> bool {
+    romfs_source_on(v.env.get(ROMFS_SOURCE_ENV).as_deref())
+        || romfs_source_on(ibuilder_pipeline::env::rust_option(ROMFS_SOURCE_ENV).as_deref())
+}
 
 /// DirectArchive for a `.nsp` / `.xci` (`docs/DIRECT-ARCHIVE.md`): `extract/RomFS.img` written as a DMROMFS2 descriptor (header + index, the data a hole) and `RomFS.img.src`
 /// (`DMSRC002`) instead of the multi-GB image; the host reads the files out of the container at run time through the app's seam. `Err` is the refusal's reason (a solid `.nsz`, an
@@ -922,8 +935,7 @@ impl NspReader for RustNsp {
         let image = extract_out.join(extract::ROMFS_IMG);
         // DirectArchive (IBUILDER_ROMFS_SOURCE, the `.nup` path's switch): the descriptor first (tens of ms: the RomFS tables only), so a refusal costs nothing and the full
         // extraction below writes the image as before. Any refusal falls back, with one line naming the reason.
-        let asked = v.env.get(ROMFS_SOURCE_ENV).is_some()
-            || ibuilder_pipeline::env::rust_option(ROMFS_SOURCE_ENV).is_some();
+        let asked = romfs_source_asked(v);
         let mut direct = None;
         if asked {
             match write_direct_descriptor(&path, update.as_deref(), title, &keys, &image, &say) {
@@ -1211,7 +1223,7 @@ fn stage_dlc(
 
 #[cfg(all(test, feature = "nsp"))]
 mod direct_tests {
-    use super::remove_descriptor;
+    use super::{remove_descriptor, romfs_source_on};
     use std::path::PathBuf;
 
     fn dir(tag: &str) -> PathBuf {
@@ -1235,6 +1247,16 @@ mod direct_tests {
         remove_descriptor(&img);
         assert!(!img.exists() && !manifest.exists() && !src.exists());
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// `IBUILDER_ROMFS_SOURCE=0` (or empty) is off.
+    #[test]
+    fn romfs_source_zero_is_off() {
+        assert!(!romfs_source_on(None));
+        assert!(!romfs_source_on(Some("")));
+        assert!(!romfs_source_on(Some("0")));
+        assert!(romfs_source_on(Some("1")));
+        assert!(romfs_source_on(Some("yes")));
     }
 
     #[test]
