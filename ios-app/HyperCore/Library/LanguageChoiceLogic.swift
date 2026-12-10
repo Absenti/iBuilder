@@ -38,6 +38,22 @@ enum GameLanguageLogic {
         return Row(codes: codes, defaultCode: d, names: names)
     }
 
+    /// What the « Langue du jeu » row can show.  The row used to vanish whenever there was nothing to pick, so a player looking for the language before
+    /// the first build (launcher.json is written at stage 2) or in a one-language game found no row at all and no reason why.
+    enum Availability: Equatable {
+        /// no launcher.json yet: the game's languages are read from its files during the build
+        case notBuilt
+        /// the game lists a single language (settings.tsv's `languages>1` condition left the row out)
+        case single
+        case choice(Row)
+    }
+
+    static func availability(launcherJSON data: Data?) -> Availability {
+        guard let data, (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else { return .notBuilt }
+        if let r = row(launcherJSON: data) { return .choice(r) }
+        return .single
+    }
+
     /// A code the core may write as a switch value: no tab, no line break, not empty, short.
     static func valid(_ code: String) -> Bool {
         !code.isEmpty && code.count <= 16 && code.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
@@ -66,6 +82,43 @@ enum GameLanguageLogic {
         if let n = locale.localizedString(forIdentifier: code), !n.isEmpty { return n.prefix(1).uppercased() + n.dropFirst() }
         return row?.names[code] ?? code
     }
+}
+
+/// « HDR » (a game's settings): the engine's `DM_HDR` (nvn_mtl.m HDR output, docs/env_switches.tsv), read at every present by the host's iPhone front end
+/// (front_ios.m `front_layer_hdr`).  settings.tsv's `DM_HDR` row reaches the engine through `apply_game_settings` (a switch the game's launcher.json offers:
+/// the engine catalogue's row is `always`).
+///
+/// WHY.  The host the app ships has had HDR output since 0.2.0 (an RGBA16Float extended-range layer on a screen with EDR headroom), but nothing in the app
+/// turned it on: every game ran SDR.
+enum GameHDRLogic {
+    static let key = "DM_HDR"
+    /// `0` Off (the engine's default) · `1` the BT.2446 inverse tone map: an SDR game shown brighter on an HDR screen · `2` the game's own HDR: vi reports
+    /// an HDR screen, so a game that renders HDR itself (Switch 2: Ocarina of Time, Mario Kart World) writes it; a game that never asks gets `1`'s picture
+    static let off = "0", toneMap = "1", game = "2"
+
+    /// The modes the game offers: Off and the tone map always, « du jeu » when the game's launcher.json row lists `2` (main or an NRO imports
+    /// `nn::vi::QueryDisplayHdrStatus`; before the first build there is no launcher.json and so no `2`).
+    static func modes(launcherJSON data: Data?) -> [String] {
+        var out = [off, toneMap]
+        if let data,
+           let doc = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let settings = doc["settings"] as? [[String: Any]],
+           let r = settings.first(where: { ($0["env"] as? String) == key }),
+           let options = r["options"] as? [[Any]],
+           options.contains(where: { ($0.first as? String) == game }) {
+            out.append(game)
+        }
+        return out
+    }
+
+    /// The mode the game starts with: the player's when the game offers it, else Off.
+    static func effective(chosen: String?, modes: [String]) -> String {
+        if let c = chosen, modes.contains(c) { return c }
+        return off
+    }
+
+    /// Whether the screen can show more than SDR white (`UIScreen.potentialEDRHeadroom`): 1.0 on an LCD iPhone, where the engine keeps the SDR present anyway.
+    static func screenSupportsHDR(potentialHeadroom: Double) -> Bool { potentialHeadroom > 1.0 }
 }
 
 enum AppLanguageLogic {

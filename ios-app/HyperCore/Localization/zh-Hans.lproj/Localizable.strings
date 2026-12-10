@@ -2259,3 +2259,9 @@
 "Croix bas" = "十字键下";
 "Non enregistré : %@" = "未保存：%@";
 "%@ + manettes" = "%@ + 手柄";
+
+/* « HDR » and « Langue du jeu » rows of the game sheet */
+"Ce jeu n'existe qu'en une seule langue : il n'y a rien à choisir." = "此游戏只有一种语言：无需选择。";
+"HDR" = "HDR";
+"Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement." = "在 HDR 屏幕上画面更明亮。“自动”将游戏画面转换为 HDR；“游戏默认”使用游戏自己绘制的 HDR（仅限支持的游戏）。会多耗一点电量。下次启动时生效。";
+"Le choix apparaît après la construction du jeu : la liste des langues est lue dans ses fichiers." = "构建游戏后才会出现此选项：语言列表从游戏文件中读取。";

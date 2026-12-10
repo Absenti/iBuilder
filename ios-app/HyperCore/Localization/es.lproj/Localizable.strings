@@ -2259,3 +2259,9 @@
 "Croix bas" = "Cruceta abajo";
 "Non enregistré : %@" = "No guardado: %@";
 "%@ + manettes" = "%@ + mandos";
+
+/* « HDR » and « Langue du jeu » rows of the game sheet */
+"Ce jeu n'existe qu'en une seule langue : il n'y a rien à choisir." = "Este juego solo existe en un idioma: no hay nada que elegir.";
+"HDR" = "HDR";
+"Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement." = "Imagen más luminosa en una pantalla HDR. « Auto » convierte la imagen del juego a HDR; « Del juego » usa el HDR que el propio juego dibuja (solo los juegos compatibles). Consume algo más de batería. Se aplica en el próximo inicio.";
+"Le choix apparaît après la construction du jeu : la liste des langues est lue dans ses fichiers." = "La opción aparece después de construir el juego: la lista de idiomas se lee de sus archivos.";

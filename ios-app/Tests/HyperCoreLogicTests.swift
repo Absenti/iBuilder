@@ -2430,6 +2430,22 @@ func testLanguageChoice() {
         checkEqual(G.name("xx-unknown-zz", row: row, in: Locale(identifier: "fr")), G.name("xx-unknown-zz", row: row, in: Locale(identifier: "fr")), "a name is stable")
         checkEqual(G.name("fr", row: row, in: Locale(identifier: "fr")), "Français", "a code's name in the app's language, capitalized")
     }
+    checkEqual(G.availability(launcherJSON: nil), .notBuilt, "no launcher.json: not built yet")
+    checkEqual(G.availability(launcherJSON: Data("not json".utf8)), .notBuilt, "an unreadable launcher.json: as not built")
+    checkEqual(G.availability(launcherJSON: one.data(using: .utf8)), .single, "one language: said, not hidden")
+    checkEqual(G.availability(launcherJSON: Data(#"{"settings":[]}"#.utf8)), .single, "no DM_LANG row (languages>1 false): one language")
+    if let row { checkEqual(G.availability(launcherJSON: json.data(using: .utf8)), .choice(row), "several languages: the picker") }
+
+    typealias H = GameHDRLogic
+    checkEqual(H.modes(launcherJSON: nil), ["0", "1"], "before the build: Off and Auto")
+    let hdrSDR = #"{"settings":[{"env":"DM_HDR","options":[["0","Off"],["1","BT.2446"]],"default":"0"}]}"#
+    let hdrGame = #"{"settings":[{"env":"DM_HDR","options":[["0","Off"],["1","BT.2446"],["2","Game's HDR"]],"default":"0"}]}"#
+    checkEqual(H.modes(launcherJSON: hdrSDR.data(using: .utf8)), ["0", "1"], "a game that never asks vi: no « du jeu »")
+    checkEqual(H.modes(launcherJSON: hdrGame.data(using: .utf8)), ["0", "1", "2"], "a game importing QueryDisplayHdrStatus: « du jeu »")
+    checkEqual(H.effective(chosen: "2", modes: ["0", "1"]), "0", "a mode the game does not offer: Off")
+    checkEqual(H.effective(chosen: "1", modes: ["0", "1"]), "1", "an offered mode")
+    checkEqual(H.effective(chosen: nil, modes: ["0", "1", "2"]), "0", "nothing chosen: Off (the engine's default)")
+    check(!H.screenSupportsHDR(potentialHeadroom: 1.0) && H.screenSupportsHDR(potentialHeadroom: 8.0), "an LCD screen (headroom 1): no HDR row")
     check(!G.valid("") && !G.valid("a\tb") && !G.valid("a\nb") && G.valid("zh-Hans") && G.valid("es-419"), "switch values: no tab, no line break")
 
     typealias A = AppLanguageLogic

@@ -1152,7 +1152,7 @@
 /* Engine/ChainRunner.swift */
 "Aucune surface d'affichage n'est prête : ferme cet écran et relance le jeu." = "Aucune surface d'affichage n'est prête : ferme cet écran et relance le jeu.";
 
-/* Library/GameSettingsCard.swift */
+/* Library/ControlsSheet.swift */
 "Auto" = "Auto";
 
 /* Library/GameSettingsCard.swift */
@@ -1406,6 +1406,9 @@
 
 /* Build/BuildView.swift */
 "Ce jeu n'est pas intégré à l'app : son profil a été deviné. Avec les Profils en ligne, l'app peut récupérer son vrai profil sur GitHub (seedds/nxnative), puis le rebuild l'utilise." = "Ce jeu n'est pas intégré à l'app : son profil a été deviné. Avec les Profils en ligne, l'app peut récupérer son vrai profil sur GitHub (seedds/nxnative), puis le rebuild l'utilise.";
+
+/* Library/GameSettingsCard.swift */
+"Ce jeu n'existe qu'en une seule langue : il n'y a rien à choisir." = "Ce jeu n'existe qu'en une seule langue : il n'y a rien à choisir.";
 
 /* System/DrawNothing.swift */
 "Ce jeu ne dessinera rien" = "Ce jeu ne dessinera rien";
@@ -2661,6 +2664,9 @@
 /* Library/LibraryView.swift */
 "Gérer les DLC…" = "Gérer les DLC…";
 
+/* Library/GameSettingsCard.swift */
+"HDR" = "HDR";
+
 /* Library/SessionHistoryChart.swift */
 "Historique dernière session" = "Historique dernière session";
 
@@ -2738,6 +2744,9 @@
 
 /* Library/ExportSheet.swift */
 "Image complète autonome copiée dans l'IPA (sans prod.keys)." = "Image complète autonome copiée dans l'IPA (sans prod.keys).";
+
+/* Library/GameSettingsCard.swift */
+"Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement." = "Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement.";
 
 /* Library/GameGuideViews.swift */
 "Images" = "Images";
@@ -3089,6 +3098,9 @@
 
 /* System/ResumeBuild.swift */
 "Le build s'est arrêté pendant la lecture du jeu : Reprendre le recommence depuis le début (les shaders déjà traduits restent dans le cache)." = "Le build s'est arrêté pendant la lecture du jeu : Reprendre le recommence depuis le début (les shaders déjà traduits restent dans le cache).";
+
+/* Library/GameSettingsCard.swift */
+"Le choix apparaît après la construction du jeu : la liste des langues est lue dans ses fichiers." = "Le choix apparaît après la construction du jeu : la liste des langues est lue dans ses fichiers.";
 
 /* Library/GameSettingsCard.swift */
 "Le conseil n'a pas pu être écrit : le dossier du jeu est inaccessible." = "Le conseil n'a pas pu être écrit : le dossier du jeu est inaccessible.";
@@ -3663,7 +3675,7 @@
 /* Settings/EngineHostCard.swift */
 "Moteurs sur la NAS" = "Moteurs sur la NAS";
 
-/* Library/GameSettingsCard.swift */
+/* Library/ControlsSheet.swift */
 "Moyenne" = "Moyenne";
 
 /* Library/GameSettingsCard.swift */
@@ -5058,7 +5070,7 @@
 /* Build/BuildToolsView.swift */
 "Sous-dossier" = "Sous-dossier";
 
-/* Library/GameSettingsCard.swift */
+/* Library/ControlsSheet.swift */
 "Standard" = "Standard";
 
 /* Library/ControlsSheet.swift */

@@ -64,6 +64,8 @@ enum GameSettingsFile {
         // the touch controls (DM_TOUCH_SIZE / DM_TOUCH_STICK, read by the host's DmGamepad.m at the start): the « Commandes » screen of the game sheet
         "touch_size": ["auto", "small", "medium", "large"],
         "touch_stick": ["auto", "corner", "higher", "inward"],
+        // HDR output (DM_HDR, passed through as a switch the game's launcher.json offers): 0 off, 1 SDR shown as HDR (BT.2446), 2 the game's own HDR
+        "DM_HDR": ["0", "1", "2"],
     ]
 
     static func accepts(key: String, value: String) -> Bool { accepted[key]?.contains(value) ?? false }
@@ -205,11 +207,30 @@ enum GameSettingsFile {
     }
 
     /// Rows no profile covers nor clears (`replaceAll`).
-    static let keptAcrossProfiles = [GameLanguageLogic.key, "touch_size", "touch_stick"]
+    static let keptAcrossProfiles = [GameLanguageLogic.key, GameHDRLogic.key, "touch_size", "touch_stick"]
+
+    private static func launcherJSON(_ id: String) -> Data? {
+        try? Data(contentsOf: Engine.gameDir(id).appendingPathComponent("launcher.json"))
+    }
 
     /// The game's `DM_LANG` row of its launcher.json (the languages it lists), or nil.
     static func languageRow(_ id: String) -> GameLanguageLogic.Row? {
-        GameLanguageLogic.row(launcherJSON: try? Data(contentsOf: Engine.gameDir(id).appendingPathComponent("launcher.json")))
+        GameLanguageLogic.row(launcherJSON: launcherJSON(id))
+    }
+
+    /// Whether the game's language can be chosen yet, and why not.
+    static func languageAvailability(_ id: String) -> GameLanguageLogic.Availability {
+        GameLanguageLogic.availability(launcherJSON: launcherJSON(id))
+    }
+
+    /// The HDR modes this game offers (`GameHDRLogic.modes`): « du jeu » only when its launcher.json lists it.
+    static func hdrModes(_ id: String) -> [String] {
+        GameHDRLogic.modes(launcherJSON: launcherJSON(id))
+    }
+
+    /// The screen shows HDR (EDR headroom above 1): elsewhere the engine keeps the SDR present, so the row is not offered.
+    static var screenSupportsHDR: Bool {
+        GameHDRLogic.screenSupportsHDR(potentialHeadroom: Double(UIScreen.main.potentialEDRHeadroom))
     }
 
     static var customProfilesURL: URL {
@@ -383,10 +404,11 @@ struct Segmented: View {
 }
 
 /// « Langue du jeu »: the languages the game lists (its launcher.json `DM_LANG` row), written as settings.tsv's `DM_LANG` (the core passes it to the engine:
-/// `apply_game_settings`).  Hidden when the game lists fewer than two or has no launcher.json yet (it is written at the first launch).
+/// `apply_game_settings`).  With nothing to choose (no launcher.json before the first build, or a one-language game) the row still shows and says why.
 struct GameLanguagePicker: View {
     let id: String
     @State private var row: GameLanguageLogic.Row?
+    @State private var availability: GameLanguageLogic.Availability = .notBuilt
     @State private var chosen: String?
     @Environment(\.gameAccent) private var gameAccent
 
@@ -435,10 +457,25 @@ struct GameLanguagePicker: View {
                         .accessibilityIdentifier("game-language-suggested")
                     }
                 }
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Langue du jeu").font(Theme.body(14, .medium)).foregroundStyle(Theme.text)
+                    Group {
+                        if availability == .single {
+                            Text("Ce jeu n'existe qu'en une seule langue : il n'y a rien à choisir.")
+                        } else {
+                            Text("Le choix apparaît après la construction du jeu : la liste des langues est lue dans ses fichiers.")
+                        }
+                    }
+                    .font(Theme.body(12)).foregroundStyle(Theme.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityIdentifier("game-language-unavailable")
             }
         }
         .onAppear {
-            row = GameSettingsFile.languageRow(id)
+            availability = GameSettingsFile.languageAvailability(id)
+            if case .choice(let r) = availability { row = r } else { row = nil }
             chosen = GameSettingsFile.value(id, GameLanguageLogic.key).flatMap { c in row?.codes.contains(c) == true ? c : nil }
         }
     }
@@ -692,6 +729,13 @@ struct GameSettingsCard: View {
         return AnyView(Segmented(label: label, caption: caption, options: usable, id: id, key: key, fallback: fallback, implied: implied, after: onDone))
     }
 
+    /// « HDR »'s choices: « Du jeu » only for a game that renders HDR itself (its launcher.json lists `2`).
+    private var hdrOptions: [(String, LocalizedStringKey)] {
+        var out: [(String, LocalizedStringKey)] = [(GameHDRLogic.off, "Non"), (GameHDRLogic.toneMap, "Auto")]
+        if GameSettingsFile.hdrModes(id).contains(GameHDRLogic.game) { out.append((GameHDRLogic.game, "Du jeu")) }
+        return out
+    }
+
     /// The line under the MetalFX row: what the mode does and the render scale it ends up with (the effective one: a custom size row or a profile wins over the mode's).
     private func upscalerCaption() -> LocalizedStringKey {
         let mode = GameSettingsFile.effective(id, "upscaler")?.value
@@ -743,6 +787,11 @@ struct GameSettingsCard: View {
                                 + (GameSettingsFile.supportsDynamicResolution(id) ? [("metalfx_auto", "Auto")] : []))
                         row("Mode de la console", caption: inGame(.consoleMode), key: "mode", fallback: "auto", [("auto", "Auto"), ("handheld", "Portable"), ("docked", "Dock")])
                         GameLanguagePicker(id: id)
+                        if GameSettingsFile.screenSupportsHDR {
+                            row("HDR", caption: "Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement.",
+                                key: GameHDRLogic.key, fallback: GameHDRLogic.off,
+                                hdrOptions)
+                        }
                         row("Cadrage de l'image", caption: inGame(.pictureFit), key: "picture", fallback: "fit", [("fit", "Ajustée"), ("fill", "Remplie")])
                         row("Afficher les images par seconde", key: "show_fps", fallback: "1", [("0", "Non"), ("1", "Oui")])
                         row("Vibrations (Haptics)", caption: inGame(.rumble),

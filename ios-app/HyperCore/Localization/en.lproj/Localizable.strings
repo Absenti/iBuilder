@@ -2259,3 +2259,9 @@
 "Croix bas" = "D-pad down";
 "Non enregistré : %@" = "Not saved: %@";
 "%@ + manettes" = "%@ + controllers";
+
+/* « HDR » and « Langue du jeu » rows of the game sheet */
+"Ce jeu n'existe qu'en une seule langue : il n'y a rien à choisir." = "This game ships in a single language: there is nothing to choose.";
+"HDR" = "HDR";
+"Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement." = "A brighter picture on an HDR screen. « Auto » converts the game's picture to HDR; « Game's » uses the HDR the game draws itself (only games that support it). Uses a little more battery. Applies at the next launch.";
+"Le choix apparaît après la construction du jeu : la liste des langues est lue dans ses fichiers." = "The choice appears once the game is built: the list of languages is read from its files.";

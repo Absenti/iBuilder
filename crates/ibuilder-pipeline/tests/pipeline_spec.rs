@@ -1134,6 +1134,7 @@ impl LauncherBase for Rows {
             serde_json::json!({"env": "DM_OPMODE", "kind": "choice", "section": "Game", "label": "Console mode", "note": "short", "default": "1", "options": [["1", "Docked"], ["0", "Handheld"]]}),
             t("DM_DYNAMIC_RESOLUTION", "0"),
             serde_json::json!({"env": "DM_LANG", "kind": "choice", "section": "Game", "label": "Game language", "note": "", "default": "en", "options": [["en", "English"], ["fr", "French"]]}),
+            serde_json::json!({"env": "DM_HDR", "kind": "choice", "section": "Game", "label": "HDR", "note": "Brighter picture on an HDR (EDR) screen.", "default": "0", "options": [["0", "Off"], ["1", "BT.2446"]]}),
             t("DM_PSO_MTL4", "1"),
             t("DM_PSO_PREBUILD", "1"),
             t("DM_SHOW_FPS", "0"),
@@ -1251,7 +1252,7 @@ fn a_launcher_row_the_player_set_reaches_the_boot_as_its_switch() {
     let tid = "0100B8E016F76000";
     write(
         fx.p(&format!("games/{tid}/settings.tsv")),
-        "DM_DYNAMIC_RESOLUTION\t1\nDM_LANG\tfr\nDM_FULLSCREEN\t1\nfps\t30\n",
+        "DM_DYNAMIC_RESOLUTION\t1\nDM_LANG\tfr\nDM_HDR\t1\nDM_FULLSCREEN\t1\nfps\t30\n",
     );
     let got = apply_game_settings(&fx.ctx);
     assert_eq!(
@@ -1259,6 +1260,8 @@ fn a_launcher_row_the_player_set_reaches_the_boot_as_its_switch() {
         Some("1")
     );
     assert_eq!(got.get("DM_LANG").map(String::as_str), Some("fr"));
+    // the game sheet's « HDR » row (GameHDRLogic): a switch the launcher offers, passed through
+    assert_eq!(got.get("DM_HDR").map(String::as_str), Some("1"));
     assert_eq!(got.get("DM_FPS_TARGET").map(String::as_str), Some("30"));
     assert!(!got.contains_key("DM_FULLSCREEN"), "{got:?}");
     for k in got.keys() {
