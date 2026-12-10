@@ -69,25 +69,41 @@ final class RemoteCovers: ObservableObject {
     /// A cover file larger than this is re-encoded at the size `CoverView` decodes (`CoverImageCache.maxPixels`) the first time it is read.
     nonisolated static let shrinkAbove = 400 << 10
 
+    /// The keys whose shrink runs (`loadDisk`): a render while it runs does not start a second one.
+    private var shrinking = Set<String>()
+
     /// The cover file of a key, else nil. One larger than `shrinkAbove` (a NAS cover can be 3 MB) is shrunk once and written back, so the
     /// memory cache holds many and no render reads megabytes again.  The re-encode runs off the main thread (this is read while SwiftUI
-    /// renders): the full file is shown meanwhile, and the small one takes its place in memory when it is ready.
+    /// renders): the full file is shown meanwhile, and the small one takes its place in memory when it is ready.  The small file is written
+    /// back whenever the shrink succeeds and the file did not change meanwhile, even when the memory entry was evicted (the next read is the
+    /// small one); the memory entry is swapped only when it still holds these bytes.
     private func loadDisk(_ k: String) -> Data? {
         let url = Self.dir.appendingPathComponent(k + ".jpg")
         guard let d = try? Data(contentsOf: url), !d.isEmpty else { return nil }
-        guard d.count > Self.shrinkAbove else { return d }
+        guard d.count > Self.shrinkAbove, !shrinking.contains(k) else { return d }
+        shrinking.insert(k)
+        let stamp = Self.fileStamp(url)
         Task.detached(priority: .utility) { [weak self] in
-            guard let small = Self.shrunk(d) else { return }
-            let current = await MainActor.run { () -> Bool in
+            let small = Self.shrunk(d)
+            // not over a cover persisted meanwhile (`persistCover`, a new read of the source)
+            if let small, stamp != nil, Self.fileStamp(url) == stamp { try? small.write(to: url, options: .atomic) }
+            await MainActor.run {
+                guard let self else { return }
+                self.shrinking.remove(k)
                 // only the bytes this read put there (a cover persisted meanwhile, or evicted, stays as it is)
-                guard let self, self.memory[k] == d else { return false }
+                guard let small, self.memory[k] == d else { return }
                 self.memory[k] = small
                 self.revision &+= 1
-                return true
             }
-            if current { try? small.write(to: url, options: .atomic) }
         }
         return d
+    }
+
+    /// The size and modification date of a file, to tell whether it changed.
+    nonisolated private static func fileStamp(_ url: URL) -> [Int64]? {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = (a[.size] as? NSNumber)?.int64Value, let date = a[.modificationDate] as? Date else { return nil }
+        return [size, Int64((date.timeIntervalSince1970 * 1_000_000).rounded())]
     }
 
     /// The picture re-encoded as a JPEG whose longest side is `CoverImageCache.maxPixels`; nil when it cannot be read or would not be smaller.

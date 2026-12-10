@@ -89,8 +89,8 @@ final class ShaderPrep: ObservableObject {
     @Published private(set) var userPaused = false
     /// a build or a game is running: nothing starts, a run under way waits
     @Published private(set) var busyElsewhere = false
-    /// a storage « Vider » or trash deletes off the main thread (`Storage.removeOffMain`): nothing starts until it is done (a build or a game waits too,
-    /// `ChainRunner.start` / `play`), and the delete buttons stay off
+    /// a storage « Vider » or trash deletes off the main thread (`Storage.removeOffMain`): the delete buttons stay off and the preparation waits until it
+    /// is done.  The item was renamed to a `.trash-*` sibling on the main actor first (`Storage.moveToTrash`), so a build or a game need not wait
     @Published private(set) var clearing = false
     /// the queue stopped (a cancel, or it was loaded at launch): « Reprendre la file » starts it
     @Published private(set) var stopped = true

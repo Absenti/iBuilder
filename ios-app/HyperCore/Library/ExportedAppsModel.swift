@@ -201,10 +201,9 @@ final class ExportedAppsModel: ObservableObject {
         Self.companions(of: app, others: apps.filter { $0.id != app.id }, exportsDir: IPAExport.exportsDir)
     }
 
-    /// For a delete that does not come from the list (the storage view): the IPA at `url` in `exportsDir` and its companions, the other IPAs
-    /// of the folder read from disk. Returns the bytes freed.
-    @discardableResult
-    nonisolated static func deleteIPA(at url: URL, exportsDir: URL = IPAExport.exportsDir) -> Int64 {
+    /// For a delete that does not come from the list (the storage view, `Storage.deleteIPA`, which removes them): the companions of the IPA at
+    /// `url` in `exportsDir`, the other IPAs of the folder read from disk, and the bytes removing the IPA and them frees.  Removes nothing.
+    nonisolated static func deletePlan(at url: URL, exportsDir: URL = IPAExport.exportsDir) -> (beside: [URL], freed: Int64) {
         let fm = FileManager.default
         func app(_ u: URL) -> ExportedApp {
             ExportedApp(url: u, size: 0, modified: .distantPast, manifest: IPAManifest.read(u))
@@ -213,10 +212,7 @@ final class ExportedAppsModel: ObservableObject {
             .filter { $0.pathExtension.lowercased() == "ipa" && $0.lastPathComponent != url.lastPathComponent }
             .map(app)
         let beside = companions(of: app(url), others: others, exportsDir: exportsDir)
-        let freed = freedBytes([url] + beside)
-        try? fm.removeItem(at: url)
-        for c in beside { IPAExport.discardCompanion(c) }
-        return freed
+        return (beside, freedBytes([url] + beside))
     }
 
     /// What removing these files frees: a RomFS.img hard-linked to the game's `extract/RomFS.img` frees nothing.

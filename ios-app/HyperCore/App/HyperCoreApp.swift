@@ -32,6 +32,8 @@ struct HyperCoreApp: App {
         // Before anything else: a crash or a Jetsam kill can leave tens of gigabytes in tmp/import
         // or Inbox, and the first thing the user needs after that is the space back.
         _ = TemporaryImportCleanup.purgeStaleImports()
+        // A storage « Vider » renames what it deletes to `.trash-*` first, then deletes that off the main thread: a kill mid-delete leaves it.
+        Storage.purgeTrashAtLaunch()
         // Can this device run the games (iOS 26, Metal 4), and what to say about it: the log, Documents/.diag/device.txt, the Library's banner.
         DeviceCompat.logOnce()
         // The decisions journal (« Pourquoi ? »): one line naming this app's version and this device, so a shared journal says where it comes from.

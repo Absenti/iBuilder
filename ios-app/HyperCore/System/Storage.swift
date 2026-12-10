@@ -267,13 +267,61 @@ enum Storage {
         return categories
     }
 
+    /// The hidden name a deleted item is renamed to in its own folder before its (long) delete: `.trash-<UUID>`.
+    nonisolated static let trashPrefix = ".trash-"
+
+    /// Renames `url` to a `.trash-<UUID>` sibling, on the main actor and at once (a rename in the same folder): from then on nothing
+    /// sees, rewrites or races the old item, as after a synchronous delete, and only the anonymous trash is left to delete off the main
+    /// thread.  nil when the rename fails (or there is nothing there): the caller deletes `url` itself, as before.
+    static func moveToTrash(_ url: URL) -> URL? {
+        let trash = url.deletingLastPathComponent().appendingPathComponent(trashPrefix + UUID().uuidString)
+        do {
+            try FileManager.default.moveItem(at: url, to: trash)
+            return trash
+        } catch {
+            return nil
+        }
+    }
+
+    /// The folders a storage delete leaves its `.trash-*` in: Documents (`extract/`, `shadercache/`, `Exports/`), `games/`, `imports/`,
+    /// `Exports/` and its game folders, `shaders/<profile>/`.
+    nonisolated static func trashParents() -> [URL] {
+        let fm = FileManager.default
+        let docs = Engine.documents
+        func subdirs(_ dir: URL) -> [URL] {
+            ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? [])
+                .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false }
+        }
+        let exports = docs.appendingPathComponent("Exports", isDirectory: true)
+        return [docs, Engine.gamesDir, Engine.importsDir, exports] + subdirs(exports)
+            + subdirs(docs.appendingPathComponent("shaders", isDirectory: true))
+    }
+
+    /// At launch: what a delete the app was killed in the middle of left as `.trash-*` goes, off the main thread.
+    static func purgeTrashAtLaunch() {
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            for dir in trashParents() {
+                for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where name.hasPrefix(trashPrefix) {
+                    try? fm.removeItem(at: dir.appendingPathComponent(name))
+                }
+            }
+        }
+    }
+
     /// Runs a delete off the main thread (`shadercache/` holds tens of thousands of files, `extract/` tens of GB): `ShaderPrep.clearing` is up meanwhile,
-    /// so no build, game or shader preparation starts under it, and the delete buttons stay off.
+    /// so the delete buttons stay off and the shader preparation waits.
     private static func removeOffMain(_ body: @escaping @Sendable () -> Int64) async -> Int64 {
         let prep = ShaderPrep.shared
         prep.setClearing(true)
         defer { prep.setClearing(false) }
         return await Task.detached(priority: .userInitiated, operation: body).value
+    }
+
+    /// Moves `url` to its trash now (`moveToTrash`), then deletes the trash off the main thread; when the rename fails, `url` itself is deleted there.
+    private static func trashAndRemove(_ url: URL, bytes: Int64) async -> Int64 {
+        let target = moveToTrash(url) ?? url
+        return await removeOffMain { try? FileManager.default.removeItem(at: target); return bytes }
     }
 
     /// `entry.bytes`, the size the page shows, is what it frees (not walked again).
@@ -286,28 +334,46 @@ enum Storage {
         let exportsDir = IPAExport.exportsDir
         if url.pathExtension.lowercased() == "ipa",
            url.deletingLastPathComponent().standardizedFileURL.path == exportsDir.standardizedFileURL.path {
-            return await removeOffMain { ExportedAppsModel.deleteIPA(at: url, exportsDir: exportsDir) }
+            return await deleteIPA(at: url, exportsDir: exportsDir)
         }
-        return await removeOffMain { try? FileManager.default.removeItem(at: url); return bytes }
+        return await trashAndRemove(url, bytes: bytes)
+    }
+
+    /// The IPA and its companions (`ExportedAppsModel.deletePlan`, read off the main thread: it opens the other IPAs' central directories)
+    /// are moved to their trash together on the main actor, then deleted off it.
+    private static func deleteIPA(at url: URL, exportsDir: URL) async -> Int64 {
+        let prep = ShaderPrep.shared
+        prep.setClearing(true)
+        defer { prep.setClearing(false) }
+        let plan = await Task.detached(priority: .userInitiated) { ExportedAppsModel.deletePlan(at: url, exportsDir: exportsDir) }.value
+        let ipa = moveToTrash(url) ?? url
+        let companions = plan.beside.map { (url: $0, target: moveToTrash($0) ?? $0) }
+        for c in companions { IPAExport.noteCompanion(c.url, written: false) }
+        await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            try? fm.removeItem(at: ipa)
+            for c in companions {
+                try? fm.removeItem(at: c.target)
+                IPAExport.removeFolderIfDone(c.url.deletingLastPathComponent())
+            }
+        }.value
+        return plan.freed
     }
 
     /// Frees `extract/`: the RomFS image and the rewritten modules are rebuilt from the container.  `bytes`: the size the page showed.
     @discardableResult
     static func clearExtract(bytes: Int64) async -> Int64 {
-        let url = Engine.documents.appendingPathComponent("extract")
-        return await removeOffMain { try? FileManager.default.removeItem(at: url); return bytes }
+        await trashAndRemove(Engine.documents.appendingPathComponent("extract"), bytes: bytes)
     }
 
     @discardableResult
     static func clearShaderCache(bytes: Int64) async -> Int64 {
-        let url = Engine.documents.appendingPathComponent("shadercache")
-        return await removeOffMain { try? FileManager.default.removeItem(at: url); return bytes }
+        await trashAndRemove(Engine.documents.appendingPathComponent("shadercache"), bytes: bytes)
     }
 
     @discardableResult
     static func clearExports(bytes: Int64) async -> Int64 {
-        let url = Engine.documents.appendingPathComponent("Exports")
-        return await removeOffMain { try? FileManager.default.removeItem(at: url); return bytes }
+        await trashAndRemove(Engine.documents.appendingPathComponent("Exports"), bytes: bytes)
     }
 
     static func openExports() {
