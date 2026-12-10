@@ -1358,6 +1358,8 @@ mod dlc_tests {
             .map(|r| {
                 r.flatten()
                     .map(|e| e.file_name().to_string_lossy().into_owned())
+                    // not the `<index>.img.inputs.json` stamp each image has next to it (C-1.15)
+                    .filter(|n| !n.ends_with(".inputs.json"))
                     .collect()
             })
             .unwrap_or_default();

@@ -281,22 +281,30 @@ pub fn exefs(n: &Nup, k: &Package, dst: &Path, opts: &Options) -> Result<()> {
     let tmp = tmp_beside(dst, ".partial");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
-    let total: u64 = files
-        .iter()
-        .try_fold(0u64, |acc, (_, i)| acc.checked_add(n.file_size(*i)))
-        .ok_or_else(|| Error::Msg("ExeFS total size overflows u64".into()))?;
-    let meter = Meter::new("ExeFS", opts, total, files.len() as u64);
-    for (nm, i) in &files {
-        let mut f = std::fs::File::create(tmp.join(std::ffi::OsStr::from_bytes(nm)))?;
-        use std::io::Write;
-        n.copy_with(*i, &mut |c| f.write_all(c), &opts.cancel, &mut |b| {
-            meter.add_bytes(b)
-        })?;
-        meter.file_done();
+    let write = || -> Result<()> {
+        let total: u64 = files
+            .iter()
+            .try_fold(0u64, |acc, (_, i)| acc.checked_add(n.file_size(*i)))
+            .ok_or_else(|| Error::Msg("ExeFS total size overflows u64".into()))?;
+        let meter = Meter::new("ExeFS", opts, total, files.len() as u64);
+        for (nm, i) in &files {
+            let mut f = std::fs::File::create(tmp.join(std::ffi::OsStr::from_bytes(nm)))?;
+            use std::io::Write;
+            n.copy_with(*i, &mut |c| f.write_all(c), &opts.cancel, &mut |b| {
+                meter.add_bytes(b)
+            })?;
+            meter.file_done();
+        }
+        meter.report(true);
+        replace_dir(&tmp, dst)?;
+        Ok(())
+    };
+    // a cancel, a full disk or a damaged file: the partial folder does not stay behind (it held up to 100+ MB, on the very disk that was full)
+    let r = write();
+    if r.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
     }
-    meter.report(true);
-    replace_dir(&tmp, dst)?;
-    Ok(())
+    r
 }
 
 /// removes `p`, a folder or a file, if it is there

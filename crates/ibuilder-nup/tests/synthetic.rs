@@ -1695,6 +1695,23 @@ fn an_exefs_folder_is_replaced_by_a_rename_never_deleted_first() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// An ExeFS extraction that fails (here cancelled) leaves no `ExeFS.partial` behind: it held a partial `main` until the next `.nup` build.
+#[test]
+fn a_failed_exefs_extraction_leaves_no_partial_folder() {
+    let d = tmp("exefs-cancel");
+    let p = container(&d, "g.nup", &[base(APP, small_tree())]);
+    let n = Nup::open(&p).unwrap();
+    let k = n.packages[0].clone();
+    let dst = d.join("ExeFS");
+    let opts = opts_with(1);
+    opts.cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(ibuilder_nup::extract::exefs(&n, &k, &dst, &opts).is_err());
+    assert!(!d.join("ExeFS.partial").exists());
+    assert!(!dst.exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A DirectArchive pack that fails before its image replaces the old one leaves the old sidecar as it was: the new sidecar was written
 /// over `<img>.src` first, and the old image then read its data through the new container's segments.
 #[test]

@@ -285,3 +285,60 @@ fn an_update_file_of_one_title_names_the_title_of_a_collection() {
     assert_eq!(romfs(&out), b.image);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// One game, base + update in one file, with no title named: its own programme is built, never its sub-programme `A + 1` (the largest complete
+/// programme, which the old choosers took: `resolve_title` only restricted a container of several applications).
+#[test]
+fn a_single_game_file_never_builds_its_sub_programme() {
+    let (a, _) = sets();
+    let dir = tmp("one-sub");
+    let one = dir.join("One.nsp");
+    std::fs::write(&one, g::pfs0_owned(&a.entries())).unwrap();
+    let keys = g::keys();
+    let r = extract::extract_to(&one, &keys, &dir.join("plain")).unwrap();
+    assert_eq!(r.title_id, A);
+    assert_eq!(r.program, a.base.0);
+    assert_eq!(romfs(&dir.join("plain")), a.base_image);
+    let c = Opened::open(&one, &keys, &Options::default()).unwrap();
+    let l = extract::logical_romfs(&c, &keys, &Options::default()).unwrap();
+    assert_eq!(l.source().title_id, A);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Base + update in one file hold two controls of the title (same key generation, the base's first): the merge writes the update's own (the one its
+/// CNMT `0x81` lists), not the base's stale `control.nacp`.
+#[test]
+fn a_merge_in_one_file_writes_the_updates_control() {
+    let (a, _) = sets();
+    let dir = tmp("one-control");
+    let control2 = (
+        format!("a0{:030x}.nca", 7),
+        g::retitled(g::control_nca(&g::nacp_named("Game A v2")), A),
+    );
+    let patch_meta = (
+        a.patch_meta.0.clone(),
+        g::meta_nca(
+            0x81,
+            A | 0x800,
+            a.update_version,
+            Some(A),
+            &[g::content_id_of(&a.update.0), g::content_id_of(&control2.0)],
+        ),
+    );
+    let one = dir.join("One.nsp");
+    std::fs::write(
+        &one,
+        g::pfs0_owned(&[
+            a.base.clone(),
+            a.control.clone(),
+            a.base_meta.clone(),
+            a.update.clone(),
+            control2.clone(),
+            patch_meta,
+        ]),
+    )
+    .unwrap();
+    let r = extract::extract_with_update(&one, &one, &g::keys(), &dir.join("out")).unwrap();
+    assert_eq!(r.control.as_deref(), Some(control2.0.as_str()));
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -318,7 +318,9 @@ final class RemoteCovers: ObservableObject {
             for (r, ext) in todo where !r.remote.contains(where: { $0 == "\t" || $0 == "\n" || $0 == "\r" }) { items += "\(key(r))\t\(url.appendingPathComponent(r.remote).path)\t\(r.size)\t\(ext)\n" }
         }
         defer { if scoped { root?.stopAccessingSecurityScopedResource() } }
-        var cap = 64 * 1024
+        // sized for the batch (a line is ~60 bytes, more with a failure message): a result too long for the buffer runs the WHOLE batch again (every
+        // cover read twice over the network), so the larger second try stays only for unusually long messages
+        var cap = max(64 * 1024, todo.count * 512)
         for _ in 0..<2 {
             var buf = [CChar](repeating: 0, count: cap)
             var rc: Int32 = -1

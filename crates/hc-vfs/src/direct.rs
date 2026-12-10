@@ -312,6 +312,8 @@ impl Shared {
         st.inflight.remove(&block);
         match data {
             Ok(d) => {
+                // an earlier failure of this block (a readahead nobody waited for) is over: a later read must not report it
+                st.failed.remove(&block);
                 let existing_main = st.blocks.get(&block).map(|s| s.in_main).unwrap_or(false);
                 st.blocks.insert(
                     block,
@@ -815,7 +817,10 @@ impl DirectRomFs {
                     continue;
                 }
                 let b = first + i as u64;
-                if let Some(e) = st.failed.remove(&b) {
+                // a failure is this read's only when it waited for the block (pinned): one recorded before (a readahead nobody waited for) is dropped and the block asked again
+                if let Some(e) = st.failed.remove(&b)
+                    && pinned[i]
+                {
                     for (j, p) in pinned.iter().enumerate() {
                         if *p {
                             st.unpin(first + j as u64);
@@ -1338,6 +1343,36 @@ mod tests {
                 });
             }
         });
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A block whose readahead failed while nobody waited for it is read again, not reported as a failure of a later read (one block or several);
+    /// and a block decoded since is not one that failed.
+    #[test]
+    fn a_failure_nobody_waited_for_does_not_fail_a_later_read() {
+        let dir = tmpdir("stale-fail");
+        let (files, empty) = g::sample_files();
+        let image = g::romfs(&files, &empty);
+        let nsp = dir.join("game.nsp");
+        fs::write(
+            &nsp,
+            g::pfs0(&[("prog.nca", g::program_nca(g::exefs(b"MAIN"), &image))]),
+        )
+        .unwrap();
+        let spec = Spec {
+            container: nsp,
+            update: None,
+            aoc: None,
+            title: None,
+        };
+        let m = DirectRomFs::open_with(&spec, keys(), small(), None).unwrap();
+        m.shared.insert(1, Err("EIO".into()));
+        let mut b = vec![0u8; 3 * 4096];
+        assert_eq!(m.read_at(0, &mut b).unwrap(), b.len());
+        assert!(b[..] == image[..b.len()]);
+        m.shared.insert(5, Err("EIO".into()));
+        m.shared.insert(5, Ok(image[5 * 4096..6 * 4096].to_vec()));
+        assert!(m.shared.state.lock().unwrap().failed.is_empty());
         fs::remove_dir_all(&dir).ok();
     }
 

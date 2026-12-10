@@ -876,6 +876,25 @@ fn the_kill_is_said_and_a_build_can_continue_another() {
     assert!(!fx.p("gameapp.continue.run").exists() && take_continue(&fx.ctx).is_empty());
 }
 
+#[test]
+fn a_continue_note_of_another_game_is_ignored() {
+    // game A stopped for its shaders (gameapp.continue), then game B was started: B reads its own container, never A's extract/
+    let mut fx = Fx::new();
+    fx.set_cfg("game", "B.nsp");
+    write(
+        fx.p("gameapp.continue"),
+        "game=A.nsp\nstage=3\nwhy=memory between the rewrite and the shaders\n",
+    );
+    assert!(take_continue(&fx.ctx).is_empty());
+    assert!(fx.log.contains("another game (A.nsp) is ignored"));
+    assert!(!fx.p("gameapp.continue").exists(), "used once");
+    write(fx.p("gameapp.continue"), "game=B.nsp\nstage=3\n");
+    assert_eq!(
+        take_continue(&fx.ctx).get("stage").map(String::as_str),
+        Some("3")
+    );
+}
+
 // ---- the restart between the rewrite and the shaders --------------------------------------------------------------------------------------------------------------------
 
 #[test]

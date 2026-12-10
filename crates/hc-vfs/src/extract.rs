@@ -1978,14 +1978,17 @@ fn choose_program<'a>(
     Ok((source[position], candidates, found))
 }
 
-/// The control NCA: same title as the program, else any; the highest key generation wins.
-fn choose_control(ncas: &[NcaEntry], title: u64) -> Option<usize> {
-    let mut best: Option<(usize, (u8, u8))> = None;
+/// The control NCA: same title as the program, else any; then one `listed` names (the update's
+/// own control, when base and update are one file and both controls carry the title); the highest
+/// key generation wins.
+fn choose_control(ncas: &[NcaEntry], title: u64, listed: &[[u8; 16]]) -> Option<usize> {
+    let mut best: Option<(usize, (u8, u8, u8))> = None;
     for (i, n) in ncas.iter().enumerate() {
         if n.h.content != Content::Control {
             continue;
         }
-        let score = ((n.h.title_id == title) as u8, n.h.generation);
+        let named = content_id(&n.r.name).is_some_and(|id| listed.contains(&id));
+        let score = ((n.h.title_id == title) as u8, named as u8, n.h.generation);
         if best.map(|(_, s)| score > s).unwrap_or(true) {
             best = Some((i, score));
         }
@@ -2913,8 +2916,11 @@ fn base_program(ncas: &[NcaEntry], title: u64, cnmts: &[Cnmt]) -> Option<usize> 
 //   programmes, its update's version and its name;
 // * [`Options::title`] picks one: every chooser then only looks at programme NCAs **of that title
 //   id**, and the update merged is that title's CTR-Ex programme, never another's;
-// * with no title, a container whose CNMTs list **one** application (or none) reads exactly as
-//   before; one that lists several builds [`default_application_id`]: the application whose own
+// * with no title, a container whose CNMTs list **one** application reads that application's
+//   programmes only (its sub-programmes `application + n` are never the programme built, nor the
+//   update merged: the same measured failure on a single game holding base + update in one file);
+//   one listing none reads as before (every programme); one that lists several builds
+//   [`default_application_id`]: the application whose own
 //   programme (base programme + its update programme, both of the application's id: never a
 //   sub-programme) is the largest, ties to the lowest id.  The others are logged.
 // * base and update in two files, no title: when the base file lists exactly one application,
@@ -2959,20 +2965,23 @@ fn default_of(srcs: &[&Source], cnmts: &[Cnmt]) -> Option<u64> {
 }
 
 /// The title the choosers are restricted to: [`Options::title`] when given (checked against the
-/// programme NCAs of `srcs`), else the default application of a container of several, else `None`
-/// (one application or none: the choosers see every programme, as they always have).
+/// programme NCAs of `srcs`), else the default application of a container of several, else the one
+/// application listed when a programme of its id is there, else `None` (no application: the
+/// choosers see every programme, as they always have).
 fn resolve_title(
     srcs: &[&Source],
     cnmts: &[Cnmt],
     opts: &Options<'_>,
 ) -> Result<Option<u64>, Error> {
-    if let Some(t) = opts.title {
-        let held = srcs.iter().any(|s| {
+    let held = |t: u64| {
+        srcs.iter().any(|s| {
             s.ncas
                 .iter()
                 .any(|n| n.h.content == Content::Program && n.h.title_id == t)
-        });
-        if !held {
+        })
+    };
+    if let Some(t) = opts.title {
+        if !held(t) {
             return Err(Error::NoSuchTitle {
                 title: t,
                 applications: application_ids(cnmts),
@@ -2982,6 +2991,10 @@ fn resolve_title(
         return Ok(Some(t));
     }
     let apps = application_ids(cnmts);
+    if apps.len() == 1 && held(apps[0]) {
+        // one game: its own programmes only, never a sub-programme `application + n` (larger, or with the largest CTR-Ex section)
+        return Ok(Some(apps[0]));
+    }
     if apps.len() < 2 {
         return Ok(None);
     }
@@ -3166,7 +3179,7 @@ pub fn applications(c: &Opened, keys: &Keys, opts: &Options<'_>) -> Vec<Applicat
                     })
                 })
                 .collect();
-            let name = choose_control(&src.ncas, app).and_then(|i| {
+            let name = choose_control(&src.ncas, app, &[]).and_then(|i| {
                 let n = &src.ncas[i];
                 match control_file(&src.f, keys, n, src.ticket_for(n), opts, CONTROL_NACP) {
                     Ok(Some(nacp)) => nacp_name(&nacp),
@@ -3381,7 +3394,7 @@ pub fn extract_to_with(
         write_romfs(program, &facts, out_dir, &mut report, opts)?;
     }
 
-    match choose_control(&src.ncas, program.h.title_id) {
+    match choose_control(&src.ncas, program.h.title_id, &[]) {
         Some(i) => {
             let control = &src.ncas[i];
             opts.say(format!(
@@ -3645,7 +3658,15 @@ pub fn extract_with_update_with(
         write_merged_romfs(update, &merged, out_dir, &mut report, opts)?;
     }
 
-    match choose_control(&update_src.ncas, update.h.title_id) {
+    // the update's own control (its CNMT `0x81` lists it): base and update in one file hold two
+    // controls of the title, often of one key generation, the base's first
+    let update_id = content_id(&update.r.name);
+    let listed: Vec<[u8; 16]> = cnmts
+        .iter()
+        .filter(|c| c.kind == 0x81 && update_id.is_some_and(|id| c.contents.contains(&id)))
+        .flat_map(|c| c.contents.iter().copied())
+        .collect();
+    match choose_control(&update_src.ncas, update.h.title_id, &listed) {
         Some(i) => {
             let control = &update_src.ncas[i];
             opts.say(format!(
