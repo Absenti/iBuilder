@@ -170,7 +170,7 @@ index 0000000..2b9c0be
 +    return is_cube_target && has_color && !vis_counting && !rast_discard && !has_sw_or_img;
 +}
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index cbca6aa..c36a3c2 100644
+index 4a56b28..df1da26 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -60,6 +60,7 @@
@@ -181,7 +181,7 @@ index cbca6aa..c36a3c2 100644
  #include "nvn_warm_head.h"   // DM_PSO_PREPARE_PERCENT: the head of the prewarm lists built before the first frame (pure C, dm/gfx/tests/t_warm_head.c)
  #include "msl_image.h"
  #include "../msl_mount.h"
-@@ -14359,7 +14360,51 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
+@@ -14358,7 +14359,51 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
      if (g_sview_u[sid]) { *rid_out = g_srid_u[sid]; return (__bridge id<MTLSamplerState>)g_sview_u[sid]; }
      return nil;
  }
@@ -233,7 +233,7 @@ index cbca6aa..c36a3c2 100644
  static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
      if (sid == SAMP_POOL_ZERO) return samp_pool_zero();
      if (g_spool_n && sid >= g_spool_n) { if (!g_stat_samp_oob++) MLOG("sampler ID %d outside the pool (capacity %d) treated as an empty slot", sid, g_spool_n); return nil; }
-@@ -14381,12 +14426,28 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
+@@ -14380,12 +14425,28 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
      d.lodBias = nvn_lod_bias_apply(p.minf, p.magf, p.cmp_mode, p.reduction, p.lod_min, p.lod_max,
                                     p.lod_bias < -16 ? -16 : p.lod_bias > 15.99f ? 15.99f : p.lod_bias,
                                     g_lod_bias_extra);   // SetLodBias: Maxwell's sampler bias, Metal 26's range [-16, 15.99]
@@ -262,7 +262,7 @@ index cbca6aa..c36a3c2 100644
      d.maxAnisotropy = aniso < 1 ? 1 : aniso > 16 ? 16 : (NSUInteger)aniso;
      if (p.cmp_mode) d.compareFunction = (MTLCompareFunction)(p.cmp_func - 1);
      // Reduction (NVN 1 min / 2 max): the minimum or maximum of the texels a filtered sample covers, per channel (Metal 26). Pokémon Legends: Z-A builds its depth pyramid with a min sampler
-@@ -27670,6 +27731,50 @@ static inline int skip_shadow_draw_enabled(void) {
+@@ -27671,6 +27732,50 @@ static inline int skip_shadow_draw_enabled(void) {
      }
      return g_skip_shadows;
  }
@@ -313,7 +313,7 @@ index cbca6aa..c36a3c2 100644
  static __attribute__((noinline, cold)) int skip_fs_draw_slow(__unsafe_unretained NvProg *pr);
  static inline int skip_fs_draw(__unsafe_unretained NvProg *pr) {   // DM_NVN_SKIP_FS (diagnostic), also for task / mesh draws
      if (__builtin_expect(g_skip_fs_n == 0 && g_ub_n == 0, 1)) return 0;
-@@ -29406,15 +29511,23 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -29407,15 +29512,23 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
          if (bound_pr && (dw ? dw->prim : di->prim) == 14 && bound_pr->sh[3] && bound_pr->sh[4]) {   // patches, with or without a geometry shader after the domain: nvn_tess.inc
              if ((dw && dw->mdi_cnt && !mdi_live(dw->mdi_cnt, dw->mdi_i)) || (di && di->mdi_cnt && !mdi_live(di->mdi_cnt, di->mdi_i))) return;
              if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(bound_pr, di);
@@ -337,7 +337,7 @@ index cbca6aa..c36a3c2 100644
              geo_draw(bound_pr, dw, di, 0); return;
          }
      }
-@@ -29441,9 +29554,8 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -29442,9 +29555,8 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
      if (g_nubd && (g_enc || ubd_lazy()) && ubd_conflict(pr, dw, di)) { g_ubd_conflicts++; rp_end(); ubd_land(); }   // land the deferred inline updates before this draw (see ubd_conflict)
      if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_conflict_prog(pr, dw, di)) rt_mirror_drain();
      if (__builtin_expect(g_vsdump_on != 0, 0)) vertex_dump(pr->sh[0], dw, di);
@@ -349,7 +349,7 @@ index cbca6aa..c36a3c2 100644
          uint64_t s_; int lv = 0, sl = 0; rt_sub(&R.rt, 8, &s_, &lv, &sl);
          const tex_t *dt = R.rt.depth;
          nvn_skip_shadow_desc sd = {
-@@ -29455,7 +29567,51 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -29456,7 +29568,51 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
              .rast_discard = S.rast_discard != 0,
              .has_sw_or_img = !pr || prog_swrites(pr) != 0 || pr->c_img > 1,
          };
@@ -402,7 +402,7 @@ index cbca6aa..c36a3c2 100644
      }
      if (__builtin_expect(g_nlc != 0, 0)) {
          uint64_t l0 = g_lc_landed;
-@@ -33168,6 +33324,13 @@ void mtl_exec(const uint8_t *p) {
+@@ -33169,6 +33325,13 @@ void mtl_exec(const uint8_t *p) {
              case OP_CLEAR_DS: {
                  const p_clear_ds *c = a;
                  if (g_rc_skip) { PD("c %llu depth-stencil clear skipped by conditional rendering", g_stat_pass); break; }

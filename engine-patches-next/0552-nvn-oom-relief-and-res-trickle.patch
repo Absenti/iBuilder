@@ -2,7 +2,7 @@
 # engine-patches-next only: OOM allocation trim+retry (DM_MEMORY_OOM_TRIM), malloc_zone_pressure_relief on critical memory pressure (DM_MEMORY_RELIEF), and chunked residency commits (DM_NVN_RES_TRICKLE_MB); test t_oom_relief.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 4eaa244..345a534 100644
+index f29591d..f454026 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -1202,6 +1202,7 @@ static inline void fam_mark_valid(id<MTLTexture> t) {
@@ -246,7 +246,7 @@ index 4eaa244..345a534 100644
          res_add(b);
          memset(b.contents, 0, C1_BANK_SIZE);
          [g_c1_banks addObject:b];
-@@ -33623,6 +33754,7 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
+@@ -33625,6 +33756,7 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO];
      td.storageMode = MTLStorageModePrivate; td.usage = usage;
      id<MTLTexture> t = [g_dev newTextureWithDescriptor:td];
@@ -254,7 +254,7 @@ index 4eaa244..345a534 100644
      if (!t) { MLOG("[RED] present upscaling: cannot create the %s (%lux%lu format %lu)", label.UTF8String, (unsigned long)w, (unsigned long)h, (unsigned long)pf); return nil; }
      t.label = label; res_add(t); res_commit();
      return *slot = t;
-@@ -34142,7 +34274,9 @@ static void present_shot(id<MTLTexture> src, const char *path, const int crop[4]
+@@ -34144,7 +34276,9 @@ static void present_shot(id<MTLTexture> src, const char *path, const int crop[4]
          g_pring[k].tex = g_pring[k].view = nil;
          MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width height:src.height mipmapped:NO];
          d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead | (need_view ? MTLTextureUsagePixelFormatView : 0);

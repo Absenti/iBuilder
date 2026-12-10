@@ -5,10 +5,10 @@
 # --- header of the shipped patch (iOSBuilder paches/0007-msl-source-at-runtime.patch), unchanged ---
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 5d66c68..5053c0b 100644
+index 977250e..0f63b86 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -11966,10 +11966,11 @@ @implementation NvBfFn @end
+@@ -11964,10 +11964,11 @@ @implementation NvBfFn @end
  #include "nvn_feedback.h"
  @class NvRayProgram;
  enum { PROG_ST_MESH = 1u << 6, PROG_ST_UNKNOWN = 1u << 7 };   // NvProg.stages: bits 0..5 = sh[0..5] (loaded or not), PROG_ST_MESH = NVN2 mesh in slot 4, PROG_ST_UNKNOWN = any stage unresolved
@@ -22,7 +22,7 @@ index 5d66c68..5053c0b 100644
  @implementation WarmItem @end
  static NSMutableDictionary<NSString *, NvShader *> *g_shcache;
  
-@@ -12305,7 +12306,106 @@ static int lib_copy_mode(void) {
+@@ -12303,7 +12304,106 @@ static int lib_copy_mode(void) {
      }
      return lib;
  }
@@ -129,7 +129,7 @@ index 5d66c68..5053c0b 100644
      int fd = open(path.fileSystemRepresentation, O_RDONLY); struct stat st;
      if (fd < 0) {   // not in the folder: the library's image, whose one descriptor is shared
          int open_errno = errno, slot = -1; romfs_img *img; const img_ent *x = msl_image_file_slot(path, &img, &slot); msl_map f;
-@@ -12670,6 +12770,7 @@ static int cs_fn_lazy(NvShader *cs) {
+@@ -12668,6 +12768,7 @@ static int cs_fn_lazy(NvShader *cs) {
      if (stage == 2 && !j) return nil;   // missing geometry translation: the caller's red line says so
      NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", dir, pc];
      id<MTLLibrary> lib = lib_from_file(lp, &e);
@@ -137,7 +137,7 @@ index 5d66c68..5053c0b 100644
      if (!lib || !j) { MLOG("[RED] failed to load shader %s: %s", pc.UTF8String, e ? e.localizedDescription.UTF8String : "no reflection json"); shader_missing_note(pc.UTF8String); return nil; }
      if (![j[@"chain"] isEqual:@DMSH_CHAIN]) { MLOG("[RED] shader %s has translation chain version %s, but this host expects %s", pc.UTF8String, [[j[@"chain"] description] UTF8String], DMSH_CHAIN); return nil; }
      if (layer && !j[@"entry_layer"]) { MLOG("[RED] vertex shader %s has no layer entry points", pc.UTF8String); return nil; }
-@@ -12800,9 +12901,11 @@ static int progpf_first(NSString *pc) {
+@@ -12798,9 +12899,11 @@ static int progpf_first(NSString *pc) {
          return o;
      }
      uint64_t bt = bp_now(); o = shader_load_z(pc, stage, 0, zero, gen);
@@ -150,7 +150,7 @@ index 5d66c68..5053c0b 100644
      g_bp_lib_n++; g_bp_lib_ns += bp_now() - bt;
      return o;
  }
-@@ -12877,18 +12980,10 @@ static uint8_t prog_stage_bit(NSString *stage) {
+@@ -12875,18 +12978,10 @@ static uint8_t prog_stage_bit(NSString *stage) {
  static inline void *prog_fast(const prog_t *p) { return p && p == g_pg_lp && p->serial == g_pg_lser && g_ser_gen == g_pg_lgen ? (__bridge void *)g_pg_lpr : NULL; }
  static inline void *prog_get_v(const prog_t *p) { void *f = prog_fast(p); return f ? f : prog_get_ref(p); }
  #define PROG_GET(p) ((__bridge NvProg *)prog_get_v(p))   // into an __unsafe_unretained variable: no retain, release or autorelease
@@ -172,7 +172,7 @@ index 5d66c68..5053c0b 100644
          // Key = sha256(first 0x880 bytes of the control section + code area): many of Mario's shaders share a control section but differ in code (dm/gfx/tools/shader_split.py). It was computed at SetShaders (hle_nvn.c): by now the game may have freed the control section
          uint8_t md[8]; if (!prog_key(p, i, md)) MDIE("program stage %u has no shader key", i);
          NSString *k = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]];
-@@ -12909,12 +13004,59 @@ static uint8_t prog_stage_bit(NSString *stage) {
+@@ -12907,12 +13002,59 @@ static uint8_t prog_stage_bit(NSString *stage) {
          int st = stage_of(stage);
          if (st >= 6) MDIE("[RED] ray-tracing modules require a ray-tracing program builder");
          o->stages |= prog_stage_bit(stage);
@@ -233,7 +233,7 @@ index 5d66c68..5053c0b 100644
      if (p->serial) { serial_put(p->serial, o); return (__bridge void *)o; }   // the serial table holds it
      return (void *)CFAutorelease(CFBridgingRetain(o));   // a program with no serial: alive until the caller's pool drains, as a returned object was
  }
-@@ -15405,9 +15547,12 @@ static inline __attribute__((always_inline)) void udc_note_draw(__unsafe_unretai
+@@ -15403,9 +15545,12 @@ static inline __attribute__((always_inline)) void udc_note_draw(__unsafe_unretai
      // if nothing changed (stale argument blocks, PR #2249). It can when the bound combination is the next to be replaced: more than NCMP combinations, a hit on the oldest, then a miss
      if (&cp[i] == S.prog) i = next++ % NCMP;
      if (cp[i].serial) serial_del(cp[i].serial);
@@ -249,7 +249,7 @@ index 5d66c68..5053c0b 100644
      memset(&cp[i], 0, sizeof cp[i]); cp[i].magic = MAGIC('P', 'R', 'O', 'G'); cp[i].serial = nvn_new_serial(); serial_put(cp[i].serial, o);
      { static int once; if (!once++) MLOG("per-stage program binding: first combined program (vertex %s fragment %s)", o->sh[0] ? o->sh[0]->key : "-", o->sh[1] ? o->sh[1]->key : "-"); }
      return &cp[i];
-@@ -18801,7 +18946,13 @@ static int pre_later_take(PreLater *l, int wait) {
+@@ -18799,7 +18944,13 @@ static int pre_later_take(PreLater *l, int wait) {
  // run, a name in the library, under g_pre_fail_lock
  static _Atomic int g_pre_nolib; static NSString *g_pre_nolib_file;
  // Whether the library has the file: in its folder, in its image (msl_image_file), or in the DM_ROMFS shader trailer

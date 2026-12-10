@@ -70,7 +70,7 @@ index c636fba..dd3dd44 100644
          return s;
      }
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 68aef8d..82bd01c 100644
+index e4b558f..334dc40 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -218,7 +218,7 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
@@ -146,7 +146,7 @@ index 68aef8d..82bd01c 100644
      os_unfair_lock_unlock(&g_dva_lk);
  }
  // mtl_arch_save's part (going to the background, the graceful exit, atexit). Going to the background (wait_ms <= 0, nothing waits for it): inside a background task, what is already
-@@ -14345,7 +14372,14 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
+@@ -14344,7 +14371,14 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
      d.sAddressMode = wrapm(p.ws); d.tAddressMode = wrapm(p.wt); d.rAddressMode = wrapm(p.wr);
      float lod_min, lod_max; samp_lod_clamp(p.lod_min, p.lod_max, &lod_min, &lod_max);
      d.lodMinClamp = lod_min; d.lodMaxClamp = lod_max;
@@ -162,7 +162,7 @@ index 68aef8d..82bd01c 100644
      if (g_aniso_floor < 0) {
          g_aniso_floor = nvn_aniso_env(getenv("DM_NVN_ANISO"));
          if (g_aniso_floor) MLOG("DM_NVN_ANISO: surface samplers filter with anisotropy %d or more", g_aniso_floor);
-@@ -30054,8 +30088,8 @@ static void dispatch_(const p_dispatch *dp) {
+@@ -30055,8 +30089,8 @@ static void dispatch_(const p_dispatch *dp) {
      image_prepare(pr, 0x20);
      // NDVE needs the prepared bindings and sees the whole sequence even when a translated pipeline is unavailable.
      if (ndve >= 0 && ndve_engine_dispatch(cs, ndve)) return;

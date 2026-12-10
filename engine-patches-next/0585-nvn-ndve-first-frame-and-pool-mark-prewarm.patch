@@ -16,10 +16,10 @@
 # compute_pool_variants_case. Chain identity unchanged.
 #
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 1a8734c..06f9a7b 100644
+index 7f65545..54e5b42 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -19635,6 +19635,11 @@ static void warm_enqueue(WarmItem *item) {
+@@ -19634,6 +19634,11 @@ static void warm_enqueue(WarmItem *item) {
  static NSArray<WarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) {
      return warm_parse_cap(paths, 0, lines, NULL);
  }
@@ -31,7 +31,7 @@ index 1a8734c..06f9a7b 100644
  static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
      @autoreleasepool {
          if (warm_task_abort(st)) return;
-@@ -19646,12 +19651,23 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+@@ -19645,12 +19650,23 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
              g_warm_done++; return;
          }
          if (t->kind == 2) {
@@ -59,7 +59,7 @@ index 1a8734c..06f9a7b 100644
              g_warm_done++; return;
          }
          pso_skey sk; [t->rs[0] getBytes:&sk length:sizeof sk];
-@@ -30037,7 +30053,7 @@ static void warm_claim(void) {
+@@ -30038,7 +30054,7 @@ static void warm_claim(void) {
          } else {
              NvShader *cs = g_shcache[item->key];
              if (!cs) { cs = item->shader; if (!g_shcache) g_shcache = [NSMutableDictionary dictionary]; g_shcache[item->key] = cs; g_warm_claim_shaders++; }

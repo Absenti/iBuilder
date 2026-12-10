@@ -1,6 +1,6 @@
 # RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): hle_oodle.c: upstream's oodle_silence_printf on our _try lookups
 diff --git a/dm/host/hle_oodle.c b/dm/host/hle_oodle.c
-index 6c34135..26f9739 100644
+index 6c34135..1eebe95 100644
 --- a/dm/host/hle_oodle.c
 +++ b/dm/host/hle_oodle.c
 @@ -11,33 +11,55 @@
@@ -198,7 +198,7 @@ index 6c34135..26f9739 100644
  }
  static int64_t dec_run(const void *c, int64_t cl, void *r, int64_t rl, void *scratch, int64_t scratch_n, int legacy_lzna) {
      // LZNA (block decoder 5) predates Oodle's fuzz-safe API. The offline ZIP reader requests this only for an LZNA entry from the extracted game.
-@@ -332,3 +386,95 @@ void dm_oodle_serve_maybe(int late) {
+@@ -332,3 +386,96 @@ void dm_oodle_serve_maybe(int late) {
      LOG("DM_OODLE_SERVE: %llu requests, %llu failed", (unsigned long long)n, (unsigned long long)bad);
      fflush(stderr); _exit(bad ? 1 : 0);
  }
@@ -229,7 +229,8 @@ index 6c34135..26f9739 100644
 +        if (err_buf && err_cap) snprintf(err_buf, err_cap, "dm_oodle_open: out of memory");
 +        return -1;
 +    }
-+    for (char *t = strtok(copy, " ,"); t && nmod < 16; t = strtok(NULL, " ,")) names[nmod++] = t;
++    char *save = NULL;
++    for (char *t = strtok_r(copy, " ,", &save); t && nmod < 16; t = strtok_r(NULL, " ,", &save)) names[nmod++] = t;
 +    if (nmod == 0) names[nmod++] = "main";
 +    load_modules(flat_dir, names, nmod);
 +    free(copy);

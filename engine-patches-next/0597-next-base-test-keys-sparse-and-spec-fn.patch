@@ -6,9 +6,10 @@
 # WHAT IT CHANGES: dm/gfx/tests/t_pso_warm.m, dm/gfx/tests/t_vk_msl_src.m, dm/host/tests/t_oodle.c (tests only). Chain identity unchanged.
 
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
+index 53373c6..ef79a43 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
-@@ -606,7 +606,7 @@
+@@ -607,7 +607,7 @@ static void ndve_lazy_case(NSString *dir) {
          EXPECT("NDVE convolution handed back to the game: its pipeline", 1, ps != nil);
          EXPECT("NDVE convolution handed back: function and argument encoder as a full load's", 1,
                 lazy->fn != nil && !lazy->fn_lazy && lazy->arg_len == eager->arg_len && (lazy->ae != nil) == (eager->ae != nil) && [lazy->fn.name isEqualToString:eager->fn.name]);
@@ -17,7 +18,7 @@ diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
          EXPECT("NDVE convolution: its pipeline kept", 1, hm_get_id(&g_cps, &k) == ps);
          EXPECT("NDVE convolution: the next dispatch finds it", 1, dispatch_pso(lazy) == ps);
      }
-@@ -647,9 +647,9 @@
+@@ -648,9 +648,9 @@ static void ab_case(NSString *dir) {
      EXPECT("NDVE convolution prewarmed in full", 1, conv && conv->fn && !conv->fn_lazy);
      for (NvShader *sh in @[pool ?: (id)NSNull.null, conv ?: (id)NSNull.null]) {
          if ((id)sh == NSNull.null) continue;
@@ -30,9 +31,10 @@ diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
      [g_shmap removeObjectForKey:@"ba079f68ae288dba"];
      g_shcache = nil; nvn_hm_clear(&g_cps, hm_rel);
 diff --git a/dm/gfx/tests/t_vk_msl_src.m b/dm/gfx/tests/t_vk_msl_src.m
+index 589de7c..3ef5d95 100644
 --- a/dm/gfx/tests/t_vk_msl_src.m
 +++ b/dm/gfx/tests/t_vk_msl_src.m
-@@ -87,7 +87,7 @@
+@@ -87,7 +87,7 @@ int main(int argc, char **argv) { @autoreleasepool {
      VkShaderModule ms = module(wspec, sizeof wspec);
      CHECK(ms && ms->fn && ms->fn.functionConstantsDictionary.count == 1, "a function with a specialization constant");
      int c7 = 7; VkSpecializationMapEntry me = {0, 0, 4}; VkSpecializationInfo si = {1, &me, 4, &c7};
@@ -42,9 +44,10 @@ diff --git a/dm/gfx/tests/t_vk_msl_src.m b/dm/gfx/tests/t_vk_msl_src.m
      NSError *ce = nil;
      CHECK(!layer_fn_cv([NSString stringWithFormat:@"vk_%s", knone], [MTLFunctionConstantValues new], &ce) && ce, "layer_fn_cv of a name without a library: nil and an error");
 diff --git a/dm/host/tests/t_oodle.c b/dm/host/tests/t_oodle.c
+index 5964d68..8224888 100644
 --- a/dm/host/tests/t_oodle.c
 +++ b/dm/host/tests/t_oodle.c
-@@ -8,6 +8,10 @@
+@@ -8,6 +8,10 @@ static module_t test_modules[1];
  module_t *g_mod = test_modules;
  int g_nmod = 1;
  void *module_sym(module_t *m, const char *name) { (void)m; (void)name; return NULL; }

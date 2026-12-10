@@ -33,10 +33,10 @@
 # Apply with: patch -p1, to the tree after engine-patches-next/0550, in the order of the numbers of this folder (scripts/build-host.sh does).
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 3f0509a..8bc0ae7 100644
+index ebd4e60..4b0ee5b 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -36447,3 +36447,70 @@ static int msf_cut(void) {
+@@ -36449,3 +36449,70 @@ static int msf_cut(void) {
      return msf_prove(&x, end, ndraw) != 0;
  }
  #pragma clang attribute pop

@@ -15,7 +15,7 @@
 # Tests (M1 Pro): t_mem_headroom 18 checks x 3 (on, DM_MEM_PRESSURE=0, DM_NVN_MEM_PRESSURE=0), 0 failed; in HOST_TESTS_EXTRA of the switch (scripts/lib-engine-next.sh).
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 8bc0ae7..4eaa244 100644
+index 4b0ee5b..f29591d 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -1368,6 +1368,43 @@ static void mem_pressure_start(void) {

@@ -26,10 +26,10 @@ index 9d71ba1..3fdba04 100644
      pthread_mutex_unlock(&g_slot_mu);
  }
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 96ade79..634c69e 100644
+index fadec6e..ceb6532 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -680,7 +680,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -681,7 +681,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      g_pso_fsfn = nil; g_pso_lmap = NULL; g_pso_fz = (pso_fz_desc){0};
      g_ev = nil; g_ext_ev = nil;
      g_read_ev = nil; g_read_v = 0;

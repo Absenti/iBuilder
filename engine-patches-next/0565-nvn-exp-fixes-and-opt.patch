@@ -122,10 +122,10 @@ index 2b9c0be..a2fb636 100644
 +    r->pos = (uint8_t)((r->pos + 1u) % (sizeof r->serials / sizeof r->serials[0]));
 +}
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index c36a3c2..efb86e2 100644
+index df1da26..3049704 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -10236,6 +10236,7 @@ int mtl_tex_release(tex_t *t) {
+@@ -10235,6 +10235,7 @@ int mtl_tex_release(tex_t *t) {
  // ---------- Render passes: SetRenderTargets opens a new pass; clears before the first command in the pass are folded into the load action ----------
  static struct {
      p_set_rt rt; int has_rt;
@@ -133,7 +133,7 @@ index c36a3c2..efb86e2 100644
      uint8_t clear_c[8]; MTLClearColor cc[8]; uint64_t clear_c_bar[8];   // clear_c_bar[i]: g_fb_bar + 1 when OP_CLEAR_COLOR ran (0 = unset -> current g_fb_bar)
      uint8_t clear_d, clear_s; double cd; uint32_t cs;
      p_scissor sc; int has_sc;
-@@ -14370,12 +14371,10 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
+@@ -14369,12 +14370,10 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
  static __attribute__((noinline, cold)) void gfx_feat_note_slow(uint32_t bit) {
      os_unfair_lock_lock(&g_gfx_feat_lock);
      NSString *path = gfx_features_path();
@@ -149,7 +149,7 @@ index c36a3c2..efb86e2 100644
      }
      uint32_t prev = atomic_fetch_or_explicit(&g_gfx_feat_mask, bit, memory_order_relaxed);
      if ((prev & bit) == 0 && path) {
-@@ -14405,6 +14404,9 @@ static inline void gfx_feat_note(uint32_t bit) {
+@@ -14404,6 +14403,9 @@ static inline void gfx_feat_note(uint32_t bit) {
  static int g_aniso_floor = -1;
  static int g_aniso_cap = -1;
  static int g_no_trilinear = -1;
@@ -159,7 +159,7 @@ index c36a3c2..efb86e2 100644
  static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
      if (sid == SAMP_POOL_ZERO) return samp_pool_zero();
      if (g_spool_n && sid >= g_spool_n) { if (!g_stat_samp_oob++) MLOG("sampler ID %d outside the pool (capacity %d) treated as an empty slot", sid, g_spool_n); return nil; }
-@@ -14418,7 +14420,6 @@ static inline void gfx_feat_note(uint32_t bit) {
+@@ -14417,7 +14419,6 @@ static inline void gfx_feat_note(uint32_t bit) {
      d.sAddressMode = wrapm(p.ws); d.tAddressMode = wrapm(p.wt); d.rAddressMode = wrapm(p.wr);
      float lod_min, lod_max; samp_lod_clamp(p.lod_min, p.lod_max, &lod_min, &lod_max);
      d.lodMinClamp = lod_min; d.lodMaxClamp = lod_max;
@@ -167,7 +167,7 @@ index c36a3c2..efb86e2 100644
      if (g_lod_bias_extra < 0.0f) {
          g_lod_bias_extra = nvn_lod_bias_env(getenv("DM_NVN_LOD_BIAS"));
          if (g_lod_bias_extra > 0.0f) MLOG("DM_NVN_LOD_BIAS: surface samplers add +%.2f mip LOD bias", g_lod_bias_extra);
-@@ -27775,6 +27776,51 @@ static inline int rt_has_color(void) {
+@@ -27776,6 +27777,51 @@ static inline int rt_has_color(void) {
      for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i]) return 1;
      return 0;
  }
@@ -219,7 +219,7 @@ index c36a3c2..efb86e2 100644
  static __attribute__((noinline, cold)) int skip_fs_draw_slow(__unsafe_unretained NvProg *pr);
  static inline int skip_fs_draw(__unsafe_unretained NvProg *pr) {   // DM_NVN_SKIP_FS (diagnostic), also for task / mesh draws
      if (__builtin_expect(g_skip_fs_n == 0 && g_ub_n == 0, 1)) return 0;
-@@ -29504,30 +29550,56 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -29505,30 +29551,56 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
      static long indlog = -1; if (__builtin_expect(indlog < 0, 0)) { const char *v = getenv("DM_NVN_INDLOG"); indlog = v ? atol(v) : 0; }
      uint64_t ia = dw ? dw->ind : di->ind;
      if (__builtin_expect(ia && (passdump() || indlog > 0), 0)) { if (indlog > 0) indlog--; draw_indlog_cold(ia, di); }
@@ -282,7 +282,7 @@ index c36a3c2..efb86e2 100644
              geo_draw(bound_pr, dw, di, 0); return;
          }
      }
-@@ -29554,65 +29626,6 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -29555,65 +29627,6 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
      if (g_nubd && (g_enc || ubd_lazy()) && ubd_conflict(pr, dw, di)) { g_ubd_conflicts++; rp_end(); ubd_land(); }   // land the deferred inline updates before this draw (see ubd_conflict)
      if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_conflict_prog(pr, dw, di)) rt_mirror_drain();
      if (__builtin_expect(g_vsdump_on != 0, 0)) vertex_dump(pr->sh[0], dw, di);
@@ -348,7 +348,7 @@ index c36a3c2..efb86e2 100644
      if (__builtin_expect(g_nlc != 0, 0)) {
          uint64_t l0 = g_lc_landed;
          if (!g_enc) lc_take(pr);   // waiting clears: this pass's load actions, or landed before it when conflicting (see lc_take)
-@@ -33301,7 +33314,7 @@ void mtl_exec(const uint8_t *p) {
+@@ -33302,7 +33315,7 @@ void mtl_exec(const uint8_t *p) {
                                td_note_layer(tex_mtl_replay(r->color[k]), r->color[k]->serial, r->cview[k].set_levels ? r->cview[k].base_level : 0, (NSUInteger)sl); }
                          PD("M %llu slice-merged pass goes on in layer %d", g_stat_pass, sl); break; } }
                  if (pend && !g_enc && g_cb && lc_on()) lc_push(); else rp_flush();   // clears with no draw wait for the next pass that attaches their targets (lc_push)
@@ -357,7 +357,7 @@ index c36a3c2..efb86e2 100644
              }
              case OP_CLEAR_COLOR: {
                  const p_clear_color *c = a;
-@@ -33324,12 +33337,12 @@ void mtl_exec(const uint8_t *p) {
+@@ -33325,12 +33338,12 @@ void mtl_exec(const uint8_t *p) {
              case OP_CLEAR_DS: {
                  const p_clear_ds *c = a;
                  if (g_rc_skip) { PD("c %llu depth-stencil clear skipped by conditional rendering", g_stat_pass); break; }
@@ -376,7 +376,7 @@ index c36a3c2..efb86e2 100644
                  }
                  g_fb_tiled_bar = 0;
                  if (g_rt_merged || g_sm_pass || g_fsp_pass) rp_end();
-@@ -34335,7 +34348,9 @@ static void fx_edge(id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteg
+@@ -34336,7 +34349,9 @@ static void fx_edge(id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteg
          MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
          d.colorTextureFormat = raw.pixelFormat; d.outputTextureFormat = out_pf; d.inputWidth = iw; d.inputHeight = ih; d.outputWidth = ow; d.outputHeight = oh;
          d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
@@ -388,7 +388,7 @@ index c36a3c2..efb86e2 100644
          if (!sc) { memcpy(fx->refused, key, sizeof key);
              MLOG("present upscaling: MetalFX makes no spatial scaler for %lux%lu format %lu → %lux%lu format %lu%s; this size is scaled bilinearly", (unsigned long)iw, (unsigned long)ih, (unsigned long)raw.pixelFormat,
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 2ea1557..96ade79 100644
+index af5203c..fadec6e 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
 @@ -47,6 +47,14 @@ static void mtl_session_reset(void) {

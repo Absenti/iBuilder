@@ -4,7 +4,7 @@
 # WHAT IT CHANGES: dm/host/tests/t_ldn.c (+6 checks in check_shell_teardown), dm/gfx/tests/t_pso_warm.m (+2 checks for g_mp_n[1] under DM_NVN_MEM_PRESSURE=1). Chain identity unchanged.
 #
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
-index 858e3ef..0801c13 100644
+index a106fda..53373c6 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
 @@ -455,6 +455,14 @@ static void tail_floor_case(void) {

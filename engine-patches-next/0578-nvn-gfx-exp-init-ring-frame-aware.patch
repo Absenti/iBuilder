@@ -42,10 +42,10 @@ index a2fb636..c6b75cd 100644
      r->pos = (uint8_t)((r->pos + 1u) % (sizeof r->serials / sizeof r->serials[0]));
  }
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index efb86e2..86bb02f 100644
+index 3049704..08c5118 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -29559,19 +29559,20 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -29560,19 +29560,20 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
                  gfx_feat_note(NVN_FEAT_SHADOWS);
                  if (skip_shadow_draw_enabled()) { drop_note(DR_DIAG, "DM_NVN_SKIP_SHADOWS"); return; }
                  if (shadow_rate() >= 2) {
@@ -71,7 +71,7 @@ index efb86e2..86bb02f 100644
                  }
              }
              if (R.rt_exp_mask & RT_EXP_BLOOM) {
-@@ -33339,7 +33340,7 @@ void mtl_exec(const uint8_t *p) {
+@@ -33340,7 +33341,7 @@ void mtl_exec(const uint8_t *p) {
                  if (g_rc_skip) { PD("c %llu depth-stencil clear skipped by conditional rendering", g_stat_pass); break; }
                  if (__builtin_expect((R.rt_exp_mask & RT_EXP_SHADOW) && !skip_shadow_draw_enabled() && shadow_rate() >= 2, 0) &&
                      R.rt.depth && c->depth_mask && !c->stencil_mask && !g_vis_counting && !S.rast_discard &&

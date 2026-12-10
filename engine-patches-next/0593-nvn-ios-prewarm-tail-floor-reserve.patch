@@ -6,10 +6,10 @@
 # WHAT IT CHANGES: dm/gfx/nvn/nvn_mtl.m (g_warm_avail0, warm_tail_floor_for, warm_tail_floor_begin_ex), dm/gfx/tests/t_pso_warm.m. Chain identity unchanged.
 #
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 092e76d..5d66c68 100644
+index d6cd3e0..977250e 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -19380,7 +19380,7 @@ static inline int warm_task_abort_mid(WarmPrepareState *st) {
+@@ -19378,7 +19378,7 @@ static inline int warm_task_abort_mid(WarmPrepareState *st) {
      return atomic_load(&g_gfx_teardown) || (st && (atomic_load(&g_warm_stop) || atomic_load_explicit(&st->detached, memory_order_acquire)));
  }
  static _Atomic long g_warm_done;   // lines done (the prepare screen's count)
@@ -18,7 +18,7 @@ index 092e76d..5d66c68 100644
  static _Atomic int g_warm_budget_active, g_warm_mp_level;
  static uint64_t (*g_warm_avail_fn)(void);   // test hook; NULL reads os_proc_available_memory() on iOS or working-set headroom on macOS
  // On macOS there is no os_proc_available_memory() jetsam API and DISPATCH_SOURCE_TYPE_MEMORYPRESSURE often never fires
-@@ -19499,7 +19499,9 @@ static void warm_budget_begin(int active) {
+@@ -19497,7 +19497,9 @@ static void warm_budget_begin(int active) {
      int lv = on ? warm_mp_level() : 0;
      atomic_store(&g_warm_mp_level, lv);
      atomic_store(&g_warm_mp0, warm_mp_count(lv));
@@ -29,16 +29,16 @@ index 092e76d..5d66c68 100644
      atomic_store(&g_warm_avail_floor, floor);
      atomic_store(&g_warm_avail_next_ns, 0);
  }
-@@ -19546,15 +19548,27 @@ static uint64_t warm_tail_floor_bytes(void) {
+@@ -19544,15 +19546,27 @@ static uint64_t warm_tail_floor_bytes(void) {
      }
      return 1ull << 30;
  }
 -static void warm_tail_floor_begin(void) {
 +// engine-patches-next/0593: on iOS, keep at least max(DM_PSO_TAIL_FLOOR_MB, avail0 / 8) of headroom during the prewarm tail
-+// so 0583 cannot lower the tail floor below 1/8 of the starting headroom on devices without swap.
++// so 0583 cannot lower the tail floor below 1/8 of the starting headroom on devices without swap. DM_PSO_TAIL_FLOOR_MB=0 still means no floor (0583).
 +static uint64_t warm_tail_floor_for(uint64_t cfg_floor, uint64_t avail0, int is_ios) {
 +    uint64_t floor = cfg_floor;
-+    if (is_ios && avail0) {
++    if (is_ios && avail0 && cfg_floor) {
 +        uint64_t reserve = avail0 / 8;
 +        if (reserve > floor) floor = reserve;
 +    }
@@ -61,10 +61,10 @@ index 092e76d..5d66c68 100644
      warm_dict_reset();
      atomic_store(&g_warm_done, 0);
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
-index 5ef9596..858e3ef 100644
+index 5ef9596..a106fda 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
-@@ -471,6 +471,23 @@ static void tail_floor_case(void) {
+@@ -471,6 +471,24 @@ static void tail_floor_case(void) {
      EXPECT("tail moves iOS head floor to 1 GB absolute floor", 1024, (long)(atomic_load(&g_warm_avail_floor) >> 20));
      EXPECT("tail lifts iOS head floor stop", 0, atomic_load(&g_warm_budget_stop));
      EXPECT("tail continues at 6.8 GB under absolute floor", 0, warm_budget_exceeded());
@@ -73,6 +73,7 @@ index 5ef9596..858e3ef 100644
 +    EXPECT("iOS tail floor keeps max(512, avail0/8) at 8 GiB (1024 MB)", 1024, (long)(warm_tail_floor_for(512ull << 20, 8ull << 30, 1) >> 20));
 +    EXPECT("iOS tail floor keeps max(1024, avail0/8) at 12 GiB (1536 MB)", 1536, (long)(warm_tail_floor_for(1024ull << 20, 12ull << 30, 1) >> 20));
 +    EXPECT("macOS tail floor keeps configured 512 MB at 8 GiB", 512, (long)(warm_tail_floor_for(512ull << 20, 8ull << 30, 0) >> 20));
++    EXPECT("iOS DM_PSO_TAIL_FLOOR_MB=0 is still no floor", 0, (long)(warm_tail_floor_for(0, 8ull << 30, 1) >> 20));
 +    warm_load_begin(); unsetenv("DM_PSO_TAIL_FLOOR_MB");
 +    g_fake_avail = 12ull << 30; warm_budget_begin(1);
 +    g_fake_avail = 1400ull << 20;   // above 1024 MB, but under 12 GiB / 8 = 1536 MB

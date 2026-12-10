@@ -11,6 +11,32 @@
 # (the session then only asks for access, as the Mac launcher does). hle_profile.h is included with game_profile.h: every host build links hle_profile.c,
 # the Mac launcher (no game_profile.h) is unchanged. Default: on. Chain identity unchanged (no shader-chain file is touched).
 #
+diff --git a/dm/host/hle_profile.c b/dm/host/hle_profile.c
+index f9c1ec9..ec872eb 100644
+--- a/dm/host/hle_profile.c
++++ b/dm/host/hle_profile.c
+@@ -5,7 +5,7 @@
+ #include <ctype.h>
+ 
+ static struct dm_profile P;
+-static int g_loaded;
++static pthread_once_t g_once = PTHREAD_ONCE_INIT;   // engine-patches-next/0576: the LAN queue (lan_discovery.m) may be the first caller, beside the boot thread
+ 
+ static void copy_str(char *dst, size_t n, const char *src) {
+     if (!n) return;
+@@ -295,11 +295,10 @@ static void load(void) {
+         const char *m[] = DM_GAME_MODULES; int n = DM_GAME_NMOD; if (n > DM_PROF_MAX_MOD) n = DM_PROF_MAX_MOD;
+         for (int i = 0; i < n; i++) { copy_str(P.modbuf[i], sizeof P.modbuf[i], m[i]); P.modules[i] = P.modbuf[i]; } P.nmod = n;
+     }
+-    g_loaded = 1;
+ }
+ 
+ const struct dm_profile *dm_profile(void) {
+-    if (!g_loaded) load();
++    pthread_once(&g_once, load);
+     return &P;
+ }
+ 
 diff --git a/dm/host/lan_discovery.m b/dm/host/lan_discovery.m
 index af452a9..1304546 100644
 --- a/dm/host/lan_discovery.m

@@ -443,7 +443,7 @@ index 0000000..5662353
 +    return fails != 0;
 +}}
 diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
-index e794bb5..0db59fd 100644
+index e794bb5..c14cb28 100644
 --- a/dm/gfx/vk/hle_vk.m
 +++ b/dm/gfx/vk/hle_vk.m
 @@ -29,6 +29,8 @@
@@ -497,7 +497,23 @@ index e794bb5..0db59fd 100644
          }
      }
      char rterr[256] = "";
-@@ -1624,7 +1643,8 @@ static int dual_source(const VkPipelineColorBlendStateCreateInfo *cb) {   // a b
+@@ -1564,6 +1583,15 @@ static int sh_capture(const char *key, const void *code, size_t n) {
+                 if (!m->si->entry[0]) m->fn = [m->rt->entries[0].lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s", m->key]];
+             }
+         }
++    } else if (m->si && !m->fn && !m->si->entry[0] && !m->si->geom_vp && !m->si->tess_domain && !(capturing && !g_lib)) {
++        // engine-patches/0538: a simple entry of the table whose Metal function failed (a vk/msl/<key>.metal the compiler rejects): the runtime translator's, if it has one
++        vk_rt_mod *rt = rt_shader_get(m->key, ci->pCode, ci->codeSize, rterr);
++        if (rt && !rt->entries[0].info.entry[0]) {
++            @autoreleasepool {
++                id<MTLFunction> fn = [rt->entries[0].lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s", m->key]];
++                if (fn) { m->rt = rt; m->si = &rt->entries[0].info; m->fn = fn; LOG("[vk] shader %s: its library function failed, the runtime translation is used", m->key); }
++            }
++        }
+     }
+     if (!m->fn && !(m->si && (m->si->geom_vp || m->si->entry[0] || m->si->tess_domain))) {
+         if (rterr[0]) LOG("[vk] [RED] shader %s (%zu bytes of SPIR-V) is not in the library (runtime compile failed: %s)", m->key, ci->codeSize, rterr);
+@@ -1624,7 +1652,8 @@ static int dual_source(const VkPipelineColorBlendStateCreateInfo *cb) {   // a b
              else RED1("specialization constant of Metal type %lu not handled", (unsigned long)c.type);
          }
      NSError *err = nil;
@@ -507,7 +523,7 @@ index e794bb5..0db59fd 100644
      if (!f) LOG("[vk] [RED] shader %s with its specialization constants: %s", fn.name.UTF8String, err.localizedDescription.UTF8String);
      return f;
  }
-@@ -1781,7 +1801,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
+@@ -1781,7 +1810,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                      variant = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_d", si->metal]];
                  else if (dual && fn) {   // pipelines may be built on several threads
                      static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&mu);

@@ -5,10 +5,42 @@
 # WHAT IT CHANGES: dm/gfx/vk/hle_vk.m: call layer_fn in shader_function, geom_vp vertex lookup, and dual-source multi-entry fragment lookup. Chain identity unchanged.
 #
 diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
-index 0db59fd..d4d0857 100644
+index c14cb28..23b1abf 100644
 --- a/dm/gfx/vk/hle_vk.m
 +++ b/dm/gfx/vk/hle_vk.m
-@@ -625,7 +625,10 @@ static __attribute__((unused)) void vk_rt_teardown(void) {
+@@ -571,17 +571,23 @@ static __attribute__((unused)) void vk_rt_teardown(void) {
+     rt_sh_entry *e = rt_entry_of(rt, s);
+     if (!e || !e->msl_dual) return nil;
+     pthread_mutex_lock(&g_rt_mu);
+-    if (!e->tried_dual) {
+-        e->tried_dual = 1;
++    int tried = e->tried_dual;
++    id<MTLLibrary> dlib = e->dual_lib;
++    pthread_mutex_unlock(&g_rt_mu);
++    if (!tried) {   // engine-patches/0580: compiled outside g_rt_mu (every rt_shader_get takes it); two first callers may both compile, the first to publish wins
++        id<MTLLibrary> lib = nil; NSError *err = nil;
+         @autoreleasepool {
+-            NSError *err = nil;
+-            NSString *dual_src = [NSString stringWithUTF8String:e->msl_dual];
+-            e->dual_lib = dual_src ? [g_dev newLibraryWithSource:dual_src options:rt_compile_options() error:&err] : nil;
+-            if (!e->dual_lib) LOG("[vk] [RED] runtime dual-source shader %s failed to compile: %s", rt->key, err ? err.localizedDescription.UTF8String : "unknown");
++            NSString *dual_src = [NSString stringWithUTF8String:e->msl_dual];   // msl_dual is never changed once the module is published
++            lib = dual_src ? [g_dev newLibraryWithSource:dual_src options:rt_compile_options() error:&err] : nil;
++            pthread_mutex_lock(&g_rt_mu);
++            if (!e->tried_dual) {
++                e->tried_dual = 1; e->dual_lib = lib;
++                if (!lib) LOG("[vk] [RED] runtime dual-source shader %s failed to compile: %s", rt->key, err ? err.localizedDescription.UTF8String : "unknown");
++            }
++            dlib = e->dual_lib;
++            pthread_mutex_unlock(&g_rt_mu);
+         }
+     }
+-    id<MTLLibrary> dlib = e->dual_lib;
+-    pthread_mutex_unlock(&g_rt_mu);
+     if (!dlib) return nil;
+     if (out_lib) *out_lib = dlib;
+     return [dlib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_d", s->entry[0] ? s->metal : rt->key]];
+@@ -625,7 +631,10 @@ static __attribute__((unused)) void vk_rt_teardown(void) {
      return g_lib;
  }
  static id<MTLFunction> shader_function(VkShaderModule m, const shinfo *s) {
@@ -20,7 +52,7 @@ index 0db59fd..d4d0857 100644
      return m->fn;
  }
  struct VkPipelineCache_T { int unused; };
-@@ -1784,7 +1787,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
+@@ -1793,7 +1802,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                  id<MTLFunction> fn = shader_function(m, si);
                  if (geom_vp) {
                      fn = fn && topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && max_viewports() > 1
@@ -29,7 +61,7 @@ index 0db59fd..d4d0857 100644
                      if (!fn) LOG("[vk] [RED] geometry viewport lowering unavailable for vertex shader %s at location %d (topology %d)", m->key, geom_vp - 1, topology);
                  }
                  pd.vertexFunction = spec_fn(shader_lib(m, si), fn, st->pSpecializationInfo); p->vs = si;
-@@ -1798,7 +1801,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
+@@ -1807,7 +1816,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                      variant = rt_dual_function(m->rt, si, &dlib);
                      if (variant && dlib) flib = dlib;
                  } else if (dual && si && si->entry[0])

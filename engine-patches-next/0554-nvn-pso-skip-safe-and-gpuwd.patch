@@ -2,10 +2,10 @@
 # engine-patches-next only: DM_PSO_SKIP_SAFE guard preventing skips on SSBO/image/bare/depth-only/TF passes and lock-free anti-starvation GPU watchdog (DM_GPU_WD_MS); test t_pso_skip_safe.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index a89872a..53ee0b8 100644
+index 519dfa0..9dcb513 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -5329,7 +5329,98 @@ static void fence_ev_raise(uint64_t f) {
+@@ -5329,7 +5329,97 @@ static void fence_ev_raise(uint64_t f) {
  }
  // Both GPU feedback and an early waiter complete records in submission order.
  // Delayed callbacks carry their fence, never the identity of a recyclable slot.
@@ -64,9 +64,8 @@ index a89872a..53ee0b8 100644
 +    return NULL;
 +}
 +static void gpuwd_on_submit(uint64_t fence) {
++    if (!gpuwd_thresh_ns()) return;   // off (the default): no lock on the submit path (the threshold is a lock-free cached atomic)
 +    pthread_mutex_lock(&g_gpuwd_mu);
-+    uint64_t thresh = gpuwd_thresh_ns();
-+    if (!thresh) { pthread_mutex_unlock(&g_gpuwd_mu); return; }
 +    if (!atomic_load_explicit(&g_gpuwd_started, memory_order_relaxed)) {
 +        atomic_store_explicit(&g_gpuwd_stop, 0, memory_order_release);
 +        if (pthread_create(&g_gpuwd_thr, NULL, gpuwd_thread_main, NULL) == 0) {
@@ -104,7 +103,7 @@ index a89872a..53ee0b8 100644
      uint64_t now = guest_ns();
      for (uint64_t f = g_done + 1; f <= fence; f++) {
          post_rec *r = &g_postr[f % POST_RING];
-@@ -5389,6 +5480,7 @@ uint64_t mtl_sub_commit(void) {
+@@ -5389,6 +5479,7 @@ uint64_t mtl_sub_commit(void) {
      rt_preserve_bound();   // The game may reuse completed command memory; queue bindings must not point into its texture snapshots.
      queue_program_preserve(); // Submitted metadata may retire while these programs remain bound.
      uint64_t fence = ++g_fence;
@@ -112,7 +111,7 @@ index a89872a..53ee0b8 100644
      if (g_nvs) vis_post(VIS_FOLD, 0);   // this submission's slots after its last report: read at its completion (Occlusion queries)
      gw_commit(fence); rc_commit(fence);
      if (g_vis_ring_i >= 0) g_vis_ring[g_vis_ring_i].fence = fence;
-@@ -10124,7 +10216,7 @@ static void ts_boundary(void) {   // the end of a segment and the start of the n
+@@ -10124,7 +10215,7 @@ static void ts_boundary(void) {   // the end of a segment and the start of the n
  }
  static int enc_open(void) { return g_enc != nil; }
  // Target info of the current render pass: determined once from the attachments at rp_begin and shared by all draws in the pass (pipeline key, depth-stencil, viewport / scissor all depend only on it)
@@ -121,7 +120,7 @@ index a89872a..53ee0b8 100644
      const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
  static int g_rp_layered;   // the pass about to open is for a vertex shader that writes the layer (draw → rp_begin_ex)
  // Slice-merged passes (DM_NVN_SLICE_MERGE, on by default; 0 off): consecutive passes that each draw into another layer of one level of the same array or cube texture,
-@@ -11330,8 +11422,9 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -11330,8 +11421,9 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
      memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
      {   // Pass info (same convention as the former per-draw fetch: colors take each attachment's base texture format; sample count takes the last color attachment, or depth if there is depth)
          uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser; g_pass.dup_omit = dup_omit;
@@ -132,7 +131,7 @@ index a89872a..53ee0b8 100644
          id<MTLTexture> dt = R.rt.depth ? pd.depthAttachment.texture : nil, stt = R.rt.depth ? pd.stencilAttachment.texture : nil;   // Depth / stencil attachments are fetched separately (possibly only one of them is attached)
          g_pass.hd = dt != nil; g_pass.hs = stt != nil;
          g_pass.dfmt = dt ? (uint32_t)dt.pixelFormat : 0; g_pass.sfmt = stt ? (uint32_t)stt.pixelFormat : 0;
-@@ -18841,7 +18934,22 @@ static int pso_nowait_on(void) {
+@@ -18841,7 +18933,22 @@ static int pso_nowait_on(void) {
  // The wait: a draw waits for its build up to what is left of the frame's budget (DM_PSO_NOWAIT_MS, default 50 ms a frame, all draws together), then is skipped until it is built.
  // A skipped draw can leave an object half drawn for the frames its compile takes (a pass of its, as the colour or the lighting of a character, missing), so a compile that ends
  // within the budget is waited for; one that does not (a base compile on a hot iPhone, 0.3-1.0 s) no longer stops the game for it
@@ -156,7 +155,7 @@ index a89872a..53ee0b8 100644
  // The frame's budget on the submit thread, shared by every wait it bounds: the pipelines here and, in GameApp, the shader libraries compiled from Metal source (paches/0007)
  static uint64_t g_nw_frame = UINT64_MAX, g_nw_spent;
  static uint64_t nw_left_ns(void) {
-@@ -18883,6 +18991,21 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
+@@ -18883,6 +18990,21 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
      if (v == g_nw_failed) { *fresh = -1; return nil; }
      return v == NSNull.null ? nil : v;
  }
@@ -178,7 +177,7 @@ index a89872a..53ee0b8 100644
  // A draw's DM_PSO_NOWAIT: the pipeline when its build ended within the budget; nil with *skip = 1 while it is built (the draw is skipped), nil with *skip = 0 when the build failed
  // (the draw builds it itself, for its message)
  static id<MTLRenderPipelineState> pso_nw_draw(const pso_key *k, NvShader *vs, NvShader *fs, int why, int *skip) {
-@@ -18949,9 +19072,14 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
+@@ -18949,9 +19071,14 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
                  // the background and the draw is skipped until it is there, as a task / mesh draw is (DM_MESH_ASYNC). Before, the draw waited for the compile on the submit thread:
                  // an iPhone 18 Pro in its serious thermal state compiled a base in 0.3-1.0 s, and frames of 361, 570, 982 and 472 ms were such waits
                  if (pso_nowait_on()) {
@@ -196,7 +195,7 @@ index a89872a..53ee0b8 100644
                  }
              }
          }
-@@ -18960,10 +19088,13 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
+@@ -18960,10 +19087,13 @@ static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at
      // would compile its pipeline here, or wait for the prediction's build of it (pso_pend_take, which waits however long it takes), takes it once built, else is skipped
      if (!ps && !took && why == 0 && pso_nowait_on()) {
          if (pso_pend_try(&k, &ps) == 2) took = 1;   // the prediction built it (nil: it failed, and is built again below for its message)
@@ -212,7 +211,7 @@ index a89872a..53ee0b8 100644
      }
      if (!ps && !took) ps = g_pso_lmap || ms_fn ? nil : pso_pend_take(&k);
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 2c1cbc9..b5b5fa1 100644
+index 2c1cbc9..f45cb03 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
 @@ -146,6 +146,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
@@ -223,11 +222,12 @@ index 2c1cbc9..b5b5fa1 100644
      live_teardown();
      geo_teardown();
      tess_teardown();
-@@ -610,6 +611,8 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -610,6 +611,9 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      atomic_store(&g_slow_res_commits, 0); atomic_store(&g_slow_queue_commits, 0);
      atomic_store(&g_link_presenting, 0); atomic_store(&g_present_suspended, 0); atomic_store(&g_present_discard, 0);
      dm_frame_wg_teardown();
 +    g_pso_skip_safe_m = -1; atomic_store(&g_nw_unsafe_waits, 0);
++    pthread_mutex_lock(&g_nw_mu); [g_nw removeAllObjects]; pthread_mutex_unlock(&g_nw_mu);   // DM_PSO_NOWAIT's unclaimed builds (keys hold this game's NvShader pointers); its builds ran on bg_group, waited for above
 +    atomic_store_explicit(&g_nw_budget_milli, -1, memory_order_release);
      g_present_link_env = 0;
      atomic_store(&g_fstep_fine, 0);

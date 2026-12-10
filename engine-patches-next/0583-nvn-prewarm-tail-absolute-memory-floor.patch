@@ -10,10 +10,10 @@
 # head (before the first frame) keeps its 25% floor. dm/gfx/tests/t_pso_warm.m: tail_floor_case. Chain identity unchanged.
 #
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index dd7eff8..ae5ec00 100644
+index ee54136..a20ecff 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -19453,6 +19453,28 @@ static int warm_budget_exceeded(void) {
+@@ -19452,6 +19452,28 @@ static int warm_budget_exceeded(void) {
      }
      return 0;
  }
@@ -42,7 +42,7 @@ index dd7eff8..ae5ec00 100644
  static void warm_load_begin(void) {
      warm_dict_reset();
      atomic_store(&g_warm_done, 0);
-@@ -20684,6 +20706,7 @@ static void warm_tail_save(long next) {   // crash-safe: a .tmp renamed over the
+@@ -20685,6 +20707,7 @@ static void warm_tail_save(long next) {   // crash-safe: a .tmp renamed over the
  static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent, long head_lines, long total_lines) {
      long n = (long)tasks.count, tail_lines = total_lines - head_lines;
      if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) return;   // the process or the graphics are ending: the tail is built at the next start

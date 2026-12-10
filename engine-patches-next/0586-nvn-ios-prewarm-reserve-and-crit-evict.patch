@@ -16,18 +16,10 @@
 # dm/gfx/tests/t_pso_warm.m. Chain identity unchanged.
 #
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 06f9a7b..b822794 100644
+index 54e5b42..ffa3ebb 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -1587,6 +1587,7 @@ static void res_commit_retiring(NSArray<id<MTLAllocation>> *staging) { @autorele
-             dt = commit_now() - t0;
-             pthread_mutex_lock(&g_res_mu); g_rs_commits += commits; g_rs_commit_ns += dt; pthread_mutex_unlock(&g_res_mu);
-         }
-+        atomic_store_explicit(&g_res_alloc_bytes, g_res ? (uint64_t)g_res.allocatedSize : 0, memory_order_relaxed);
-     }
-     file_unwire(fw, nfw);   // after the commit that made those buffers resident; under g_res_commit_mu, so a later commit cannot run before them
-     uint64_t slow = n && dt >= g_slow_commit_ns ? slow_commit_log_number(&g_slow_res_commits) : 0;
-@@ -6940,7 +6941,7 @@ static int oom_trim_retry(const char *what) {
+@@ -6939,7 +6939,7 @@ static int oom_trim_retry(const char *what) {
      if (on_sub_thread()) {
          spare_trim(1, &sn);
          movie_trim(1);
@@ -37,7 +29,7 @@ index 06f9a7b..b822794 100644
          for (unsigned s = 0; s < 3; s++) {
              if ((g_up_cb && s == g_up_cur_slot) || atomic_load(&g_up_alloc_busy[s])) continue;
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 602538c..31f54a0 100644
+index 25c29e0..f3ab402 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
 @@ -596,6 +596,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {

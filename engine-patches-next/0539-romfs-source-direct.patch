@@ -60,7 +60,7 @@ index af0e50f..c9a0bbf 100644
      if (rr != RES_OK) return rr;
      *out = got;
 diff --git a/dm/host/romfs_image.h b/dm/host/romfs_image.h
-index 8c9853e..9ea2486 100644
+index 8c9853e..51736bb 100644
 --- a/dm/host/romfs_image.h
 +++ b/dm/host/romfs_image.h
 @@ -4,6 +4,7 @@
@@ -129,7 +129,7 @@ index 8c9853e..9ea2486 100644
 +    if (cnt) { if (!(m->src = malloc((size_t)cnt * sizeof *m->src))) { close(cfd); errno = ENOMEM; goto out; } }
 +    uint8_t *raw = NULL;
 +    if (cnt) {
-+        if (!(raw = malloc((size_t)cnt * 24u)) || !romfs_image_read(fd, raw, (size_t)cnt * 24u, 16 + plen)) { close(cfd); errno = EINVAL; goto out; }
++        if (!(raw = malloc((size_t)cnt * 24u)) || !romfs_image_read(fd, raw, (size_t)cnt * 24u, 16 + plen)) { free(raw); close(cfd); errno = EINVAL; goto out; }
 +        uint64_t prev = 0;
 +        for (uint32_t k = 0; k < cnt; k++) {
 +            uint8_t *r = raw + k * 24u;

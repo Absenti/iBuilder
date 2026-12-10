@@ -26,7 +26,7 @@
 #   the host's chain, logs "[RED] shader library <dir>/b-<new> (a folder or a .img file) does not exist: translation chain version <new> ..." and does not use the old chain's folder. 7 checks, 0 failed.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index c1988e1..ff3c6a5 100644
+index c1d0b05..c2ca791 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -563,6 +563,7 @@ static void dva_save(int wait_ms, int ending) {

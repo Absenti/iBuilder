@@ -21,10 +21,10 @@
 # (Makefile, MTLDevice and Metal 4). Chain identity unchanged. paches/0007-0009 (engine-patches-next/host) still apply, without fuzz. Not verified on the iPhone.
 #
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 4821ae1..1406aa5 100644
+index 147f679..7df2d41 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -10450,6 +10450,8 @@ static int sw_mode(const char *name, int dflt) {
+@@ -10448,6 +10448,8 @@ static int sw_mode(const char *name, int dflt) {
      return m;
  }
  static inline int sw_on(int m) { return sw_on_at(m, atomic_load_explicit(&g_ab_phase, memory_order_relaxed)); }
@@ -33,7 +33,7 @@ index 4821ae1..1406aa5 100644
  // Each phase is reported once its frames' GPU times have arrived (8 frames late) as an [ab] line: the switches on in it, GPU time and whole frame time (p50 / p90 / mean over the phase
  // without its first quarter, while the GPU clock and the frame step settle), and attachment traffic and render passes per frame (the bandwidth ledger)
  enum { AB_MAXF = 4096 };
-@@ -11904,6 +11906,7 @@ @interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, discard_fn,
+@@ -11902,6 +11904,7 @@ @interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, discard_fn,
      id<MTLFunction> mesh_obj;   // a mesh shader with no task: the object function that launches its workgroups in blocks of DMSH_MESH_GRID (dmsh_meshstage.py main0_o)
      uint32_t tess_out_cp, tess_in_bytes, tess_md, tess_mask; int tess_ok;   // a hull / domain shader rewritten for replay (dmsh_tess.py, nvn_tess.inc); tess_md / tess_mask: declared mode bits & presence mask (dmsh_tess.mode_bits_mask)
      id<MTLComputePipelineState> geo_pso; int geo_pso_failed, cps_failed;   // cps_failed: the dispatch pipeline was refused or cannot run the shader's local size
@@ -41,7 +41,7 @@ index 4821ae1..1406aa5 100644
      uint64_t loop_sub, loop_gpu; _Atomic int loop_reported;   // this submission's per-kernel cap-hit state; feedback logs at most once per loaded kernel
      int16_t *geo_slot; uint32_t geo_words;   // a lean passthrough kernel (dmsh_geometry.lean): capture word -> record slot (-1: not read), record words
      NvShader *geo_lean_v[5]; uint8_t geo_lean_tried;   // a geometry shader's lean kernels by input topology (looked up once)
-@@ -12586,6 +12589,54 @@ @implementation FnOffSet @end
+@@ -12584,6 +12587,54 @@ @implementation FnOffSet @end
      id n = [side isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)side)[key] : nil;
      return [n isKindOfClass:[NSString class]] && [n length] ? n : own;
  }
@@ -96,7 +96,7 @@ index 4821ae1..1406aa5 100644
  // layer: a vertex shader's layer entry points (entry_layer / entry_layer_z, which also write the layer) instead of main0 / main0_z, for a program whose geometry shader is a slice writer (prog_fold_gs)
  static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uint32_t dev_gen) {
      NSError *e = nil;
-@@ -12600,6 +12651,7 @@ @implementation FnOffSet @end
+@@ -12598,6 +12649,7 @@ @implementation FnOffSet @end
          o->gs_loc = [j[@"gs_slice"][@"loc"] intValue]; o->gs_comp = [[j[@"gs_slice"][@"comp"] description] UTF8String][0];
          return o;
      }
@@ -104,7 +104,7 @@ index 4821ae1..1406aa5 100644
      if (stage == 2 && !j) return nil;   // missing geometry translation: the caller's red line says so
      NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", dir, pc];
      id<MTLLibrary> lib = lib_from_file(lp, &e);
-@@ -19659,6 +19711,8 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+@@ -19657,6 +19709,8 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
          int zero = atomic_load(&g_depth_zero);
          uint32_t gen = atomic_load(&g_depth_dev_gen);
          if (t->kind == 0) {
@@ -113,7 +113,7 @@ index 4821ae1..1406aa5 100644
              NvShader *sh = warm_shader_z(t->key, t->stage, zero, gen);
              if (sh && !warm_task_abort_mid(st)) { WarmItem *item = [WarmItem new]; item->kind = 0; item->key = shcache_key(t->key, t->stage, zero); item->shader = sh; warm_enqueue(item); }
              g_warm_done++; return;
-@@ -19673,7 +19727,9 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+@@ -19671,7 +19725,9 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
              // on every frame but the marking's probes (pool_mark_off): the prewarm built only the common one (off 1), so the first dispatch of such a kernel compiled
              // on the submit thread under the submission lock (Ocarina of Time: ~50 s of black screen on the first movie frame). Both are built, the probes' first.
              const int offs[2] = {FN_OFF_BORDER | FN_OFF_SPARSE, FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_POOL_MARK};   // upstream: without the sparse storage fallback

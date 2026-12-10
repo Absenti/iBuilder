@@ -5,10 +5,10 @@
 # --- header of the shipped patch (iOSBuilder paches/0013-controllers-players-remap.patch), unchanged ---
 
 diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
-index b439b1c..dd94136 100644
+index b439b1c..42573b5 100644
 --- a/dm/ios/Sources/DmGamepad.m
 +++ b/dm/ios/Sources/DmGamepad.m
-@@ -1321,6 +1321,17 @@ - (void)windowResignedKey:(NSNotification *)note {
+@@ -1321,6 +1321,18 @@ - (void)windowResignedKey:(NSNotification *)note {
  static pad_map g_padmap;   // DM_PAD_MAP (input_map.h): standard button remaps and Switch 2 GL / GR back buttons
  static GCController *g_held[DM_PLAYERS];   // the controller of each slot, kept alive while it holds it (the slot table keys on its pointer)
  static int g_merge, g_press_to_join;
@@ -18,15 +18,16 @@ index b439b1c..dd94136 100644
 +int dm_pad_capture(int player, uint64_t buttons);              // host: 1 while the remap screen waits for a press (the game gets nothing)
 +void dm_pad_share_pressed(void);                               // host: a controller's Share / Capture button went down
 +static pad_map g_slotmap[DM_PLAYERS];
-+static void slot_map_load(int p, GCController *c) {
++static void slot_map_load_name(int p, const char *name) {   // name "": only the entries for every controller ("*")
 +    if (p < 0 || p >= DM_PLAYERS) return;
 +    g_slotmap[p] = g_padmap;
-+    dm_pad_user_map(c ? (c.vendorName.UTF8String ?: "") : "", g_slotmap[p].to);
++    dm_pad_user_map(name ? name : "", g_slotmap[p].to);
 +}
++static void slot_map_load(int p, GCController *c) { slot_map_load_name(p, c ? (c.vendorName.UTF8String ?: "") : ""); }
  static const char *pad_name(GCController *c);
  static void pad_lights(GCController *c, int p);
  static void npad_name(int p, char *out, size_t cap);
-@@ -1330,18 +1341,20 @@ - (void)windowResignedKey:(NSNotification *)note {
+@@ -1330,18 +1342,20 @@ - (void)windowResignedKey:(NSNotification *)note {
  static int g_merge_s2_rumble;   // DM_PAD_MERGE: player 1's rumble goes to the Switch 2 pads (merge_rumble_to_s2)
  static void merge_rumble_to_s2(int on);
  static void pad_report(GCController *c, uint64_t m, float lx, float ly, float rx, float ry) {
@@ -49,7 +50,7 @@ index b439b1c..dd94136 100644
      int left_side = !c.extendedGamepad && [c.productCategory isEqualToString:@"Nintendo Switch Joy-Con (R)"] ? 1 : 0;
      int32_t st[4];
      stick_deadzone_stick_f(lx, ly, stick_deadzone_for(left_side, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
-@@ -1406,6 +1419,8 @@ static BOOL pad_listen(GCController *c) {
+@@ -1406,6 +1420,8 @@ static BOOL pad_listen(GCController *c) {
              if (down) dispatch_async(dispatch_get_main_queue(), ^{ if (!s2pad_blocked()) front_screenshot_take(); });
          };
          g.buttonHome.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) { (void)b; (void)v; (void)down; front_ios_quit_poll(); };
@@ -58,24 +59,33 @@ index b439b1c..dd94136 100644
          if (g.valueChangedHandler) return NO;
          g.valueChangedHandler = ^(GCExtendedGamepad *profile, GCControllerElement *el) {
              (void)el;
-@@ -1447,6 +1462,7 @@ static void pads_start(void) {
-     kbd_load_keymap_locked();
-     pthread_mutex_unlock(&g_mu);
+@@ -1449,6 +1465,7 @@ static void pads_start(void) {
      pad_map_default(&g_padmap);
      const char *pm = getenv("DM_PAD_MAP");
      if (pm && *pm) { int bad = pad_map_parse(&g_padmap, pm); LOG("front end: controller buttons from DM_PAD_MAP (%s)%s", pm, bad ? ", malformed entries left out" : ""); }
 +    for (int p = 0; p < DM_PLAYERS; p++) g_slotmap[p] = g_padmap;   // after DM_PAD_MAP: a slot not loaded yet still has it
      const char *e = getenv("DM_PAD_MERGE"); g_merge = e && atoi(e);
-@@ -1469,7 +1485,7 @@ static BOOL pads_merged(GCController *gone) {
+     e = getenv("DM_PAD_PRESS_TO_JOIN"); g_press_to_join = !g_merge && e && atoi(e);
+     LOG("front end: %s", g_merge ? "every controller is player 1 (DM_PAD_MERGE)" : "each controller is a player of its own, the touch gamepad plays with player 1");
+@@ -1463,9 +1480,17 @@ static BOOL merge_pads_left(GCController *gone) {
+     for (GCController *c in GCController.controllers) if (c != gone && pad_usable(c)) return YES;
+     return NO;
+ }
++// DM_PAD_MERGE: player 1's map is the controller's own when it is the only one, else only the entries for every controller ("*")
++static void merge_map_load(GCController *gone) {
++    GCController *one = nil; const char *s2name = NULL; int n = 0;
++    for (GCController *c in GCController.controllers) if (c != gone && pad_usable(c)) { one = c; n++; }
++    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { s2name = d->name; n++; }
++    if (n == 1) slot_map_load_name(0, one ? (one.vendorName.UTF8String ?: "") : s2name); else slot_map_load_name(0, "");
++}
+ // Called at start and on every connect / disconnect (gone: the controller that was just removed, nil otherwise); returns whether a controller is in use
+ static BOOL pads_merged(GCController *gone) {
+     if (gone) { pad_lights(gone, -1); dm_motion_detach(gone, 0); }
++    merge_map_load(gone);
      BOOL any_gc = NO; int motion = 0;
      for (GCController *c in GCController.controllers) if (c != gone && pad_usable(c)) {
          if (c.motion.hasRotationRate) motion = 1;
--        any_gc = YES; if (pad_listen(c)) pad_lights(c, 0);
-+        any_gc = YES; slot_map_load(0, c); if (pad_listen(c)) pad_lights(c, 0);
-         dm_motion_attach(c, 0);   // every controller is player 1: the last one moved drives its six-axis sensor
-         read_pad(c);
-     }
-@@ -1504,7 +1520,7 @@ static BOOL pads_slotted(GCController *gone) {
+@@ -1504,7 +1529,7 @@ static BOOL pads_slotted(GCController *gone) {
              LOG("controller '%s' connected: all %d players are taken, not used", pad_name(c), DM_PLAYERS);
              continue;
          }
@@ -84,7 +94,46 @@ index b439b1c..dd94136 100644
          dm_motion_attach(c, p);
          npad_name(p, nb, sizeof nb); LOG("controller '%s' connected: player %d (npad %s)%s", pad_name(c), p + 1, nb, c.motion.hasRotationRate ? ", with motion (gyro)" : "");
          read_pad(c);
-@@ -1747,6 +1763,35 @@ static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
+@@ -1684,16 +1709,18 @@ static void s2pad_read(s2_pad *d) {
+     g_s2_cap_held = cap;
+     int p = s2pad_player(d);
+     uint64_t m; int32_t st[4]; if (!s2_pad_input(&d->st, &m, st)) return;
+-    m = pad_map_apply(&g_padmap, m);
++    // paches/0013: the slot's map (g_slotmap, DM_PAD_MAP and the player's own) is applied below, once the slot is known, as pad_report does
+     if (p < 0) {   // DM_PAD_PRESS_TO_JOIN=1: it joins at its first button, as a GameController one does (pad_report)
+         char nb[16];
+         if (!g_press_to_join || !m) return;
+         if ((p = pad_slot_take_lowest(&g_slots, d, d->name)) < 0) { LOG("controller '%s' (Bluetooth): a button pressed, but all %d players are taken", d->name, DM_PLAYERS); return; }
+-        dm_pad_players(pad_slot_mask(&g_slots)); dm_haptics_apple_set_sink(p, dm_switch2_rumble);   // its rumble goes over Bluetooth, not to a Core Haptics engine
++        slot_map_load_name(p, d->name); dm_pad_players(pad_slot_mask(&g_slots)); dm_haptics_apple_set_sink(p, dm_switch2_rumble);   // its rumble goes over Bluetooth, not to a Core Haptics engine
+         npad_name(p, nb, sizeof nb); LOG("controller '%s' (Bluetooth): a button pressed: player %d (npad %s)", d->name, p + 1, nb);
+         [g_view padsChanged:nil];   // the touch gamepad hides
+     }
+     if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
++    if (dm_pad_capture(p, m)) { dm_pad_set_player(p, 0, 0, 0, 0, 0); return; }   // paches/0013: the remap screen reads this press, not the game
++    m = pad_map_apply(&g_slotmap[p], m);
+     if (m) merge_rumble_to_s2(1);
+     if (g_merge) dm_pad_set(m, st[0], st[1], st[2], st[3]); else dm_pad_set_player(p, m, st[0], st[1], st[2], st[3]);
+ }
+@@ -1702,7 +1729,8 @@ static void s2pad_read(s2_pad *d) {
+     int p = g_merge ? 0 : pad_slot_take(&g_slots, d, d->name); char nb[16];
+     if (p < 0) { LOG("controller '%s' (Bluetooth) connected: all %d players are taken, not used", d->name, DM_PLAYERS); return 0; }
+     npad_name(p, nb, sizeof nb); LOG("controller '%s' (Bluetooth) connected: player %d (npad %s)", d->name, p + 1, nb);
+-    if (!g_merge) { dm_pad_players(pad_slot_mask(&g_slots)); dm_haptics_apple_set_sink(p, dm_switch2_rumble); }   // its rumble goes over Bluetooth, not to a Core Haptics engine
++    if (!g_merge) { slot_map_load_name(p, d->name); dm_pad_players(pad_slot_mask(&g_slots)); dm_haptics_apple_set_sink(p, dm_switch2_rumble); }   // its rumble goes over Bluetooth, not to a Core Haptics engine
++    else merge_map_load(nil);
+     [g_view padsChanged:nil];   // the touch gamepad hides
+     cp_poll();   // one controller fewer to wait for
+     return 1;
+@@ -1712,6 +1740,7 @@ static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
+     if (g_merge) {
+         LOG("controller '%s' (Bluetooth) disconnected", d->name);
+         if (!dm_switch2_pads()) merge_rumble_to_s2(0);
++        merge_map_load(nil);
+         if (!merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0);
+         [g_view padsChanged:nil];
+         return;
+@@ -1747,6 +1776,43 @@ static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
  void dm_pad_opacity_set(int pct) { [g_view setPadOpacity:pct]; }
  bool dm_pad_custom_changed(void) { return g_view && [g_view customChanged]; }
  void dm_pad_custom_reset(void) { [g_view resetCustomPrefs]; }
@@ -105,18 +154,26 @@ index b439b1c..dd94136 100644
 +    dm_pad_set_player(a, 0, 0, 0, 0, 0); dm_pad_set_player(b, 0, 0, 0, 0, 0);   // nothing stays pressed on either npad
 +    if (ca) { dm_motion_detach(ca, a); dm_haptics_apple_controller(a, nil); }
 +    if (cb) { dm_motion_detach(cb, b); dm_haptics_apple_controller(b, nil); }
++    int s2a = 0, s2b = 0;   // a Switch 2 pad (Bluetooth) holding a slot: its rumble sink moves with it
++    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { if ((const void *)d == g_slots.owner[a]) s2a = 1; if ((const void *)d == g_slots.owner[b]) s2b = 1; }
 +    const void *o = g_slots.owner[a]; g_slots.owner[a] = g_slots.owner[b]; g_slots.owner[b] = o;
 +    char tmp[sizeof g_slots.last[0]]; memcpy(tmp, g_slots.last[a], sizeof tmp); memcpy(g_slots.last[a], g_slots.last[b], sizeof tmp); memcpy(g_slots.last[b], tmp, sizeof tmp);
 +    g_held[a] = cb; g_held[b] = ca;
-+    if (g_held[a]) { slot_map_load(a, g_held[a]); dm_motion_attach(g_held[a], a); dm_haptics_apple_controller(a, g_held[a]); }
-+    if (g_held[b]) { slot_map_load(b, g_held[b]); dm_motion_attach(g_held[b], b); dm_haptics_apple_controller(b, g_held[b]); }
++    if (s2a != s2b) { dm_haptics_apple_set_sink(a, s2b ? dm_switch2_rumble : NULL); dm_haptics_apple_set_sink(b, s2a ? dm_switch2_rumble : NULL); }
++    if (s2a || s2b) { pad_map t2 = g_slotmap[a]; g_slotmap[a] = g_slotmap[b]; g_slotmap[b] = t2; }   // a Switch 2 pad's map moves with it
++    if (g_held[a]) { slot_map_load(a, g_held[a]); dm_motion_attach(g_held[a], a); dm_haptics_apple_controller(a, g_held[a]); pad_lights(g_held[a], a); }
++    if (g_held[b]) { slot_map_load(b, g_held[b]); dm_motion_attach(g_held[b], b); dm_haptics_apple_controller(b, g_held[b]); pad_lights(g_held[b], b); }
 +    dm_pad_players(pad_slot_mask(&g_slots));
 +    LOG("front end: players %d and %d exchanged", a + 1, b + 1);
 +    if (g_held[a]) read_pad(g_held[a]);   // upstream's read_pad takes the controller
 +    if (g_held[b]) read_pad(g_held[b]);
 +}
 +// The player's button maps changed (the remap screen saved): read them again for every held controller.
-+void dm_pad_maps_reload(void) { for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) slot_map_load(p, g_held[p]); }
++void dm_pad_maps_reload(void) {
++    if (g_merge) { merge_map_load(nil); return; }   // DM_PAD_MERGE: no slot is held (g_held), player 1's map is read again
++    for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) slot_map_load(p, g_held[p]);
++    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { int p = s2pad_player(d); if (p >= 0) slot_map_load_name(p, d->name); }
++}
  void dm_gamepad_user_layout_changed(void) {   // paches/0012: load/front_edit.m changed the arrangement or the opacity
      if ([NSThread isMainThread]) [g_view userLayoutChanged]; else dispatch_async(dispatch_get_main_queue(), ^{ [g_view userLayoutChanged]; });
  }

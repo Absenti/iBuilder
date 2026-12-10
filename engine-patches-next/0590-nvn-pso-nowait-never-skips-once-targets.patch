@@ -13,10 +13,10 @@
 # unchanged. Not verified on the iPhone: Mario Kart's race with the app's "Auto" is the test.
 #
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index b822794..4821ae1 100644
+index ffa3ebb..147f679 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -10275,7 +10275,14 @@ static void ts_boundary(void) {   // the end of a segment and the start of the n
+@@ -10273,7 +10273,14 @@ static void ts_boundary(void) {   // the end of a segment and the start of the n
  }
  static int enc_open(void) { return g_enc != nil; }
  // Target info of the current render pass: determined once from the attachments at rp_begin and shared by all draws in the pass (pipeline key, depth-stencil, viewport / scissor all depend only on it)
@@ -32,7 +32,7 @@ index b822794..4821ae1 100644
      const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
  static int g_rp_layered;   // the pass about to open is for a vertex shader that writes the layer (draw → rp_begin_ex)
  // Slice-merged passes (DM_NVN_SLICE_MERGE, on by default; 0 off): consecutive passes that each draw into another layer of one level of the same array or cube texture,
-@@ -11483,7 +11490,8 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -11481,7 +11488,8 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
          uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser; g_pass.dup_omit = dup_omit;
          g_pass.bare = (uint8_t)bare;
          for (int i = 0; i < R.rt.n && i < 8; i++) { id<MTLTexture> t = R.rt.color[i] ? pd.colorAttachments[i].texture : nil;
@@ -42,7 +42,7 @@ index b822794..4821ae1 100644
          id<MTLTexture> dt = R.rt.depth ? pd.depthAttachment.texture : nil, stt = R.rt.depth ? pd.stencilAttachment.texture : nil;   // Depth / stencil attachments are fetched separately (possibly only one of them is attached)
          g_pass.hd = dt != nil; g_pass.hs = stt != nil;
          g_pass.dfmt = dt ? (uint32_t)dt.pixelFormat : 0; g_pass.sfmt = stt ? (uint32_t)stt.pixelFormat : 0;
-@@ -19144,12 +19152,16 @@ static int pso_skip_safe_on(void) {
+@@ -19142,12 +19150,16 @@ static int pso_skip_safe_on(void) {
      return g_pso_skip_safe_m;
  }
  // 0554: never skip a draw that writes storage buffers/images, runs in a bare (attachment-less) pass, or runs in a depth/stencil-only pass

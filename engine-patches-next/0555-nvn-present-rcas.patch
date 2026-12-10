@@ -49,10 +49,10 @@ index 2adef02..27e7ff2 100644
      float2 lo = min(c.edge.xy, c.edge.zw) * size, hi = max(c.edge.xy, c.edge.zw) * size;   // first and last texel centres of the crop, texel units
      float3 px, wx, py, wy;
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 53ee0b8..73b9df1 100644
+index 9dcb513..beb7624 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -33686,8 +33686,40 @@ static double hdr_itm_lhdr(void) {
+@@ -33687,8 +33687,40 @@ static double hdr_itm_lhdr(void) {
      if (!(h > 0)) { pthread_mutex_lock(&g_hdr_mu); h = hdr_headroom_locked(now_ns()); pthread_mutex_unlock(&g_hdr_mu); }
      return fmin(HDR_ITM_MAX, fmax(h, 1.0) * MTL_HDR_PAPER_WHITE);
  }
@@ -94,7 +94,7 @@ index 53ee0b8..73b9df1 100644
  static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, const NSUInteger r[4], int flipped, int route) {
      NSUInteger tw = tex.width, th = tex.height, cx = r[0], cy = r[1], cw = r[2], ch = r[3];
      memset(u, 0, sizeof(float) * PRESENT_UNIFORMS);
-@@ -33704,6 +33736,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
+@@ -33705,6 +33737,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
          u[8] = (float)l; u[9] = (float)p; u[10] = (float)log2(p); u[11] = (float)(1 / (p - 1));
      }
      u[12] = MTL_HDR_PAPER_WHITE;
@@ -102,7 +102,7 @@ index 53ee0b8..73b9df1 100644
  }
  // The layer the present wants (front_layer_hdr): HDR with DM_HDR=1 or 2 on a screen with EDR headroom, one layer for both HDR routes
  static int hdr_layer_want(void) { return !hdr_mode() || !hdr_capable() ? HDR_LAYER_SDR : HDR_LAYER_HDR; }
-@@ -34273,11 +34306,11 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
+@@ -34274,11 +34307,11 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
      // The picture fills dst unflipped: MetalFX may write dst itself, as the pass would only copy its output 1:1 (fx_encode). Not on another route: MetalFX scales the window's
      // own (perceptual) values, which the route's pass then decodes, from a scaler output of half floats (an 8-bit one would band the PQ values)
      MTLPixelFormat fx_pf = route == ROUTE_COPY ? dst.pixelFormat : MTLPixelFormatRGBA16Float;
@@ -117,12 +117,12 @@ index 53ee0b8..73b9df1 100644
      if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
      MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index b5b5fa1..616766c 100644
+index f45cb03..e81e5fb 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -613,6 +613,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
-     dm_frame_wg_teardown();
+@@ -614,6 +614,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      g_pso_skip_safe_m = -1; atomic_store(&g_nw_unsafe_waits, 0);
+     pthread_mutex_lock(&g_nw_mu); [g_nw removeAllObjects]; pthread_mutex_unlock(&g_nw_mu);   // DM_PSO_NOWAIT's unclaimed builds (keys hold this game's NvShader pointers); its builds ran on bg_group, waited for above
      atomic_store_explicit(&g_nw_budget_milli, -1, memory_order_release);
 +    atomic_store_explicit(&g_present_sharp_milli, -1, memory_order_release);
      g_present_link_env = 0;

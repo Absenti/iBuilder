@@ -100,7 +100,7 @@ index 0000000..827983d
 +} hyper_fs_ops_t;
 +#endif
 diff --git a/dm/host/romfs_image.h b/dm/host/romfs_image.h
-index 9ea2486..c6d32f5 100644
+index 51736bb..3a6ec58 100644
 --- a/dm/host/romfs_image.h
 +++ b/dm/host/romfs_image.h
 @@ -9,6 +9,15 @@
