@@ -112,11 +112,19 @@ fi
 # The chain is a property of the HOST we ship, not of whatever engine header is at hand: read it
 # from the host's own strings (a 12-hex token), and fall back to the engine header only when the
 # host says nothing.
-CHAIN="$( { strings -a "$APP/host-prebuilt.dylib" 2>/dev/null || true; } | awk '/^[0-9a-f]{12}$/ && !found { print; found = 1 }')"
-[ -n "$CHAIN" ] || CHAIN="$( { grep -o 'DMSH_CHAIN "[0-9a-f]*"' "$ENGINE/dm/gfx/nvn/dmsh_chain.h" 2>/dev/null || true; } | cut -d'"' -f2)"
+TREE_CHAIN="$( { grep -o 'DMSH_CHAIN "[0-9a-f]*"' "$ENGINE/dm/gfx/nvn/dmsh_chain.h" 2>/dev/null || true; } | cut -d'"' -f2)"
+CHAIN=""
+if [ -f "$APP/host-prebuilt.dylib" ]; then
+  if [ -n "$TREE_CHAIN" ] && { strings -a "$APP/host-prebuilt.dylib" 2>/dev/null || true; } | grep -qxF "$TREE_CHAIN"; then
+    CHAIN="$TREE_CHAIN"
+  elif [ "$ENGINE_NEXT" != 1 ]; then
+    CHAIN="$( { strings -a "$APP/host-prebuilt.dylib" 2>/dev/null || true; } | awk '/^[0-9a-f]{12}$/ && !found { print; found = 1 }')"
+  fi
+fi
 if [ "$ENGINE_NEXT" = 1 ]; then
-  TREE_CHAIN="$( { grep -o 'DMSH_CHAIN "[0-9a-f]*"' "$ENGINE/dm/gfx/nvn/dmsh_chain.h" || true; } | cut -d'"' -f2)"
-  [ "$CHAIN" = "$TREE_CHAIN" ] || { echo "bundle-data.sh: the host in the bundle carries the shader chain '$CHAIN' and the next engine tree $ENGINE says '$TREE_CHAIN': they are not the same build (rebuild the host: IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh device)" >&2; exit 1; }
+  [ -n "$TREE_CHAIN" ] && [ "$CHAIN" = "$TREE_CHAIN" ] || { echo "bundle-data.sh: the host in the bundle does not carry the next engine tree's shader chain '${TREE_CHAIN:-?}' ($ENGINE): they are not the same build (rebuild the host: IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh device)" >&2; exit 1; }
+else
+  [ -n "$CHAIN" ] || CHAIN="$TREE_CHAIN"
 fi
 HOSTSHA="$(shasum -a 256 "$APP/host-prebuilt.dylib" 2>/dev/null | cut -d' ' -f1)"
 APP_BUILD="$(date -u +%Y%m%d-%H%M%S)-$(printf '%s' "$HOSTSHA" | cut -c1-8)"
@@ -127,7 +135,7 @@ FRAMEWORK_ID="$(printf '%s%s' "$HOSTSHA" "$CHAIN" | shasum -a 256 | cut -c1-16)"
 # with the next engine the artifact says so, and which chain the Rust stage 3 builds libraries for (absent keys, as before, with the shipped engine: that plist is unchanged)
 EXTRA_KEYS=""
 [ "$ENGINE_NEXT" = 1 ] && EXTRA_KEYS="
-	<key>engine</key><string>next (nxnative 2b67b381 + NX2Apple v1.5.3)</string>
+	<key>engine</key><string>next (${NEXT_ENGINE_DESC:-nxnative 12809b7d0fa1 + NX2Apple 3eaf86bc})</string>
 	<key>rust_shader_chain</key><string>${NEXT_RUST_CHAIN:-unknown}</string>"
 cat > "$APP/HyperBuild.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

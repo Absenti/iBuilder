@@ -71,7 +71,16 @@ if [ "$ENGINE_NEXT" = 1 ]; then
   # builds would carry the host's id with the other chain's contents, and the host would accept it and read it wrong, instead of refusing it by name. So the next host goes in an IPA only
   # when scripts/rust-shader-chain.txt (what crates/ibuilder-shader* implement) is the host's chain. IBUILDER_NEXT_OLD_RUST_CHAIN_OK=1: package anyway, to verify the artifact; do not install it
   # to build games.
-  NEXT_HOST_CHAIN="$(strings -a "$HOSTSRC" | awk '/^[0-9a-f]{12}$/ && !found { print; found = 1 }')"
+  if [ -n "$NEXT_RUST_CHAIN" ] && { strings -a "$HOSTSRC" 2>/dev/null || true; } | grep -qxF "$NEXT_RUST_CHAIN"; then
+    NEXT_HOST_CHAIN="$NEXT_RUST_CHAIN"
+  else
+    NEXT_TREE_CHAIN="$( { grep -o 'DMSH_CHAIN "[0-9a-f]*"' "$NEXT_ENGINE_TREE/dm/gfx/nvn/dmsh_chain.h" 2>/dev/null || true; } | cut -d'"' -f2)"
+    if [ -n "$NEXT_TREE_CHAIN" ] && { strings -a "$HOSTSRC" 2>/dev/null || true; } | grep -qxF "$NEXT_TREE_CHAIN"; then
+      NEXT_HOST_CHAIN="$NEXT_TREE_CHAIN"
+    else
+      NEXT_HOST_CHAIN=""
+    fi
+  fi
   if [ -z "$NEXT_RUST_CHAIN" ] || [ "$NEXT_RUST_CHAIN" != "$NEXT_HOST_CHAIN" ]; then
     msg="the next host carries the shader chain ${NEXT_HOST_CHAIN:-?}, the Rust stage 3 builds for ${NEXT_RUST_CHAIN:-?} (scripts/rust-shader-chain.txt): a library it built would carry this host's id and another chain's contents"
     if [ "${IBUILDER_NEXT_OLD_RUST_CHAIN_OK:-0}" = 1 ]; then
@@ -104,12 +113,46 @@ SHIM_KIND="$([ "$KIND" = device ] && echo device || echo simulator)"
 [ -f "$ROOT/scripts/local.env" ] && . "$ROOT/scripts/local.env"
 ENGINE_DIR="${IBUILDER_ENGINE_DM:-${DEPS_DIR:-$ROOT/target/deps}/engine}"
 [ "$ENGINE_NEXT" = 1 ] && ENGINE_DIR="$NEXT_ENGINE_TREE"
-[ -f "$ROOT/build/shim/$SHIM_KIND/libgameappshim_rust.a" ] || "$ROOT/scripts/build-app.sh" "$SHIM_KIND"
-ln -sfn "$ROOT/build/shim/$SHIM_KIND" "$ROOT/build/shim/current"
+SHIM_DIR="$ROOT/build/shim/$SHIM_KIND"
+SHIM_STAMP="$SHIM_DIR/.shim-stamp"
+shim_sources_hash() {
+  local spvc_dir="${SPVC_DIR:-$ROOT/target/spvc}"
+  local spvc_lib="$spvc_dir/libspvc-$([ "$SHIM_KIND" = device ] && echo ios || echo sim).a"
+  {
+    for f in \
+      "$ROOT/app/gameapp_shim_rust.c" \
+      "$ROOT/app/patches/zsign-inapp.patch" \
+      "$ROOT/ios-app/HyperCore/Support/gameapp_shim.h" \
+      "$ROOT/crates/ibuilder-ffi/include/ibuilder.h" \
+      "$spvc_lib"; do
+      if [ -f "$f" ]; then shasum -a 256 "$f"; else printf 'missing %s\n' "$f"; fi
+    done
+    find "$ROOT/app/c" -maxdepth 1 -type f ! -name '.*' | LC_ALL=C sort | while IFS= read -r f; do
+      shasum -a 256 "$f"
+    done
+    if [ -d "$spvc_dir/include" ]; then
+      find "$spvc_dir/include" -maxdepth 1 -type f ! -name '.*' | LC_ALL=C sort | while IFS= read -r f; do
+        shasum -a 256 "$f"
+      done
+    fi
+  } | shasum -a 256 | cut -d' ' -f1
+}
+SHIM_HASH="$(shim_sources_hash)"
+if [ ! -f "$SHIM_DIR/libgameappshim_rust.a" ] || [ ! -f "$SHIM_STAMP" ] || [ "$(cat "$SHIM_STAMP" 2>/dev/null)" != "$SHIM_HASH" ]; then
+  "$ROOT/scripts/build-app.sh" "$SHIM_KIND"
+  shim_sources_hash > "$SHIM_STAMP"
+fi
+ln -sfn "$SHIM_DIR" "$ROOT/build/shim/current"
 
 say "2b. shader bridge ($RID)"
 FW="$ROOT/dist/frameworks/$PLATFORM/RyujinxShaderBridge.framework"
-[ -d "$FW" ] || IBUILDER_ENGINE_DM="$ENGINE_DIR" "$ROOT/scripts/build-shader-bridge.sh" "$KIND"
+FW_STAMP="$ROOT/dist/frameworks/$PLATFORM/.bridge-stamp"
+FW_CHAIN="$( { grep -o 'DMSH_CHAIN "[0-9a-f]*"' "$ENGINE_DIR/dm/gfx/nvn/dmsh_chain.h" 2>/dev/null || true; } | cut -d'"' -f2)"
+FW_WANT="engine_next=${ENGINE_NEXT} chain=${FW_CHAIN:-unknown}"
+if [ ! -d "$FW" ] || { [ -f "$FW_STAMP" ] && [ "$(cat "$FW_STAMP" 2>/dev/null)" != "$FW_WANT" ]; }; then
+  IBUILDER_ENGINE_DM="$ENGINE_DIR" "$ROOT/scripts/build-shader-bridge.sh" "$KIND"
+  printf '%s\n' "$FW_WANT" > "$FW_STAMP"
+fi
 
 # XcodeGen resolves the framework path at generation time: one project.yml, one symlink.
 ln -sfn "$ROOT/dist/frameworks/$PLATFORM" "$ROOT/ios-app/Frameworks"

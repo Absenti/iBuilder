@@ -23,6 +23,7 @@ if [ ! -d "$N/.git" ]; then
   git clone --filter=blob:none --no-checkout https://github.com/LNPANDY/NX2Apple "$N"
   git -C "$N" sparse-checkout set tools patches
 fi
+git -C "$N" cat-file -e "$REF^{commit}" 2>/dev/null || git -C "$N" fetch --filter=blob:none origin "$REF"
 git -C "$N" checkout -q "$REF"
 say "engine.py sync (nxnative at $(cat "$N/.upstream-ref") + $(grep -vc '^#' "$N/patches/series") patches)"
 ( cd "$N" && python3 tools/engine.py sync )

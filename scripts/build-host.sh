@@ -327,7 +327,7 @@ STAMP="$(dirname "$BASE_ENGINE")/stamp.txt"
   echo "== source tree"
   if [ "$ENGINE_NEXT" = 1 ]; then
     NXD="${NX2APPLE_DIR:-$ROOT/target/engine-sync/nx2apple}"
-    echo "NEXT ENGINE (IBUILDER_ENGINE_NEXT=1): nxnative (seedds/nxnative) at $(cat "$NXD/.upstream-ref" 2>/dev/null | tr -d '\n' || echo unknown) + the patches of LNPANDY/NX2Apple $(git -C "$NXD" rev-parse --short HEAD 2>/dev/null || echo unknown) (v1.5.2), then engine-patches-next/base"
+    echo "NEXT ENGINE (IBUILDER_ENGINE_NEXT=1): nxnative (seedds/nxnative) at $(cat "$NXD/.upstream-ref" 2>/dev/null | tr -d '\n' || echo unknown) + the patches of LNPANDY/NX2Apple $(git -C "$NXD" rev-parse --short HEAD 2>/dev/null || echo unknown) (${NEXT_ENGINE_DESC:-nxnative 12809b7d0fa1 + NX2Apple 3eaf86bc}), then engine-patches-next/base"
   else
   echo "nxnative (seedds/nxnative) base commit: $(cat "$W/out-nx2apple/.upstream-ref" 2>/dev/null | tr -d '\n' || echo unknown)   (2026-11-18 18:25, the 54 NX2Apple patches rebased by hand on it)"
   fi

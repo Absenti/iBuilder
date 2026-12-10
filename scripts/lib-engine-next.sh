@@ -68,6 +68,7 @@ if [ "$ENGINE_NEXT" = 1 ]; then
     export HOST_TESTS_EXTRA="${HOST_TESTS_EXTRA:-ms_fuse memless memless_ab mem_headroom chain_refuse prep_libs oom_relief pso_skip_safe present_rcas pso_warm_stall pso_seed_gz perf_tuning vk_spirv}"
   fi
   export NEXT_HOST_DIR="$HOST_OUT"
+  export NEXT_ENGINE_DESC="${NEXT_ENGINE_DESC:-nxnative 12809b7d0fa1 + NX2Apple 3eaf86bc}"
   # the patched tree build-host.sh leaves in its work folder: base + engine-patches-next + paches/0006. IBUILDER_ENGINE_NEXT_DM points the data of the bundle at another one (IBUILDER_ENGINE_DM, which
   # names the SHIPPED engine's tree, is not read with the switch on)
   export NEXT_ENGINE_TREE="${IBUILDER_ENGINE_NEXT_DM:-$HOST_WORK/engine}"
