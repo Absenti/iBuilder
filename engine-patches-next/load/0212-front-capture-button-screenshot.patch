@@ -1,0 +1,14 @@
+# engine-patches-next/load/ (C-2.22): DmGamepad.m calls front_screenshot_take() for the Capture button (buttonOptions on a Switch pad, the Switch 2 pad's capture bit). No front file defined it, so prebuild_loadable.sh made it a 'return 0' stand-in and Capture did nothing. front_capture.m defines it over the Share screenshot. (Home: front_ios_quit_poll stays a stand-in on purpose; the app quits from its own overlay.)
+
+diff --git a/load/front_capture.m b/load/front_capture.m
+--- a/load/front_capture.m
++++ b/load/front_capture.m
+@@ -61,6 +61,8 @@
+ }
+ // A controller's Share / Capture button.
+ void dm_pad_share_pressed(void) { dispatch_async(dispatch_get_main_queue(), ^{ take_screenshot(); }); }
++// The Capture button of a GameController pad and of a Switch 2 pad (DmGamepad.m): the same screenshot. It was a generated 'return 0' stand-in, so the button did nothing.
++void front_screenshot_take(void) { dm_pad_share_pressed(); }
+ 
+ // ---- a recorded clip ----------------------------------------------------------------------------------------------------------------
+ @interface FrontPreviewDelegate : NSObject <RPPreviewViewControllerDelegate>
