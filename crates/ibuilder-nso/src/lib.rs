@@ -182,17 +182,54 @@ pub fn load(d: &[u8], name: &str) -> Result<Module> {
         );
     }
     let end = stored[2].1 as u64 + stored[2].2 as u64;
-    // the bound on what the file can fill depends on the codec: x255 for LZ4, x32768 (+ slack) for zstd/ZBIC (flag bit 7 of an NSO)
-    let bound = if flags & NSO_ZSTD != 0 {
-        d.len() as u64 * ZSTD_MAX_RATIO + ZSTD_SLACK
+    if end > SIZE_MAX as u64 {
+        err!("{name}: the segments span {end:#x} bytes, more than Horizon loads");
+    }
+    // Bound each segment individually: uncompressed segments by `csz`, compressed segments by
+    // `csz * ratio` (+ slack for zstd/ZBIC), allowing page-alignment padding before the next segment.
+    let ratio = if flags & NSO_ZSTD != 0 {
+        ZSTD_MAX_RATIO
     } else {
-        d.len() as u64 * LZ4_MAX_RATIO
+        LZ4_MAX_RATIO
     };
+    let mut bound = 0u64;
+    for i in 0..3 {
+        let seg_bound = if flags >> i & 1 != 0 {
+            let base = (csz[i] as u64).saturating_mul(ratio);
+            if flags & NSO_ZSTD != 0 {
+                base.saturating_add(ZSTD_SLACK)
+            } else {
+                base
+            }
+        } else {
+            csz[i] as u64
+        };
+        let aligned = if i < 2 {
+            seg_bound.div_ceil(PAGE as u64).saturating_mul(PAGE as u64)
+        } else {
+            seg_bound
+        };
+        bound = bound.saturating_add(aligned);
+    }
     if end > bound {
         err!(
             "{name}: the segments span {end:#x} bytes, more than a file of {:#x} bytes can fill (a gap of zeros between them)",
             d.len()
         );
+    }
+    for i in 0..3 {
+        if flags >> i & 1 == 0 {
+            let (fo, _mo, sz) = stored[i];
+            let c = csz[i] as usize;
+            let raw = &d[fo as usize..fo as usize + c];
+            if raw.len() != sz as usize {
+                err!(
+                    "{name}: {} segment decompresses to {:#x} bytes, not the {sz:#x} of the header: the file is damaged",
+                    NAMES[i],
+                    raw.len()
+                );
+            }
+        }
     }
     let mut img = vec![0u8; end as usize];
     for i in 0..3 {
@@ -345,5 +382,33 @@ mod tests {
         assert!(load(&f, "t").unwrap_err().0.contains("SHA-256"));
         assert!(load(&f[..0x80], "t").unwrap_err().0.contains("cut short"));
         assert!(load(b"XXXX", "t").unwrap_err().0.contains("not an NSO"));
+    }
+
+    #[test]
+    fn rejects_excessive_end_and_uncompressed_zstd_gap() {
+        // 1. Uncompressed NSO with NSO_ZSTD bit set and a huge zero gap between segments must be rejected.
+        let mut h = vec![0u8; 0x100 + 0x1000];
+        h[..4].copy_from_slice(b"NSO0");
+        h[0xc..0x10].copy_from_slice(&NSO_ZSTD.to_le_bytes());
+        // text: fo=0x100, mo=0, sz=0x1000 (uncompressed)
+        h[0x10..0x14].copy_from_slice(&0x100u32.to_le_bytes());
+        h[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+        h[0x18..0x1c].copy_from_slice(&0x1000u32.to_le_bytes());
+        // ro: mo=0x1000, sz=0
+        h[0x20..0x24].copy_from_slice(&0x1100u32.to_le_bytes());
+        h[0x24..0x28].copy_from_slice(&0x1000u32.to_le_bytes());
+        // data: mo=0x0100_0000 (16 MiB gap), sz=0
+        h[0x30..0x34].copy_from_slice(&0x1100u32.to_le_bytes());
+        h[0x34..0x38].copy_from_slice(&0x0100_0000u32.to_le_bytes());
+        let err = load(&h, "gap").unwrap_err();
+        assert!(err.0.contains("gap of zeros"), "{err}");
+
+        // 2. Total span exceeding SIZE_MAX (0x7FFF_FFFF) must be rejected before allocating.
+        let mut h2 = vec![0u8; 0x100];
+        h2[..4].copy_from_slice(b"NSO0");
+        h2[0x30..0x34].copy_from_slice(&0x100u32.to_le_bytes());
+        h2[0x34..0x38].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        let err2 = load(&h2, "oversize").unwrap_err();
+        assert!(err2.0.contains("more than Horizon loads"), "{err2}");
     }
 }

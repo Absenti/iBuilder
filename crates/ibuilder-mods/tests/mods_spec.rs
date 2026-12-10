@@ -199,8 +199,8 @@ fn pchtxt() {
             w(0x1004, &[0x20, 0x00, 0x80, 0x52])
         ]
     );
-    // py: "pchtxt: a flag stays for the rest of the file (second build: 0x500 + 0x100 - 0x100)"
-    assert_eq!(ps[2].writes, vec![w(0x500, &[0xaa])]);
+    // G-2.3: offset_shift resets on @stop and @nsobid- (second build: 0x500 + 0 - 0x100 = 0x400)
+    assert_eq!(ps[2].writes, vec![w(0x400, &[0xaa])]);
     // py: "pchtxt: without a flag the address is an IPS offset (0x500 -> module 0x400)"
     assert_eq!(
         parse_pchtxt(

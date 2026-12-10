@@ -101,6 +101,7 @@ impl Keys {
     /// Parses the text of a `prod.keys`.  A malformed line is an error, not a silent skip: a file
     /// that half-loads is worse than one that is refused.
     pub fn parse(text: &str) -> Result<Keys, Error> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut entries = BTreeMap::new();
         for (i, raw) in text.lines().enumerate() {
             let n = i + 1;
@@ -171,7 +172,13 @@ impl Keys {
     }
 
     /// `titlekek_XX`: what decrypts a ticket's title key.
+    ///
+    /// Read **from the file** when it is there, otherwise derived from `titlekek_source` and `master_key_XX`.
     pub fn titlekek(&self, generation: u8) -> Result<[u8; 16], Error> {
+        let stored = format!("titlekek_{generation:02x}");
+        if let Some(key) = self.get(&stored) {
+            return key.as16().copied().ok_or(Error::MissingName(stored));
+        }
         let source = self.need16(TITLEKEK_SOURCE)?;
         self.generate_aes_kek(&source, generation)
     }
@@ -356,5 +363,31 @@ mod tests {
             "Debug leaked key material: {rendered}"
         );
         assert!(rendered.contains("Key(16 bytes)"));
+    }
+
+    #[test]
+    fn parse_strips_leading_utf8_bom() {
+        let keys = Keys::parse(&format!("\u{feff}master_key_00 = {MASTER}\n")).unwrap();
+        assert!(keys.has("master_key_00"));
+        assert_eq!(
+            keys.get("master_key_00").unwrap().as16(),
+            Some(&MASTER_KEY_HEX)
+        );
+    }
+
+    #[test]
+    fn titlekek_prefers_stored_key_before_deriving() {
+        let stored_hex = "aabbccddeeff00112233445566778899";
+        let expected = [
+            0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+            0x88, 0x99,
+        ];
+        // Stored titlekek_05 works even without titlekek_source or master_key_05.
+        let keys = Keys::parse(&format!("titlekek_05 = {stored_hex}\n")).unwrap();
+        assert_eq!(keys.titlekek(5).unwrap(), expected);
+
+        // When both stored titlekek_00 and derivation inputs exist, stored wins.
+        let both = Keys::parse(&format!("{}\ntitlekek_00 = {stored_hex}\n", sample())).unwrap();
+        assert_eq!(both.titlekek(0).unwrap(), expected);
     }
 }

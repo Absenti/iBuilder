@@ -69,6 +69,7 @@ fn parse_delimited_header(line: &str, open: char, close: char) -> Option<String>
 }
 
 pub fn parse_cheat_file(text: &str) -> CheatFile {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = Vec::new();
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
@@ -376,49 +377,48 @@ fn pick_pivot_index(pattern: &[(u32, u32)]) -> Option<usize> {
     best
 }
 
-fn matches_at(words: &[u32], base_idx: usize, fp: &AnchorFingerprint) -> bool {
+#[inline]
+fn word_at(chunks: &[[u8; 4]], idx: usize) -> u32 {
+    u32::from_le_bytes(chunks[idx])
+}
+
+fn matches_at_chunks(chunks: &[[u8; 4]], base_idx: usize, fp: &AnchorFingerprint) -> bool {
     fp.pattern
         .iter()
         .enumerate()
-        .all(|(i, &(expected, mask))| (words[base_idx + i] & mask) == expected)
+        .all(|(i, &(expected, mask))| (word_at(chunks, base_idx + i) & mask) == expected)
 }
 
 pub fn find_anchor_matches(new_image: &[u8], fp: &AnchorFingerprint) -> Vec<usize> {
     let n = fp.pattern.len();
-    if n == 0 || new_image.len() < n * 4 {
+    let chunks = new_image.as_chunks::<4>().0;
+    if n == 0 || chunks.len() < n {
         return Vec::new();
     }
-    let words: Vec<u32> = new_image
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    let limit = words.len() - n;
+    let limit = chunks.len() - n;
     let pivot = pick_pivot_index(&fp.pattern);
     let mut matches = Vec::new();
     for base in 0..=limit {
         if let Some(piv) = pivot
-            && words[base + piv] != fp.pattern[piv].0
+            && word_at(chunks, base + piv) != fp.pattern[piv].0
         {
             continue;
         }
-        if matches_at(&words, base, fp) {
+        if matches_at_chunks(chunks, base, fp) {
             matches.push(base * 4 + fp.target_in_window);
         }
     }
     matches
 }
 
-pub fn relocate_cheats(
-    text: &str,
+/// Relocate multiple cheat sections against `old_image` -> `new_image` in a single `O(N)` pass
+/// over `new_image.as_chunks::<4>().0`, without duplicating `new_image` into a `Vec<u32>`.
+pub fn relocate_cheat_sections<S: AsRef<str>>(
+    sections: &[S],
     old_image: &[u8],
     new_image: &[u8],
     new_build_id: &str,
-) -> RelocateReport {
-    let parsed = parse_cheat_file(text);
-    let mut dirty_regs: u16 = 0;
-
+) -> Vec<RelocateReport> {
     struct Pending {
         line_idx: usize,
         old_offset: u64,
@@ -427,75 +427,93 @@ pub fn relocate_cheats(
         matches: Vec<usize>,
     }
 
-    let mut out_lines = Vec::with_capacity(parsed.lines.len());
-    let mut site_slots: Vec<Option<usize>> = Vec::new(); // maps outcome_idx -> pending_idx
-    let mut outcomes = Vec::new();
-    let mut pendings: Vec<Pending> = Vec::new();
-    let mut unrelocatable_main = 0usize;
+    struct SectionState {
+        ends_with_newline: bool,
+        out_lines: Vec<String>,
+        site_slots: Vec<Option<usize>>,
+        outcomes: Vec<SiteOutcome>,
+        unrelocatable_main: usize,
+    }
 
-    for line in parsed.lines {
-        match line {
-            CheatLine::Section(s) => {
-                dirty_regs = 0;
-                out_lines.push(format!("[{s}]"));
-            }
-            CheatLine::Master(m) => {
-                dirty_regs = 0;
-                out_lines.push(format!("{{{m}}}"));
-            }
-            CheatLine::Other(o) => out_lines.push(o),
-            CheatLine::Code { words, raw } => {
-                let kind = classify_opcode_with_regs(&words, dirty_regs);
-                update_dirty_regs(&words, &mut dirty_regs);
-                match kind {
-                    CheatSiteKind::NonAddressForm => {
-                        if addresses_main(&words) {
-                            unrelocatable_main += 1;
-                        }
-                        site_slots.push(None);
-                        outcomes.push(SiteOutcome::SkippedNonAddressForm);
-                        out_lines.push(raw);
-                    }
-                    CheatSiteKind::MainRelative { offset } => {
-                        let fp_opt = usize::try_from(offset)
-                            .ok()
-                            .and_then(|off| build_anchor(old_image, off, 8));
-                        if let Some(fp) = fp_opt {
-                            let p_idx = pendings.len();
-                            let line_idx = out_lines.len();
-                            out_lines.push(raw);
-                            site_slots.push(Some(p_idx));
-                            outcomes.push(SiteOutcome::NotFound { old_offset: offset });
-                            pendings.push(Pending {
-                                line_idx,
-                                old_offset: offset,
-                                words,
-                                fp,
-                                matches: Vec::new(),
-                            });
-                        } else {
+    let mut sec_states = Vec::with_capacity(sections.len());
+    let mut pendings: Vec<Pending> = Vec::new();
+
+    for sec in sections {
+        let text = sec.as_ref();
+        let parsed = parse_cheat_file(text);
+        let mut dirty_regs: u16 = 0;
+        let mut out_lines = Vec::with_capacity(parsed.lines.len());
+        let mut site_slots: Vec<Option<usize>> = Vec::new();
+        let mut outcomes = Vec::new();
+        let mut unrelocatable_main = 0usize;
+
+        for line in parsed.lines {
+            match line {
+                CheatLine::Section(s) => {
+                    dirty_regs = 0;
+                    out_lines.push(format!("[{s}]"));
+                }
+                CheatLine::Master(m) => {
+                    dirty_regs = 0;
+                    out_lines.push(format!("{{{m}}}"));
+                }
+                CheatLine::Other(o) => out_lines.push(o),
+                CheatLine::Code { words, raw } => {
+                    let kind = classify_opcode_with_regs(&words, dirty_regs);
+                    update_dirty_regs(&words, &mut dirty_regs);
+                    match kind {
+                        CheatSiteKind::NonAddressForm => {
+                            if addresses_main(&words) {
+                                unrelocatable_main += 1;
+                            }
                             site_slots.push(None);
-                            outcomes.push(SiteOutcome::NotFound { old_offset: offset });
+                            outcomes.push(SiteOutcome::SkippedNonAddressForm);
                             out_lines.push(raw);
+                        }
+                        CheatSiteKind::MainRelative { offset } => {
+                            let fp_opt = usize::try_from(offset)
+                                .ok()
+                                .and_then(|off| build_anchor(old_image, off, 8));
+                            if let Some(fp) = fp_opt {
+                                let p_idx = pendings.len();
+                                let line_idx = out_lines.len();
+                                out_lines.push(raw);
+                                site_slots.push(Some(p_idx));
+                                outcomes.push(SiteOutcome::NotFound { old_offset: offset });
+                                pendings.push(Pending {
+                                    line_idx,
+                                    old_offset: offset,
+                                    words,
+                                    fp,
+                                    matches: Vec::new(),
+                                });
+                            } else {
+                                site_slots.push(None);
+                                outcomes.push(SiteOutcome::NotFound { old_offset: offset });
+                                out_lines.push(raw);
+                            }
                         }
                     }
                 }
             }
         }
+
+        sec_states.push(SectionState {
+            ends_with_newline: text.ends_with('\n'),
+            out_lines,
+            site_slots,
+            outcomes,
+            unrelocatable_main,
+        });
     }
 
-    // Single O(N) scan of `new_image` across all pending anchors.
-    if !pendings.is_empty() && new_image.len() >= 4 {
-        let img_words: Vec<u32> = new_image
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
+    // Single O(N) scan of `new_image` across all pending anchors of all sections, zero-copy.
+    let chunks = new_image.as_chunks::<4>().0;
+    if !pendings.is_empty() && !chunks.is_empty() {
         let mut by_pivot: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
         let mut fallback: Vec<usize> = Vec::new();
         for (p_idx, p) in pendings.iter().enumerate() {
-            if p.fp.pattern.is_empty() || img_words.len() < p.fp.pattern.len() {
+            if p.fp.pattern.is_empty() || chunks.len() < p.fp.pattern.len() {
                 continue;
             }
             if let Some(piv) = pick_pivot_index(&p.fp.pattern) {
@@ -507,14 +525,15 @@ pub fn relocate_cheats(
                 fallback.push(p_idx);
             }
         }
-        for (idx, &w) in img_words.iter().enumerate() {
+        for (idx, &chunk) in chunks.iter().enumerate() {
+            let w = u32::from_le_bytes(chunk);
             if let Some(cands) = by_pivot.get(&w) {
                 for &(p_idx, piv) in cands {
                     let p = &mut pendings[p_idx];
                     if idx >= piv {
                         let base = idx - piv;
-                        if base + p.fp.pattern.len() <= img_words.len()
-                            && matches_at(&img_words, base, &p.fp)
+                        if base + p.fp.pattern.len() <= chunks.len()
+                            && matches_at_chunks(chunks, base, &p.fp)
                         {
                             let target_off = base * 4 + p.fp.target_in_window;
                             p.matches.push(target_off);
@@ -524,7 +543,7 @@ pub fn relocate_cheats(
             }
             for &p_idx in &fallback {
                 let p = &mut pendings[p_idx];
-                if idx + p.fp.pattern.len() <= img_words.len() && matches_at(&img_words, idx, &p.fp)
+                if idx + p.fp.pattern.len() <= chunks.len() && matches_at_chunks(chunks, idx, &p.fp)
                 {
                     let target_off = idx * 4 + p.fp.target_in_window;
                     p.matches.push(target_off);
@@ -533,34 +552,49 @@ pub fn relocate_cheats(
         }
     }
 
-    for (out_idx, slot) in site_slots.into_iter().enumerate() {
-        let Some(p_idx) = slot else { continue };
-        let p = &pendings[p_idx];
-        if p.matches.len() == 1 {
-            let new_off = p.matches[0] as u64;
-            outcomes[out_idx] = SiteOutcome::Relocated {
-                old_offset: p.old_offset,
-                new_offset: new_off,
-            };
-            out_lines[p.line_idx] = rewrite_main_offset(&p.words, new_off);
-        } else if p.matches.len() > 1 {
-            outcomes[out_idx] = SiteOutcome::Ambiguous {
-                old_offset: p.old_offset,
-                matches: p.matches.len(),
-            };
+    let mut reports = Vec::with_capacity(sec_states.len());
+    for mut st in sec_states {
+        for (out_idx, slot) in st.site_slots.into_iter().enumerate() {
+            let Some(p_idx) = slot else { continue };
+            let p = &pendings[p_idx];
+            if p.matches.len() == 1 {
+                let new_off = p.matches[0] as u64;
+                st.outcomes[out_idx] = SiteOutcome::Relocated {
+                    old_offset: p.old_offset,
+                    new_offset: new_off,
+                };
+                st.out_lines[p.line_idx] = rewrite_main_offset(&p.words, new_off);
+            } else if p.matches.len() > 1 {
+                st.outcomes[out_idx] = SiteOutcome::Ambiguous {
+                    old_offset: p.old_offset,
+                    matches: p.matches.len(),
+                };
+            }
         }
-    }
 
-    let mut relocated_text = out_lines.join("\n");
-    if text.ends_with('\n') {
-        relocated_text.push('\n');
+        let mut relocated_text = st.out_lines.join("\n");
+        if st.ends_with_newline {
+            relocated_text.push('\n');
+        }
+        reports.push(RelocateReport {
+            build_id: new_build_id.to_string(),
+            relocated_text,
+            outcomes: st.outcomes,
+            unrelocatable_main: st.unrelocatable_main,
+        });
     }
-    RelocateReport {
-        build_id: new_build_id.to_string(),
-        relocated_text,
-        outcomes,
-        unrelocatable_main,
-    }
+    reports
+}
+
+pub fn relocate_cheats(
+    text: &str,
+    old_image: &[u8],
+    new_image: &[u8],
+    new_build_id: &str,
+) -> RelocateReport {
+    relocate_cheat_sections(&[text], old_image, new_image, new_build_id)
+        .pop()
+        .unwrap()
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@
 //! built the NSOs' build ids are known (`build_ids.txt`): an .ips, a cheat file or a .pchtxt that names none of them belongs to another version of the game
 //! and is left out (and said).
 
-use crate::patch::{parse_pchtxt, stem_bid};
+use crate::patch::{bid_hex_matches, parse_pchtxt, stem_bid};
 use crate::pyfmt;
 use crate::store::{
     ModState, exefs_signature, files, game_dir, list_mods, mods_dir, read_state, state_path,
@@ -144,19 +144,6 @@ pub fn build_ids(docs: &Path, tid: &str) -> Vec<String> {
         .filter(|b| hex(b))
         .map(|b| b.to_uppercase())
         .collect()
-}
-
-/// `BidMatches`: does a file's build id (16 or more hex digits; a trailing run of zero bytes is dropped by some tools) name an NSO whose id is `nso` (hex)?
-fn bid_hex_matches(wanted: &str, nso: &str) -> bool {
-    if wanted.len() < 16 || !hex(wanted) {
-        return false;
-    }
-    // whole zero bytes only: trimming single '0' digits made « …780 » the prefix « …78 », which named another NSO (« …781… »)
-    let mut w = wanted.to_uppercase();
-    while w.len() >= 2 && w.ends_with("00") {
-        w.truncate(w.len() - 2);
-    }
-    !w.is_empty() && nso.to_uppercase().starts_with(&w)
 }
 
 fn matches_any(wanted: &str, known: &[String]) -> bool {
