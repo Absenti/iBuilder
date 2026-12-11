@@ -47,6 +47,16 @@ enum EngineRebuildBannerLogic {
         hasSource ? nil : String(localized: "Le fichier du jeu (.xci, .nsp…) n'est plus dans l'app ni sur la NAS : impossible de le reconstruire. Réimporte-le pour pouvoir le reconstruire ; tes sauvegardes ne sont pas touchées.")
     }
 
+    /// Why « Build » / « Reconstruire » is greyed, shown under the button; nil when it can start.  `keysNeeded`: false for a .nup (no prod.keys
+    /// needed); `deviceBlockReason`: `DeviceCompat.blockReason`.  The device first (nothing else helps then), then the file, then the keys.
+    /// WHY.  The button was greyed for missing keys or an unsupported device and nothing on the game page said so (only the library's banners).
+    static func buildBlockedReason(hasSource: Bool, keysNeeded: Bool, keysPresent: Bool, deviceBlockReason: String?) -> String? {
+        if let device = clean(deviceBlockReason) { return device }
+        if let missing = sourceMissing(hasSource: hasSource) { return missing }
+        if keysNeeded && !keysPresent { return String(localized: "prod.keys manquant — importe-le") }
+        return nil
+    }
+
     /// Why « Réassembler le moteur » is not offered: the game's shaders are of another shader chain than this app's, which the engine refuses;
     /// re-assembling keeps the shaders, so only a full rebuild (which needs the game's file) moves this game.
     static func reassembleRefused(otherChain: Bool) -> String? {

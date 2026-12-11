@@ -28,15 +28,22 @@ struct PlayerSavesSheet: View {
                     .font(Theme.body(12)).foregroundStyle(Theme.muted)
                 HStack(spacing: 10) {
                     CapsuleButton(title: "Faire une copie", symbol: "plus.square.on.square", kind: .secondary, height: 46, font: 14) {
-                        message = Saves.snapshot(titleID: id, origin: .manuelle) != nil ? String(localized: "Copie faite.") : String(localized: "Aucune sauvegarde à copier pour l'instant.")
+                        switch Saves.snapshotOutcome(titleID: id, origin: .manuelle) {
+                        case .made, .unchanged: message = String(localized: "Copie faite.")
+                        case .noSave: message = String(localized: "Aucune sauvegarde à copier pour l'instant.")
+                        case .failed(let reason): message = String(localized: "Copie impossible : \(reason)")
+                        }
                         reload()
                     }.accessibilityIdentifier("player-saves-copy")
                     CapsuleButton(title: "Partager la sauvegarde", symbol: "square.and.arrow.up", kind: .secondary, height: 46, font: 14) {
-                        if let s = Saves.snapshot(titleID: id, origin: .manuelle) {
+                        switch Saves.snapshotOutcome(titleID: id, origin: .manuelle) {
+                        case .made(let s):
                             let r = Saves.exportArchive(s, gameName: game?.name)
                             if let u = r.url { shareURL = u; message = "" } else { message = r.message }
-                        } else {
+                        case .noSave, .unchanged:
                             message = String(localized: "Aucune sauvegarde à partager pour l'instant.")
+                        case .failed(let reason):
+                            message = String(localized: "Copie impossible : \(reason)")
                         }
                         reload()
                     }.accessibilityIdentifier("player-saves-share")
@@ -121,6 +128,7 @@ struct PlayerDiagnosticsSheet: View {
     @EnvironmentObject private var chain: ChainRunner
     @Environment(\.dismiss) private var dismiss
     @State private var shareURL: URL?
+    @State private var logsMessage: String?
     @State private var previous = RunJournal.previousRun() ?? RunJournal.lastVerdict
 
     private var m: [String: String] { ExportedGame.manifest ?? [:] }
@@ -166,8 +174,10 @@ struct PlayerDiagnosticsSheet: View {
                 if !chain.lines.isEmpty { LogPane(title: "Dernière partie", source: .text(chain.lines.joined(separator: "\n")), maxLines: 40) }
                 LogPane(title: "Log de l'app", source: .file("gameapp.ui.log"), maxLines: 40)
                 CapsuleButton(title: "Partager les logs", symbol: "square.and.arrow.up", kind: .secondary, height: 46, font: 14) {
-                    shareURL = PlayerLogs.zip(name: game?.name ?? "Jeu")
+                    // nil: no log yet, or the zip could not be made; said instead of doing nothing
+                    if let url = PlayerLogs.zip(name: game?.name ?? "Jeu") { shareURL = url; logsMessage = nil } else { logsMessage = String(localized: "Pas de log à partager : il n'y en a pas encore, ou le zip n'a pas pu être créé.") }
                 }
+                if let logsMessage { Text(logsMessage).font(Theme.body(12)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true) }
             }
             .padding(Theme.inset)
         }

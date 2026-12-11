@@ -358,23 +358,25 @@ final class ShaderPrep: ObservableObject {
     }
 
     /// `scope` nil: « Début du jeu » when the game has a list of what the first minutes need, else everything (the plan is read first when it was not).
-    func enqueue(_ id: String, name: String, scope: Scope? = nil) {
+    /// `refused` gets the reason, for the user, when nothing is queued (possibly later, once the plan is read).
+    func enqueue(_ id: String, name: String, scope: Scope? = nil, refused: ((String) -> Void)? = nil) {
         let key = id.uppercased()
-        guard !isQueued(key) else { return }
+        guard !isQueued(key) else {
+            refused?(String(localized: "Ce jeu est déjà dans la file de shaders."))
+            return
+        }
         let resolvedScope: Scope
         if let scope {
-            if let cached = plans[key] {
-                guard !isComplete(cached), cached.nothing == nil, cached.total > 0 else { return }
-            }
+            if let cached = plans[key], let why = refusal(cached) { refused?(why); return }
             resolvedScope = scope
         } else if let cached = plans[key] {
-            guard !isComplete(cached), cached.nothing == nil, cached.total > 0 else { return }
+            if let why = refusal(cached) { refused?(why); return }
             resolvedScope = defaultScope(cached)
         } else {
             Task { @MainActor in
                 let p = await self.planNow(key)
-                guard !self.isComplete(p), p.nothing == nil, p.total > 0 else { return }
-                self.enqueue(key, name: name, scope: self.defaultScope(p))
+                if let why = self.refusal(p) { refused?(why); return }
+                self.enqueue(key, name: name, scope: self.defaultScope(p), refused: refused)
             }
             return
         }
@@ -382,6 +384,14 @@ final class ShaderPrep: ObservableObject {
         saveQueue()
         stopped = false
         pump()
+    }
+
+    /// Why a plan gives nothing to queue, or nil when there is work to do.
+    private func refusal(_ p: Plan) -> String? {
+        if let nothing = p.nothing { return String(localized: "Rien à préparer pour ce jeu : \(nothing)") }
+        if p.total <= 0 { return String(localized: "Ce jeu n'a aucun shader à préparer.") }
+        if isComplete(p) { return String(localized: "Les shaders de ce jeu sont déjà tous préparés.") }
+        return nil
     }
 
     /// Enqueues a freshly built game for cold-charger overnight Metal precompilation when enabled.

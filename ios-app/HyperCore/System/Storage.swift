@@ -311,23 +311,48 @@ enum Storage {
 
     /// Runs a delete off the main thread (`shadercache/` holds tens of thousands of files, `extract/` tens of GB): `ShaderPrep.clearing` is up meanwhile,
     /// so the delete buttons stay off and the shader preparation waits.
-    private static func removeOffMain(_ body: @escaping @Sendable () -> Int64) async -> Int64 {
+    private static func removeOffMain<T: Sendable>(_ body: @escaping @Sendable () -> T) async -> T {
         let prep = ShaderPrep.shared
         prep.setClearing(true)
         defer { prep.setClearing(false) }
         return await Task.detached(priority: .userInitiated, operation: body).value
     }
 
+    /// What a delete freed, and why it failed (`freed` is then 0: nothing is announced as freed when the delete did not go through).
+    struct FreeOutcome: Sendable {
+        let freed: Int64
+        let error: String?
+    }
+
+    /// `removeItem`, an item already gone counting as removed.
+    nonisolated private static func remove(_ url: URL) -> String? {
+        do {
+            try FileManager.default.removeItem(at: url)
+            return nil
+        } catch let e as CocoaError where e.code == .fileNoSuchFile {
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     /// Moves `url` to its trash now (`moveToTrash`), then deletes the trash off the main thread; when the rename fails, `url` itself is deleted there.
-    private static func trashAndRemove(_ url: URL, bytes: Int64) async -> Int64 {
+    private static func trashAndRemove(_ url: URL, bytes: Int64) async -> FreeOutcome {
         let target = moveToTrash(url) ?? url
-        return await removeOffMain { try? FileManager.default.removeItem(at: target); return bytes }
+        return await removeOffMain {
+            if let error = remove(target) { return FreeOutcome(freed: 0, error: error) }
+            return FreeOutcome(freed: bytes, error: nil)
+        }
     }
 
     /// `entry.bytes`, the size the page shows, is what it frees (not walked again).
     @discardableResult
     static func deleteEntry(_ entry: GameBreakdownEntry) async -> Int64 {
-        guard let path = entry.deletablePath else { return 0 }
+        await deleteEntryOutcome(entry).freed
+    }
+
+    static func deleteEntryOutcome(_ entry: GameBreakdownEntry) async -> FreeOutcome {
+        guard let path = entry.deletablePath else { return FreeOutcome(freed: 0, error: nil) }
         let url = URL(fileURLWithPath: path)
         let bytes = entry.bytes
         // an exported IPA takes the RomFS.img / shader pack its export left in Exports/<game>/ with it
@@ -341,7 +366,7 @@ enum Storage {
 
     /// The IPA and its companions (`ExportedAppsModel.deletePlan`, read off the main thread: it opens the other IPAs' central directories)
     /// are moved to their trash together on the main actor, then deleted off it.
-    private static func deleteIPA(at url: URL, exportsDir: URL) async -> Int64 {
+    private static func deleteIPA(at url: URL, exportsDir: URL) async -> FreeOutcome {
         let prep = ShaderPrep.shared
         prep.setClearing(true)
         defer { prep.setClearing(false) }
@@ -349,30 +374,36 @@ enum Storage {
         let ipa = moveToTrash(url) ?? url
         let companions = plan.beside.map { (url: $0, target: moveToTrash($0) ?? $0) }
         for c in companions { IPAExport.noteCompanion(c.url, written: false) }
-        await Task.detached(priority: .userInitiated) {
-            let fm = FileManager.default
-            try? fm.removeItem(at: ipa)
+        let error = await Task.detached(priority: .userInitiated) { () -> String? in
+            var first = remove(ipa)
             for c in companions {
-                try? fm.removeItem(at: c.target)
+                if let e = remove(c.target), first == nil { first = e }
                 IPAExport.removeFolderIfDone(c.url.deletingLastPathComponent())
             }
+            return first
         }.value
-        return plan.freed
+        return FreeOutcome(freed: error == nil ? plan.freed : 0, error: error)
     }
 
     /// Frees `extract/`: the RomFS image and the rewritten modules are rebuilt from the container.  `bytes`: the size the page showed.
     @discardableResult
-    static func clearExtract(bytes: Int64) async -> Int64 {
+    static func clearExtract(bytes: Int64) async -> Int64 { await clearExtractOutcome(bytes: bytes).freed }
+
+    static func clearExtractOutcome(bytes: Int64) async -> FreeOutcome {
         await trashAndRemove(Engine.documents.appendingPathComponent("extract"), bytes: bytes)
     }
 
     @discardableResult
-    static func clearShaderCache(bytes: Int64) async -> Int64 {
+    static func clearShaderCache(bytes: Int64) async -> Int64 { await clearShaderCacheOutcome(bytes: bytes).freed }
+
+    static func clearShaderCacheOutcome(bytes: Int64) async -> FreeOutcome {
         await trashAndRemove(Engine.documents.appendingPathComponent("shadercache"), bytes: bytes)
     }
 
     @discardableResult
-    static func clearExports(bytes: Int64) async -> Int64 {
+    static func clearExports(bytes: Int64) async -> Int64 { await clearExportsOutcome(bytes: bytes).freed }
+
+    static func clearExportsOutcome(bytes: Int64) async -> FreeOutcome {
         await trashAndRemove(Engine.documents.appendingPathComponent("Exports"), bytes: bytes)
     }
 
@@ -517,29 +548,50 @@ enum Saves {
 
     nonisolated static func store(for titleID: String) -> SaveVault.Store { SaveVault.Store(root: snapshotsDir(for: titleID)) }
 
+    /// What a snapshot attempt gave: a copy, no save to copy (or nothing new for `auto`), or a failure with its reason (disk full, ...),
+    /// so a failed copy is not said as "no save yet".
+    enum SnapshotOutcome {
+        case made(Snapshot)
+        case noSave
+        case unchanged
+        case failed(String)
+
+        var snapshot: Snapshot? { if case .made(let s) = self { return s } else { return nil } }
+    }
+
     /// `auto`: nothing is made when the save holds what the newest snapshot already holds (whatever that snapshot's origin), and the
     /// retention runs after.  Manual, before-restore and before-import snapshots are always made (a manifest only, when nothing changed).
     @discardableResult
     static func snapshot(titleID: String, origin: Origin = .manuelle, label: String? = nil) -> Snapshot? {
+        snapshotOutcome(titleID: titleID, origin: origin, label: label).snapshot
+    }
+
+    /// `snapshot(titleID:)` with the reason when nothing was made.
+    @discardableResult
+    static func snapshotOutcome(titleID: String, origin: Origin = .manuelle, label: String? = nil) -> SnapshotOutcome {
         let source = liveSave(titleID)
-        guard FileManager.default.fileExists(atPath: source.path) else { return nil }
+        guard FileManager.default.fileExists(atPath: source.path) else { return .noSave }
         let store = store(for: titleID)
         do {
             switch try SaveVault.takeSnapshot(live: source, store: store, titleID: titleID, origin: origin.rawValue, label: label,
                                               skipIfUnchanged: origin == .auto, app: appVersion) {
             case .unchanged:
                 RunJournal.app("sauvegarde inchangée : pas de nouvelle copie (\(titleID))")
-                return nil
+                return .unchanged
             case .created(let folder, _):
                 if origin == .auto {
                     let removed = SaveVault.applyRetention(store)
                     RunJournal.app("copie auto de la sauvegarde (\(titleID)) ; \(removed) ancienne(s) copie(s) auto retirée(s) par la règle de conservation")
                 }
-                return SaveVault.readStored(store.root.appendingPathComponent(folder, isDirectory: true)).map { make($0, titleID: titleID) }
+                guard let made = SaveVault.readStored(store.root.appendingPathComponent(folder, isDirectory: true)).map({ make($0, titleID: titleID) }) else {
+                    RunJournal.app("copie de la sauvegarde illisible après écriture (\(titleID)) : \(folder)")
+                    return .failed(String(localized: "la copie a été écrite mais ne se relit pas"))
+                }
+                return .made(made)
             }
         } catch {
             RunJournal.app("copie de la sauvegarde impossible (\(titleID)) : \(error)")
-            return nil
+            return .failed(error.localizedDescription)
         }
     }
 

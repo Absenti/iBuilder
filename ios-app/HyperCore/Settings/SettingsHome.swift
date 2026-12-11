@@ -55,6 +55,8 @@ struct SettingsHome: View {
     @State private var airMailPayload: AirReportStore.Payload?
     @State private var buildingAirReport = false
     @State private var note = ""
+    @State private var notifyDenied = false
+    @State private var logsMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -309,7 +311,17 @@ struct SettingsHome: View {
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 Hairline()
                 switchRow("Me prévenir à la fin d'un build", "Une notification quand un build ou la file se termine. iOS demande l'autorisation la première fois.", $notify) { on in
-                    if on { BuildQueue.requestPermission { ok in notify = ok; UIPrefs.notifyOnBuildEnd = ok } } else { UIPrefs.notifyOnBuildEnd = false }
+                    if on { BuildQueue.requestPermission { ok in notify = ok; UIPrefs.notifyOnBuildEnd = ok; notifyDenied = !ok } } else { UIPrefs.notifyOnBuildEnd = false; notifyDenied = false }
+                }
+                if notifyDenied {
+                    // iOS asks only once: after a refusal only its Settings can turn notifications back on
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(BuildQueue.permissionDeniedMessage).font(Theme.body(12)).foregroundStyle(Theme.warn)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button(String(localized: "Ouvrir les Réglages")) { BuildQueue.openSystemSettings() }
+                            .font(Theme.body(13, .medium)).foregroundStyle(Theme.accent)
+                    }
+                    .padding(.horizontal, 16).padding(.bottom, 10)
                 }
                 Hairline()
                 switchRow("Estimations d'impact des réglages", "Sur la fiche d'un jeu, trois pastilles (images par seconde, chauffe, mémoire) estiment l'effet de ses réglages. Ce sont des ordres de grandeur, pas des mesures.", $impactBadges) { AppSettings.set("perf_impact_badges", bool: $0) }
@@ -595,6 +607,10 @@ struct SettingsHome: View {
                 Button { showLog = true } label: { ListRow(title: "Logs", value: chain.lines.isEmpty ? nil : (chain.lines.count == 1 ? String(localized: "1 ligne") : String(localized: "\(chain.lines.count) lignes")), symbol: "doc.text") }.buttonStyle(.plain)
                 Hairline()
                 Button { shareLogs() } label: { ListRow(title: "Partager les logs", symbol: "square.and.arrow.up") }.buttonStyle(.plain)
+                if let logsMessage {
+                    Text(logsMessage).font(Theme.body(12)).foregroundStyle(Theme.warn)
+                        .padding(.horizontal, 16).padding(.bottom, 10)
+                }
                 Hairline()
                 Button { sendAirReport() } label: {
                     ListRow(title: "Envoyer le rapport AIR",
@@ -763,7 +779,8 @@ struct SettingsHome: View {
     }
 
     private func shareLogs() {
-        shareURL = DiagnosticLogs.zip(name: "iBuilderNX")   // scrubbed (LogRedactor)
+        // scrubbed (LogRedactor); nil when there is no log yet (same message as PlayerHome)
+        if let url = DiagnosticLogs.zip(name: "iBuilderNX") { shareURL = url; logsMessage = nil } else { logsMessage = String(localized: "Il n'y a pas encore de log.") }
     }
 
     private func sendAirReport() {

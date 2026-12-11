@@ -131,8 +131,8 @@ struct ObsidianStorageSection: View {
                         return
                     }
                     Task {
-                        let freed = await Storage.deleteEntry(e)
-                        notice = String(localized: "Libéré : \(byteText(freed))")
+                        let r = await Storage.deleteEntryOutcome(e)
+                        notice = r.error.map { String(localized: "Suppression impossible : \($0)") } ?? String(localized: "Libéré : \(byteText(r.freed))")
                         reload()
                         onChanged?()
                     }
@@ -289,14 +289,14 @@ struct ObsidianStorageSection: View {
         // the size the alert announced, not walked again
         let bytes = clearableBytes(cat)
         Task {
-            let freed: Int64
+            let r: Storage.FreeOutcome
             switch kind {
-            case .shaders: freed = await Storage.clearShaderCache(bytes: bytes)
-            case .builds: freed = await Storage.clearExtract(bytes: bytes)
-            case .exports: freed = await Storage.clearExports(bytes: bytes)
-            default: freed = 0
+            case .shaders: r = await Storage.clearShaderCacheOutcome(bytes: bytes)
+            case .builds: r = await Storage.clearExtractOutcome(bytes: bytes)
+            case .exports: r = await Storage.clearExportsOutcome(bytes: bytes)
+            default: r = Storage.FreeOutcome(freed: 0, error: nil)
             }
-            notice = String(localized: "Libéré : \(byteText(freed))")
+            notice = r.error.map { String(localized: "Suppression impossible : \($0)") } ?? String(localized: "Libéré : \(byteText(r.freed))")
             reload()
             onChanged?()
         }

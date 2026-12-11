@@ -44,6 +44,8 @@ struct GameSheet: View {
     )
     @State private var showRemoteBackups = false
     @State private var remoteBackups: [RemoteSourceFile] = []
+    /// The sources the last listing could not read (`"<source> : <reason>"`), shown above the list.
+    @State private var remoteBackupListErrors: [String] = []
     @State private var loadingRemoteBackups = false
     @State private var restoringRemoteBackup = false
     /// The NAS backup being fetched (its row shows the progress), its progress, cancel flag, the error of the last try, and the listing task.
@@ -75,6 +77,11 @@ struct GameSheet: View {
     private var isBuilt: Bool { item.state == .built || (game?.built ?? false) }
     /// the game's file is there to build from: imported, or on a NAS source
     private var hasSource: Bool { item.importEntry != nil || item.external != nil }
+    /// Why « Build » / « Reconstruire » is greyed, nil when it can start.
+    private var buildBlockedReason: String? {
+        EngineRebuildBannerLogic.buildBlockedReason(hasSource: hasSource, keysNeeded: item.kind != "NUP", keysPresent: library.keysPresent,
+                                                    deviceBlockReason: DeviceCompat.blockReason)
+    }
     private var resolvedItem: ShelfItem {
         var copy = item
         if let game {
@@ -231,6 +238,7 @@ struct GameSheet: View {
                 restoringID: restoringBackupID,
                 progress: restoreProgress,
                 error: remoteBackupError,
+                listErrors: remoteBackupListErrors,
                 blocked: chain.running,
                 accent: palette.bright,
                 onRestore: { remote in restoreRemoteBackup(remote) },
@@ -734,8 +742,8 @@ struct GameSheet: View {
         let local = item.importEntry != nil || item.game != nil || item.external != nil
         // the memory advisory, before Play, only when the game will not fit this device; it never disables the button
         let memoryWarning = resolvedItem.state == .built ? memoryFit.flatMap { MemoryFitLogic.playWarning($0, device: DeviceCompat.deviceWord) } : nil
-        // « Build » with no file to build from: said here, the button stays greyed (it used to close the page and do nothing)
-        let sourceMissing = resolvedItem.state == .notBuilt ? EngineRebuildBannerLogic.sourceMissing(hasSource: hasSource) : nil
+        // « Build » greyed (no file to build from, no prod.keys, a device that cannot run games): said here, not only greyed
+        let sourceMissing = resolvedItem.state == .notBuilt ? buildBlockedReason : nil
         return VStack(spacing: 8) {
         if let sourceMissing {
             Label(sourceMissing, systemImage: "doc.badge.ellipsis")
@@ -887,7 +895,7 @@ struct GameSheet: View {
                 let must = banner.kind == .mustRebuild
                 let tint = must ? Theme.warn : Theme.accent
                 let canRebuild = hasSource && (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
-                let missing = EngineRebuildBannerLogic.sourceMissing(hasSource: hasSource)
+                let missing = buildBlockedReason
                 VStack(alignment: .leading, spacing: 8) {
                     VStack(alignment: .leading, spacing: 4) {
                         Label(banner.title, systemImage: must ? "exclamationmark.arrow.triangle.2.circlepath" : "arrow.triangle.2.circlepath")
@@ -1155,10 +1163,13 @@ struct GameSheet: View {
     }
 
     private func copySave() {
-        if Saves.snapshot(titleID: id, origin: .manuelle) != nil {
+        switch Saves.snapshotOutcome(titleID: id, origin: .manuelle) {
+        case .made, .unchanged:
             feedback = (String(localized: "Copie de la sauvegarde faite."), true)
-        } else {
+        case .noSave:
             feedback = (String(localized: "Pas de copie : ce jeu n'a pas encore de sauvegarde."), false)
+        case .failed(let reason):
+            feedback = (String(localized: "Copie impossible : \(reason)"), false)
         }
         reload()
     }
@@ -1243,13 +1254,15 @@ struct GameSheet: View {
         guard !tid.isEmpty else { return }
         remoteBackupsTask?.cancel()
         remoteBackups = []
+        remoteBackupListErrors = []
         remoteBackupError = nil
         loadingRemoteBackups = true
         showRemoteBackups = true
         remoteBackupsTask = Task {
             let found = await SourceRemoteFiles.listSaveBackups(titleID: tid)
             guard !Task.isCancelled else { return }   // a newer listing (or the sheet closing) owns the state now
-            remoteBackups = found
+            remoteBackups = found.files
+            remoteBackupListErrors = found.errors
             loadingRemoteBackups = false
         }
     }
@@ -1373,7 +1386,8 @@ struct GameSheet: View {
 
     /// The tail of every log, as one zip the share sheet can take out (scrubbed: DiagnosticLogs, LogRedactor).
     private func shareLogs() {
-        shareURL = DiagnosticLogs.zip(name: item.name)
+        // nil: no log yet, or the zip could not be made; said instead of doing nothing
+        if let url = DiagnosticLogs.zip(name: item.name) { shareURL = url } else { feedback = (String(localized: "Pas de log à partager : il n'y en a pas encore, ou le zip n'a pas pu être créé."), false) }
     }
 }
 
@@ -1483,18 +1497,23 @@ struct CoverChooser: ViewModifier {
             .onChange(of: photo) { _, new in
                 guard let new else { return }
                 Task {
-                    if let data = try? await new.loadTransferable(type: Data.self) { apply(data) }
+                    do {
+                        if let data = try await new.loadTransferable(type: Data.self) { apply(data) } else { unreadable(nil) }
+                    } catch {
+                        unreadable(error)
+                    }
                     photo = nil; photos = false
                 }
             }
             .onChange(of: photos) { _, on in if !on && !files { if photo == nil { shelf.pickingCover = nil } } }
             .safeFileImporter(isPresented: $files, allowedContentTypes: [.image]) { result in
-                if case .success(let url) = result {
+                switch result {
+                case .success(let url):
                     let scoped = url.startAccessingSecurityScopedResource()
                     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    if let data = try? Data(contentsOf: url) { apply(data) } else { shelf.pickingCover = nil }
-                } else {
-                    shelf.pickingCover = nil
+                    do { apply(try Data(contentsOf: url)) } catch { unreadable(error) }
+                case .failure(let error):
+                    if (error as? CocoaError)?.code == .userCancelled { shelf.pickingCover = nil } else { unreadable(error) }
                 }
                 files = false
             }
@@ -1514,19 +1533,39 @@ struct CoverChooser: ViewModifier {
             let w = img.size.width * scale, h = img.size.height * scale
             img.draw(in: CGRect(x: (side - w) / 2, y: (side - h) / 2, width: w, height: h))
         }
-        guard let jpeg = out.jpegData(compressionQuality: 0.9) else { return }
+        guard let jpeg = out.jpegData(compressionQuality: 0.9) else {
+            shelf.notice = String(localized: "Couverture non changée : ce jeu n'a pas d'identifiant de titre ou l'image est illisible.")
+            return
+        }
         let dir = Engine.gameDir(id)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? jpeg.write(to: dir.appendingPathComponent("cover.jpg"), options: .atomic)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try jpeg.write(to: dir.appendingPathComponent("cover.jpg"), options: .atomic)
+        } catch {
+            shelf.notice = String(localized: "Couverture non changée : elle n'a pas pu être enregistrée (\(error.localizedDescription)).")
+            return
+        }
         shelf.notice = String(localized: "« \(item.name) » a la couverture que tu as choisie.")
         library.refresh()
     }
 
+    /// The picked image could not be read (Photos, Files): said, not dropped.
+    private func unreadable(_ error: Error?) {
+        shelf.notice = error.map { String(localized: "Couverture non changée : l'image n'a pas pu être lue (\($0.localizedDescription)).") }
+            ?? String(localized: "Couverture non changée : l'image n'a pas pu être lue.")
+        shelf.pickingCover = nil
+    }
+
     private func remove(_ id: String) {
         let dir = Engine.gameDir(id)
-        try? FileManager.default.removeItem(at: dir.appendingPathComponent("cover.jpg"))
-        shelf.notice = String(localized: "Couverture retirée : l'icône du paquet revient.")
         shelf.pickingCover = nil
+        do {
+            try FileManager.default.removeItem(at: dir.appendingPathComponent("cover.jpg"))
+        } catch {
+            shelf.notice = String(localized: "La couverture n'a pas pu être retirée : \(error.localizedDescription)")
+            return
+        }
+        shelf.notice = String(localized: "Couverture retirée : l'icône du paquet revient.")
         library.refresh()
     }
 }
@@ -1616,6 +1655,8 @@ private struct RemoteSaveBackupsSheet: View {
     let restoringID: String?
     let progress: Double
     let error: String?
+    /// The sources that could not be read: an empty list then does not mean there is no backup.
+    let listErrors: [String]
     /// A build runs: nothing can be restored now (the rows say so instead of doing nothing).
     let blocked: Bool
     let accent: Color
@@ -1636,11 +1677,21 @@ private struct RemoteSaveBackupsSheet: View {
                     Label("Un build est en cours : la restauration attendra qu'il soit fini.", systemImage: "hourglass")
                         .font(Theme.body(13)).foregroundStyle(Theme.warn)
                 }
+                if !loading {
+                    ForEach(listErrors, id: \.self) { line in
+                        Label(String(localized: "Lecture impossible : \(line)"), systemImage: "exclamationmark.triangle.fill")
+                            .font(Theme.body(13)).foregroundStyle(Theme.error)
+                    }
+                }
                 if loading {
                     HStack(spacing: 10) {
                         ProgressView()
                         Text("Recherche des sauvegardes sur la NAS…").font(Theme.body(14)).foregroundStyle(Theme.muted)
                     }
+                } else if backups.isEmpty && !listErrors.isEmpty {
+                    Text("Aucune sauvegarde trouvée pour « \(gameName) » sur les sources lisibles.")
+                        .font(Theme.body(14))
+                        .foregroundStyle(Theme.muted)
                 } else if backups.isEmpty {
                     Text("Aucune sauvegarde trouvée dans SaveBackups pour « \(gameName) ».")
                         .font(Theme.body(14))

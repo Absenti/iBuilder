@@ -378,6 +378,7 @@ func elapsedText(_ s: Double) -> String? {
 struct ShaderPrepMenuItem: View {
     let game: GameEntry
     @ObservedObject private var prep = ShaderPrep.shared
+    @EnvironmentObject private var shelf: Shelf
 
     var body: some View {
         if prep.isQueued(game.id) {
@@ -385,7 +386,7 @@ struct ShaderPrepMenuItem: View {
         } else if let p = prep.plan(game.id), prep.isComplete(p) {
             EmptyView()
         } else {
-            Button { prep.enqueue(game.id, name: game.name) } label: { Label("Préparer les shaders", systemImage: "bolt.fill") }
+            Button { prep.enqueue(game.id, name: game.name) { shelf.notice = $0 } } label: { Label("Préparer les shaders", systemImage: "bolt.fill") }
         }
     }
 }

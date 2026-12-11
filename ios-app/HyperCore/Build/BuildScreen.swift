@@ -86,6 +86,7 @@ struct BuildScreen: View {
     @State private var showLog = false
     @State private var confirmCancel = false
     @State private var notify = UIPrefs.notifyOnBuildEnd
+    @State private var notifyDenied = false
     @State private var gentleBg = AppSettings.bool("build_gentle_bg", default: false)
     /// the ring never goes back within a run
     @State private var shown: Double = 0
@@ -147,6 +148,12 @@ struct BuildScreen: View {
             Button("Continuer", role: .cancel) {}
         } message: {
             Text("Le build s'arrête après le shader en cours. Les shaders déjà faits restent dans le cache ; les réglages, sauvegardes et couvertures ne sont jamais touchés.")
+        }
+        .alert(String(localized: "Notifications désactivées"), isPresented: $notifyDenied) {
+            Button(String(localized: "Ouvrir les Réglages")) { BuildQueue.openSystemSettings() }
+            Button(String(localized: "Fermer"), role: .cancel) {}
+        } message: {
+            Text(BuildQueue.permissionDeniedMessage)
         }
         .onAppear {
             haveInfo = ibuilder_address_space_info(&info) == 0
@@ -490,7 +497,7 @@ struct BuildScreen: View {
 
     private func toggleNotify() {
         if notify { notify = false; UIPrefs.notifyOnBuildEnd = false; return }
-        BuildQueue.requestPermission { ok in notify = ok; UIPrefs.notifyOnBuildEnd = ok }
+        BuildQueue.requestPermission { ok in notify = ok; UIPrefs.notifyOnBuildEnd = ok; notifyDenied = !ok }
     }
 
     private func resume() {

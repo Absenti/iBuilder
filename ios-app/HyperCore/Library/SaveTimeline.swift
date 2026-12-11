@@ -434,10 +434,13 @@ struct SaveTimelineView: View {
     }
 
     private func takeManual() {
-        if Saves.snapshot(titleID: titleID, origin: .manuelle) != nil {
+        switch Saves.snapshotOutcome(titleID: titleID, origin: .manuelle) {
+        case .made, .unchanged:
             feedback = (String(localized: "Copie de la sauvegarde faite."), true)
-        } else {
+        case .noSave:
             feedback = (String(localized: "Pas de copie : ce jeu n'a pas encore de sauvegarde."), false)
+        case .failed(let reason):
+            feedback = (String(localized: "Copie impossible : \(reason)"), false)
         }
         reload()
     }

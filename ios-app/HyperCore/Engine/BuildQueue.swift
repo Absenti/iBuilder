@@ -247,6 +247,16 @@ final class BuildQueue: ObservableObject {
         }
     }
 
+    /// Shown when iOS refuses the notification permission (asked once; afterwards only the iOS Settings can grant it).
+    static var permissionDeniedMessage: String {
+        String(localized: "Les notifications sont désactivées pour iBuilderNX. Active-les dans les Réglages iOS pour être prévenu à la fin d'un build.")
+    }
+
+    static func openSystemSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
+    }
+
     private static func postEnded(name: String, rc: Int32?) {
         switch rc {
         case 0: post(title: String(localized: "Build terminé"), body: String(localized: "\(name) : prêt à jouer."))

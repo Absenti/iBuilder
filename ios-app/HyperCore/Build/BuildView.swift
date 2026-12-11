@@ -286,6 +286,9 @@ struct BuildView: View {
         let palette = CoverPalette.forItem(name: item.name, iconData: item.icon)
         let lowSpace = item.size > 0 && library.freeBytes > 0 && Double(library.freeBytes) < Double(item.size) * 1.3
         let enabled = (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
+        // why the button is greyed, under it (a missing file is said by `Shelf.build` when tapped: the button is not greyed for it)
+        let blocked = enabled ? nil : EngineRebuildBannerLogic.buildBlockedReason(hasSource: true, keysNeeded: item.kind != "NUP",
+                                                                                  keysPresent: library.keysPresent, deviceBlockReason: DeviceCompat.blockReason)
 
         return VStack(alignment: .leading, spacing: 8) {
             CoverView(name: item.name, icon: item.icon, radius: 18, initialsSize: 44)
@@ -335,6 +338,13 @@ struct BuildView: View {
             }
             .buttonStyle(.plain)
             .disabled(!enabled)
+
+            if let blocked {
+                Text(verbatim: blocked)
+                    .font(Theme.body(11))
+                    .foregroundStyle(Theme.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 

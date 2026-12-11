@@ -235,6 +235,8 @@ struct DLCSheet: View {
     @State private var attached: [Row] = []
     @State private var message = ""
     @State private var picking = false
+    /// files picked in Files being copied and checked (off the main thread; several GB can take a while)
+    @State private var copying = false
     @State private var offers: [Offer] = []
     /// the updates / DLCs of this game a source holds and this device does not: « Depuis le NAS… » (`CompanionChoiceSheet`)
     @State private var nasOffer: SourceStore.CompanionChoice?
@@ -311,7 +313,12 @@ struct DLCSheet: View {
                         }
                     }
 
-                    if !message.isEmpty { Text(message).font(Theme.body(12)).foregroundStyle(Theme.muted) }
+                    if copying {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(String(localized: "Copie et vérification du DLC… Garde l'app ouverte.")).font(Theme.body(12)).foregroundStyle(Theme.muted)
+                        }
+                    } else if !message.isEmpty { Text(message).font(Theme.body(12)).foregroundStyle(Theme.muted) }
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 16)
@@ -329,6 +336,7 @@ struct DLCSheet: View {
                 CapsuleButton(title: "Ajouter depuis Fichiers…", symbol: "folder.badge.plus", height: 50) {
                     picking = true
                 }
+                .disabled(copying)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 10)
@@ -338,8 +346,10 @@ struct DLCSheet: View {
         .onAppear { reload() }
         .onReceive(NotificationCenter.default.publisher(for: SourceStore.landed)) { _ in reload() }
         .safeFileImporter(isPresented: $picking, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            guard case .success(let urls) = result else { return }
-            importFromFiles(urls)
+            switch result {
+            case .success(let urls): importFromFiles(urls)
+            case .failure(let error): message = String(localized: "Les fichiers choisis n'ont pas pu être ouverts : \(error.localizedDescription)")
+            }
         }
         // « Mises à jour et DLC » for this game (no « Jeu seul »): what is checked is downloaded into games/, where the game picks it up like a file added from Files
         .sheet(item: $nasChoice, onDismiss: { reload() }) { choice in CompanionChoiceSheet(choice: choice) }
@@ -387,6 +397,26 @@ struct DLCSheet: View {
     /// Files picked in Files: copied (cloned when it can be) into a hidden folder of `games/` (`.dlc-import-<UUID>/`), checked there, and moved to
     /// `games/<name>` only when accepted: a refused file never replaces a file of the same name that was already there (`DLCImportStaging`).
     private func importFromFiles(_ urls: [URL]) {
+        guard !urls.isEmpty, !copying else { return }
+        copying = true
+        message = ""
+        let id = id
+        Task.detached(priority: .userInitiated) {
+            let (ok, refused) = Self.copyAndCheck(urls, id: id)
+            await MainActor.run {
+                copying = false
+                library.refresh()
+                reload()
+                var out = ""
+                if !ok.isEmpty { out += String(localized: "Ajouté : \(ok.joined(separator: ", ")). Reconstruis le jeu pour l'inclure. ") }
+                if !refused.isEmpty { out += String(localized: "Refusé : \(refused.joined(separator: " ; ")).") }
+                message = out.isEmpty ? String(localized: "Rien n'a été choisi.") : out
+            }
+        }
+    }
+
+    /// The copies and checks of `importFromFiles`, off the main thread (multi-GB copies would freeze the sheet).
+    nonisolated private static func copyAndCheck(_ urls: [URL], id: String) -> (ok: [String], refused: [String]) {
         var ok: [String] = [], refused: [String] = []
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
@@ -403,12 +433,7 @@ struct DLCSheet: View {
             DLCStore.add(id, file: dest)
             ok.append("\(name) (\(found.count) DLC)")
         }
-        library.refresh()
-        reload()
-        var out = ""
-        if !ok.isEmpty { out += String(localized: "Ajouté : \(ok.joined(separator: ", ")). Reconstruis le jeu pour l'inclure. ") }
-        if !refused.isEmpty { out += String(localized: "Refusé : \(refused.joined(separator: " ; ")).") }
-        message = out.isEmpty ? String(localized: "Rien n'a été choisi.") : out
+        return (ok, refused)
     }
 
     private func attach(_ file: URL) {

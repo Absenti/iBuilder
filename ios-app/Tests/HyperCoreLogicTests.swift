@@ -2518,6 +2518,12 @@ func testEngineRebuildBanner() {
     // « Réassembler le moteur » refused for another shader chain: the reason replaces the button
     check(L.reassembleRefused(otherChain: false) == nil, "same chain: the re-assembly is offered")
     check(L.reassembleRefused(otherChain: true)?.contains("reconstruction") == true, "other chain: only a rebuild, said")
+    // why Build is greyed: the device first, then the file, then prod.keys (a .nup needs none); nothing when it can start
+    check(L.buildBlockedReason(hasSource: true, keysNeeded: true, keysPresent: true, deviceBlockReason: nil) == nil, "all there: no reason")
+    checkEqual(L.buildBlockedReason(hasSource: false, keysNeeded: true, keysPresent: false, deviceBlockReason: "appareil"), "appareil", "the device comes first")
+    checkEqual(L.buildBlockedReason(hasSource: false, keysNeeded: true, keysPresent: false, deviceBlockReason: nil), L.sourceMissing(hasSource: false), "then the file")
+    check(L.buildBlockedReason(hasSource: true, keysNeeded: true, keysPresent: false, deviceBlockReason: nil)?.contains("prod.keys") == true, "then the keys")
+    check(L.buildBlockedReason(hasSource: true, keysNeeded: false, keysPresent: false, deviceBlockReason: nil) == nil, "a .nup needs no keys")
 }
 
 func testMemoryFit() {
@@ -4268,7 +4274,7 @@ private func testStorageDeletesWaitForIdle() {
     let entry = hyperCoreSourceSlice("Settings/ObsidianStorageView.swift", from: "if entry.deletablePath != nil {", to: ".accessibilityLabel(\"Supprimer \\(entry.title)\")")
     check(entry.contains(".disabled(busy(for: entry))"), "the per-entry trash is disabled while busy (or while that export uploads)")
     let alert = hyperCoreSourceSlice("Settings/ObsidianStorageView.swift", from: "Button(\"Supprimer\", role: .destructive) {", to: "Button(\"Annuler\", role: .cancel) { deletingEntry = nil }")
-    if let guardBusy = alert.range(of: "guard !busy else {"), let delete = alert.range(of: "Storage.deleteEntry(") {
+    if let guardBusy = alert.range(of: "guard !busy else {"), let delete = alert.range(of: "Storage.deleteEntryOutcome(") {
         check(guardBusy.lowerBound < delete.lowerBound, "the per-entry delete checks busy again after its confirmation")
     } else {
         check(false, "the per-entry delete is guarded by busy")
@@ -4362,8 +4368,8 @@ private func testShelfDeleteWaitsForBuildGameAndPreparation() {
     let blocker = hyperCoreSourceSlice("Library/Shelf.swift", from: "func deleteBlocker(_ item: ShelfItem, chain: ChainRunner) -> String? {", to: "func delete(_ item: ShelfItem")
     check(blocker.contains("chain.running || RunJournal.running || id.map({ ShaderPrep.shared.isCurrent($0) }) == true"),
           "a build, a game or this game's shader preparation blocks its deletion")
-    let delete = hyperCoreSourceSlice("Library/Shelf.swift", from: "func delete(_ item: ShelfItem, keepSaves: Bool, library: LibraryStore, chain: ChainRunner) {", to: "func removeDownload(")
-    if let guardBusy = delete.range(of: "if let why = deleteBlocker(item, chain: chain) { notice = why; return }"), let rm = delete.range(of: "fm.removeItem(at: Engine.gameDir(g.id))") {
+    let delete = hyperCoreSourceSlice("Library/Shelf.swift", from: "func delete(_ item: ShelfItem, keepSaves: Bool, removeSnapshots: Bool = false, library: LibraryStore, chain: ChainRunner) {", to: "func removeDownload(")
+    if let guardBusy = delete.range(of: "if let why = deleteBlocker(item, chain: chain) { notice = why; return }"), let rm = delete.range(of: "remove(Engine.gameDir(g.id)") {
         check(guardBusy.lowerBound < rm.lowerBound, "Shelf.delete checks the blocker before removing anything")
     } else {
         check(false, "Shelf.delete is guarded by deleteBlocker")
@@ -4375,7 +4381,7 @@ private func testShelfDeleteWaitsForBuildGameAndPreparation() {
         check(false, "Shelf.removeDownload is guarded by deleteBlocker")
     }
     let alert = hyperCoreSourceSlice("App/RootView.swift", from: "Button(\"Supprimer avec les sauvegardes\", role: .destructive) {", to: "Button(\"Annuler\", role: .cancel) { shelf.confirmDelete = nil }")
-    if let guardBusy = alert.range(of: "if let why = shelf.deleteBlocker(it, chain: chain) {"), let snaps = alert.range(of: "Saves.snapshotsDir(for: g.id)") {
+    if let guardBusy = alert.range(of: "if let why = shelf.deleteBlocker(it, chain: chain) {"), let snaps = alert.range(of: "removeSnapshots: true") {
         check(guardBusy.lowerBound < snaps.lowerBound, "« Supprimer avec les sauvegardes » keeps the snapshots when the deletion is refused")
     } else {
         check(false, "« Supprimer avec les sauvegardes » is guarded by deleteBlocker")
@@ -4885,8 +4891,8 @@ private func testDeletedGameIsNotShownAsReadyToBuild() {
     check(memo.changed("0400486024DEC000", "b"), "the same reason after a good state is written again")
 
     // wiring: « Supprimer » takes the game out of the preparation queue before its folder goes; the library leaves a leftover out and logs why a folder is not built
-    let delete = hyperCoreSourceSlice("Library/Shelf.swift", from: "func delete(_ item: ShelfItem, keepSaves: Bool, library: LibraryStore, chain: ChainRunner) {", to: "func removeDownload(")
-    if let deq = delete.range(of: "ShaderPrep.shared.dequeue(g.id)"), let rm = delete.range(of: "fm.removeItem(at: Engine.gameDir(g.id))") {
+    let delete = hyperCoreSourceSlice("Library/Shelf.swift", from: "func delete(_ item: ShelfItem, keepSaves: Bool, removeSnapshots: Bool = false, library: LibraryStore, chain: ChainRunner) {", to: "func removeDownload(")
+    if let deq = delete.range(of: "ShaderPrep.shared.dequeue(g.id)"), let rm = delete.range(of: "remove(Engine.gameDir(g.id)") {
         check(deq.lowerBound < rm.lowerBound, "Shelf.delete dequeues the game's shader preparation before removing its folder")
     } else {
         check(false, "Shelf.delete dequeues the game's shader preparation")

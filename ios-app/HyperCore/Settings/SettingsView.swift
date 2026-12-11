@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Security
 
 struct SettingsView: View {
     @EnvironmentObject private var library: LibraryStore
@@ -269,24 +270,31 @@ struct SettingsView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         })
                     .safeFileImporter(isPresented: $pickingP12, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
+                        if case .failure(let error) = result {
+                            identityNote = String(localized: "Le fichier .p12 n'a pas pu être ouvert : \(error.localizedDescription)")
+                        }
                         if case .success(let urls) = result, let url = urls.first {
                             // read off the main thread through a file coordinator (as ProfilePacksCard does): an iCloud .p12 not on the device is downloaded first
                             readingP12 = true
                             Task {
-                                let data: Data? = await Task.detached { () -> Data? in
+                                let (data, reason): (Data?, String?) = await Task.detached { () -> (Data?, String?) in
                                     let scoped = url.startAccessingSecurityScopedResource()
                                     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                                     var err: NSError?
                                     var read: Data?
+                                    var readError: Error?
                                     NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &err) { u in
-                                        read = try? Data(contentsOf: u)
+                                        do { read = try Data(contentsOf: u) } catch { readError = error }
                                     }
-                                    return read
+                                    return (read, (err ?? readError)?.localizedDescription)
                                 }.value
                                 readingP12 = false
                                 pendingP12 = data
                                 passphrase = ""
-                                if data == nil { identityNote = String(localized: "Le fichier .p12 n'a pas pu être lu.") }
+                                if data == nil {
+                                    identityNote = reason.map { String(localized: "Le fichier .p12 n'a pas pu être lu : \($0)") }
+                                        ?? String(localized: "Le fichier .p12 n'a pas pu être lu.")
+                                }
                                 askingPassphrase = data != nil
                             }
                         }
@@ -912,6 +920,17 @@ struct SettingsView: View {
     private func storeP12() {
         defer { pendingP12 = nil; passphrase = "" }
         guard let data = pendingP12 else { return }
+        // Check the PKCS#12 and its passphrase before touching the Keychain, so a bad
+        // passphrase never replaces a working certificate.
+        var items: CFArray?
+        let options: NSDictionary = [kSecImportExportPassphrase as String: passphrase]
+        let check = SecPKCS12Import(data as CFData, options, &items)
+        guard check == errSecSuccess else {
+            identityNote = check == errSecAuthFailed
+                ? String(localized: "Mauvaise phrase pour ce .p12 : rien n'a été importé, ton certificat actuel est conservé.")
+                : String(localized: "Ce fichier n'est pas un .p12 valide (code \(Int(check))) : rien n'a été importé, ton certificat actuel est conservé.")
+            return
+        }
         let rc = data.withUnsafeBytes { raw -> Int32 in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
             return passphrase.withCString { gameapp_identity_store_bytes(base, data.count, $0) }

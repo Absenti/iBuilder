@@ -573,11 +573,27 @@ struct DeleteAndUpdate: ViewModifier {
     @EnvironmentObject private var chain: ChainRunner
     @State private var pickingFiles = false
     @State private var message: String?
+    /// files picked in « Depuis Fichiers » being copied (several GB can take a while): shown so the app does not look idle
+    @State private var copyingCount = 0
     /// « Ajouter mise à jour ou DLC… » on a game a source holds updates / DLCs of: « Depuis le NAS » or « Depuis Fichiers »
     @State private var askOrigin: ShelfItem?
 
     func body(content: Content) -> some View {
         content
+            .overlay(alignment: .top) {
+                if copyingCount > 0 {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(copyingCount == 1 ? String(localized: "Copie de la mise à jour ou du DLC…") : String(localized: "Copie de \(copyingCount) fichiers…"))
+                            .font(Theme.body(12, .semibold)).foregroundStyle(Theme.text)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.top, 8)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
+            }
             .alert("Supprimer \(shelf.confirmDelete?.name ?? "") ?", isPresented: Binding(get: { shelf.confirmDelete != nil }, set: { if !$0 { shelf.confirmDelete = nil } })) {
                 Button("Supprimer, garder les sauvegardes") { if let it = shelf.confirmDelete { shelf.delete(it, keepSaves: true, library: library, chain: chain) }; shelf.confirmDelete = nil }
                 Button("Supprimer avec les sauvegardes", role: .destructive) {
@@ -586,8 +602,8 @@ struct DeleteAndUpdate: ViewModifier {
                         if let why = shelf.deleteBlocker(it, chain: chain) {
                             shelf.notice = why
                         } else {
-                            if let g = it.game { try? FileManager.default.removeItem(at: Saves.snapshotsDir(for: g.id)) }
-                            shelf.delete(it, keepSaves: false, library: library, chain: chain)
+                            // the save copies are removed by `delete`, which says when they could not be
+                            shelf.delete(it, keepSaves: false, removeSnapshots: true, library: library, chain: chain)
                         }
                     }
                     shelf.confirmDelete = nil
@@ -636,14 +652,22 @@ struct DeleteAndUpdate: ViewModifier {
                 DLCSheet(item: item, id: item.game?.id ?? item.titleId ?? "").environmentObject(library)
             }
             .safeFileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+                if case .failure(let error) = result {
+                    shelf.pickingUpdate = nil
+                    message = String(localized: "Les fichiers choisis n'ont pas pu être ouverts : \(error.localizedDescription)")
+                    return
+                }
                 guard case .success(let urls) = result, let target = shelf.pickingUpdate else {
                     shelf.pickingUpdate = nil
                     return
                 }
                 shelf.pickingUpdate = nil
+                guard !urls.isEmpty else { return }
+                copyingCount = urls.count
                 Task.detached(priority: .userInitiated) {
                     let msg = Self.attach(urls, toTitleId: (target.game?.id ?? target.titleId)?.uppercased())
                     await MainActor.run {
+                        copyingCount = 0
                         library.refresh()
                         message = msg
                     }

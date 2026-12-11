@@ -1075,6 +1075,9 @@
 "Aucun fichier .bin dans Documents/amiibo." = "Aucun fichier .bin dans Documents/amiibo.";
 
 /* Settings/EngineHostCard.swift */
+"Aucun fichier .ibhost trouvé sur les sources lisibles." = "Aucun fichier .ibhost trouvé sur les sources lisibles.";
+
+/* Settings/EngineHostCard.swift */
 "Aucun fichier .ibhost trouvé sur tes sources NAS ou dossier." = "Aucun fichier .ibhost trouvé sur tes sources NAS ou dossier.";
 
 /* Settings/MemorylessCard.swift */
@@ -1184,6 +1187,9 @@
 
 /* Library/GameSheet.swift */
 "Aucune sauvegarde trouvée dans SaveBackups pour « %@ »." = "Aucune sauvegarde trouvée dans SaveBackups pour « %@ ».";
+
+/* Library/GameSheet.swift */
+"Aucune sauvegarde trouvée pour « %@ » sur les sources lisibles." = "Aucune sauvegarde trouvée pour « %@ » sur les sources lisibles.";
 
 /* Player/PlayerSheets.swift */
 "Aucune sauvegarde à copier pour l'instant." = "Aucune sauvegarde à copier pour l'instant.";
@@ -1431,11 +1437,17 @@
 /* System/CrashDoctor.swift */
 "Ce correctif n'est plus pris en charge par cette version : rien n'a été écrit." = "Ce correctif n'est plus pris en charge par cette version : rien n'a été écrit.";
 
+/* Engine/Sources.swift */
+"Ce dossier est déjà dans tes sources (« %@ »)." = "Ce dossier est déjà dans tes sources (« %@ »).";
+
 /* Library/DLCSheet.swift */
 "Ce fichier contient ses DLC" = "Ce fichier contient ses DLC";
 
 /* Library/GameSettingsCard.swift */
 "Ce fichier n'a pas d'identifiant de titre : ses réglages ne peuvent pas être enregistrés." = "Ce fichier n'a pas d'identifiant de titre : ses réglages ne peuvent pas être enregistrés.";
+
+/* Settings/SettingsView.swift */
+"Ce fichier n'est pas un .p12 valide (code %lld) : rien n'a été importé, ton certificat actuel est conservé." = "Ce fichier n'est pas un .p12 valide (code %lld) : rien n'a été importé, ton certificat actuel est conservé.";
 
 /* Player/PlayerHome.swift */
 "Ce fichier n'est pas une image RomFS.img valide (DMROMFS1)." = "Ce fichier n'est pas une image RomFS.img valide (DMROMFS1).";
@@ -1457,6 +1469,12 @@
 
 /* Engine/MemoryFitLogic.swift */
 "Ce jeu demande %@, cet %@ en donne %@ à l'app : même avec sa mémoire en fichiers, le moteur seul (environ %@) dépasse la place libre. Il risque d'être fermé par iOS." = "Ce jeu demande %@, cet %@ en donne %@ à l'app : même avec sa mémoire en fichiers, le moteur seul (environ %@) dépasse la place libre. Il risque d'être fermé par iOS.";
+
+/* Engine/ShaderPrep.swift */
+"Ce jeu est déjà dans la file de shaders." = "Ce jeu est déjà dans la file de shaders.";
+
+/* Engine/ShaderPrep.swift */
+"Ce jeu n'a aucun shader à préparer." = "Ce jeu n'a aucun shader à préparer.";
 
 /* Engine/QualityAdvisor.swift */
 "Ce jeu n'a pas d'identifiant : rien n'a été écrit." = "Ce jeu n'a pas d'identifiant : rien n'a été écrit.";
@@ -1899,8 +1917,14 @@
 /* Library/GameSettingsCard.swift */
 "CoolBoost Éco" = "CoolBoost Éco";
 
+/* App/RootView.swift */
+"Copie de %lld fichiers…" = "Copie de %lld fichiers…";
+
 /* Build/PlayerView.swift */
 "Copie de la dernière sauvegarde écrite par le jeu" = "Copie de la dernière sauvegarde écrite par le jeu";
+
+/* App/RootView.swift */
+"Copie de la mise à jour ou du DLC…" = "Copie de la mise à jour ou du DLC…";
 
 /* Library/GameSheet.swift */
 "Copie de la sauvegarde faite." = "Copie de la sauvegarde faite.";
@@ -1911,10 +1935,13 @@
 /* Player/PlayerShaderPack.swift */
 "Copie du pack… %lld %%" = "Copie du pack… %lld %%";
 
+/* Library/DLCSheet.swift */
+"Copie et vérification du DLC… Garde l'app ouverte." = "Copie et vérification du DLC… Garde l'app ouverte.";
+
 /* Player/PlayerSheets.swift */
 "Copie faite." = "Copie faite.";
 
-/* System/LiveSaveCopy.swift */
+/* Library/GameSheet.swift */
 "Copie impossible : %@" = "Copie impossible : %@";
 
 /* System/LiveSaveCopy.swift */
@@ -1973,6 +2000,15 @@
 
 /* Library/GameSheet.swift */
 "Couverture non changée : ce jeu n'a pas d'identifiant de titre ou l'image est illisible." = "Couverture non changée : ce jeu n'a pas d'identifiant de titre ou l'image est illisible.";
+
+/* Library/GameSheet.swift */
+"Couverture non changée : elle n'a pas pu être enregistrée (%@)." = "Couverture non changée : elle n'a pas pu être enregistrée (%@).";
+
+/* Library/GameSheet.swift */
+"Couverture non changée : l'image n'a pas pu être lue (%@)." = "Couverture non changée : l'image n'a pas pu être lue (%@).";
+
+/* Library/GameSheet.swift */
+"Couverture non changée : l'image n'a pas pu être lue." = "Couverture non changée : l'image n'a pas pu être lue.";
 
 /* Library/GameSheet.swift */
 "Couverture retirée : l'icône du paquet revient." = "Couverture retirée : l'icône du paquet revient.";
@@ -3090,6 +3126,9 @@
 /* Library/SaveTimeline.swift */
 "La copie du %@ sera supprimée. Les contenus qu'elle partage avec d'autres copies restent. Cela ne peut pas être annulé." = "La copie du %@ sera supprimée. Les contenus qu'elle partage avec d'autres copies restent. Cela ne peut pas être annulé.";
 
+/* Library/GameSheet.swift */
+"La couverture n'a pas pu être retirée : %@" = "La couverture n'a pas pu être retirée : %@";
+
 /* Engine/QualityAdvisor.swift */
 "La dernière partie a dépassé %@ ms de GPU sur 5 %% des images. Limiter ce jeu à 30 images par seconde." = "La dernière partie a dépassé %@ ms de GPU sur 5 %% des images. Limiter ce jeu à 30 images par seconde.";
 
@@ -3235,10 +3274,19 @@
 "Le démarrage a été interrompu." = "Le démarrage a été interrompu.";
 
 /* Settings/SettingsView.swift */
+"Le fichier .p12 n'a pas pu être lu : %@" = "Le fichier .p12 n'a pas pu être lu : %@";
+
+/* Settings/SettingsView.swift */
 "Le fichier .p12 n'a pas pu être lu." = "Le fichier .p12 n'a pas pu être lu.";
+
+/* Settings/SettingsView.swift */
+"Le fichier .p12 n'a pas pu être ouvert : %@" = "Le fichier .p12 n'a pas pu être ouvert : %@";
 
 /* Library/EngineRebuildBannerLogic.swift */
 "Le fichier du jeu (.xci, .nsp…) n'est plus dans l'app ni sur la NAS : impossible de le reconstruire. Réimporte-le pour pouvoir le reconstruire ; tes sauvegardes ne sont pas touchées." = "Le fichier du jeu (.xci, .nsp…) n'est plus dans l'app ni sur la NAS : impossible de le reconstruire. Réimporte-le pour pouvoir le reconstruire ; tes sauvegardes ne sont pas touchées.";
+
+/* Settings/EngineHostCard.swift */
+"Le fichier n'a pas pu être lu : %@" = "Le fichier n'a pas pu être lu : %@";
 
 /* Settings/EngineHostCard.swift */
 "Le fichier n'a pas pu être lu." = "Le fichier n'a pas pu être lu.";
@@ -3456,6 +3504,9 @@
 /* Build/BuildScreen.swift */
 "Lecture et profil" = "Lecture et profil";
 
+/* Library/GameSheet.swift */
+"Lecture impossible : %@" = "Lecture impossible : %@";
+
 /* System/IncomingFileRouter.swift */
 "Lecture refusée : %@" = "Lecture refusée : %@";
 
@@ -3480,6 +3531,9 @@
 /* Settings/WhyView.swift */
 "Les dernières décisions de l'app : quel moteur, ce qu'a fait un lancement, comment s'est finie la partie précédente." = "Les dernières décisions de l'app : quel moteur, ce qu'a fait un lancement, comment s'est finie la partie précédente.";
 
+/* App/RootView.swift */
+"Les fichiers choisis n'ont pas pu être ouverts : %@" = "Les fichiers choisis n'ont pas pu être ouverts : %@";
+
 /* Player/PlayerHome.swift */
 "Les fichiers du jeu ne sont pas dans cet export : place %@ dans Fichiers › Sur mon %@ › cette app." = "Les fichiers du jeu ne sont pas dans cet export : place %@ dans Fichiers › Sur mon %@ › cette app.";
 
@@ -3491,6 +3545,9 @@
 
 /* System/CrashDoctor.swift */
 "Les logs récents ne montrent aucune des causes que l'app sait reconnaître. « Logs » les exporte si le problème persiste." = "Les logs récents ne montrent aucune des causes que l'app sait reconnaître. « Logs » les exporte si le problème persiste.";
+
+/* Engine/BuildQueue.swift */
+"Les notifications sont désactivées pour iBuilderNX. Active-les dans les Réglages iOS pour être prévenu à la fin d'un build." = "Les notifications sont désactivées pour iBuilderNX. Active-les dans les Réglages iOS pour être prévenu à la fin d'un build.";
 
 /* Settings/MemorylessCard.swift */
 "Les quatre lignes sont écrites telles quelles, sans commentaire ni autre clé : DM_NVN_MFX_DIRECT=0, DM_NVN_GPU_TS=submission, DM_NVN_MEMLESS=1, DM_NVN_MEMLESS_AB=600. Le fichier est lu à chaque lancement, avant l'init du moteur — un changement ne vaut donc qu'au lancement suivant. 600 compte les frames du jeu depuis son lancement : la scène doit être immobile (menu ou pause) de la frame 600 à 603 ; sinon changer ce nombre dans env.txt." = "Les quatre lignes sont écrites telles quelles, sans commentaire ni autre clé : DM_NVN_MFX_DIRECT=0, DM_NVN_GPU_TS=submission, DM_NVN_MEMLESS=1, DM_NVN_MEMLESS_AB=600. Le fichier est lu à chaque lancement, avant l'init du moteur — un changement ne vaut donc qu'au lancement suivant. 600 compte les frames du jeu depuis son lancement : la scène doit être immobile (menu ou pause) de la frame 600 à 603 ; sinon changer ce nombre dans env.txt.";
@@ -3512,6 +3569,9 @@
 
 /* App/RootView.swift */
 "Les shaders de ce jeu ne sont pas préparés" = "Les shaders de ce jeu ne sont pas préparés";
+
+/* Engine/ShaderPrep.swift */
+"Les shaders de ce jeu sont déjà tous préparés." = "Les shaders de ce jeu sont déjà tous préparés.";
 
 /* Settings/SettingsHome.swift */
 "Les shaders qui manquent se traduisent pendant la partie. S'applique au prochain build." = "Les shaders qui manquent se traduisent pendant la partie. S'applique au prochain build.";
@@ -3617,6 +3677,9 @@
 
 /* Settings/SettingsHome.swift */
 "Masqués de la bibliothèque" = "Masqués de la bibliothèque";
+
+/* Settings/SettingsView.swift */
+"Mauvaise phrase pour ce .p12 : rien n'a été importé, ton certificat actuel est conservé." = "Mauvaise phrase pour ce .p12 : rien n'a été importé, ton certificat actuel est conservé.";
 
 /* Build/PlayerView.swift */
 "Max" = "Max";
@@ -3966,6 +4029,9 @@
 /* Library/GameGuideViews.swift */
 "Notes" = "Notes";
 
+/* Build/BuildScreen.swift */
+"Notifications désactivées" = "Notifications désactivées";
+
 /* Library/SaveTimeline.swift */
 "Nouveau profil" = "Nouveau profil";
 
@@ -4071,6 +4137,9 @@
 /* Build/BuildScreen.swift */
 "Ouvrir le log de build" = "Ouvrir le log de build";
 
+/* Build/BuildScreen.swift */
+"Ouvrir les Réglages" = "Ouvrir les Réglages";
+
 /* Settings/SettingsView.swift */
 "Ouvrir les réglages iOS" = "Ouvrir les réglages iOS";
 
@@ -4169,6 +4238,9 @@
 
 /* Library/GameSheet.swift */
 "Pas de copie : ce jeu n'a pas encore de sauvegarde." = "Pas de copie : ce jeu n'a pas encore de sauvegarde.";
+
+/* Library/GameSheet.swift */
+"Pas de log à partager : il n'y en a pas encore, ou le zip n'a pas pu être créé." = "Pas de log à partager : il n'y en a pas encore, ou le zip n'a pas pu être créé.";
 
 /* System/Storage.swift */
 "Pas de profil : ce jeu n'a pas encore de sauvegarde." = "Pas de profil : ce jeu n'a pas encore de sauvegarde.";
@@ -4856,6 +4928,9 @@
 
 /* Settings/SettingsView.swift */
 "Rien à optimiser pour le moment." = "Rien à optimiser pour le moment.";
+
+/* Engine/ShaderPrep.swift */
+"Rien à préparer pour ce jeu : %@" = "Rien à préparer pour ce jeu : %@";
 
 /* Library/ModsSheet.swift */
 "Rien à reconstruire : les patchs actifs sont à jour." = "Rien à reconstruire : les patchs actifs sont à jour.";
@@ -6030,6 +6105,9 @@
 /* Settings/SettingsView.swift */
 "copie temporaire (profil décalé)" = "copie temporaire (profil décalé)";
 
+/* Library/Shelf.swift */
+"copies de sauvegarde" = "copies de sauvegarde";
+
 /* Engine/Sources.swift */
 "copié" = "copié";
 
@@ -6306,6 +6384,9 @@
 /* Engine/SourceTransfers.swift */
 "la clé du serveur n'est pas enregistrée : ouvre la source et vérifie le serveur" = "la clé du serveur n'est pas enregistrée : ouvre la source et vérifie le serveur";
 
+/* System/Storage.swift */
+"la copie a été écrite mais ne se relit pas" = "la copie a été écrite mais ne se relit pas";
+
 /* System/ResumeBuild.swift */
 "la lecture du jeu" = "la lecture du jeu";
 
@@ -6513,7 +6594,7 @@
 /* Settings/SettingsHome.swift */
 "prod.keys importé : 1 clé." = "prod.keys importé : 1 clé.";
 
-/* Library/LibraryView.swift */
+/* Library/EngineRebuildBannerLogic.swift */
 "prod.keys manquant — importe-le" = "prod.keys manquant — importe-le";
 
 /* Player/PlayerHome.swift */
@@ -6746,6 +6827,12 @@
 
 /* App/SiriShortcuts.swift */
 "« %@ » est prêt à être exporté en IPA dans iBuilderNX." = "« %@ » est prêt à être exporté en IPA dans iBuilderNX.";
+
+/* Library/Shelf.swift */
+"« %@ » n'a pas pu être retiré : %@" = "« %@ » n'a pas pu être retiré : %@";
+
+/* Library/Shelf.swift */
+"« %@ » n'est pas entièrement supprimé. Impossible de supprimer : %@." = "« %@ » n'est pas entièrement supprimé. Impossible de supprimer : %@.";
 
 /* Library/Shelf.swift */
 "« %@ » n'est pas supprimé : sa sauvegarde n'a pas pu être copiée (place ou droits). Libère de la place puis réessaie." = "« %@ » n'est pas supprimé : sa sauvegarde n'a pas pu être copiée (place ou droits). Libère de la place puis réessaie.";

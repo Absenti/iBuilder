@@ -332,7 +332,9 @@ final class SourceStore: ObservableObject {
     @Published var deferCompanionChoice = false
     /// The update / DLC whose download failed and the ones chosen with it that were waiting behind it: the failure alert's « Réessayer ».
     @Published private(set) var retryCompanions: [RemoteFile]?
-    @Published private(set) var refreshing = false
+    @Published private(set) var refreshing = false {
+        didSet { if oldValue, !refreshing { runPendingRefresh() } }
+    }
     @Published var lastNotice: String?
     @Published var lastFailure: String?
     @Published var lastFailedFile: RemoteFile?
@@ -343,6 +345,8 @@ final class SourceStore: ObservableObject {
     private var activeBaseIds: [String: String] = [:]
     /// The cancel flag of the listing in flight (`cancelRefresh`).
     private var refreshCancel: CancelFlag?
+    /// Sources asked to be listed while another listing ran (a folder added meanwhile): listed once it ends, instead of being skipped with 0 games.
+    private var pendingRefresh: [String] = []
     private var lanMeter: [String: (Date, Int64)] = [:]
 
     /// Live byte size of a growing `.part` file via POSIX `stat` (unlike `URL.resourceValues`, never cached across ticks).
@@ -408,7 +412,20 @@ final class SourceStore: ObservableObject {
             showFailureAlert = true
             return
         }
-        if sources.contains(where: { $0.kind == .folder && $0.bookmark == bookmark }) { return }
+        // the same folder again: a new bookmark of it rarely has the same bytes, so its resolved path is compared too
+        let path = url.standardizedFileURL.path
+        let already = sources.first { s in
+            guard s.kind == .folder, let b = s.bookmark else { return false }
+            if b == bookmark { return true }
+            var stale = false
+            return (try? URL(resolvingBookmarkData: b, options: [], relativeTo: nil, bookmarkDataIsStale: &stale))?.standardizedFileURL.path == path
+        }
+        if let already {
+            lastFailedFile = nil
+            lastFailure = String(localized: "Ce dossier est déjà dans tes sources (« \(already.name) »).")
+            showFailureAlert = true
+            return
+        }
         let id = "folder" + String(Int(Date().timeIntervalSince1970))
         sources.append(GameSource(id: id, kind: .folder, name: url.lastPathComponent,
                                   location: Self.providerName(of: url), bookmark: bookmark))
@@ -508,6 +525,7 @@ final class SourceStore: ObservableObject {
     /// Stops the listing in flight (a LAN server that accepts but never answers would hold it for a minute) and the covers read after it.
     /// What was listed before stays; the source being listed keeps its previous list and state.
     func cancelRefresh() {
+        pendingRefresh.removeAll()
         refreshCancel?.set()
         RemoteCovers.shared.cancelRunning()
     }
@@ -549,7 +567,11 @@ final class SourceStore: ObservableObject {
     }
 
     func refresh(_ id: String) {
-        guard let src = source(id), !refreshing else { return }
+        guard let src = source(id) else { return }
+        guard !refreshing else {
+            if !pendingRefresh.contains(id) { pendingRefresh.append(id) }
+            return
+        }
         refreshing = true
         let cancel = CancelFlag()
         refreshCancel = cancel
@@ -587,6 +609,15 @@ final class SourceStore: ObservableObject {
                 // the covers of the games that are only here, read from the head of their files (never the whole file)
                 if failure == nil { RemoteCovers.shared.scan(sourceId: id) }
             }
+        }
+    }
+
+    /// The next source waiting for `refresh` (called when a listing ends; on the next turn, so the ending listing has finished its own updates).
+    private func runPendingRefresh() {
+        guard !pendingRefresh.isEmpty else { return }
+        Task { @MainActor in
+            guard !self.refreshing, !self.pendingRefresh.isEmpty else { return }
+            self.refresh(self.pendingRefresh.removeFirst())
         }
     }
 

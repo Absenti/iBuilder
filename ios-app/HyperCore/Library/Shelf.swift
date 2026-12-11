@@ -668,10 +668,20 @@ final class Shelf: ObservableObject {
     /// Deletes the game: its folder under games/, the file it was built from.  With `keepSaves` a snapshot
     /// of the save is made first, in `Documents/Saves/` (outside the game's folder); when the game has a save and that
     /// snapshot could not be made (no space, no rights), nothing is deleted: the save lives in the folder that would go.
-    func delete(_ item: ShelfItem, keepSaves: Bool, library: LibraryStore, chain: ChainRunner) {
+    /// `removeSnapshots`: the save copies in `Documents/Saves/` go too (« Supprimer avec les sauvegardes »).
+    func delete(_ item: ShelfItem, keepSaves: Bool, removeSnapshots: Bool = false, library: LibraryStore, chain: ChainRunner) {
         if let why = deleteBlocker(item, chain: chain) { notice = why; return }
         let fm = FileManager.default
         var removed: [String] = []
+        // what could not be removed, said instead of a plain success (a file already gone is not a failure)
+        var failed: [String] = []
+        func remove(_ url: URL, _ what: String) -> Bool {
+            do { try fm.removeItem(at: url); return true } catch {
+                if !fm.fileExists(atPath: url.path) { return true }
+                failed.append("\(what) (\(error.localizedDescription))")
+                return false
+            }
+        }
         if let g = item.game, keepSaves, fm.fileExists(atPath: Saves.liveSave(g.id).path),
            Saves.snapshot(titleID: g.id, origin: .manuelle, label: "avant la suppression") == nil {
             notice = String(localized: "« \(item.name) » n'est pas supprimé : sa sauvegarde n'a pas pu être copiée (place ou droits). Libère de la place puis réessaie.")
@@ -681,13 +691,21 @@ final class Shelf: ObservableObject {
             // its shader preparation leaves the queue first: run later, it made `games/<ID>/` again for its `prepare.tsv`, and the library showed that folder
             // as a game to build, named by its id (Ocarina of Time, 2026-12-07: « Prêts à construire : 0400486024DEC000 », « Préparation des shaders · 1 jeu en attente »)
             ShaderPrep.shared.dequeue(g.id)
-            try? fm.removeItem(at: Engine.gameDir(g.id)); removed.append(String(localized: "jeu"))
+            let snaps = Saves.snapshotsDir(for: g.id)
+            if removeSnapshots, fm.fileExists(atPath: snaps.path), remove(snaps, String(localized: "copies de sauvegarde")) {
+                removed.append(String(localized: "copies de sauvegarde"))
+            }
+            if remove(Engine.gameDir(g.id), String(localized: "jeu")) { removed.append(String(localized: "jeu")) }
             Task.detached(priority: .utility) { BuildSlots.remove(g.id) }
             RunJournal.app("jeu supprimé de la bibliothèque : \(g.id.uppercased()) (dossier games/, emplacement et préparation des shaders en file ; le paquet de shaders reste)")
         }
-        if let e = item.importEntry { try? fm.removeItem(atPath: e.id); removed.append(String(localized: "fichier")) }
+        if let e = item.importEntry, remove(URL(fileURLWithPath: e.id), String(localized: "fichier")) { removed.append(String(localized: "fichier")) }
         if let ext = item.external { library.removeExternal(ext) }
-        notice = String(localized: "« \(item.name) » supprimé (\(removed.joined(separator: ", "))).")
+        if failed.isEmpty {
+            notice = String(localized: "« \(item.name) » supprimé (\(removed.joined(separator: ", "))).")
+        } else {
+            notice = String(localized: "« \(item.name) » n'est pas entièrement supprimé. Impossible de supprimer : \(failed.joined(separator: " ; ")).")
+        }
         library.refresh()
     }
 
@@ -700,7 +718,13 @@ final class Shelf: ObservableObject {
             notice = String(localized: "Rien n'est retiré : ce fichier ne vient d'aucune source.")
             return
         }
-        try? FileManager.default.removeItem(atPath: e.id)
+        do {
+            try FileManager.default.removeItem(atPath: e.id)
+        } catch where FileManager.default.fileExists(atPath: e.id) {
+            library.refresh()
+            notice = String(localized: "« \(item.name) » n'a pas pu être retiré : \(error.localizedDescription)")
+            return
+        } catch {}
         library.refresh()
         notice = String(localized: "« \(item.name) » retiré de l'\(DeviceCompat.deviceWord) ; il reste dans sa source.")
     }

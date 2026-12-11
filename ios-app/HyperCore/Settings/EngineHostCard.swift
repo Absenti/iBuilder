@@ -24,6 +24,8 @@ struct EngineHostCard: View {
     @State private var working = false
     @State private var showRemotePacks = false
     @State private var remotePacks: [RemoteSourceFile] = []
+    /// The sources the last listing could not read (`"<source> : <reason>"`), shown above the list.
+    @State private var remotePackListErrors: [String] = []
     @State private var loadingRemotePacks = false
     @State private var downloadingRemotePack = false
     /// The pack being fetched (its row shows the progress), its progress, its cancel flag, and the error of the last try (shown in the list).
@@ -100,6 +102,7 @@ struct EngineHostCard: View {
                     downloadingID: downloadingPackID,
                     progress: packProgress,
                     error: remotePackError,
+                    listErrors: remotePackListErrors,
                     blocked: busy || batch.running,
                     onSelect: { pack in downloadAndInstall(pack) },
                     onCancelDownload: { packCancel?.set() },
@@ -427,14 +430,17 @@ struct EngineHostCard: View {
             let scoped = url.startAccessingSecurityScopedResource()
             var err: NSError?
             var copied = false
+            var copyError: Error?
             NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &err) { u in
-                copied = (try? FileManager.default.copyItem(at: u, to: tmp)) != nil
+                do { try FileManager.default.copyItem(at: u, to: tmp); copied = true } catch { copyError = error }
             }
             if scoped { url.stopAccessingSecurityScopedResource() }
             guard copied else {
+                // the real reason: the coordinator's (file not downloaded, no access) or the copy's (no space left)
+                let reason = copyError?.localizedDescription ?? err?.localizedDescription
                 await MainActor.run {
                     working = false
-                    say(String(localized: "Le fichier n'a pas pu être lu."), error: true)
+                    say(reason.map { String(localized: "Le fichier n'a pas pu être lu : \($0)") } ?? String(localized: "Le fichier n'a pas pu être lu."), error: true)
                 }
                 return
             }
@@ -541,13 +547,15 @@ struct EngineHostCard: View {
     private func openRemotePacks() {
         remoteListTask?.cancel()
         remotePacks = []
+        remotePackListErrors = []
         remotePackError = nil
         loadingRemotePacks = true
         showRemotePacks = true
         remoteListTask = Task {
             let found = await SourceRemoteFiles.listHostPacks()
             guard !Task.isCancelled else { return }   // a newer listing (or the sheet closing) owns the state now
-            remotePacks = found
+            remotePacks = found.files
+            remotePackListErrors = found.errors
             loadingRemotePacks = false
         }
     }
@@ -666,6 +674,8 @@ private struct RemoteHostPacksSheet: View {
     let downloadingID: String?
     let progress: Double
     let error: String?
+    /// The sources that could not be read: an empty list then does not mean there is no pack.
+    let listErrors: [String]
     /// A build or a batch re-assembly runs: installing a host now would swap it under them (said, rows disabled).
     let blocked: Bool
     let onSelect: (RemoteSourceFile) -> Void
@@ -684,11 +694,20 @@ private struct RemoteHostPacksSheet: View {
                     Label("Un build ou un réassemblage est en cours : l'installation attendra qu'il soit fini.", systemImage: "hourglass")
                         .font(Theme.body(13)).foregroundStyle(Theme.warn)
                 }
+                if !loading {
+                    ForEach(listErrors, id: \.self) { line in
+                        Label(String(localized: "Lecture impossible : \(line)"), systemImage: "exclamationmark.triangle.fill")
+                            .font(Theme.body(13)).foregroundStyle(Theme.error)
+                    }
+                }
                 if loading {
                     HStack(spacing: 10) {
                         ProgressView()
                         Text("Recherche des packs .ibhost…").font(Theme.body(14)).foregroundStyle(Theme.muted)
                     }
+                } else if packs.isEmpty && !listErrors.isEmpty {
+                    Text("Aucun fichier .ibhost trouvé sur les sources lisibles.")
+                        .font(Theme.body(14)).foregroundStyle(Theme.muted)
                 } else if packs.isEmpty {
                     Text("Aucun fichier .ibhost trouvé sur tes sources NAS ou dossier.")
                         .font(Theme.body(14)).foregroundStyle(Theme.muted)
