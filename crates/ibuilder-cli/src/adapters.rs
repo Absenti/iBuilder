@@ -178,7 +178,7 @@ impl ProfileDeriver for RustProfile {
             .clone()
             .unwrap_or_else(|| Path::new(extract).join("RomFS.img"));
         if image.is_file()
-            && let Some(line) = prepare_romfs(&image, v)?
+            && let Some(line) = prepare_romfs_main(&image, v)?
         {
             v.log.line(&format!("profile: {line}"));
         }
@@ -577,13 +577,12 @@ fn load_prod_keys(v: &View<'_>) -> Result<(PathBuf, Arc<hc_keys::Keys>)> {
     Ok((keys_path, keys))
 }
 
-/// The game's RomFS image made readable by every reader of the chain (`docs/DIRECT-ARCHIVE.md`), before one reads it: a DirectArchive image (`DMROMFS2`, its
-/// data region a hole) gets its sidecar opened -- `DMSRC001`: the `.nup`'s raw extents; `DMSRC002`: the NCA's RomFS through `romfs_nca::Mount`, with the run's
-/// keys (`keys=`, as stage 1) -- and registered in `ibuilder_shadersplit::image`, the one image reader the profile's listing, the split, its probe and the
-/// GL / Vulkan layer all go through. `Ok(None)`: nothing to do (a full image, a folder, or already registered for this file); `Err`: the sidecar is missing or
-/// refused, by name (the image is then not registered, and every reader refuses it rather than reading its hole).
+/// Register only the game's main RomFS image (no DLC images). Used by stage 0 (`ProfileStage::derive`)
+/// before `Documents/profile.tsv` is overwritten for the current game: reading `profile.tsv` there would
+/// pick up the previous game's `title_id` and fail if that game had DirectArchive `.nsp`/`.xci` DLCs
+/// while the current `.nup` build has no `keys=` configured (or the previous game's container was deleted).
 #[cfg(any(feature = "nup", feature = "nsp"))]
-pub fn prepare_romfs(romfs: &Path, v: &View<'_>) -> Result<Option<String>> {
+pub fn prepare_romfs_main(romfs: &Path, v: &View<'_>) -> Result<Option<String>> {
     let keys = || -> ibuilder_nup::Result<Arc<ibuilder_nup::image_data::Keys>> {
         #[cfg(feature = "nsp")]
         {
@@ -599,7 +598,7 @@ pub fn prepare_romfs(romfs: &Path, v: &View<'_>) -> Result<Option<String>> {
             ))
         }
     };
-    let main = ibuilder_nup::image_data::register(romfs, &keys)
+    ibuilder_nup::image_data::register(romfs, &keys)
         .map(|done| {
             done.map(|what| {
                 format!(
@@ -608,7 +607,37 @@ pub fn prepare_romfs(romfs: &Path, v: &View<'_>) -> Result<Option<String>> {
                 )
             })
         })
-        .map_err(|e| PipelineError::failed(e.to_string()))?;
+        .map_err(|e| PipelineError::failed(e.to_string()))
+}
+
+#[cfg(not(any(feature = "nup", feature = "nsp")))]
+pub fn prepare_romfs_main(_romfs: &Path, _v: &View<'_>) -> Result<Option<String>> {
+    Ok(None)
+}
+
+/// The game's RomFS image made readable by every reader of the chain (`docs/DIRECT-ARCHIVE.md`), before one reads it: a DirectArchive image (`DMROMFS2`, its
+/// data region a hole) gets its sidecar opened -- `DMSRC001`: the `.nup`'s raw extents; `DMSRC002`: the NCA's RomFS through `romfs_nca::Mount`, with the run's
+/// keys (`keys=`, as stage 1) -- and registered in `ibuilder_shadersplit::image`, the one image reader the profile's listing, the split, its probe and the
+/// GL / Vulkan layer all go through. `Ok(None)`: nothing to do (a full image, a folder, or already registered for this file); `Err`: the sidecar is missing or
+/// refused, by name (the image is then not registered, and every reader refuses it rather than reading its hole).
+#[cfg(any(feature = "nup", feature = "nsp"))]
+pub fn prepare_romfs(romfs: &Path, v: &View<'_>) -> Result<Option<String>> {
+    let main = prepare_romfs_main(romfs, v)?;
+    let keys = || -> ibuilder_nup::Result<Arc<ibuilder_nup::image_data::Keys>> {
+        #[cfg(feature = "nsp")]
+        {
+            load_prod_keys(v)
+                .map(|(_, k)| k)
+                .map_err(|e| ibuilder_nup::Error::Msg(e.to_string()))
+        }
+        #[cfg(not(feature = "nsp"))]
+        {
+            let _ = v;
+            Err(ibuilder_nup::Error::Msg(
+                "a DMSRC002 descriptor is read with the console keys, and this build has no .nsp support (cargo feature nsp)".into(),
+            ))
+        }
+    };
     // the game's DLC images (`Documents/games/<id>/aoc/<index>.img`, stage 1's `stage_dlc` or a `.nup`'s): the split reads them beside the RomFS, and a DirectArchive one is just as
     // much a hole as the game's own
     let mut notes: Vec<String> = main.into_iter().collect();
@@ -1472,6 +1501,26 @@ mod dlc_tests {
                 "{i} is registered for the split's readers"
             );
         }
+
+        // 4c. stage 0 (`ProfileStage::derive`) calls `prepare_romfs_main` before `profile.tsv` is overwritten:
+        // even with no `keys=` set (e.g. rebuilding a `.nup` right after a game with DirectArchive `.xci` DLCs),
+        // it must ignore the previous game's `aoc/` and succeed.
+        std::fs::write(
+            docs.join("gameapp.nokeys.config"),
+            format!("profile={}\n", docs.join("profile.tsv").display()),
+        )
+        .unwrap();
+        let mut ctx_nokeys = Ctx::builder(&docs).log(MemLog::new()).build();
+        ibuilder_pipeline::chain::load_config(
+            &mut ctx_nokeys,
+            Some(&docs.join("gameapp.nokeys.config")),
+        );
+        assert!(
+            super::prepare_romfs_main(&plain, &ctx_nokeys.view())
+                .unwrap()
+                .is_none(),
+            "prepare_romfs_main ignores the stale profile.tsv DLCs when no keys= is configured"
+        );
 
         // 5. nothing attached any more: every DLC image and sidecar goes
         let (r, log) = run(&docs, &keys, &[], true);
