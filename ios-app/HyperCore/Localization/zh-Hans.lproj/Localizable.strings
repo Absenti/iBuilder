@@ -1832,7 +1832,7 @@
 "Cet %@" = "此 %@";
 "Chaque essai lance le jeu avec une partie de ces réglages pendant %lld s, puis l'app se ferme d'elle-même : rouvre-la pour voir le résultat et lancer l'essai suivant (%lld essais au plus). Tes réglages d'origine sont remis après chaque essai, et tu peux arrêter à tout moment." = "每次测试会以其中一部分设置运行游戏 %lld 秒，然后 App 会自行关闭：重新打开即可查看结果并开始下一次测试（最多 %lld 次）。每次测试后都会恢复你的原始设置，你可以随时停止。";
 "Chercher quand même" = "仍然查找";
-"Choisis un dossier dans l'app Fichiers (iCloud Drive, Drive, Dropbox ou partage SMB). iBuilderNX garde un signet, lit le dossier et un niveau de sous-dossiers, et copie un jeu à la demande." = "在「文件」App 中选择一个文件夹（iCloud Drive、Drive、Dropbox 或 SMB 共享）。iBuilderNX 会保存书签，读取该文件夹及其下一层子文件夹，并按需复制游戏。";
+"Choisis un dossier dans l'app Fichiers (iCloud Drive, Drive, Dropbox ou partage SMB). iBuilderNX garde un signet, lit le dossier et deux niveaux de sous-dossiers, et copie un jeu à la demande." = "在「文件」App 中选择一个文件夹（iCloud Drive、Drive、Dropbox 或 SMB 共享）。iBuilderNX 会保存书签，读取该文件夹及其下两层子文件夹，并按需复制游戏。";
 "Commencer" = "开始";
 "Comparaison impossible : la sauvegarde actuelle est illisible ou la copie n'est pas encore migrée." = "无法比较：当前存档无法读取，或该副本尚未迁移。";
 "Comparaison impossible : une des copies n'est pas encore migrée." = "无法比较：其中一份副本尚未迁移。";
@@ -2307,7 +2307,7 @@
 "L / R" = "L / R";
 "L3 / R3" = "L3 / R3";
 "ZL / ZR" = "ZL / ZR";
-"Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans un de ses sous-dossiers directs. Sinon, passe par « Depuis Fichiers »." = "你的来源中没有此游戏的更新或 DLC。文件名必须在方括号中包含 title ID，且文件必须位于来源的根目录或其直接子文件夹中。否则，请选择从“文件”添加。";
+"Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans ses sous-dossiers (deux niveaux au plus). Sinon, passe par « Depuis Fichiers »." = "你的来源中没有此游戏的更新或 DLC。文件名必须在方括号中包含 title ID，且文件必须位于来源的根目录或其子文件夹中（最多两层）。否则，请选择从“文件”添加。";
 "« %@ » ne démarre pas : un build ou un jeu est déjà en cours." = "“%@”无法启动：已有一个 build 或游戏正在运行。";
 "%@ ajouté sans copie (%@)" = "已添加 %@，未复制（%@）";
 "Bookmark impossible : %@" = "无法创建 bookmark：%@";

@@ -203,11 +203,13 @@ enum GameImport {
 
 enum FolderScan {
     static let skipNames: Set<String> = ["@eaDir", "#recycle", "#snapshot", "@Recycle", "@Recently-Snapshot", "@__thumb", ".@__thumb", "Exports", "SaveBackups"]
-    static let maxSubfolders = 200
+    static let maxSubfolders = 400
+    static let maxDepth = 2
 
-    /// The folder's own game files and those of its direct subfolders (the first 200 by name).  Directory
-    /// entries only: no file is opened, no iCloud file is downloaded.  A name is listed once, the top
-    /// level first.
+    /// The folder's own game files and those of its subfolders down to `maxDepth` levels (at most
+    /// `maxSubfolders` subfolders in all, by name, the first level first; folder links not entered).
+    /// Directory entries only: no file is opened, no iCloud file is downloaded.  A name is listed once,
+    /// the top level first.
     static func scan(_ root: URL, sourceId: String) -> (files: [RemoteFile], note: String?) {
         let fm = FileManager.default
         var out: [RemoteFile] = []
@@ -248,16 +250,32 @@ enum FolderScan {
             }
         }
         var note: String?
-        if subfolders.count > maxSubfolders {
-            note = String(localized: "Seuls les \(maxSubfolders) premiers sous-dossiers (par nom) ont été lus : choisis un dossier plus étroit.")
-            subfolders = Array(subfolders.prefix(maxSubfolders))
-        }
-        for sub in subfolders {
-            for url in entries(sub).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let v = try? url.resourceValues(forKeys: [.isDirectoryKey])
-                if v?.isDirectory == true { continue }
-                take(url, rel: sub.lastPathComponent + "/" + url.lastPathComponent)
+        // one level at a time, each sorted by name, until maxDepth or the folder budget runs out
+        var level: [(url: URL, rel: String)] = subfolders.map { ($0, $0.lastPathComponent) }
+        var budget = maxSubfolders
+        var cut = false
+        for depth in 1...maxDepth {
+            level.sort { $0.rel < $1.rel }
+            if level.count > budget { cut = true; level = Array(level.prefix(budget)) }
+            budget -= level.count
+            var next: [(url: URL, rel: String)] = []
+            for sub in level {
+                for url in entries(sub.url).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                    let v = try? url.resourceValues(forKeys: Set(keys))
+                    let n = url.lastPathComponent
+                    if v?.isDirectory == true {
+                        if depth < maxDepth, v?.isSymbolicLink != true, !n.hasPrefix("."), !skipNames.contains(n) {
+                            next.append((url, sub.rel + "/" + n))
+                        }
+                        continue
+                    }
+                    take(url, rel: sub.rel + "/" + n)
+                }
             }
+            level = next
+        }
+        if cut {
+            note = String(localized: "Seuls les \(maxSubfolders) premiers sous-dossiers (par nom) ont été lus : choisis un dossier plus étroit.")
         }
         if skippedDuplicates > 0 {
             let extra = skippedDuplicates == 1

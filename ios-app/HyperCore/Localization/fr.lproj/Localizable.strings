@@ -1168,7 +1168,7 @@
 "Aucune décision enregistrée pour l'instant." = "Aucune décision enregistrée pour l'instant.";
 
 /* App/RootView.swift */
-"Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans un de ses sous-dossiers directs. Sinon, passe par « Depuis Fichiers »." = "Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans un de ses sous-dossiers directs. Sinon, passe par « Depuis Fichiers ».";
+"Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans ses sous-dossiers (deux niveaux au plus). Sinon, passe par « Depuis Fichiers »." = "Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans ses sous-dossiers (deux niveaux au plus). Sinon, passe par « Depuis Fichiers ».";
 
 /* System/CompatCardLogic.swift */
 "Aucune partie mesurée sur cet appareil." = "Aucune partie mesurée sur cet appareil.";
@@ -1702,7 +1702,7 @@
 "Choisis la clé privée : l'identification a changé." = "Choisis la clé privée : l'identification a changé.";
 
 /* Settings/SettingsHome.swift */
-"Choisis un dossier dans l'app Fichiers (iCloud Drive, Drive, Dropbox ou partage SMB). iBuilderNX garde un signet, lit le dossier et un niveau de sous-dossiers, et copie un jeu à la demande." = "Choisis un dossier dans l'app Fichiers (iCloud Drive, Drive, Dropbox ou partage SMB). iBuilderNX garde un signet, lit le dossier et un niveau de sous-dossiers, et copie un jeu à la demande.";
+"Choisis un dossier dans l'app Fichiers (iCloud Drive, Drive, Dropbox ou partage SMB). iBuilderNX garde un signet, lit le dossier et deux niveaux de sous-dossiers, et copie un jeu à la demande." = "Choisis un dossier dans l'app Fichiers (iCloud Drive, Drive, Dropbox ou partage SMB). iBuilderNX garde un signet, lit le dossier et deux niveaux de sous-dossiers, et copie un jeu à la demande.";
 
 /* System/DecisionJournalLogic.swift */
 "Choix du moteur" = "Choix du moteur";

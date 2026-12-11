@@ -1832,7 +1832,7 @@
 "Cet %@" = "Este %@";
 "Chaque essai lance le jeu avec une partie de ces réglages pendant %lld s, puis l'app se ferme d'elle-même : rouvre-la pour voir le résultat et lancer l'essai suivant (%lld essais au plus). Tes réglages d'origine sont remis après chaque essai, et tu peux arrêter à tout moment." = "Cada prueba inicia el juego con una parte de estos ajustes durante %lld s y luego la app se cierra sola: vuelve a abrirla para ver el resultado y lanzar la siguiente prueba (%lld pruebas como máximo). Tus ajustes originales se restauran después de cada prueba, y puedes parar en cualquier momento.";
 "Chercher quand même" = "Buscar de todos modos";
-"Choisis un dossier dans l'app Fichiers (iCloud Drive, Drive, Dropbox ou partage SMB). iBuilderNX garde un signet, lit le dossier et un niveau de sous-dossiers, et copie un jeu à la demande." = "Elige una carpeta en la app Archivos (iCloud Drive, Drive, Dropbox o un recurso compartido SMB). iBuilderNX guarda un marcador, lee la carpeta y un nivel de subcarpetas, y copia un juego cuando lo pides.";
+"Choisis un dossier dans l'app Fichiers (iCloud Drive, Drive, Dropbox ou partage SMB). iBuilderNX garde un signet, lit le dossier et deux niveaux de sous-dossiers, et copie un jeu à la demande." = "Elige una carpeta en la app Archivos (iCloud Drive, Drive, Dropbox o un recurso compartido SMB). iBuilderNX guarda un marcador, lee la carpeta y dos niveles de subcarpetas, y copia un juego cuando lo pides.";
 "Commencer" = "Empezar";
 "Comparaison impossible : la sauvegarde actuelle est illisible ou la copie n'est pas encore migrée." = "No se puede comparar: la partida guardada actual es ilegible o la copia aún no se ha migrado.";
 "Comparaison impossible : une des copies n'est pas encore migrée." = "No se puede comparar: una de las copias aún no se ha migrado.";
@@ -2307,7 +2307,7 @@
 "L / R" = "L / R";
 "L3 / R3" = "L3 / R3";
 "ZL / ZR" = "ZL / ZR";
-"Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans un de ses sous-dossiers directs. Sinon, passe par « Depuis Fichiers »." = "Ninguna actualización ni ningún DLC de este juego en tus fuentes. El nombre del archivo debe contener el title ID entre corchetes, y el archivo debe estar en la raíz de la fuente o en una de sus subcarpetas directas. Si no, usa «Desde Archivos».";
+"Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans ses sous-dossiers (deux niveaux au plus). Sinon, passe par « Depuis Fichiers »." = "Ninguna actualización ni ningún DLC de este juego en tus fuentes. El nombre del archivo debe contener el title ID entre corchetes, y el archivo debe estar en la raíz de la fuente o en sus subcarpetas (dos niveles como máximo). Si no, usa «Desde Archivos».";
 "« %@ » ne démarre pas : un build ou un jeu est déjà en cours." = "«%@» no se inicia: ya hay un build o un juego en curso.";
 "%@ ajouté sans copie (%@)" = "%@ añadido sin copia (%@)";
 "Bookmark impossible : %@" = "No se pudo crear el bookmark: %@";

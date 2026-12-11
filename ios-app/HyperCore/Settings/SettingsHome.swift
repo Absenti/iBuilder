@@ -994,7 +994,7 @@ struct SourcesPage: View {
                     SectionLabel(title: "Dossiers : iCloud, NAS, Fichiers")
                     InfoHintButton(
                         title: "Dossiers locaux & iCloud",
-                        message: "Choisis un dossier dans l'app Fichiers (iCloud Drive, Drive, Dropbox ou partage SMB). iBuilderNX garde un signet, lit le dossier et un niveau de sous-dossiers, et copie un jeu à la demande."
+                        message: "Choisis un dossier dans l'app Fichiers (iCloud Drive, Drive, Dropbox ou partage SMB). iBuilderNX garde un signet, lit le dossier et deux niveaux de sous-dossiers, et copie un jeu à la demande."
                     )
                 }
                 GroupCard {

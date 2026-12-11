@@ -636,7 +636,7 @@ struct DeleteAndUpdate: ViewModifier {
                     // « Mises à jour et DLC » for this game, presented at the root (`CompanionChoicePresenter`), no « Jeu seul »
                     if let tid = Self.titleId(of: it), !sources.offerCompanions(forTitleId: tid, title: it.name) {
                         RunJournal.app("updates / DLCs from the sources: nothing found for \(tid)")
-                        message = String(localized: "Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans un de ses sous-dossiers directs. Sinon, passe par « Depuis Fichiers ».")
+                        message = String(localized: "Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans ses sous-dossiers (deux niveaux au plus). Sinon, passe par « Depuis Fichiers ».")
                     }
                 }
                 Button("Depuis Fichiers") {
