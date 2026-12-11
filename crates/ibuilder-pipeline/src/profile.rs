@@ -477,6 +477,12 @@ pub fn set_alias_size(ctx: &Ctx) -> Option<i128> {
     if ctx.env.truthy("DM_AS_AT") || ctx.env.truthy("DM_ALIAS_SIZE") {
         return None;
     }
+    if let Some(tid) = ctx.title_id()
+        && keeps_profile_alias(&tid)
+    {
+        ctx.log("alias region: the profile's, not a larger one: this game needs its address space for GPU buffers (sparse textures), not for its alias region");
+        return None;
+    }
     let largest = ctx.mem.address_space()?.largest as i128;
     let profile = PathBuf::from(ctx.cfg.get_or("profile", ""));
     let reserve = profile_hex(&profile, "mem_reserve");
@@ -497,6 +503,18 @@ pub fn set_alias_size(ctx: &Ctx) -> Option<i128> {
         g(largest)
     ));
     Some(want)
+}
+
+/// Titles whose alias region `set_alias_size` leaves at the profile's size. Mario Kart World (0400C3F00006E000) uses ~2.5 GB of its alias region but makes
+/// placement-sparse textures of several GB each: with a 43 GB alias region the process ran out of addresses after ~30 s (`FATAL sparse upload staging`, an 8 MB
+/// Metal buffer refused with 1.6 MB left in one piece).
+pub const KEEP_PROFILE_ALIAS: &[&str] = &["0400C3F00006E000"];
+
+/// `title` is one of [`KEEP_PROFILE_ALIAS`].
+pub fn keeps_profile_alias(title: &str) -> bool {
+    KEEP_PROFILE_ALIAS
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(title.trim()))
 }
 
 /// `set_alias_size`'s arithmetic, pure: the alias region a launch gets from a `largest`-byte hole for a profile of `reserve` / `alias` bytes (up to `ALIAS_TARGET`, keeping

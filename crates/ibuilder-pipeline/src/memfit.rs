@@ -540,10 +540,14 @@ pub fn assess_game(docs: &Docs, bundle: &Path, tid: &str, mem: &dyn MemSource) -
     } else {
         game_mem(docs, bundle, &tid)
     };
-    let ov = Overrides::from_values(&crate::settings::env_file_values(
+    let mut ov = Overrides::from_values(&crate::settings::env_file_values(
         docs,
         (!tid.is_empty()).then_some(tid.as_str()),
     ));
+    // set_alias_size leaves these titles at the profile's alias region: predict that one
+    if ov.alias_size.is_none() && crate::profile::keeps_profile_alias(&tid) {
+        ov.alias_size = game.as_ref().map(|g| g.mem_alias).filter(|&a| a > 0);
+    }
     assess(&dev, game.as_ref(), &ov, title_note(&tid))
 }
 

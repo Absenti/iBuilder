@@ -1613,6 +1613,20 @@ fn the_alias_region_from_the_address_space() {
     assert!(set_alias_size(&fx.ctx).is_none() && !fx.env.truthy("DM_ALIAS_SIZE"));
 }
 
+#[test]
+fn mario_kart_world_keeps_the_profiles_alias_region() {
+    // a 43 GB alias region left Mario Kart World's sparse textures no addresses (FATAL sparse upload staging)
+    let mut fx = Fx::new();
+    fx.profile("title_id\t0400C3F00006E000\nmem_reserve\t0x140000000\nmem_alias\t0x100000000\n");
+    fx.mem.set_address_space(space(64 * G, 64 * G, false));
+    assert!(set_alias_size(&fx.ctx).is_none() && !fx.env.truthy("DM_ALIAS_SIZE"));
+    assert!(
+        fx.log.any(|l| l.contains("sparse textures")),
+        "{:?}",
+        fx.log.lines()
+    );
+}
+
 // ---- a library split by another version of the split is built again; the DLC set ------------------------------------------------------------------------------------------------------
 
 #[test]
