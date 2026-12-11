@@ -2342,7 +2342,6 @@
 "Aucun fichier .ibhost trouvé sur les sources lisibles." = "在可读取的来源中未找到 .ibhost 文件。";
 "Aucune sauvegarde trouvée pour « %@ » sur les sources lisibles." = "在可读取的来源中未找到“%@”的存档。";
 "Ce dossier est déjà dans tes sources (« %@ »)." = "此文件夹已在你的来源中（“%@”）。";
-"Ce fichier n'est pas un .p12 valide (code %lld) : rien n'a été importé, ton certificat actuel est conservé." = "此文件不是有效的 .p12（代码 %lld）：未导入任何内容，已保留你当前的证书。";
 "Ce jeu est déjà dans la file de shaders." = "此游戏已在 shader 队列中。";
 "Ce jeu n'a aucun shader à préparer." = "此游戏没有需要准备的 shader。";
 "Copie de %lld fichiers…" = "正在复制 %lld 个文件…";

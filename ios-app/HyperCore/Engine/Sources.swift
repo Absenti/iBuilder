@@ -513,6 +513,7 @@ final class SourceStore: ObservableObject {
         queuedCompanions.removeAll { $0.file.sourceId == id }
         if let c = companionChoice, c.base?.sourceId == id || c.companions.contains(where: { $0.sourceId == id }) { companionChoice = nil }
         retryCompanions?.removeAll { $0.sourceId == id }
+        pendingRefresh.removeAll { $0 == id }
         if source(id)?.kind == .sftp { SFTPSecrets.delete(source: id) }
         sources.removeAll { $0.id == id }
         files.removeAll { $0.sourceId == id }
@@ -616,8 +617,11 @@ final class SourceStore: ObservableObject {
     private func runPendingRefresh() {
         guard !pendingRefresh.isEmpty else { return }
         Task { @MainActor in
-            guard !self.refreshing, !self.pendingRefresh.isEmpty else { return }
-            self.refresh(self.pendingRefresh.removeFirst())
+            // a source removed since it was queued is skipped, so it never holds back the ones behind it
+            while !self.refreshing, !self.pendingRefresh.isEmpty {
+                let next = self.pendingRefresh.removeFirst()
+                if self.source(next) != nil { self.refresh(next); return }
+            }
         }
     }
 

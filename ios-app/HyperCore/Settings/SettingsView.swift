@@ -270,7 +270,8 @@ struct SettingsView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         })
                     .safeFileImporter(isPresented: $pickingP12, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
-                        if case .failure(let error) = result {
+                        // « Annuler » in the copy picker (ImportMode.copyOnly) comes back as userCancelled: not a failure
+                        if case .failure(let error) = result, (error as? CocoaError)?.code != .userCancelled {
                             identityNote = String(localized: "Le fichier .p12 n'a pas pu être ouvert : \(error.localizedDescription)")
                         }
                         if case .success(let urls) = result, let url = urls.first {
@@ -920,15 +921,13 @@ struct SettingsView: View {
     private func storeP12() {
         defer { pendingP12 = nil; passphrase = "" }
         guard let data = pendingP12 else { return }
-        // Check the PKCS#12 and its passphrase before touching the Keychain, so a bad
-        // passphrase never replaces a working certificate.
+        // A passphrase iOS says is wrong never replaces a working certificate. Only that answer refuses: iOS cannot
+        // read a .p12 without a MAC (SideStore's export) or some legacy RC2 ones (errSecDecode), which zsign
+        // (OpenSSL with its legacy provider) signs with, so those are stored as before.
         var items: CFArray?
         let options: NSDictionary = [kSecImportExportPassphrase as String: passphrase]
-        let check = SecPKCS12Import(data as CFData, options, &items)
-        guard check == errSecSuccess else {
-            identityNote = check == errSecAuthFailed
-                ? String(localized: "Mauvaise phrase pour ce .p12 : rien n'a été importé, ton certificat actuel est conservé.")
-                : String(localized: "Ce fichier n'est pas un .p12 valide (code \(Int(check))) : rien n'a été importé, ton certificat actuel est conservé.")
+        if SecPKCS12Import(data as CFData, options, &items) == errSecAuthFailed {
+            identityNote = String(localized: "Mauvaise phrase pour ce .p12 : rien n'a été importé, ton certificat actuel est conservé.")
             return
         }
         let rc = data.withUnsafeBytes { raw -> Int32 in

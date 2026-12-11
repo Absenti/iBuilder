@@ -654,7 +654,10 @@ struct DeleteAndUpdate: ViewModifier {
             .safeFileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                 if case .failure(let error) = result {
                     shelf.pickingUpdate = nil
-                    message = String(localized: "Les fichiers choisis n'ont pas pu être ouverts : \(error.localizedDescription)")
+                    // « Annuler » in the copy picker (ImportMode.copyOnly) comes back as userCancelled: not a failure
+                    if (error as? CocoaError)?.code != .userCancelled {
+                        message = String(localized: "Les fichiers choisis n'ont pas pu être ouverts : \(error.localizedDescription)")
+                    }
                     return
                 }
                 guard case .success(let urls) = result, let target = shelf.pickingUpdate else {
@@ -663,11 +666,12 @@ struct DeleteAndUpdate: ViewModifier {
                 }
                 shelf.pickingUpdate = nil
                 guard !urls.isEmpty else { return }
-                copyingCount = urls.count
+                let copying = urls.count
+                copyingCount += copying   // a second copy started meanwhile keeps the overlay up until both end
                 Task.detached(priority: .userInitiated) {
                     let msg = Self.attach(urls, toTitleId: (target.game?.id ?? target.titleId)?.uppercased())
                     await MainActor.run {
-                        copyingCount = 0
+                        copyingCount = max(0, copyingCount - copying)
                         library.refresh()
                         message = msg
                     }

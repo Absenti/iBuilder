@@ -2342,7 +2342,6 @@
 "Aucun fichier .ibhost trouvé sur les sources lisibles." = "No .ibhost file found on the sources that could be read.";
 "Aucune sauvegarde trouvée pour « %@ » sur les sources lisibles." = "No save found for “%@” on the sources that could be read.";
 "Ce dossier est déjà dans tes sources (« %@ »)." = "This folder is already in your sources (“%@”).";
-"Ce fichier n'est pas un .p12 valide (code %lld) : rien n'a été importé, ton certificat actuel est conservé." = "This file is not a valid .p12 (code %lld): nothing was imported, your current certificate is kept.";
 "Ce jeu est déjà dans la file de shaders." = "This game is already in the shader queue.";
 "Ce jeu n'a aucun shader à préparer." = "This game has no shader to prepare.";
 "Copie de %lld fichiers…" = "Copying %lld files…";

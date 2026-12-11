@@ -1446,9 +1446,6 @@
 /* Library/GameSettingsCard.swift */
 "Ce fichier n'a pas d'identifiant de titre : ses réglages ne peuvent pas être enregistrés." = "Ce fichier n'a pas d'identifiant de titre : ses réglages ne peuvent pas être enregistrés.";
 
-/* Settings/SettingsView.swift */
-"Ce fichier n'est pas un .p12 valide (code %lld) : rien n'a été importé, ton certificat actuel est conservé." = "Ce fichier n'est pas un .p12 valide (code %lld) : rien n'a été importé, ton certificat actuel est conservé.";
-
 /* Player/PlayerHome.swift */
 "Ce fichier n'est pas une image RomFS.img valide (DMROMFS1)." = "Ce fichier n'est pas une image RomFS.img valide (DMROMFS1).";
 

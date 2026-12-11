@@ -348,7 +348,11 @@ struct DLCSheet: View {
         .safeFileImporter(isPresented: $picking, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls): importFromFiles(urls)
-            case .failure(let error): message = String(localized: "Les fichiers choisis n'ont pas pu être ouverts : \(error.localizedDescription)")
+            case .failure(let error):
+                // « Annuler » in the copy picker (ImportMode.copyOnly) comes back as userCancelled: not a failure
+                if (error as? CocoaError)?.code != .userCancelled {
+                    message = String(localized: "Les fichiers choisis n'ont pas pu être ouverts : \(error.localizedDescription)")
+                }
             }
         }
         // « Mises à jour et DLC » for this game (no « Jeu seul »): what is checked is downloaded into games/, where the game picks it up like a file added from Files
