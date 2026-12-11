@@ -143,6 +143,9 @@ pub static MATCH_STUBS: &[(&str, &str, &[MatchRule])] = &[
     ("01004AB00A260000", "main", &[
         MatchRule { name: "FXR 60 fps emitter rate", size: 1248, fingerprints: &["e45256b0998f1d2f3a105bd1139884750584e4defcd7b28cd7a131c939f37fbf"], calls: None, others: &[], fps_required: false, called_by: None },
     ]),
+    ("01006CF00CF60000", "main", &[
+        MatchRule { name: "Storm 4 60 fps display cadence and Scaleform input", size: 684, fingerprints: &["118922bab9296660dbed513211950f91f1b828b42701360e924b9470b527e49e"], calls: None, others: &[("display initialization", 692, &["fdc9e28f7c7ab2f6e5ebc14db0a429e98b20ec08d629f0dea9b8bb16698dd5a6"]), ("rate setter", 72, &["2fef4323f1759fba58c8e9e0711f7cb0e296d460758eed8bd04768ee4eaa3e54"]), ("pad state", 376, &["8c4d3a5c2ad8227a2c9b789c63eb83c5cd7079180d1181f8c80beb7edc1ad30b"])], fps_required: false, called_by: None },
+    ]),
     ("010099801C4FA001", "main", &[
         MatchRule { name: "render-thread synchronization", size: 420, fingerprints: &["2784f9a010822523817f5275051321a25e2c39726a8eb29234607c718a4ad0bf"], calls: None, others: &[("wait_render", 112, &["056a63c16f229c5deb43f2d94e33129a54436e7c7caed748206575279030bc08"]), ("render_thread", 164, &["25ba2e18e9ae036f75d547cd9c5abdbff1b808f9fd1f1b18ab733112274587a2"]), ("nn_signal_event", 4, &["bfe9eaa0c2306b5d6587fd01d26d9973b0ea716c9d567f46c5a561bebe4b4556"]), ("nn_wait_event", 4, &["31dfee1fbfc85e7c39007e4fe42e9f5421efbf4f37a1bf5afcac7902077e04fd"]), ("nn_clear_event", 4, &["955a92d0347d4ef7fc50ddcf472976c4985cc68888fee32c659c0a11f15f8cde"])], fps_required: false, called_by: None },
     ]),
@@ -182,6 +185,7 @@ pub static CODE_DIGESTS: &[(&str, &str, &str)] = &[
     ("0100453019AA8000", "Xenoblade Chronicles X: Definitive Edition", "f435a833d11b6ac0"),
     ("01004AB00A260000", "DARK SOULS: REMASTERED", "6f17f333a317fbc8"),
     ("010051F0207B2000", "Tomodachi Life: Living the Dream", "b250d64f34d2243f"),
+    ("01006CF00CF60000", "NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO", "fca64489cbc1d927"),
     ("01006F8002326000", "Animal Crossing: New Horizons", "1cd904f3eed12918"),
     ("01007300020FA000", "ASTRAL CHAIN", "1734e6db8d0a54af"),
     ("01007EF00011E000", "The Legend of Zelda: Breath of the Wild", "84db6bcd8e3bc198"),

@@ -91,6 +91,7 @@ MATCH_STUBS	010038B015560000	main#0:job pool wake-up	f2d23bb80226f369	FINAL FANT
 MATCH_STUBS	01003F800CF5C000	main#0:Storm 4 60 fps display cadence and Scaleform input	fca64489cbc1d927	NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO
 MATCH_STUBS	0100453019AA8000	main#0:camera angular integration uses elapsed time	f435a833d11b6ac0	Xenoblade Chronicles X: Definitive Edition
 MATCH_STUBS	01004AB00A260000	main#0:FXR 60 fps emitter rate	6f17f333a317fbc8	DARK SOULS: REMASTERED
+MATCH_STUBS	01006CF00CF60000	main#0:Storm 4 60 fps display cadence and Scaleform input	fca64489cbc1d927	NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO
 MATCH_STUBS	010099801C4FA001	main#0:render-thread synchronization	726c8d81baa8b1b1	METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)
 MATCH_STUBS	0100A8E016236000	main#0:BaseSystem initialization precedes Info setup	dc0d9927d4c17035	Kirby's Dream Buffet
 MATCH_STUBS	0100C6F01C4F8001	main#0:render-thread synchronization	726c8d81baa8b1b1	METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)

@@ -282,6 +282,28 @@ impl ShaderBackend for MockShaders {
         }
         Ok(r)
     }
+    /// One table row per captured source (crate::glcapture)
+    fn build_gl(
+        &self,
+        req: &crate::adapters::LayerRequest<'_>,
+        roots: &[std::path::PathBuf],
+        _log: &dyn Log,
+    ) -> Result<Option<crate::adapters::LayerResult>> {
+        let mut n = 0;
+        for r in roots {
+            n += crate::glcapture::captures(r).len();
+        }
+        fs::create_dir_all(req.out_dir.join("gl").join("msl"))?;
+        fs::write(
+            req.out_dir.join("gl").join("gl_shaders.tsv"),
+            "x\n".repeat(n),
+        )?;
+        Ok(Some(crate::adapters::LayerResult {
+            api: "gl".into(),
+            shaders: n,
+            lines: vec![],
+        }))
+    }
 }
 
 pub fn mock_tools() -> ShaderTools {

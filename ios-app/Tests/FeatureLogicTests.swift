@@ -22,6 +22,20 @@ func runFeatureLogicTests(assertFn: @escaping (Bool, String) -> Void) {
     testCasAccessSerializes()
     testAccessibilityLogicAndVoiceOver()
     testAirReportLogic()
+    testLogExcerptKeepsTheBoot()
+}
+
+private func testLogExcerptKeepsTheBoot() {
+    fcheck(LogExcerptLogic.plan(size: 100, budget: 100).whole, "a log within the budget is shared whole")
+    let p = LogExcerptLogic.plan(size: 1000, budget: 400)
+    fcheckEqual(p, LogExcerptLogic.Plan(head: 100, tailFrom: 700), "a quarter of the budget from the head, the rest from the tail")
+    let boot = "profile source: registered\nboot line 2\npart"
+    let end = "ial\n[slowframe]\t9\nlast line\n"
+    let out = String(decoding: LogExcerptLogic.join(head: Data(boot.utf8), tail: Data(end.utf8), size: 1000), as: UTF8.self)
+    fcheck(out.hasPrefix("profile source: registered\nboot line 2\n"), "the boot is kept, cut after its last full line")
+    fcheck(!out.contains("part") && !out.contains("ial\n["), "neither partial line is shared")
+    fcheck(out.hasSuffix("[slowframe]\t9\nlast line\n"), "the tail is kept from its first full line")
+    fcheck(out.contains("KB of the log skipped here"), "a marker says where bytes were skipped")
 }
 
 private func testOverlayGamepadNavigation() {

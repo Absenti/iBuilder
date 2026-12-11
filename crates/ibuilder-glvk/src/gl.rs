@@ -29,6 +29,8 @@ use std::sync::LazyLock;
 
 /// The table's first line: the host refuses a table of another ABI
 pub const TABLE_ABI: &str = "# GL shader ABI 2";
+/// The longest sampler array the host binds (gl_shaders.py: `0 < n <= 96`)
+const MAX_SAMPLER_ARRAY: u64 = 96;
 const VEC_TYPES: [&str; 16] = [
     "float", "vec2", "vec3", "vec4", "int", "ivec2", "ivec3", "ivec4", "uint", "uvec2", "uvec3",
     "uvec4", "bool", "mat2", "mat3", "mat4",
@@ -96,6 +98,13 @@ lazy!(QUALIFIER, r"\b(?:lowp|mediump|highp)\b[ \t]*");
 lazy!(ATTRIBUTE, r"\battribute\b");
 lazy!(VARYING, r"\bvarying\b");
 lazy!(VERSION, r"(?m)^[ \t]*#version[ \t]+(\d+)[^\n]*\n?");
+// gl_shaders.py translate: the version line with what follows the number, and a 300 es version after `glslang -E`
+lazy!(
+    VERSION_TAIL,
+    r"(?m)^[ \t]*#[ \t]*version[ \t]+(\d+)([^\r\n]*)\r?\n?"
+);
+lazy!(NO_PROFILE, r"^[ \t]*(?:$|//|/\*)");
+lazy!(ES300, r"\A#version[ \t]+300[ \t]+es\b");
 lazy!(
     SAMPLER_DECL,
     concat!(
@@ -1030,6 +1039,14 @@ pub fn translate(
         };
         let p = promote_legacy(&body, stage, &mut renamed, desktop_legacy);
         src = py::to_latin1(&p).ok_or_else(|| fatal("UnicodeEncodeError: 'latin-1'"))?;
+    } else if let Some(c) = VERSION_TAIL.captures(&t)
+        && matches!(&c[1], "310" | "320")
+        && NO_PROFILE.is_match(&c[2])
+    {
+        // GLSL 310/320 exist only in OpenGL ES; NVIDIA accepts them without `es`, while glslang -E requires it.
+        let end = c.get(1).map_or(0, |m| m.end());
+        let p = format!("{} es{}", &t[..end], &t[end..]);
+        src = py::to_latin1(&p).ok_or_else(|| fatal("UnicodeEncodeError: 'latin-1'"))?;
     }
     let g = tmp.join(format!("{key}.{stage}"));
     let gs = g.display().to_string();
@@ -1052,6 +1069,8 @@ pub fn translate(
             .map(|c| c.to_string())
             .unwrap_or_default(),
     };
+    // Vulkan SPIR-V requires GLSL ES 3.10: the macros were expanded under the game's own version, the compiler gets 3.10 (Naruto Storm 4's UI: `#version 300 es`)
+    let pre = ES300.replace(&pre, "#version 310 es").into_owned();
     let pre = if desktop_legacy {
         legacy_desktop_io(&pre, stage)
     } else {
@@ -1095,17 +1114,23 @@ pub fn translate(
             return Ok(Err(format!("{k} are not implemented")));
         }
     }
-    for k in ["textures", "ubos"] {
-        for res in list(&refl, k) {
-            if truthy(res.get("array")) {
+    for u in list(&refl, "ubos") {
+        if truthy(u.get("array")) {
+            return Ok(Err(format!(
+                "uniform block array {}",
+                s_of(get(u, "name")?)
+            )));
+        }
+    }
+    // a sampler array of one dimension (Naruto Storm 4's UI: `uniform sampler2D tex[2]`) is `count` consecutive textures and samplers in the argument buffer
+    for t in list(&refl, "textures") {
+        if let Some(a) = t.get("array") {
+            let dims = list(t, "array");
+            let n = dims.first().and_then(|v| v.as_u64()).unwrap_or(0);
+            if !a.is_array() || dims.len() != 1 || !(1..=MAX_SAMPLER_ARRAY).contains(&n) {
                 return Ok(Err(format!(
-                    "{} array {}",
-                    if k == "textures" {
-                        "sampler"
-                    } else {
-                        "uniform block"
-                    },
-                    s_of(get(res, "name")?)
+                    "unsupported sampler array shape for {}",
+                    s_of(get(t, "name")?)
                 )));
             }
         }
@@ -1154,11 +1179,8 @@ pub fn translate(
     for c in ARG_ID.captures_iter(&m) {
         ids.insert(c[1].to_string(), c[2].parse().unwrap_or(u64::MAX));
     }
-    let mut f = vec![format!(
-        "r:{}:{}",
-        if ids.is_empty() { -1 } else { 0 },
-        ids.values().max().map(|&x| x as i128).unwrap_or(-1) + 1
-    )];
+    let mut nargs: i128 = ids.values().max().map(|&x| x as i128).unwrap_or(-1) + 1;
+    let mut f: Vec<String> = Vec::new();
     if stage == "vert" {
         for v in list(&refl, "inputs") {
             f.push(format!(
@@ -1207,21 +1229,28 @@ pub fn translate(
         let Some(&id) = ids.get(name) else {
             continue;
         };
-        let unit = bindings.get(&tn).copied().unwrap_or(0);
-        let suffix = if unit != 0 {
-            format!(":{unit}")
-        } else {
-            String::new()
-        };
+        let unit = bindings.get(&tn).copied();
+        let count = list(t, "array")
+            .first()
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let smp = ids
             .get(&format!("{name}Smplr"))
             .map(|&x| x as i128)
             .unwrap_or(-1);
+        nargs = nargs.max((id as i128).max(smp) + count.max(1) as i128);
+        let suffix = match (count, unit) {
+            (0, Some(u)) if u != 0 => format!(":{u}"),
+            (0, _) => String::new(),
+            (c, Some(u)) => format!(":{u}:{c}"),
+            (c, None) => format!(":-1:{c}"),
+        };
         f.push(format!(
             "t:{tn}={id}:{smp}:{}{suffix}",
             s_of(get(t, "type")?)
         ));
     }
+    f.insert(0, format!("r:{}:{nargs}", if nargs != 0 { 0 } else { -1 }));
     Ok(Ok(Translated {
         msl_name,
         msl: m,

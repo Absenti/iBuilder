@@ -435,3 +435,41 @@ enum AirReportLogic {
         return s
     }
 }
+
+/// Which bytes of a log are shared when it is larger than the budget: the head (the boot: profile, mapping, shader loading, the first frames)
+/// and the tail (the end of the session). A log flooded by repeated lines (Naruto Storm 4, 2026-12-11: one `[slowframe]` line per frame
+/// for ten minutes) otherwise kept only its last 512 KB and the boot was lost. Pure: compiled in `scripts/gate-swift-tests.sh`.
+enum LogExcerptLogic {
+    struct Plan: Equatable {
+        /// Bytes `0..<head` are kept (0 when the whole file fits).
+        let head: UInt64
+        /// The tail starts at this offset (0 when the whole file fits).
+        let tailFrom: UInt64
+        var whole: Bool { head == 0 && tailFrom == 0 }
+    }
+
+    /// The marker written between the head and the tail.
+    static func gapMarker(skipped: UInt64) -> String {
+        "\n[iBuilderNX] … \(skipped / 1024) KB of the log skipped here (the head and the tail are kept) …\n"
+    }
+
+    /// A file of `size` bytes within `budget`: whole; above it, a quarter of the budget from the head and the rest from the tail.
+    static func plan(size: UInt64, budget: UInt64) -> Plan {
+        guard size > budget, budget >= 4 else { return Plan(head: 0, tailFrom: 0) }
+        let head = budget / 4
+        return Plan(head: head, tailFrom: size - (budget - head))
+    }
+
+    /// The head cut after its last full line, the tail started after its first (partial) line: no cut multi-byte character or half a secret is shared.
+    static func join(head: Data, tail: Data, size: UInt64) -> Data {
+        var h = head
+        if let nl = h.lastIndex(of: 0x0A) { h = h.prefix(through: nl) } else { h = Data() }
+        var t = tail
+        if let nl = t.firstIndex(of: 0x0A) { t = t.suffix(from: t.index(after: nl)) } else { t = Data() }
+        let skipped = size - UInt64(h.count) - UInt64(t.count)
+        var out = h
+        out.append(Data(gapMarker(skipped: skipped).utf8))
+        out.append(t)
+        return out
+    }
+}

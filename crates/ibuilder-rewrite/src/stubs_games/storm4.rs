@@ -1,4 +1,4 @@
-//! NARUTO SHIPPUDEN: Ultimate Ninja STORM 4 (01003F800CF5C000): `MATCH_STUBS` of `dm/games/01003F800CF5C000/patches.py`: the display waits one vertical blank instead
+//! NARUTO SHIPPUDEN: Ultimate Ninja STORM 4 (01003F800CF5C000, and its European release 01006CF00CF60000): `MATCH_STUBS` of `dm/games/01003F800CF5C000/patches.py`: the display waits one vertical blank instead
 //! of two (the content rate stays in the game object), and Scaleform's 30 fps timeline advances a full tick on a pad event.
 
 use crate::Res;
@@ -6,19 +6,31 @@ use crate::stubs::{RulePort, StubCtx};
 use crate::stubs_games::GamePort;
 use ibuilder_a64::asm::{self, bl, ldrx};
 
+const RULES: &[(&str, &[RulePort])] = &[(
+    "main",
+    &[RulePort {
+        stub: enable_60_fps,
+        find: None,
+    }],
+)];
+
 pub static PORT: GamePort = GamePort {
     profile: "01003F800CF5C000",
     digest: "fca64489cbc1d927",
     frame_step: &[],
     stubs: &[],
     match_frame_step: &[],
-    match_stubs: &[(
-        "main",
-        &[RulePort {
-            stub: enable_60_fps,
-            find: None,
-        }],
-    )],
+    match_stubs: RULES,
+};
+
+/// The European release (`01006CF00CF60000`, base 1.0.0): its `dm/games/01006CF00CF60000/patches.py` is the same file, matched by the same fingerprints.
+pub static PORT_EU: GamePort = GamePort {
+    profile: "01006CF00CF60000",
+    digest: "fca64489cbc1d927",
+    frame_step: &[],
+    stubs: &[],
+    match_frame_step: &[],
+    match_stubs: RULES,
 };
 
 fn enable_60_fps(ctx: &mut StubCtx) -> Res<()> {

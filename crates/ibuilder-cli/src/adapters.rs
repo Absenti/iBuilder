@@ -2087,5 +2087,41 @@ pub mod shaders {
                 Ok(None)
             }
         }
+
+        fn build_gl(
+            &self,
+            req: &LayerRequest<'_>,
+            roots: &[PathBuf],
+            log: &dyn Log,
+        ) -> Result<Option<LayerResult>> {
+            #[cfg(feature = "glvk")]
+            {
+                super::build_pool();
+                let tools = layer_tools(req.tools);
+                std::fs::create_dir_all(req.work)
+                    .map_err(|e| PipelineError::failed(format!("{}: {e}", req.work.display())))?;
+                match ibuilder_glvk::gl::build(roots, &tools, req.work, req.jobs.max(1), false) {
+                    Ok(layer) => {
+                        layer.write(req.out_dir).map_err(|e| {
+                            PipelineError::failed(format!("{}: {e}", req.out_dir.display()))
+                        })?;
+                        Ok(Some(LayerResult {
+                            api: layer.api.dir().to_string(),
+                            shaders: layer.shaders,
+                            lines: layer.log,
+                        }))
+                    }
+                    Err(e) => {
+                        log.line(&format!("glvk: {e}"));
+                        Err(PipelineError::failed(e.0))
+                    }
+                }
+            }
+            #[cfg(not(feature = "glvk"))]
+            {
+                let _ = (req, roots, log);
+                Ok(None)
+            }
+        }
     }
 }

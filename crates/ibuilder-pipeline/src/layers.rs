@@ -15,8 +15,12 @@ use std::sync::Arc;
 pub const LAYER_TABLES: [(&str, &str); 2] =
     [("vk", "vk/vk_shaders.tsv"), ("gl", "gl/gl_shaders.tsv")];
 
-/// The layer whose table the pack holds
+/// The layer whose table the pack holds. A pack with an NVN shader map is the NVN library's, whatever else it holds: the `gl/` beside it is an NVN game's
+/// captured OpenGL shaders (crate::glcapture), not a layer library.
 pub fn layer_of(pack: &Path) -> Option<&'static str> {
+    if crate::tsv::map_has_rows(&pack.join("shader_map.tsv")) {
+        return None;
+    }
     LAYER_TABLES
         .iter()
         .find(|(_, t)| is_file(&pack.join(t)))
