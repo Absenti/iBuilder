@@ -1669,6 +1669,20 @@ fn a_game_that_ran_out_of_addresses_keeps_the_profiles_alias_region() {
     );
     assert!(set_alias_size(&fx.ctx).is_some() && !is_file(&keep));
     fx.env.remove("DM_ALIAS_SIZE");
+    // this game's boot went well, then another game's boot in the same log ran out of addresses: not this game's crash
+    for banner in ["", "==== guest output, pid 200 (another game) ====\n"] {
+        let other = boot("0xac0000000", true, "1.62 MB").replace(T, "0100BBBB00002000");
+        write(
+            fx.p("gameapp.guest.log"),
+            boot("0xac0000000", false, "36.75 GB") + banner + &other,
+        );
+        assert!(
+            set_alias_size(&fx.ctx).is_some() && !is_file(&keep),
+            "{:?}",
+            fx.log.lines()
+        );
+        fx.env.remove("DM_ALIAS_SIZE");
+    }
     // Mario Kart World's crash: the profile's region, remembered
     write(
         fx.p("gameapp.guest.log"),

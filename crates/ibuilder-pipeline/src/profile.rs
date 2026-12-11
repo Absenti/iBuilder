@@ -542,7 +542,13 @@ pub fn ran_out_of_addresses(run: &str, profile_alias: i128) -> bool {
     let mut alias = 0i128;
     let mut crashed = false;
     let mut gone = false;
-    for line in run.lines() {
+    // `run` reaches the end of the guest log, which also holds the later boots of other games: stop at the next one, their crash is not this game's
+    for (n, line) in run.lines().enumerate() {
+        if n > 0
+            && (line.contains("[dm] build: ") || line.contains(crate::markers::GUEST_RUN_BANNER))
+        {
+            break;
+        }
         if let Some(i) = line.find("[dm] guest AS ") {
             let rest = &line[i..];
             if let Some(j) = rest.find(" alias 0x")
