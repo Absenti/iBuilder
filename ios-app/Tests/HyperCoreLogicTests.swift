@@ -4908,6 +4908,50 @@ private func testDeletedGameIsNotShownAsReadyToBuild() {
 
 // MARK: - Entry Point
 
+/// TouchLayoutLogic (the app's touch layout editor) against the engine and host C code: the points below are what DmPadGeometry.h and
+/// load/touch_layout.h compute for the same screens (built on the Mac with clang, 2026-12-11), and the JSON is the host's.
+func testTouchLayoutLogic() {
+    typealias T = TouchLayoutLogic
+    func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) < 0.01 }
+    func near(_ p: CGPoint, _ x: CGFloat, _ y: CGFloat) -> Bool { near(p.x, x) && near(p.y, y) }
+    let land = T.Screen(size: CGSize(width: 844, height: 390), insets: T.Insets(top: 0, left: 47, bottom: 21, right: 47))
+    let port = T.Screen(size: CGSize(width: 390, height: 844), insets: T.Insets(top: 47, left: 0, bottom: 34, right: 0))
+    var none = Array(repeating: T.Move(), count: T.Group.allCases.count)
+    let g = T.drawn(land, scale: 1, stick: "corner", moves: &none, writeback: true)
+    check(near(g.face, 747.03, 294.63) && near(g.stick, 96.97, 294.63) && near(g.stickR, 69.84) && near(g.dpad, 233.01, 310.95),
+          "touch layout: landscape geometry is the engine's")
+    check(near(g.drop[1], 86.91, 97.95) && near(g.click[1], 704.49, 36.28) && near(g.pill[0].minX, 352.16), "touch layout: shoulders, clicks, pills")
+    let big = T.placed(land, scale: 1.2, stick: "higher")
+    check(near(big.stick, 111.66, 227.51) && near(big.dpad, 274.91, 299.34), "touch layout: large size and higher stick fall back as the engine does")
+    let p = T.placed(port, scale: 1.2, stick: "inward")
+    check(near(p.stick, 103.85, 647.04) && near(p.dpad, 195.45, 647.04) && near(p.face, 280.80, 647.04), "touch layout: portrait, below the picture")
+    var w = none
+    w[T.Group.lstick.rawValue] = T.Move(dx: 0.1, dy: -0.2, scale: 1.3)
+    w[T.Group.face.rawValue] = T.Move(dx: 0.9, dy: 0.9, scale: 1.5)
+    w[T.Group.dpad.rawValue] = T.Move(dx: -0.9, dy: 0, scale: 0.5)
+    w[T.Group.plus.rawValue] = T.Move(dx: -0.3, dy: 0.5, scale: 2)
+    w[T.Group.clicks.rawValue] = T.Move(dx: 0.2, dy: 0.3, scale: 1.4)
+    let m = T.drawn(land, scale: 1, stick: "corner", moves: &w, writeback: true)
+    check(near(m.stick, 181.37, 216.63) && near(m.stickR, 90.79) && near(m.dpad, 23.77, 310.95) && near(m.faceKey[0], 805.27, 283.24),
+          "touch layout: moved and scaled groups are the host's")
+    check(near(m.click[0], 308.31, 153.28) && near(m.click[1], 535.69, 153.28) && near(m.pill[1].minX, 170.61), "touch layout: L3 / R3 mirrored, + scaled")
+    check(abs(w[T.Group.dpad.rawValue].dx - -0.2479) < 0.0001 && abs(w[T.Group.face.rawValue].dx - -0.0116) < 0.0001,
+          "touch layout: the clamp is written back while editing")
+    check(T.group(at: g.stick, in: g)?.group == .lstick && T.group(at: g.click[1], in: g)?.part == 1 && T.group(at: CGPoint(x: 420, y: 200), in: g) == nil,
+          "touch layout: the group under a finger")
+    var l = T.Layout(); l.opacity = 0.8; l.sets[0][T.Group.face.rawValue] = T.Move(dx: 0.02, dy: -0.033333, scale: 1.2)
+    let json = T.json(l).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+    check(json.contains("\"abxy\" : {") && json.contains("\"dy\" : -0.0333") && json.contains("\"opacity\" : 0.8,") && json.contains("\"portrait\" : {"),
+          "touch layout: the host's JSON, rounded")
+    check(T.layout(T.json(l))?.sets[0][T.Group.face.rawValue].scale == 1.2 && T.layout(Data("[1]".utf8)) == nil, "touch layout: JSON round trip")
+    let odd = T.layout(Data(#"{"opacity":0.01,"landscape":{"abxy":{"scale":9,"dx":-5}}}"#.utf8))
+    check(odd?.opacity == T.opacityMin && odd?.sets[0][T.Group.face.rawValue].scale == 2 && odd?.sets[0][T.Group.face.rawValue].dx == -1, "touch layout: clamps")
+    let r = T.load(gameFile: nil, defaultFile: T.json(l))
+    check(r.fromDefault && r.layout == T.layout(T.json(l)) && !T.load(gameFile: T.json(T.Layout()), defaultFile: T.json(l)).fromDefault, "touch layout: game file, else default")
+    let turned = T.Screen(size: CGSize(width: 393, height: 852), insets: T.Insets(top: 59, left: 0, bottom: 34, right: 0)).turned(portrait: false)
+    check(turned.size == CGSize(width: 852, height: 393) && turned.insets == T.Insets(top: 0, left: 59, bottom: 21, right: 59), "touch layout: the phone turned")
+}
+
 @main
 enum HyperCoreLogicTests {
     @MainActor
@@ -5014,6 +5058,7 @@ enum HyperCoreLogicTests {
         testUpdateRebuildDetectionAcrossVersions()
         testCompanionChoiceReviewBugFixes()
         testDeletedGameIsNotShownAsReadyToBuild()
+        testTouchLayoutLogic()
         runFeatureLogicTests { cond, msg in check(cond, msg) }
         if failedChecks > 0 {
             fputs("FAIL swift-tests: \(passedChecks) passed, \(failedChecks) failed\n", stderr)

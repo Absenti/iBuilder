@@ -768,6 +768,9 @@
 /* Library/GameSettingsCard.swift */
 "Afficher les images par seconde" = "Afficher les images par seconde";
 
+/* Library/TouchLayoutEditor.swift */
+"Afficher les réglages" = "Afficher les réglages";
+
 /* Library/LibraryView.swift */
 "Affiché" = "Affiché";
 
@@ -1479,6 +1482,9 @@
 /* Library/EngineRebuildBannerLogic.swift */
 "Ce jeu se lance encore avec son moteur d'origine. Reconstruis-le pour profiter des corrections du nouveau moteur." = "Ce jeu se lance encore avec son moteur d'origine. Reconstruis-le pour profiter des corrections du nouveau moteur.";
 
+/* Library/TouchLayoutEditor.swift */
+"Ce jeu suit la disposition de tous les jeux. « Enregistrer » lui en donne une à lui." = "Ce jeu suit la disposition de tous les jeux. « Enregistrer » lui en donne une à lui.";
+
 /* Library/FlagDoctorCard.swift */
 "Ce jeu tournera sans %@. Tu pourras le réactiver dans ses réglages." = "Ce jeu tournera sans %@. Tu pourras le réactiver dans ses réglages.";
 
@@ -1743,6 +1749,9 @@
 /* Library/ControlsSheet.swift */
 "Commandes tactiles" = "Commandes tactiles";
 
+/* Library/TouchLayoutEditor.swift */
+"Commandes tactiles du jeu, à déplacer et redimensionner" = "Commandes tactiles du jeu, à déplacer et redimensionner";
+
 /* Library/FlagDoctorCard.swift */
 "Commencer" = "Commencer";
 
@@ -1976,6 +1985,9 @@
 
 /* Library/ControlsSheet.swift */
 "Croix bas" = "Croix bas";
+
+/* Library/TouchLayoutEditor.swift */
+"Croix directionnelle" = "Croix directionnelle";
 
 /* Library/ControlsSheet.swift */
 "Croix droite" = "Croix droite";
@@ -2249,6 +2261,9 @@
 
 /* Library/ControlsSheet.swift */
 "Effacer les réglages par manette ?" = "Effacer les réglages par manette ?";
+
+/* Library/TouchLayoutEditor.swift */
+"Elle devient celle des jeux qui n'ont pas leur propre disposition, et celle de ce jeu." = "Elle devient celle des jeux qui n'ont pas leur propre disposition, et celle de ce jeu.";
 
 /* Settings/SettingsView.swift */
 "Elle ne quitte pas l'appareil." = "Elle ne quitte pas l'appareil.";
@@ -3075,6 +3090,9 @@
 /* Engine/QualityAdvisor.swift */
 "La dernière partie a dépassé %@ ms de GPU sur 5 %% des images. Limiter ce jeu à 30 images par seconde." = "La dernière partie a dépassé %@ ms de GPU sur 5 %% des images. Limiter ce jeu à 30 images par seconde.";
 
+/* Library/TouchLayoutEditor.swift */
+"La disposition n'a pas pu être enregistrée." = "La disposition n'a pas pu être enregistrée.";
+
 /* Library/GameSheet.swift */
 "La fiche n'a pas pu être écrite." = "La fiche n'a pas pu être écrite.";
 
@@ -3450,6 +3468,9 @@
 /* Library/ControlsSheet.swift */
 "Les boutons choisis dans le menu en jeu pour une manette précise sont retirés. Les choix de cet écran restent." = "Les boutons choisis dans le menu en jeu pour une manette précise sont retirés. Les choix de cet écran restent.";
 
+/* Library/ControlsSheet.swift */
+"Les boutons comme en jeu : déplace-les, change leur taille, enregistre. Le menu en jeu « Edit controls » modifie la même disposition." = "Les boutons comme en jeu : déplace-les, change leur taille, enregistre. Le menu en jeu « Edit controls » modifie la même disposition.";
+
 /* Settings/WhyView.swift */
 "Les dernières décisions de l'app : quel moteur, ce qu'a fait un lancement, comment s'est finie la partie précédente." = "Les dernières décisions de l'app : quel moteur, ce qu'a fait un lancement, comment s'est finie la partie précédente.";
 
@@ -3582,6 +3603,9 @@
 /* Library/LibraryView.swift */
 "Masquer de la bibliothèque" = "Masquer de la bibliothèque";
 
+/* Library/TouchLayoutEditor.swift */
+"Masquer les réglages" = "Masquer les réglages";
+
 /* Library/LibraryView.swift */
 "Masqué" = "Masqué";
 
@@ -3713,6 +3737,9 @@
 
 /* Settings/SFTPSetup.swift */
 "Modifier la NAS" = "Modifier la NAS";
+
+/* Library/ControlsSheet.swift */
+"Modifier la disposition" = "Modifier la disposition";
 
 /* Library/SaveTimeline.swift */
 "Modifiés (%lld)" = "Modifiés (%lld)";
@@ -3963,6 +3990,9 @@
 /* Library/GameSettingsCard.swift */
 "Ombres dynamiques (expérimental)" = "Ombres dynamiques (expérimental)";
 
+/* Library/TouchLayoutEditor.swift */
+"Opacité" = "Opacité";
+
 /* Settings/SettingsView.swift */
 "Optimisation…" = "Optimisation…";
 
@@ -4188,6 +4218,9 @@
 /* Build/BuildScreen.swift */
 "Pause…" = "Pause…";
 
+/* Library/TouchLayoutEditor.swift */
+"Paysage" = "Paysage";
+
 /* Library/GameSettingsCard.swift */
 "Pendant une partie : %@" = "Pendant une partie : %@";
 
@@ -4296,6 +4329,9 @@
 /* Build/PlayerView.swift */
 "Portable : moins de chauffe et meilleure autonomie" = "Portable : moins de chauffe et meilleure autonomie";
 
+/* Library/TouchLayoutEditor.swift */
+"Portrait" = "Portrait";
+
 /* Library/GameSettingsCard.swift */
 "Portrait plein" = "Portrait plein";
 
@@ -4304,6 +4340,9 @@
 
 /* Settings/SettingsHome.swift */
 "Pour jouer dans iBuilderNX" = "Pour jouer dans iBuilderNX";
+
+/* Library/TouchLayoutEditor.swift */
+"Pour tous les jeux" = "Pour tous les jeux";
 
 /* Settings/SettingsHome.swift */
 "Pourquoi ?" = "Pourquoi ?";
@@ -4944,6 +4983,9 @@
 /* App/AppShortcuts.swift */
 "Réglages…" = "Réglages…";
 
+/* Library/TouchLayoutEditor.swift */
+"Réinitialiser" = "Réinitialiser";
+
 /* Settings/SettingsView.swift */
 "Répartition" = "Répartition";
 
@@ -5376,6 +5418,9 @@
 /* Library/SessionHistoryChart.swift */
 "Thermique" = "Thermique";
 
+/* Library/TouchLayoutEditor.swift */
+"Tiens le téléphone droit pour modifier en plein écran." = "Tiens le téléphone droit pour modifier en plein écran.";
+
 /* Settings/CompatibleGamesView.swift */
 "Titre ou ID du titre" = "Titre ou ID du titre";
 
@@ -5400,11 +5445,17 @@
 /* Settings/SettingsHome.swift */
 "Touche pour importer ton prod.keys" = "Touche pour importer ton prod.keys";
 
+/* Library/TouchLayoutEditor.swift */
+"Touche un bouton pour le choisir, glisse-le pour le déplacer, pince-le pour changer sa taille." = "Touche un bouton pour le choisir, glisse-le pour le déplacer, pince-le pour changer sa taille.";
+
 /* Settings/ObsidianStorageView.swift */
 "Touche une catégorie pour afficher le détail par jeu." = "Touche une catégorie pour afficher le détail par jeu.";
 
 /* Player/PlayerHome.swift */
 "Touche « Importer » ci-dessous et choisis le fichier dans ce dossier, ou déplace-le dans Fichiers › Sur mon %@ › cette app. Depuis un autre appareil : AirDrop puis « Enregistrer dans Fichiers »." = "Touche « Importer » ci-dessous et choisis le fichier dans ce dossier, ou déplace-le dans Fichiers › Sur mon %@ › cette app. Depuis un autre appareil : AirDrop puis « Enregistrer dans Fichiers ».";
+
+/* Library/TouchLayoutEditor.swift */
+"Tourne le téléphone pour modifier en plein écran, comme en jeu." = "Tourne le téléphone pour modifier en plein écran, comme en jeu.";
 
 /* Settings/CompatibleGamesView.swift */
 "Tous" = "Tous";
@@ -5693,6 +5744,9 @@
 
 /* Settings/SFTPSetup.swift */
 "Utilisateur" = "Utilisateur";
+
+/* Library/TouchLayoutEditor.swift */
+"Utiliser cette disposition pour tous les jeux ?" = "Utiliser cette disposition pour tous les jeux ?";
 
 /* Settings/EngineHostCard.swift */
 "Utiliser cette version" = "Utiliser cette version";

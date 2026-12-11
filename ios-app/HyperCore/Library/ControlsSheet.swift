@@ -7,7 +7,8 @@ import SwiftUI
 ///   (every controller).  The in-game menu's « Remap buttons » edits the same file, per controller model; a model's own entry wins over `"*"`, so the
 ///   screen says when there is one and can clear it.  Pure logic: `ControllerMapLogic`.
 /// * the touch controls are two rows of `settings.tsv` (`touch_size`, `touch_stick`), which the core turns into `DM_TOUCH_SIZE` / `DM_TOUCH_STICK`
-///   (settings.rs `game_setting`), read by the host's `DmGamepad.m`.
+///   (settings.rs `game_setting`), read by the host's `DmGamepad.m`, and the layout (« Modifier la disposition », `TouchLayoutEditor`): each group
+///   of buttons moved and resized, in `Documents/games/<id>/touch_layout.json`, the file the in-game « Edit controls » edits.
 struct ControlsSheet: View {
     let name: String
     let titleId: String
@@ -18,6 +19,7 @@ struct ControlsSheet: View {
     @State private var models: [String] = []
     @State private var error: String?
     @State private var confirmClearModels = false
+    @State private var editLayout = false
 
     private typealias L = ControllerMapLogic
     private var fileURL: URL { L.url(gameDir: Engine.gameDir(titleId)) }
@@ -40,6 +42,9 @@ struct ControlsSheet: View {
         }
         .preferredColorScheme(.dark)
         .onAppear(perform: load)
+        .fullScreenCover(isPresented: $editLayout) {
+            TouchLayoutEditor(name: name, titleId: titleId, accent: gameAccent)
+        }
         .alert("Effacer les réglages par manette ?", isPresented: $confirmClearModels) {
             Button("Effacer", role: .destructive) { save(map, dropModels: true) }
             Button("Annuler", role: .cancel) {}
@@ -156,6 +161,25 @@ struct ControlsSheet: View {
                     )
                 }
                 .padding(16)
+                Hairline()
+                Button { editLayout = true } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "hand.draw").font(.system(size: 15, weight: .semibold)).foregroundStyle(gameAccent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Modifier la disposition").font(Theme.body(14, .semibold)).foregroundStyle(Theme.text)
+                            Text("Les boutons comme en jeu : déplace-les, change leur taille, enregistre. Le menu en jeu « Edit controls » modifie la même disposition.")
+                                .font(Theme.body(12)).foregroundStyle(Theme.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .multilineTextAlignment(.leading)
+                        }
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.dim)
+                    }
+                    .padding(16)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("controls-edit-touch-layout")
             }
         }
     }
