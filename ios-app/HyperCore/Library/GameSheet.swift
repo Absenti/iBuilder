@@ -105,6 +105,7 @@ struct GameSheet: View {
                         tabPicker(palette: palette)
                         feedbackBanner
                         nasSaveBanner
+                        glCaptureBanner
                         // « Médecin automatique » (System/FlagDoctor.swift): after a failed play run, on every tab (a search runs over several launches)
                         if !id.isEmpty && !ExportedGame.isPlayer {
                             FlagDoctorCard(
@@ -1015,6 +1016,32 @@ struct GameSheet: View {
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.accent.opacity(0.12)))
                 .accessibilityIdentifier("game-nas-save")
+            }
+        }
+    }
+
+    /// « Deux lancements nécessaires » (Library/EngineRebuildBannerLogic.swift `GLCaptureNoticeLogic`): an NVN game that also draws through OpenGL records
+    /// those shaders on its first session and gets them translated on the next boot; until then its menus can stay missing.  A few stats, so per render;
+    /// `tick` moves after a session and the note follows.
+    private var glCaptureBanner: some View {
+        Group {
+            if isBuilt, !id.isEmpty, let note = { () -> GLCaptureNoticeLogic.Notice? in
+                _ = tick
+                let p = GLCaptureNoticeLogic.probe(titleID: id, documentsDir: Engine.documents, bundleDir: Bundle.main.bundleURL)
+                return GLCaptureNoticeLogic.notice(usesGLCapture: p.usesGLCapture, hasGLLibrary: p.hasGLLibrary, captured: p.captured)
+            }() {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(note.title, systemImage: note.stage == .firstLaunch ? "arrow.triangle.2.circlepath" : "arrow.clockwise")
+                        .font(Theme.body(13, .semibold)).foregroundStyle(Theme.accent)
+                    Text(note.detail)
+                        .font(Theme.body(12)).foregroundStyle(Theme.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.accent.opacity(0.12)))
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("game-gl-capture")
             }
         }
     }

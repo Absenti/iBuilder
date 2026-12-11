@@ -23,6 +23,38 @@ func runFeatureLogicTests(assertFn: @escaping (Bool, String) -> Void) {
     testAccessibilityLogicAndVoiceOver()
     testAirReportLogic()
     testLogExcerptKeepsTheBoot()
+    testGLCaptureNotice()
+}
+
+private func testGLCaptureNotice() {
+    fcheck(GLCaptureNoticeLogic.notice(usesGLCapture: false, hasGLLibrary: false, captured: 0) == nil, "no note for a game without gl_capture.tsv")
+    fcheckEqual(GLCaptureNoticeLogic.notice(usesGLCapture: true, hasGLLibrary: false, captured: 0)?.stage, .firstLaunch, "nothing captured: two launches")
+    fcheckEqual(GLCaptureNoticeLogic.notice(usesGLCapture: true, hasGLLibrary: false, captured: 12)?.stage, .relaunch, "captured, not translated: one relaunch")
+    fcheck(GLCaptureNoticeLogic.notice(usesGLCapture: true, hasGLLibrary: true, captured: 12) == nil, "the GL library is there: no note")
+
+    let fm = FileManager.default
+    let docs = fm.temporaryDirectory.appendingPathComponent("glcap-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: docs) }
+    let tid = "01006CF00CF60000"
+    func touch(_ rel: String) {
+        let u = docs.appendingPathComponent(rel)
+        try? fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+        fm.createFile(atPath: u.path, contents: Data("x".utf8))
+    }
+    touch("profile-derived/\(tid)/game.tsv")
+    var p = GLCaptureNoticeLogic.probe(titleID: tid, documentsDir: docs, bundleDir: nil)
+    fcheck(!p.usesGLCapture, "a profile without gl_capture.tsv is not a GL-capture game")
+    touch("profile-derived/\(tid)/gl_capture.tsv")
+    touch("glcapture/\(tid)/0123abcd.vert")
+    touch("glcapture/\(tid)/0123abcd.frag")
+    touch("glcapture/\(tid)/notes.txt")
+    touch("glcapture/\(tid)/zz.frag")
+    p = GLCaptureNoticeLogic.probe(titleID: tid.lowercased(), documentsDir: docs, bundleDir: nil)
+    fcheck(p.usesGLCapture && !p.hasGLLibrary, "gl_capture.tsv in profile-derived is found")
+    fcheckEqual(p.captured, 2, "only hex-named .vert/.frag count as captures")
+    touch("shaders/cache-main/\(tid)/gl/gl_shaders.tsv")
+    p = GLCaptureNoticeLogic.probe(titleID: tid, documentsDir: docs, bundleDir: nil)
+    fcheck(p.hasGLLibrary, "the GL library under a cache profile is found")
 }
 
 private func testLogExcerptKeepsTheBoot() {

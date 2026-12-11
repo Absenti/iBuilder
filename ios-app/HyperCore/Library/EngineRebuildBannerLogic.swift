@@ -71,3 +71,64 @@ enum EngineRebuildBannerLogic {
         return t
     }
 }
+
+/// The game page's « Deux lancements » note for an NVN game that also draws through OpenGL (Naruto Storm 4: its menus, logo and button prompts).  Pure but
+/// for `probe`, which reads the files; both in the logic tests.
+///
+/// WHY.  Such a game compiles its OpenGL shaders while it runs, so no build finds them: the first session captures them (`Documents/glcapture/<id>`) and the next
+/// boot translates them into the shader pack's `gl/` (crates/ibuilder-pipeline/src/glcapture.rs).  Until then the game can stay on its first images or show
+/// its menus incomplete, and nothing told the person that one relaunch fixes it (Naruto Storm 4 EU, 2026-12-11: « bloqué aux premières images »).
+enum GLCaptureNoticeLogic {
+    enum Stage: Equatable {
+        /// nothing captured yet: the next session is the one that records the shaders
+        case firstLaunch
+        /// shaders recorded, not translated yet: the next launch translates them
+        case relaunch
+    }
+
+    struct Notice: Equatable {
+        var stage: Stage
+        var title: String
+        var detail: String
+    }
+
+    /// `usesGLCapture`: the game's profile has `gl_capture.tsv`; `hasGLLibrary`: a shader pack of the game has `gl/gl_shaders.tsv`; `captured`: the
+    /// recorded sources in `Documents/glcapture/<id>`.  nil for any other game, and once the library is there.
+    static func notice(usesGLCapture: Bool, hasGLLibrary: Bool, captured: Int) -> Notice? {
+        guard usesGLCapture, !hasGLLibrary else { return nil }
+        if captured > 0 {
+            return Notice(stage: .relaunch,
+                          title: String(localized: "Relance le jeu une fois"),
+                          detail: String(localized: "Les shaders OpenGL de ce jeu (menus, logo, invites de boutons) sont enregistrés. Au prochain lancement, ils sont traduits et l'interface s'affiche en entier."))
+        }
+        return Notice(stage: .firstLaunch,
+                      title: String(localized: "Deux lancements nécessaires"),
+                      detail: String(localized: "Au premier lancement, ce jeu enregistre ses shaders OpenGL (menus, logo, invites de boutons) : il peut rester sur les premières images ou afficher une interface incomplète. Quitte-le puis relance-le une fois : l'interface s'affiche ensuite normalement."))
+    }
+
+    /// The three facts of `notice` from the files: the profile in the places the pipeline looks (`tsv::game_table_sources`, plus `Documents/games/<id>`),
+    /// the packs under `Documents/shaders/<profile>/<id>` (and the legacy `Documents/shaders/<id>`), the captures as `glcapture::captures` counts them.
+    static func probe(titleID: String, documentsDir: URL, bundleDir: URL?) -> (usesGLCapture: Bool, hasGLLibrary: Bool, captured: Int) {
+        let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !tid.isEmpty else { return (false, false, 0) }
+        let fm = FileManager.default
+        var tables = [documentsDir.appendingPathComponent("games/\(tid)"), documentsDir.appendingPathComponent("profile-derived/\(tid)")]
+        if let bundleDir { tables.append(bundleDir.appendingPathComponent("dm/games/\(tid)")) }
+        tables.append(documentsDir.appendingPathComponent("profiles-cache/\(tid)"))
+        let uses = tables.contains { fm.fileExists(atPath: $0.appendingPathComponent("gl_capture.tsv").path) }
+        guard uses else { return (false, false, 0) }
+        let shaders = documentsDir.appendingPathComponent("shaders", isDirectory: true)
+        var packs = [shaders.appendingPathComponent(tid)]
+        for p in (try? fm.contentsOfDirectory(atPath: shaders.path)) ?? [] where !p.hasPrefix(".") {
+            packs.append(shaders.appendingPathComponent(p).appendingPathComponent(tid))
+        }
+        let library = packs.contains { fm.fileExists(atPath: $0.appendingPathComponent("gl/gl_shaders.tsv").path) }
+        let names = (try? fm.contentsOfDirectory(atPath: documentsDir.appendingPathComponent("glcapture/\(tid)").path)) ?? []
+        let captured = names.filter { n in
+            guard let dot = n.firstIndex(of: "."), dot != n.startIndex else { return false }
+            let ext = n[n.index(after: dot)...]
+            return (ext == "vert" || ext == "frag") && n[..<dot].allSatisfy(\.isHexDigit)
+        }.count
+        return (true, library, captured)
+    }
+}

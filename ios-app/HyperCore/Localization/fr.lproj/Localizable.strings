@@ -1050,6 +1050,9 @@
 /* System/CrashDoctor.swift */
 "Au lieu de s'arrêter, le jeu peut continuer sans l'effet manquant. Tu peux aussi lancer « Préparer les shaders » depuis la page du jeu." = "Au lieu de s'arrêter, le jeu peut continuer sans l'effet manquant. Tu peux aussi lancer « Préparer les shaders » depuis la page du jeu.";
 
+/* Library/EngineRebuildBannerLogic.swift */
+"Au premier lancement, ce jeu enregistre ses shaders OpenGL (menus, logo, invites de boutons) : il peut rester sur les premières images ou afficher une interface incomplète. Quitte-le puis relance-le une fois : l'interface s'affiche ensuite normalement." = "Au premier lancement, ce jeu enregistre ses shaders OpenGL (menus, logo, invites de boutons) : il peut rester sur les premières images ou afficher une interface incomplète. Quitte-le puis relance-le une fois : l'interface s'affiche ensuite normalement.";
+
 /* Engine/HostCapabilities.swift */
 "Au prochain lancement" = "Au prochain lancement";
 
@@ -2114,6 +2117,9 @@
 
 /* Library/GameSettingsCard.swift */
 "Dessine en plus petit puis agrandit : plus fluide, un peu moins net." = "Dessine en plus petit puis agrandit : plus fluide, un peu moins net.";
+
+/* Library/EngineRebuildBannerLogic.swift */
+"Deux lancements nécessaires" = "Deux lancements nécessaires";
 
 /* Library/GameSettingsCard.swift */
 "Deux parties seulement : la scène jouée compte autant que le réglage." = "Deux parties seulement : la scène jouée compte autant que le réglage.";
@@ -3567,6 +3573,9 @@
 /* Library/GameSettingsCard.swift */
 "Les réglages s'appliquent au prochain lancement du jeu." = "Les réglages s'appliquent au prochain lancement du jeu.";
 
+/* Library/EngineRebuildBannerLogic.swift */
+"Les shaders OpenGL de ce jeu (menus, logo, invites de boutons) sont enregistrés. Au prochain lancement, ils sont traduits et l'interface s'affiche en entier." = "Les shaders OpenGL de ce jeu (menus, logo, invites de boutons) sont enregistrés. Au prochain lancement, ils sont traduits et l'interface s'affiche en entier.";
+
 /* App/RootView.swift */
 "Les shaders de ce jeu ne sont pas préparés" = "Les shaders de ce jeu ne sont pas préparés";
 
@@ -4742,6 +4751,9 @@
 
 /* Settings/AccessibilityCard.swift */
 "Regroupe les gâchettes sur un côté de la manette physique." = "Regroupe les gâchettes sur un côté de la manette physique.";
+
+/* Library/EngineRebuildBannerLogic.swift */
+"Relance le jeu une fois" = "Relance le jeu une fois";
 
 /* Library/GameSheet.swift */
 "Reliquat .metal prêt" = "Reliquat .metal prêt";

@@ -2370,3 +2370,7 @@
 "Le fichier local a disparu mais une copie est sur la NAS : retélécharge-la pour reconstruire le jeu." = "Falta el archivo local, pero hay una copia en el NAS: vuelve a descargarlo para reconstruir el juego.";
 "Téléchargement en cours…" = "Descargando…";
 "Télécharger depuis la NAS" = "Descargar desde el NAS";
+"Deux lancements nécessaires" = "Se necesitan dos inicios";
+"Au premier lancement, ce jeu enregistre ses shaders OpenGL (menus, logo, invites de boutons) : il peut rester sur les premières images ou afficher une interface incomplète. Quitte-le puis relance-le une fois : l'interface s'affiche ensuite normalement." = "En su primer inicio, este juego graba sus shaders OpenGL (menús, logo, indicaciones de botones): puede quedarse en las primeras imágenes o mostrar una interfaz incompleta. Ciérralo y vuelve a iniciarlo una vez: después la interfaz se muestra con normalidad.";
+"Relance le jeu une fois" = "Vuelve a iniciar el juego una vez";
+"Les shaders OpenGL de ce jeu (menus, logo, invites de boutons) sont enregistrés. Au prochain lancement, ils sont traduits et l'interface s'affiche en entier." = "Los shaders OpenGL de este juego (menús, logo, indicaciones de botones) están grabados. En el próximo inicio se traducen y la interfaz se muestra completa.";

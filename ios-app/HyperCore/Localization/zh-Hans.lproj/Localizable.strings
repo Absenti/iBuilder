@@ -2370,3 +2370,7 @@
 "Le fichier local a disparu mais une copie est sur la NAS : retélécharge-la pour reconstruire le jeu." = "本地文件已缺失，但 NAS 上有副本：重新下载以重建游戏。";
 "Téléchargement en cours…" = "正在下载…";
 "Télécharger depuis la NAS" = "从 NAS 下载";
+"Deux lancements nécessaires" = "需要启动两次";
+"Au premier lancement, ce jeu enregistre ses shaders OpenGL (menus, logo, invites de boutons) : il peut rester sur les premières images ou afficher une interface incomplète. Quitte-le puis relance-le une fois : l'interface s'affiche ensuite normalement." = "首次启动时，此游戏会录制其 OpenGL shader（菜单、标志、按键提示）：画面可能停留在开头，或界面显示不完整。退出后再启动一次，界面即可正常显示。";
+"Relance le jeu une fois" = "请再启动一次游戏";
+"Les shaders OpenGL de ce jeu (menus, logo, invites de boutons) sont enregistrés. Au prochain lancement, ils sont traduits et l'interface s'affiche en entier." = "此游戏的 OpenGL shader（菜单、标志、按键提示）已录制。下次启动时会进行转换，界面将完整显示。";
