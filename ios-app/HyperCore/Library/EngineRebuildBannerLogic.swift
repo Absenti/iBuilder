@@ -75,9 +75,10 @@ enum EngineRebuildBannerLogic {
 /// The game page's « Deux lancements » note for an NVN game that also draws through OpenGL (Naruto Storm 4: its menus, logo and button prompts).  Pure but
 /// for `probe`, which reads the files; both in the logic tests.
 ///
-/// WHY.  Such a game compiles its OpenGL shaders while it runs, so no build finds them: the first session captures them (`Documents/glcapture/<id>`) and the next
-/// boot translates them into the shader pack's `gl/` (crates/ibuilder-pipeline/src/glcapture.rs).  Until then the game can stay on its first images or show
-/// its menus incomplete, and nothing told the person that one relaunch fixes it (Naruto Storm 4 EU, 2026-12-11: « bloqué aux premières images »).
+/// WHY.  Such a game compiles its OpenGL shaders while it runs.  Stage 3 now makes the shader pack's `gl/` from the GLSL text of the game's `main` before
+/// the first boot (crates/ibuilder-pipeline/src/glcapture.rs `from_game`), so the note stays hidden.  It shows only when that did not happen (a pack built
+/// before, a `main` without the sources): then the first session captures them (`Documents/glcapture/<id>`) and the next boot translates them.  Until then
+/// the game can stay on its first images or show its menus incomplete (Naruto Storm 4 EU, 2026-12-11: « bloqué aux premières images »).
 enum GLCaptureNoticeLogic {
     enum Stage: Equatable {
         /// nothing captured yet: the next session is the one that records the shaders

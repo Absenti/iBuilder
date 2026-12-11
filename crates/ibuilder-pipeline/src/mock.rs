@@ -291,7 +291,11 @@ impl ShaderBackend for MockShaders {
     ) -> Result<Option<crate::adapters::LayerResult>> {
         let mut n = 0;
         for r in roots {
-            n += crate::glcapture::captures(r).len();
+            n += if r.is_file() {
+                1 // the main module kept beside the captures: one source here
+            } else {
+                crate::glcapture::captures(r).len()
+            };
         }
         fs::create_dir_all(req.out_dir.join("gl").join("msl"))?;
         fs::write(
