@@ -68,6 +68,12 @@ private func testLogExcerptKeepsTheBoot() {
     fcheck(!out.contains("part") && !out.contains("ial\n["), "neither partial line is shared")
     fcheck(out.hasSuffix("[slowframe]\t9\nlast line\n"), "the tail is kept from its first full line")
     fcheck(out.contains("KB of the log skipped here"), "a marker says where bytes were skipped")
+
+    // Concurrent log growth between seekToEnd() and read() can produce head+tail > size: must not underflow UInt64.
+    let grown = String(decoding: LogExcerptLogic.join(head: Data(boot.utf8), tail: Data(end.utf8), size: 10), as: UTF8.self)
+    fcheck(grown.contains("… 0 KB of the log skipped here"), "growing log saturates skipped bytes to 0 instead of trapping")
+    fcheck(grown.hasPrefix("profile source: registered\nboot line 2\n"), "growing log still keeps the boot")
+    fcheck(grown.hasSuffix("[slowframe]\t9\nlast line\n"), "growing log still keeps the tail")
 }
 
 private func testOverlayGamepadNavigation() {

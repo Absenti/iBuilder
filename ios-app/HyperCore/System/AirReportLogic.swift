@@ -466,7 +466,8 @@ enum LogExcerptLogic {
         if let nl = h.lastIndex(of: 0x0A) { h = h.prefix(through: nl) } else { h = Data() }
         var t = tail
         if let nl = t.firstIndex(of: 0x0A) { t = t.suffix(from: t.index(after: nl)) } else { t = Data() }
-        let skipped = size - UInt64(h.count) - UInt64(t.count)
+        let kept = UInt64(h.count) + UInt64(t.count)
+        let skipped = size > kept ? size - kept : 0
         var out = h
         out.append(Data(gapMarker(skipped: skipped).utf8))
         out.append(t)

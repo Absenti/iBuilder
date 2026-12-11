@@ -79,10 +79,11 @@ enum DiagnosticLogs {
         let size = (try? h.seekToEnd()) ?? 0
         let plan = LogExcerptLogic.plan(size: size, budget: UInt64(tailBytes))
         try? h.seek(toOffset: 0)
-        if plan.whole { return (try? h.readToEnd()) ?? Data() }
+        if plan.whole { return (try? h.read(upToCount: tailBytes)) ?? Data() }
         let head = (try? h.read(upToCount: Int(plan.head))) ?? Data()
         try? h.seek(toOffset: plan.tailFrom)
-        let tail = (try? h.readToEnd()) ?? Data()
+        let tailCount = Int(min(size - plan.tailFrom, UInt64(tailBytes)))
+        let tail = (try? h.read(upToCount: tailCount)) ?? Data()
         return LogExcerptLogic.join(head: head, tail: tail, size: size)
     }
 }
