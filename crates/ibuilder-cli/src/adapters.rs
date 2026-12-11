@@ -1466,13 +1466,50 @@ mod dlc_tests {
             log.text()
         );
 
-        // 4b. the chain's readers (stage 3's split) read the DLC images beside the game's RomFS through the same registry: `prepare_romfs` registers the DirectArchive ones
-        std::fs::write(docs.join("prod.keys"), g::keys_text_with_titlekek()).unwrap();
+        // 4a. stage 0 (`ProfileStage::derive`) runs `prepare_romfs_main` while `profile.tsv` is still the previous game's
+        // (rebuilding a `.nup` right after a game whose DLC are DirectArchive `DMSRC002` images): with no console keys
+        // anywhere (no `keys=`, an empty environment) and those images never registered, `prepare_romfs` stops on the
+        // keys but `prepare_romfs_main` leaves the previous game's `aoc/` alone and succeeds
         std::fs::write(
             docs.join("profile.tsv"),
             format!("title_id\t{:016X}\n", g::TITLE),
         )
         .unwrap();
+        std::fs::write(
+            docs.join("gameapp.nokeys.config"),
+            format!("profile={}\n", docs.join("profile.tsv").display()),
+        )
+        .unwrap();
+        let mut ctx_nokeys = Ctx::builder(&docs)
+            .log(MemLog::new())
+            .env(Arc::new(ibuilder_pipeline::env::MapEnv::with(&[])))
+            .build();
+        ibuilder_pipeline::chain::load_config(
+            &mut ctx_nokeys,
+            Some(&docs.join("gameapp.nokeys.config")),
+        );
+        let plain = docs.join("extract/plain.bin");
+        std::fs::write(&plain, b"not an image").unwrap();
+        for i in ["1.img", "2.img"] {
+            assert!(
+                ibuilder_shadersplit::image::image_data(&aoc.join(i)).is_none(),
+                "{i} is not registered yet, or 4a would not reach the keys"
+            );
+        }
+        let e = super::prepare_romfs(&plain, &ctx_nokeys.view())
+            .err()
+            .expect("the previous game's DMSRC002 DLC images need the console keys")
+            .to_string();
+        assert!(e.contains("console keys"), "{e}");
+        assert!(
+            super::prepare_romfs_main(&plain, &ctx_nokeys.view())
+                .unwrap()
+                .is_none(),
+            "prepare_romfs_main ignores the previous game's DLC images"
+        );
+
+        // 4b. the chain's readers (stage 3's split) read the DLC images beside the game's RomFS through the same registry: `prepare_romfs` registers the DirectArchive ones
+        std::fs::write(docs.join("prod.keys"), g::keys_text_with_titlekek()).unwrap();
         std::fs::write(
             docs.join("gameapp.config"),
             format!(
@@ -1484,8 +1521,6 @@ mod dlc_tests {
         .unwrap();
         let mut ctx = Ctx::builder(&docs).log(MemLog::new()).build();
         ibuilder_pipeline::chain::load_config(&mut ctx, Some(&docs.join("gameapp.config")));
-        let plain = docs.join("extract/plain.bin");
-        std::fs::write(&plain, b"not an image").unwrap();
         let note = super::prepare_romfs(&plain, &ctx.view())
             .unwrap()
             .expect("the DLC images are registered");
@@ -1501,26 +1536,6 @@ mod dlc_tests {
                 "{i} is registered for the split's readers"
             );
         }
-
-        // 4c. stage 0 (`ProfileStage::derive`) calls `prepare_romfs_main` before `profile.tsv` is overwritten:
-        // even with no `keys=` set (e.g. rebuilding a `.nup` right after a game with DirectArchive `.xci` DLCs),
-        // it must ignore the previous game's `aoc/` and succeed.
-        std::fs::write(
-            docs.join("gameapp.nokeys.config"),
-            format!("profile={}\n", docs.join("profile.tsv").display()),
-        )
-        .unwrap();
-        let mut ctx_nokeys = Ctx::builder(&docs).log(MemLog::new()).build();
-        ibuilder_pipeline::chain::load_config(
-            &mut ctx_nokeys,
-            Some(&docs.join("gameapp.nokeys.config")),
-        );
-        assert!(
-            super::prepare_romfs_main(&plain, &ctx_nokeys.view())
-                .unwrap()
-                .is_none(),
-            "prepare_romfs_main ignores the stale profile.tsv DLCs when no keys= is configured"
-        );
 
         // 5. nothing attached any more: every DLC image and sidecar goes
         let (r, log) = run(&docs, &keys, &[], true);
