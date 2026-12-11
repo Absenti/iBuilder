@@ -75,8 +75,10 @@ struct GameSheet: View {
         return (tid.isEmpty ? nil : library.games.first { $0.id.caseInsensitiveCompare(tid) == .orderedSame }) ?? item.game
     }
     private var isBuilt: Bool { item.state == .built || (game?.built ?? false) }
-    /// the game's file is there to build from: imported, or on a NAS source
+    /// the game's file is there locally to build from: imported, or a Files bookmark
     private var hasSource: Bool { item.importEntry != nil || item.external != nil }
+    /// the local file is gone, but a copy of this game still sits on a NAS source
+    private var remoteFallback: RemoteFile? { hasSource ? nil : item.remote }
     /// Why « Build » / « Reconstruire » is greyed, nil when it can start.
     private var buildBlockedReason: String? {
         EngineRebuildBannerLogic.buildBlockedReason(hasSource: hasSource, keysNeeded: item.kind != "NUP", keysPresent: library.keysPresent,
@@ -716,10 +718,23 @@ struct GameSheet: View {
                 }
             }
             Hairline()
-            let missing = EngineRebuildBannerLogic.sourceMissing(hasSource: hasSource)
-            Button { dismiss(); shelf.enqueue(item, library: library, chain: chain, queue: queue) } label: {
-                ListRow(title: Text("Reconstruire (mettre en file)"), symbol: "arrow.clockwise", caption: missing.map { Text(verbatim: $0) })
-            }.buttonStyle(.plain).disabled(!hasSource)
+            if let remote = remoteFallback {
+                let downloading = sources.downloads[remote.id] != nil
+                Button { sources.download(remote); dismiss() } label: {
+                    ListRow(title: "Télécharger depuis la NAS",
+                            value: downloading ? "en cours…" : nil,
+                            symbol: "icloud.and.arrow.down",
+                            chevron: false,
+                            caption: "Le fichier local a disparu mais une copie est sur la NAS : retélécharge-la pour reconstruire le jeu.")
+                }
+                .buttonStyle(.plain).disabled(downloading)
+                .accessibilityIdentifier("game-redownload-nas")
+            } else {
+                let missing = EngineRebuildBannerLogic.sourceMissing(hasSource: hasSource)
+                Button { dismiss(); shelf.enqueue(item, library: library, chain: chain, queue: queue) } label: {
+                    ListRow(title: Text("Reconstruire (mettre en file)"), symbol: "arrow.clockwise", caption: missing.map { Text(verbatim: $0) })
+                }.buttonStyle(.plain).disabled(!hasSource)
+            }
             // a game of a previous engine whose library is of another shader chain: this host would refuse its library, only a rebuild moves it
             if isBuilt, !id.isEmpty, let refused = EngineRebuildBannerLogic.reassembleRefused(otherChain: resolvedItem.previousEngineOtherChain) {
                 Hairline()
@@ -743,7 +758,7 @@ struct GameSheet: View {
         // the memory advisory, before Play, only when the game will not fit this device; it never disables the button
         let memoryWarning = resolvedItem.state == .built ? memoryFit.flatMap { MemoryFitLogic.playWarning($0, device: DeviceCompat.deviceWord) } : nil
         // « Build » greyed (no file to build from, no prod.keys, a device that cannot run games): said here, not only greyed
-        let sourceMissing = resolvedItem.state == .notBuilt ? buildBlockedReason : nil
+        let sourceMissing = (resolvedItem.state == .notBuilt && remoteFallback == nil) ? buildBlockedReason : nil
         return VStack(spacing: 8) {
         if let sourceMissing {
             Label(sourceMissing, systemImage: "doc.badge.ellipsis")
@@ -774,15 +789,27 @@ struct GameSheet: View {
                 }
                 .buttonStyle(.plain).disabled(!canPlay)
             case .notBuilt:
-                let ok = hasSource && (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
-                Button { dismiss(); shelf.build(item, library: library, chain: chain, queue: queue) } label: {
-                    Label(chain.running ? "Mettre en file" : "Build", systemImage: chain.running ? "list.number" : "hammer.fill")
-                        .font(Theme.display(16, .bold))
-                        .foregroundStyle(ok ? palette.onPrimary : Theme.dim)
-                        .frame(maxWidth: .infinity).frame(height: 50)
-                        .background(Capsule().fill(ok ? palette.primary : Theme.raised))
+                if let remote = remoteFallback {
+                    let downloading = sources.downloads[remote.id] != nil
+                    Button { sources.download(remote); dismiss() } label: {
+                        Label(downloading ? "Téléchargement en cours…" : "Télécharger depuis la NAS", systemImage: "icloud.and.arrow.down")
+                            .font(Theme.display(16, .bold))
+                            .foregroundStyle(downloading ? Theme.dim : palette.onPrimary)
+                            .frame(maxWidth: .infinity).frame(height: 50)
+                            .background(Capsule().fill(downloading ? Theme.raised : palette.primary))
+                    }
+                    .buttonStyle(.plain).disabled(downloading)
+                } else {
+                    let ok = hasSource && (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
+                    Button { dismiss(); shelf.build(item, library: library, chain: chain, queue: queue) } label: {
+                        Label(chain.running ? "Mettre en file" : "Build", systemImage: chain.running ? "list.number" : "hammer.fill")
+                            .font(Theme.display(16, .bold))
+                            .foregroundStyle(ok ? palette.onPrimary : Theme.dim)
+                            .frame(maxWidth: .infinity).frame(height: 50)
+                            .background(Capsule().fill(ok ? palette.primary : Theme.raised))
+                    }
+                    .buttonStyle(.plain).disabled(!ok)
                 }
-                .buttonStyle(.plain).disabled(!ok)
             case .paused:
                 let canResume = !chain.running && DeviceCompat.canRun
                 Button { dismiss(); shelf.resume(item, library: library, chain: chain, queue: queue) } label: {
@@ -913,25 +940,42 @@ struct GameSheet: View {
                     .accessibilityLabel(Text(verbatim: EngineRebuildBannerLogic.accessibilityText(banner)))
                     .accessibilityHint(Text(verbatim: banner.reason ?? ""))
                     .accessibilityAddTraits(.isHeader)
-                    Button {
-                        dismiss()
-                        if must { shelf.build(item, library: library, chain: chain, queue: queue) }
-                        else { shelf.enqueue(item, library: library, chain: chain, queue: queue) }
-                    } label: {
-                        Label(chain.running ? String(localized: "Reconstruire (mettre en file)") : String(localized: "Reconstruire"),
-                              systemImage: "arrow.clockwise")
-                            .font(Theme.body(14, .semibold))
-                            .foregroundStyle(canRebuild ? palette.onPrimary : Theme.dim)
-                            .frame(maxWidth: .infinity).frame(minHeight: 44)
-                            .background(Capsule().fill(canRebuild ? palette.primary : Theme.raised))
-                    }
-                    .buttonStyle(.plain).disabled(!canRebuild)
-                    .accessibilityIdentifier("game-engine-rebuild")
-                    if let missing {
-                        Text(verbatim: missing)
-                            .font(Theme.body(12)).foregroundStyle(Theme.warn)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("game-engine-rebuild-source-missing")
+                    if let remote = remoteFallback {
+                        let downloading = sources.downloads[remote.id] != nil
+                        Button {
+                            sources.download(remote)
+                            dismiss()
+                        } label: {
+                            Label(downloading ? String(localized: "Téléchargement en cours…") : String(localized: "Télécharger depuis la NAS"),
+                                  systemImage: "icloud.and.arrow.down")
+                                .font(Theme.body(14, .semibold))
+                                .foregroundStyle(downloading ? Theme.dim : palette.onPrimary)
+                                .frame(maxWidth: .infinity).frame(minHeight: 44)
+                                .background(Capsule().fill(downloading ? Theme.raised : palette.primary))
+                        }
+                        .buttonStyle(.plain).disabled(downloading)
+                        .accessibilityIdentifier("game-engine-redownload-nas")
+                    } else {
+                        Button {
+                            dismiss()
+                            if must { shelf.build(item, library: library, chain: chain, queue: queue) }
+                            else { shelf.enqueue(item, library: library, chain: chain, queue: queue) }
+                        } label: {
+                            Label(chain.running ? String(localized: "Reconstruire (mettre en file)") : String(localized: "Reconstruire"),
+                                  systemImage: "arrow.clockwise")
+                                .font(Theme.body(14, .semibold))
+                                .foregroundStyle(canRebuild ? palette.onPrimary : Theme.dim)
+                                .frame(maxWidth: .infinity).frame(minHeight: 44)
+                                .background(Capsule().fill(canRebuild ? palette.primary : Theme.raised))
+                        }
+                        .buttonStyle(.plain).disabled(!canRebuild)
+                        .accessibilityIdentifier("game-engine-rebuild")
+                        if let missing {
+                            Text(verbatim: missing)
+                                .font(Theme.body(12)).foregroundStyle(Theme.warn)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("game-engine-rebuild-source-missing")
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

@@ -2367,3 +2367,6 @@
 "la copie a été écrite mais ne se relit pas" = "la copia se escribió pero no se puede volver a leer";
 "« %@ » n'a pas pu être retiré : %@" = "No se pudo quitar «%@»: %@";
 "« %@ » n'est pas entièrement supprimé. Impossible de supprimer : %@." = "«%@» no se ha eliminado por completo. No se pudo eliminar: %@.";
+"Le fichier local a disparu mais une copie est sur la NAS : retélécharge-la pour reconstruire le jeu." = "Falta el archivo local, pero hay una copia en el NAS: vuelve a descargarlo para reconstruir el juego.";
+"Téléchargement en cours…" = "Descargando…";
+"Télécharger depuis la NAS" = "Descargar desde el NAS";

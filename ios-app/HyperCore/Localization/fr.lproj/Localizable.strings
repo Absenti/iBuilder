@@ -3282,6 +3282,9 @@
 /* Library/EngineRebuildBannerLogic.swift */
 "Le fichier du jeu (.xci, .nsp…) n'est plus dans l'app ni sur la NAS : impossible de le reconstruire. Réimporte-le pour pouvoir le reconstruire ; tes sauvegardes ne sont pas touchées." = "Le fichier du jeu (.xci, .nsp…) n'est plus dans l'app ni sur la NAS : impossible de le reconstruire. Réimporte-le pour pouvoir le reconstruire ; tes sauvegardes ne sont pas touchées.";
 
+/* Library/GameSheet.swift */
+"Le fichier local a disparu mais une copie est sur la NAS : retélécharge-la pour reconstruire le jeu." = "Le fichier local a disparu mais une copie est sur la NAS : retélécharge-la pour reconstruire le jeu.";
+
 /* Settings/EngineHostCard.swift */
 "Le fichier n'a pas pu être lu : %@" = "Le fichier n'a pas pu être lu : %@";
 
@@ -5643,6 +5646,9 @@
 /* Library/LibraryView.swift */
 "Téléchargement %lld %%" = "Téléchargement %lld %%";
 
+/* Library/GameSheet.swift */
+"Téléchargement en cours…" = "Téléchargement en cours…";
+
 /* Engine/Sources.swift */
 "Téléchargement impossible : %@" = "Téléchargement impossible : %@";
 
@@ -5660,6 +5666,9 @@
 
 /* Build/BuildView.swift */
 "Télécharger %@" = "Télécharger %@";
+
+/* Library/GameSheet.swift */
+"Télécharger depuis la NAS" = "Télécharger depuis la NAS";
 
 /* Library/ConsoleLandscapeLibraryView.swift */
 "Télémétrie" = "Télémétrie";

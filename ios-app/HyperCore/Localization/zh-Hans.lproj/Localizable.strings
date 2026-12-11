@@ -2367,3 +2367,6 @@
 "la copie a été écrite mais ne se relit pas" = "副本已写入，但无法读回";
 "« %@ » n'a pas pu être retiré : %@" = "无法移除“%@”：%@";
 "« %@ » n'est pas entièrement supprimé. Impossible de supprimer : %@." = "“%@”未完全删除。无法删除：%@。";
+"Le fichier local a disparu mais une copie est sur la NAS : retélécharge-la pour reconstruire le jeu." = "本地文件已缺失，但 NAS 上有副本：重新下载以重建游戏。";
+"Téléchargement en cours…" = "正在下载…";
+"Télécharger depuis la NAS" = "从 NAS 下载";

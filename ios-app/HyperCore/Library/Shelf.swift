@@ -347,6 +347,22 @@ final class Shelf: ObservableObject {
             if let e = baseExternals.first(where: { Self.tid(of: $0)?.caseInsensitiveCompare(g.id) == .orderedSame }) { return e }
             return baseExternals.first { Self.clean($0.name).caseInsensitiveCompare(g.name) == .orderedSame || $0.name.caseInsensitiveCompare(g.name) == .orderedSame }
         }
+        /// a built game whose local file was removed, when a base copy still sits on a NAS source:
+        /// attached to the built item so the game sheet can offer « Télécharger depuis la NAS » instead of only a greyed « Reconstruire »
+        let baseRemotes = sources.files.filter { r in
+            let rTid = (r.titleId ?? FolderScan.titleId(in: r.name))?.uppercased()
+            if case .base = ContentKind.of(titleId: rTid) { return true }
+            return false
+        }
+        func remoteFor(_ g: GameEntry) -> RemoteFile? {
+            if let r = baseRemotes.first(where: { ($0.titleId ?? FolderScan.titleId(in: $0.name))?.caseInsensitiveCompare(g.id) == .orderedSame }) {
+                return r
+            }
+            return baseRemotes.first {
+                Self.clean($0.display).caseInsensitiveCompare(g.name) == .orderedSame
+                    || Self.clean($0.name).caseInsensitiveCompare(g.name) == .orderedSame
+            }
+        }
 
         // built games
         let fw = FrameworkCheck.current()
@@ -402,6 +418,14 @@ final class Shelf: ObservableObject {
                 if chain.currentContainer == extFile {
                     if chain.buildRunning { item.state = .building; item.progress = chain.stageFraction }
                     else if chain.pausedContainer == extFile { item.state = .paused }
+                }
+            }
+            if entry == nil, item.external == nil, let rem = remoteFor(g) {
+                item.remote = rem
+                if item.kind.isEmpty { item.kind = (rem.name as NSString).pathExtension.uppercased() }
+                if item.size == 0 { item.size = rem.size }
+                if let st = sources.downloads[rem.id] {
+                    item.downloadState = st
                 }
             }
             if (entry != nil || item.external != nil), let upd = Self.newestUpdate(updates[g.id.uppercased()] ?? []), g.built, builtWithoutUpdate(g, newest: upd) { item.updateAvailable = true }
