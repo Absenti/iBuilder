@@ -477,16 +477,28 @@ pub fn set_alias_size(ctx: &Ctx) -> Option<i128> {
     if ctx.env.truthy("DM_AS_AT") || ctx.env.truthy("DM_ALIAS_SIZE") {
         return None;
     }
-    if let Some(tid) = ctx.title_id()
-        && keeps_profile_alias(&tid)
-    {
-        ctx.log("alias region: the profile's, not a larger one: this game needs its address space for GPU buffers (sparse textures), not for its alias region");
-        return None;
-    }
-    let largest = ctx.mem.address_space()?.largest as i128;
     let profile = PathBuf::from(ctx.cfg.get_or("profile", ""));
     let reserve = profile_hex(&profile, "mem_reserve");
     let alias = profile_hex(&profile, "mem_alias");
+    if let Some(tid) = ctx.title_id() {
+        if keeps_profile_alias(&ctx.docs, &tid) {
+            ctx.log("alias region: the profile's, not a larger one: this game needs its address space for GPU buffers (sparse textures), not for its alias region");
+            return None;
+        }
+        let run = last_guest_run(&ctx.docs.guest_log(), &tid);
+        if alias > 0 && ran_out_of_addresses(&run, alias) {
+            let mark = ctx.docs.game_dir(&tid).join(ALIAS_KEEP_FILE);
+            let note = "the last boot ran out of addresses with an alias region larger than the profile's: the next boots keep the profile's (delete this file to try the larger one again)\n";
+            let saved = fs::create_dir_all(ctx.docs.game_dir(&tid))
+                .and_then(|_| write_atomic(&mark, note.as_bytes()));
+            ctx.log(&format!(
+                "alias region: the profile's, not a larger one: the last boot crashed out of addresses with a larger one (GPU buffers had no room){}",
+                if saved.is_ok() { "; remembered for the next boots" } else { "; [RED] could not be remembered, the next boot decides again" }
+            ));
+            return None;
+        }
+    }
+    let largest = ctx.mem.address_space()?.largest as i128;
     if reserve == 0 || alias == 0 || alias >= reserve {
         return None;
     }
@@ -505,16 +517,60 @@ pub fn set_alias_size(ctx: &Ctx) -> Option<i128> {
     Some(want)
 }
 
-/// Titles whose alias region `set_alias_size` leaves at the profile's size. Mario Kart World (0400C3F00006E000) uses ~2.5 GB of its alias region but makes
-/// placement-sparse textures of several GB each: with a 43 GB alias region the process ran out of addresses after ~30 s (`FATAL sparse upload staging`, an 8 MB
-/// Metal buffer refused with 1.6 MB left in one piece).
+/// Titles whose alias region `set_alias_size` leaves at the profile's size from their first boot. Mario Kart World (0400C3F00006E000) uses ~2.5 GB of its alias region
+/// but makes placement-sparse textures of several GB each: with a 43 GB alias region the process ran out of addresses after ~30 s (`FATAL sparse upload staging`, an
+/// 8 MB Metal buffer refused with 1.6 MB left in one piece); with the profile's 4 GB it played for minutes. Any other game that does the same is found by its own crash
+/// ([`ran_out_of_addresses`]) and remembered in `Documents/games/<id>/alias-keep`.
 pub const KEEP_PROFILE_ALIAS: &[&str] = &["0400C3F00006E000"];
 
-/// `title` is one of [`KEEP_PROFILE_ALIAS`].
-pub fn keeps_profile_alias(title: &str) -> bool {
-    KEEP_PROFILE_ALIAS
-        .iter()
-        .any(|t| t.eq_ignore_ascii_case(title.trim()))
+/// The per-game file that keeps a game at the profile's alias region (`Documents/games/<id>/alias-keep`).
+pub const ALIAS_KEEP_FILE: &str = "alias-keep";
+
+/// Game `title` keeps the profile's alias region: it is in [`KEEP_PROFILE_ALIAS`], or an earlier boot left its `alias-keep` file.
+pub fn keeps_profile_alias(docs: &crate::layout::Docs, title: &str) -> bool {
+    let t = title.trim();
+    KEEP_PROFILE_ALIAS.iter().any(|k| k.eq_ignore_ascii_case(t))
+        || (!t.is_empty() && is_file(&docs.game_dir(t).join(ALIAS_KEEP_FILE)))
+}
+
+/// Below this, the largest free piece of the address space a crash report gives is "out of addresses" (a Metal buffer of 8 MB and more has no room).
+pub const ADDRESSES_GONE: f64 = 256.0 * 1024.0 * 1024.0;
+
+/// The last boot's guest log `run` (`last_guest_run`) ended out of addresses with an alias region larger than the profile's `profile_alias` bytes: its `guest AS`
+/// line gives a larger alias region, it crashed (`CRASH sig=`), and the crash report's `address space:` line has less than [`ADDRESSES_GONE`] free in one piece.
+pub fn ran_out_of_addresses(run: &str, profile_alias: i128) -> bool {
+    let mut alias = 0i128;
+    let mut crashed = false;
+    let mut gone = false;
+    for line in run.lines() {
+        if let Some(i) = line.find("[dm] guest AS ") {
+            let rest = &line[i..];
+            if let Some(j) = rest.find(" alias 0x")
+                && let Some(size) = rest[j + " alias 0x".len()..].split_whitespace().nth(1)
+                && let Some(hex) = size.strip_prefix("+0x")
+                && let Ok(v) = i128::from_str_radix(hex, 16)
+            {
+                alias = v;
+            }
+        } else if line.contains("[dm] CRASH sig=") {
+            crashed = true;
+        } else if crashed && let Some(i) = line.find("largest free ") {
+            let mut w = line[i + "largest free ".len()..].split_whitespace();
+            let (Some(n), Some(unit)) = (w.next(), w.next()) else {
+                continue;
+            };
+            let Ok(n) = n.parse::<f64>() else { continue };
+            let mult = match unit.trim_end_matches(',') {
+                "B" => 1.0,
+                "KB" => 1024.0,
+                "MB" => 1024.0 * 1024.0,
+                "GB" => GIB as f64,
+                _ => continue,
+            };
+            gone |= n * mult < ADDRESSES_GONE;
+        }
+    }
+    alias > profile_alias && crashed && gone
 }
 
 /// `set_alias_size`'s arithmetic, pure: the alias region a launch gets from a `largest`-byte hole for a profile of `reserve` / `alias` bytes (up to `ALIAS_TARGET`, keeping

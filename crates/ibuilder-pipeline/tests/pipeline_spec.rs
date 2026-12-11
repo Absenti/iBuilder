@@ -1627,6 +1627,66 @@ fn mario_kart_world_keeps_the_profiles_alias_region() {
     );
 }
 
+#[test]
+fn a_game_that_ran_out_of_addresses_keeps_the_profiles_alias_region() {
+    // any game whose last boot crashed out of addresses with the larger region gets the profile's from then on (the alias-keep file), and only then
+    const T: &str = "0100AAAA00001000";
+    let mut fx = Fx::new();
+    fx.profile(&format!(
+        "title_id\t{T}\nmem_reserve\t0x140000000\nmem_alias\t0x100000000\n"
+    ));
+    fx.mem.set_address_space(space(64 * G, 64 * G, false));
+    let boot = |alias: &str, crash: bool, largest: &str| {
+        let mut s = format!(
+            "[dm] build: commit not recorded, shader chain x, profile {T}\n[dm] guest AS 0x7082b38000 +0xce0000000  heap 0x7092b38000 +0x200000000 alias 0x72a2b38000 +{alias} (43.00 GB) stack 0x7292b38000 +0x10000000 (0.25 GB)\n"
+        );
+        if crash {
+            s += "[dm] [nvn-mtl] FATAL sparse upload staging\n[dm] CRASH sig=6 addr=__pthread_kill+0x8\n";
+        }
+        s += &format!(
+            "[dm] address space: 507.95 GB in 11005 regions between 0x102ddc000 and 0x8000000000 (507.96 GB); largest free {largest} at 0x7ff4260000, then 464.0 KB and 352.0 KB; threads 131\n"
+        );
+        s
+    };
+    let keep = fx.p(&format!("games/{T}/alias-keep"));
+    // a boot that crashed for another reason, with addresses left: the larger region again
+    write(
+        fx.p("gameapp.guest.log"),
+        boot("0xac0000000", true, "36.75 GB"),
+    );
+    assert!(set_alias_size(&fx.ctx).is_some() && !is_file(&keep));
+    fx.env.remove("DM_ALIAS_SIZE");
+    // out of addresses with the profile's own region, or no crash: nothing to learn
+    write(
+        fx.p("gameapp.guest.log"),
+        boot("0x100000000", true, "1.62 MB"),
+    );
+    assert!(set_alias_size(&fx.ctx).is_some() && !is_file(&keep));
+    fx.env.remove("DM_ALIAS_SIZE");
+    write(
+        fx.p("gameapp.guest.log"),
+        boot("0xac0000000", false, "1.62 MB"),
+    );
+    assert!(set_alias_size(&fx.ctx).is_some() && !is_file(&keep));
+    fx.env.remove("DM_ALIAS_SIZE");
+    // Mario Kart World's crash: the profile's region, remembered
+    write(
+        fx.p("gameapp.guest.log"),
+        boot("0xac0000000", true, "1.62 MB"),
+    );
+    assert!(set_alias_size(&fx.ctx).is_none() && !fx.env.truthy("DM_ALIAS_SIZE"));
+    assert!(is_file(&keep), "{:?}", fx.log.lines());
+    // the next boot ran well with the profile's region: it stays
+    write(
+        fx.p("gameapp.guest.log"),
+        boot("0x100000000", false, "36.75 GB"),
+    );
+    assert!(set_alias_size(&fx.ctx).is_none() && !fx.env.truthy("DM_ALIAS_SIZE"));
+    // deleting the file tries the larger region again
+    fs::remove_file(&keep).unwrap();
+    assert!(set_alias_size(&fx.ctx).is_some());
+}
+
 // ---- a library split by another version of the split is built again; the DLC set ------------------------------------------------------------------------------------------------------
 
 #[test]
