@@ -2946,6 +2946,9 @@
 /* System/Storage.swift */
 "Impossible de vider la sauvegarde : rien n'a été changé." = "Impossible de vider la sauvegarde : rien n'a été changé.";
 
+/* Library/EngineRebuildBannerLogic.swift */
+"Impossible ici : les shaders de ce jeu viennent d'une ancienne chaîne, que le moteur actif refuse. Seule une reconstruction complète (avec le fichier du jeu) le met à jour." = "Impossible ici : les shaders de ce jeu viennent d'une ancienne chaîne, que le moteur actif refuse. Seule une reconstruction complète (avec le fichier du jeu) le met à jour.";
+
 /* Build/PreFlightCard.swift */
 "Incompatible" = "Incompatible";
 
@@ -3233,6 +3236,9 @@
 
 /* Settings/SettingsView.swift */
 "Le fichier .p12 n'a pas pu être lu." = "Le fichier .p12 n'a pas pu être lu.";
+
+/* Library/EngineRebuildBannerLogic.swift */
+"Le fichier du jeu (.xci, .nsp…) n'est plus dans l'app ni sur la NAS : impossible de le reconstruire. Réimporte-le pour pouvoir le reconstruire ; tes sauvegardes ne sont pas touchées." = "Le fichier du jeu (.xci, .nsp…) n'est plus dans l'app ni sur la NAS : impossible de le reconstruire. Réimporte-le pour pouvoir le reconstruire ; tes sauvegardes ne sont pas touchées.";
 
 /* Settings/EngineHostCard.swift */
 "Le fichier n'a pas pu être lu." = "Le fichier n'a pas pu être lu.";

@@ -772,10 +772,15 @@ final class ChainRunner: ObservableObject {
                     return
                 }
                 let rc = configPath.withCString { ibuilder_reassemble_host(handle, $0) }
+                // read at once, on this thread (the core keeps it per thread)
+                var lastError = [CChar](repeating: 0, count: 1024)
+                if rc != 0 { _ = ibuilder_last_error(&lastError, 1024) }
                 var status = [CChar](repeating: 0, count: 1024)
                 _ = ibuilder_chain_status(handle, &status, 1024)
                 ibuilder_destroy(handle)
-                let msg = String(cString: status)
+                var msg = String(cString: status)
+                // a refusal of the core (no extract/flat, a failed assembly) is in its last error, not in the run status: said, not « code 5 »
+                if rc != 0, msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { msg = String(cString: lastError) }
                 // kept as the game's slot before the run is over (nothing else may start meanwhile)
                 if rc == 0 { BuildSlots.captureActive() }
                 await MainActor.run {

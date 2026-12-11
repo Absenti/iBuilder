@@ -2336,3 +2336,6 @@
 "Touche un bouton pour le choisir, glisse-le pour le déplacer, pince-le pour changer sa taille." = "轻点按键以选中，拖动以移动，双指捏合以调整大小。";
 "Tourne le téléphone pour modifier en plein écran, comme en jeu." = "横置手机即可像游戏中一样全屏编辑。";
 "Utiliser cette disposition pour tous les jeux ?" = "将此布局用于所有游戏？";
+
+"Impossible ici : les shaders de ce jeu viennent d'une ancienne chaîne, que le moteur actif refuse. Seule une reconstruction complète (avec le fichier du jeu) le met à jour." = "此处无法操作：该游戏的 shader 来自旧的 shader 链，当前引擎不接受。只有完整重新 build（需要游戏文件）才能更新它。";
+"Le fichier du jeu (.xci, .nsp…) n'est plus dans l'app ni sur la NAS : impossible de le reconstruire. Réimporte-le pour pouvoir le reconstruire ; tes sauvegardes ne sont pas touchées." = "游戏文件（.xci、.nsp…）已不在 app 中，也不在 NAS 上：无法重新 build。请重新导入后再重新 build；你的存档不受影响。";

@@ -2512,6 +2512,12 @@ func testEngineRebuildBanner() {
     check(L.banner(staleReason: stale, previousEngineNote: prev, busy: false, isPlayer: true) == nil, "an exported player cannot rebuild")
     // VoiceOver reads title and detail as one element
     if let must { checkEqual(L.accessibilityText(must), must.title + ". " + must.detail, "one spoken element") }
+    // the game's file is gone: the page says so (a greyed button alone said nothing), and says nothing while it is there
+    check(L.sourceMissing(hasSource: true) == nil, "a file to build from: no line")
+    check(L.sourceMissing(hasSource: false)?.contains(".xci") == true, "no file: the line names the game's file")
+    // « Réassembler le moteur » refused for another shader chain: the reason replaces the button
+    check(L.reassembleRefused(otherChain: false) == nil, "same chain: the re-assembly is offered")
+    check(L.reassembleRefused(otherChain: true)?.contains("reconstruction") == true, "other chain: only a rebuild, said")
 }
 
 func testMemoryFit() {
@@ -3958,7 +3964,7 @@ private func testBuiltGameOpenedInPlaceKeepsItsContainer() {
     let start = hyperCoreSourceSlice("Library/Shelf.swift", from: "private func startNow(_ item: ShelfItem", to: "func enqueue(_ item: ShelfItem")
     check(start.contains("let upd = Self.updateFile(forTitleId: tid, library: library)") && start.contains("chain.start(game: item.game, container: nil, update: upd, external: ext"),
           "startNow passes an imported update when building an external game")
-    if let bail = start.range(of: "return   // nothing to build from"), let heat = start.range(of: "queue.startHeat()") {
+    if let bail = start.range(of: "notice = EngineRebuildBannerLogic.sourceMissing(hasSource: false)"), let heat = start.range(of: "queue.startHeat()") {
         check(bail.lowerBound < heat.lowerBound, "no heat watch is started for a run that never started")
     } else {
         check(false, "startNow returns before startHeat when nothing starts")

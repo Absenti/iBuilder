@@ -73,6 +73,8 @@ struct GameSheet: View {
         return (tid.isEmpty ? nil : library.games.first { $0.id.caseInsensitiveCompare(tid) == .orderedSame }) ?? item.game
     }
     private var isBuilt: Bool { item.state == .built || (game?.built ?? false) }
+    /// the game's file is there to build from: imported, or on a NAS source
+    private var hasSource: Bool { item.importEntry != nil || item.external != nil }
     private var resolvedItem: ShelfItem {
         var copy = item
         if let game {
@@ -706,11 +708,17 @@ struct GameSheet: View {
                 }
             }
             Hairline()
+            let missing = EngineRebuildBannerLogic.sourceMissing(hasSource: hasSource)
             Button { dismiss(); shelf.enqueue(item, library: library, chain: chain, queue: queue) } label: {
-                ListRow(title: "Reconstruire (mettre en file)", symbol: "arrow.clockwise")
-            }.buttonStyle(.plain).disabled(item.importEntry == nil && item.external == nil)
+                ListRow(title: Text("Reconstruire (mettre en file)"), symbol: "arrow.clockwise", caption: missing.map { Text(verbatim: $0) })
+            }.buttonStyle(.plain).disabled(!hasSource)
             // a game of a previous engine whose library is of another shader chain: this host would refuse its library, only a rebuild moves it
-            if isBuilt, !id.isEmpty, !resolvedItem.previousEngineOtherChain {
+            if isBuilt, !id.isEmpty, let refused = EngineRebuildBannerLogic.reassembleRefused(otherChain: resolvedItem.previousEngineOtherChain) {
+                Hairline()
+                ListRow(title: Text("Réassembler le moteur"), symbol: "bolt.shield", chevron: false, caption: Text(verbatim: refused))
+                    .opacity(0.6)
+                    .accessibilityIdentifier("game-reassemble-refused")
+            } else if isBuilt, !id.isEmpty {
                 Hairline()
                 Button { reassembling = true; chain.reassembleHost(for: id) } label: {
                     ListRow(title: "Réassembler le moteur", value: chain.running && reassembling ? "en cours…" : nil, symbol: "bolt.shield", chevron: false,
@@ -726,7 +734,17 @@ struct GameSheet: View {
         let local = item.importEntry != nil || item.game != nil || item.external != nil
         // the memory advisory, before Play, only when the game will not fit this device; it never disables the button
         let memoryWarning = resolvedItem.state == .built ? memoryFit.flatMap { MemoryFitLogic.playWarning($0, device: DeviceCompat.deviceWord) } : nil
+        // « Build » with no file to build from: said here, the button stays greyed (it used to close the page and do nothing)
+        let sourceMissing = resolvedItem.state == .notBuilt ? EngineRebuildBannerLogic.sourceMissing(hasSource: hasSource) : nil
         return VStack(spacing: 8) {
+        if let sourceMissing {
+            Label(sourceMissing, systemImage: "doc.badge.ellipsis")
+                .font(Theme.body(12))
+                .foregroundStyle(Theme.warn)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("game-source-missing")
+        }
         if let memoryWarning {
             Label(memoryWarning, systemImage: "memorychip")
                 .font(Theme.body(12))
@@ -748,7 +766,7 @@ struct GameSheet: View {
                 }
                 .buttonStyle(.plain).disabled(!canPlay)
             case .notBuilt:
-                let ok = (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
+                let ok = hasSource && (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
                 Button { dismiss(); shelf.build(item, library: library, chain: chain, queue: queue) } label: {
                     Label(chain.running ? "Mettre en file" : "Build", systemImage: chain.running ? "list.number" : "hammer.fill")
                         .font(Theme.display(16, .bold))
@@ -868,8 +886,8 @@ struct GameSheet: View {
             if let banner {
                 let must = banner.kind == .mustRebuild
                 let tint = must ? Theme.warn : Theme.accent
-                let canRebuild = (item.importEntry != nil || item.external != nil)
-                    && (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
+                let canRebuild = hasSource && (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
+                let missing = EngineRebuildBannerLogic.sourceMissing(hasSource: hasSource)
                 VStack(alignment: .leading, spacing: 8) {
                     VStack(alignment: .leading, spacing: 4) {
                         Label(banner.title, systemImage: must ? "exclamationmark.arrow.triangle.2.circlepath" : "arrow.triangle.2.circlepath")
@@ -901,6 +919,12 @@ struct GameSheet: View {
                     }
                     .buttonStyle(.plain).disabled(!canRebuild)
                     .accessibilityIdentifier("game-engine-rebuild")
+                    if let missing {
+                        Text(verbatim: missing)
+                            .font(Theme.body(12)).foregroundStyle(Theme.warn)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("game-engine-rebuild-source-missing")
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(14)

@@ -41,6 +41,18 @@ enum EngineRebuildBannerLogic {
         return nil
     }
 
+    /// Why « Build » / « Reconstruire » cannot start: the game's file (.xci, .nsp…) is neither imported nor on a NAS source any more.  nil when it is there.
+    /// WHY.  Without it the buttons were only greyed (or, for « Build », did nothing at all) and nothing on screen said why.
+    static func sourceMissing(hasSource: Bool) -> String? {
+        hasSource ? nil : String(localized: "Le fichier du jeu (.xci, .nsp…) n'est plus dans l'app ni sur la NAS : impossible de le reconstruire. Réimporte-le pour pouvoir le reconstruire ; tes sauvegardes ne sont pas touchées.")
+    }
+
+    /// Why « Réassembler le moteur » is not offered: the game's shaders are of another shader chain than this app's, which the engine refuses;
+    /// re-assembling keeps the shaders, so only a full rebuild (which needs the game's file) moves this game.
+    static func reassembleRefused(otherChain: Bool) -> String? {
+        otherChain ? String(localized: "Impossible ici : les shaders de ce jeu viennent d'une ancienne chaîne, que le moteur actif refuse. Seule une reconstruction complète (avec le fichier du jeu) le met à jour.") : nil
+    }
+
     /// The title read by VoiceOver, with the detail: one element, then the button.
     static func accessibilityText(_ b: Banner) -> String { b.title + ". " + b.detail }
 

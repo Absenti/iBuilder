@@ -2336,3 +2336,6 @@
 "Touche un bouton pour le choisir, glisse-le pour le déplacer, pince-le pour changer sa taille." = "Tap a button to pick it, drag it to move it, pinch it to change its size.";
 "Tourne le téléphone pour modifier en plein écran, comme en jeu." = "Turn the phone to edit full screen, as in the game.";
 "Utiliser cette disposition pour tous les jeux ?" = "Use this layout for every game?";
+
+"Impossible ici : les shaders de ce jeu viennent d'une ancienne chaîne, que le moteur actif refuse. Seule une reconstruction complète (avec le fichier du jeu) le met à jour." = "Not possible here: this game's shaders come from an older shader chain that the active engine refuses. Only a full rebuild (with the game's file) updates it.";
+"Le fichier du jeu (.xci, .nsp…) n'est plus dans l'app ni sur la NAS : impossible de le reconstruire. Réimporte-le pour pouvoir le reconstruire ; tes sauvegardes ne sont pas touchées." = "The game's file (.xci, .nsp…) is no longer in the app or on the NAS: it can't be rebuilt. Import it again to rebuild it; your saves are not touched.";

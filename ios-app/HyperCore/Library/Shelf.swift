@@ -545,14 +545,19 @@ final class Shelf: ObservableObject {
             let extDLCs = Self.externalDLCs(for: tid, library: library)
             chain.start(game: item.game, container: nil, update: upd, external: ext, titleId: tid, externalUpdate: extUpd, externalDLCs: extDLCs)
         } else {
-            return   // nothing to build from: no heat watch left running for a run that never started
+            // nothing to build from: no heat watch left running for a run that never started, and the person is told why
+            notice = EngineRebuildBannerLogic.sourceMissing(hasSource: false)
+            return
         }
         queue.startHeat()
     }
 
     func enqueue(_ item: ShelfItem, library: LibraryStore, chain: ChainRunner, queue: BuildQueue) {
         if let why = DeviceCompat.blockReason { notice = why; return }
-        guard let file = item.fileName ?? item.external.map({ $0.name + "." + $0.kind.lowercased() }) else { return }
+        guard let file = item.fileName ?? item.external.map({ $0.name + "." + $0.kind.lowercased() }) else {
+            notice = EngineRebuildBannerLogic.sourceMissing(hasSource: false)
+            return
+        }
         var line = queue.add(name: file, display: item.name, rebuild: item.state == .built,
                              buildingNow: chain.buildRunning && chain.currentContainer == file)
         // a rebuild of a game whose engine is this version's is the player's call: say that nothing forces it
