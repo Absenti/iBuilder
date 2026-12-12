@@ -216,7 +216,6 @@ struct Member {
 }
 
 const MAX_PACK_MEMBERS: usize = 250_000;
-const MAX_PACK_BYTES: u64 = 16u64 << 30;
 
 fn safe_rel_path(rel: &str) -> Option<PathBuf> {
     if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
@@ -325,7 +324,11 @@ fn pack_tar_id(name: &str, path: &Path) -> Result<String, String> {
 fn unpack_pack_tar(path: &Path, tid: &str, tmp: &Path, skeleton: bool) -> io::Result<()> {
     rmtree(tmp);
     fs::create_dir_all(tmp)?;
-    let mut ar = tar::Archive::new(fs::File::open(path)?);
+    let file = fs::File::open(path)?;
+    // a pack is a plain (uncompressed) tar: its members can never hold more bytes than the tar itself, so the tar's own size bounds the unpacking (a fixed 16 GiB cap refused
+    // real packs of ~32 GB, issue #36) and still refuses headers that claim more than the file holds (the skeleton counts sizes from headers without reading them)
+    let max_bytes = file.metadata()?.len();
+    let mut ar = tar::Archive::new(file);
     let mut extracted_members = 0usize;
     let mut extracted_bytes = 0u64;
     for e in ar.entries()? {
@@ -386,7 +389,7 @@ fn unpack_pack_tar(path: &Path, tid: &str, tmp: &Path, skeleton: bool) -> io::Re
         if let Some(p) = target.parent() {
             fs::create_dir_all(p)?;
         }
-        let remaining = MAX_PACK_BYTES.saturating_sub(extracted_bytes);
+        let remaining = max_bytes.saturating_sub(extracted_bytes);
         let mut out = fs::File::create(&target)?;
         let n = if skeleton && rel_str.starts_with("b-") {
             e.header().size()?
@@ -396,7 +399,7 @@ fn unpack_pack_tar(path: &Path, tid: &str, tmp: &Path, skeleton: bool) -> io::Re
         if n > remaining {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "shader pack exceeded maximum extracted size",
+                format!("shader pack exceeded its own size ({max_bytes} bytes) when unpacked"),
             ));
         }
         extracted_bytes += n;
@@ -2019,6 +2022,47 @@ mod stale_cache_tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn pack_with(path: &Path, members: &[(&str, u64, &[u8])]) {
+        let mut b = tar::Builder::new(fs::File::create(path).unwrap());
+        for (name, size, data) in members {
+            let mut h = tar::Header::new_gnu();
+            h.set_path(name).unwrap();
+            h.set_size(*size);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_cksum();
+            b.append(&h, *data).unwrap();
+        }
+        b.finish().unwrap();
+    }
+
+    #[test]
+    fn unpack_pack_tar_is_bounded_by_the_tar_size_not_a_fixed_cap() {
+        let root =
+            ScratchDir(std::env::temp_dir().join(format!("hc-pack-size-{}", std::process::id())));
+        let _ = fs::remove_dir_all(root.path());
+        fs::create_dir_all(root.path()).unwrap();
+        let tid = "0100AAAAAAAAAAAA";
+        let ok = root.path().join("ok.tar");
+        pack_with(
+            &ok,
+            &[
+                ("0100AAAAAAAAAAAA/pack.txt", 3, b"abc"),
+                ("0100AAAAAAAAAAAA/b-0/lib.bin", 5, b"12345"),
+            ],
+        );
+        let out = root.path().join("out");
+        unpack_pack_tar(&ok, tid, &out, false).unwrap();
+        assert_eq!(fs::read(out.join("b-0/lib.bin")).unwrap(), b"12345");
+        unpack_pack_tar(&ok, tid, &out, true).unwrap();
+
+        // a header that claims more than the whole tar holds (a skeleton counts it without reading it) is refused
+        let lie = root.path().join("lie.tar");
+        pack_with(&lie, &[("0100AAAAAAAAAAAA/b-0/lib.bin", 1 << 40, b"")]);
+        let err = unpack_pack_tar(&lie, tid, &out, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
