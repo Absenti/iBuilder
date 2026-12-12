@@ -51,8 +51,28 @@ pub fn use_config_paths(ctx: &mut Ctx) {
 /// (`[RED] pipeline prewarm: seed list does not exist`, Ocarina of Time, device log 2026-11-30): no pipeline prewarm beyond this device's own list.
 ///
 /// `Path::starts_with` compares components and does not resolve `..`, so `Documents/shaders/../Elsewhere` would count as the app's own: a path with a `..` component is never accepted.
+/// On Apple platforms, `/var` is a symlink to `/private/var` (and `/tmp` to `/private/tmp`).
+/// Swift (`FileManager`) and Obj-C (`NSHomeDirectory` / `realpath`) can disagree on the `/private` prefix for the same app container.
+fn normalize_apple_private(p: &Path) -> PathBuf {
+    #[cfg(target_vendor = "apple")]
+    {
+        if let Ok(rest) = p.strip_prefix("/private") {
+            let first = rest
+                .components()
+                .next()
+                .and_then(|c| c.as_os_str().to_str());
+            if matches!(first, Some("var" | "tmp")) {
+                return Path::new("/").join(rest);
+            }
+        }
+    }
+    p.to_path_buf()
+}
+
 pub fn packs_are_the_apps(ctx: &Ctx) -> bool {
-    ctx.shader_packs.starts_with(ctx.docs.shaders())
+    let packs = normalize_apple_private(&ctx.shader_packs);
+    let shaders = normalize_apple_private(&ctx.docs.shaders());
+    packs.starts_with(&shaders)
         && !ctx
             .shader_packs
             .components()
@@ -542,10 +562,18 @@ fn top_up_in(ctx: &Ctx, tid: &str, pfs: &mut PackFs<'_>) -> Vec<String> {
     let mut build_inputs: Vec<&str> = Vec::new();
     let sources = crate::tsv::game_table_sources(&ctx.docs.profile_derived(), &ctx.bundle, tid);
     for name in PACK_INPUT_TABLES {
-        if matches!(name, crate::seedlist::SEED_GZ | crate::seedlist::SEED_TSV) && pfs.has_seed() {
-            continue; // keep existing .tsv (for refresh_pack_tables census+merge) or .gz (never pull obsolete .tsv beside it)
+        let is_seed = matches!(name, crate::seedlist::SEED_GZ | crate::seedlist::SEED_TSV);
+        let replacing_empty_seed = is_seed && pfs.has_seed() && pfs.seed_lines() == Some(0);
+        if is_seed && pfs.has_seed() && !replacing_empty_seed {
+            continue; // keep existing non-empty .tsv (for refresh_pack_tables census+merge) or .gz (never pull obsolete .tsv beside it)
         }
-        if pfs.lstat(name).is_some() {
+        if replacing_empty_seed
+            && name == crate::seedlist::SEED_TSV
+            && pfs.is_file(crate::seedlist::SEED_GZ)
+        {
+            continue; // seed_in prefers .gz over .tsv, so don't place .tsv under an empty .gz
+        }
+        if !replacing_empty_seed && pfs.lstat(name).is_some() {
             continue; // never overwrite: not a file of ours, an earlier top-up's, or the build's own copy
         }
         let Some(src) = sources.iter().map(|d| d.join(name)).find(|p| {
@@ -555,13 +583,21 @@ fn top_up_in(ctx: &Ctx, tid: &str, pfs: &mut PackFs<'_>) -> Vec<String> {
         }) else {
             continue;
         };
+        if replacing_empty_seed && crate::profile::seed_list_lines(&src).unwrap_or(0) == 0 {
+            continue; // keep the existing empty file if the source has no data rows either
+        }
         let size = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
         if size > TOP_UP_MAX_BYTES {
             pfs.say(ctx, &format!("shader pack: {name} of {tid} not added: {size} bytes is more than a top-up copies ({TOP_UP_MAX_BYTES})"));
             continue;
         }
         // the pack is the host's to read at any moment: the name appears whole or not at all, and a file that showed up meanwhile is not replaced
-        match pfs.put(name, Planned::Copy(src), Put::exclusive()) {
+        let how = if replacing_empty_seed {
+            Put::new_file(false)
+        } else {
+            Put::exclusive()
+        };
+        match pfs.put(name, Planned::Copy(src), how) {
             Ok(()) => {
                 if !pfs.dry
                     && table_changes_the_build(
@@ -1874,6 +1910,115 @@ mod stale_cache_tests {
         assert!(!packs_are_the_apps(&ctx));
         ctx.shader_packs = PathBuf::from("/B/ExportedGame/shaders");
         assert!(!packs_are_the_apps(&ctx), "an exported bundle");
+
+        #[cfg(target_vendor = "apple")]
+        {
+            let mut ctx_apple =
+                Ctx::builder("/private/var/mobile/Containers/Data/Application/UUID/Documents")
+                    .build();
+            ctx_apple.shader_packs = PathBuf::from(
+                "/var/mobile/Containers/Data/Application/UUID/Documents/shaders/classic_v1",
+            );
+            assert!(
+                packs_are_the_apps(&ctx_apple),
+                "/var vs /private/var on iOS must still be recognized as the app's own"
+            );
+            ctx_apple.shader_packs = PathBuf::from(
+                "/var/mobile/Containers/Data/Application/UUID/Documents/shaders/../other",
+            );
+            assert!(!packs_are_the_apps(&ctx_apple), "`..` still rejected");
+        }
+    }
+
+    #[test]
+    fn top_up_pack_replaces_empty_provisional_seed_list_with_official_gz() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let root = std::env::temp_dir().join(format!("hc-empty-seed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        let bundle = root.join("bundle");
+        let tid = "01006CF00CF60000";
+        let pack = docs.join("shaders").join(tid);
+        fs::create_dir_all(&pack).unwrap();
+        fs::write(
+            pack.join("shader_map.tsv"),
+            "package\tidx\tstage\tdm_ctl_sha16\np\t0\tps\t0000000000000001\n",
+        )
+        .unwrap();
+        // Provisional build left an empty (0 data rows) pso_manifest.tsv
+        fs::write(
+            pack.join(crate::seedlist::SEED_TSV),
+            "# empty provisional\n",
+        )
+        .unwrap();
+
+        // Official profile now ships a non-empty pso_manifest.tsv.gz
+        let gdir = bundle.join("dm").join("games").join(tid);
+        fs::create_dir_all(&gdir).unwrap();
+        let seed_txt = "S\t0000000000000001_b\t0\nR\t0001\n";
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(seed_txt.as_bytes()).unwrap();
+        let gz = enc.finish().unwrap();
+        fs::write(gdir.join(crate::seedlist::SEED_GZ), &gz).unwrap();
+
+        let ctx = Ctx::builder(&docs).bundle(&bundle).build();
+        assert_eq!(predicted_seed_lines(&ctx, tid), Some(2));
+
+        let added = top_up_pack(&ctx, tid, &pack);
+        assert_eq!(added, vec![crate::seedlist::SEED_GZ.to_string()]);
+        assert!(is_file(&pack.join(crate::seedlist::SEED_GZ)));
+        assert_eq!(
+            crate::profile::seed_list_lines(&crate::seedlist::seed_in(&pack)).unwrap(),
+            2
+        );
+        // Subsequent call is idempotent (now non-empty)
+        assert!(top_up_pack(&ctx, tid, &pack).is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn top_up_pack_replaces_empty_seed_tsv_with_non_empty_tsv_but_skips_empty_source() {
+        let root = std::env::temp_dir().join(format!("hc-empty-seed-tsv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        let bundle = root.join("bundle");
+        let tid = "01006CF00CF60001";
+        let pack = docs.join("shaders").join(tid);
+        fs::create_dir_all(&pack).unwrap();
+        fs::write(
+            pack.join("shader_map.tsv"),
+            "package\tidx\tstage\tdm_ctl_sha16\np\t0\tps\t0000000000000001\n",
+        )
+        .unwrap();
+        fs::write(pack.join(crate::seedlist::SEED_TSV), "").unwrap();
+
+        let gdir = bundle.join("dm").join("games").join(tid);
+        fs::create_dir_all(&gdir).unwrap();
+        fs::write(gdir.join(crate::seedlist::SEED_TSV), "# still empty\n").unwrap();
+
+        let ctx = Ctx::builder(&docs).bundle(&bundle).build();
+        assert!(
+            top_up_pack(&ctx, tid, &pack).is_empty(),
+            "empty source must not replace empty file"
+        );
+
+        fs::write(
+            gdir.join(crate::seedlist::SEED_TSV),
+            "S\t0000000000000001_b\t0\n",
+        )
+        .unwrap();
+        assert_eq!(predicted_seed_lines(&ctx, tid), Some(1));
+        let added = top_up_pack(&ctx, tid, &pack);
+        assert_eq!(added, vec![crate::seedlist::SEED_TSV.to_string()]);
+        assert_eq!(
+            fs::read_to_string(pack.join(crate::seedlist::SEED_TSV)).unwrap(),
+            "S\t0000000000000001_b\t0\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
