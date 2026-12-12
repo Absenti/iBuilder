@@ -193,16 +193,16 @@ pub fn load(d: &[u8], name: &str) -> Result<Module> {
         LZ4_MAX_RATIO
     };
     let mut bound = 0u64;
-    for i in 0..3 {
+    for (i, &seg_csz) in csz.iter().enumerate() {
         let seg_bound = if flags >> i & 1 != 0 {
-            let base = (csz[i] as u64).saturating_mul(ratio);
+            let base = (seg_csz as u64).saturating_mul(ratio);
             if flags & NSO_ZSTD != 0 {
                 base.saturating_add(ZSTD_SLACK)
             } else {
                 base
             }
         } else {
-            csz[i] as u64
+            seg_csz as u64
         };
         let aligned = if i < 2 {
             seg_bound.div_ceil(PAGE as u64).saturating_mul(PAGE as u64)

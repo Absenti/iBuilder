@@ -47,10 +47,7 @@ impl DieselJob {
 }
 
 fn table(data: &[u8], at: usize, count: usize, stride: usize) -> Result<&[u8], String> {
-    let Some(end) = count
-        .checked_mul(stride)
-        .and_then(|n| at.checked_add(n))
-    else {
+    let Some(end) = count.checked_mul(stride).and_then(|n| at.checked_add(n)) else {
         return Err("Diesel table lies outside the index".into());
     };
     if at == 0 || at > end || end > data.len() {
@@ -75,7 +72,7 @@ pub fn shader_ids(data: &[u8]) -> Result<HashSet<u32>, String> {
     }
     let tbl = table(data, at, count, DB_ENTRY_SIZE)?;
     let mut ids = HashSet::new();
-    for row in tbl.chunks_exact(DB_ENTRY_SIZE) {
+    for row in tbl.as_chunks::<DB_ENTRY_SIZE>().0 {
         let kind = u64::from_le_bytes(row[0..8].try_into().unwrap());
         if kind == SHADERS {
             let asset = u32::from_le_bytes(row[24..28].try_into().unwrap());
@@ -122,6 +119,9 @@ pub fn index_data(raw_file: &[u8]) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
+/// One stream pack and its `(asset, start, end)` shader ranges
+type PackRanges<'a> = (&'a FileRef, Vec<(u32, u64, u64)>);
+
 /// `packs(base, ids)`: parse `*_h.bundle` and compute `(pack_file, ranges)` for every stream pack
 fn packs<'a>(
     base_rel: &str,
@@ -129,7 +129,7 @@ fn packs<'a>(
     idx_file: &FileRef,
     by_rel: &HashMap<(usize, &str), &'a FileRef>,
     ids: &HashSet<u32>,
-) -> Result<Vec<(&'a FileRef, Vec<(u32, u64, u64)>)>, String> {
+) -> Result<Vec<PackRanges<'a>>, String> {
     let idx_raw = idx_file
         .loc
         .open()
@@ -147,7 +147,7 @@ fn packs<'a>(
     }
     let desc_tbl = table(&data, pack_table, pack_count, 0x30)?;
     let mut out = Vec::with_capacity(pack_count);
-    for desc in desc_tbl.chunks_exact(0x30) {
+    for desc in desc_tbl.as_chunks::<0x30>().0 {
         let number = u32::from_le_bytes(desc[4..8].try_into().unwrap());
         let count = u32::from_le_bytes(desc[20..24].try_into().unwrap()) as usize;
         let capacity = u32::from_le_bytes(desc[24..28].try_into().unwrap()) as usize;
@@ -162,7 +162,7 @@ fn packs<'a>(
         }
         let ent_tbl = table(&data, at, count, PACK_ENTRY_SIZE)?;
         let mut entries: Vec<(u64, u32)> = Vec::with_capacity(count);
-        for row in ent_tbl.chunks_exact(PACK_ENTRY_SIZE) {
+        for row in ent_tbl.as_chunks::<PACK_ENTRY_SIZE>().0 {
             let asset = u32::from_le_bytes(row[4..8].try_into().unwrap());
             let offset = u32::from_le_bytes(row[8..12].try_into().unwrap()) as u64;
             entries.push((offset, asset));
@@ -222,8 +222,9 @@ pub fn shader_members(
             }
             raw[..size].to_vec()
         } else {
-            let head = run_as_zlib(&raw, Wrap::Zlib, Some(16))
-                .map_err(|e| format!("{path_label}: invalid Diesel shader resource {asset}: {e}"))?;
+            let head = run_as_zlib(&raw, Wrap::Zlib, Some(16)).map_err(|e| {
+                format!("{path_label}: invalid Diesel shader resource {asset}: {e}")
+            })?;
             if head.out.len() != 16
                 || &head.out[..4] != SHADER_MAGIC
                 || &head.out[12..16] != SHADER_TAG
@@ -238,8 +239,9 @@ pub fn shader_members(
                     "{path_label}: invalid Diesel shader resource {asset} length"
                 ));
             }
-            let full = run_as_zlib(&raw, Wrap::Zlib, Some(size + 1))
-                .map_err(|e| format!("{path_label}: invalid Diesel shader resource {asset}: {e}"))?;
+            let full = run_as_zlib(&raw, Wrap::Zlib, Some(size + 1)).map_err(|e| {
+                format!("{path_label}: invalid Diesel shader resource {asset}: {e}")
+            })?;
             if full.out.len() != size || !full.eof {
                 return Err(format!(
                     "{path_label}: Diesel shader resource {asset} length mismatch"
@@ -361,7 +363,14 @@ pub fn scan(cx: &Ctx<'_>, job: &DieselJob) -> Result<FileResult, String> {
         let mut found: Vec<Shader> = Vec::new();
         for (asset, record) in members {
             let mut shaders = Vec::new();
-            scan_blob(cx, &record, &format!("/{rel}#{asset}"), &mut shaders, 0, None)?;
+            scan_blob(
+                cx,
+                &record,
+                &format!("/{rel}#{asset}"),
+                &mut shaders,
+                0,
+                None,
+            )?;
             if shaders.is_empty() {
                 red!("{rel}: Diesel shader resource {asset} contains no BNSH programs");
             }

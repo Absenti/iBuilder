@@ -1497,8 +1497,7 @@ mod dlc_tests {
             );
         }
         let e = super::prepare_romfs(&plain, &ctx_nokeys.view())
-            .err()
-            .expect("the previous game's DMSRC002 DLC images need the console keys")
+            .expect_err("the previous game's DMSRC002 DLC images need the console keys")
             .to_string();
         assert!(e.contains("console keys"), "{e}");
         assert!(

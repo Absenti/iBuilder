@@ -522,7 +522,9 @@ pub fn roulibr_table(d: &[u8]) -> bool {
             || c & 3 != 0
             || c < tl
             || c.checked_add(0x48).is_none_or(|e| e > d.len())
-            || c.checked_add(cl).and_then(|e| e.checked_add(kl)).is_none_or(|e| e > d.len())
+            || c.checked_add(cl)
+                .and_then(|e| e.checked_add(kl))
+                .is_none_or(|e| e > d.len())
             || !nvn2_ctl(&d[c..c + 0x48])
             || u32::from_le_bytes(d[c + 0x30..c + 0x34].try_into().unwrap()) as usize != cl
             || u32::from_le_bytes(d[c + 0x44..c + 0x48].try_into().unwrap()) as usize != kl
@@ -554,9 +556,7 @@ pub fn nvn_loose_spans(d: &[u8]) -> Option<(usize, usize, usize, usize)> {
     {
         return None;
     }
-    if &d[co..co + 4] != CTL_MAGIC
-        || (&d[ko..ko + 4] != GFX_MAGIC && &d[ko..ko + 4] != CS_MAGIC)
-    {
+    if d[co..co + 4] != CTL_MAGIC || (d[ko..ko + 4] != GFX_MAGIC && d[ko..ko + 4] != CS_MAGIC) {
         return None;
     }
     Some((cn, co, kn, ko))
@@ -2012,10 +2012,7 @@ mod tests {
         d.extend_from_slice(&1u32.to_le_bytes()); // one
         d.extend_from_slice(&(tl as u32).to_le_bytes());
         d.extend_from_slice(&0u32.to_le_bytes());
-        for (c, cl, kl) in [
-            (c0, ctl0.len(), code0.len()),
-            (c1, ctl1.len(), code1.len()),
-        ] {
+        for (c, cl, kl) in [(c0, ctl0.len(), code0.len()), (c1, ctl1.len(), code1.len())] {
             d.extend_from_slice(&(c as u32).to_le_bytes());
             d.extend_from_slice(&(cl as u32).to_le_bytes());
             d.extend_from_slice(&(kl as u32).to_le_bytes());

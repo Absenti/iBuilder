@@ -92,7 +92,10 @@ fn unity_program(code: &[u8], wh: &str, stage: Option<St>, nvn2: bool) -> Res<Ve
             red!("{wh}: stage {i} block out of bounds");
         }
         let (a_u, nctl_u, ncode_u) = (a as usize, nctl as usize, ncode as usize);
-        let (ctl, cd) = (&code[a_u..a_u + nctl_u], &code[a_u + nctl_u..a_u + nctl_u + ncode_u]);
+        let (ctl, cd) = (
+            &code[a_u..a_u + nctl_u],
+            &code[a_u + nctl_u..a_u + nctl_u + ncode_u],
+        );
         let st = if nvn2 {
             let s = if nvn2_ctl(ctl) {
                 nvn2_stage(ctl, cd)
@@ -1815,8 +1818,14 @@ mod tests {
         assert_eq!(progs[0].0, St::Vs);
         assert_eq!(progs[1].0, St::Ps);
 
-        assert_eq!(strip_ucas_shard("pakchunk0-Switch_s1"), Some("pakchunk0-Switch"));
-        assert_eq!(strip_ucas_shard("pakchunk0-Switch_2"), Some("pakchunk0-Switch"));
+        assert_eq!(
+            strip_ucas_shard("pakchunk0-Switch_s1"),
+            Some("pakchunk0-Switch")
+        );
+        assert_eq!(
+            strip_ucas_shard("pakchunk0-Switch_2"),
+            Some("pakchunk0-Switch")
+        );
         assert_eq!(strip_ucas_shard("pakchunk0-Switch"), None);
     }
 }

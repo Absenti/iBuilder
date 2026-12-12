@@ -809,7 +809,9 @@ pub fn raw_shaders(
             let kn = u32le(d, c + 0x44)? as usize;
             if cn < NVN2_KEY_CTL
                 || kn == 0
-                || c.checked_add(cn).and_then(|e| e.checked_add(kn)).is_none_or(|e| e > d.len())
+                || c.checked_add(cn)
+                    .and_then(|e| e.checked_add(kn))
+                    .is_none_or(|e| e > d.len())
             {
                 continue;
             }

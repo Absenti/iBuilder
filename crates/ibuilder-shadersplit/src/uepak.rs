@@ -1920,14 +1920,19 @@ pub fn lslg_rt_records(s: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
         let nmeta = rd32(s, pos as i128 + 0x5c)? as usize;
         let pmeta = rd32(s, pos as i128 + 0x60)? as usize;
         let ncode = rd32(s, pos as i128 + 0x64)? as usize;
-        let limit = pos.checked_add(pmeta)?.checked_add(nmeta)?.checked_add(16)?;
+        let limit = pos
+            .checked_add(pmeta)?
+            .checked_add(nmeta)?
+            .checked_add(16)?;
         if pmeta < 0x68 || nmeta == 0 || ncode == 0 || limit > end {
             return None;
         }
         controls.push((&s[pos..limit], ncode));
         pos = limit;
     }
-    let total: usize = controls.iter().try_fold(0usize, |acc, &(_, n)| acc.checked_add(n))?;
+    let total: usize = controls
+        .iter()
+        .try_fold(0usize, |acc, &(_, n)| acc.checked_add(n))?;
     let mut pos = first.checked_sub(4)?.checked_sub(total)?;
     if controls.is_empty() || pos < 4 || rd32(s, pos as i128 - 4)? as usize != total {
         return None;

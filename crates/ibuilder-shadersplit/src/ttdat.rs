@@ -171,7 +171,7 @@ pub fn entries(path: &str, src: &dyn Source) -> Result<Option<Vec<Entry>>, Strin
         be(&h, 24) as u64,
         be(&h, 28) as u64,
     );
-    if version != 2 || !matches!(kind, -11 | -12 | -13) {
+    if version != 2 || !matches!(kind, -13..=-11) {
         return Err(format!(
             "{path}: unsupported CC4 version {version}, layout {kind}"
         ));

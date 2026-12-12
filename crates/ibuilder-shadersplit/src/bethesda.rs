@@ -172,8 +172,7 @@ pub fn fxp_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
                 }
                 let length_at = if nvn2 { 0x30 } else { 0x20 };
                 field_ok(ctl, length_at, 4, &wh)?;
-                if u32le(ctl, length_at)? as usize != cn || glslc_stage(ctl, code)? != Some(stage)
-                {
+                if u32le(ctl, length_at)? as usize != cn || glslc_stage(ctl, code)? != Some(stage) {
                     red!("{wh}: control length or stage disagrees with the record");
                 }
                 if let Some(why) = check(stage, ctl, code)? {

@@ -925,8 +925,10 @@ pub fn bnd4_members(d: &[u8], label: &str) -> Res<Vec<(String, Vec<u8>)>> {
                 end += 2;
             }
             let units: Vec<u16> = d[nm.min(d.len())..end.min(d.len())]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect();
             String::from_utf16_lossy(&units).replace('\\', "/")
         } else {
@@ -991,19 +993,17 @@ pub fn cgsb_scan(d: &[u8], label: &str) -> Res<Vec<Shader>> {
             .saturating_add(code_sz)
             .max(ctl_off.saturating_add(ctl_sz));
         if end <= d.len() - p {
-            out.extend(cgsb_shader(&d[p..p + end], &format!("{label}#CGSB@{p:#x}"))?);
+            out.extend(cgsb_shader(
+                &d[p..p + end],
+                &format!("{label}#CGSB@{p:#x}"),
+            )?);
         }
     }
     Ok(out)
 }
 
 /// `dcx_bnd4_shaders(d, label, out)`: FromSoftware's Switch 2 shader bundles (`.shaderbnd.dcx`, `.shaderbdlebnd.dcx`)
-pub fn dcx_bnd4_shaders(
-    cx: &Ctx<'_>,
-    d: &[u8],
-    label: &str,
-    out: &mut Vec<Shader>,
-) -> Res<()> {
+pub fn dcx_bnd4_shaders(cx: &Ctx<'_>, d: &[u8], label: &str, out: &mut Vec<Shader>) -> Res<()> {
     let d = undcx(d, label, cx.oodle)?;
     if !starts(&d, BND4) {
         return Ok(());
@@ -1014,7 +1014,12 @@ pub fn dcx_bnd4_shaders(
                 if starts(&sb, CGSB) {
                     out.extend(cgsb_shader(&sb, &format!("{label}/{nm}/{snm}"))?);
                 } else if starts(&sb, &GLSLC_MAGIC) {
-                    out.extend(glslc_shaders(&sb, &format!("{label}/{nm}/{snm}"), true, &[])?);
+                    out.extend(glslc_shaders(
+                        &sb,
+                        &format!("{label}/{nm}/{snm}"),
+                        true,
+                        &[],
+                    )?);
                 }
             }
         } else if starts(&b, CGSB) {
@@ -1817,7 +1822,7 @@ mod tests {
         d.extend_from_slice(&[0u8; 8]); // hash
         d.extend_from_slice(&(vs_ctl.len() as u32).to_le_bytes());
         d.extend_from_slice(&(vs_code.len() as u32).to_le_bytes());
-        d.extend_from_slice(&vec![0u8; 0x58 - 16]);
+        d.extend_from_slice(&[0u8; 0x58 - 16]);
         d.extend_from_slice(&vs_ctl);
         d.extend_from_slice(&vs_code);
 
@@ -1825,7 +1830,7 @@ mod tests {
         d.extend_from_slice(&[0u8; 8]);
         d.extend_from_slice(&(ps_ctl.len() as u32).to_le_bytes());
         d.extend_from_slice(&(ps_code.len() as u32).to_le_bytes());
-        d.extend_from_slice(&vec![0u8; 0x58 - 16]);
+        d.extend_from_slice(&[0u8; 0x58 - 16]);
         d.extend_from_slice(&ps_ctl);
         d.extend_from_slice(&ps_code);
 

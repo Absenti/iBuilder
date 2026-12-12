@@ -15,9 +15,12 @@ pub struct Package {
     index: HashMap<String, (u64, u64)>,
 }
 
+/// A marker offset and the 8-byte key after it, when it fits in the read window
+pub type MarkerHit = (u64, Option<[u8; 8]>);
+
 /// `record_index`: every marker's offset in the file (non-overlapping, as `re.finditer`), read in chunks,
 /// together with the 8-byte key immediately following the marker when it fits inside the chunk window.
-pub fn marker_offsets(file: &File) -> std::io::Result<(Vec<(u64, Option<[u8; 8]>)>, u64)> {
+pub fn marker_offsets(file: &File) -> std::io::Result<(Vec<MarkerHit>, u64)> {
     let len = file.metadata()?.len();
     let finder = memchr::memmem::Finder::new(MARKER);
     let mut offs = Vec::new();

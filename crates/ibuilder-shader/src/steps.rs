@@ -235,10 +235,12 @@ pub fn raw_cache_by_value(src: &str) -> Cow<'_, str> {
         )
         .expect("static regex")
     });
-    static REF_RE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"thread uint& (_\d+)").expect("static regex"));
-    static RET_RE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^(\s+)return\b").expect("static regex"));
+    static REF_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"thread uint& (_\d+)").expect("static regex")
+    });
+    static RET_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?m)^(\s+)return\b").expect("static regex")
+    });
 
     if !contains(src, "dmsh_raw_find(") {
         return Cow::Borrowed(src);
@@ -304,11 +306,7 @@ pub fn raw_cache_by_value(src: &str) -> Cow<'_, str> {
             })
             .into_owned();
         if ret_ty == "void" {
-            let last_nonempty = new_body
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .next_back();
+            let last_nonempty = new_body.lines().map(str::trim).rfind(|s| !s.is_empty());
             if !matches!(last_nonempty, Some(s) if s.starts_with("return")) {
                 new_body.push_str("    ");
                 new_body.push_str(&back);
@@ -371,12 +369,18 @@ pub fn sparse_storage_inline<'a>(src: &'a str, stage: &str) -> Cow<'a, str> {
             .nth(28)
             .map(|(i, _)| i)
             .unwrap_or(tail.len());
-        if !tail[..probe_len].trim_start().starts_with("if (!dm_sparse_live)") {
+        if !tail[..probe_len]
+            .trim_start()
+            .starts_with("if (!dm_sparse_live)")
+        {
             match kind {
                 "load" => {
                     let parts: Vec<&str> = params.split(',').map(str::trim).collect();
                     let ret = if parts.len() >= 4 {
-                        parts.last().and_then(|p| p.split_whitespace().last()).unwrap_or("0u")
+                        parts
+                            .last()
+                            .and_then(|p| p.split_whitespace().last())
+                            .unwrap_or("0u")
                     } else {
                         "0u"
                     };
@@ -414,7 +418,16 @@ fn pure_shuffle_arg(expr: &str) -> bool {
         regex::Regex::new(r"\b([A-Za-z_]\w*)\s*(?:<[A-Za-z0-9_ ,]+>)?\s*\(").expect("static regex")
     });
     const PURE_CALLS: &[&str] = &[
-        "int", "uint", "short", "ushort", "char", "uchar", "long", "ulong", "bool", "as_type",
+        "int",
+        "uint",
+        "short",
+        "ushort",
+        "char",
+        "uchar",
+        "long",
+        "ulong",
+        "bool",
+        "as_type",
         "static_cast",
     ];
     let b = expr.as_bytes();

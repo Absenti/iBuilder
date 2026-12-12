@@ -57,12 +57,7 @@ pub fn pak2_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
     if d.len() < 0x28 {
         red!("{label}: truncated PAK2 header");
     }
-    let (major, minor, count, index) = (
-        u16le(d, 4)?,
-        u16le(d, 6)?,
-        u64le(d, 8)?,
-        u64le(d, 0x10)?,
-    );
+    let (major, minor, count, index) = (u16le(d, 4)?, u16le(d, 6)?, u64le(d, 8)?, u64le(d, 0x10)?);
     if (major, minor) != (1, 1) {
         red!("{label}: unsupported PAK2 version {major}.{minor}");
     }

@@ -256,7 +256,9 @@ pub fn nvn2_transform_feedback(ctl: &[u8]) -> Result<Option<Value>, String> {
     let table = start + 8;
     let attributes = &ctl[table..table + count];
     if attributes.iter().any(|&a| !(0x20..0xa0).contains(&a))
-        || ctl[table + count..table + 2 * count].iter().any(|&b| b != 0)
+        || ctl[table + count..table + 2 * count]
+            .iter()
+            .any(|&b| b != 0)
         || ctl[table + 2 * count..table + 3 * count]
             .iter()
             .any(|&b| b != 1)
