@@ -2172,9 +2172,9 @@
 "Revenir" = "Go back";
 "Réglages d'avant remis : ils s'appliquent au prochain lancement." = "Previous settings restored: they apply at the next launch.";
 "Réglages gardés." = "Settings kept.";
-"Envoyer le rapport AIR" = "Send AIR report";
-"Impossible de préparer le rapport AIR." = "Could not prepare the AIR report.";
-"Statistiques .metallib et replis .metal par jeu, sans données privées." = ".metallib stats and .metal fallbacks per game, with no private data.";
+"Envoyer les logs" = "Send logs";
+"Impossible de préparer les logs." = "Could not prepare the logs.";
+"Vous avez un problème ? N'hésitez pas à envoyer vos logs pour aider à améliorer l'app (sans données privées)." = "Running into a problem? Feel free to send your logs to help improve the app (no private data included).";
 "…" = "…";
 "Profil provisoire" = "Provisional profile";
 "Ce jeu n'est pas intégré à l'app : son profil a été deviné. Avec les Profils en ligne, l'app peut récupérer son vrai profil sur GitHub (seedds/nxnative), puis le rebuild l'utilise." = "This game is not built into the app: its profile was guessed. With Online profiles, the app can fetch its real profile from GitHub (seedds/nxnative), and the next rebuild uses it.";

@@ -2172,9 +2172,9 @@
 "Revenir" = "恢复";
 "Réglages d'avant remis : ils s'appliquent au prochain lancement." = "已恢复之前的设置：将在下次启动时生效。";
 "Réglages gardés." = "设置已保留。";
-"Envoyer le rapport AIR" = "发送 AIR 报告";
-"Impossible de préparer le rapport AIR." = "无法准备 AIR 报告。";
-"Statistiques .metallib et replis .metal par jeu, sans données privées." = "按游戏统计 .metallib 和 .metal 回退情况，不含隐私数据。";
+"Envoyer les logs" = "发送日志";
+"Impossible de préparer les logs." = "无法准备日志。";
+"Vous avez un problème ? N'hésitez pas à envoyer vos logs pour aider à améliorer l'app (sans données privées)." = "遇到问题了吗？欢迎发送日志以帮助改进应用（不包含任何私人数据）。";
 "…" = "…";
 "Profil provisoire" = "临时配置";
 "Ce jeu n'est pas intégré à l'app : son profil a été deviné. Avec les Profils en ligne, l'app peut récupérer son vrai profil sur GitHub (seedds/nxnative), puis le rebuild l'utilise." = "此游戏未内置于应用中：其配置是推测出来的。开启“在线配置文件”后，应用可从 GitHub（seedds/nxnative）获取其真实配置，下次重新构建时即会使用。";

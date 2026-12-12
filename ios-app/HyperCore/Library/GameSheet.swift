@@ -43,6 +43,7 @@ struct GameSheet: View {
         tess: false, geo: false, bloom: false, cubemap: false
     )
     @State private var showRemoteBackups = false
+    @State private var importingSave = false
     @State private var remoteBackups: [RemoteSourceFile] = []
     /// The sources the last listing could not read (`"<source> : <reason>"`), shown above the list.
     @State private var remoteBackupListErrors: [String] = []
@@ -248,6 +249,17 @@ struct GameSheet: View {
                 onCancelRestore: { restoreCancel?.set() },
                 onClose: { showRemoteBackups = false }
             )
+        }
+        .safeFileImporter(isPresented: $importingSave, allowedContentTypes: JKSV.zipTypes, allowsMultipleSelection: false) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                importLocalSave(url)
+            case .failure(let error):
+                if (error as? CocoaError)?.code != .userCancelled {
+                    feedback = (error.localizedDescription, false)
+                }
+            }
         }
     }
 
@@ -1097,8 +1109,16 @@ struct GameSheet: View {
         }
     }
 
+    private func importSaveAction(_ accentColor: Color) -> some View {
+        Button { importingSave = true } label: {
+            Text("Importer").font(Theme.body(13, .semibold)).foregroundStyle((id.isEmpty || chain.running) ? Theme.dim : accentColor)
+        }
+        .buttonStyle(.plain)
+        .disabled(id.isEmpty || chain.running)
+        .accessibilityIdentifier("game-save-import")
+    }
     @ViewBuilder private func remoteSaveAction(_ accentColor: Color) -> some View {
-        if isBuilt && !id.isEmpty && !UploadStore.shared.targets.isEmpty {
+        if !id.isEmpty && !UploadStore.shared.targets.isEmpty {
             Button { openRemoteBackups() } label: {
                 Text("Depuis la NAS").font(Theme.body(13, .semibold)).foregroundStyle(chain.running ? Theme.dim : accentColor)
             }.buttonStyle(.plain).disabled(chain.running)
@@ -1118,20 +1138,20 @@ struct GameSheet: View {
 
     private func savesCard(palette: CoverPalette) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            // four actions do not fit beside the title on a 375–393 pt iPhone: the title goes above them, then they split in two rows
+            // five actions do not fit beside the title on a 375–393 pt iPhone: the title goes above them, then they split in two rows
             ViewThatFits(in: .horizontal) {
                 HStack {
                     SectionLabel(title: "Sauvegardes")
                     Spacer()
-                    HStack(spacing: 12) { remoteSaveAction(palette.bright); saveTimelineAction(); shareSaveAction(palette.bright); copySaveAction(palette.bright) }
+                    HStack(spacing: 12) { importSaveAction(palette.bright); remoteSaveAction(palette.bright); saveTimelineAction(); shareSaveAction(palette.bright); copySaveAction(palette.bright) }
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     SectionLabel(title: "Sauvegardes")
-                    HStack(spacing: 12) { remoteSaveAction(palette.bright); saveTimelineAction(); shareSaveAction(palette.bright); copySaveAction(palette.bright) }
+                    HStack(spacing: 12) { importSaveAction(palette.bright); remoteSaveAction(palette.bright); saveTimelineAction(); shareSaveAction(palette.bright); copySaveAction(palette.bright) }
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     SectionLabel(title: "Sauvegardes")
-                    HStack(spacing: 12) { saveTimelineAction(); copySaveAction(palette.bright) }
+                    HStack(spacing: 12) { importSaveAction(palette.bright); saveTimelineAction(); copySaveAction(palette.bright) }
                     HStack(spacing: 12) { shareSaveAction(palette.bright); remoteSaveAction(palette.bright) }
                 }
             }
@@ -1231,6 +1251,20 @@ struct GameSheet: View {
         } else {
             feedback = (r.message, false)
         }
+    }
+
+    private func importLocalSave(_ url: URL) {
+        guard !id.isEmpty else { return }
+        guard !chain.running else {
+            feedback = (String(localized: "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant."), false)
+            return
+        }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let r = JKSV.importBackup(from: url, titleID: id, gameName: item.name)
+        feedback = (r.message, r.ok)
+        if r.ok { SaveSyncCheck.shared.clear(titleID: id) }
+        reload()
     }
 
     private func copySave() {

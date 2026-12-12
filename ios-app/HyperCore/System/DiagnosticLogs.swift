@@ -94,6 +94,8 @@ enum AirReportStore {
     struct Payload: Identifiable {
         let id = UUID()
         let url: URL
+        let mimeType: String
+        let fileName: String
         let recipient: String?
         let subject: String
         let body: String
@@ -186,13 +188,26 @@ enum AirReportStore {
 
     static func preparePayload(docs: URL = Engine.documents) -> Payload? {
         let (env, games, text) = buildReport(docs: docs)
+        if docs == Engine.documents, let zipURL = DiagnosticLogs.zip(name: "iBuilderNX") {
+            let name = zipURL.lastPathComponent
+            return Payload(
+                url: zipURL,
+                mimeType: "application/zip",
+                fileName: name,
+                recipient: recipientEmail(),
+                subject: AirReportLogic.mailSubject(env: env, packCount: games.count, includesLogs: true),
+                body: AirReportLogic.mailBody(env: env, games: games, attachmentName: name, includesLogs: true)
+            )
+        }
         let dest = FileManager.default.temporaryDirectory.appendingPathComponent(AirReportLogic.reportFileName)
         guard (try? Data(text.utf8).write(to: dest, options: .atomic)) != nil else { return nil }
         return Payload(
             url: dest,
+            mimeType: "text/plain",
+            fileName: AirReportLogic.reportFileName,
             recipient: recipientEmail(),
-            subject: AirReportLogic.mailSubject(env: env, packCount: games.count),
-            body: AirReportLogic.mailBody(env: env, games: games)
+            subject: AirReportLogic.mailSubject(env: env, packCount: games.count, includesLogs: false),
+            body: AirReportLogic.mailBody(env: env, games: games, attachmentName: AirReportLogic.reportFileName, includesLogs: false)
         )
     }
 

@@ -409,7 +409,7 @@ struct SettingsView: View {
                     importJKSV(URL(fileURLWithPath: ProcessInfo.processInfo.arguments[i + 1]), into: first)
                 }
                 // `-exportSaves` runs one export and writes the outcome where a test can read it.
-                if ProcessInfo.processInfo.arguments.contains("-exportSaves"), let first = saves.first {
+                if ProcessInfo.processInfo.arguments.contains("-exportSaves"), let first = saves.first(where: \.hasSave) {
                     let url = Saves.export(first)
                     let line = "export: \(url?.path ?? "nil") bytes \(url.map { Storage.size(of: $0) } ?? 0)\n"
                     let diag = Engine.documents.appendingPathComponent(".diag", isDirectory: true)
@@ -590,7 +590,7 @@ struct SettingsView: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(save.name).font(.hyper(13, .semibold)).foregroundStyle(Theme.text)
                 Spacer(minLength: 6)
-                Text(sizeText(save.bytes)).font(.hyper(10)).foregroundStyle(Theme.dim)
+                Text(save.hasSave ? sizeText(save.bytes) : String(localized: "Aucune sauvegarde")).font(.hyper(10)).foregroundStyle(Theme.dim)
             }
             if let date = save.date {
                 Text(verbatim: String(localized: "sauvegarde du \(Saves.humanStamp.string(from: date))"))
@@ -598,9 +598,12 @@ struct SettingsView: View {
             }
             HStack(spacing: 6) {
                 Button { takeSnapshot(save) } label: { smallPill("Snapshot maintenant") }
+                    .disabled(!save.hasSave).opacity(save.hasSave ? 1 : 0.4)
                 Button { exportSave(save) } label: { smallPill("Exporter") }
+                    .disabled(!save.hasSave).opacity(save.hasSave ? 1 : 0.4)
                 Menu {
                     Button { exportJKSV(game: save.name, folder: Saves.liveSave(save.id)) } label: { Label("Exporter vers JKSV", systemImage: "square.and.arrow.up") }
+                        .disabled(!save.hasSave)
                     Button { jksvTarget = save; jksvPicking = true } label: { Label("Importer une sauvegarde JKSV…", systemImage: "square.and.arrow.down") }
                         .disabled(chain.running)
                 } label: { smallPill(verbatim: "JKSV") }
@@ -744,6 +747,7 @@ struct SettingsView: View {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let r = JKSV.importBackup(from: url, titleID: save.id, gameName: save.name)
         freed = (r.message, r.ok)
+        if r.ok { SaveSyncCheck.shared.clear(titleID: save.id) }
         jksvTarget = nil
         reloadSaves()
     }
@@ -860,7 +864,7 @@ struct SettingsView: View {
 
     /// The one reload the card needs: saves, their snapshots, exports and the storage totals.
     private func reloadSaves() {
-        saves = Saves.all()
+        saves = Saves.all(includeWithoutSave: true)
         exports = Saves.exports()
         var map: [String: [Saves.Snapshot]] = [:]
         for save in saves { map[save.id] = Saves.snapshots(for: save.id) }
@@ -945,7 +949,7 @@ struct SettingsView: View {
         }
         readFacts()
         storage = Storage.breakdown()
-        saves = Saves.all()
+        saves = Saves.all(includeWithoutSave: true)
         exports = Saves.exports()
     }
 }

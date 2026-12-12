@@ -613,10 +613,10 @@ struct SettingsHome: View {
                 }
                 Hairline()
                 Button { sendAirReport() } label: {
-                    ListRow(title: "Envoyer le rapport AIR",
+                    ListRow(title: "Envoyer les logs",
                             value: buildingAirReport ? "…" : nil,
                             symbol: "envelope",
-                            caption: "Statistiques .metallib et replis .metal par jeu, sans données privées.")
+                            caption: "Vous avez un problème ? N'hésitez pas à envoyer vos logs pour aider à améliorer l'app (sans données privées).")
                 }.buttonStyle(.plain).disabled(buildingAirReport).accessibilityIdentifier("settings-air-report")
                 Hairline()
                 Button { showAdvanced = true } label: { ListRow(title: "Avancé", value: "stockage, signature, preuves", symbol: "slider.horizontal.3") }.buttonStyle(.plain)
@@ -791,7 +791,7 @@ struct SettingsHome: View {
             await MainActor.run {
                 buildingAirReport = false
                 guard let payload else {
-                    note = String(localized: "Impossible de préparer le rapport AIR.")
+                    note = String(localized: "Impossible de préparer les logs.")
                     return
                 }
                 if MFMailComposeViewController.canSendMail() {
@@ -820,7 +820,7 @@ private struct MailComposerSheet: UIViewControllerRepresentable {
         vc.setSubject(payload.subject)
         vc.setMessageBody(payload.body, isHTML: false)
         if let data = try? Data(contentsOf: payload.url) {
-            vc.addAttachmentData(data, mimeType: "text/plain", fileName: AirReportLogic.reportFileName)
+            vc.addAttachmentData(data, mimeType: payload.mimeType, fileName: payload.fileName)
         }
         return vc
     }

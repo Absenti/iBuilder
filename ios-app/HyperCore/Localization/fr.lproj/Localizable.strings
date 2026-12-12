@@ -2419,7 +2419,7 @@
 "Envoyer" = "Envoyer";
 
 /* Settings/SettingsHome.swift */
-"Envoyer le rapport AIR" = "Envoyer le rapport AIR";
+"Envoyer les logs" = "Envoyer les logs";
 
 /* Engine/SourceTransfers.swift */
 "Envoyer vers une source" = "Envoyer vers une source";
@@ -2919,7 +2919,7 @@
 /* Build/PreFlightCard.swift */
 "Importe prod.keys dans Réglages › Clés." = "Importe prod.keys dans Réglages › Clés.";
 
-/* Player/PlayerHome.swift */
+/* Library/GameSheet.swift */
 "Importer" = "Importer";
 
 /* Player/PlayerHome.swift */
@@ -2980,7 +2980,7 @@
 "Impossible de modifier cette copie." = "Impossible de modifier cette copie.";
 
 /* Settings/SettingsHome.swift */
-"Impossible de préparer le rapport AIR." = "Impossible de préparer le rapport AIR.";
+"Impossible de préparer les logs." = "Impossible de préparer les logs.";
 
 /* System/Storage.swift */
 "Impossible de vider la sauvegarde : rien n'a été changé." = "Impossible de vider la sauvegarde : rien n'a été changé.";
@@ -5343,9 +5343,6 @@
 /* Library/ControlsSheet.swift */
 "Standard : chaque bouton fait ce qui est écrit dessus. A/B inversés : valider avec le bouton du bas, comme sur une manette Xbox ou PlayStation." = "Standard : chaque bouton fait ce qui est écrit dessus. A/B inversés : valider avec le bouton du bas, comme sur une manette Xbox ou PlayStation.";
 
-/* Settings/SettingsHome.swift */
-"Statistiques .metallib et replis .metal par jeu, sans données privées." = "Statistiques .metallib et replis .metal par jeu, sans données privées.";
-
 /* Settings/CompatibleGamesView.swift */
 "Statut mesuré : README du jeu dans le dépôt" = "Statut mesuré : README du jeu dans le dépôt";
 
@@ -5915,6 +5912,9 @@
 
 /* Library/FlagDoctorCard.swift */
 "Voir le résultat" = "Voir le résultat";
+
+/* Settings/SettingsHome.swift */
+"Vous avez un problème ? N'hésitez pas à envoyer vos logs pour aider à améliorer l'app (sans données privées)." = "Vous avez un problème ? N'hésitez pas à envoyer vos logs pour aider à améliorer l'app (sans données privées).";
 
 /* Library/GameSettingsCard.swift */
 "Vus" = "Vus";

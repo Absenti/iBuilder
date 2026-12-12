@@ -375,13 +375,14 @@ enum AirReportLogic {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    static func mailSubject(env: EnvironmentInfo, packCount: Int) -> String {
+    static func mailSubject(env: EnvironmentInfo, packCount: Int, includesLogs: Bool = false) -> String {
         let model = sanitizeField(env.deviceModel)
         let ver = sanitizeField(env.appVersion)
-        return "iBuilderNX AIR Report — \(model) (\(ver), \(packCount) packs)"
+        let kind = includesLogs ? "Logs" : "AIR Report"
+        return "iBuilderNX \(kind) — \(model) (\(ver), \(packCount) packs)"
     }
 
-    static func mailBody(env: EnvironmentInfo, games: [GameAirReport]) -> String {
+    static func mailBody(env: EnvironmentInfo, games: [GameAirReport], attachmentName: String = reportFileName, includesLogs: Bool = false) -> String {
         let totals = computeTotals(games)
         let measured = totals.totalAirEmitted + totals.totalAirFallback
         let shareText: String
@@ -391,8 +392,11 @@ enum AirReportLogic {
         } else {
             shareText = "n/a"
         }
+        let header = includesLogs
+            ? "iBuilderNX diagnostic logs and AIR report attached (\(sanitizeField(attachmentName)))."
+            : "iBuilderNX AIR diagnostic report attached (\(sanitizeField(attachmentName)))."
         return """
-        iBuilderNX AIR diagnostic report attached (\(reportFileName)).
+        \(header)
 
         App: \(sanitizeField(env.appVersion))
         Device: \(sanitizeField(env.deviceModel)) (\(sanitizeField(env.osVersion)))

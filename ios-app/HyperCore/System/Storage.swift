@@ -436,6 +436,7 @@ enum Saves {
         let name: String
         let bytes: Int64
         let date: Date?
+        let hasSave: Bool
     }
 
     /// Why a snapshot exists.  `avantRestauration` is written by `restore` before it swaps.
@@ -501,20 +502,30 @@ enum Saves {
             .appendingPathComponent("save", isDirectory: true)
     }
 
-    static func all() -> [Entry] {
+    static func all(includeWithoutSave: Bool = false) -> [Entry] {
         let fm = FileManager.default
-        let dirs = (try? fm.contentsOfDirectory(at: Engine.gamesDir, includingPropertiesForKeys: nil,
+        let dirs = (try? fm.contentsOfDirectory(at: Engine.gamesDir, includingPropertiesForKeys: [.isDirectoryKey],
                                                options: [.skipsHiddenFiles])) ?? []
         return dirs.compactMap { dir in
+            let isDir = (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            guard isDir else { return nil }
             let save = dir.appendingPathComponent("save")
-            guard fm.fileExists(atPath: save.path) else { return nil }
+            let hasSave = fm.fileExists(atPath: save.path)
             let nameURL = dir.appendingPathComponent("name.txt")
+            if !hasSave {
+                guard includeWithoutSave else { return nil }
+                let tid = dir.lastPathComponent
+                let entries = (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
+                guard !BuiltStateLogic.isPreparationLeftover(entries) else { return nil }
+                let isGameFolder = fm.fileExists(atPath: nameURL.path) || (tid.count == 16 && tid.allSatisfy(\.isHexDigit))
+                guard isGameFolder else { return nil }
+            }
             let name = (try? String(contentsOf: nameURL, encoding: .utf8))?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let date = (try? save.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            let date = hasSave ? (try? save.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate : nil
             return Entry(id: dir.lastPathComponent,
                          name: (name?.isEmpty == false ? name! : dir.lastPathComponent.uppercased()),
-                         bytes: Storage.size(of: save), date: date)
+                         bytes: hasSave ? Storage.size(of: save) : 0, date: date, hasSave: hasSave)
         }
         .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
