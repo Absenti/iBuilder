@@ -6,7 +6,7 @@
 #
 # What it does (docs/ENGINE.md has the why):
 #   1. APFS-clones the patched engine tree the app ships ($W/out-stage/out-engine/engine = nxnative a3663659 + 54 NX2Apple patches + base engine patches) into $HOST_WORK/engine,
-#      applies engine-patches/0[45]*.patch in name order (04NN: upstream and our own; 05NN: adapted from other MIT ports; a patch kept for a decision lives in engine-patches/optional/, never applied) with `patch -p1 --forward` (the first that does not apply stops the build and is named), then paches/0006 (hle_svc.c:
+#      applies engine-patches/0[456]*.patch in name order (04NN: upstream and our own; 05NN: adapted from other MIT ports; 06NN: per-game engine data such as dm/games profiles; a patch kept for a decision lives in engine-patches/optional/, never applied) with `patch -p1 --forward` (the first that does not apply stops the build and is named), then paches/0006 (hle_svc.c:
 #      DM_AS_AT; tools/build_host_ios.sh applies it to the tree itself with git for the length of its compile, which a copy does not need).
 #   2. checks the shader chain id of that tree (dm/gfx/nvn/dmsh_chain.h, and dmsh_chain.py --header regenerated) equals EXPECT_CHAIN: if it moved, every game's shader library would have to be
 #      rebuilt, so the build STOPS (CHAIN_ANY=1 only prints it).
@@ -110,7 +110,7 @@ if [ "$ENGINE_NEXT" = 1 ] && [ "$PATCH_DIR" = "$ROOT/engine-patches-next" ]; the
   fi
 fi
 [ -f "$W/load/prebuild_loadable.sh" ] || die "no worktree at $W"
-ls "$PATCH_DIR"/0[45]*.patch >/dev/null 2>&1 || die "no engine-patches/04*.patch in $PATCH_DIR"
+ls "$PATCH_DIR"/0[456]*.patch >/dev/null 2>&1 || die "no engine-patches/04*.patch in $PATCH_DIR"
 xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1 || die "no iphoneos SDK (xcrun)"
 T0=$SECONDS
 
@@ -124,7 +124,7 @@ ENGINE="$HOST_WORK/engine"
 cp -cR "$BASE_ENGINE" "$ENGINE" 2>/dev/null || { rm -rf "${ENGINE:?}"; cp -R "$BASE_ENGINE" "$ENGINE" || die "cannot copy the engine tree"; }
 rm -rf "$ENGINE/.git"; find "$ENGINE" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null
 APPLIED="$HOST_WORK/applied-patches.tsv"; : > "$APPLIED"
-for p in "$PATCH_DIR"/0[45]*.patch; do
+for p in "$PATCH_DIR"/0[456]*.patch; do
   n="$(basename "$p")"
   if ( cd "$ENGINE" && patch -p1 --forward --no-backup-if-mismatch < "$p" ) > "$HOST_WORK/logs/apply-$n.log" 2>&1; then
     printf '%s\t%s\t%s files\n' "$n" "$(sha "$p")" "$(grep -c '^patching file' "$HOST_WORK/logs/apply-$n.log")" >> "$APPLIED"
@@ -341,7 +341,7 @@ STAMP="$(dirname "$BASE_ENGINE")/stamp.txt"
   echo "engine source HEAD (NX2Apple wrapper rebase): $(head -1 "$STAMP" 2>/dev/null || echo unknown)"
   echo "shipped patched tree: $BASE_ENGINE  (key $STAMP)"
   echo "base tree metadata fingerprint (find|stat|sha256, unchanged by this build): $BASE_AFTER"
-  echo "built tree: a clone of it + engine-patches/0[45]* + paches/0006; shader chain id $CHAIN (dmsh_chain.h = dmsh_chain.py --header = expected $EXPECT_CHAIN)"
+  echo "built tree: a clone of it + engine-patches/0[456]* + paches/0006; shader chain id $CHAIN (dmsh_chain.h = dmsh_chain.py --header = expected $EXPECT_CHAIN)"
   echo
   echo "== patches in the shipped tree (base engine patches, name \\t sha256 prefix; from its stamp)"
   tail -n +3 "$STAMP" 2>/dev/null | sed 's/^/  /'
