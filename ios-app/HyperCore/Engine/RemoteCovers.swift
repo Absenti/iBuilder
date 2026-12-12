@@ -69,14 +69,41 @@ final class RemoteCovers: ObservableObject {
     /// A cover file larger than this is re-encoded at the size `CoverView` decodes (`CoverImageCache.maxPixels`) the first time it is read.
     nonisolated static let shrinkAbove = 400 << 10
 
+    /// The keys whose shrink runs (`loadDisk`): a render while it runs does not start a second one.
+    private var shrinking = Set<String>()
+
     /// The cover file of a key, else nil. One larger than `shrinkAbove` (a NAS cover can be 3 MB) is shrunk once and written back, so the
-    /// memory cache holds many and no render reads megabytes again.
+    /// memory cache holds many and no render reads megabytes again.  The re-encode runs off the main thread (this is read while SwiftUI
+    /// renders): the full file is shown meanwhile, and the small one takes its place in memory when it is ready.  The small file is written
+    /// back whenever the shrink succeeds and the file did not change meanwhile, even when the memory entry was evicted (the next read is the
+    /// small one); the memory entry is swapped only when it still holds these bytes.
     private func loadDisk(_ k: String) -> Data? {
         let url = Self.dir.appendingPathComponent(k + ".jpg")
         guard let d = try? Data(contentsOf: url), !d.isEmpty else { return nil }
-        guard d.count > Self.shrinkAbove, let small = Self.shrunk(d) else { return d }
-        Task.detached(priority: .utility) { try? small.write(to: url, options: .atomic) }
-        return small
+        guard d.count > Self.shrinkAbove, !shrinking.contains(k) else { return d }
+        shrinking.insert(k)
+        let stamp = Self.fileStamp(url)
+        Task.detached(priority: .utility) { [weak self] in
+            let small = Self.shrunk(d)
+            // not over a cover persisted meanwhile (`persistCover`, a new read of the source)
+            if let small, stamp != nil, Self.fileStamp(url) == stamp { try? small.write(to: url, options: .atomic) }
+            await MainActor.run {
+                guard let self else { return }
+                self.shrinking.remove(k)
+                // only the bytes this read put there (a cover persisted meanwhile, or evicted, stays as it is)
+                guard let small, self.memory[k] == d else { return }
+                self.memory[k] = small
+                self.revision &+= 1
+            }
+        }
+        return d
+    }
+
+    /// The size and modification date of a file, to tell whether it changed.
+    nonisolated private static func fileStamp(_ url: URL) -> [Int64]? {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = (a[.size] as? NSNumber)?.int64Value, let date = a[.modificationDate] as? Date else { return nil }
+        return [size, Int64((date.timeIntervalSince1970 * 1_000_000).rounded())]
     }
 
     /// The picture re-encoded as a JPEG whose longest side is `CoverImageCache.maxPixels`; nil when it cannot be read or would not be smaller.
@@ -163,6 +190,7 @@ final class RemoteCovers: ObservableObject {
         let keysPath = Engine.keysURL.path
         let outDir = Self.dir.path
         let itemsSpec = todo.map { "\($0.cacheKey)\t\($0.path)\t\($0.size)\t\($0.ext)\n" }.joined()
+        let todoKeys = todo.map(\.cacheKey)
         Task.detached(priority: .utility) {
             try? FileManager.default.createDirectory(at: Self.dir, withIntermediateDirectories: true)
             var buf = [CChar](repeating: 0, count: 64 * 1024)
@@ -174,9 +202,12 @@ final class RemoteCovers: ObservableObject {
                 }
             }
             let outText = rc >= 0 ? String(cString: buf) : ""
+            // the report did not fit (a few hundred games): the covers are on disk all the same, so the ones written count as read
+            let overflowKeys = Int(rc) >= buf.count
+                ? todoKeys.filter { FileManager.default.fileExists(atPath: Self.dir.appendingPathComponent($0 + ".jpg").path) } : []
             await MainActor.run {
                 self.scanningLocal = false
-                var iconKeys: [String] = []
+                var iconKeys: [String] = overflowKeys
                 for line in outText.split(separator: "\n") {
                     let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
                     if f.count >= 2, f[1] == "icon" {
@@ -303,7 +334,9 @@ final class RemoteCovers: ObservableObject {
             for (r, ext) in todo where !r.remote.contains(where: { $0 == "\t" || $0 == "\n" || $0 == "\r" }) { items += "\(key(r))\t\(url.appendingPathComponent(r.remote).path)\t\(r.size)\t\(ext)\n" }
         }
         defer { if scoped { root?.stopAccessingSecurityScopedResource() } }
-        var cap = 64 * 1024
+        // sized for the batch (a line is ~60 bytes, more with a failure message): a result too long for the buffer runs the WHOLE batch again (every
+        // cover read twice over the network), so the larger second try stays only for unusually long messages
+        var cap = max(64 * 1024, todo.count * 512)
         for _ in 0..<2 {
             var buf = [CChar](repeating: 0, count: cap)
             var rc: Int32 = -1

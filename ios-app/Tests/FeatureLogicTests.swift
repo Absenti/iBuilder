@@ -22,6 +22,63 @@ func runFeatureLogicTests(assertFn: @escaping (Bool, String) -> Void) {
     testCasAccessSerializes()
     testAccessibilityLogicAndVoiceOver()
     testAirReportLogic()
+    testLogExcerptKeepsTheBoot()
+    testGLCaptureNotice()
+}
+
+private func testGLCaptureNotice() {
+    fcheck(GLCaptureNoticeLogic.notice(usesGLCapture: false, hasGLLibrary: false, captured: 0) == nil, "no note for a game without gl_capture.tsv")
+    fcheckEqual(GLCaptureNoticeLogic.notice(usesGLCapture: true, hasGLLibrary: false, captured: 0)?.stage, .firstLaunch, "nothing captured: two launches")
+    fcheckEqual(GLCaptureNoticeLogic.notice(usesGLCapture: true, hasGLLibrary: false, captured: 12)?.stage, .relaunch, "captured, not translated: one relaunch")
+    fcheck(GLCaptureNoticeLogic.notice(usesGLCapture: true, hasGLLibrary: true, captured: 12) == nil, "the GL library is there: no note")
+
+    let fm = FileManager.default
+    let docs = fm.temporaryDirectory.appendingPathComponent("glcap-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: docs) }
+    let tid = "01006CF00CF60000"
+    func touch(_ rel: String) {
+        let u = docs.appendingPathComponent(rel)
+        try? fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+        fm.createFile(atPath: u.path, contents: Data("x".utf8))
+    }
+    touch("profile-derived/\(tid)/game.tsv")
+    var p = GLCaptureNoticeLogic.probe(titleID: tid, documentsDir: docs, bundleDir: nil)
+    fcheck(!p.usesGLCapture, "a profile without gl_capture.tsv is not a GL-capture game")
+    touch("profile-derived/\(tid)/gl_capture.tsv")
+    touch("glcapture/\(tid)/0123abcd.vert")
+    touch("glcapture/\(tid)/0123abcd.frag")
+    touch("glcapture/\(tid)/notes.txt")
+    touch("glcapture/\(tid)/zz.frag")
+    p = GLCaptureNoticeLogic.probe(titleID: tid.lowercased(), documentsDir: docs, bundleDir: nil)
+    fcheck(p.usesGLCapture && !p.hasGLLibrary, "gl_capture.tsv in profile-derived is found")
+    fcheckEqual(p.captured, 2, "only hex-named .vert/.frag count as captures")
+    touch("shaders/cache-main/\(tid)/gl/gl_shaders.tsv")
+    p = GLCaptureNoticeLogic.probe(titleID: tid, documentsDir: docs, bundleDir: nil)
+    fcheck(p.hasGLLibrary, "the GL library under a cache profile is found")
+}
+
+private func testLogExcerptKeepsTheBoot() {
+    fcheck(LogExcerptLogic.plan(size: 100, budget: 100).whole, "a log within the budget is shared whole")
+    let p = LogExcerptLogic.plan(size: 1000, budget: 400)
+    fcheckEqual(p, LogExcerptLogic.Plan(head: 100, tailFrom: 700), "a quarter of the budget from the head, the rest from the tail")
+    let boot = "profile source: registered\nboot line 2\npart"
+    let end = "ial\n[slowframe]\t9\nlast line\n"
+    let out = String(decoding: LogExcerptLogic.join(head: Data(boot.utf8), tail: Data(end.utf8), size: 1000), as: UTF8.self)
+    fcheck(out.hasPrefix("profile source: registered\nboot line 2\n"), "the boot is kept, cut after its last full line")
+    fcheck(!out.contains("part") && !out.contains("ial\n["), "neither partial line is shared")
+    fcheck(out.hasSuffix("[slowframe]\t9\nlast line\n"), "the tail is kept from its first full line")
+    fcheck(out.contains("KB of the log skipped here"), "a marker says where bytes were skipped")
+
+    // Concurrent log growth between seekToEnd() and read() can produce head+tail > size: must not underflow UInt64.
+    let grown = String(decoding: LogExcerptLogic.join(head: Data(boot.utf8), tail: Data(end.utf8), size: 10), as: UTF8.self)
+    fcheck(grown.contains("… 0 KB of the log skipped here"), "growing log saturates skipped bytes to 0 instead of trapping")
+    fcheck(grown.hasPrefix("profile source: registered\nboot line 2\n"), "growing log still keeps the boot")
+    fcheck(grown.hasSuffix("[slowframe]\t9\nlast line\n"), "growing log still keeps the tail")
+
+    // Logs email subject/body when attaching the full logs zip vs standalone AIR report.
+    let env = AirReportLogic.EnvironmentInfo(appVersion: "1.0", deviceModel: "iPhone16,1", osVersion: "iOS 18.0")
+    fcheck(AirReportLogic.mailSubject(env: env, packCount: 2, includesLogs: true).contains("iBuilderNX Logs"), "logs email subject names Logs")
+    fcheck(AirReportLogic.mailBody(env: env, games: [], attachmentName: "iBuilderNX logs.zip", includesLogs: true).contains("iBuilderNX logs.zip"), "logs email body names the zip attachment")
 }
 
 private func testOverlayGamepadNavigation() {

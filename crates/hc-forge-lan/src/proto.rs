@@ -21,7 +21,7 @@
 
 use std::io::{Read, Write};
 
-use crate::crc::crc32;
+use crate::crc::{crc32, crc32_update};
 use crate::error::{Error, Result};
 
 pub const MAGIC: [u8; 8] = *b"IBFL0001";
@@ -118,29 +118,72 @@ impl Frame {
         })
     }
 
+    fn header_bytes(&self) -> [u8; HEADER_LEN] {
+        let mut head = [0u8; HEADER_LEN];
+        head[0..8].copy_from_slice(&MAGIC);
+        head[8] = self.kind as u8;
+        head[9] = self.flags;
+        head[10..12].copy_from_slice(&VERSION.to_le_bytes());
+        head[12..16].copy_from_slice(&(self.payload.len() as u32).to_le_bytes());
+        head[16..20].copy_from_slice(&crc32(&self.payload).to_le_bytes());
+        head
+    }
+
     /// Encodes header + payload. Infallible: the payload was checked by [`Frame::new`] (and every
     /// builder goes through it).
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(HEADER_LEN + self.payload.len());
-        out.extend_from_slice(&MAGIC);
-        out.push(self.kind as u8);
-        out.push(self.flags);
-        out.extend_from_slice(&VERSION.to_le_bytes());
-        out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(&crc32(&self.payload).to_le_bytes());
+        out.extend_from_slice(&self.header_bytes());
         out.extend_from_slice(&self.payload);
         out
     }
 
     pub fn write_to<W: Write>(&self, w: &mut W) -> Result<()> {
-        w.write_all(&self.encode())?;
+        let head = self.header_bytes();
+        w.write_all(&head)?;
+        if !self.payload.is_empty() {
+            w.write_all(&self.payload)?;
+        }
         w.flush()?;
         Ok(())
     }
 
-    /// Reads one frame. The header is validated first; a declared length over the cap is refused
-    /// without reading or allocating the payload.
-    pub fn read_from<R: Read>(r: &mut R) -> Result<Frame> {
+    /// Writes a `DATA` frame directly to `w` without allocating a temporary payload buffer.
+    pub fn write_data<W: Write>(w: &mut W, offset: u64, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() || bytes.len() > MAX_DATA_BYTES {
+            return Err(Error::Protocol(format!(
+                "DATA payload of {} bytes is outside 1..={MAX_DATA_BYTES}",
+                bytes.len()
+            )));
+        }
+        let payload_len = 8 + bytes.len();
+        if payload_len > MAX_FRAME_PAYLOAD {
+            return Err(Error::FrameTooLarge {
+                len: payload_len as u64,
+                max: MAX_FRAME_PAYLOAD,
+            });
+        }
+        let off_bytes = offset.to_le_bytes();
+        let crc = crc32_update(crc32(&off_bytes), bytes);
+        let mut head = [0u8; HEADER_LEN + 8];
+        head[0..8].copy_from_slice(&MAGIC);
+        head[8] = Kind::Data as u8;
+        head[9] = 0;
+        head[10..12].copy_from_slice(&VERSION.to_le_bytes());
+        head[12..16].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        head[16..20].copy_from_slice(&crc.to_le_bytes());
+        head[20..28].copy_from_slice(&off_bytes);
+        w.write_all(&head)?;
+        w.write_all(bytes)?;
+        w.flush()?;
+        Ok(())
+    }
+
+    /// Reads one frame into a reusable `payload` buffer, returning `(kind, flags)`.
+    ///
+    /// The header is validated first; a declared length over the cap is refused without reading or
+    /// allocating. When `payload` already has sufficient capacity, no new allocation occurs.
+    pub fn read_into<R: Read>(r: &mut R, payload: &mut Vec<u8>) -> Result<(Kind, u8)> {
         let mut head = [0u8; HEADER_LEN];
         read_exact_or_closed(r, &mut head)?;
         if head[0..8] != MAGIC {
@@ -159,19 +202,34 @@ impl Frame {
             return Err(Error::FrameTooLarge { len, max });
         }
         let expected = u32::from_le_bytes([head[16], head[17], head[18], head[19]]);
-        // read what arrives, never a buffer of the declared size up front: a header alone costs the peer nothing and us nothing
-        let mut payload = Vec::new();
-        let n = r.take(len).read_to_end(&mut payload)?;
-        if (n as u64) < len {
-            return Err(Error::Closed);
+        payload.clear();
+        let len_usize = len as usize;
+        if payload.capacity() >= len_usize {
+            // Buffer is already owned by the caller: read directly without reallocating.
+            payload.resize(len_usize, 0);
+            read_exact_or_closed(r, payload)?;
+        } else {
+            // Read what arrives, never a buffer of the declared size up front: a header alone costs the peer nothing and us nothing.
+            let n = r.take(len).read_to_end(payload)?;
+            if (n as u64) < len {
+                return Err(Error::Closed);
+            }
         }
-        let got = crc32(&payload);
+        let got = crc32(payload);
         if got != expected {
             return Err(Error::CrcMismatch { expected, got });
         }
+        Ok((kind, head[9]))
+    }
+
+    /// Reads one frame. The header is validated first; a declared length over the cap is refused
+    /// without reading or allocating the payload.
+    pub fn read_from<R: Read>(r: &mut R) -> Result<Frame> {
+        let mut payload = Vec::new();
+        let (kind, flags) = Self::read_into(r, &mut payload)?;
         Ok(Frame {
             kind,
-            flags: head[9],
+            flags,
             payload,
         })
     }
@@ -469,6 +527,13 @@ pub struct Data {
     pub bytes: Vec<u8>,
 }
 
+/// Borrowed view of a decoded `DATA` payload (zero-copy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataRef<'a> {
+    pub offset: u64,
+    pub bytes: &'a [u8],
+}
+
 impl Data {
     pub fn encode(&self) -> Result<Vec<u8>> {
         if self.bytes.is_empty() || self.bytes.len() > MAX_DATA_BYTES {
@@ -483,7 +548,8 @@ impl Data {
         Ok(out)
     }
 
-    pub fn decode(b: &[u8]) -> Result<Data> {
+    /// Zero-copy decode of a `DATA` payload, borrowing the bytes directly from `b`.
+    pub fn decode_ref(b: &[u8]) -> Result<DataRef<'_>> {
         let mut r = Reader::new(b);
         let offset = r.u64()?;
         let bytes = r.rest();
@@ -496,9 +562,14 @@ impl Data {
                 bytes.len()
             )));
         }
+        Ok(DataRef { offset, bytes })
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Data> {
+        let d = Self::decode_ref(b)?;
         Ok(Data {
-            offset,
-            bytes: bytes.to_vec(),
+            offset: d.offset,
+            bytes: d.bytes.to_vec(),
         })
     }
 }
@@ -618,14 +689,16 @@ impl Frame {
     }
 
     pub fn data(offset: u64, bytes: &[u8]) -> Result<Frame> {
-        Frame::new(
-            Kind::Data,
-            Data {
-                offset,
-                bytes: bytes.to_vec(),
-            }
-            .encode()?,
-        )
+        if bytes.is_empty() || bytes.len() > MAX_DATA_BYTES {
+            return Err(Error::Protocol(format!(
+                "DATA payload of {} bytes is outside 1..={MAX_DATA_BYTES}",
+                bytes.len()
+            )));
+        }
+        let mut payload = Vec::with_capacity(8 + bytes.len());
+        payload.extend_from_slice(&offset.to_le_bytes());
+        payload.extend_from_slice(bytes);
+        Frame::new(Kind::Data, payload)
     }
 
     pub fn end(e: &End) -> Result<Frame> {
@@ -850,5 +923,37 @@ mod tests {
             .encode()
             .is_err()
         );
+    }
+
+    #[test]
+    fn write_data_and_read_into_reuse_buffer_and_match_wire_format() {
+        let payload = vec![0x5Au8; MAX_DATA_BYTES];
+        let expected = Frame::data(0x1234_5678, &payload).unwrap().encode();
+        let mut wire = Vec::new();
+        Frame::write_data(&mut wire, 0x1234_5678, &payload).unwrap();
+        assert_eq!(wire, expected);
+
+        // Two back-to-back DATA frames read into the same buffer without reallocating after the first.
+        let mut stream = Vec::with_capacity(wire.len() * 2);
+        stream.extend_from_slice(&wire);
+        Frame::write_data(&mut stream, 0x1234_5678 + MAX_DATA_BYTES as u64, &payload).unwrap();
+
+        let mut cursor = std::io::Cursor::new(stream);
+        let mut buf = Vec::new();
+        let (k1, _) = Frame::read_into(&mut cursor, &mut buf).unwrap();
+        assert_eq!(k1, Kind::Data);
+        let d1 = Data::decode_ref(&buf).unwrap();
+        assert_eq!(d1.offset, 0x1234_5678);
+        assert_eq!(d1.bytes, payload.as_slice());
+
+        let ptr_after_first = buf.as_ptr();
+        let cap_after_first = buf.capacity();
+        let (k2, _) = Frame::read_into(&mut cursor, &mut buf).unwrap();
+        assert_eq!(k2, Kind::Data);
+        assert_eq!(buf.as_ptr(), ptr_after_first);
+        assert_eq!(buf.capacity(), cap_after_first);
+        let d2 = Data::decode_ref(&buf).unwrap();
+        assert_eq!(d2.offset, 0x1234_5678 + MAX_DATA_BYTES as u64);
+        assert_eq!(d2.bytes, payload.as_slice());
     }
 }

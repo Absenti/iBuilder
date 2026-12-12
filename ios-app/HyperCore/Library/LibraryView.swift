@@ -12,7 +12,8 @@ enum LaunchRecovery {
         ResumeBuild.shared.load(library: library)
         guard !done else { return nil }
         done = true
-        let previous = RunJournal.previousRun()
+        // `consumePendingRelaunchIfReady` (RootView) may have read it first: its verdict is then the one kept
+        let previous = RunJournal.previousRun() ?? RunJournal.lastVerdict
         ResumeBuild.shared.load(library: library)
         ResumeBuild.shared.presentAtLaunch(library: library, chain: chain, queue: queue)
         // « Médecin automatique »: the result of a test boot that ended with the process, or the crash a play run left (System/FlagDoctor.swift)

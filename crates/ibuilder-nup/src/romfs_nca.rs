@@ -466,9 +466,18 @@ fn dm_entries(root: &BTreeMap<Vec<u8>, Node>) -> Vec<Entry> {
 /// Reader callback used to stream a logical RomFS image from an NCA.
 pub type StreamFn<'a> = &'a dyn Fn(u64, &mut [u8]) -> std::result::Result<(), String>;
 type RomfsTables = ((u64, u64), [u8; 32], BTreeMap<Vec<u8>, Node>);
+type RomfsWindow = (hc_vfs::romfs::Header, (u64, u64), Vec<u8>, [u8; 32]);
 
 /// The RomFS tables of a logical stream: header, tables window, its hash, and the tree.
 fn read_tables(stream: StreamFn<'_>, len: u64) -> Result<RomfsTables> {
+    let (header, (from, to), window, sha) = read_window(stream, len)?;
+    let tree = romfs_tree(&header, &window, from)?;
+    Ok(((from, to), sha, tree))
+}
+
+/// [`read_tables`] without the tree: the header, the tables' range, their bytes and the hash of both
+/// (what [`Mount::open`] checks a descriptor against, without building a tree it would drop).
+fn read_window(stream: StreamFn<'_>, len: u64) -> Result<RomfsWindow> {
     let mut head = [0u8; hc_vfs::romfs::HEADER_LEN];
     if len < head.len() as u64 {
         bail!("RomFS: an image of {len} bytes has no header");
@@ -485,8 +494,7 @@ fn read_tables(stream: StreamFn<'_>, len: u64) -> Result<RomfsTables> {
     h.update(head);
     h.update(&window);
     let sha: [u8; 32] = h.finalize().into();
-    let tree = romfs_tree(&header, &window, from)?;
-    Ok(((from, to), sha, tree))
+    Ok((header, (from, to), window, sha))
 }
 
 fn count(tree: &BTreeMap<Vec<u8>, Node>) -> (usize, usize) {
@@ -719,30 +727,37 @@ fn write_descriptor_for(
         }],
     };
     let raw = sidecar.encode()?;
-    // The sidecar first, then the image renamed into place: an image never exists without the
-    // sidecar that makes its hole readable (the host refuses a DMROMFS2 image without one).
+    // The new image is written whole to `<image>.part` first, then the sidecar replaced, then the
+    // image renamed into place: a failed write (a full disk) leaves the old image with its own
+    // sidecar, and an image never goes live without the sidecar that makes its hole readable (the
+    // host refuses a DMROMFS2 image without one).  The `.part` is removed on any error.
     let src = sidecar_path(image);
-    let tmp = |p: &Path| {
-        let mut s = p.as_os_str().to_owned();
-        s.push(".part");
-        PathBuf::from(s)
-    };
+    let mut part = image.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
     if let Some(dir) = image.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    hc_core::util::write_atomic(&src, &raw).map_err(|e| Error::Msg(e.to_string()))?;
-    {
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(tmp(image))?;
-        f.set_len(end + idx.len() as u64)?;
-        f.write_all_at(&idx, end)?;
-        f.write_all_at(&head, 0)?;
-        f.sync_all().ok();
+    let r = (|| -> Result<()> {
+        {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&part)?;
+            f.set_len(end + idx.len() as u64)?;
+            f.write_all_at(&idx, end)?;
+            f.write_all_at(&head, 0)?;
+            f.sync_all().ok();
+        }
+        hc_core::util::write_atomic(&src, &raw).map_err(|e| Error::Msg(e.to_string()))?;
+        std::fs::rename(&part, image)?;
+        Ok(())
+    })();
+    if let Err(e) = r {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
     }
-    std::fs::rename(tmp(image), image)?;
     if let Some(dir) = image.parent()
         && let Ok(df) = File::open(dir)
     {
@@ -1033,11 +1048,10 @@ fn write_image_of(
         Ok(())
     })();
     drop(file);
-    if let Err(e) = r {
+    if let Err(e) = r.and_then(|()| std::fs::rename(&part, image).map_err(Error::from)) {
         let _ = std::fs::remove_file(&part);
         return Err(e);
     }
-    std::fs::rename(&part, image)?;
     let report = ImageReport {
         image: image.to_path_buf(),
         identity,
@@ -1092,7 +1106,7 @@ impl Mount {
             Ok(n) => Err(format!("{n} octets lus sur {}", buf.len())),
             Err(e) => Err(e.to_string()),
         };
-        let (tables, sha, _) = read_tables(&read, romfs.len())
+        let (_, tables, _, sha) = read_window(&read, romfs.len())
             .map_err(|e| Error::Msg(format!("{}: {e}", sidecar.display())))?;
         if tables != sc.tables || sha != sc.tables_sha256 {
             bail!(

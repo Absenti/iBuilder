@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # engine-patches-next/host/0014 (iBuilderNX, review of 0590 by Gemini, validated by the lead): paches/0007's prog_pend_skip no longer skips a draw that 0554 / 0590 / 0592 would never skip: such a draw waits for its library compiled from source.
 # Applied by the recipe (load/prebuild_loadable.sh, through engine-patches-next/load/0210) to the same copy of dm/gfx/nvn/nvn_mtl.m as paches/0007, 0008 and 0009, after them; on 100a5f2fe9e5
 # (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4) + engine-patches-next/ through 0592. It changes nvn_mtl.m only.
@@ -24,10 +25,10 @@
 # without the guard line 6 fail. Not verified on the iPhone.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 4b3fc4a..1e77f96 100644
+index b2d6cf7..9cb57e5 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -12007,6 +12007,7 @@ static int lib_copy_mode(void) {
+@@ -12516,6 +12516,7 @@ static int lib_copy_mode(void) {
  static _Atomic long g_src_compiled, g_src_failed, g_src_pend_n; static _Atomic uint64_t g_src_ns;
  static _Atomic uint64_t g_src_gen;   // compiles finished: a pending program asks again when it moved (prog_get)
  static __thread int t_src_budget, t_src_pending;   // set by prog_get around a graphics stage's shader_get (DM_PSO_NOWAIT); set when its library was left pending
@@ -35,7 +36,7 @@ index 4b3fc4a..1e77f96 100644
  static int pso_nowait_on(void); static uint64_t nw_left_ns(void); static void nw_spend_ns(uint64_t ns);   // paches/engine/0203: the switch and the frame's budget (submit thread)
  static NSString *src_sibling(NSString *path) {
      return [path hasSuffix:@".metallib"] ? [[path stringByDeletingPathExtension] stringByAppendingPathExtension:@"metal"] : nil;
-@@ -12043,7 +12044,7 @@ static int lib_copy_mode(void) {
+@@ -12552,7 +12553,7 @@ static int lib_copy_mode(void) {
  }
  static id<MTLLibrary> lib_from_source(NSString *path, NSData *src, NSError **err) {
      NSString *digest = lib_digest(src.bytes, src.length);
@@ -44,7 +45,7 @@ index 4b3fc4a..1e77f96 100644
      uint64_t t0 = budget ? bp_now() : 0, until = budget ? t0 + nw_left_ns() : 0;
      pthread_mutex_lock(&g_src_lib_mu);
      if (!g_src_libs) { g_src_libs = [NSMutableDictionary dictionary]; g_src_bad = [NSMutableDictionary dictionary]; g_src_busy = [NSMutableDictionary dictionary]; }
-@@ -12627,7 +12628,7 @@ static void prog_publish(NvProg *o) {
+@@ -13251,7 +13252,7 @@ static void prog_publish(NvProg *o) {
  // Asks again for the stages of pending program o (p's; a combined program's from its source programs) when a compile finished since, or the frame's budget has room to wait
  static void prog_again(prog_t *p, NvProg *o) {
      uint64_t gen = atomic_load(&g_src_gen);
@@ -53,7 +54,7 @@ index 4b3fc4a..1e77f96 100644
      o->pend_gen = gen;
      if (!o->comb) prog_fill(p, o, o->pend, program_depth_zero(p));
      else for (int st = 0; st < 5; st++) {
-@@ -14972,17 +14973,20 @@ static void bare_dims(NSUInteger *w, NSUInteger *h) {
+@@ -15611,17 +15612,20 @@ static void bare_dims(NSUInteger *w, NSUInteger *h) {
  // each character with a vertex-only draw that writes its blended bone matrices from slot 0 of one shared buffer, which the character's draws then read, and puts ORDER_PRIMITIVES before
  // the next character's: in one pass, the earlier character's later vertices read the next one's matrices (meshes stretched across the scene to another character, for a frame).
  // → the stages that write an image or a storage buffer: bit 0 vertex, bit 1 fragment, bit 2 another
@@ -82,7 +83,7 @@ index 4b3fc4a..1e77f96 100644
      if (pr) pr->c_sw = (int8_t)(w + 1);
      return w;
  }
-@@ -28477,11 +28481,40 @@ static __attribute__((noinline, cold)) void draw_passdump_cold(__unsafe_unretain
+@@ -29870,11 +29874,40 @@ static __attribute__((noinline, cold)) void draw_passdump_cold(__unsafe_unretain
  static uint64_t g_draw_cur_ps_pass, g_draw_mp_pass, g_draw_mp_gen;
  static __unsafe_unretained id<MTLDepthStencilState> g_draw_cur_ds;
  static uint64_t g_draw_cur_ds_pass;

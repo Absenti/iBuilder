@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
 #
@@ -65,10 +66,10 @@
 # Apply with: `patch -p1` at the root of the engine tree, after 0544 (scripts/build-host.sh does, in name order); scripts/build-host.sh's HOST_TESTS list runs t_pso_tail_workers.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index c2b61fa..5179c09 100644
+index 78d24b8..db1be09 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -18977,9 +18977,99 @@ void mtl_warm_pause(int on) {
+@@ -20033,9 +20033,101 @@ void mtl_warm_pause(int on) {
          MLOG("pipeline prewarm tail: %s", on ? "paused (graphics suspended: the app is in the background)" : "goes on (graphics resumed)");
  }
  static NSString *warm_tail_state_path(void) { NSString *u = pso_user_path(); return u ? [u.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_tail.tsv"] : nil; }
@@ -107,10 +108,12 @@ index c2b61fa..5179c09 100644
 +    NSMutableArray<WarmTask *> *pre = [NSMutableArray array], *first = [NSMutableArray array], *rest = [NSMutableArray array], *added = [NSMutableArray array];
 +    NSMutableSet<NSString *> *named = [NSMutableSet set];
 +    for (WarmTask *t in tasks) {
-+        NSArray<NSString *> *keys = t->kind == 0 || t->kind == 2 ? @[t->key] : [@[t->vkey] arrayByAddingObjectsFromArray:[@[t->fkey ?: @"", t->tkey ?: @""] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]]];
-+        [named addObjectsFromArray:keys];
++        NSString *keys[3]; int nk = 0;   // the task's shaders: its key, or its vertex key and the fragment / tessellation keys it has (no per-task predicate or array)
++        if (t->kind == 0 || t->kind == 2) keys[nk++] = t->key;
++        else { keys[nk++] = t->vkey; if (t->fkey.length) keys[nk++] = t->fkey; if (t->tkey.length) keys[nk++] = t->tkey; }
++        for (int i = 0; i < nk; i++) [named addObject:keys[i]];
 +        if (t->src != seed) { [pre addObject:t]; continue; }
-+        int all = 1; for (NSString *k in keys) if (![seen containsObject:k]) { all = 0; break; }
++        int all = 1; for (int i = 0; i < nk; i++) if (![seen containsObject:keys[i]]) { all = 0; break; }
 +        [(all ? first : rest) addObject:t];
 +    }
 +    long stale = 0;
@@ -169,7 +172,7 @@ index c2b61fa..5179c09 100644
  }
  static long warm_tail_resume_line(void) {   // the seed line the last start's tail got to (0: none, or another seed list)
      NSString *p = warm_tail_state_path(), *id_ = warm_seed_identity(); if (!p || !id_) return 0;
-@@ -18997,7 +19087,12 @@ static void warm_tail_save(long next) {   // crash-safe: a .tmp renamed over the
+@@ -20053,7 +20145,12 @@ static void warm_tail_save(long next) {   // crash-safe: a .tmp renamed over the
  static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent, long head_lines, long total_lines) {
      long n = (long)tasks.count, tail_lines = total_lines - head_lines;
      if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) return;   // the process or the graphics are ending: the tail is built at the next start
@@ -183,7 +186,7 @@ index c2b61fa..5179c09 100644
      atomic_store(&g_warm_bg, 1); atomic_store(&g_warm_running, 1);
      uint64_t t0 = bp_now();
      int bad_r = 0, bad_h = 0, resume = dm_env_flag("DM_PSO_TAIL_RESUME", 1, &bad_r), hot_ok = dm_env_flag("DM_PSO_TAIL_HOT", 0, &bad_h), seed = g_warm_seed_src;   // dm_envflag.h: on / off / 1 / 0 ...
-@@ -19007,46 +19102,73 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+@@ -20063,46 +20160,73 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
      if (user_only) { resume = 1; skip_line = LONG_MAX; }
      for (long i = from; i < n; i++) { WarmTask *t = tasks[(NSUInteger)i]; if (t->src != seed) continue; seed_tasks++; if (t->line >= seed_end) seed_end = t->line + 1; if (resume && t->line < skip_line) skipping++; }
      g_warm_tail_skipped = skipping > 0;
@@ -271,7 +274,7 @@ index c2b61fa..5179c09 100644
      } });
  }
  static void warm_start(void) {
-@@ -19076,7 +19198,7 @@ static void warm_start(void) {
+@@ -20132,7 +20256,7 @@ static void warm_start(void) {
      warm_budget_begin(!g_pre_tool);
      atomic_store(&g_warm_running, 1);
      if (prepare_on()) {
@@ -280,7 +283,7 @@ index c2b61fa..5179c09 100644
          if (skipped_community) atomic_store(&g_warm_capped, 1);
          if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
              MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
-@@ -19102,7 +19224,7 @@ static void warm_start(void) {
+@@ -20158,7 +20282,7 @@ static void warm_start(void) {
      dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-warm", attr);
      atomic_store(&g_warm_bg, 1);
      bg_async(q, ^{ @autoreleasepool {
@@ -290,10 +293,10 @@ index c2b61fa..5179c09 100644
          if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
              MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index a05719c..6c794e2 100644
+index 7702c4f..5ace11b 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -771,6 +771,13 @@ t_pso_tail_resume: t_pso_tail_resume.m $(MTL_T_DEP)
+@@ -874,6 +874,13 @@ t_pso_tail_resume: t_pso_tail_resume.m $(MTL_T_DEP)
  check_t_pso_tail_resume: t_pso_tail_resume
  	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_tail_resume
  	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_tail_resume
@@ -657,10 +660,10 @@ index e8f0340..cd70fc6 100644
      unsetenv("DM_PSO_PREPARE_PERCENT"); unsetenv("DM_PSO_PREPARE_TAIL");
      setenv("DM_PSO_TAIL_RESUME", "0", 1); setenv("DM_PSO_TAIL_HOT", "1", 1);   // engine-patches/0415: this test is 0413's; the tail's position file and heat wait are t_pso_tail_resume's
 diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
-index 7070731..ae84524 100644
+index 2ce7bf8..1fe96fe 100644
 --- a/docs/env_switches.tsv
 +++ b/docs/env_switches.tsv
-@@ -449,6 +449,9 @@ DM_PSO_PREPARE	switch	`0` runs the prewarm in the background while the game star
+@@ -451,6 +451,9 @@ DM_PSO_PREPARE	switch	`0` runs the prewarm in the background while the game star
  DM_PSO_PREPARE_THREADS	switch	`=<n>`: the workers of the prepare step that builds the prewarm lists before the first frame (default: the device's active cores)
  DM_PSO_PULL_ALL	diagnostic	`=1`: every draw that has a pulling pipeline draws with it, never with the pipeline for its vertex layout
  DM_PSO_RECORD	path	`=<file>`: appends the shaders and pipelines used in the run to that file, for re-recording the prewarm manifest

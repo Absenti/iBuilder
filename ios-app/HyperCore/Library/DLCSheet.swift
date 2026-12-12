@@ -41,29 +41,33 @@ enum DLCStore {
         FileManager.default.fileExists(atPath: listURL(id).path)
     }
 
+    /// The entries `discoveredFiles` looks through: `dir` (and `Engine.importsDir` when using default `Engine.gamesDir`), in that order.  Listed once
+    /// by a caller that asks for many games (`Shelf.items`, at every render).
+    static func listing(in dir: URL = Engine.gamesDir) -> [URL] {
+        let dirs = dir == Engine.gamesDir ? [Engine.gamesDir, Engine.importsDir] : [dir]
+        return dirs.flatMap { (try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [] }
+    }
+
     /// The files of `dir` (and `Engine.importsDir` when using default `Engine.gamesDir`) whose filename's `[ID]` says they are DLCs of `id` (`.nsp`/`.xci`/`.nsz`/`.xcz`), sorted by name.
-    static func discoveredFiles(for id: String, in dir: URL = Engine.gamesDir) -> [URL] {
+    /// `listing`: those folders' entries already listed (`listing(in:)`).
+    static func discoveredFiles(for id: String, in dir: URL = Engine.gamesDir, listing: [URL]? = nil) -> [URL] {
         let want = id.uppercased()
         guard !want.isEmpty else { return [] }
-        let dirs = dir == Engine.gamesDir ? [Engine.gamesDir, Engine.importsDir] : [dir]
         var seen = Set<String>()
         var found: [URL] = []
-        for d in dirs {
-            guard let entries = try? FileManager.default.contentsOfDirectory(at: d, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
-            for u in entries where ["nsp", "xci", "nsz", "xcz"].contains(u.pathExtension.lowercased()) {
-                guard let tid = FolderScan.titleId(in: u.lastPathComponent),
-                      case .dlc(let of) = ContentKind.of(titleId: tid),
-                      of == want else { continue }
-                if seen.insert(u.lastPathComponent.lowercased()).inserted {
-                    found.append(u)
-                }
+        for u in listing ?? Self.listing(in: dir) where ["nsp", "xci", "nsz", "xcz"].contains(u.pathExtension.lowercased()) {
+            guard let tid = FolderScan.titleId(in: u.lastPathComponent),
+                  case .dlc(let of) = ContentKind.of(titleId: tid),
+                  of == want else { continue }
+            if seen.insert(u.lastPathComponent.lowercased()).inserted {
+                found.append(u)
             }
         }
         return found.sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
     }
 
-    private static func discoveredEntries(for id: String, in dir: URL = Engine.gamesDir) -> [DLCListLogic.DiscoveredFile] {
-        discoveredFiles(for: id, in: dir).map { url in
+    private static func discoveredEntries(for id: String, in dir: URL = Engine.gamesDir, listing: [URL]? = nil) -> [DLCListLogic.DiscoveredFile] {
+        discoveredFiles(for: id, in: dir, listing: listing).map { url in
             let mod = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
             return DLCListLogic.DiscoveredFile(storedPath: stored(path: url), modifiedAt: mod)
         }
@@ -77,14 +81,14 @@ enum DLCStore {
     }
 
     /// Stored paths for `id`: merges `dlc.list` with newly arrived DLCs in `dir` that were not manually removed.
-    static func effectiveStored(_ id: String, in dir: URL = Engine.gamesDir) -> [String] {
+    static func effectiveStored(_ id: String, in dir: URL = Engine.gamesDir, listing: [URL]? = nil) -> [String] {
         let (text, mod) = readListWithMtime(id)
-        return DLCListLogic.effectiveStored(listText: text, listModifiedAt: mod, discovered: discoveredEntries(for: id, in: dir))
+        return DLCListLogic.effectiveStored(listText: text, listModifiedAt: mod, discovered: discoveredEntries(for: id, in: dir, listing: listing))
     }
 
     /// The files of the list that are still there, as absolute paths.
-    static func files(_ id: String, in dir: URL = Engine.gamesDir) -> [URL] {
-        effectiveStored(id, in: dir).map(url(forStored:)).filter { FileManager.default.fileExists(atPath: $0.path) }
+    static func files(_ id: String, in dir: URL = Engine.gamesDir, listing: [URL]? = nil) -> [URL] {
+        effectiveStored(id, in: dir, listing: listing).map(url(forStored:)).filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     /// What the chain's config key `nsp_dlc` says: the files, `|`-separated (`ibuilder_pipeline::config::NSP_DLC_SEP`); empty for none.
@@ -209,8 +213,15 @@ struct DLCRow: View {
         Button { show = true } label: { ListRow(title: "DLC", value: line, symbol: "puzzlepiece.extension") }
             .buttonStyle(.plain)
             .accessibilityIdentifier("game-dlc")
-            .onAppear { line = id.isEmpty ? "—" : DLCStore.summary(id) }
-            .sheet(isPresented: $show, onDismiss: { line = id.isEmpty ? "—" : DLCStore.summary(id) }) { DLCSheet(item: item, id: id) }
+            .task { await loadLine() }
+            .sheet(isPresented: $show, onDismiss: { Task { await loadLine() } }) { DLCSheet(item: item, id: id) }
+    }
+
+    /// `DLCStore.summary` reads every attached file's headers (`ibuilder_dlc_inspect`): off the main thread.
+    private func loadLine() async {
+        guard !id.isEmpty else { line = "—"; return }
+        let id = id
+        line = await Task.detached(priority: .userInitiated) { DLCStore.summary(id) }.value
     }
 }
 
@@ -224,6 +235,8 @@ struct DLCSheet: View {
     @State private var attached: [Row] = []
     @State private var message = ""
     @State private var picking = false
+    /// files picked in Files being copied and checked (off the main thread; several GB can take a while)
+    @State private var copying = false
     @State private var offers: [Offer] = []
     /// the updates / DLCs of this game a source holds and this device does not: « Depuis le NAS… » (`CompanionChoiceSheet`)
     @State private var nasOffer: SourceStore.CompanionChoice?
@@ -300,7 +313,12 @@ struct DLCSheet: View {
                         }
                     }
 
-                    if !message.isEmpty { Text(message).font(Theme.body(12)).foregroundStyle(Theme.muted) }
+                    if copying {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(String(localized: "Copie et vérification du DLC… Garde l'app ouverte.")).font(Theme.body(12)).foregroundStyle(Theme.muted)
+                        }
+                    } else if !message.isEmpty { Text(message).font(Theme.body(12)).foregroundStyle(Theme.muted) }
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 16)
@@ -318,6 +336,7 @@ struct DLCSheet: View {
                 CapsuleButton(title: "Ajouter depuis Fichiers…", symbol: "folder.badge.plus", height: 50) {
                     picking = true
                 }
+                .disabled(copying)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 10)
@@ -327,8 +346,14 @@ struct DLCSheet: View {
         .onAppear { reload() }
         .onReceive(NotificationCenter.default.publisher(for: SourceStore.landed)) { _ in reload() }
         .safeFileImporter(isPresented: $picking, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            guard case .success(let urls) = result else { return }
-            importFromFiles(urls)
+            switch result {
+            case .success(let urls): importFromFiles(urls)
+            case .failure(let error):
+                // « Annuler » in the copy picker (ImportMode.copyOnly) comes back as userCancelled: not a failure
+                if (error as? CocoaError)?.code != .userCancelled {
+                    message = String(localized: "Les fichiers choisis n'ont pas pu être ouverts : \(error.localizedDescription)")
+                }
+            }
         }
         // « Mises à jour et DLC » for this game (no « Jeu seul »): what is checked is downloaded into games/, where the game picks it up like a file added from Files
         .sheet(item: $nasChoice, onDismiss: { reload() }) { choice in CompanionChoiceSheet(choice: choice) }
@@ -376,6 +401,26 @@ struct DLCSheet: View {
     /// Files picked in Files: copied (cloned when it can be) into a hidden folder of `games/` (`.dlc-import-<UUID>/`), checked there, and moved to
     /// `games/<name>` only when accepted: a refused file never replaces a file of the same name that was already there (`DLCImportStaging`).
     private func importFromFiles(_ urls: [URL]) {
+        guard !urls.isEmpty, !copying else { return }
+        copying = true
+        message = ""
+        let id = id
+        Task.detached(priority: .userInitiated) {
+            let (ok, refused) = Self.copyAndCheck(urls, id: id)
+            await MainActor.run {
+                copying = false
+                library.refresh()
+                reload()
+                var out = ""
+                if !ok.isEmpty { out += String(localized: "Ajouté : \(ok.joined(separator: ", ")). Reconstruis le jeu pour l'inclure. ") }
+                if !refused.isEmpty { out += String(localized: "Refusé : \(refused.joined(separator: " ; ")).") }
+                message = out.isEmpty ? String(localized: "Rien n'a été choisi.") : out
+            }
+        }
+    }
+
+    /// The copies and checks of `importFromFiles`, off the main thread (multi-GB copies would freeze the sheet).
+    nonisolated private static func copyAndCheck(_ urls: [URL], id: String) -> (ok: [String], refused: [String]) {
         var ok: [String] = [], refused: [String] = []
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
@@ -392,12 +437,7 @@ struct DLCSheet: View {
             DLCStore.add(id, file: dest)
             ok.append("\(name) (\(found.count) DLC)")
         }
-        library.refresh()
-        reload()
-        var out = ""
-        if !ok.isEmpty { out += String(localized: "Ajouté : \(ok.joined(separator: ", ")). Reconstruis le jeu pour l'inclure. ") }
-        if !refused.isEmpty { out += String(localized: "Refusé : \(refused.joined(separator: " ; ")).") }
-        message = out.isEmpty ? String(localized: "Rien n'a été choisi.") : out
+        return (ok, refused)
     }
 
     private func attach(_ file: URL) {

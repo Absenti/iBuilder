@@ -146,6 +146,7 @@ pub fn parse_pchtxt(text: &str, mod_name: &str, source: &str) -> Result<Vec<Patc
     let mut comment = String::new();
     let mut cur: Option<usize> = None;
     let mut count = 0usize;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let text = strip_block_comments(text);
     for raw in pyfmt::splitlines(&text) {
         let line = pyfmt::strip(raw);
@@ -165,6 +166,7 @@ pub fn parse_pchtxt(text: &str, mod_name: &str, source: &str) -> Result<Vec<Patc
             let key = word.first().map(|w| w.to_lowercase()).unwrap_or_default();
             if let Some(hex) = key.strip_prefix("nsobid-") {
                 bid = Some(hex.to_uppercase());
+                shift = 0;
                 cur = None;
             } else if key == "flag" && word.len() > 1 {
                 let parts = pyfmt::split_ws(word[1]);
@@ -199,6 +201,7 @@ pub fn parse_pchtxt(text: &str, mod_name: &str, source: &str) -> Result<Vec<Patc
             } else if key == "stop" {
                 cur = None;
                 bid = None;
+                shift = 0;
             }
             continue;
         }
@@ -265,16 +268,23 @@ pub fn parse_pchtxt(text: &str, mod_name: &str, source: &str) -> Result<Vec<Patc
     Ok(patches)
 }
 
+/// Does a file's build id (at least 16 hex digits; a trailing run of zero bytes is dropped by some tools) name an NSO whose id is `nso_hex` (hex)?
+pub(crate) fn bid_hex_matches(wanted_hex: &str, nso_hex: &str) -> bool {
+    if wanted_hex.chars().count() < 16 || !pyfmt::hex_match(wanted_hex) {
+        return false;
+    }
+    // whole zero bytes only: trimming single '0' digits made "...6780" the prefix "...678", matching "...6781..."
+    let mut w = wanted_hex.to_uppercase();
+    while w.len() >= 2 && w.ends_with("00") {
+        w.truncate(w.len() - 2);
+    }
+    !w.is_empty() && nso_hex.to_uppercase().starts_with(&w)
+}
+
 /// `bid_matches(wanted_hex, nso_bid)`: does a file's build id (at least 16 hex digits: cheat sites name theirs by the first 8 bytes, Atmosphere's own files
 /// carry the whole id, a trailing run of zero bytes is dropped by some tools) name this NSO's build id (0x20 bytes)?
 pub fn bid_matches(wanted_hex: &str, nso_bid: &[u8]) -> bool {
-    let w = wanted_hex.to_uppercase();
-    let w = w.trim_end_matches('0');
-    let full = pyfmt::hex_upper(nso_bid);
-    wanted_hex.chars().count() >= 16
-        && pyfmt::hex_match(wanted_hex)
-        && !w.is_empty()
-        && full.starts_with(w)
+    bid_hex_matches(wanted_hex, &pyfmt::hex_upper(nso_bid))
 }
 
 pub fn stem_bid(filename: &str) -> Option<String> {
@@ -351,4 +361,51 @@ pub fn exefs_patches(
         }
     }
     Ok((out, skipped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bid_matches_strips_whole_zero_bytes_only() {
+        let mut nso_bid = [0u8; 32];
+        nso_bid[..8].copy_from_slice(&[0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x81]);
+        // "...6780" must NOT match "...6781" (single trailing '0' nibble is significant)
+        assert!(!bid_matches("ABCDEF0123456780", &nso_bid));
+        assert!(bid_matches("ABCDEF0123456781", &nso_bid));
+        // Trailing whole zero bytes ("00") are stripped
+        let mut nso_bid2 = [0u8; 32];
+        nso_bid2[..7].copy_from_slice(&[0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67]);
+        assert!(bid_matches("ABCDEF0123456700", &nso_bid2));
+        assert!(bid_matches("ABCDEF01234567000000", &nso_bid2));
+        assert!(!bid_matches("0000000000000000", &nso_bid2));
+    }
+
+    #[test]
+    fn parse_pchtxt_resets_shift_on_stop_and_nsobid_and_strips_bom() {
+        let text = "\u{feff}@nsobid-1111222233334444\n\
+            @flag offset_shift 0x100\n\
+            @enabled\n\
+            00000200 1F2003D5\n\
+            @stop\n\
+            @nsobid-5555666677778888\n\
+            @enabled\n\
+            00000200 1F2003D5\n\
+            @flag offset_shift 0x200\n\
+            @nsobid-9999AAAABBBBCCCC\n\
+            @enabled\n\
+            00000200 1F2003D5\n";
+        let patches = parse_pchtxt(text, "m", "p.pchtxt").unwrap();
+        assert_eq!(patches.len(), 3);
+        // First build: 0x200 + 0x100 - 0x100 = 0x200
+        assert_eq!(patches[0].bid, "1111222233334444");
+        assert_eq!(patches[0].writes[0].0, 0x200);
+        // Second build after @stop: shift reset to 0 -> 0x200 + 0 - 0x100 = 0x100
+        assert_eq!(patches[1].bid, "5555666677778888");
+        assert_eq!(patches[1].writes[0].0, 0x100);
+        // Third build after @nsobid- without @stop: shift reset to 0 -> 0x200 + 0 - 0x100 = 0x100
+        assert_eq!(patches[2].bid, "9999AAAABBBBCCCC");
+        assert_eq!(patches[2].writes[0].0, 0x100);
+    }
 }

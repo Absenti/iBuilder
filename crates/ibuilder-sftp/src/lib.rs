@@ -47,8 +47,10 @@ pub const SKIP_NAMES: [&str; 9] = [
     "Exports",
     "SaveBackups",
 ];
-/// At most this many subfolders are read (by name), as for a Files folder.
-pub const MAX_SUBFOLDERS: usize = 200;
+/// At most this many subfolders are read (by name, both levels together), as for a Files folder.
+pub const MAX_SUBFOLDERS: usize = 400;
+/// How many levels of subfolders are read under the chosen folder, as for a Files folder.
+pub const MAX_DEPTH: usize = 2;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -334,14 +336,21 @@ async fn session_with(
     tokio::time::timeout(STEP_TIMEOUT, authenticate(&mut h, login.user, login.auth))
         .await
         .map_err(|_| Error::Timeout("authentification"))??;
-    let channel = h.channel_open_session().await.map_err(ssh_err)?;
-    channel
-        .request_subsystem(true, "sftp")
+    let channel = tokio::time::timeout(STEP_TIMEOUT, h.channel_open_session())
         .await
+        .map_err(|_| Error::Timeout("canal SSH"))?
         .map_err(ssh_err)?;
-    let sftp = SftpSession::new_with_config(channel.into_stream(), cfg)
+    tokio::time::timeout(STEP_TIMEOUT, channel.request_subsystem(true, "sftp"))
         .await
-        .map_err(|e| Error::Sftp(e.to_string()))?;
+        .map_err(|_| Error::Timeout("sous-système SFTP"))?
+        .map_err(ssh_err)?;
+    let sftp = tokio::time::timeout(
+        STEP_TIMEOUT,
+        SftpSession::new_with_config(channel.into_stream(), cfg),
+    )
+    .await
+    .map_err(|_| Error::Timeout("session SFTP"))?
+    .map_err(|e| Error::Sftp(e.to_string()))?;
     Ok((h, sftp))
 }
 
@@ -368,8 +377,9 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
-/// The regular files of `folder` (the login folder when empty) and of its direct subfolders (the first [`MAX_SUBFOLDERS`] by name, NAS system folders left
-/// out). Entries only: nothing is opened. Returns the entries, the folder as the server names it, and a note when subfolders were cut.
+/// The regular files of `folder` (the login folder when empty) and of its subfolders down to [`MAX_DEPTH`] levels (at most [`MAX_SUBFOLDERS`] subfolders
+/// in all, by name, the first level first; NAS system folders left out, folder links not entered). Entries only: nothing is opened. Returns the entries,
+/// the folder as the server names it, and a note when subfolders were cut.
 pub fn list(login: &Login<'_>, folder: &str) -> Result<(Vec<Entry>, String, Option<String>)> {
     runtime()?.block_on(async {
         let (h, sftp) = session(login).await?;
@@ -378,8 +388,8 @@ pub fn list(login: &Login<'_>, folder: &str) -> Result<(Vec<Entry>, String, Opti
             .map_err(|_| Error::Timeout("dossier"))?
             .map_err(sftp_err)?;
         let mut out = Vec::new();
-        let mut subs: Vec<String> = Vec::new();
         let top = tokio::time::timeout(STEP_TIMEOUT, sftp.read_dir(root.as_str())).await.map_err(|_| Error::Timeout("liste"))?.map_err(sftp_err)?;
+        let mut level: Vec<String> = Vec::new();
         for e in top {
             let name = e.file_name();
             if name.starts_with('.') {
@@ -390,7 +400,7 @@ pub fn list(login: &Login<'_>, folder: &str) -> Result<(Vec<Entry>, String, Opti
             let ft = e.file_type();
             if ft.is_dir() {
                 if !SKIP_NAMES.contains(&name.as_str()) {
-                    subs.push(name);
+                    level.push(name);
                 }
             } else if ft.is_file() {
                 out.push(Entry { rel: name, path, size: md.len() });
@@ -403,21 +413,36 @@ pub fn list(login: &Login<'_>, folder: &str) -> Result<(Vec<Entry>, String, Opti
                 }
             }
         }
-        subs.sort();
-        let note = (subs.len() > MAX_SUBFOLDERS)
-            .then(|| format!("Seuls les {MAX_SUBFOLDERS} premiers sous-dossiers (par nom) ont été lus : choisis un dossier plus étroit."));
-        subs.truncate(MAX_SUBFOLDERS);
-        for sub in subs {
-            let dir = join(&root, &sub);
-            let Ok(Ok(rd)) = tokio::time::timeout(STEP_TIMEOUT, sftp.read_dir(dir.as_str())).await else { continue };
-            for e in rd {
-                let name = e.file_name();
-                if name.starts_with('.') || !e.file_type().is_file() {
-                    continue;
-                }
-                out.push(Entry { rel: format!("{sub}/{name}"), path: join(&dir, &name), size: e.metadata().len() });
+        // one level at a time, each sorted by name, until MAX_DEPTH or the folder budget runs out
+        let mut budget = MAX_SUBFOLDERS;
+        let mut cut = false;
+        for depth in 1..=MAX_DEPTH {
+            level.sort();
+            if level.len() > budget {
+                cut = true;
+                level.truncate(budget);
             }
+            budget -= level.len();
+            let mut next: Vec<String> = Vec::new();
+            for sub in std::mem::take(&mut level) {
+                let dir = join(&root, &sub);
+                let Ok(Ok(rd)) = tokio::time::timeout(STEP_TIMEOUT, sftp.read_dir(dir.as_str())).await else { continue };
+                for e in rd {
+                    let name = e.file_name();
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    let ft = e.file_type();
+                    if ft.is_file() {
+                        out.push(Entry { rel: format!("{sub}/{name}"), path: join(&dir, &name), size: e.metadata().len() });
+                    } else if ft.is_dir() && depth < MAX_DEPTH && !SKIP_NAMES.contains(&name.as_str()) {
+                        next.push(format!("{sub}/{name}"));
+                    }
+                }
+            }
+            level = next;
         }
+        let note = cut.then(|| format!("Seuls les {MAX_SUBFOLDERS} premiers sous-dossiers (par nom) ont été lus : choisis un dossier plus étroit."));
         out.sort_by(|a, b| a.rel.cmp(&b.rel));
         let _ = sftp.close().await;
         let _ = h.disconnect(russh::Disconnect::ByApplication, "", "en").await;

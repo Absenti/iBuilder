@@ -14,11 +14,29 @@ fn doboz_as_python() {
     let (mut ok, mut errs) = (0, 0);
     for line in text.lines() {
         let (input, rest) = line.split_once(' ').unwrap();
-        let got = doboz(&unhex(input));
+        let raw = unhex(input);
+        let got = doboz(&raw, None);
         match rest.split_once(' ').unwrap_or((rest, "")) {
             ("OK", out) => {
-                assert_eq!(got.as_deref(), Ok(unhex(out).as_slice()), "{input}");
-                ok += 1;
+                let want = unhex(out);
+                // Python's unchecked loop allowed a match copy to overrun the header's declared size;
+                // our hardened decoder rejects match copies that exceed `size`.
+                let w = (((raw[0] >> 3) & 7) + 1) as usize;
+                let declared: u128 = raw[1..1 + w]
+                    .iter()
+                    .rev()
+                    .fold(0u128, |a, &b| (a << 8) | b as u128);
+                if (want.len() as u128) > declared {
+                    let e = got.unwrap_err();
+                    assert!(
+                        e.value && e.msg == "doboz match exceeds output size",
+                        "{input}: {e:?}"
+                    );
+                    errs += 1;
+                } else {
+                    assert_eq!(got.as_deref(), Ok(want.as_slice()), "{input}");
+                    ok += 1;
+                }
             }
             ("VE", msg) => {
                 let e = got.unwrap_err();

@@ -36,14 +36,18 @@ pub fn sha256_file(p: &Path) -> io::Result<[u8; 32]> {
 
 /// [`sha256_file`] that stops with [`cancelled_error`] once `stop` is set, looked at every MiB.
 pub fn sha256_file_until(p: &Path, stop: &AtomicBool) -> io::Result<[u8; 32]> {
+    let mut buf = vec![0u8; 1 << 20];
+    sha256_file_until_with_buf(p, stop, &mut buf)
+}
+
+fn sha256_file_until_with_buf(p: &Path, stop: &AtomicBool, buf: &mut [u8]) -> io::Result<[u8; 32]> {
     let mut f = File::open(p)?;
     let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
     loop {
         if stop.load(Ordering::Relaxed) {
             return Err(cancelled_error());
         }
-        let n = f.read(&mut buf)?;
+        let n = f.read(buf)?;
         if n == 0 {
             break;
         }
@@ -101,14 +105,17 @@ pub fn code_resources_until(
                 let sealed = &sealed;
                 let stop = &stop;
                 s.spawn(move || {
+                    let mut buf = vec![0u8; 1 << 20];
                     (t..sealed.len())
                         .step_by(n)
                         .map(|i| {
                             let mut e = Value::dict();
                             let r = match &sealed[i].content {
                                 _ if stop.load(Ordering::Relaxed) => Err(cancelled_error()),
-                                SealSource::File(p) => sha256_file_until(p, stop)
-                                    .map(|h| e.set("hash2", Value::Data(h.to_vec()))),
+                                SealSource::File(p) => {
+                                    sha256_file_until_with_buf(p, stop, &mut buf)
+                                        .map(|h| e.set("hash2", Value::Data(h.to_vec())))
+                                }
                                 SealSource::Bytes(b) => {
                                     e.set("hash2", Value::Data(Sha256::digest(b).to_vec()));
                                     Ok(())
@@ -238,6 +245,45 @@ mod tests {
             code_resources(files(), &[]).unwrap(),
             code_resources_until(files(), &[], &|| false).unwrap()
         );
+    }
+
+    /// Reusing the per-thread 1 MiB buffer across multiple files produces identical digests to hashing each file independently.
+    #[test]
+    fn reused_worker_buffer_hashes_multiple_files_identically() {
+        let dir = std::env::temp_dir().join(format!("seal-buf-reuse-{}", std::process::id()));
+        fs_reset(&dir);
+        let paths: Vec<_> = (0..16)
+            .map(|i| {
+                let p = dir.join(format!("file_{i:02}.bin"));
+                let data: Vec<u8> = (0..(i * 1024 + i))
+                    .map(|b| ((b + i) & 0xFF) as u8)
+                    .collect();
+                std::fs::write(&p, &data).unwrap();
+                p
+            })
+            .collect();
+        let by_file: Vec<Sealed<'_>> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Sealed {
+                path: format!("f{i:02}.bin"),
+                content: SealSource::File(p),
+            })
+            .collect();
+        let raw_bytes: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+        let by_bytes: Vec<Sealed<'_>> = raw_bytes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| Sealed {
+                path: format!("f{i:02}.bin"),
+                content: SealSource::Bytes(b),
+            })
+            .collect();
+        assert_eq!(
+            code_resources(by_file, &[]).unwrap(),
+            code_resources(by_bytes, &[]).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn fs_reset(dir: &Path) {

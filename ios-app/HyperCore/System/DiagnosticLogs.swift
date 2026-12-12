@@ -6,7 +6,7 @@ enum DiagnosticLogs {
     /// The decisions journal (`hc_core::decisions`, 256 KiB per file, the `.1` the previous generation) is « Pourquoi ? »'s source.
     static let logNames = ["gameapp.chain.log", "pipeline.stages.log", "gameapp.guest.log", "gameapp.ui.log",
                            "gameapp.decisions.tsv.1", "gameapp.decisions.tsv"]
-    /// The tail of each log that is shared (the share sheet does not need megabytes).
+    /// The bytes of each log that are shared (the share sheet does not need megabytes): its head and its tail above that.
     static let tailBytes = 512 * 1024
 
     /// The scrubbed tail of each log (and the previous run's verdict) written into a new folder of tmp/ (`TempSweepLogic` knows its name).
@@ -72,15 +72,19 @@ enum DiagnosticLogs {
         return (try? Data(LogRedactor.redact(String(decoding: data, as: UTF8.self)).utf8).write(to: dest)) != nil ? dest : nil
     }
 
+    /// The whole log when it fits `tailBytes`, else its head (the boot) and its tail, a marker between (`LogExcerptLogic`).
     private static func tail(of url: URL) -> Data? {
         guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? h.close() }
         let size = (try? h.seekToEnd()) ?? 0
-        try? h.seek(toOffset: size > UInt64(tailBytes) ? size - UInt64(tailBytes) : 0)
-        var data = (try? h.readToEnd()) ?? Data()
-        // a tail starts mid-line: the first partial line is dropped so a cut multi-byte character or half a secret is not shared
-        if size > UInt64(tailBytes), let nl = data.firstIndex(of: 0x0A) { data = data.suffix(from: data.index(after: nl)) }
-        return data
+        let plan = LogExcerptLogic.plan(size: size, budget: UInt64(tailBytes))
+        try? h.seek(toOffset: 0)
+        if plan.whole { return (try? h.read(upToCount: tailBytes)) ?? Data() }
+        let head = (try? h.read(upToCount: Int(plan.head))) ?? Data()
+        try? h.seek(toOffset: plan.tailFrom)
+        let tailCount = Int(min(size - plan.tailFrom, UInt64(tailBytes)))
+        let tail = (try? h.read(upToCount: tailCount)) ?? Data()
+        return LogExcerptLogic.join(head: head, tail: tail, size: size)
     }
 }
 
@@ -90,6 +94,8 @@ enum AirReportStore {
     struct Payload: Identifiable {
         let id = UUID()
         let url: URL
+        let mimeType: String
+        let fileName: String
         let recipient: String?
         let subject: String
         let body: String
@@ -182,13 +188,26 @@ enum AirReportStore {
 
     static func preparePayload(docs: URL = Engine.documents) -> Payload? {
         let (env, games, text) = buildReport(docs: docs)
+        if docs == Engine.documents, let zipURL = DiagnosticLogs.zip(name: "iBuilderNX") {
+            let name = zipURL.lastPathComponent
+            return Payload(
+                url: zipURL,
+                mimeType: "application/zip",
+                fileName: name,
+                recipient: recipientEmail(),
+                subject: AirReportLogic.mailSubject(env: env, packCount: games.count, includesLogs: true),
+                body: AirReportLogic.mailBody(env: env, games: games, attachmentName: name, includesLogs: true)
+            )
+        }
         let dest = FileManager.default.temporaryDirectory.appendingPathComponent(AirReportLogic.reportFileName)
         guard (try? Data(text.utf8).write(to: dest, options: .atomic)) != nil else { return nil }
         return Payload(
             url: dest,
+            mimeType: "text/plain",
+            fileName: AirReportLogic.reportFileName,
             recipient: recipientEmail(),
-            subject: AirReportLogic.mailSubject(env: env, packCount: games.count),
-            body: AirReportLogic.mailBody(env: env, games: games)
+            subject: AirReportLogic.mailSubject(env: env, packCount: games.count, includesLogs: false),
+            body: AirReportLogic.mailBody(env: env, games: games, attachmentName: AirReportLogic.reportFileName, includesLogs: false)
         )
     }
 

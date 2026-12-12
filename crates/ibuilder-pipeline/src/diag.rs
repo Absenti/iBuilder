@@ -30,6 +30,8 @@ use std::time::Instant;
 
 /// the newest sessions kept
 const KEEP_SESSIONS: usize = 6;
+/// the newest host memory files (`memstat-<session>.tsv`) kept
+const KEEP_MEMSTAT: usize = 8;
 /// the size at which only the lines that matter are still written
 const CAP: u64 = 12 << 20;
 
@@ -109,6 +111,26 @@ fn rotate(dir: &Path, keep_new: &str) {
     let extra = mine.len().saturating_sub(KEEP_SESSIONS - 1);
     for (_, p) in mine.into_iter().take(extra) {
         let _ = fs::remove_file(p);
+    }
+}
+
+/// The host's per-second memory files (`memstat-<session>.tsv` and its `.regions`), one per game launch: only the newest `KEEP_MEMSTAT - 1` are kept
+/// beside the one `keep_new` is about to make (nothing else removed them: they piled up in a folder the Files app does not show).
+fn rotate_memstat(dir: &Path, keep_new: &str) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut mine: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            (n.starts_with("memstat-") && n.ends_with(".tsv") && n != keep_new)
+                .then(|| (n, e.path()))
+        })
+        .collect();
+    mine.sort();
+    let extra = mine.len().saturating_sub(KEEP_MEMSTAT - 1);
+    for (n, p) in mine.into_iter().take(extra) {
+        let _ = fs::remove_file(&p);
+        let _ = fs::remove_file(dir.join(format!("{n}.regions")));
     }
 }
 
@@ -277,7 +299,9 @@ pub fn host_env(ctx: &Ctx) {
         return;
     }
     let session = session_id(ctx.docs.root());
-    let memstat = d.join(format!("memstat-{session}.tsv"));
+    let memstat_name = format!("memstat-{session}.tsv");
+    rotate_memstat(&d, &memstat_name);
+    let memstat = d.join(memstat_name);
     let wanted: [(&str, String); 7] = [
         ("DM_BOOTPROF", "1".into()), // the boot's timing: mapping, relocation, Metal library loading, pipeline creation, uploads, the first present
         ("DM_MEMSTAT", memstat.to_string_lossy().into_owned()), // one line a second: footprint, Metal allocation, resident and charged memory by region class
@@ -401,6 +425,38 @@ mod tests {
             text.contains("diag-cap-end"),
             "the lines that matter still go: {text}"
         );
+    }
+
+    #[test]
+    fn only_the_newest_memstat_files_are_kept() {
+        let d = TempDir::new("diag-memstat");
+        let diag = dir(d.path());
+        fs::create_dir_all(&diag).unwrap();
+        for i in 0..12 {
+            fs::write(diag.join(format!("memstat-20261119-1200{i:02}-1.tsv")), "x").unwrap();
+            fs::write(
+                diag.join(format!("memstat-20261119-1200{i:02}-1.tsv.regions")),
+                "x",
+            )
+            .unwrap();
+        }
+        fs::write(diag.join("pipeline-20261119-120000-1.jsonl"), "x").unwrap();
+        rotate_memstat(&diag, "memstat-20261119-130000-1.tsv");
+        let mut left: Vec<String> = fs::read_dir(&diag)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let tsv: Vec<&String> = left.iter().filter(|n| n.ends_with(".tsv")).collect();
+        assert_eq!(tsv.len(), KEEP_MEMSTAT - 1, "{left:?}");
+        assert_eq!(tsv[0], "memstat-20261119-120005-1.tsv", "the oldest go");
+        assert_eq!(
+            left.iter().filter(|n| n.ends_with(".regions")).count(),
+            KEEP_MEMSTAT - 1,
+            "with their .regions"
+        );
+        assert!(left.contains(&"pipeline-20261119-120000-1.jsonl".to_string()));
     }
 
     #[test]

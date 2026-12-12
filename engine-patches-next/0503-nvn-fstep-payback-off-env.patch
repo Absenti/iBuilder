@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: DM_FPS_PAYBACK is not upstream: kept, next to upstream's settle / sgrace
 #
@@ -24,7 +25,7 @@
 #   (were "off" and "0" only), on / 1 / true / yes and unset keep it; anything else is logged and keeps it. The reading itself is t_env_flag's (102 checks).
 
 diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
-index cc080e9..af59213 100644
+index 537add9..c52f79b 100644
 --- a/dm/gfx/nvn/hle_nvn.c
 +++ b/dm/gfx/nvn/hle_nvn.c
 @@ -9,6 +9,7 @@
@@ -35,7 +36,7 @@ index cc080e9..af59213 100644
  #include "nvn_protos.h"
  #include "nvn_count.h"
  #include "nvn_tex.h"
-@@ -3578,6 +3579,18 @@ static int fstep_kmax(int c, const char **why) {
+@@ -3583,6 +3584,18 @@ static int fstep_kmax(int c, const char **why) {
      if (kmin >= 2 * kv) { *why = "the 30 fps cap's display link runs at 30 Hz, where a hold of 3 would take 66.7 ms; late frames are shown at the next vsync of a 60 Hz link instead"; return 2 * kv; }
      *why = "the games' own interval logic uses 1-3"; return FSTEP_MAX * kv;
  }
@@ -54,7 +55,7 @@ index cc080e9..af59213 100644
  // Once per present, before this frame's period is taken. Integer steps use max(CPU work, GPU work) to decide the hold.
  // An elapsed-time step uses the interval between frame starts, including pacing and GPU waits.
  static void fstep_tick(const win_t *o, int c) {
-@@ -3672,6 +3685,7 @@ static void fstep_tick(const win_t *o, int c) {
+@@ -3677,6 +3690,7 @@ static void fstep_tick(const win_t *o, int c) {
      // A probe's grace lasts while its frames keep getting cheaper (nvn_fstep.h FSTEP_RAMP): macOS raises the GPU clock for the shorter deadline over seconds, not the iPhone's 30 frames
      // (Breath of the Wild on an M5 Pro: the probe's 33 frames took the clock 338 → 432 MHz and its GPU time 24.8 → 18.5 ms, then it failed at 22 ms frames; hold 1 needed about 560 MHz)
      g_fs.ramp = mtl_probe_ramp_on();

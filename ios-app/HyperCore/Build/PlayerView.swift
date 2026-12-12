@@ -249,7 +249,7 @@ struct PlayerView: View {
             counterMode = InGameLiveBridge.currentCounterMode(gameID: gameID)
             gamepad.state.isOpen = controls
             gamepad.accessibilityPrefsProvider = { AccessibilityCard.loadPrefs() }
-            gamepad.canOpenOverlay = { failure == nil && !quitting }
+            gamepad.canOpenOverlay = { failure == nil && !quitting && !guideOpen }   // never behind the guide viewer
             gamepad.capabilitiesProvider = { [gameID] in
                 OverlayGamepadCapabilities(
                     hasLowLatency: InGameLiveBridge.isLowLatencySupported,
@@ -262,7 +262,7 @@ struct PlayerView: View {
             }
             gamepad.onAction = { action in
                 if case .setOpen(let open) = action {
-                    if open && (failure != nil || quitting) {
+                    if open && (failure != nil || quitting || guideOpen) {
                         gamepad.state.isOpen = false
                         return
                     }

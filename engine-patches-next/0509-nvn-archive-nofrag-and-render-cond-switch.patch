@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
 #
@@ -36,10 +37,10 @@
 # Rebased 2026-11-22 onto the new 0506 (upstream c96c45e9 + 79555b67 + the pool-end fallback): context only, same behaviour.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 0e0b2f1..01e1d50 100644
+index 2d7671f..987b6d2 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -213,6 +213,7 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+@@ -216,6 +216,7 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
  static uint64_t g_dva_count_cap, g_dva_guard;   // DM_PSO_ARCHIVE_COUNT (pipelines), DM_PSO_ARCHIVE_GUARD_MB (bytes; 0: no guard)
  static _Atomic uint64_t g_dva_count, g_dva_since_write;   // pipelines in the archive (the file's, from its .hdr, + those added in this run); added since the last good write
  static _Atomic int g_dva_writing;   // dva_write holds or wants g_dva_rw: a lookup misses at once
@@ -47,7 +48,7 @@ index 0e0b2f1..01e1d50 100644
  static _Atomic uint64_t g_dva_waited, g_dva_busy;   // lookups that waited for an add and then looked; lookups that missed because the archive was being written or the wait ran out
  static NSMutableArray<NSArray *> *g_dva_since;   // the descriptors added since the last good write (g_dva_lk): back to the waiting list when a write fails (M3)
  static int g_dva_fail_runs, g_dva_fail_noted;   // runs that ended on a failed write before this one (<archive>.fail); this run's failure is counted there
-@@ -409,8 +410,9 @@ static void dva_write(int now) {
+@@ -423,8 +424,9 @@ static void dva_write(int now) {
          os_unfair_lock_lock(&g_dva_lk); g_dva_dirty = 0; unsigned waiting = (unsigned)g_dva_pend.count;
          if (sz >= g_dva_cap && !g_dva_capped) { g_dva_capped = 1; atomic_fetch_add(&g_dva_dropped, g_dva_pend.count); [g_dva_pend removeAllObjects]; MLOG("pipeline binary archive: %.1f MB reached the %.0f MB cap: nothing more is added, the archive stays in use", sz / 1048576.0, g_dva_cap / 1048576.0); }
          os_unfair_lock_unlock(&g_dva_lk);
@@ -59,7 +60,7 @@ index 0e0b2f1..01e1d50 100644
          return;
      }
      remove(tmp.fileSystemRepresentation); atomic_store(&g_dva_writing, 0);
-@@ -442,6 +444,7 @@ static void dva_cap_reached(void) {   // g_dva_lk held: nothing more is added, t
+@@ -456,6 +458,7 @@ static void dva_cap_reached(void) {   // g_dva_lk held: nothing more is added, t
           (unsigned long long)atomic_load(&g_dva_count), (unsigned long long)g_dva_count_cap, atomic_load(&g_dva_size) / 1048576.0, g_dva_cap / 1048576.0);
  }
  static int dva_add(NSArray *it) {   // one descriptor into the archive, under the write lock; 1 when added
@@ -67,7 +68,7 @@ index 0e0b2f1..01e1d50 100644
      os_unfair_lock_lock(&g_dva_lk); int fits = !g_dva_capped && dva_fits(); if (!fits) dva_cap_reached(); os_unfair_lock_unlock(&g_dva_lk);
      if (!fits) return 0;
      pthread_rwlock_wrlock(&g_dva_rw);
-@@ -500,8 +503,27 @@ static id dva_lookup(int kind, id d) {
+@@ -514,8 +517,27 @@ static id dva_lookup(int kind, id d) {
      atomic_fetch_add(ps ? &g_dva_hits : &g_dva_miss, 1);
      return ps;
  }
@@ -95,7 +96,7 @@ index 0e0b2f1..01e1d50 100644
      os_unfair_lock_lock(&g_dva_lk);
      if (g_dva_capped) { os_unfair_lock_unlock(&g_dva_lk); return; }
      if (atomic_load(&g_dva_count) + g_dva_pend.count >= g_dva_count_cap) atomic_fetch_add(&g_dva_dropped, 1);   // no room for it under the count cap
-@@ -2483,6 +2505,12 @@ static void drop_note(int r, const char *fmt, ...) {
+@@ -2498,6 +2520,12 @@ static void drop_note(int r, const char *fmt, ...) {
      MLOG("%sdraw dropped: %s (%llu so far, frame %llu, pass %llu)%s%s", r == DR_PAST || r == DR_CULL || r == DR_SCISSOR || r == DR_RASTDISC ? "" : "[RED] ", g_dr_name[r], (unsigned long long)n,
           (unsigned long long)mtl_frame_now(), (unsigned long long)g_stat_pass_now(), *d ? ": " : "", d);
  }
@@ -108,7 +109,7 @@ index 0e0b2f1..01e1d50 100644
  static void rc_note_drop(const char *what) {
      drop_note(DR_RC, "%s inside a render-enable block evaluated false: %s at %#llx, values %llu / %llu%s", what,
                g_rc_last_mode >= 2 ? "SetRenderEnable(false)" : g_rc_last_mode ? "draw if not equal" : "draw if equal", (unsigned long long)g_rc_last_addr,
-@@ -2564,6 +2592,10 @@ static void vbuf_skip_note(int s, uint64_t addr, uint64_t size) {   // a draw sk
+@@ -2584,6 +2612,10 @@ static void vbuf_skip_note(int s, uint64_t addr, uint64_t size) {   // a draw sk
  // GPU would at that point in the queue: Ocarina of Time reports its queries a submission ahead of the conditional draws, so every one has landed by then (1.48 million
  // conditions on its Kokiri Forest route, 42% false; the host drew them all, GPU p50 17.06 → 16.44 ms a frame on an M4 Pro). Inside a block evaluated false, draws and clears are dropped
  static int g_rc_skip;   // logical queue state: a render-enable block evaluated false is active
@@ -119,7 +120,7 @@ index 0e0b2f1..01e1d50 100644
  // Latest command-ordered writer of each report counter. Completed reports are read
  // from memory, so CPU rewrites remain visible. Unfinished queries stay unknown;
  // timestamp counters and explicit writes can supply known bytes before completion.
-@@ -9824,8 +9856,9 @@ static void stretch_note(uint64_t frame_draws) {
+@@ -10118,8 +10150,9 @@ static void stretch_note(uint64_t frame_draws) {
      }
      if (np % 300 == 0) { uint64_t w[DR_N]; for (int i = 0; i < DR_N; i++) { w[i] = g_dr[i] - win_dr0[i]; win_dr0[i] = g_dr[i]; }
          char b[700]; drop_line(b, sizeof b, w);
@@ -131,7 +132,7 @@ index 0e0b2f1..01e1d50 100644
          win_zero = 0; win_ops0 = g_draw_ops; }
  }
  
-@@ -30084,10 +30117,11 @@ void mtl_exec(const uint8_t *p) {
+@@ -31578,10 +31611,11 @@ void mtl_exec(const uint8_t *p) {
                  break; }
              case OP_RENDER_COND: { const p_render_cond *rc = a;   // SetRenderEnable / SetRenderEnableConditional (hle_nvn.c)
                  g_rc_last_mode = rc->mode; g_rc_last_addr = rc->addr;
@@ -144,7 +145,7 @@ index 0e0b2f1..01e1d50 100644
                      PD("E %llu conditional render %s addr=%#llx values %llu / %llu%s%s", g_stat_pass, rc->mode ? "draw if not equal" : "draw if equal", (unsigned long long)rc->addr, (unsigned long long)x, (unsigned long long)y, known ? "" : " (unknown, drawn)", g_rc_skip ? " → not drawn" : ""); }
                  break; }
              case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); s->fence = g_fence + 1; s->fenced = 1;   // the fence value this submission (segment) commits with
-@@ -30189,12 +30223,12 @@ void mtl_exec(const uint8_t *p) {
+@@ -31683,12 +31717,12 @@ void mtl_exec(const uint8_t *p) {
              case OP_MULTI_DRAW:
                  // A lookahead from outside the range stops at its boundary, including scans for inline writes to the arguments.
                  g_mdx_epoch++; g_mdx_stop = NULL;
@@ -161,10 +162,10 @@ index 0e0b2f1..01e1d50 100644
                  const p_draw_idx *di = draw_idx_rec(a, h.size, &t);
                  if (g_ndraw_copy) draw_copy_indexed(di); else draw_(NULL, di);
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 132cb54..da22c63 100644
+index cd8351d..4f19316 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -359,6 +359,16 @@ check_t_present_keep: t_present_keep
+@@ -456,6 +456,16 @@ check_t_present_keep: t_present_keep
  	./t_present_keep && DM_NVN_PRESENT_KEEP=0 ./t_present_keep
  t_drop_reasons: t_drop_reasons.m $(MTL_T_DEP)
  	clang $(CFLAGS) -fobjc-arc -o $@ t_drop_reasons.m $(MTL_T_SRC) $(FW)

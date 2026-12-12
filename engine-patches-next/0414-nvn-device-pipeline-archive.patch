@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
 #
@@ -81,11 +82,12 @@
 #   init published state 1 after the queue, the waiting list and the archive with a plain int: on ARM64 another thread could see 1 before them (one window, once per process).
 #   Test: t_pso_binary_archive session --race (8 threads start the archive together: each that gets 1 sees every object; a compile-time check that the type stays atomic). 22 sessions now.
 
+# FIX 2026-12-11 (C-2.18, C-2.19): iOS background task ends once (live set under a lock: expiration handler and dva_bg_end_ui no longer both end it); dva_write writes the header before the rename (a header write failure fails the write).
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 15baf18..2bc08ce 100644
+index 70509a3..9305689 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -157,6 +157,390 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+@@ -160,6 +160,398 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
  static id<MTLLibrary> dev_lib(NSString *source, NSError **out) {
      plain_compile_begin(); NSError *e = nil; id lib = [g_dev newLibraryWithSource:source options:nil error:&e]; return compile_done(lib, e, out);
  }
@@ -153,17 +155,24 @@ index 15baf18..2bc08ce 100644
 +    return v;
 +}
 +#if TARGET_OS_IPHONE
++// The tasks begun and not ended yet: the expiration handler and dva_bg_end_ui each end a task only when they take it out of here, so it is ended once (UIKit asserts on a second end)
++static os_unfair_lock g_dva_bg_lk = OS_UNFAIR_LOCK_INIT; static NSMutableIndexSet *g_dva_bg_live;
++static int dva_bg_take(NSUInteger tid) {   // 1 when tid was live (the caller ends it)
++    os_unfair_lock_lock(&g_dva_bg_lk); int live = tid && [g_dva_bg_live containsIndex:tid]; if (live) [g_dva_bg_live removeIndex:tid]; os_unfair_lock_unlock(&g_dva_bg_lk);
++    return live;
++}
 +static NSUInteger dva_bg_begin_ui(void) {   // a UIApplication background task, so iOS lets the write finish before it suspends the process; 0: none
 +    Class c = NSClassFromString(@"UIApplication"); if (!c || ![c respondsToSelector:@selector(sharedApplication)]) return 0;
 +    id app = ((id (*)(id, SEL))objc_msgSend)(c, @selector(sharedApplication)); SEL b = NSSelectorFromString(@"beginBackgroundTaskWithName:expirationHandler:");
 +    if (!app || ![app respondsToSelector:b]) return 0;
-+    __block NSUInteger tid = 0; __block _Atomic int ended = 0;
++    __block NSUInteger tid = 0;
 +    tid = ((NSUInteger (*)(id, SEL, NSString *, void (^)(void)))objc_msgSend)(app, b, @"dm.nvn.pipeline-archive", ^{   // the time ran out: end it (the .tmp of a cut write is left, removed at the next start)
-+        if (!atomic_exchange(&ended, 1)) ((void (*)(id, SEL, NSUInteger))objc_msgSend)(app, NSSelectorFromString(@"endBackgroundTask:"), tid); });
++        if (dva_bg_take(tid)) ((void (*)(id, SEL, NSUInteger))objc_msgSend)(app, NSSelectorFromString(@"endBackgroundTask:"), tid); });
++    os_unfair_lock_lock(&g_dva_bg_lk); if (tid) { if (!g_dva_bg_live) g_dva_bg_live = [NSMutableIndexSet indexSet]; [g_dva_bg_live addIndex:tid]; } os_unfair_lock_unlock(&g_dva_bg_lk);
 +    return tid;
 +}
 +static void dva_bg_end_ui(NSUInteger tid) {
-+    if (!tid) return; Class c = NSClassFromString(@"UIApplication"); id app = c ? ((id (*)(id, SEL))objc_msgSend)(c, @selector(sharedApplication)) : nil;
++    if (!dva_bg_take(tid)) return; Class c = NSClassFromString(@"UIApplication"); id app = c ? ((id (*)(id, SEL))objc_msgSend)(c, @selector(sharedApplication)) : nil;
 +    if (app) ((void (*)(id, SEL, NSUInteger))objc_msgSend)(app, NSSelectorFromString(@"endBackgroundTask:"), tid);
 +}
 +#endif
@@ -313,9 +322,10 @@ index 15baf18..2bc08ce 100644
 +    @autoreleasepool { ok = !g_dva_fail_next && [g_dva_ar serializeToURL:[NSURL fileURLWithPath:tmp] error:&err]; }
 +    if (g_dva_fail_next) { g_dva_fail_next = 0; err = [NSError errorWithDomain:@"dm" code:1 userInfo:@{NSLocalizedDescriptionKey: @"a test's failed write"}]; }
 +    ser_end();
++    // The header first: a process ended between the two must not leave the new archive beside the last write's count (it says how many pipelines the file holds, the caps read it)
++    if (ok) { NSError *he = nil; if (![dva_hdr_text() writeToFile:g_dva_hdr_path atomically:YES encoding:NSUTF8StringEncoding error:&he]) { ok = NO; err = he; } }
 +    if (ok && !rename(tmp.fileSystemRepresentation, g_dva_path.fileSystemRepresentation)) {
 +        pthread_rwlock_unlock(&g_dva_rw); atomic_store(&g_dva_writing, 0);
-+        [dva_hdr_text() writeToFile:g_dva_hdr_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 +        os_unfair_lock_lock(&g_dva_lk); [g_dva_since removeAllObjects]; atomic_store(&g_dva_since_write, 0); os_unfair_lock_unlock(&g_dva_lk);
 +        if (g_dva_fail_noted) { [NSFileManager.defaultManager removeItemAtPath:dva_fail_path() error:nil]; g_dva_fail_noted = 0; }   // this run does not end on a failed write
 +        else if (g_dva_fail_runs) { [NSFileManager.defaultManager removeItemAtPath:dva_fail_path() error:nil]; g_dva_fail_runs = 0; }
@@ -476,7 +486,7 @@ index 15baf18..2bc08ce 100644
  // The shaders the host writes itself (built-in kernels, clears, copies, index conversions, geometry packing, the present: dm/gfx/msl), compiled when the host is built and loaded by
  // name (host_msl_lib), so none is compiled at run time. The diagnostic overrides (DM_NVN_HILITE, DM_NVN_MAGSCAN, DM_NVN_TEXDUMP) still compile theirs from source
  static id<MTLLibrary> host_lib_from(id<MTL4Compiler> compiler, const char *name, NSError **out) {
-@@ -16224,6 +16608,7 @@ static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
+@@ -16829,6 +17221,7 @@ static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
  // 4-9 s). A write the exit then cuts short is not a compaction that crashed Metal: its marker goes, and none is written from here on (arch_mark). A wait (wait_ms > 0) first lets the
  // harvest queue capture what it holds (arch_harvest_wait), within the same time. Every end the host controls stops the prewarm first (mtl_warm_stop) and waits MTL_QUIT_ARCH_MS
  void mtl_arch_save(int wait_ms, int ending) {
@@ -485,10 +495,10 @@ index 15baf18..2bc08ce 100644
      uint64_t t0 = bp_now(); dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ms * NSEC_PER_MSEC);
      long late = wait_ms > 0 && arch_harvest_wait(until);
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index c43ed25..fa45861 100644
+index 3639d07..b2ef0cd 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -736,6 +736,12 @@ t_pso_user_first: t_pso_user_first.m $(MTL_T_DEP)
+@@ -836,6 +836,12 @@ t_pso_user_first: t_pso_user_first.m $(MTL_T_DEP)
  check_t_pso_user_first: t_pso_user_first
  	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_user_first
  	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_user_first
@@ -500,7 +510,7 @@ index c43ed25..fa45861 100644
 +	MTL_DEBUG_LAYER=1 ./t_pso_binary_archive
  t_pso_skey: t_pso_skey.m ../nvn/nvn_pso_skey.h ../nvn/nvn_obj.h
  	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_skey.m -framework Foundation
- t_view_swizzle: t_view_swizzle.m $(MTL_T_DEP)
+ t_view_swizzle: $(OBJ_DIR)/t/t_view_swizzle.m.o $(MTL_T_OBJ)
 diff --git a/dm/gfx/tests/t_pso_binary_archive.m b/dm/gfx/tests/t_pso_binary_archive.m
 new file mode 100644
 index 0000000..2bd56e2

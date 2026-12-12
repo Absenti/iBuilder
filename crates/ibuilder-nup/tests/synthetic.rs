@@ -1695,6 +1695,23 @@ fn an_exefs_folder_is_replaced_by_a_rename_never_deleted_first() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// An ExeFS extraction that fails (here cancelled) leaves no `ExeFS.partial` behind: it held a partial `main` until the next `.nup` build.
+#[test]
+fn a_failed_exefs_extraction_leaves_no_partial_folder() {
+    let d = tmp("exefs-cancel");
+    let p = container(&d, "g.nup", &[base(APP, small_tree())]);
+    let n = Nup::open(&p).unwrap();
+    let k = n.packages[0].clone();
+    let dst = d.join("ExeFS");
+    let opts = opts_with(1);
+    opts.cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(ibuilder_nup::extract::exefs(&n, &k, &dst, &opts).is_err());
+    assert!(!d.join("ExeFS.partial").exists());
+    assert!(!dst.exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A DirectArchive pack that fails before its image replaces the old one leaves the old sidecar as it was: the new sidecar was written
 /// over `<img>.src` first, and the old image then read its data through the new container's segments.
 #[test]
@@ -1842,6 +1859,40 @@ fn pack_dlc_keeps_direct_archive_sidecar_and_repacks_when_missing() {
     assert_eq!(&std::fs::read(&img).unwrap()[..8], b"DMROMFS2");
     let (_, segs2) = ibuilder_nup::romfs_src::read_sidecar_within(&d, &sidecar).unwrap();
     assert_eq!(segs2, segs);
+
+    // The same container moved: the digest is the same, but the sidecar names the old path, so the image is made again.
+    let moved = d.join("moved.nup");
+    std::fs::copy(&nup_path, &moved).unwrap();
+    let src_m = ibuilder_nup::FileSource::open(&moved).unwrap();
+    let n_m = Nup::from_source(Box::new(src_m), Path::new("moved.nup")).unwrap();
+    assert_eq!(
+        ibuilder_nup::extract::pack(&n_m, dlc_romfs, &img, &o).unwrap(),
+        How::Packed
+    );
+    let (resolved, _) = ibuilder_nup::romfs_src::read_sidecar_within(&d, &sidecar).unwrap();
+    assert_eq!(PathBuf::from(resolved), moved);
+    assert_eq!(
+        ibuilder_nup::extract::pack(&n_m, dlc_romfs, &img, &o).unwrap(),
+        How::Kept
+    );
+
+    // DirectArchive switched off, then on again: each switch makes the image of the mode now asked for.
+    let mut o_full = opts_with(1);
+    o_full.romfs_source = false;
+    assert_eq!(
+        ibuilder_nup::extract::pack(&n_m, dlc_romfs, &img, &o_full).unwrap(),
+        How::Packed
+    );
+    assert_eq!(&std::fs::read(&img).unwrap()[..8], b"DMROMFS1");
+    assert_eq!(
+        ibuilder_nup::extract::pack(&n_m, dlc_romfs, &img, &o_full).unwrap(),
+        How::Kept
+    );
+    assert_eq!(
+        ibuilder_nup::extract::pack(&n_m, dlc_romfs, &img, &o).unwrap(),
+        How::Packed
+    );
+    assert_eq!(&std::fs::read(&img).unwrap()[..8], b"DMROMFS2");
 
     let _ = std::fs::remove_dir_all(&d);
 }

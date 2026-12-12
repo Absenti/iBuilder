@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
 #
@@ -44,10 +45,10 @@
 # Roll back: DM_PSO_USER_FIRST=0 in env.txt (the old list and order), or remove this file from engine-patches/ and run scripts/build-host.sh again.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 560441f..15baf18 100644
+index eafa3bc..70509a3 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -10499,14 +10499,36 @@ static void pso_record(const char *fmt, ...) {
+@@ -10980,14 +10980,36 @@ static void pso_record(const char *fmt, ...) {
      if (u && *u) return @(u);
      return save && *save ? [[@(save) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"pso_user.tsv"] : nil;
  }
@@ -89,7 +90,7 @@ index 560441f..15baf18 100644
  }
  // Bundled prewarm seed list beside shader_map.tsv: prefer the gzipped form when present, fall back to plain .tsv.
  static NSString *pso_manifest_seed_path(void) {
-@@ -10562,16 +10584,18 @@ static void pso_record(const char *fmt, ...) {
+@@ -11043,16 +11065,18 @@ static void pso_record(const char *fmt, ...) {
  static _Atomic int g_warm_capped;   // warm_parse hit the row cap (skip arch_sweep; pso_user_record records skipped rows that a draw builds)
  static _Atomic int g_warm_budget_stop;   // 1 = OS memory pressure, 2 = low memory headroom (stops prewarm early)
  static void pso_user_record(const char *fmt, ...) {
@@ -113,7 +114,7 @@ index 560441f..15baf18 100644
              if (seed) [paths addObject:seed];
              if (dl && (!seed || ![dl isEqualToString:seed])) [paths addObject:dl];
          }
-@@ -10579,9 +10603,13 @@ static void pso_user_record(const char *fmt, ...) {
+@@ -11060,9 +11084,13 @@ static void pso_user_record(const char *fmt, ...) {
          for (NSString *path in paths) { NSString *txt = pso_manifest_read(path);
              for (NSString *old in [txt componentsSeparatedByString:@"\n"]) if (old.length && ![old hasPrefix:@"#"]) [g_pso_user_seen addObject:old]; }
      }
@@ -130,7 +131,7 @@ index 560441f..15baf18 100644
  }
  // A library's name for the pipeline archive's index (arch_key): a digest of its bytes (SHA-256, first 16 bytes in hex), the same at every start and in every container. Not the file
  // it came from: Metal hands out one MTLFunction per function content, device-wide, so two shader keys whose libraries are the same bytes (Unity's sprite shaders: Cuphead's
-@@ -17963,19 +17991,19 @@ static void prepare_prebuild(void) {
+@@ -18604,19 +18632,19 @@ static void prepare_prebuild(void) {
      NSMutableArray<NSString *> *all = [NSMutableArray array];
      // A profile without a bundled seed list still warms what this device downloaded or recorded: returning here left pso_user.tsv growing at every start and never read, and the
      // pipeline archive never compacted (Donkey Kong Bananza: 2,132 lines unread, 88 archive files opened in 7 s)
@@ -156,10 +157,10 @@ index 560441f..15baf18 100644
  }
  // The prewarm lists' pipelines, captured into the archive and nothing kept: the lines a prepare step builds before the first frame (warm_parse, warm_task: the same decode, the same
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index aeb31fb..c43ed25 100644
+index c917374..3639d07 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -729,6 +729,13 @@ t_pso_head: t_pso_head.m $(MTL_T_DEP)
+@@ -829,6 +829,13 @@ t_pso_head: t_pso_head.m $(MTL_T_DEP)
  check_t_pso_head: t_pso_head
  	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_head
  	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_head
@@ -172,7 +173,7 @@ index aeb31fb..c43ed25 100644
 +	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_user_first
  t_pso_skey: t_pso_skey.m ../nvn/nvn_pso_skey.h ../nvn/nvn_obj.h
  	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_skey.m -framework Foundation
- t_view_swizzle: t_view_swizzle.m $(MTL_T_DEP)
+ t_view_swizzle: $(OBJ_DIR)/t/t_view_swizzle.m.o $(MTL_T_OBJ)
 diff --git a/dm/gfx/tests/t_pso_demand_record.m b/dm/gfx/tests/t_pso_demand_record.m
 index b005f7f..2adc7fe 100644
 --- a/dm/gfx/tests/t_pso_demand_record.m

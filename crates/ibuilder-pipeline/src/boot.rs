@@ -45,6 +45,7 @@ pub fn prepare_boot(ctx: &Ctx) {
     apply_preset(ctx); // the settings' Profile (Memory saver): its values for what the settings and env.txt left unset
     apply_mods(ctx); // the enabled mods' RomFS files and cheats: DM_ROMFS_OVERLAY, DM_CHEATS (a failure never stops the boot)
     set_shader_pack(ctx);
+    crate::glcapture::prepare(ctx); // an NVN game that compiles OpenGL shaders (its profile's gl_capture.tsv): gl/ from the last boots' captures, and this boot captures
     set_shader_map(ctx);
     set_game_env(ctx);
     set_alias_size(ctx);

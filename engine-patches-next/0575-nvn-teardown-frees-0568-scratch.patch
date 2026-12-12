@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): nvn_teardown.inc: upstream's g_mdi_wr reset kept
 # engine-patches-next only: nvn/teardown: free 0568's protection scratch lists and reset 0569's indirect-count write stamp when a game is torn down (ours, from the release review).
 #
 # Upstream: none (iBuilderNX; the Mac host does not tear down in process). Follows 0568 (nxnative e3f73525) and 0569 (nxnative 20498f7a).
@@ -25,13 +26,13 @@ index 9d71ba1..3fdba04 100644
      pthread_mutex_unlock(&g_slot_mu);
  }
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index d22f393..af3aea1 100644
+index 3ca7fe7..6f73798 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -635,7 +635,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
-     g_gp_heap = nil; g_gp_n = 0; g_gp_state = 0; g_gp_cur = -1; g_gp_f0 = -2; g_gp_f1 = 0; g_gp_every = 0; g_gp_frame = 0; g_gp_e = NULL; atomic_store(&g_gp_busy, 0);
+@@ -681,7 +681,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      g_pso_fsfn = nil; g_pso_lmap = NULL; g_pso_fz = (pso_fz_desc){0};
      g_ev = nil; g_ext_ev = nil;
+     g_read_ev = nil; g_read_v = 0;
 -    g_mdi_waits = 0; g_mdi_epoch = ~0ull; g_mdi_sub = 0; g_mdi_addr = 0; g_mdi_count = 0;   // the indirect-count multi-draw's last count (mdi_count)
 +    g_mdi_waits = 0; g_mdi_epoch = ~0ull; g_mdi_sub = 0; g_mdi_addr = 0; g_mdi_count = 0; g_mdi_wr = ~0ull;   // the indirect-count multi-draw's last count (mdi_count)
      for (int i = 0; i < DLSS_KEEP; i++) { g_dlss[i].sc = nil; g_dlss[i] = (dlss_scaler){0}; }

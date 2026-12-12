@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): nvn_ndve.inc: every NDVE model; nvn_mtl.m: upstream's FN_OFF_SPARSE
 # engine-patches-next only: gfx/nvn: review of 0585 (Ocarina of Time black screen): no NDVE convolution is compiled before the game runs one, and the prewarm builds for every DM_AB phase.
 #
 # WHY (review of 0585 by Gemini, checked by the lead): 0585 kept the prewarm from building the NDVE network's convolutions (k_ndve_keys 1..12) and built the pool-mark-off pipeline,
@@ -20,10 +21,10 @@
 # (Makefile, MTLDevice and Metal 4). Chain identity unchanged. paches/0007-0009 (engine-patches-next/host) still apply, without fuzz. Not verified on the iPhone.
 #
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 3336d2e..164e27f 100644
+index b45e916..8fc354a 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -10169,6 +10169,8 @@ static int sw_mode(const char *name, int dflt) {
+@@ -10459,6 +10459,8 @@ static int sw_mode(const char *name, int dflt) {
      return m;
  }
  static inline int sw_on(int m) { return sw_on_at(m, atomic_load_explicit(&g_ab_phase, memory_order_relaxed)); }
@@ -32,15 +33,15 @@ index 3336d2e..164e27f 100644
  // Each phase is reported once its frames' GPU times have arrived (8 frames late) as an [ab] line: the switches on in it, GPU time and whole frame time (p50 / p90 / mean over the phase
  // without its first quarter, while the GPU clock and the frame step settle), and attachment traffic and render passes per frame (the bandwidth ledger)
  enum { AB_MAXF = 4096 };
-@@ -11446,6 +11448,7 @@ @interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, discard_fn,
+@@ -11913,6 +11915,7 @@ @interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, discard_fn,
      id<MTLFunction> mesh_obj;   // a mesh shader with no task: the object function that launches its workgroups in blocks of DMSH_MESH_GRID (dmsh_meshstage.py main0_o)
-     uint32_t tess_out_cp, tess_in_bytes, tess_md; int tess_ok;   // a hull / domain shader rewritten for replay (dmsh_tess.py, nvn_tess.inc); tess_md: a domain's mode (dmsh_tess.mode_bits)
+     uint32_t tess_out_cp, tess_in_bytes, tess_md, tess_mask; int tess_ok;   // a hull / domain shader rewritten for replay (dmsh_tess.py, nvn_tess.inc); tess_md / tess_mask: declared mode bits & presence mask (dmsh_tess.mode_bits_mask)
      id<MTLComputePipelineState> geo_pso; int geo_pso_failed, cps_failed;   // cps_failed: the dispatch pipeline was refused or cannot run the shader's local size
 +    uint8_t fn_lazy;   // engine-patches-next/0591: an NDVE convolution the host runs, loaded with its reflection only: its library, fn and ae at its first game dispatch (cs_fn_lazy)
      uint64_t loop_sub, loop_gpu; _Atomic int loop_reported;   // this submission's per-kernel cap-hit state; feedback logs at most once per loaded kernel
      int16_t *geo_slot; uint32_t geo_words;   // a lean passthrough kernel (dmsh_geometry.lean): capture word -> record slot (-1: not read), record words
      NvShader *geo_lean_v[5]; uint8_t geo_lean_tried;   // a geometry shader's lean kernels by input topology (looked up once)
-@@ -12024,6 +12027,54 @@ @implementation FnOffSet @end
+@@ -12595,6 +12598,54 @@ @implementation FnOffSet @end
      id n = [side isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)side)[key] : nil;
      return [n isKindOfClass:[NSString class]] && [n length] ? n : own;
  }
@@ -95,7 +96,7 @@ index 3336d2e..164e27f 100644
  // layer: a vertex shader's layer entry points (entry_layer / entry_layer_z, which also write the layer) instead of main0 / main0_z, for a program whose geometry shader is a slice writer (prog_fold_gs)
  static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uint32_t dev_gen) {
      NSError *e = nil;
-@@ -12038,6 +12089,7 @@ @implementation FnOffSet @end
+@@ -12609,6 +12660,7 @@ @implementation FnOffSet @end
          o->gs_loc = [j[@"gs_slice"][@"loc"] intValue]; o->gs_comp = [[j[@"gs_slice"][@"comp"] description] UTF8String][0];
          return o;
      }
@@ -103,7 +104,7 @@ index 3336d2e..164e27f 100644
      if (stage == 2 && !j) return nil;   // missing geometry translation: the caller's red line says so
      NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", dir, pc];
      id<MTLLibrary> lib = lib_from_file(lp, &e);
-@@ -19028,6 +19080,8 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+@@ -19670,6 +19722,8 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
          int zero = atomic_load(&g_depth_zero);
          uint32_t gen = atomic_load(&g_depth_dev_gen);
          if (t->kind == 0) {
@@ -112,10 +113,10 @@ index 3336d2e..164e27f 100644
              NvShader *sh = warm_shader_z(t->key, t->stage, zero, gen);
              if (sh && !warm_task_abort_mid(st)) { WarmItem *item = [WarmItem new]; item->kind = 0; item->key = shcache_key(t->key, t->stage, zero); item->shader = sh; warm_enqueue(item); }
              g_warm_done++; return;
-@@ -19042,7 +19096,9 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+@@ -19684,7 +19738,9 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
              // on every frame but the marking's probes (pool_mark_off): the prewarm built only the common one (off 1), so the first dispatch of such a kernel compiled
              // on the submit thread under the submission lock (Ocarina of Time: ~50 s of black screen on the first movie frame). Both are built, the probes' first.
-             const int offs[2] = {FN_OFF_BORDER, FN_OFF_BORDER | FN_OFF_POOL_MARK};
+             const int offs[2] = {FN_OFF_BORDER | FN_OFF_SPARSE, FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_POOL_MARK};   // upstream: without the sparse storage fallback
 -            const int n = cs && cs->rf.pool && sw_on(pool_mark_skip_mode()) ? 2 : 1;
 +            // 0591: whenever the skip may be on in some phase (on, or ab: the prewarm runs in DM_AB phase 0, where an ab switch is off)
 +            const int n = cs && cs->rf.pool && pool_mark_skip_mode() ? 2 : 1;
@@ -123,7 +124,7 @@ index 3336d2e..164e27f 100644
              for (int v = 0; v < n; v++) {
                  NSError *e = nil; id ps = cs ? cps_new_b(cs->fn, offs[v], &e) : nil;   // the pipeline g_cps keys by (shader, off)
                  if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
-@@ -28925,6 +28981,7 @@ static uint64_t loop_state(NvShader *cs) {
+@@ -30305,6 +30361,7 @@ static uint64_t loop_state(NvShader *cs) {
      id<MTLComputePipelineState> ps = hm_get_id(&g_cps, &k);
      if (!ps) {
          if (cs->cps_failed) return nil;   // asked again at every dispatch, Mario Kart World's refused shaders took 3,138 pipeline builds in 60 s
@@ -132,28 +133,28 @@ index 3336d2e..164e27f 100644
          g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;
          if (!ps) {
 diff --git a/dm/gfx/nvn/nvn_ndve.inc b/dm/gfx/nvn/nvn_ndve.inc
-index f86bec6..5ea3b41 100644
+index a2bd3bd..771c6b7 100644
 --- a/dm/gfx/nvn/nvn_ndve.inc
 +++ b/dm/gfx/nvn/nvn_ndve.inc
-@@ -226,9 +226,11 @@ static void ndve_wait_ready(void) {
-     static int once; if (!once++) MLOG("NDVE engine: the first movie frame waited %.0f ms for the host's network (%s)", (bp_now() - t0) / 1e6,
+@@ -268,9 +268,11 @@ static void ndve_wait_ready(void) {
                                        g_nd.state == 2 ? "ready" : g_nd.state == 1 ? "still building: the game's network runs this frame" : "failed");
  }
--// engine-patches-next/0585: the prewarm does not build the network's convolutions (k_ndve_keys 1..12) while the host runs them; under DM_NDVE_ENGINE=check or 0 it does
-+// engine-patches-next/0585: the prewarm does not build the network's convolutions (k_ndve_keys 1..12) while the host runs them; under DM_NDVE_ENGINE=check or 0 it does.
+ // engine-patches-next/0585: the prewarm does not build a model's network convolutions (its NDVE_L layers from M->first) while the host runs them; under DM_NDVE_ENGINE=check
+-// or 0 it does. The colour conversion and the resampler stay prewarmed
++// or 0 it does. The colour conversion and the resampler stay prewarmed.
 +// 0591: nor under an ab that leaves some DM_AB phase to the game's network (the prewarm runs in phase 0, the game's dispatches in all of them): only when the host runs it in every
 +// phase. The answer is the same for the whole run (shader_load_z leaves such a kernel's library for its first game dispatch on it)
  static int ndve_prewarm_skip(const char *key) {
 -    if (!key || ndve_check() || !sw_on(ndve_mode())) return 0;
 +    if (!key || ndve_check() || !sw_all(ndve_mode())) return 0;
-     for (int i = 1; i < NDVE_N - 1; i++) if (!strncmp(key, k_ndve_keys[i], 16)) return 1;
+     for (int m = 0; m < NDVE_NM; m++) { const ndve_model *M = &k_ndve_m[m];
+         for (int i = M->first; i < M->first + NDVE_L && i < M->n; i++) if (!strncmp(key, M->keys[i], 16)) return 1; }
      return 0;
- }
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 86c889d..e65c2ed 100644
+index 7d7ac8a..067f1c8 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -759,6 +759,8 @@ t_pso_warm: t_pso_warm.m $(MTL_T_DEP)
+@@ -862,6 +862,8 @@ t_pso_warm: $(OBJ_DIR)/t/t_pso_warm.m.o $(MTL_T_OBJ)
  check_t_pso_warm: t_pso_warm
  	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_warm
  	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_warm
@@ -163,7 +164,7 @@ index 86c889d..e65c2ed 100644
  # the workers' claiming of task indexes), no GPU; t_pso_head runs the real warm_start on this Mac's GPU with synthetic shader libraries (as t_pso_warm), with and without the split
  t_warm_head: t_warm_head.c ../nvn/nvn_warm_head.h
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
-index f0df546..7fc2492 100644
+index 8f63d90..5ef9596 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
 @@ -477,7 +477,9 @@ static void tail_floor_case(void) {

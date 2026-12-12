@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: bind_vbufs / pull_layout_fill: upstream's per-draw proof kept; our pool-end fallback (vbuf_fallback_bytes, vbuf_skip_note, vbuf_path_note) re-added on the new g_bind_vbuf_cache / want code
 #
@@ -44,10 +45,10 @@
 # Checked: base + this + the three rebased, --fuzz=0, gives the tested tree byte for byte; paches/0007 -> 0008 still apply on top; dmsh_chain.py prints b24b25240cad.
 
 diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
-index f979e0b..6d89a34 100644
+index 06545ab..777beef 100644
 --- a/dm/gfx/nvn/hle_nvn.c
 +++ b/dm/gfx/nvn/hle_nvn.c
-@@ -3895,6 +3895,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+@@ -3900,6 +3900,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
              trow(f, "@call_ms", (t0 - g_t0_ns) / 1e6);
          }
          trow(f, "@passes", (double)(ps - prev_pass)); trow(f, "@draws", (double)(dr - prev_draw));
@@ -69,7 +70,7 @@ index 7d86613..194e8f3 100644
      args_dirty_all();encode_args(en,vs,0,1);enc_r_vbuf(en,14,job);
      for(int b=0;b<4;b++)if(vs->tf_stride[b])enc_r_vbuf(en,TF_SLOT+b,dst[b]);
 diff --git a/dm/gfx/nvn/nvn_geometry.inc b/dm/gfx/nvn/nvn_geometry.inc
-index b86f82b..39a8fce 100644
+index cfef668..d25976e 100644
 --- a/dm/gfx/nvn/nvn_geometry.inc
 +++ b/dm/gfx/nvn/nvn_geometry.inc
 @@ -142,7 +142,7 @@ static __attribute__((noinline, cold)) void vertex_dump(__unsafe_unretained NvSh
@@ -82,10 +83,10 @@ index b86f82b..39a8fce 100644
      enc_r_draw_instanced(en, MTLPrimitiveTypePoint, lo, span, 1, (uint32_t)info[3]); enc_r_end(en);
      mdi_wait();
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 90f8d15..a322c74 100644
+index 3d33baa..c1b0ed1 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -2458,6 +2458,54 @@ static int mtl_gpu_addr_len_why(uint64_t addr, uint64_t len, void **buf, uint64_
+@@ -2473,6 +2473,54 @@ static int mtl_gpu_addr_len_why(uint64_t addr, uint64_t len, void **buf, uint64_
      return mtl_lookup_why(addr, len, why, buf, off, gpu, blen);
  }
  
@@ -140,7 +141,7 @@ index 90f8d15..a322c74 100644
  // ---------- Submission ----------
  // For visibility (kind 3), vis holds the slot list, or v = 1 marks a single buffer in vis and slot index in type. seg records the segment at encoding (sub_cut).
  typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; void *vis; uint32_t seg; uint64_t copy_end; } post_op;
-@@ -13738,9 +13786,18 @@ static int bind_vbufs_(__unsafe_unretained id<MTL4RenderCommandEncoder> en, cons
+@@ -14329,9 +14377,18 @@ static int bind_vbufs_(__unsafe_unretained id<MTL4RenderCommandEncoder> en, cons
                      g_vbuf_prefix_bytes[s] = bytes;
                      PD("v %llu stream %d at %#llx: mapped %llu of %llu declared bytes for this draw", g_stat_pass, s,
                         (unsigned long long)addr, (unsigned long long)bytes, (unsigned long long)size);
@@ -159,7 +160,7 @@ index 90f8d15..a322c74 100644
                  if (bad < 0 && used >> s & 1) bad = s;   // a stale stream no input reads is no matter
                  continue;
              }
-@@ -13788,7 +13845,11 @@ static void pull_layout_fill(pull_layout *Lp, const nvn_refl *rf, const p_draw *
+@@ -14379,7 +14436,11 @@ static void pull_layout_fill(pull_layout *Lp, const nvn_refl *rf, const p_draw *
                      const pc_ent *c = pc_get(addr, size); if (c && c->buf == (__bridge id<MTLBuffer>)mb) { m->pc = *c; vbp_insert(gen, c); } else m->pc.hi = 0; }
              } else {
                  uint64_t bytes = !(addr & 3) ? vbuf_draw_bytes(st, rf, dw, di) : 0;
@@ -172,7 +173,7 @@ index 90f8d15..a322c74 100644
              }
          }
          uint32_t l = (uint32_t)(gpu & 3);
-@@ -26621,7 +26682,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -28001,7 +28062,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
      else if (!g_mtk.on) {
          int bad = bind_vbufs_(en, vertex, g_geo_vrange ? g_geo_vrange : dw, g_geo_vrange ? NULL : di, vbuf_bias);
          if (bad >= 0) {
@@ -182,34 +183,31 @@ index 90f8d15..a322c74 100644
                 (unsigned long long)S.vbuf[bad].address, (unsigned long long)S.vbuf[bad].size);
              return;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 1f3367e..75f7105 100644
+index 8318a91..abbd88c 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -350,6 +350,11 @@ t_file_wire: t_file_wire.m $(MTL_T_DEP)
- 	clang $(CFLAGS) -fobjc-arc -o $@ t_file_wire.m $(MTL_T_SRC) $(FW)
- t_gpu_only_addr: t_gpu_only_addr.m $(MTL_T_DEP)
- 	clang $(CFLAGS) -fobjc-arc -o $@ t_gpu_only_addr.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
+@@ -447,6 +447,11 @@ t_pool_chunks: $(OBJ_DIR)/t/t_pool_chunks.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ t_pool_retire: $(OBJ_DIR)/t/t_pool_retire.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 +t_vbuf_clamp: t_vbuf_clamp.m $(MTL_T_DEP)
 +	clang $(CFLAGS) -fobjc-arc -o $@ t_vbuf_clamp.m $(MTL_T_SRC) $(FW)
 +.PHONY: check_t_vbuf_clamp
 +check_t_vbuf_clamp: t_vbuf_clamp
 +	./t_vbuf_clamp && DM_NVN_VBUF_CLAMP=0 ./t_vbuf_clamp && DM_NVN_VBUF_CLAMP=2 ./t_vbuf_clamp
- t_pool_chunks: t_pool_chunks.m $(MTL_T_DEP)
- 	clang $(CFLAGS) -fobjc-arc -o $@ t_pool_chunks.m $(MTL_T_SRC) $(FW)
- t_pool_retire: t_pool_retire.m $(MTL_T_DEP)
-@@ -518,9 +523,9 @@ check_t_args_gen: RUN_ENV = MTL_DEBUG_LAYER=1
- t_vbuf: t_vbuf.m $(MTL_T_DEP)
- 	clang $(CFLAGS) -fobjc-arc -o $@ t_vbuf.m $(MTL_T_SRC) $(FW)
- .PHONY: check_t_vbuf
--check_t_vbuf: t_vbuf
--	MTL_DEBUG_LAYER=1 ./t_vbuf
--	DM_NVN_VBUF_CACHE=0 MTL_DEBUG_LAYER=1 ./t_vbuf
+ check_t_pool_retire: RUN_ENV = MTL_DEBUG_LAYER=1
+ t_gmem_words: $(OBJ_DIR)/t/t_gmem_words.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+@@ -617,6 +622,9 @@ check_t_vbuf: t_vbuf
+ 	DM_NVN_VBUF_CACHE=0 MTL_DEBUG_LAYER=1 ./t_vbuf
+ t_geometry: $(OBJ_DIR)/t/t_geometry.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 +check_t_vbuf: t_vbuf   # upstream's expectations: no fallback (DM_NVN_VBUF_CLAMP=0); the fallback has t_vbuf_clamp (engine-patches/0506)
 +	DM_NVN_VBUF_CLAMP=0 MTL_DEBUG_LAYER=1 ./t_vbuf
 +	DM_NVN_VBUF_CLAMP=0 DM_NVN_VBUF_CACHE=0 MTL_DEBUG_LAYER=1 ./t_vbuf
- t_geometry: t_geometry.m $(MTL_T_DEP)
- 	clang $(CFLAGS) -fobjc-arc -o $@ t_geometry.m $(MTL_T_SRC) $(FW)
  check_t_geometry: RUN_ENV = MTL_DEBUG_LAYER=1
+ t_feedback: $(OBJ_DIR)/t/t_feedback.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 diff --git a/dm/gfx/tests/t_vbuf_clamp.m b/dm/gfx/tests/t_vbuf_clamp.m
 new file mode 100644
 index 0000000..13abfdd

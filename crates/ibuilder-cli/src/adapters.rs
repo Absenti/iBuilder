@@ -178,7 +178,7 @@ impl ProfileDeriver for RustProfile {
             .clone()
             .unwrap_or_else(|| Path::new(extract).join("RomFS.img"));
         if image.is_file()
-            && let Some(line) = prepare_romfs(&image, v)?
+            && let Some(line) = prepare_romfs_main(&image, v)?
         {
             v.log.line(&format!("profile: {line}"));
         }
@@ -441,8 +441,7 @@ impl NupReader for RustNup {
                 .unwrap_or(0),
             cancel: cancel.clone(),
             progress_ms: 5000,
-            romfs_source: v.env.get("IBUILDER_ROMFS_SOURCE").is_some()
-                || ibuilder_pipeline::env::rust_option("IBUILDER_ROMFS_SOURCE").is_some(),
+            romfs_source: romfs_source_asked(v),
             ..Options::default()
         };
         let (log, docs) = (v.log, v.docs);
@@ -578,13 +577,12 @@ fn load_prod_keys(v: &View<'_>) -> Result<(PathBuf, Arc<hc_keys::Keys>)> {
     Ok((keys_path, keys))
 }
 
-/// The game's RomFS image made readable by every reader of the chain (`docs/DIRECT-ARCHIVE.md`), before one reads it: a DirectArchive image (`DMROMFS2`, its
-/// data region a hole) gets its sidecar opened -- `DMSRC001`: the `.nup`'s raw extents; `DMSRC002`: the NCA's RomFS through `romfs_nca::Mount`, with the run's
-/// keys (`keys=`, as stage 1) -- and registered in `ibuilder_shadersplit::image`, the one image reader the profile's listing, the split, its probe and the
-/// GL / Vulkan layer all go through. `Ok(None)`: nothing to do (a full image, a folder, or already registered for this file); `Err`: the sidecar is missing or
-/// refused, by name (the image is then not registered, and every reader refuses it rather than reading its hole).
+/// Register only the game's main RomFS image (no DLC images). Used by stage 0 (`ProfileStage::derive`)
+/// before `Documents/profile.tsv` is overwritten for the current game: reading `profile.tsv` there would
+/// pick up the previous game's `title_id` and fail if that game had DirectArchive `.nsp`/`.xci` DLCs
+/// while the current `.nup` build has no `keys=` configured (or the previous game's container was deleted).
 #[cfg(any(feature = "nup", feature = "nsp"))]
-pub fn prepare_romfs(romfs: &Path, v: &View<'_>) -> Result<Option<String>> {
+pub fn prepare_romfs_main(romfs: &Path, v: &View<'_>) -> Result<Option<String>> {
     let keys = || -> ibuilder_nup::Result<Arc<ibuilder_nup::image_data::Keys>> {
         #[cfg(feature = "nsp")]
         {
@@ -600,7 +598,7 @@ pub fn prepare_romfs(romfs: &Path, v: &View<'_>) -> Result<Option<String>> {
             ))
         }
     };
-    let main = ibuilder_nup::image_data::register(romfs, &keys)
+    ibuilder_nup::image_data::register(romfs, &keys)
         .map(|done| {
             done.map(|what| {
                 format!(
@@ -609,7 +607,37 @@ pub fn prepare_romfs(romfs: &Path, v: &View<'_>) -> Result<Option<String>> {
                 )
             })
         })
-        .map_err(|e| PipelineError::failed(e.to_string()))?;
+        .map_err(|e| PipelineError::failed(e.to_string()))
+}
+
+#[cfg(not(any(feature = "nup", feature = "nsp")))]
+pub fn prepare_romfs_main(_romfs: &Path, _v: &View<'_>) -> Result<Option<String>> {
+    Ok(None)
+}
+
+/// The game's RomFS image made readable by every reader of the chain (`docs/DIRECT-ARCHIVE.md`), before one reads it: a DirectArchive image (`DMROMFS2`, its
+/// data region a hole) gets its sidecar opened -- `DMSRC001`: the `.nup`'s raw extents; `DMSRC002`: the NCA's RomFS through `romfs_nca::Mount`, with the run's
+/// keys (`keys=`, as stage 1) -- and registered in `ibuilder_shadersplit::image`, the one image reader the profile's listing, the split, its probe and the
+/// GL / Vulkan layer all go through. `Ok(None)`: nothing to do (a full image, a folder, or already registered for this file); `Err`: the sidecar is missing or
+/// refused, by name (the image is then not registered, and every reader refuses it rather than reading its hole).
+#[cfg(any(feature = "nup", feature = "nsp"))]
+pub fn prepare_romfs(romfs: &Path, v: &View<'_>) -> Result<Option<String>> {
+    let main = prepare_romfs_main(romfs, v)?;
+    let keys = || -> ibuilder_nup::Result<Arc<ibuilder_nup::image_data::Keys>> {
+        #[cfg(feature = "nsp")]
+        {
+            load_prod_keys(v)
+                .map(|(_, k)| k)
+                .map_err(|e| ibuilder_nup::Error::Msg(e.to_string()))
+        }
+        #[cfg(not(feature = "nsp"))]
+        {
+            let _ = v;
+            Err(ibuilder_nup::Error::Msg(
+                "a DMSRC002 descriptor is read with the console keys, and this build has no .nsp support (cargo feature nsp)".into(),
+            ))
+        }
+    };
     // the game's DLC images (`Documents/games/<id>/aoc/<index>.img`, stage 1's `stage_dlc` or a `.nup`'s): the split reads them beside the RomFS, and a DirectArchive one is just as
     // much a hole as the game's own
     let mut notes: Vec<String> = main.into_iter().collect();
@@ -652,9 +680,23 @@ pub fn prepare_romfs(_romfs: &Path, _v: &View<'_>) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// The switch DirectArchive answers to, for a `.nup` (`ibuilder_nup::Options::romfs_source`) and for a `.nsp` / `.xci` alike: set (any value) in the run's environment or the process's.
-#[cfg(feature = "nsp")]
+/// The switch DirectArchive answers to, for a `.nup` (`ibuilder_nup::Options::romfs_source`) and for a `.nsp` / `.xci` alike: set in the run's environment or the process's
+/// to a value other than empty or `0` (`romfs_source_asked`).
+#[cfg(any(feature = "nup", feature = "nsp"))]
 pub const ROMFS_SOURCE_ENV: &str = "IBUILDER_ROMFS_SOURCE";
+
+/// A value of `ROMFS_SOURCE_ENV` that asks for DirectArchive: `IBUILDER_ROMFS_SOURCE=0` (or empty) is off, not on.
+#[cfg(any(feature = "nup", feature = "nsp"))]
+fn romfs_source_on(value: Option<&str>) -> bool {
+    value.is_some_and(|s| !matches!(s.trim(), "" | "0"))
+}
+
+/// Whether the run asks for DirectArchive (`ROMFS_SOURCE_ENV`), in its environment or the process's.
+#[cfg(any(feature = "nup", feature = "nsp"))]
+fn romfs_source_asked(v: &View<'_>) -> bool {
+    romfs_source_on(v.env.get(ROMFS_SOURCE_ENV).as_deref())
+        || romfs_source_on(ibuilder_pipeline::env::rust_option(ROMFS_SOURCE_ENV).as_deref())
+}
 
 /// DirectArchive for a `.nsp` / `.xci` (`docs/DIRECT-ARCHIVE.md`): `extract/RomFS.img` written as a DMROMFS2 descriptor (header + index, the data a hole) and `RomFS.img.src`
 /// (`DMSRC002`) instead of the multi-GB image; the host reads the files out of the container at run time through the app's seam. `Err` is the refusal's reason (a solid `.nsz`, an
@@ -922,8 +964,7 @@ impl NspReader for RustNsp {
         let image = extract_out.join(extract::ROMFS_IMG);
         // DirectArchive (IBUILDER_ROMFS_SOURCE, the `.nup` path's switch): the descriptor first (tens of ms: the RomFS tables only), so a refusal costs nothing and the full
         // extraction below writes the image as before. Any refusal falls back, with one line naming the reason.
-        let asked = v.env.get(ROMFS_SOURCE_ENV).is_some()
-            || ibuilder_pipeline::env::rust_option(ROMFS_SOURCE_ENV).is_some();
+        let asked = romfs_source_asked(v);
         let mut direct = None;
         if asked {
             match write_direct_descriptor(&path, update.as_deref(), title, &keys, &image, &say) {
@@ -1211,7 +1252,7 @@ fn stage_dlc(
 
 #[cfg(all(test, feature = "nsp"))]
 mod direct_tests {
-    use super::remove_descriptor;
+    use super::{remove_descriptor, romfs_source_on};
     use std::path::PathBuf;
 
     fn dir(tag: &str) -> PathBuf {
@@ -1235,6 +1276,16 @@ mod direct_tests {
         remove_descriptor(&img);
         assert!(!img.exists() && !manifest.exists() && !src.exists());
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// `IBUILDER_ROMFS_SOURCE=0` (or empty) is off.
+    #[test]
+    fn romfs_source_zero_is_off() {
+        assert!(!romfs_source_on(None));
+        assert!(!romfs_source_on(Some("")));
+        assert!(!romfs_source_on(Some("0")));
+        assert!(romfs_source_on(Some("1")));
+        assert!(romfs_source_on(Some("yes")));
     }
 
     #[test]
@@ -1336,6 +1387,8 @@ mod dlc_tests {
             .map(|r| {
                 r.flatten()
                     .map(|e| e.file_name().to_string_lossy().into_owned())
+                    // not the `<index>.img.inputs.json` stamp each image has next to it (C-1.15)
+                    .filter(|n| !n.ends_with(".inputs.json"))
                     .collect()
             })
             .unwrap_or_default();
@@ -1413,13 +1466,49 @@ mod dlc_tests {
             log.text()
         );
 
-        // 4b. the chain's readers (stage 3's split) read the DLC images beside the game's RomFS through the same registry: `prepare_romfs` registers the DirectArchive ones
-        std::fs::write(docs.join("prod.keys"), g::keys_text_with_titlekek()).unwrap();
+        // 4a. stage 0 (`ProfileStage::derive`) runs `prepare_romfs_main` while `profile.tsv` is still the previous game's
+        // (rebuilding a `.nup` right after a game whose DLC are DirectArchive `DMSRC002` images): with no console keys
+        // anywhere (no `keys=`, an empty environment) and those images never registered, `prepare_romfs` stops on the
+        // keys but `prepare_romfs_main` leaves the previous game's `aoc/` alone and succeeds
         std::fs::write(
             docs.join("profile.tsv"),
             format!("title_id\t{:016X}\n", g::TITLE),
         )
         .unwrap();
+        std::fs::write(
+            docs.join("gameapp.nokeys.config"),
+            format!("profile={}\n", docs.join("profile.tsv").display()),
+        )
+        .unwrap();
+        let mut ctx_nokeys = Ctx::builder(&docs)
+            .log(MemLog::new())
+            .env(Arc::new(ibuilder_pipeline::env::MapEnv::with(&[])))
+            .build();
+        ibuilder_pipeline::chain::load_config(
+            &mut ctx_nokeys,
+            Some(&docs.join("gameapp.nokeys.config")),
+        );
+        let plain = docs.join("extract/plain.bin");
+        std::fs::write(&plain, b"not an image").unwrap();
+        for i in ["1.img", "2.img"] {
+            assert!(
+                ibuilder_shadersplit::image::image_data(&aoc.join(i)).is_none(),
+                "{i} is not registered yet, or 4a would not reach the keys"
+            );
+        }
+        let e = super::prepare_romfs(&plain, &ctx_nokeys.view())
+            .expect_err("the previous game's DMSRC002 DLC images need the console keys")
+            .to_string();
+        assert!(e.contains("console keys"), "{e}");
+        assert!(
+            super::prepare_romfs_main(&plain, &ctx_nokeys.view())
+                .unwrap()
+                .is_none(),
+            "prepare_romfs_main ignores the previous game's DLC images"
+        );
+
+        // 4b. the chain's readers (stage 3's split) read the DLC images beside the game's RomFS through the same registry: `prepare_romfs` registers the DirectArchive ones
+        std::fs::write(docs.join("prod.keys"), g::keys_text_with_titlekek()).unwrap();
         std::fs::write(
             docs.join("gameapp.config"),
             format!(
@@ -1431,8 +1520,6 @@ mod dlc_tests {
         .unwrap();
         let mut ctx = Ctx::builder(&docs).log(MemLog::new()).build();
         ibuilder_pipeline::chain::load_config(&mut ctx, Some(&docs.join("gameapp.config")));
-        let plain = docs.join("extract/plain.bin");
-        std::fs::write(&plain, b"not an image").unwrap();
         let note = super::prepare_romfs(&plain, &ctx.view())
             .unwrap()
             .expect("the DLC images are registered");
@@ -1792,6 +1879,10 @@ pub mod shaders {
             #[cfg(feature = "shadersplit")]
             {
                 use ibuilder_shadersplit::{Ruzstd, SplitOptions, split};
+                // a pause or cancel asked before the split starts: do not start it (C-2.5)
+                if ibuilder_pipeline::stop::requested() != ibuilder_pipeline::stop::NONE {
+                    return Err(PipelineError::Cancelled);
+                }
                 super::build_pool();
                 struct Gate<'a>(&'a Arc<ibuilder_pipeline::gate::ShaderMemoryGate>);
                 impl ibuilder_shadersplit::JobGate for Gate<'_> {
@@ -1992,6 +2083,42 @@ pub mod shaders {
             #[cfg(not(feature = "glvk"))]
             {
                 let _ = (req, log);
+                Ok(None)
+            }
+        }
+
+        fn build_gl(
+            &self,
+            req: &LayerRequest<'_>,
+            roots: &[PathBuf],
+            log: &dyn Log,
+        ) -> Result<Option<LayerResult>> {
+            #[cfg(feature = "glvk")]
+            {
+                super::build_pool();
+                let tools = layer_tools(req.tools);
+                std::fs::create_dir_all(req.work)
+                    .map_err(|e| PipelineError::failed(format!("{}: {e}", req.work.display())))?;
+                match ibuilder_glvk::gl::build(roots, &tools, req.work, req.jobs.max(1), false) {
+                    Ok(layer) => {
+                        layer.write(req.out_dir).map_err(|e| {
+                            PipelineError::failed(format!("{}: {e}", req.out_dir.display()))
+                        })?;
+                        Ok(Some(LayerResult {
+                            api: layer.api.dir().to_string(),
+                            shaders: layer.shaders,
+                            lines: layer.log,
+                        }))
+                    }
+                    Err(e) => {
+                        log.line(&format!("glvk: {e}"));
+                        Err(PipelineError::failed(e.0))
+                    }
+                }
+            }
+            #[cfg(not(feature = "glvk"))]
+            {
+                let _ = (req, roots, log);
                 Ok(None)
             }
         }

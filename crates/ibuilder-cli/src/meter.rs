@@ -168,14 +168,18 @@ impl Meter {
         }
     }
 
-    /// Close the last step and return every step (the first "0 start" step is dropped when it is empty).
-    pub fn finish(mut self) -> (Vec<Segment>, f64, u64) {
-        set_stage_hook(None);
-        self.stop.store(true, Ordering::Relaxed);
+    fn shutdown(&mut self) {
         if let Some(h) = self.sampler.take() {
+            set_stage_hook(None);
+            self.stop.store(true, Ordering::Relaxed);
             h.thread().unpark();
             let _ = h.join();
         }
+    }
+
+    /// Close the last step and return every step (the first "0 start" step is dropped when it is empty).
+    pub fn finish(mut self) -> (Vec<Segment>, f64, u64) {
+        self.shutdown();
         let (res, peak, fp) = mem_now();
         let fp_peak = footprint_peak().unwrap_or(0);
         let mut s = self.state.lock().unwrap();
@@ -188,6 +192,12 @@ impl Meter {
             .cloned()
             .collect();
         (segs, self.t0.elapsed().as_secs_f64(), peak)
+    }
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

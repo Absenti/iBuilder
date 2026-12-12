@@ -39,6 +39,7 @@ DM_NVN_SKIP_SHADOWS	patch	0563 dm/gfx/nvn/nvn_mtl.m
 DM_NVN_SKIP_TESS	patch	0564 dm/gfx/nvn/nvn_mtl.m
 DM_NVN_TEX_MIP_SKIP	engine	dm/gfx/nvn/nvn_mip_skip.h
 DM_OPMODE	engine	dm/host/hle_oe.c
+DM_PAD_MAP	engine	dm/ios/Sources/DmGamepad.m
 DM_PHONE_HAPTICS	patch	0556 dm/host/haptics_apple.m
 DM_PICTURE_FIT	host	load/front_pad.m
 DM_PRESENT_DRAIN	engine	dm/gfx/nvn/nvn_mtl.m

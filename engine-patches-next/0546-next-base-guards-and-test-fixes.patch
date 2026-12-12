@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): t_cpu_tex.m / t_pool_chunks.m: upstream's tests taken
 # engine-patches-next only (no counterpart in engine-patches/): what the engine's own self-tests found on the re-cut series (HOST_TESTS=1, 2026-11-29). Applies after 0545.
 #
 # SOURCE (nvn_mtl.m, hle_thread.c):
@@ -24,11 +25,12 @@
 #   chain (6c53446391cc) built: shader_load logs "[RED] shader <name> has translation chain version <old>, but this host expects <new>" and returns nil; shmap_read, with no folder b-<chain> for
 #   the host's chain, logs "[RED] shader library <dir>/b-<new> (a folder or a .img file) does not exist: translation chain version <new> ..." and does not use the old chain's folder. 7 checks, 0 failed.
 
+# FIX 2026-12-11 (C-2.13, C-2.16): pso_nw_get compiles on a pool of serial queues (no semaphore wait inside a concurrent queue); tu_env reads DM_NVN_RT_DEAD_MAX/EVERY once.
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 4d673d5..0abf739 100644
+index db1be09..9419747 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -560,6 +560,7 @@ static void dva_save(int wait_ms, int ending) {
+@@ -574,6 +574,7 @@ static void dva_save(int wait_ms, int ending) {
  }
  // The MTLDevice's pipeline builds, through the archive (paches/0009's dev_* above are not reached from here on)
  static id<MTLComputePipelineState> dva_cps(id<MTLFunction> f, NSError **out) {
@@ -36,7 +38,7 @@ index 4d673d5..0abf739 100644
      plain_compile_begin(); NSError *e = nil;
      MTLComputePipelineDescriptor *cd = nil; id ps = nil;
      if (f && dva_on()) { cd = [MTLComputePipelineDescriptor new]; cd.computeFunction = f; ps = dva_lookup(1, cd); }
-@@ -567,11 +568,14 @@ static void dva_save(int wait_ms, int ending) {
+@@ -581,11 +582,14 @@ static void dva_save(int wait_ms, int ending) {
      return compile_done(ps, e, out);
  }
  static id<MTLRenderPipelineState> dva_rps(MTLRenderPipelineDescriptor *d, NSError **out) {
@@ -51,7 +53,7 @@ index 4d673d5..0abf739 100644
      plain_compile_begin(); NSError *e = nil; id ps = nil; int arch = 0;
      if (@available(iOS 18.0, macOS 15.0, *)) arch = dva_on();
      if (arch) ps = dva_lookup(2, d);
-@@ -1764,7 +1768,7 @@ static void rop_f16_probe(void) {
+@@ -1779,7 +1783,7 @@ static void rop_f16_probe(void) {
          d.vertexFunction = [lib newFunctionWithName:@"clr_vs"];
          d.fragmentFunction = [lib newFunctionWithName:@"clr_fs_0_float"];
          d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
@@ -60,11 +62,63 @@ index 4d673d5..0abf739 100644
          if (!ps) return;
          MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1 height:1 mipmapped:NO];
          td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared;
+@@ -18683,24 +18687,26 @@ static uint64_t nw_left_ns(void) {
+     uint64_t b = (uint64_t)(nw_budget_ms() * 1e6); return g_nw_spent < b ? b - g_nw_spent : 0;
+ }
+ static void nw_spend_ns(uint64_t ns) { g_nw_spent += ns; }
+-static dispatch_queue_t nw_queue(void) {   // the builds' own queue: as many at once as Metal compiles side by side, at user-initiated QoS (a draw is missing meanwhile)
+-    static dispatch_queue_t q; static dispatch_once_t once;
+-    dispatch_once(&once, ^{ q = dispatch_queue_create("dm.nvn.pso-nowait", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0)); });
+-    return q;
++// The builds' own queues: as many serial queues as Metal compiles side by side (the performance cores), taken in turn, at user-initiated QoS (a draw is missing meanwhile).
++// engine-patches-next/0546: no build waits on a semaphore inside a concurrent queue any more, which parked one GCD thread per waiting build (up to GCD's 64) and starved the others
++enum { NW_QUEUES_MAX = 16 };
++static dispatch_queue_t nw_queue(void) {
++    static dispatch_queue_t q[NW_QUEUES_MAX]; static int nq; static _Atomic unsigned next; static dispatch_once_t once;
++    dispatch_once(&once, ^{ int pc = 0; size_t sz = sizeof pc; if (sysctlbyname("hw.perflevel0.physicalcpu", &pc, &sz, NULL, 0) || pc < 2) pc = 2; nq = pc < NW_QUEUES_MAX ? pc : NW_QUEUES_MAX;
++        dispatch_queue_attr_t a = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
++        for (int i = 0; i < nq; i++) q[i] = dispatch_queue_create("dm.nvn.pso-nowait", a); });
++    return q[atomic_fetch_add_explicit(&next, 1, memory_order_relaxed) % (unsigned)nq];
+ }
+ static id<MTLRenderPipelineState> pso_nw_get(const pso_key *k, NvShader *vs, NvShader *fs, int *fresh) {   // the submit thread
+-    static dispatch_semaphore_t sem; static dispatch_once_t once;
+-    dispatch_once(&once, ^{ int pc = 0; size_t sz = sizeof pc; if (sysctlbyname("hw.perflevel0.physicalcpu", &pc, &sz, NULL, 0) || pc < 2) pc = 2;
+-        sem = dispatch_semaphore_create(pc); g_nw = [NSMutableDictionary dictionary]; g_nw_failed = @0; });
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ g_nw = [NSMutableDictionary dictionary]; g_nw_failed = @0; });
+     NSData *kd = [NSData dataWithBytes:k length:sizeof *k]; *fresh = 0;
+     pthread_mutex_lock(&g_nw_mu); id v = g_nw[kd];
+     if (!v) {
+         g_nw[kd] = NSNull.null; *fresh = 1;
+         MTLRenderPipelineDescriptor *d = pso_desc(k, vs, fs, nil, 0); int off = !k->border;
+         bg_async(nw_queue(), ^{
+-            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+             NSError *e = nil; id<MTLRenderPipelineState> built = pso_build(d, off, &e);
+-            dispatch_semaphore_signal(sem);
+             pthread_mutex_lock(&g_nw_mu); g_nw[kd] = built ? (id)built : (id)g_nw_failed; pthread_cond_broadcast(&g_nw_cv); pthread_mutex_unlock(&g_nw_mu);
+         });
+         v = NSNull.null;
+@@ -21384,7 +21390,14 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
+ enum { TU_IDLE = 30, TU_MAX_DEF = 256, TU_EVERY_DEF = 10 };
+ #endif
+ // DM_NVN_RT_DEAD_MAX / DM_NVN_RT_DEAD_EVERY override the two (for A/B runs: 256 and 10 are the pacing before L6.3, 32 and 2 iOS's now)
+-static uint32_t tu_env(const char *name, uint32_t def) { const char *e = getenv(name); int v = e && *e ? atoi(e) : 0; return v > 0 ? (uint32_t)v : def; }
++// engine-patches-next/0546: read once (tu_tick runs at every submission; a getenv there raced the front end's setenv on the main thread), 0 when unset
++static uint32_t tu_env_read(const char *name) { const char *e = getenv(name); int v = e && *e ? atoi(e) : 0; return v > 0 ? (uint32_t)v : 0; }
++static uint32_t tu_env(const char *name, uint32_t def) {
++    static uint32_t max_v, every_v; static dispatch_once_t once;
++    dispatch_once(&once, ^{ max_v = tu_env_read("DM_NVN_RT_DEAD_MAX"); every_v = tu_env_read("DM_NVN_RT_DEAD_EVERY"); });
++    uint32_t v = !strcmp(name, "DM_NVN_RT_DEAD_MAX") ? max_v : every_v;
++    return v ? v : def;
++}
+ #define TU_MAX (tu_env("DM_NVN_RT_DEAD_MAX", TU_MAX_DEF))
+ #define TU_EVERY (tu_env("DM_NVN_RT_DEAD_EVERY", TU_EVERY_DEF))
+ // DM_LOW_MEMORY: unused for 1 s (tu_idle) and looked for every 100 ms (tu_period, tu_tick) instead of 3 s and every TU_EVERY, so a target another drew over goes about 2.9 s
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 6c794e2..8774c94 100644
+index 5ace11b..bd2f209 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1421,6 +1421,12 @@ check_t_mtl_opt_size: t_mtl_opt_size
+@@ -1545,6 +1545,12 @@ check_t_mtl_opt_size: t_mtl_opt_size
  	MTL_DEBUG_LAYER=1 ./t_mtl_opt_size && MTL_DEBUG_LAYER=1 ./t_mtl_opt_size off
  
  
@@ -79,7 +133,7 @@ index 6c794e2..8774c94 100644
  	clang $(CFLAGS) -fobjc-arc -o $@ t_session_reset.m $(MTL_T_SRC) $(FW)
 diff --git a/dm/gfx/tests/t_chain_refuse.m b/dm/gfx/tests/t_chain_refuse.m
 new file mode 100644
-index 0000000000000000000000000000000000000000..503ab24837dfaceed5c7817001a385ff0e4a51cb
+index 0000000..503ab24
 --- /dev/null
 +++ b/dm/gfx/tests/t_chain_refuse.m
 @@ -0,0 +1,62 @@
@@ -145,21 +199,6 @@ index 0000000000000000000000000000000000000000..503ab24837dfaceed5c7817001a385ff
 +    printf("t_chain_refuse: %d checks, %d failed\n", checks, failed);
 +    return failed ? 1 : 0;
 +} }
-diff --git a/dm/gfx/tests/t_cpu_tex.m b/dm/gfx/tests/t_cpu_tex.m
-index 006550c..d76d56c 100644
---- a/dm/gfx/tests/t_cpu_tex.m
-+++ b/dm/gfx/tests/t_cpu_tex.m
-@@ -107,7 +107,9 @@ static void finalized_upload(int write_after_record) {
-     CHECK(registered && registered.width == 4, "finalized registered descriptor resolves a Metal texture");
-     CHECK(tex_fit(2, tex_by_id(2), MTLTextureType2DArray, NVN_DPF_FLOAT, &compatible_id), "late compatible view resolves");
-     CHECK(mtl_wait(mtl_sub_commit(),5000000000ull), "registered descriptor upload completed");
--    CHECK(!g_treg[1].view && !g_treg[2].view && !g_treg[2].alt, "late descriptor views retire at submission end");
-+    CHECK(g_treg[1].view && !g_treg[1].transient_sub && g_treg[2].view && !g_treg[2].transient_sub && g_treg[2].alt, "owner-held retired descriptor views persist across submissions");
-+    os_unfair_lock_lock(&g_rmu); treg_drop_transient_all(1); os_unfair_lock_unlock(&g_rmu);
-+    CHECK(!g_treg[1].view && !g_treg[2].view && !g_treg[2].alt, "retired descriptor views drop on takeover or eviction");
-     // Resolve again: a retired serial may already hold an NvPkg in the ghost cache.
-     mtl_sub_begin(); mtl_exec(nvn_rec_linear(handle, NULL));
-     CHECK(mtl_wait(mtl_sub_commit(),5000000000ull), "recorded snapshot can be replayed again");
 diff --git a/dm/gfx/tests/t_memless.m b/dm/gfx/tests/t_memless.m
 index 87f4fd7..e550af9 100644
 --- a/dm/gfx/tests/t_memless.m
@@ -200,7 +239,7 @@ index 6dc13c7..2038224 100644
      }
      for (int k = 0; k < 200 && !atomic_load(&g_mab_written); k++) usleep(50000);
 diff --git a/dm/gfx/tests/t_pkg_evict.m b/dm/gfx/tests/t_pkg_evict.m
-index 7b83ad7..11e4bed 100644
+index cb297ff..8285ac1 100644
 --- a/dm/gfx/tests/t_pkg_evict.m
 +++ b/dm/gfx/tests/t_pkg_evict.m
 @@ -57,7 +57,7 @@ int main(void) { @autoreleasepool {
@@ -212,19 +251,6 @@ index 7b83ad7..11e4bed 100644
      @autoreleasepool { id<MTLTexture> c = copy[0]; CHECK("the freed copy left the residency set", !c || !resident(c)); }
      @autoreleasepool { id<MTLTexture> c = copy[1]; CHECK("the used one is still resident", c && resident(c)); }
      // The walk leaves it the dummy (it would make a texture this small up front), the others keep theirs
-diff --git a/dm/gfx/tests/t_pool_chunks.m b/dm/gfx/tests/t_pool_chunks.m
-index 7b80095..e560f7f 100644
---- a/dm/gfx/tests/t_pool_chunks.m
-+++ b/dm/gfx/tests/t_pool_chunks.m
-@@ -173,7 +173,7 @@ int main(void) { @autoreleasepool {
-         pool_gpu(0, MTLTextureType2D, 0, 0, &tb2);
-         const uint64_t *e2 = (const uint64_t *)((const uint8_t *)tb2.contents + DMSH_POOL_HEAD);
-         CHECK("a read texture goes in, past the budget", g_treg[301].view && e2[301] == g_treg[301].view_rid && e2[301] != dummy);
--        CHECK("and into the table a draw already encoded reads", e[301] != dummy && e[301] != was && !g_treg[301].stand);
-+        CHECK("and the table a draw already encoded reads is not written: the entry goes into a fork of it (copy-on-write, pool_snap_set)", tb2 != tb && e[301] == was && e2[301] != was && !g_treg[301].stand);
-         CHECK("an unread one is still not made", UNREAD(e2, 302));
-         CHECK("a read render target no pass wrote stays the dummy", e2[303] == dummy);
-         os_unfair_lock_unlock(&g_rmu); finish();
 diff --git a/dm/gfx/tests/t_pso_binary_archive.m b/dm/gfx/tests/t_pso_binary_archive.m
 index 2bd56e2..4b7469a 100644
 --- a/dm/gfx/tests/t_pso_binary_archive.m
@@ -272,7 +298,7 @@ index b620dee..8db0fd8 100644
      EXPECT("memory pressure stops prepare before compiling", 0, g_warm_rps);
      EXPECT("pressure-stopped prepare sets budget stop reason 1", 1, atomic_load(&g_warm_budget_stop));
 diff --git a/dm/gfx/tests/t_shmap_warm.m b/dm/gfx/tests/t_shmap_warm.m
-index 5f8002c..975942d 100644
+index 7812e13..c948e8e 100644
 --- a/dm/gfx/tests/t_shmap_warm.m
 +++ b/dm/gfx/tests/t_shmap_warm.m
 @@ -148,14 +148,16 @@ int main(void) { @autoreleasepool {
@@ -325,7 +351,7 @@ index 5f8002c..975942d 100644
      user_out = [NSString stringWithContentsOfFile:user_tsv encoding:NSUTF8StringEncoding error:nil];
      EXPECT_EQ("pso_user_record promotes skipped seed row when capped", 1,
                [user_out isEqualToString:@"C\t4444444444444444_b\nC\t6666666666666666_b\nC\t8888888888888888_b\n"]);
-@@ -471,7 +475,7 @@ int main(void) { @autoreleasepool {
+@@ -482,7 +486,7 @@ int main(void) { @autoreleasepool {
      warm_budget_begin(1);
      atomic_fetch_add(&g_mp_n[1], 1);
      g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
@@ -348,7 +374,7 @@ index 5662353..589de7c 100644
      NSError *ce = nil;
      CHECK(!layer_fn_cv([NSString stringWithFormat:@"vk_%s", knone], [MTLFunctionConstantValues new], &ce) && ce, "layer_fn_cv of a name without a library: nil and an error");
 diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
-index 792362e..08e849b 100644
+index 0fa169c..0ba03fd 100644
 --- a/dm/host/hle_thread.c
 +++ b/dm/host/hle_thread.c
 @@ -394,7 +394,10 @@ static uint32_t lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag) {

@@ -2,8 +2,8 @@
 # scripts/lib-engine-next.sh -- the ONE switch between the shipped engine and the next one. Sourced (never run) by build-host.sh, bundle-data.sh and package-ipa.sh,
 # after scripts/local.env and with $ROOT set.
 #
-#   IBUILDER_ENGINE_NEXT=1     the next base (nxnative 100a5f2 + LNPANDY/NX2Apple v1.5.4 + engine-patches-next/base, `scripts/make-next-base.sh`),
-#                              engine-patches-next/ instead of engine-patches/, the host-level patches of engine-patches-next/host, shader chain e35f77e5041d,
+#   IBUILDER_ENGINE_NEXT=1     the next base (nxnative 12809b7 + LNPANDY/NX2Apple main 3eaf86bc + engine-patches-next/base, `scripts/make-next-base.sh`),
+#                              engine-patches-next/ instead of engine-patches/, the host-level patches of engine-patches-next/host, shader chain 1c374d88f11f,
 #                              its own work folder (target/host-work-next), its own output folder (dist/host-next: dist/host is never touched),
 #                              and the data of the IPA (game tables, host sources, chain id) from the patched tree that build left in the work folder.
 #   unset / 0 / false          the shipped engine, exactly as before (none of this file's exports is made).
@@ -15,7 +15,7 @@
 #   NXPOCKET_ENGINE_BASE        the next base tree (target/engine-sync/base-next)
 #   ENGINE_PATCH_DIR            engine-patches-next/ (04NN / 05NN, name order)
 #   HOST_PACHES_DIR             engine-patches-next/host (paches/0006 .. 0013 re-cut; 0014 and up: iBuilderNX, nvn_mtl.m after 0009, engine-patches-next/load/0210)
-#   EXPECT_CHAIN                e35f77e5041d, the pin's shader chain
+#   EXPECT_CHAIN                1c374d88f11f, the pin's shader chain (e35f77e5041d on v1.5.4)
 #   HOST_WORK / HOST_OUT        target/host-work-next / dist/host-next
 #   DM_DATA_CONST_ADDR          0x7ffc0000: the host's __DATA_CONST, 0x14000 bytes, with 0x2c000 of room below __DATA (0x80000000); build-host.sh checks the layout
 #   HOST_DC_MARGIN              the room that must stay free between __DATA_CONST's end and __DATA (0x10000)
@@ -38,7 +38,7 @@ if [ "$ENGINE_NEXT" = 1 ]; then
   export NXPOCKET_ENGINE_BASE="${NXPOCKET_ENGINE_BASE:-$ROOT/target/engine-sync/base-next}"
   export ENGINE_PATCH_DIR="${ENGINE_PATCH_DIR:-$ROOT/engine-patches-next}"
   export HOST_PACHES_DIR="${HOST_PACHES_DIR:-$ROOT/engine-patches-next/host}"
-  export EXPECT_CHAIN="${EXPECT_CHAIN:-e35f77e5041d}"
+  export EXPECT_CHAIN="${EXPECT_CHAIN:-1c374d88f11f}"
   export HOST_WORK="${HOST_WORK:-$ROOT/target/host-work-next}"
   export HOST_OUT="${HOST_OUT:-$ROOT/dist/host-next}"
   export DM_DATA_CONST_ADDR="${DM_DATA_CONST_ADDR:-0x7ffc0000}"
@@ -64,12 +64,14 @@ if [ "$ENGINE_NEXT" = 1 ]; then
     # the shipped list's graphics tests whose source is not in the next tree: the patches that carried them are replaced by upstream's (0501 -> t_mip_skip, 0510 / 0511 -> t_bc_cpu, t_astc_hw,
     # t_bc2astc_gpu) or reduced (0512 -> 0549's t_mem_headroom)
     export HOST_TESTS_SKIP="mip_skip_limits nobc_order bc_astc mem_trim"
-    export HOST_TESTS_EXTRA="${HOST_TESTS_EXTRA:-ms_fuse memless memless_ab mem_headroom chain_refuse prep_libs oom_relief pso_skip_safe present_rcas pso_warm_stall pso_seed_gz perf_tuning}"
+    # vk_spirv: upstream 1b7ed330's runtime SPIR-V -> MSL translator, which the iOS host links since engine-patches-next/load/0211
+    export HOST_TESTS_EXTRA="${HOST_TESTS_EXTRA:-ms_fuse memless memless_ab mem_headroom chain_refuse prep_libs oom_relief pso_skip_safe present_rcas pso_warm_stall pso_seed_gz perf_tuning vk_spirv}"
   fi
   export NEXT_HOST_DIR="$HOST_OUT"
+  export NEXT_ENGINE_DESC="${NEXT_ENGINE_DESC:-nxnative 12809b7d0fa1 + NX2Apple 3eaf86bc}"
   # the patched tree build-host.sh leaves in its work folder: base + engine-patches-next + paches/0006. IBUILDER_ENGINE_NEXT_DM points the data of the bundle at another one (IBUILDER_ENGINE_DM, which
   # names the SHIPPED engine's tree, is not read with the switch on)
   export NEXT_ENGINE_TREE="${IBUILDER_ENGINE_NEXT_DM:-$HOST_WORK/engine}"
-  # the shader chain the Rust stage 3 (crates/ibuilder-shader*) implements: scripts/rust-shader-chain.txt, which the port of the chain to the next engine changes to the next host's (ce42b3f44d72)
+  # the shader chain the Rust stage 3 (crates/ibuilder-shader*) implements: scripts/rust-shader-chain.txt, which the port of the chain to the next engine changes to the next host's (1c374d88f11f since NX2Apple main 3eaf86bc, 2026-12-10; ce42b3f44d72 before)
   export NEXT_RUST_CHAIN="${IBUILDER_RUST_CHAIN:-$(grep -v '^#' "$ROOT/scripts/rust-shader-chain.txt" 2>/dev/null | head -1 | tr -d '[:space:]')}"
 fi

@@ -519,28 +519,84 @@ enum SourceRemoteFiles {
         sftpSaveBackupListingResult(src) ?? []
     }
 
-    static func listSaveBackups(titleID: String) async -> [RemoteSourceFile] {
+    /// What a listing found, and the sources that could not be read (`"<source> : <reason>"`), so an unreachable NAS is not shown as an empty one.
+    struct Listing {
+        var files: [RemoteSourceFile] = []
+        var errors: [String] = []
+    }
+
+    /// The files of `folder` on an SFTP source, or why they could not be listed.  `missingIsEmpty`: a folder that does not exist yet (no backup was
+    /// ever sent) is an empty listing, not an error.
+    nonisolated private static func sftpListing(_ src: GameSource, folder: String? = nil, missingIsEmpty: Bool = false) -> Result<[SFTP.Entry], SourceError> {
+        guard var cfg = src.sftp, cfg.isComplete, !cfg.hostKey.isEmpty else {
+            return .failure(SourceError(text: String(localized: "la clé du serveur n'est pas enregistrée : ouvre la source et vérifie le serveur")))
+        }
+        guard let secret = SFTPSecrets.get(source: src.id, field: "secret") else {
+            return .failure(SourceError(text: String(localized: "le mot de passe ou la clé n'est plus dans le Trousseau : ouvre la source et saisis-le à nouveau")))
+        }
+        if let folder { cfg.folder = folder }
+        switch SFTP.list(cfg, secret: secret, passphrase: SFTPSecrets.get(source: src.id, field: "passphrase")) {
+        case .success(let listing): return .success(listing.files)
+        case .failure(let e):
+            // the server's own words for a missing path (SSH_FX_NO_SUCH_FILE)
+            if missingIsEmpty, e.text.localizedCaseInsensitiveContains("no such file") { return .success([]) }
+            return .failure(e)
+        }
+    }
+
+    /// The root of a Files folder source, or why it cannot be opened.
+    nonisolated private static func folderRoot(_ src: GameSource) -> Result<URL, SourceError> {
+        guard let bookmark = src.bookmark else { return .failure(SourceError(text: String(localized: "signet perdu : retire ce dossier et ajoute-le à nouveau"))) }
+        var stale = false
+        guard let root = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+            return .failure(SourceError(text: String(localized: "signet introuvable : retire ce dossier et ajoute-le à nouveau")))
+        }
+        return .success(root)
+    }
+
+    nonisolated private static func unreadableFolder() -> SourceError {
+        SourceError(text: String(localized: "dossier illisible (le serveur ou le service est-il joignable ?)"))
+    }
+
+    static func listSaveBackups(titleID: String) async -> Listing {
         let sources = await MainActor.run { UploadStore.shared.targets }
         let items = await Task.detached(priority: .userInitiated) {
             var collected: [RemoteSourceFile] = []
+            var errors: [String] = []
             for src in sources {
                 switch src.kind {
                 case .sftp:
-                    for entry in sftpSaveBackupListing(src) where AutoSaveSyncLogic.isSaveBackupFile(entry.rel, titleID: titleID) {
-                        let fileName = (entry.rel as NSString).lastPathComponent
-                        collected.append(RemoteSourceFile(sourceId: src.id, sourceName: src.name, name: fileName, rel: entry.rel, remotePath: entry.path, size: entry.size))
+                    let base = (src.sftp?.folder ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let folder = base.isEmpty ? "SaveBackups" : (base.hasSuffix("/") ? "\(base)SaveBackups" : "\(base)/SaveBackups")
+                    switch sftpListing(src, folder: folder, missingIsEmpty: true) {
+                    case .failure(let e):
+                        errors.append("\(src.name) : \(e.localizedDescription)")
+                    case .success(let entries):
+                        for entry in entries where AutoSaveSyncLogic.isSaveBackupFile(entry.rel, titleID: titleID) {
+                            let fileName = (entry.rel as NSString).lastPathComponent
+                            collected.append(RemoteSourceFile(sourceId: src.id, sourceName: src.name, name: fileName, rel: entry.rel, remotePath: entry.path, size: entry.size))
+                        }
                     }
                 case .folder:
-                    guard let bookmark = src.bookmark else { continue }
-                    var stale = false
-                    guard let root = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else { continue }
+                    let root: URL
+                    switch folderRoot(src) {
+                    case .failure(let e): errors.append("\(src.name) : \(e.localizedDescription)"); continue
+                    case .success(let r): root = r
+                    }
                     let scoped = root.startAccessingSecurityScopedResource()
                     defer { if scoped { root.stopAccessingSecurityScopedResource() } }
+                    let fm = FileManager.default
+                    guard fm.isReadableFile(atPath: root.path) else {
+                        errors.append("\(src.name) : \(unreadableFolder().localizedDescription)")
+                        continue
+                    }
                     let saveRoot = root.appendingPathComponent("SaveBackups", isDirectory: true)
                     let resolvedSaveRoot = saveRoot.resolvingSymlinksInPath().path
-                    let fm = FileManager.default
-                    guard fm.fileExists(atPath: saveRoot.path),
-                          let enumerator = fm.enumerator(at: saveRoot, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey], options: [.skipsHiddenFiles]) else { continue }
+                    guard fm.fileExists(atPath: saveRoot.path) else { continue }   // no backup sent there yet
+                    guard let enumerator = fm.enumerator(at: saveRoot, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey], options: [.skipsHiddenFiles]) else {
+                        errors.append("\(src.name) : \(unreadableFolder().localizedDescription)")
+                        continue
+                    }
                     for case let fileURL as URL in enumerator {
                         let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
                         guard vals?.isRegularFile == true else { continue }
@@ -555,35 +611,44 @@ enum SourceRemoteFiles {
                     continue
                 }
             }
-            return AutoSaveSyncLogic.newestBackupFirst(collected, nameOf: \.name)
+            return Listing(files: AutoSaveSyncLogic.newestBackupFirst(collected, nameOf: \.name), errors: errors)
         }.value
         return items
     }
 
-    static func listHostPacks() async -> [RemoteSourceFile] {
+    static func listHostPacks() async -> Listing {
         let sources = await MainActor.run { UploadStore.shared.targets }
         let items = await Task.detached(priority: .userInitiated) {
             var collected: [RemoteSourceFile] = []
+            var errors: [String] = []
             for src in sources {
                 switch src.kind {
                 case .sftp:
-                    guard let cfg = src.sftp, cfg.isComplete, !cfg.hostKey.isEmpty,
-                          let secret = SFTPSecrets.get(source: src.id, field: "secret") else { continue }
-                    let passphrase = SFTPSecrets.get(source: src.id, field: "passphrase")
-                    if case .success(let listing) = SFTP.list(cfg, secret: secret, passphrase: passphrase) {
-                        for entry in listing.files where HostPackFilter.isHostPackFileName(entry.rel) && HostPackFilter.isOutsideAppFolders(entry.rel) {
+                    switch sftpListing(src) {
+                    case .failure(let e):
+                        errors.append("\(src.name) : \(e.localizedDescription)")
+                    case .success(let entries):
+                        for entry in entries where HostPackFilter.isHostPackFileName(entry.rel) && HostPackFilter.isOutsideAppFolders(entry.rel) {
                             let fileName = (entry.rel as NSString).lastPathComponent
                             collected.append(RemoteSourceFile(sourceId: src.id, sourceName: src.name, name: fileName, rel: entry.rel, remotePath: entry.path, size: entry.size))
                         }
                     }
                 case .folder:
-                    guard let bookmark = src.bookmark else { continue }
-                    var stale = false
-                    guard let root = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else { continue }
+                    let root: URL
+                    switch folderRoot(src) {
+                    case .failure(let e): errors.append("\(src.name) : \(e.localizedDescription)"); continue
+                    case .success(let r): root = r
+                    }
                     let scoped = root.startAccessingSecurityScopedResource()
                     defer { if scoped { root.stopAccessingSecurityScopedResource() } }
                     let fm = FileManager.default
-                    let top = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey], options: [.skipsHiddenFiles])) ?? []
+                    let top: [URL]
+                    do {
+                        top = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey], options: [.skipsHiddenFiles])
+                    } catch {
+                        errors.append("\(src.name) : \(unreadableFolder().localizedDescription)")
+                        continue
+                    }
                     for item in top {
                         let vals = try? item.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey])
                         if vals?.isRegularFile == true, HostPackFilter.isHostPackFileName(item.lastPathComponent) {
@@ -603,7 +668,7 @@ enum SourceRemoteFiles {
                     continue
                 }
             }
-            return collected.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            return Listing(files: collected.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }, errors: errors)
         }.value
         return items
     }
@@ -696,24 +761,55 @@ enum AutoSaveSync {
     static let sourceKey = "auto_save_backup_source"
     private static let stampsKey = "auto_save_backup_stamps"
 
+    /// At most this many auto-save uploads at once (one SFTP session each).
+    private static let maxConcurrent = 2
+    /// A pass is under way (its listing, or its uploads): a second trigger (back to the foreground) waits for the next one.
+    private static var syncing = false
+
     static func syncPendingSavesIfEnabled(library: LibraryStore, chain: ChainRunner) {
-        guard !chain.running, !ExportedGame.isPlayer else { return }
+        guard !chain.running, !ExportedGame.isPlayer, !syncing else { return }
         let targetId = AppSettings.string(sourceKey) ?? ""
         guard !targetId.isEmpty,
               UploadStore.shared.targets.contains(where: { $0.id == targetId }) else { return }
         let stamps = (UserDefaults.standard.dictionary(forKey: stampsKey) as? [String: TimeInterval]) ?? [:]
-        for game in library.games {
-            guard let snap = Saves.snapshots(for: game.id).first else { continue }
-            let key = AutoSaveSyncLogic.stampKey(targetId: targetId, titleID: game.id)
-            guard AutoSaveSyncLogic.needsSync(titleID: game.id, latestSnapDate: snap.date, lastSyncedStamp: stamps[key]) else { continue }
-            guard !UploadStore.shared.isRunning(file: snap.payload, kind: .save) else { continue }
-            let snapStamp = snap.date.timeIntervalSince1970
-            UploadStore.shared.upload(file: snap.payload, kind: .save, title: game.name, components: UploadStore.components(for: snap), to: targetId) { ok in
-                guard ok else { return }
-                var current = (UserDefaults.standard.dictionary(forKey: stampsKey) as? [String: TimeInterval]) ?? [:]
-                current[key] = snapStamp
-                UserDefaults.standard.set(current, forKey: stampsKey)
+        let games = library.games.map { (id: $0.id, name: $0.name) }
+        syncing = true
+        Task {
+            // every game's manifests are read off the main thread (this runs at each return to the foreground)
+            let latest = await Task.detached(priority: .utility) {
+                games.compactMap { g in Saves.snapshots(for: g.id).first.map { (game: g, snap: $0) } }
+            }.value
+            var pending = latest.filter { item in
+                let key = AutoSaveSyncLogic.stampKey(targetId: targetId, titleID: item.game.id)
+                return AutoSaveSyncLogic.needsSync(titleID: item.game.id, latestSnapDate: item.snap.date, lastSyncedStamp: stamps[key])
+                    && !UploadStore.shared.isRunning(file: item.snap.payload, kind: .save)
             }
+            guard !pending.isEmpty else { syncing = false; return }
+            var inFlight = 0
+            // the next one starts when one ends: never more than `maxConcurrent` sessions to the NAS
+            @MainActor func next() {
+                while inFlight < maxConcurrent, !pending.isEmpty {
+                    let item = pending.removeFirst()
+                    let key = AutoSaveSyncLogic.stampKey(targetId: targetId, titleID: item.game.id)
+                    let snapStamp = item.snap.date.timeIntervalSince1970
+                    // `upload` refuses without calling back (the same upload already running, the source gone, a refused file): not waited for
+                    guard !UploadStore.shared.isRunning(file: item.snap.payload, kind: .save) else { continue }
+                    inFlight += 1
+                    UploadStore.shared.upload(file: item.snap.payload, kind: .save, title: item.game.name,
+                                              components: UploadStore.components(for: item.snap), to: targetId) { ok in
+                        inFlight -= 1
+                        if ok {
+                            var current = (UserDefaults.standard.dictionary(forKey: stampsKey) as? [String: TimeInterval]) ?? [:]
+                            current[key] = snapStamp
+                            UserDefaults.standard.set(current, forKey: stampsKey)
+                        }
+                        next()
+                    }
+                    if !UploadStore.shared.isRunning(file: item.snap.payload, kind: .save) { inFlight -= 1 }
+                }
+                if inFlight == 0, pending.isEmpty { syncing = false }
+            }
+            next()
         }
     }
 }

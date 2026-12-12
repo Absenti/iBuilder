@@ -2332,7 +2332,7 @@ func testPackageMeta() {
     check(PackageMetaLogic.buildTitle(metas: collection, titleId: nil) == nil, "no id: the default")
     check(PackageMetaLogic.buildTitle(metas: metas, titleId: "0100000000004000") == nil, "a file of one game reads as before")
     let config = hyperCoreSourceSlice("Engine/ChainRunner.swift", from: "func writeConfig(", to: "// MARK: - Running")
-    check(config.contains("PackageMetaLogic.buildTitle(metas: Engine.readContentMetas(path: container.path) ?? [], titleId: titleId)")
+    check(config.contains("PackageMetaLogic.buildTitle(metas: containerMetas ?? Engine.readContentMetas(path: container.path) ?? [], titleId: titleId)")
           && config.contains("nsp_title="), "writeConfig names the collection's game")
 
     // labels
@@ -2430,7 +2430,50 @@ func testLanguageChoice() {
         checkEqual(G.name("xx-unknown-zz", row: row, in: Locale(identifier: "fr")), G.name("xx-unknown-zz", row: row, in: Locale(identifier: "fr")), "a name is stable")
         checkEqual(G.name("fr", row: row, in: Locale(identifier: "fr")), "Français", "a code's name in the app's language, capitalized")
     }
+    checkEqual(G.availability(launcherJSON: nil), .notBuilt, "no launcher.json: not built yet")
+    checkEqual(G.availability(launcherJSON: Data("not json".utf8)), .notBuilt, "an unreadable launcher.json: as not built")
+    checkEqual(G.availability(launcherJSON: one.data(using: .utf8)), .single, "one language: said, not hidden")
+    checkEqual(G.availability(launcherJSON: Data(#"{"settings":[]}"#.utf8)), .single, "no DM_LANG row (languages>1 false): one language")
+    if let row { checkEqual(G.availability(launcherJSON: json.data(using: .utf8)), .choice(row), "several languages: the picker") }
+
+    typealias H = GameHDRLogic
+    checkEqual(H.modes(launcherJSON: nil), ["0", "1"], "before the build: Off and Auto")
+    let hdrSDR = #"{"settings":[{"env":"DM_HDR","options":[["0","Off"],["1","BT.2446"]],"default":"0"}]}"#
+    let hdrGame = #"{"settings":[{"env":"DM_HDR","options":[["0","Off"],["1","BT.2446"],["2","Game's HDR"]],"default":"0"}]}"#
+    checkEqual(H.modes(launcherJSON: hdrSDR.data(using: .utf8)), ["0", "1"], "a game that never asks vi: no « du jeu »")
+    checkEqual(H.modes(launcherJSON: hdrGame.data(using: .utf8)), ["0", "1", "2"], "a game importing QueryDisplayHdrStatus: « du jeu »")
+    checkEqual(H.effective(chosen: "2", modes: ["0", "1"]), "0", "a mode the game does not offer: Off")
+    checkEqual(H.effective(chosen: "1", modes: ["0", "1"]), "1", "an offered mode")
+    checkEqual(H.effective(chosen: nil, modes: ["0", "1", "2"]), "0", "nothing chosen: Off (the engine's default)")
+    check(!H.screenSupportsHDR(potentialHeadroom: 1.0) && H.screenSupportsHDR(potentialHeadroom: 8.0), "an LCD screen (headroom 1): no HDR row")
     check(!G.valid("") && !G.valid("a\tb") && !G.valid("a\nb") && G.valid("zh-Hans") && G.valid("es-419"), "switch values: no tab, no line break")
+
+    typealias LR = LauncherRowLogic
+    let engineRows = #"""
+    {"settings":[
+      {"env":"DM_RUMBLE","kind":"toggle","on":"1","off":"0","default":"1"},
+      {"env":"DM_RUMBLE_GAIN","kind":"range","min":0,"max":16,"step":0.5,"default":"1.0"},
+      {"env":"DM_RUMBLE_MIN","kind":"range","min":0.0,"max":0.9,"step":0.05,"default":"0"},
+      {"env":"DM_SCREEN_ASPECT","kind":"choice","options":[["auto","Match screen"],["portrait-full","Portrait full screen"],["1.43","Duo"],["0","16:9"]],"default":"auto"},
+      {"env":"DM_OPMODE","kind":"choice","options":[["1","Docked"],["0","Handheld"]],"default":"1"},
+      {"env":"DM_FPS_TARGET","kind":"choice","options":[["30","30 fps"],["60","60 fps"]],"default":"30"}
+    ]}
+    """#.data(using: .utf8)
+    let lr = LR.rows(launcherJSON: engineRows)
+    check(LR.rows(launcherJSON: nil).isEmpty && LR.rows(launcherJSON: Data("x".utf8)).isEmpty, "before the build (or an unreadable file): no engine rows")
+    checkEqual(LR.usable(["1", "0", "yes"], row: lr["DM_RUMBLE"]), ["1", "0"], "a toggle: its on / off words")
+    checkEqual(LR.usable(["0.5", "3.0", "20", "x"], row: lr["DM_RUMBLE_GAIN"]), ["0.5", "3.0"], "a range: numbers within its bounds")
+    checkEqual(LR.usable(["0.35", "0.95"], row: lr["DM_RUMBLE_MIN"]), ["0.35"], "the rumble cutoff stops at 0.9")
+    checkEqual(LR.usable(["auto", "portrait-full", "1.6", "0"], row: lr["DM_SCREEN_ASPECT"]), ["auto", "portrait-full", "0"], "a choice: the values the game lists (no Mac shape)")
+    checkEqual(LR.usable(["720", "1080"], row: lr["DM_DISPLAY_RES"]), [], "a switch the game does not offer: no row")
+    check(LR.docked(mode: "auto", rows: lr) && LR.docked(mode: "docked", rows: [:]) && !LR.docked(mode: "handheld", rows: lr), "docked: the player's mode, else the game's")
+    check(!LR.docked(mode: nil, rows: [:]), "no mode and no launcher row: handheld")
+    checkEqual(LR.fpsTarget(fps: "auto", rows: lr), "30", "fps auto: the game's own cap")
+    checkEqual(LR.fpsTarget(fps: "60", rows: lr), "60", "the player's cap")
+    check(LR.fpsTarget(fps: nil, rows: [:]) == nil, "no cap known")
+    for (k, vals) in [("DM_RUMBLE_GAIN", ["0.5", "1.0", "1.5", "2.0", "3.0"]), ("DM_RUMBLE_MIN", ["0", "0.2", "0.35", "0.45", "0.6"])] {
+        checkEqual(LR.usable(vals, row: lr[k]), vals, "every value the sheet offers for \(k) is within the engine's range")
+    }
 
     typealias A = AppLanguageLogic
     check(A.choice(nil) == nil && A.choice("de") == nil, "Système, and an unshipped code, are no choice")
@@ -2469,6 +2512,18 @@ func testEngineRebuildBanner() {
     check(L.banner(staleReason: stale, previousEngineNote: prev, busy: false, isPlayer: true) == nil, "an exported player cannot rebuild")
     // VoiceOver reads title and detail as one element
     if let must { checkEqual(L.accessibilityText(must), must.title + ". " + must.detail, "one spoken element") }
+    // the game's file is gone: the page says so (a greyed button alone said nothing), and says nothing while it is there
+    check(L.sourceMissing(hasSource: true) == nil, "a file to build from: no line")
+    check(L.sourceMissing(hasSource: false)?.contains(".xci") == true, "no file: the line names the game's file")
+    // « Réassembler le moteur » refused for another shader chain: the reason replaces the button
+    check(L.reassembleRefused(otherChain: false) == nil, "same chain: the re-assembly is offered")
+    check(L.reassembleRefused(otherChain: true)?.contains("reconstruction") == true, "other chain: only a rebuild, said")
+    // why Build is greyed: the device first, then the file, then prod.keys (a .nup needs none); nothing when it can start
+    check(L.buildBlockedReason(hasSource: true, keysNeeded: true, keysPresent: true, deviceBlockReason: nil) == nil, "all there: no reason")
+    checkEqual(L.buildBlockedReason(hasSource: false, keysNeeded: true, keysPresent: false, deviceBlockReason: "appareil"), "appareil", "the device comes first")
+    checkEqual(L.buildBlockedReason(hasSource: false, keysNeeded: true, keysPresent: false, deviceBlockReason: nil), L.sourceMissing(hasSource: false), "then the file")
+    check(L.buildBlockedReason(hasSource: true, keysNeeded: true, keysPresent: false, deviceBlockReason: nil)?.contains("prod.keys") == true, "then the keys")
+    check(L.buildBlockedReason(hasSource: true, keysNeeded: false, keysPresent: false, deviceBlockReason: nil) == nil, "a .nup needs no keys")
 }
 
 func testMemoryFit() {
@@ -3915,7 +3970,7 @@ private func testBuiltGameOpenedInPlaceKeepsItsContainer() {
     let start = hyperCoreSourceSlice("Library/Shelf.swift", from: "private func startNow(_ item: ShelfItem", to: "func enqueue(_ item: ShelfItem")
     check(start.contains("let upd = Self.updateFile(forTitleId: tid, library: library)") && start.contains("chain.start(game: item.game, container: nil, update: upd, external: ext"),
           "startNow passes an imported update when building an external game")
-    if let bail = start.range(of: "return   // nothing to build from"), let heat = start.range(of: "queue.startHeat()") {
+    if let bail = start.range(of: "notice = EngineRebuildBannerLogic.sourceMissing(hasSource: false)"), let heat = start.range(of: "queue.startHeat()") {
         check(bail.lowerBound < heat.lowerBound, "no heat watch is started for a run that never started")
     } else {
         check(false, "startNow returns before startHeat when nothing starts")
@@ -4215,11 +4270,11 @@ private func testQuitSilencesGameLifecycle() {
 /// G-4.1: every way to delete from the storage pages (category « Vider », per-entry trash, shader-cache « Vider » of Réglages)
 /// is disabled while a build, a game or a shader preparation runs, and checks again after the confirmation.
 private func testStorageDeletesWaitForIdle() {
-    let busyRule = "private var busy: Bool { prep.busyElsewhere || prep.current != nil || RunJournal.running }"
+    let busyRule = "private var busy: Bool { prep.busyElsewhere || prep.current != nil || prep.clearing || RunJournal.running }"
     let entry = hyperCoreSourceSlice("Settings/ObsidianStorageView.swift", from: "if entry.deletablePath != nil {", to: ".accessibilityLabel(\"Supprimer \\(entry.title)\")")
-    check(entry.contains(".disabled(busy)"), "the per-entry trash is disabled while busy")
+    check(entry.contains(".disabled(busy(for: entry))"), "the per-entry trash is disabled while busy (or while that export uploads)")
     let alert = hyperCoreSourceSlice("Settings/ObsidianStorageView.swift", from: "Button(\"Supprimer\", role: .destructive) {", to: "Button(\"Annuler\", role: .cancel) { deletingEntry = nil }")
-    if let guardBusy = alert.range(of: "guard !busy else {"), let delete = alert.range(of: "Storage.deleteEntry(") {
+    if let guardBusy = alert.range(of: "guard !busy else {"), let delete = alert.range(of: "Storage.deleteEntryOutcome(") {
         check(guardBusy.lowerBound < delete.lowerBound, "the per-entry delete checks busy again after its confirmation")
     } else {
         check(false, "the per-entry delete is guarded by busy")
@@ -4227,7 +4282,7 @@ private func testStorageDeletesWaitForIdle() {
     let home = hyperCoreSourceSlice("Settings/SettingsHome.swift", from: "struct SettingsHome: View {", to: "private struct MailComposerSheet")
     check(home.contains(busyRule), "Réglages uses the storage page's busy rule")
     let clear = hyperCoreSourceSlice("Settings/SettingsHome.swift", from: ".alert(\"Vider le cache de shaders ?\"", to: "Button(\"Annuler\", role: .cancel) {}")
-    if let guardBusy = clear.range(of: "guard !busy else {"), let wipe = clear.range(of: "Storage.clearShaderCache()") {
+    if let guardBusy = clear.range(of: "guard !busy else {"), let wipe = clear.range(of: "Storage.clearShaderCache(") {
         check(guardBusy.lowerBound < wipe.lowerBound, "the shader-cache « Vider » checks busy again after its confirmation")
     } else {
         check(false, "the shader-cache « Vider » is guarded by busy")
@@ -4292,17 +4347,17 @@ private func testSettingsStorageFeedbackIsShown() {
 /// a shader preparation or an upload of one of its files runs.
 private func testSettingsClearExportsConfirmsAndWaits() {
     let card = hyperCoreSourceSlice("Settings/SettingsView.swift", from: "SectionHeader(title: \"Sauvegardes\"", to: "label: { pill(\"Vider les exports\") }")
-    check(!card.contains("Storage.clearExports()"), "« Vider les exports » does not empty the folder at the first tap")
+    check(!card.contains("Storage.clearExports("), "« Vider les exports » does not empty the folder at the first tap")
     check(card.contains("clearingExports = Storage.size(of: Saves.exportsDir)"), "« Vider les exports » asks for a confirmation")
     let confirm = hyperCoreSourceSlice("Settings/SettingsView.swift", from: ".alert(\"Vider « \\(String(localized: \"Exports\")) » ?\"", to: "Button(\"Annuler\", role: .cancel) { clearingExports = nil }")
-    if let guardBusy = confirm.range(of: "guard !exportsBusy else {"), let wipe = confirm.range(of: "Storage.clearExports()") {
+    if let guardBusy = confirm.range(of: "guard !exportsBusy else {"), let wipe = confirm.range(of: "Storage.clearExports(") {
         check(guardBusy.lowerBound < wipe.lowerBound, "the exports' « Vider » checks busy again after its confirmation")
     } else {
         check(false, "the exports are emptied only after a confirmation guarded by busy")
     }
     let rule = hyperCoreSourceSlice("Settings/SettingsView.swift", from: "private var exportsBusy: Bool {", to: "private static var exportsBusyText")
     check(rule.contains("uploads.jobs.values.contains") && rule.contains("hasPrefix(dir)"), "an upload of a file of Exports keeps the exports")
-    check(rule.contains("chain.running || RunJournal.running || prep.busyElsewhere || prep.current != nil || uploading"), "a build, a game or a preparation keeps the exports")
+    check(rule.contains("chain.running || RunJournal.running || prep.busyElsewhere || prep.current != nil || prep.clearing || uploading"), "a build, a game or a preparation keeps the exports")
     let view = hyperCoreSourceSlice("Settings/SettingsView.swift", from: "label: { pill(\"Vider les exports\") }", to: "Theme.card(")
     check(view.contains(".disabled(exportsBusy)"), "« Vider les exports » is disabled while busy")
 }
@@ -4313,8 +4368,8 @@ private func testShelfDeleteWaitsForBuildGameAndPreparation() {
     let blocker = hyperCoreSourceSlice("Library/Shelf.swift", from: "func deleteBlocker(_ item: ShelfItem, chain: ChainRunner) -> String? {", to: "func delete(_ item: ShelfItem")
     check(blocker.contains("chain.running || RunJournal.running || id.map({ ShaderPrep.shared.isCurrent($0) }) == true"),
           "a build, a game or this game's shader preparation blocks its deletion")
-    let delete = hyperCoreSourceSlice("Library/Shelf.swift", from: "func delete(_ item: ShelfItem, keepSaves: Bool, library: LibraryStore, chain: ChainRunner) {", to: "func removeDownload(")
-    if let guardBusy = delete.range(of: "if let why = deleteBlocker(item, chain: chain) { notice = why; return }"), let rm = delete.range(of: "fm.removeItem(at: Engine.gameDir(g.id))") {
+    let delete = hyperCoreSourceSlice("Library/Shelf.swift", from: "func delete(_ item: ShelfItem, keepSaves: Bool, removeSnapshots: Bool = false, library: LibraryStore, chain: ChainRunner) {", to: "func removeDownload(")
+    if let guardBusy = delete.range(of: "if let why = deleteBlocker(item, chain: chain) { notice = why; return }"), let rm = delete.range(of: "remove(Engine.gameDir(g.id)") {
         check(guardBusy.lowerBound < rm.lowerBound, "Shelf.delete checks the blocker before removing anything")
     } else {
         check(false, "Shelf.delete is guarded by deleteBlocker")
@@ -4326,7 +4381,7 @@ private func testShelfDeleteWaitsForBuildGameAndPreparation() {
         check(false, "Shelf.removeDownload is guarded by deleteBlocker")
     }
     let alert = hyperCoreSourceSlice("App/RootView.swift", from: "Button(\"Supprimer avec les sauvegardes\", role: .destructive) {", to: "Button(\"Annuler\", role: .cancel) { shelf.confirmDelete = nil }")
-    if let guardBusy = alert.range(of: "if let why = shelf.deleteBlocker(it, chain: chain) {"), let snaps = alert.range(of: "Saves.snapshotsDir(for: g.id)") {
+    if let guardBusy = alert.range(of: "if let why = shelf.deleteBlocker(it, chain: chain) {"), let snaps = alert.range(of: "removeSnapshots: true") {
         check(guardBusy.lowerBound < snaps.lowerBound, "« Supprimer avec les sauvegardes » keeps the snapshots when the deletion is refused")
     } else {
         check(false, "« Supprimer avec les sauvegardes » is guarded by deleteBlocker")
@@ -4541,7 +4596,8 @@ private func testCompanionChoiceWiring() {
     let alert = hyperCoreSourceSlice("App/RootView.swift", from: "private struct TransferFailureAlert", to: "private struct ConsoleLandscapeLibraryHost")
     check(alert.contains("Button(\"Réessayer\") { sources.retryFailedCompanions() }"), "the failure alert retries a failed update / DLC")
     let attach = hyperCoreSourceSlice("App/RootView.swift", from: "struct DeleteAndUpdate: ViewModifier {", to: "nonisolated private static func attach(")
-    check(attach.contains("sources.companionChoice(forTitleId: tid, title: it.name) != nil {\n                    askOrigin = it"), "« Depuis le NAS » is asked when a source has some")
+    check(attach.contains("if Self.titleId(of: it) != nil, !sources.sources.isEmpty {\n            askOrigin = it"), "« Depuis le NAS » is asked whenever a source is set up (C-1.3)")
+    check(attach.contains("guard let it, !sources.deferCompanionChoice else { return }"), "asked from the game's sheet: only once that sheet is gone (C-1.5)")
     check(attach.contains("Button(\"Depuis le NAS\")") && attach.contains("sources.offerCompanions(forTitleId: tid, title: it.name)"), "« Depuis le NAS » opens the choice")
     check(attach.contains("Button(\"Depuis Fichiers\") {\n                    askOrigin = nil\n                    pickingFiles = true"), "« Depuis Fichiers » is the local picker")
     let gameSheet = hyperCoreSourceSlice("Library/GameSheet.swift", from: "private var actionsCard: some View {", to: "DLCRow(item: item, id: id)")
@@ -4835,8 +4891,8 @@ private func testDeletedGameIsNotShownAsReadyToBuild() {
     check(memo.changed("0400486024DEC000", "b"), "the same reason after a good state is written again")
 
     // wiring: « Supprimer » takes the game out of the preparation queue before its folder goes; the library leaves a leftover out and logs why a folder is not built
-    let delete = hyperCoreSourceSlice("Library/Shelf.swift", from: "func delete(_ item: ShelfItem, keepSaves: Bool, library: LibraryStore, chain: ChainRunner) {", to: "func removeDownload(")
-    if let deq = delete.range(of: "ShaderPrep.shared.dequeue(g.id)"), let rm = delete.range(of: "fm.removeItem(at: Engine.gameDir(g.id))") {
+    let delete = hyperCoreSourceSlice("Library/Shelf.swift", from: "func delete(_ item: ShelfItem, keepSaves: Bool, removeSnapshots: Bool = false, library: LibraryStore, chain: ChainRunner) {", to: "func removeDownload(")
+    if let deq = delete.range(of: "ShaderPrep.shared.dequeue(g.id)"), let rm = delete.range(of: "remove(Engine.gameDir(g.id)") {
         check(deq.lowerBound < rm.lowerBound, "Shelf.delete dequeues the game's shader preparation before removing its folder")
     } else {
         check(false, "Shelf.delete dequeues the game's shader preparation")
@@ -4863,6 +4919,50 @@ private func testDeletedGameIsNotShownAsReadyToBuild() {
 }
 
 // MARK: - Entry Point
+
+/// TouchLayoutLogic (the app's touch layout editor) against the engine and host C code: the points below are what DmPadGeometry.h and
+/// load/touch_layout.h compute for the same screens (built on the Mac with clang, 2026-12-11), and the JSON is the host's.
+func testTouchLayoutLogic() {
+    typealias T = TouchLayoutLogic
+    func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) < 0.01 }
+    func near(_ p: CGPoint, _ x: CGFloat, _ y: CGFloat) -> Bool { near(p.x, x) && near(p.y, y) }
+    let land = T.Screen(size: CGSize(width: 844, height: 390), insets: T.Insets(top: 0, left: 47, bottom: 21, right: 47))
+    let port = T.Screen(size: CGSize(width: 390, height: 844), insets: T.Insets(top: 47, left: 0, bottom: 34, right: 0))
+    var none = Array(repeating: T.Move(), count: T.Group.allCases.count)
+    let g = T.drawn(land, scale: 1, stick: "corner", moves: &none, writeback: true)
+    check(near(g.face, 747.03, 294.63) && near(g.stick, 96.97, 294.63) && near(g.stickR, 69.84) && near(g.dpad, 233.01, 310.95),
+          "touch layout: landscape geometry is the engine's")
+    check(near(g.drop[1], 86.91, 97.95) && near(g.click[1], 704.49, 36.28) && near(g.pill[0].minX, 352.16), "touch layout: shoulders, clicks, pills")
+    let big = T.placed(land, scale: 1.2, stick: "higher")
+    check(near(big.stick, 111.66, 227.51) && near(big.dpad, 274.91, 299.34), "touch layout: large size and higher stick fall back as the engine does")
+    let p = T.placed(port, scale: 1.2, stick: "inward")
+    check(near(p.stick, 103.85, 647.04) && near(p.dpad, 195.45, 647.04) && near(p.face, 280.80, 647.04), "touch layout: portrait, below the picture")
+    var w = none
+    w[T.Group.lstick.rawValue] = T.Move(dx: 0.1, dy: -0.2, scale: 1.3)
+    w[T.Group.face.rawValue] = T.Move(dx: 0.9, dy: 0.9, scale: 1.5)
+    w[T.Group.dpad.rawValue] = T.Move(dx: -0.9, dy: 0, scale: 0.5)
+    w[T.Group.plus.rawValue] = T.Move(dx: -0.3, dy: 0.5, scale: 2)
+    w[T.Group.clicks.rawValue] = T.Move(dx: 0.2, dy: 0.3, scale: 1.4)
+    let m = T.drawn(land, scale: 1, stick: "corner", moves: &w, writeback: true)
+    check(near(m.stick, 181.37, 216.63) && near(m.stickR, 90.79) && near(m.dpad, 23.77, 310.95) && near(m.faceKey[0], 805.27, 283.24),
+          "touch layout: moved and scaled groups are the host's")
+    check(near(m.click[0], 308.31, 153.28) && near(m.click[1], 535.69, 153.28) && near(m.pill[1].minX, 170.61), "touch layout: L3 / R3 mirrored, + scaled")
+    check(abs(w[T.Group.dpad.rawValue].dx - -0.2479) < 0.0001 && abs(w[T.Group.face.rawValue].dx - -0.0116) < 0.0001,
+          "touch layout: the clamp is written back while editing")
+    check(T.group(at: g.stick, in: g)?.group == .lstick && T.group(at: g.click[1], in: g)?.part == 1 && T.group(at: CGPoint(x: 420, y: 200), in: g) == nil,
+          "touch layout: the group under a finger")
+    var l = T.Layout(); l.opacity = 0.8; l.sets[0][T.Group.face.rawValue] = T.Move(dx: 0.02, dy: -0.033333, scale: 1.2)
+    let json = T.json(l).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+    check(json.contains("\"abxy\" : {") && json.contains("\"dy\" : -0.0333") && json.contains("\"opacity\" : 0.8,") && json.contains("\"portrait\" : {"),
+          "touch layout: the host's JSON, rounded")
+    check(T.layout(T.json(l))?.sets[0][T.Group.face.rawValue].scale == 1.2 && T.layout(Data("[1]".utf8)) == nil, "touch layout: JSON round trip")
+    let odd = T.layout(Data(#"{"opacity":0.01,"landscape":{"abxy":{"scale":9,"dx":-5}}}"#.utf8))
+    check(odd?.opacity == T.opacityMin && odd?.sets[0][T.Group.face.rawValue].scale == 2 && odd?.sets[0][T.Group.face.rawValue].dx == -1, "touch layout: clamps")
+    let r = T.load(gameFile: nil, defaultFile: T.json(l))
+    check(r.fromDefault && r.layout == T.layout(T.json(l)) && !T.load(gameFile: T.json(T.Layout()), defaultFile: T.json(l)).fromDefault, "touch layout: game file, else default")
+    let turned = T.Screen(size: CGSize(width: 393, height: 852), insets: T.Insets(top: 59, left: 0, bottom: 34, right: 0)).turned(portrait: false)
+    check(turned.size == CGSize(width: 852, height: 393) && turned.insets == T.Insets(top: 0, left: 59, bottom: 21, right: 59), "touch layout: the phone turned")
+}
 
 @main
 enum HyperCoreLogicTests {
@@ -4970,6 +5070,7 @@ enum HyperCoreLogicTests {
         testUpdateRebuildDetectionAcrossVersions()
         testCompanionChoiceReviewBugFixes()
         testDeletedGameIsNotShownAsReadyToBuild()
+        testTouchLayoutLogic()
         runFeatureLogicTests { cond, msg in check(cond, msg) }
         if failedChecks > 0 {
             fputs("FAIL swift-tests: \(passedChecks) passed, \(failedChecks) failed\n", stderr)

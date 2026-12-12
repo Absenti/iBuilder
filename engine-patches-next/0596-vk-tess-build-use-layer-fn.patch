@@ -1,20 +1,33 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): hle_vk.m: module_fn (a runtime-compiled module's own library, else layer_fn); spec_fn with upstream's library argument
 # engine-patches-next only: gfx/vk: route tess_build vertex (_tv) and eval (_teN) lookups through layer_fn for on-device MSL source mode (g_lib == nil).
 #
 # WHAT IT CHANGES: dm/gfx/vk/hle_vk.m (tess_build: replace two direct [g_lib newFunctionWithName:] calls with layer_fn). Chain identity unchanged.
 #
 diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
-index 1cc096d..566430a 100644
+index 23b1abf..9c7fcd5 100644
 --- a/dm/gfx/vk/hle_vk.m
 +++ b/dm/gfx/vk/hle_vk.m
-@@ -1521,9 +1521,9 @@ static int tess_build(VkPipeline p, MTLRenderPipelineDescriptor *pd, MTLVertexDe
+@@ -630,6 +630,11 @@ static __attribute__((unused)) void vk_rt_teardown(void) {
+     }
+     return g_lib;
+ }
++// engine-patches-next/0596: a module's extra entry point (tessellation vertex / evaluation): from a runtime-compiled module's own library (upstream 1b7ed330), else through
++// layer_fn, which serves the game's metallib or, on iOS (g_lib nil), its Metal source
++static id<MTLFunction> module_fn(VkShaderModule m, const shinfo *s, NSString *name) {
++    return m->rt ? [shader_lib(m, s) newFunctionWithName:name] : layer_fn(name);
++}
+ static id<MTLFunction> shader_function(VkShaderModule m, const shinfo *s) {
+     if (s && s->entry[0]) {   // engine-patches/0580: the game's library through layer_fn (metallib or Metal source); a runtime-compiled module's own library (upstream 1b7ed330)
+         NSString *name = [NSString stringWithFormat:@"vk_%s", s->metal];
+@@ -1719,9 +1724,9 @@ static int tess_build(VkPipeline p, MTLRenderPipelineDescriptor *pd, MTLVertexDe
      if (!p->vs || !p->tc || !p->te || !p->vs->tess_input.stride || !p->tc->tess_points || p->te->tess_points ||
          p->tc->tess_domain != p->te->tess_domain || !tess_layout_matches(&p->vs->tess_input, &p->tc->tess_input) ||
          !tess_layout_matches(&p->tc->tess_control, &p->te->tess_control) || !tess_layout_matches(&p->tc->tess_patch, &p->te->tess_patch)) return 0;
 -    id<MTLFunction> vertex = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_tv", shader_metal_key(vs->module, p->vs)]];
-+    id<MTLFunction> vertex = layer_fn([NSString stringWithFormat:@"vk_%s_tv", shader_metal_key(vs->module, p->vs)]);
++    id<MTLFunction> vertex = module_fn(vs->module, p->vs, [NSString stringWithFormat:@"vk_%s_tv", shader_metal_key(vs->module, p->vs)]);   // engine-patches-next/0596
      id<MTLFunction> control = shader_function(cs->module, p->tc);
 -    id<MTLFunction> eval = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_te%u", shader_metal_key(es->module, p->te), p->tc->tess_points]];
-+    id<MTLFunction> eval = layer_fn([NSString stringWithFormat:@"vk_%s_te%u", shader_metal_key(es->module, p->te), p->tc->tess_points]);
-     vertex = spec_fn(vertex, vs->pSpecializationInfo);
-     control = spec_fn(control, cs->pSpecializationInfo);
-     eval = spec_fn(eval, es->pSpecializationInfo);
++    id<MTLFunction> eval = module_fn(es->module, p->te, [NSString stringWithFormat:@"vk_%s_te%u", shader_metal_key(es->module, p->te), p->tc->tess_points]);   // engine-patches-next/0596
+     vertex = spec_fn(shader_lib(vs->module, p->vs), vertex, vs->pSpecializationInfo);
+     control = spec_fn(shader_lib(cs->module, p->tc), control, cs->pSpecializationInfo);
+     eval = spec_fn(shader_lib(es->module, p->te), eval, es->pSpecializationInfo);

@@ -1,3 +1,5 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
+# FIX 2026-12-11 (C-2.21): g_gfx_feat_lock is a pthread mutex; the features file write checks fwrite/fclose and unlinks the temp file on failure.
 diff --git a/dm/games/0400A3A01EE4C000/patches.py b/dm/games/0400A3A01EE4C000/patches.py
 index 656ecf8..1f2100c 100644
 --- a/dm/games/0400A3A01EE4C000/patches.py
@@ -121,10 +123,10 @@ index 2b9c0be..a2fb636 100644
 +    r->pos = (uint8_t)((r->pos + 1u) % (sizeof r->serials / sizeof r->serials[0]));
 +}
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index b5d262e..6dd4225 100644
+index 2039a01..5cb4037 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -9952,6 +9952,7 @@ int mtl_tex_release(tex_t *t) {
+@@ -10246,6 +10246,7 @@ int mtl_tex_release(tex_t *t) {
  // ---------- Render passes: SetRenderTargets opens a new pass; clears before the first command in the pass are folded into the load action ----------
  static struct {
      p_set_rt rt; int has_rt;
@@ -132,9 +134,20 @@ index b5d262e..6dd4225 100644
      uint8_t clear_c[8]; MTLClearColor cc[8]; uint64_t clear_c_bar[8];   // clear_c_bar[i]: g_fb_bar + 1 when OP_CLEAR_COLOR ran (0 = unset -> current g_fb_bar)
      uint8_t clear_d, clear_s; double cd; uint32_t cs;
      p_scissor sc; int has_sc;
-@@ -13789,12 +13790,10 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
+@@ -14371,21 +14372,19 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
+     return nil;
+ }
+ static _Atomic uint32_t g_gfx_feat_mask = 0;
+-static os_unfair_lock g_gfx_feat_lock = OS_UNFAIR_LOCK_INIT;
++static pthread_mutex_t g_gfx_feat_lock = PTHREAD_MUTEX_INITIALIZER;   // a mutex, not an os_unfair_lock: the file is read and written under it (once per new feature)
+ static int g_gfx_feat_loaded = 0;
+ static NSString *gfx_features_path(void) {
+     const char *save = getenv("DM_SAVE");
+     return save && *save ? [[@(save) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"gfx_features.txt"] : nil;
+ }
  static __attribute__((noinline, cold)) void gfx_feat_note_slow(uint32_t bit) {
-     os_unfair_lock_lock(&g_gfx_feat_lock);
+-    os_unfair_lock_lock(&g_gfx_feat_lock);
++    pthread_mutex_lock(&g_gfx_feat_lock);
      NSString *path = gfx_features_path();
 -    if (!g_gfx_feat_loaded) {
 +    if (!g_gfx_feat_loaded && path) {
@@ -148,7 +161,26 @@ index b5d262e..6dd4225 100644
      }
      uint32_t prev = atomic_fetch_or_explicit(&g_gfx_feat_mask, bit, memory_order_relaxed);
      if ((prev & bit) == 0 && path) {
-@@ -13824,6 +13823,9 @@ static inline void gfx_feat_note(uint32_t bit) {
+@@ -14398,14 +14397,14 @@ static __attribute__((noinline, cold)) void gfx_feat_note_slow(uint32_t bit) {
+             if (snprintf(tmp, sizeof tmp, "%s.tmp", fp) < (int)sizeof tmp) {
+                 FILE *f = fopen(tmp, "wb");
+                 if (f) {
+-                    fwrite(buf, 1, n, f);
+-                    fclose(f);
+-                    rename(tmp, fp);
++                    int wok = fwrite(buf, 1, n, f) == n;
++                    if (fclose(f)) wok = 0;
++                    if (!wok || rename(tmp, fp)) unlink(tmp);   // a short or failed write never replaces the file
+                 }
+             }
+         }
+     }
+-    os_unfair_lock_unlock(&g_gfx_feat_lock);
++    pthread_mutex_unlock(&g_gfx_feat_lock);
+ }
+ static inline void gfx_feat_note(uint32_t bit) {
+     if (__builtin_expect((atomic_load_explicit(&g_gfx_feat_mask, memory_order_relaxed) & bit) != 0, 1)) return;
+@@ -14415,6 +14414,9 @@ static inline void gfx_feat_note(uint32_t bit) {
  static int g_aniso_floor = -1;
  static int g_aniso_cap = -1;
  static int g_no_trilinear = -1;
@@ -158,7 +190,7 @@ index b5d262e..6dd4225 100644
  static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
      if (sid == SAMP_POOL_ZERO) return samp_pool_zero();
      if (g_spool_n && sid >= g_spool_n) { if (!g_stat_samp_oob++) MLOG("sampler ID %d outside the pool (capacity %d) treated as an empty slot", sid, g_spool_n); return nil; }
-@@ -13837,7 +13839,6 @@ static inline void gfx_feat_note(uint32_t bit) {
+@@ -14428,7 +14430,6 @@ static inline void gfx_feat_note(uint32_t bit) {
      d.sAddressMode = wrapm(p.ws); d.tAddressMode = wrapm(p.wt); d.rAddressMode = wrapm(p.wr);
      float lod_min, lod_max; samp_lod_clamp(p.lod_min, p.lod_max, &lod_min, &lod_max);
      d.lodMinClamp = lod_min; d.lodMaxClamp = lod_max;
@@ -166,7 +198,7 @@ index b5d262e..6dd4225 100644
      if (g_lod_bias_extra < 0.0f) {
          g_lod_bias_extra = nvn_lod_bias_env(getenv("DM_NVN_LOD_BIAS"));
          if (g_lod_bias_extra > 0.0f) MLOG("DM_NVN_LOD_BIAS: surface samplers add +%.2f mip LOD bias", g_lod_bias_extra);
-@@ -26523,6 +26524,51 @@ static inline int rt_has_color(void) {
+@@ -27796,6 +27797,51 @@ static inline int rt_has_color(void) {
      for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i]) return 1;
      return 0;
  }
@@ -218,7 +250,7 @@ index b5d262e..6dd4225 100644
  static __attribute__((noinline, cold)) int skip_fs_draw_slow(__unsafe_unretained NvProg *pr);
  static inline int skip_fs_draw(__unsafe_unretained NvProg *pr) {   // DM_NVN_SKIP_FS (diagnostic), also for task / mesh draws
      if (__builtin_expect(g_skip_fs_n == 0 && g_ub_n == 0, 1)) return 0;
-@@ -28136,30 +28182,56 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -29525,30 +29571,56 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
      static long indlog = -1; if (__builtin_expect(indlog < 0, 0)) { const char *v = getenv("DM_NVN_INDLOG"); indlog = v ? atol(v) : 0; }
      uint64_t ia = dw ? dw->ind : di->ind;
      if (__builtin_expect(ia && (passdump() || indlog > 0), 0)) { if (indlog > 0) indlog--; draw_indlog_cold(ia, di); }
@@ -281,9 +313,9 @@ index b5d262e..6dd4225 100644
              geo_draw(bound_pr, dw, di, 0); return;
          }
      }
-@@ -28185,65 +28257,6 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
-     if (S.rast_discard && (!pr->sh[0] || !pr->sh[0]->discard_fn)) { PD("Z %llu draw skipped: rasterizer discard with no vertex storage or image writes vs=%s", g_stat_pass + !g_enc, pr->sh[0] ? pr->sh[0]->key : "-"); drop_note(DR_RASTDISC, NULL); return; }
+@@ -29575,65 +29647,6 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
      if (g_nubd && (g_enc || ubd_lazy()) && ubd_conflict(pr, dw, di)) { g_ubd_conflicts++; rp_end(); ubd_land(); }   // land the deferred inline updates before this draw (see ubd_conflict)
+     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_conflict_prog(pr, dw, di)) rt_mirror_drain();
      if (__builtin_expect(g_vsdump_on != 0, 0)) vertex_dump(pr->sh[0], dw, di);
 -    if (R.rt.depth && (skip_shadow_draw_enabled() || shadow_rate() >= 2 || !(atomic_load_explicit(&g_gfx_feat_mask, memory_order_relaxed) & NVN_FEAT_SHADOWS))) {
 -        int has_color = rt_has_color();
@@ -347,7 +379,7 @@ index b5d262e..6dd4225 100644
      if (__builtin_expect(g_nlc != 0, 0)) {
          uint64_t l0 = g_lc_landed;
          if (!g_enc) lc_take(pr);   // waiting clears: this pass's load actions, or landed before it when conflicting (see lc_take)
-@@ -31817,7 +31830,7 @@ void mtl_exec(const uint8_t *p) {
+@@ -33322,7 +33335,7 @@ void mtl_exec(const uint8_t *p) {
                                td_note_layer(tex_mtl_replay(r->color[k]), r->color[k]->serial, r->cview[k].set_levels ? r->cview[k].base_level : 0, (NSUInteger)sl); }
                          PD("M %llu slice-merged pass goes on in layer %d", g_stat_pass, sl); break; } }
                  if (pend && !g_enc && g_cb && lc_on()) lc_push(); else rp_flush();   // clears with no draw wait for the next pass that attaches their targets (lc_push)
@@ -356,7 +388,7 @@ index b5d262e..6dd4225 100644
              }
              case OP_CLEAR_COLOR: {
                  const p_clear_color *c = a;
-@@ -31840,12 +31853,12 @@ void mtl_exec(const uint8_t *p) {
+@@ -33345,12 +33358,12 @@ void mtl_exec(const uint8_t *p) {
              case OP_CLEAR_DS: {
                  const p_clear_ds *c = a;
                  if (g_rc_skip) { PD("c %llu depth-stencil clear skipped by conditional rendering", g_stat_pass); break; }
@@ -375,7 +407,7 @@ index b5d262e..6dd4225 100644
                  }
                  g_fb_tiled_bar = 0;
                  if (g_rt_merged || g_sm_pass || g_fsp_pass) rp_end();
-@@ -32851,7 +32864,9 @@ static void fx_edge(id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteg
+@@ -34356,7 +34369,9 @@ static void fx_edge(id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteg
          MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
          d.colorTextureFormat = raw.pixelFormat; d.outputTextureFormat = out_pf; d.inputWidth = iw; d.inputHeight = ih; d.outputWidth = ow; d.outputHeight = oh;
          d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
@@ -387,17 +419,17 @@ index b5d262e..6dd4225 100644
          if (!sc) { memcpy(fx->refused, key, sizeof key);
              MLOG("present upscaling: MetalFX makes no spatial scaler for %lux%lu format %lu → %lux%lu format %lu%s; this size is scaled bilinearly", (unsigned long)iw, (unsigned long)ih, (unsigned long)raw.pixelFormat,
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 1e8e74f..d22f393 100644
+index af5203c..3ca7fe7 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
 @@ -47,6 +47,14 @@ static void mtl_session_reset(void) {
      g_pso_user_fd = -1; g_pso_user_checked = 0; g_pso_user_seen = nil;
      os_unfair_lock_unlock(&g_pso_user_lock);
      g_warm_seed_src = -1; g_warm_tail_skipped = 0; g_warm_seed_path = nil; g_warm_seed_order = nil;
-+    os_unfair_lock_lock(&g_gfx_feat_lock);
++    pthread_mutex_lock(&g_gfx_feat_lock);
 +    atomic_store_explicit(&g_gfx_feat_mask, 0u, memory_order_relaxed);
 +    g_gfx_feat_loaded = 0;
-+    os_unfair_lock_unlock(&g_gfx_feat_lock);
++    pthread_mutex_unlock(&g_gfx_feat_lock);
 +    g_aniso_cap = -1; g_no_trilinear = -1; g_lod_bias_extra = -1.0f; g_exp_render_scale = -1.0f;
 +    g_skip_shadows = -1; g_shadow_rate = -1; g_skip_tess = -1; g_skip_geo = -1; g_skip_bloom = -1; g_skip_cubemap = -1;
 +    memset(&g_shadow_init_ring, 0, sizeof g_shadow_init_ring);
@@ -472,7 +504,7 @@ index 26a537f..9b86450 100644
      puts("t_perf_tuning: PASS");
      return 0;
 diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
-index d6bc8c1..c1cf46c 100644
+index 32704d4..5995b0a 100644
 --- a/dm/host/hle_thread.c
 +++ b/dm/host/hle_thread.c
 @@ -1092,12 +1092,17 @@ static uint64_t yield_sig(const uint64_t *regs) {
@@ -544,7 +576,7 @@ index d6bc8c1..c1cf46c 100644
      me->yrun_svc = me->nsvc;
      uint64_t bo = yield_backoff_ns(now - me->yrun_t0, 0);
      if (bo > (uint64_t)ns) { me->nyield++; backoff_sleep(me, bo); }
-@@ -1559,7 +1564,19 @@ static int svc_thread_impl(int num, uint64_t *regs) {
+@@ -1558,7 +1563,19 @@ static int svc_thread_impl(int num, uint64_t *regs) {
  
      case 0x34: {  // WaitForAddress(x0 address, w1 type, x2 value, x3 timeout): 0 wait if less than, 1 decrement if less than then wait, 2 wait if equal, 3 wait if the 64-bit value is equal
          // (Horizon 18; SDK 19's nn::os::WaitForAddress(const long*, long) uses it, which before fell into the 32-bit less-than test)

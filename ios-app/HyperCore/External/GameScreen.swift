@@ -276,8 +276,8 @@ final class GameScreenController: UIViewController {
         game.maxPixelWidth = 0
         game.removeFromSuperview()
         view.insertSubview(game, at: 0)
-        tvCover?.removeFromSuperview()
         if let scale = view.window?.screen.scale { game.layer.contentsScale = scale }
+        updateTvCover()   // off the display: the cover goes, and its telemetry timer with it
         view.setNeedsLayout()
     }
 

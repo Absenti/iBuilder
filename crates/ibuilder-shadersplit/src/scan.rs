@@ -27,9 +27,11 @@ pub struct FileRef {
 /// One Unity program: (stage, the two byte blobs).
 type UnityProgram = (St, Vec<u8>, Vec<u8>);
 
-/// `unity_program(code, where, stage)`: Unity's Switch program code → [(stage, control, code)]; stage = the subprogram's stage from m_ParsedForm, which only the pre-2019.3 layout needs
-fn unity_program(code: &[u8], wh: &str, stage: Option<St>) -> Res<Vec<UnityProgram>> {
-    if code.len() >= 0x14 && code[0x10..0x14] == CTL_MAGIC {
+const UNITY_NVN2_HEADER_LEN: usize = 37 * 4;
+
+/// `unity_program(code, where, stage, nvn2)`: Unity's Switch / Switch 2 program code → [(stage, control, code)]; stage = the subprogram's stage from m_ParsedForm, which only the pre-2019.3 layout needs
+fn unity_program(code: &[u8], wh: &str, stage: Option<St>, nvn2: bool) -> Res<Vec<UnityProgram>> {
+    if !nvn2 && code.len() >= 0x14 && code[0x10..0x14] == CTL_MAGIC {
         // before 2019.3: 0x10 header + control section + code area, one stage
         let stage = match stage {
             Some(s) => s,
@@ -63,35 +65,54 @@ fn unity_program(code: &[u8], wh: &str, stage: Option<St>) -> Res<Vec<UnityProgr
         }
         return Ok(vec![(stage, ctl.to_vec(), cd.to_vec())]);
     }
-    let mut h = [0i32; 24];
-    for (i, v) in h.iter_mut().enumerate() {
+    // Unity's Switch 2 records have nine slots in each array and a trailing header word. The offsets are relative to the end of that header.
+    let (count, start) = if nvn2 {
+        (9usize, UNITY_NVN2_HEADER_LEN)
+    } else {
+        (6usize, 0x60usize)
+    };
+    field_ok(code, 0, start, wh)?;
+    let mut h = [0i32; 37];
+    for (i, v) in h.iter_mut().take(start / 4).enumerate() {
         *v = i32le(code, 4 * i)?;
     }
     let mut out = Vec::new();
-    let mut end = 0x60i64;
-    for (i, st) in NV_STAGES.iter().enumerate() {
-        let (off, nctl, ncode) = (h[6 + i] as i64, h[12 + i] as i64, h[18 + i] as i64);
+    let mut end = start as i64;
+    for i in 0..count {
+        let (off, nctl, ncode) = (
+            h[count + i] as i64,
+            h[2 * count + i] as i64,
+            h[3 * count + i] as i64,
+        );
         if off == -1 {
             continue;
         }
-        let a = 0x60 + off;
-        let sub = |x: i64, y: i64| -> &[u8] {
-            if x < 0 || y < x {
-                &[]
+        let a = start as i64 + off;
+        if off < 0 || nctl < 0 || ncode < 0 || a + nctl + ncode > code.len() as i64 {
+            red!("{wh}: stage {i} block out of bounds");
+        }
+        let (a_u, nctl_u, ncode_u) = (a as usize, nctl as usize, ncode as usize);
+        let (ctl, cd) = (
+            &code[a_u..a_u + nctl_u],
+            &code[a_u + nctl_u..a_u + nctl_u + ncode_u],
+        );
+        let st = if nvn2 {
+            let s = if nvn2_ctl(ctl) {
+                nvn2_stage(ctl, cd)
             } else {
-                sl(code, x as usize, y as usize)
+                None
+            };
+            match s {
+                Some(st) => st,
+                None => red!("{wh}: stage {i} has no valid NVN2 stage header"),
             }
-        };
-        let (ctl, cd) = (sub(a, a + nctl), sub(a + nctl, a + nctl + ncode));
-        let why = if a + nctl + ncode <= code.len() as i64 {
-            check(*st, ctl, cd)?
         } else {
-            Some("block out of bounds")
+            NV_STAGES[i]
         };
-        if let Some(w) = why {
+        if let Some(w) = check(st, ctl, cd)? {
             red!("{wh} {}: {w}", st.short());
         }
-        out.push((*st, ctl.to_vec(), cd.to_vec()));
+        out.push((st, ctl.to_vec(), cd.to_vec()));
         end = end.max(a + nctl + ncode);
     }
     if end != code.len() as i64 {
@@ -335,7 +356,10 @@ fn unity_compute(cx: &Ctx<'_>, x: &dyn Source, base: &str, trees: &mut Trees) ->
                             continue;
                         }
                         let wh = format!("{base}#{name}#{kname}.{i}");
-                        for (st, ctl, cd) in unity_program(code.bytes(), &wh, Some(St::Cs))? {
+                        let raw = code.bytes();
+                        let nvn2 = renderer.int() == Some(29)
+                            && nvn2_ctl(at(raw, UNITY_NVN2_HEADER_LEN, NVN2_KEY_CTL));
+                        for (st, ctl, cd) in unity_program(raw, &wh, Some(St::Cs), nvn2)? {
                             out.push(Shader {
                                 label: wh.clone(),
                                 st,
@@ -458,7 +482,7 @@ pub fn unity_shaders(
                 for (plat, k, sp) in progs.iter() {
                     let wh = format!("{base}#{name}#var{plat}.{k}");
                     let code = unity::subprogram_code(sp)?;
-                    let programs = unity_program(code, &wh, stages.get(&k).copied())?;
+                    let programs = unity_program(code, &wh, stages.get(&k).copied(), plat == 27)?;
                     if code.len() >= 0x14 && code[0x10..0x14] == CTL_MAGIC {
                         // before 2019.3: the one program is also kept for the pass pairs
                         for (st, ctl, cd) in &programs {
@@ -711,6 +735,10 @@ pub fn scan_blob(
         out.extend(ndve_shaders(cx, d, label)?);
         return Ok(());
     }
+    if roulibr_table(d) {
+        out.extend(roulibr_networks(d, 0, label, "ROULIBR")?);
+        return Ok(());
+    }
     let sp = sead_prim_shaders(d, label)?;
     if !sp.is_empty() {
         out.extend(sp);
@@ -767,6 +795,11 @@ pub fn scan_blob(
     }
     if let Some(v) = viper_shader(d, label)? {
         out.extend(v);
+        return Ok(());
+    }
+    let loose = nvn_loose(d, label)?;
+    if !loose.is_empty() {
+        out.extend(loose);
         return Ok(());
     }
     if starts(d, b"RYHP") || eq_at(d, 8, &GFX_MAGIC) {
@@ -1064,6 +1097,22 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
     }
     let src = f.loc.open().map_err(ioerr)?;
     let head = src.read(0, 16).map_err(ioerr)?;
+    if ext == ".utoc" && head.as_slice() == b"-==--==--==--==-" {
+        // Unreal IoStore TOC (inline containers are taken by ue_legacy_jobs, shader libraries by decode_ue_shaders)
+        return Ok(FileResult::empty(rel));
+    }
+    if ext == ".ucas"
+        && (cx.files.exists(f.root, &format!("{stem}.utoc"))
+            || strip_ucas_shard(stem)
+                .is_some_and(|base| cx.files.exists(f.root, &format!("{base}.utoc"))))
+    {
+        // Unreal IoStore data container (up to 9+ GB; never a loose shader file)
+        return Ok(FileResult::empty(rel));
+    }
+    if ext == ".pak" && crate::uepak::footer(&src).is_ok() {
+        // Unreal pak (inline ones are taken by ue_legacy_jobs; archive paks are decoded into ue_shaders)
+        return Ok(FileResult::empty(rel));
+    }
     let mut found: Vec<Shader> = Vec::new();
     let trees = Trees::new();
     let label = format!("/{rel}");
@@ -1114,6 +1163,15 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
     if h4 == crate::rage_wad::MAGIC && rel.rsplit('/').next() == Some(crate::rage_wad::NAME) {
         // RAGE WAD variant with split GLSLC arrays (noire_wad_shaders)
         found = crate::rage_wad::noire_wad_shaders(&src, &label)?;
+        return finish(cx, rel, found, [], trees);
+    }
+    if h4 == b"DCX\0" {
+        // FromSoftware DCX: only .shaderbnd.dcx / .shaderbdlebnd.dcx carry shaders; skip compressed asset/map .dcx files without reading them
+        let lower = rel.to_ascii_lowercase();
+        if lower.ends_with(".shaderbnd.dcx") || lower.ends_with(".shaderbdlebnd.dcx") {
+            let d = src.read_all().map_err(ioerr)?;
+            crate::jobs::dcx_bnd4_shaders(cx, &d, &label, &mut found)?;
+        }
         return finish(cx, rel, found, [], trees);
     }
     if starts(&head, b"bnd2") {
@@ -1238,8 +1296,8 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
         found.extend(crate::redengine::fzlc_shaders(cx, &src, &label)?);
         return finish(cx, rel, found, [], trees);
     }
-    if h4 == crate::pak2::PAK2 {
-        // 2b67b381: Super Evil Megacorp's PAK2 v1.1 (pak2_shaders)
+    if sl(&head, 0, 8) == crate::pak2::PAK2 && sl(&head, 12, 16) == [0, 0, 0, 0] {
+        // 2b67b381: Super Evil Megacorp's PAK2 v1.1 (magic, version 1.1, zero count high word); skips unrelated PAK2 containers such as Cathode's .pak/.pak_switch
         let d = src.read_all().map_err(ioerr)?;
         let found = crate::pak2::pak2_shaders(&d, &label)?;
         return finish(cx, rel, found, [], trees);
@@ -1603,7 +1661,10 @@ fn scan_after_read(
         && pre(4) != b"NDSR"
         && pre(4) != b"NARC"
         && pre(4) != b"NDVE"
-        && !(pre(4) == b"SARC" && (contains(&d, b"Yaz0") || contains(&d, &ZSTD_MAGIC))) // a SARC may hold Yaz0 or zstd members (6b352934), a NARC packed ones (cra.undo)
+        && !roulibr_table(&d)
+        && nvn_loose_spans(&d).is_none()
+        && !(pre(4) == b"SARC"
+            && (contains(&d, b"Yaz0") || contains(&d, &ZSTD_MAGIC) || contains(&d, &CTL_MAGIC))) // a SARC may hold Yaz0 or zstd members, or control sections (Rouleau); a NARC packed ones (cra.undo)
         && !contains(&d, &GLSLC_MAGIC)
         && !contains(&d, MGFX)
         && !contains(&d, NEEDLE)
@@ -1682,13 +1743,89 @@ pub fn scan_main_image(
     if contains(img, b"rgxd") {
         found.extend(rgxd_shaders(cx, img, label)?);
     }
+    if contains(img, crate::jobs::CGSB) {
+        found.extend(crate::jobs::cgsb_scan(img, label)?);
+    }
     let known: HashSet<Vec<u8>> = found
         .iter()
         .map(|s| -> Res<Vec<u8>> {
-            let n = u32le(&s.ctl, 0x20)? as usize;
-            Ok(sl(&s.ctl, 0, n).to_vec())
+            if nvn2_ctl(&s.ctl) {
+                Ok(s.ctl.clone())
+            } else {
+                let n = u32le(&s.ctl, 0x20)? as usize;
+                Ok(sl(&s.ctl, 0, n).to_vec())
+            }
         })
         .collect::<Res<_>>()?;
     found.extend(raw_shaders(cx, img, label, &known)?);
     Ok(found)
+}
+
+/// Strip a trailing `_s?\d+` shard suffix from an IoStore `.ucas` stem
+fn strip_ucas_shard(stem: &str) -> Option<&str> {
+    let bytes = stem.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 && bytes[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    if i == bytes.len() {
+        return None;
+    }
+    if i > 0 && bytes[i - 1] == b's' {
+        i -= 1;
+    }
+    if i > 0 && bytes[i - 1] == b'_' {
+        Some(&stem[..i - 1])
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bethesda::testkit::nvn2;
+
+    #[test]
+    fn unity_switch2_nvn2_program_and_ucas_shard() {
+        let (vs_ctl, vs_code) = nvn2(701, St::Vs, 0x100, 0x80);
+        let (ps_ctl, ps_code) = nvn2(702, St::Ps, 0x100, 0x80);
+        // 37 i32s = 0x94-byte header (9 slots × 4 arrays + 1 trailing word)
+        let mut h = [0i32; 37];
+        for i in 0..9 {
+            h[9 + i] = -1;
+        }
+        // Slot 0 = VS at offset 0, Slot 1 = PS after VS
+        let vs_len = (vs_ctl.len() + vs_code.len()) as i32;
+        h[9] = 0;
+        h[18] = vs_ctl.len() as i32;
+        h[27] = vs_code.len() as i32;
+        h[10] = vs_len;
+        h[19] = ps_ctl.len() as i32;
+        h[28] = ps_code.len() as i32;
+
+        let mut blob = Vec::with_capacity(UNITY_NVN2_HEADER_LEN + vs_len as usize * 2);
+        for w in h {
+            blob.extend_from_slice(&w.to_le_bytes());
+        }
+        blob.extend_from_slice(&vs_ctl);
+        blob.extend_from_slice(&vs_code);
+        blob.extend_from_slice(&ps_ctl);
+        blob.extend_from_slice(&ps_code);
+
+        let progs = unity_program(&blob, "/u#sh#var27.0", None, true).unwrap();
+        assert_eq!(progs.len(), 2);
+        assert_eq!(progs[0].0, St::Vs);
+        assert_eq!(progs[1].0, St::Ps);
+
+        assert_eq!(
+            strip_ucas_shard("pakchunk0-Switch_s1"),
+            Some("pakchunk0-Switch")
+        );
+        assert_eq!(
+            strip_ucas_shard("pakchunk0-Switch_2"),
+            Some("pakchunk0-Switch")
+        );
+        assert_eq!(strip_ucas_shard("pakchunk0-Switch"), None);
+    }
 }

@@ -17,6 +17,8 @@ use std::path::Path;
 
 const PAGE: u64 = 0x1000;
 const LZ4_MAX_RATIO: u64 = 255;
+const ZSTD_MAX_RATIO: u64 = 32768;
+const ZSTD_SLACK: u64 = 16 << 20;
 const SIZE_MAX: u64 = 0x7FFF_FFFF;
 const NSO_ZSTD: u32 = 1 << 7;
 const NAMES: [&str; 3] = ["text", "ro", "data"];
@@ -180,8 +182,32 @@ pub fn load<R: ReadAt + ?Sized>(src: &R, name: &str) -> Result<Module> {
             ));
         }
     }
-    let end = stored[2].1 + stored[2].2;
-    if end > len * LZ4_MAX_RATIO {
+    let end = stored[2].1.saturating_add(stored[2].2);
+    if end > SIZE_MAX {
+        return fmt_err(format!(
+            "{name}: the segments span {end:#x} bytes, above the 2 GiB cap"
+        ));
+    }
+    let mut bound = 0u64;
+    for i in 0..3 {
+        let c = csz[i];
+        let seg_bound = if flags >> i & 1 != 0 {
+            if flags & NSO_ZSTD != 0 {
+                c.saturating_mul(ZSTD_MAX_RATIO).saturating_add(ZSTD_SLACK)
+            } else {
+                c.saturating_mul(LZ4_MAX_RATIO)
+            }
+        } else {
+            stored[i].2
+        };
+        let aligned = if i < 2 {
+            seg_bound.saturating_add(PAGE - 1) & !(PAGE - 1)
+        } else {
+            seg_bound
+        };
+        bound = bound.saturating_add(aligned);
+    }
+    if end > bound {
         return fmt_err(format!(
             "{name}: the segments span {end:#x} bytes, more than a file of {len:#x} bytes can fill (a gap of zeros between them)"
         ));

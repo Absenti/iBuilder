@@ -55,6 +55,8 @@ struct SettingsHome: View {
     @State private var airMailPayload: AirReportStore.Payload?
     @State private var buildingAirReport = false
     @State private var note = ""
+    @State private var notifyDenied = false
+    @State private var logsMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -121,7 +123,8 @@ struct SettingsHome: View {
                     note = String(localized: "Un build, un jeu ou une préparation de shaders est en cours : rien n'est vidé.")
                     return
                 }
-                let n = Storage.clearShaderCache(); note = String(localized: "Cache libéré : \(byteText(n))"); reload()
+                // off the main thread, the size shown on the tile (not walked again)
+                Task { let n = await Storage.clearShaderCache(bytes: shaderCache); note = String(localized: "Cache libéré : \(byteText(n))"); reload() }
             }
             Button("Annuler", role: .cancel) {}
         } message: { Text("Libère \(byteText(shaderCache)). Les jeux déjà construits gardent leurs shaders ; les prochains builds retraduisent chaque shader.") }
@@ -132,7 +135,7 @@ struct SettingsHome: View {
     }
 
     /// Same rule as the storage page (G-1.27): a build, a game or a shader preparation reads the shader cache, so it is not emptied under them.
-    private var busy: Bool { prep.busyElsewhere || prep.current != nil || RunJournal.running }
+    private var busy: Bool { prep.busyElsewhere || prep.current != nil || prep.clearing || RunJournal.running }
     @State private var showAdvanced = false
     @State private var showLog = false
 
@@ -308,7 +311,17 @@ struct SettingsHome: View {
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 Hairline()
                 switchRow("Me prévenir à la fin d'un build", "Une notification quand un build ou la file se termine. iOS demande l'autorisation la première fois.", $notify) { on in
-                    if on { BuildQueue.requestPermission { ok in notify = ok; UIPrefs.notifyOnBuildEnd = ok } } else { UIPrefs.notifyOnBuildEnd = false }
+                    if on { BuildQueue.requestPermission { ok in notify = ok; UIPrefs.notifyOnBuildEnd = ok; notifyDenied = !ok } } else { UIPrefs.notifyOnBuildEnd = false; notifyDenied = false }
+                }
+                if notifyDenied {
+                    // iOS asks only once: after a refusal only its Settings can turn notifications back on
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(BuildQueue.permissionDeniedMessage).font(Theme.body(12)).foregroundStyle(Theme.warn)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button(String(localized: "Ouvrir les Réglages")) { BuildQueue.openSystemSettings() }
+                            .font(Theme.body(13, .medium)).foregroundStyle(Theme.accent)
+                    }
+                    .padding(.horizontal, 16).padding(.bottom, 10)
                 }
                 Hairline()
                 switchRow("Estimations d'impact des réglages", "Sur la fiche d'un jeu, trois pastilles (images par seconde, chauffe, mémoire) estiment l'effet de ses réglages. Ce sont des ordres de grandeur, pas des mesures.", $impactBadges) { AppSettings.set("perf_impact_badges", bool: $0) }
@@ -594,12 +607,16 @@ struct SettingsHome: View {
                 Button { showLog = true } label: { ListRow(title: "Logs", value: chain.lines.isEmpty ? nil : (chain.lines.count == 1 ? String(localized: "1 ligne") : String(localized: "\(chain.lines.count) lignes")), symbol: "doc.text") }.buttonStyle(.plain)
                 Hairline()
                 Button { shareLogs() } label: { ListRow(title: "Partager les logs", symbol: "square.and.arrow.up") }.buttonStyle(.plain)
+                if let logsMessage {
+                    Text(logsMessage).font(Theme.body(12)).foregroundStyle(Theme.warn)
+                        .padding(.horizontal, 16).padding(.bottom, 10)
+                }
                 Hairline()
                 Button { sendAirReport() } label: {
-                    ListRow(title: "Envoyer le rapport AIR",
+                    ListRow(title: "Envoyer les logs",
                             value: buildingAirReport ? "…" : nil,
                             symbol: "envelope",
-                            caption: "Statistiques .metallib et replis .metal par jeu, sans données privées.")
+                            caption: "Vous avez un problème ? N'hésitez pas à envoyer vos logs pour aider à améliorer l'app (sans données privées).")
                 }.buttonStyle(.plain).disabled(buildingAirReport).accessibilityIdentifier("settings-air-report")
                 Hairline()
                 Button { showAdvanced = true } label: { ListRow(title: "Avancé", value: "stockage, signature, preuves", symbol: "slider.horizontal.3") }.buttonStyle(.plain)
@@ -762,7 +779,8 @@ struct SettingsHome: View {
     }
 
     private func shareLogs() {
-        shareURL = DiagnosticLogs.zip(name: "iBuilderNX")   // scrubbed (LogRedactor)
+        // scrubbed (LogRedactor); nil when there is no log yet (same message as PlayerHome)
+        if let url = DiagnosticLogs.zip(name: "iBuilderNX") { shareURL = url; logsMessage = nil } else { logsMessage = String(localized: "Il n'y a pas encore de log.") }
     }
 
     private func sendAirReport() {
@@ -773,7 +791,7 @@ struct SettingsHome: View {
             await MainActor.run {
                 buildingAirReport = false
                 guard let payload else {
-                    note = String(localized: "Impossible de préparer le rapport AIR.")
+                    note = String(localized: "Impossible de préparer les logs.")
                     return
                 }
                 if MFMailComposeViewController.canSendMail() {
@@ -802,7 +820,7 @@ private struct MailComposerSheet: UIViewControllerRepresentable {
         vc.setSubject(payload.subject)
         vc.setMessageBody(payload.body, isHTML: false)
         if let data = try? Data(contentsOf: payload.url) {
-            vc.addAttachmentData(data, mimeType: "text/plain", fileName: AirReportLogic.reportFileName)
+            vc.addAttachmentData(data, mimeType: payload.mimeType, fileName: payload.fileName)
         }
         return vc
     }
@@ -976,7 +994,7 @@ struct SourcesPage: View {
                     SectionLabel(title: "Dossiers : iCloud, NAS, Fichiers")
                     InfoHintButton(
                         title: "Dossiers locaux & iCloud",
-                        message: "Choisis un dossier dans l'app Fichiers (iCloud Drive, Drive, Dropbox ou partage SMB). iBuilderNX garde un signet, lit le dossier et un niveau de sous-dossiers, et copie un jeu à la demande."
+                        message: "Choisis un dossier dans l'app Fichiers (iCloud Drive, Drive, Dropbox ou partage SMB). iBuilderNX garde un signet, lit le dossier et deux niveaux de sous-dossiers, et copie un jeu à la demande."
                     )
                 }
                 GroupCard {

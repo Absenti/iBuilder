@@ -1,13 +1,14 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
 #
 # --- header of the shipped patch (engine-patches/0539-romfs-source-direct.patch), unchanged ---
 
 diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
-index 13b9089..220e9cf 100644
+index af0e50f..c9a0bbf 100644
 --- a/dm/host/hle_fs.c
 +++ b/dm/host/hle_fs.c
-@@ -2038,10 +2038,11 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
+@@ -2037,10 +2037,11 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
      return RES_OK;
  }
  // sz bytes of fd at pos into the guest's buf (prepared by the caller); *got_out: how many came before the end of the file
@@ -21,7 +22,7 @@ index 13b9089..220e9cf 100644
          if (r < 0) { if (errno == EINTR) continue;
              // The graphics layer write-protects tracked pages again after each upload (nvn_dirty.c), so a page made writable above can be read-only again by the time pread
              // writes it: a plain write would fault into the tracker's handler, a system call gets EFAULT. Prepare the rest again (unprotect, mark dirty) and read on. Monster Train 2
-@@ -2073,11 +2074,11 @@ static Result vf_read_ard(const vf_pair_t *p, int64_t off, void *buf, size_t sz,
+@@ -2072,11 +2073,11 @@ static Result vf_read_ard(const vf_pair_t *p, int64_t off, void *buf, size_t sz,
          if (g->path) {
              int fd_slot = -1, mfd = vf_mod_fd_get(g->path, &fd_slot);
              if (mfd < 0) return err_res("open", g->path);
@@ -35,7 +36,7 @@ index 13b9089..220e9cf 100644
              if (e != RES_OK) return e;
          }
          got += r;
-@@ -2090,10 +2091,13 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
+@@ -2089,10 +2090,13 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
      h = FH_IN(h);
      if (!h) { *out = 0; return RES_FAIL; }   // a file handle is an fd; 0 is stdin and never a file the game opened: the null handle the game keeps using after a failed open
      size_t got = 0; int reprep = 0, fd = (int)h; int64_t base = 0;
@@ -49,7 +50,7 @@ index 13b9089..220e9cf 100644
          sz = off < 0 || (uint64_t)off >= x->b ? 0 : (size_t)(x->b - off) < sz ? (size_t)(x->b - off) : sz;
      } else if (VF_H(h)) {
          if (!vf_handle_pin(h, &vfp, &vf_is_arh)) { *out = 0; return RES_FAIL; }
-@@ -2108,7 +2112,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
+@@ -2107,7 +2111,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
          else rr = vf_read_ard(vfp, off, buf, sz, &got);
          vf_pair_unref(vfp);
      } else {
@@ -59,7 +60,7 @@ index 13b9089..220e9cf 100644
      if (rr != RES_OK) return rr;
      *out = got;
 diff --git a/dm/host/romfs_image.h b/dm/host/romfs_image.h
-index 8c9853e..9ea2486 100644
+index 8c9853e..51736bb 100644
 --- a/dm/host/romfs_image.h
 +++ b/dm/host/romfs_image.h
 @@ -4,6 +4,7 @@
@@ -128,7 +129,7 @@ index 8c9853e..9ea2486 100644
 +    if (cnt) { if (!(m->src = malloc((size_t)cnt * sizeof *m->src))) { close(cfd); errno = ENOMEM; goto out; } }
 +    uint8_t *raw = NULL;
 +    if (cnt) {
-+        if (!(raw = malloc((size_t)cnt * 24u)) || !romfs_image_read(fd, raw, (size_t)cnt * 24u, 16 + plen)) { close(cfd); errno = EINVAL; goto out; }
++        if (!(raw = malloc((size_t)cnt * 24u)) || !romfs_image_read(fd, raw, (size_t)cnt * 24u, 16 + plen)) { free(raw); close(cfd); errno = EINVAL; goto out; }
 +        uint64_t prev = 0;
 +        for (uint32_t k = 0; k < cnt; k++) {
 +            uint8_t *r = raw + k * 24u;

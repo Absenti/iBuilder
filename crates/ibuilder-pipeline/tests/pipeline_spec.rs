@@ -1134,6 +1134,7 @@ impl LauncherBase for Rows {
             serde_json::json!({"env": "DM_OPMODE", "kind": "choice", "section": "Game", "label": "Console mode", "note": "short", "default": "1", "options": [["1", "Docked"], ["0", "Handheld"]]}),
             t("DM_DYNAMIC_RESOLUTION", "0"),
             serde_json::json!({"env": "DM_LANG", "kind": "choice", "section": "Game", "label": "Game language", "note": "", "default": "en", "options": [["en", "English"], ["fr", "French"]]}),
+            serde_json::json!({"env": "DM_HDR", "kind": "choice", "section": "Game", "label": "HDR", "note": "Brighter picture on an HDR (EDR) screen.", "default": "0", "options": [["0", "Off"], ["1", "BT.2446"]]}),
             t("DM_PSO_MTL4", "1"),
             t("DM_PSO_PREBUILD", "1"),
             t("DM_SHOW_FPS", "0"),
@@ -1251,7 +1252,7 @@ fn a_launcher_row_the_player_set_reaches_the_boot_as_its_switch() {
     let tid = "0100B8E016F76000";
     write(
         fx.p(&format!("games/{tid}/settings.tsv")),
-        "DM_DYNAMIC_RESOLUTION\t1\nDM_LANG\tfr\nDM_FULLSCREEN\t1\nfps\t30\n",
+        "DM_DYNAMIC_RESOLUTION\t1\nDM_LANG\tfr\nDM_HDR\t1\nDM_FULLSCREEN\t1\nfps\t30\n",
     );
     let got = apply_game_settings(&fx.ctx);
     assert_eq!(
@@ -1259,11 +1260,22 @@ fn a_launcher_row_the_player_set_reaches_the_boot_as_its_switch() {
         Some("1")
     );
     assert_eq!(got.get("DM_LANG").map(String::as_str), Some("fr"));
+    // the game sheet's « HDR » row (GameHDRLogic): a switch the launcher offers, passed through
+    assert_eq!(got.get("DM_HDR").map(String::as_str), Some("1"));
     assert_eq!(got.get("DM_FPS_TARGET").map(String::as_str), Some("30"));
     assert!(!got.contains_key("DM_FULLSCREEN"), "{got:?}");
     for k in got.keys() {
         fx.env.remove(k);
     }
+    // a value the launcher's choice row does not list (« du jeu » after a rebuild that no longer offers it, a hand-edited file) stays out: the engine keeps
+    // its default, as GameHDRLogic.effective shows
+    write(
+        fx.p(&format!("games/{tid}/settings.tsv")),
+        "DM_HDR\t2\nDM_LANG\tzz\n",
+    );
+    let got = apply_game_settings(&fx.ctx);
+    assert!(!got.contains_key("DM_HDR"), "{got:?}");
+    assert!(!got.contains_key("DM_LANG"), "{got:?}");
     write(
         fx.p(&format!("games/{tid}/settings.tsv")),
         "DM_PRESENT_DRAIN\t1\n",
@@ -1275,6 +1287,49 @@ fn a_launcher_row_the_player_set_reaches_the_boot_as_its_switch() {
         Some("1"),
         "the drain needs the late latch"
     );
+}
+
+#[test]
+fn a_launcher_toggle_or_range_takes_only_its_values() {
+    // the game sheet's « Commandes » rows (DM_RUMBLE, DM_RUMBLE_GAIN...): a toggle passes its on / off word, a range a number within its bounds; anything
+    // else (a hand-edited or imported settings.tsv) stays out and the engine keeps its default
+    let (fx, _doc, out) = launcher_fixture();
+    let tid = "0100B8E016F76000";
+    fs::write(
+        &out,
+        r#"{"settings":[
+            {"env":"DM_RUMBLE","kind":"toggle","on":"1","off":"0","default":"1"},
+            {"env":"DM_RUMBLE_GAIN","kind":"range","min":0.0,"max":16.0,"step":0.5,"default":"1.0"},
+            {"env":"DM_RUMBLE_MIN","kind":"range","min":0.0,"max":0.9,"step":0.05,"default":"0"},
+            {"env":"DM_PAD_LETTERS","kind":"toggle","on":"1","off":"0","default":"0"}
+        ]}"#,
+    )
+    .unwrap();
+    write(
+        fx.p(&format!("games/{tid}/settings.tsv")),
+        "DM_RUMBLE\t0\nDM_RUMBLE_GAIN\t2.0\nDM_RUMBLE_MIN\t0.35\npad_layout_portrait\t3d\nDM_PAD_LETTERS\t1\npad_back\tzlzr\n",
+    );
+    let got = apply_game_settings(&fx.ctx);
+    assert_eq!(got.get("DM_RUMBLE").map(String::as_str), Some("0"));
+    assert_eq!(got.get("DM_RUMBLE_GAIN").map(String::as_str), Some("2.0"));
+    assert_eq!(got.get("DM_RUMBLE_MIN").map(String::as_str), Some("0.35"));
+    // the old portrait layout row is gone with nxnative 12809b7 (one touch layout): a settings.tsv that still has it sends nothing
+    assert_eq!(got.get("DM_PAD_LAYOUT_PORTRAIT"), None);
+    // nxnative 12809b7's « Buttons by letter » row, and the Switch 2 back buttons (the app's own row, DM_PAD_MAP)
+    assert_eq!(got.get("DM_PAD_LETTERS").map(String::as_str), Some("1"));
+    assert_eq!(
+        got.get("DM_PAD_MAP").map(String::as_str),
+        Some("GL=ZL,GR=ZR")
+    );
+    for k in got.keys() {
+        fx.env.remove(k);
+    }
+    write(
+        fx.p(&format!("games/{tid}/settings.tsv")),
+        "DM_RUMBLE\tyes\nDM_RUMBLE_GAIN\t40\nDM_RUMBLE_MIN\tlots\npad_layout_portrait\tauto\nDM_PAD_LETTERS\tmaybe\npad_back\tauto\n",
+    );
+    let got = apply_game_settings(&fx.ctx);
+    assert!(got.is_empty(), "{got:?}");
 }
 
 #[test]
@@ -1556,6 +1611,94 @@ fn the_alias_region_from_the_address_space() {
     fx.env.set("DM_AS_AT", "0x7000000000");
     fx.mem.set_address_space(space(64 * G, 64 * G, false));
     assert!(set_alias_size(&fx.ctx).is_none() && !fx.env.truthy("DM_ALIAS_SIZE"));
+}
+
+#[test]
+fn mario_kart_world_keeps_the_profiles_alias_region() {
+    // a 43 GB alias region left Mario Kart World's sparse textures no addresses (FATAL sparse upload staging)
+    let mut fx = Fx::new();
+    fx.profile("title_id\t0400C3F00006E000\nmem_reserve\t0x140000000\nmem_alias\t0x100000000\n");
+    fx.mem.set_address_space(space(64 * G, 64 * G, false));
+    assert!(set_alias_size(&fx.ctx).is_none() && !fx.env.truthy("DM_ALIAS_SIZE"));
+    assert!(
+        fx.log.any(|l| l.contains("sparse textures")),
+        "{:?}",
+        fx.log.lines()
+    );
+}
+
+#[test]
+fn a_game_that_ran_out_of_addresses_keeps_the_profiles_alias_region() {
+    // any game whose last boot crashed out of addresses with the larger region gets the profile's from then on (the alias-keep file), and only then
+    const T: &str = "0100AAAA00001000";
+    let mut fx = Fx::new();
+    fx.profile(&format!(
+        "title_id\t{T}\nmem_reserve\t0x140000000\nmem_alias\t0x100000000\n"
+    ));
+    fx.mem.set_address_space(space(64 * G, 64 * G, false));
+    let boot = |alias: &str, crash: bool, largest: &str| {
+        let mut s = format!(
+            "[dm] build: commit not recorded, shader chain x, profile {T}\n[dm] guest AS 0x7082b38000 +0xce0000000  heap 0x7092b38000 +0x200000000 alias 0x72a2b38000 +{alias} (43.00 GB) stack 0x7292b38000 +0x10000000 (0.25 GB)\n"
+        );
+        if crash {
+            s += "[dm] [nvn-mtl] FATAL sparse upload staging\n[dm] CRASH sig=6 addr=__pthread_kill+0x8\n";
+        }
+        s += &format!(
+            "[dm] address space: 507.95 GB in 11005 regions between 0x102ddc000 and 0x8000000000 (507.96 GB); largest free {largest} at 0x7ff4260000, then 464.0 KB and 352.0 KB; threads 131\n"
+        );
+        s
+    };
+    let keep = fx.p(&format!("games/{T}/alias-keep"));
+    // a boot that crashed for another reason, with addresses left: the larger region again
+    write(
+        fx.p("gameapp.guest.log"),
+        boot("0xac0000000", true, "36.75 GB"),
+    );
+    assert!(set_alias_size(&fx.ctx).is_some() && !is_file(&keep));
+    fx.env.remove("DM_ALIAS_SIZE");
+    // out of addresses with the profile's own region, or no crash: nothing to learn
+    write(
+        fx.p("gameapp.guest.log"),
+        boot("0x100000000", true, "1.62 MB"),
+    );
+    assert!(set_alias_size(&fx.ctx).is_some() && !is_file(&keep));
+    fx.env.remove("DM_ALIAS_SIZE");
+    write(
+        fx.p("gameapp.guest.log"),
+        boot("0xac0000000", false, "1.62 MB"),
+    );
+    assert!(set_alias_size(&fx.ctx).is_some() && !is_file(&keep));
+    fx.env.remove("DM_ALIAS_SIZE");
+    // this game's boot went well, then another game's boot in the same log ran out of addresses: not this game's crash
+    for banner in ["", "==== guest output, pid 200 (another game) ====\n"] {
+        let other = boot("0xac0000000", true, "1.62 MB").replace(T, "0100BBBB00002000");
+        write(
+            fx.p("gameapp.guest.log"),
+            boot("0xac0000000", false, "36.75 GB") + banner + &other,
+        );
+        assert!(
+            set_alias_size(&fx.ctx).is_some() && !is_file(&keep),
+            "{:?}",
+            fx.log.lines()
+        );
+        fx.env.remove("DM_ALIAS_SIZE");
+    }
+    // Mario Kart World's crash: the profile's region, remembered
+    write(
+        fx.p("gameapp.guest.log"),
+        boot("0xac0000000", true, "1.62 MB"),
+    );
+    assert!(set_alias_size(&fx.ctx).is_none() && !fx.env.truthy("DM_ALIAS_SIZE"));
+    assert!(is_file(&keep), "{:?}", fx.log.lines());
+    // the next boot ran well with the profile's region: it stays
+    write(
+        fx.p("gameapp.guest.log"),
+        boot("0x100000000", false, "36.75 GB"),
+    );
+    assert!(set_alias_size(&fx.ctx).is_none() && !fx.env.truthy("DM_ALIAS_SIZE"));
+    // deleting the file tries the larger region again
+    fs::remove_file(&keep).unwrap();
+    assert!(set_alias_size(&fx.ctx).is_some());
 }
 
 // ---- a library split by another version of the split is built again; the DLC set ------------------------------------------------------------------------------------------------------

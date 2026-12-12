@@ -329,6 +329,14 @@ struct ConsoleLandscapeLibraryView: View {
 
                 primaryCTA(item: item, palette: palette)
             }
+
+            if let blocked = buildBlockedReason(item) {
+                Text(verbatim: blocked)
+                    .font(Theme.body(11))
+                    .foregroundStyle(Theme.warn)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(14)
         .background(
@@ -336,6 +344,14 @@ struct ConsoleLandscapeLibraryView: View {
                 .fill(Theme.surface.opacity(0.84))
                 .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(palette.primary.opacity(0.35), lineWidth: 1))
         )
+    }
+
+    /// Why « Build » is greyed for a game not built yet (no prod.keys, a device that cannot run games), nil otherwise.  A missing file is said
+    /// by `Shelf.build` when the button is pressed: the button is not greyed for it.
+    private func buildBlockedReason(_ item: ShelfItem) -> String? {
+        guard item.state == .notBuilt else { return nil }
+        return EngineRebuildBannerLogic.buildBlockedReason(hasSource: true, keysNeeded: item.kind != "NUP", keysPresent: library.keysPresent,
+                                                           deviceBlockReason: DeviceCompat.blockReason)
     }
 
     @ViewBuilder
@@ -436,6 +452,11 @@ struct ConsoleLandscapeLibraryView: View {
                 shelf.resume(cur, library: library, chain: chain, queue: queue)
             case .cloudOnly:
                 if let r = cur.remote { sources.download(r) }
+            case .notBuilt:
+                // the button is greyed: A says why instead of doing nothing
+                shelf.notice = buildBlockedReason(cur)
+            case .built, .paused:
+                if let why = DeviceCompat.blockReason { shelf.notice = why }
             default:
                 break
             }

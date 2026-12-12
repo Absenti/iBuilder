@@ -149,7 +149,7 @@ pub fn passthrough(code: &[u8]) -> bool {
 
 re!(
     RE_VMASK_STORE,
-    r"\bspvArrayCopyFromStackToStack\(\s*gl_BuiltIn_5253\s*,\s*as_type<int>\((\w+)\)\.elements\s*\);"
+    r"\bspvArrayCopyFromStackToStack\(\s*gl_ViewportMask\s*,\s*as_type<int>\((\w+)\)(?:\.elements)?\s*\);"
 );
 re!(RE_STRUCT_OUT, r"(?s)struct main0_out\s*\{(.*?)\};");
 re!(
@@ -163,14 +163,14 @@ re!(
 
 /// `dmsh_geometry.reader(src)`
 pub fn reader(src: &str) -> Result<String, String> {
-    if !src.contains("gl_BuiltIn_5253") {
+    if !src.contains("gl_ViewportMask") {
         return Ok(src.to_string());
     }
     let n = RE_VMASK_STORE.find_iter(src).count();
     let lowered = RE_VMASK_STORE
         .replace_all(src, "dm_gs_viewport_mask = as_type<uint>($1);")
         .into_owned();
-    if n == 0 || lowered.contains("gl_BuiltIn_5253") || src.contains("dm_gs_viewport_mask") {
+    if n == 0 || lowered.contains("gl_ViewportMask") || src.contains("dm_gs_viewport_mask") {
         return Err("geometry reader: unsupported viewport-mask expression".into());
     }
     let output = RE_STRUCT_OUT.captures(&lowered);
@@ -271,12 +271,13 @@ fn selected(text: &str) -> Result<String, PostError> {
     Ok(crate::steps::sparse_storage_inline(&f, "gs").into_owned())
 }
 
-/// the same without the Metal compiler workarounds: the geometry reader's (`_bgv`) chain, which nxnative 34a7b06 left as it was
+/// the same without the Metal compiler workarounds: the geometry reader's (`_bgv`) chain
 fn selected_reader(text: &str) -> Result<String, PostError> {
     let a = crate::steps::check_msl(text)?;
     let b = crate::steps::precise(&a);
     let c = crate::bit0::bit0_mask(&b);
-    let d = crate::guards::select_guards(&c)?;
+    let c2 = crate::steps::const_subgroup_shuffle(&c);
+    let d = crate::guards::select_guards(&c2)?;
     let e = crate::utest::uniform_tests(&d)?;
     Ok(e.into_owned())
 }

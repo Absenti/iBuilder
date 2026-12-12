@@ -1,0 +1,161 @@
+# engine-patches-next only (2026-12-11): quitting Mario Kart World from the app crashed (SIGSEGV in Foundation, sp inside an unmapped region, empty backtrace) during dm_host_teardown_for_shell.
+# Cause: a guest thread parked by the teardown inside an NVN / GL / Vulkan take-over calls pthread_exit on its 512 KB host stack (hle_bigstack.c). bs_free saw that and retired the stack, but any
+# later drain (dm_bigstack_teardown from the shell's thread, or another thread's bs_free) unmapped it as soon as the *draining* thread's sp was outside it, while the exiting thread was still running
+# its other TSD destructors there (Foundation's NSThread one; dm_threads_park_all waits only 50 ms for the exited threads to end).
+# Fix: a retired stack keeps a send right to its thread (mach_thread_self) and is unmapped only once thread_info says that thread is dead; dm_bigstack_teardown waits up to 200 ms for them, then
+# leaves the stacks of threads still running mapped (512 KB each, drained later).
+#
+# WHAT IT CHANGES: dm/host/hle_bigstack.c (bs_retired_t.th, bs_thread_dead, bs_drain_retired, bs_free, dm_bigstack_teardown), dm/host/tests/t_bigstack.c (a thread exiting on its host stack with a
+# slow destructor across dm_bigstack_teardown: SIGSEGV before, passes after; the stack is unmapped after the join). Chain identity unchanged.
+#
+diff --git a/dm/host/hle_bigstack.c b/dm/host/hle_bigstack.c
+index 7c7ec77..4c8b1e3 100644
+--- a/dm/host/hle_bigstack.c
++++ b/dm/host/hle_bigstack.c
+@@ -15,6 +15,8 @@
+ #include <stdarg.h>
+ #include <stdint.h>
+ #include <sys/mman.h>
++#include <unistd.h>
++#include <mach/mach.h>
+ #define DM_LOG_IMPL   // dm_log is defined here, not by dm.h's weak definition
+ #include "dm.h"
+ 
+@@ -24,20 +26,29 @@ int dm_guest_as_contains(uintptr_t a);   // hle_svc.c
+ #define BS_GUARD 16384u
+ static pthread_key_t g_bs_key __attribute__((section("__DATA,__dm_keep")));
+ static pthread_once_t g_bs_once __attribute__((section("__DATA,__dm_keep"))) = PTHREAD_ONCE_INIT;
+-typedef struct bs_retired { void *base; struct bs_retired *next; } bs_retired_t;
++// A host stack whose thread exits on it (pthread_exit from a take-over: the teardown's dm_teardown_check_current_thread in an NVN / GL / Vulkan wait) cannot be unmapped by its own
++// destructor: it is retired with a send right to its thread, and unmapped only once that thread is dead. Unmapping it as soon as some other thread's sp was outside it
++// (the earlier check looked at the caller's sp only) pulled the stack from under the exiting thread while its other destructors still ran there: quitting Mario Kart World
++// from the app, the shell's teardown drained it 50 ms into the park while Foundation's NSThread destructor was still running on it, SIGSEGV with sp inside the unmapped stack
++typedef struct bs_retired { void *base; mach_port_t th; struct bs_retired *next; } bs_retired_t;
+ static pthread_mutex_t g_bs_mu __attribute__((section("__DATA,__dm_keep"))) = PTHREAD_MUTEX_INITIALIZER;
+ static bs_retired_t *g_bs_retired __attribute__((section("__DATA,__dm_keep")));
+ 
+-// Drain deferred bigstacks once we are no longer executing inside them.
+-static void bs_drain_retired(void) {
+-    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
++static int bs_thread_dead(mach_port_t th) {
++    thread_basic_info_data_t bi; mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT;
++    return thread_info(th, THREAD_BASIC_INFO, (thread_info_t)&bi, &c) != KERN_SUCCESS;
++}
++
++// Unmap the retired stacks whose threads are dead; returns how many are still retired (their threads still running, on them or not)
++static int bs_drain_retired(void) {
+     bs_retired_t *ready = NULL;
++    int left = 0;
+     pthread_mutex_lock(&g_bs_mu);
+     bs_retired_t **pp = &g_bs_retired;
+     while (*pp) {
+         bs_retired_t *n = *pp;
+-        uintptr_t base = (uintptr_t)n->base;
+-        if (sp >= base && sp < base + BS_SIZE + BS_GUARD) {
++        if (!bs_thread_dead(n->th)) {
++            left++;
+             pp = &n->next;
+             continue;
+         }
+@@ -49,20 +60,23 @@ static void bs_drain_retired(void) {
+     while (ready) {
+         bs_retired_t *next = ready->next;
+         munmap(ready->base, BS_SIZE + BS_GUARD);
++        mach_port_deallocate(mach_task_self(), ready->th);
+         free(ready);
+         ready = next;
+     }
++    return left;
+ }
+ 
+ static void bs_free(void *top) {
+     if (!top) return;
+     uint8_t *base = (uint8_t *)top - BS_SIZE - BS_GUARD;
+     uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+-    // Defer unmapping if pthread_exit runs the TLS destructor on the bigstack itself.
++    // pthread_exit runs the destructors on the stack it was called on: on this host stack, retire it until the thread is dead (no malloc: leaked, never unmapped under the thread)
+     if (sp >= (uintptr_t)base && sp < (uintptr_t)top) {
+         bs_retired_t *n = malloc(sizeof(*n));
+         if (n) {
+             n->base = base;
++            n->th = mach_thread_self();   // a send right of its own: the name stays valid (a dead name) after the thread ends
+             pthread_mutex_lock(&g_bs_mu);
+             n->next = g_bs_retired;
+             g_bs_retired = n;
+@@ -74,7 +88,10 @@ static void bs_free(void *top) {
+     bs_drain_retired();
+ }
+ 
+-void dm_bigstack_teardown(void) { bs_drain_retired(); }
++// The shell's teardown: give the threads that exited on their host stack up to 200 ms to end, then leave the stacks of those still running mapped (512 KB each, kept until a later drain)
++void dm_bigstack_teardown(void) {
++    for (int i = 0; i < 200 && bs_drain_retired(); i++) usleep(1000);
++}
+ static void bs_init(void) { if (pthread_key_create(&g_bs_key, bs_free)) die("big stack pthread_key_create"); }
+ 
+ // sp inside the guest address block -> the top of this thread's host stack (16-byte aligned); otherwise 0 (no switch)
+diff --git a/dm/host/tests/t_bigstack.c b/dm/host/tests/t_bigstack.c
+index b06c734..054cae1 100644
+--- a/dm/host/tests/t_bigstack.c
++++ b/dm/host/tests/t_bigstack.c
+@@ -5,6 +5,8 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/mman.h>
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
+ #include <unistd.h>
+ 
+ static uintptr_t g_lo, g_hi;   // the fake guest stack: 16 KB above a guard page
+@@ -68,6 +70,31 @@ static void *exit_worker(void *p) {
+     return NULL;
+ }
+ 
++// MKW quit: a thread exits from inside its host stack, and a later destructor of its own still runs there (Foundation's NSThread one) while another thread runs the shell's
++// teardown. The key's destructor re-arms itself once, so its second run comes after bs_free has retired the stack, and keeps writing to that stack for 100 ms
++static pthread_key_t g_slow_key;
++static _Atomic int g_slow_in;
++static _Atomic uintptr_t g_slow_fp;
++static void slow_dtor(void *v) {
++    if (v == (void *)1) { pthread_setspecific(g_slow_key, (void *)2); return; }
++    volatile char buf[4096];
++    g_slow_fp = (uintptr_t)__builtin_frame_address(0);
++    g_slow_in = 1;
++    for (int i = 0; i < 100; i++) { memset((char *)buf, i, sizeof buf); usleep(1000); }
++    g_slow_in = 2;
++}
++HLE_FORCE("_ZN4test9exit_slowEm", "unit test", uint64_t, exit_slow, uint64_t unused) {
++    (void)unused;
++    pthread_setspecific(g_slow_key, (void *)1);
++    pthread_exit((void *)(uintptr_t)55);
++    return 0;
++}
++static void *slow_worker(void *p) {
++    (void)p;
++    call_on(0, 0, 0.0, g_hi, exit_slow_bs);
++    return NULL;
++}
++
+ static void *plain_worker(void *p) {
+     (void)p;
+     call_on(1, 2, 0.0, g_hi, probe_bs);
+@@ -125,6 +152,19 @@ int main(void) {
+     CHECK(pthread_join(th2, &ret2) == 0 && (uintptr_t)ret2 == 77, "normal thread after bigstack exit succeeded");
+     dm_bigstack_teardown();
+ 
++    // the teardown, run while the exiting thread's later destructor still runs on its host stack, leaves that stack mapped; once the thread is gone, it is unmapped
++    pthread_t th3; void *ret3 = NULL;
++    CHECK(pthread_key_create(&g_slow_key, slow_dtor) == 0, "slow destructor key");
++    CHECK(pthread_create(&th3, NULL, slow_worker, NULL) == 0, "spawn the thread that exits on its host stack with a slow destructor");
++    while (!g_slow_in) usleep(500);
++    CHECK(g_slow_fp && !dm_guest_as_contains(g_slow_fp), "the slow destructor runs on the host stack");
++    dm_bigstack_teardown();   // before the fix: unmapped here, SIGSEGV in slow_dtor
++    CHECK(pthread_join(th3, &ret3) == 0 && (uintptr_t)ret3 == 55 && g_slow_in == 2, "the destructor finished on its host stack across the teardown");
++    dm_bigstack_teardown();
++    mach_vm_address_t ra = g_slow_fp; mach_vm_size_t rs = 0; vm_region_basic_info_data_64_t ri; mach_msg_type_number_t rc = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t ro;
++    kern_return_t kr = mach_vm_region(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&ri, &rc, &ro);
++    CHECK(kr != KERN_SUCCESS || ra > g_slow_fp, "the host stack is unmapped once its thread is gone");
++
+     printf("big-stack entry: %d/%d checks %s\n", checks - fails, checks, fails ? "✗" : "✓");
+     return fails != 0;
+ }

@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: msf_* block kept after the (re-closed) dm_gfx_teardown; tex_mip_skipped replaced by upstream's tex_mip_skip_for
 #
@@ -150,10 +151,10 @@
 # blobs it was cut against.
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index c44816e..4c48c3b 100644
+index a35c7fa..88650e6 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -3046,8 +3046,14 @@ void mtl_prepare(void) {
+@@ -3066,8 +3066,14 @@ void mtl_prepare(void) {
  static void movie_trim(int all);
  static unsigned g_evict_why[5];   // the last trim's packages (pkg_evict_idle): considered, used within PKG_IDLE_DS, of a kind not freed (sparse, placed, a view), GPU-written, held (pin, sharing table, takeover)
  static int g_fb_tiled_bar;   // the last fragment-ordering barrier in this pass's target sequence had ORDER_FRAGMENTS_TILED without ORDER_FRAGMENTS or ORDER_PRIMITIVES (fb_tile_plan 'tiled' calls)
@@ -168,7 +169,7 @@ index c44816e..4c48c3b 100644
      treg_sparse_notes();   // the mappings made before this submission
      big_retired_chunks_flush();   // buffer-backed textures over chunks retired by lengthening or fallback promotion
      { void nvn_shadow_sync(void); nvn_shadow_sync(); }   // CPU writes behind per-run shadowed sparse mappings, before any texture or shader read of this submission
-@@ -10620,6 +10626,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -11090,6 +11096,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
              return NULL;
          }
      }
@@ -176,7 +177,7 @@ index c44816e..4c48c3b 100644
      // Bandwidth ledger: attachments with Load count as load, all attachments count as store (currently always Store)
      mla_pass(pd);   // DM_MEMORYLESS_AUDIT: does this pass resolve its own multisample attachments?
      int nload = 0, natt = 0;
-@@ -22503,6 +22510,9 @@ static void sd_finish(void) {
+@@ -23625,6 +23632,9 @@ static void sd_finish(void) {
          int dead = (udc_dead || img_dead) && !(ds_store && t->depth && t->fam_tex == ds_tex);
          MTLStoreAction sa = dead ? MTLStoreActionDontCare : MTLStoreActionStore;
          mla_att(t->ser, t->samples, t->load, t->wrote, sa != MTLStoreActionDontCare, t->depth);   // DM_MEMORYLESS_AUDIT: what a memoryless target would need here
@@ -186,7 +187,7 @@ index c44816e..4c48c3b 100644
          if (t->depth == 1) [g_enc setDepthStoreAction:sa]; else if (t->depth == 2) [g_enc setStencilStoreAction:sa]; else [g_enc setColorStoreAction:sa atIndex:(NSUInteger)t->idx];
          if (!dead && t->fam_tex) {
              fam_mark_valid((__bridge id<MTLTexture>)t->fam_tex);
-@@ -26252,6 +26262,155 @@ static int csh_cs(NvShader *cs, const p_dispatch *dp, csh_rng *w, int *nw, int *
+@@ -27577,6 +27587,155 @@ static int csh_cs(NvShader *cs, const p_dispatch *dp, csh_rng *w, int *nw, int *
              default: break; } }
      return 1;
  }
@@ -342,7 +343,7 @@ index c44816e..4c48c3b 100644
  // Whether a dispatch comes before the first op that would stop cs_hoist_try's scan, looking at op codes only. Most passes have none: the scan then saved and restored the
  // whole replay state (S, R) and marked every argument table dirty at each pass's first draw for nothing (BotW: 2.5% of the submit thread in those copies alone).
  // Ops it cannot rule out (draws whose reads may stop the full scan) count as passable, so a 1 here only means the full scan may move something
-@@ -28813,6 +28972,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+@@ -30200,6 +30359,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
  static id<MTLBuffer> g_t2t_depth_plane; static id<MTLBuffer> g_t2t_trace_tb; static int g_t2t_trace_tn; static id<MTLTexture> g_msaa_stage[4]; static int g_msaa_stage_n;
  static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
      if (!c->src || !c->dst) return nil;
@@ -350,7 +351,7 @@ index c44816e..4c48c3b 100644
      if (lc_sel_on()) {
          if (g_enc) rp_end();
          else {
-@@ -33683,4 +33843,301 @@ void mem_census(const char *why) { @autoreleasepool {
+@@ -35248,4 +35408,301 @@ static void mtl_bump_teardown(void) {
  #include "nvn_msl_trailer.inc"
  #include "nvn_rt_recycle.inc"
  #include "nvn_teardown.inc"
@@ -653,13 +654,13 @@ index c44816e..4c48c3b 100644
 +}
  #pragma clang attribute pop
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index f6ca714..5c22e08 100644
+index 0b6b818..a890e5b 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -843,6 +843,14 @@ check_t_compressed_copy: t_compressed_copy
- 	DM_NVN_ENC_THREAD=0 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_FAIL_MODE=abort ./t_compressed_copy
- 	DM_NVN_ENC_THREAD=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_FAIL_MODE=abort ./t_compressed_copy
+@@ -948,6 +948,14 @@ check_t_compressed_copy: t_compressed_copy
  
+ t_copy_alias: $(OBJ_DIR)/t/t_copy_alias.m.o $(MTL_T_NOHLE_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 +# engine-patches/0542: DM_NVN_MS_FUSE, both pipeline compilers, both encoding modes and both draw-pass barrier modes, under the validation layer with shader validation (it refuses a resolve target whose store does not resolve); case 5 (memoryless) only where 0543 is applied
 +t_ms_fuse: t_ms_fuse.m $(MTL_T_DEP)
 +	clang $(CFLAGS) $(shell grep -q 'static void mlz_pass' ../nvn/nvn_mtl.m && echo -DMSF_MEMLESS) -fobjc-arc -o $@ t_ms_fuse.m $(MTL_T_SRC) $(FW)
@@ -668,9 +669,9 @@ index f6ca714..5c22e08 100644
 +	@for compiler in 0 1; do for enc in 0 1; do for barrier in full game; do \
 +	    DM_PSO_MTL4=$$compiler DM_NVN_ENC_THREAD=$$enc DM_NVN_BARRIER=$$barrier MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1 ./t_ms_fuse || exit $$?; \
 +	done; done; done
- t_copy_alias: t_copy_alias.m $(MTL_T_DEP)
- 	clang $(CFLAGS) -fobjc-arc -o $@ t_copy_alias.m ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX)) $(FW)
  .PHONY: check_t_copy_alias
+ check_t_copy_alias: t_copy_alias
+ 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_copy_alias
 diff --git a/dm/gfx/tests/t_ms_fuse.m b/dm/gfx/tests/t_ms_fuse.m
 new file mode 100644
 index 0000000..3eb3f3f
@@ -1099,10 +1100,10 @@ index 0000000..3eb3f3f
 +    return failed != 0;
 +} }
 diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
-index fdafe5c..420ed27 100644
+index 7fb58c0..46d9549 100644
 --- a/docs/env_switches.tsv
 +++ b/docs/env_switches.tsv
-@@ -270,6 +270,7 @@ DM_NVN_MEM_PRESSURE	switch	Level at which OS memory pressure events (`DISPATCH_S
+@@ -272,6 +272,7 @@ DM_NVN_MEM_PRESSURE	switch	Level at which OS memory pressure events (`DISPATCH_S
  DM_NVN_METALWA	switch	`0` / `1`: turns KosmicKrisp's KK3 ballot rewrite (`dm_mwa3_fc`, `DMSH_MWA_FC`) off / on at runtime; off by default (`issue #3405`: enabling KK3 on macOS 26.7.3 / M2 Max corrupted Ocarina of Time), `1` opts in for testing or affected titles
  DM_NVN_MFX_DIRECT	switch	`0` copies the game's colour into MetalFX's RGBA16F input (DM_UPSCALER=metalfx) unless it is RGBA16F; by default an input that is the whole rectangle MetalFX reads is taken in its own format (ab with DM_AB)
  DM_NVN_MISSING_KEYS	path	`=<file>`: appends the key of each shader the library lacks to that file, once per key, for the next `--seen-shaders` build. The Mac launcher sets it to `shader_missing.txt` in the Application Support folder, the partial run command to `run/shader_missing.txt`; unset, nothing is written

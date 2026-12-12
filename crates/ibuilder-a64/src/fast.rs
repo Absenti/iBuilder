@@ -46,7 +46,7 @@ pub fn classify(w: u32) -> FastKind {
     if (w & 0xFFFF_FC1F) == 0xD65F_0000 {
         return FastKind::Ret;
     }
-    if (w & 0xFEFF_FC1F) == 0xD61F_0000 {
+    if (w & 0xFFDF_FC1F) == 0xD61F_0000 {
         return FastKind::IndBranch;
     }
     if (w & 0xFFE0_001F) == 0xD400_0001 {
@@ -67,7 +67,7 @@ pub fn classify(w: u32) -> FastKind {
     if (w & 0xBFE0_FC00) == 0x8800_7C00 || (w & 0xBFE0_FC00) == 0x8800_FC00 {
         return FastKind::Stxr;
     }
-    if (w & 0x3F20_0C00) == 0x3820_0000 {
+    if (w & 0x3F20_0C00) == 0x3820_0000 || (w & 0x3FA0_7C00) == 0x08A0_7C00 {
         return FastKind::LseAtomic;
     }
     if (w & 0x9F00_0000) == 0x9000_0000 {
@@ -203,6 +203,9 @@ mod tests {
     #[test]
     fn fast_classifier_and_lse_encoders_match_capstone() {
         assert_eq!(classify(0x9400_0001), FastKind::Call);
+        assert_eq!(classify(0xD61F_0000), FastKind::IndBranch); // BR X0
+        assert_eq!(classify(0xD63F_0000), FastKind::IndBranch); // BLR X0
+        assert_ne!(classify(0xD71F_0000), FastKind::IndBranch); // not BR/BLR
         assert_eq!(classify(0xD65F_03C0), FastKind::Ret);
         assert_eq!(classify(0xD400_0001), FastKind::Svc);
         assert_eq!(classify(0xC85F_FC20), FastKind::Ldxr);
@@ -217,6 +220,8 @@ mod tests {
         assert_eq!(ins.mn(), "swpal");
 
         let casal = encode_casal(1, 0, 2, true);
+        assert_eq!(classify(casal), FastKind::LseAtomic);
+        assert_eq!(classify(encode_casal(1, 0, 2, false)), FastKind::LseAtomic);
         let ins = cs::decode(casal, 0x1000).unwrap();
         assert_eq!(ins.mn(), "casal");
 

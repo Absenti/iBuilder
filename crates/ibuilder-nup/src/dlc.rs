@@ -9,7 +9,8 @@
 //! * [`plan`]: pairs the containers the player attached with the game by **title id** (an add-on's meta names its application) and refuses by name a file that holds only
 //!   another game's DLC, a DLC whose ticket the file lacks, an index the engine cannot list; the same DLC in two files keeps the higher version.
 //! * [`write`]: one image per chosen DLC: a DirectArchive descriptor when asked (the data stays in the container, a few KiB written), the full image otherwise or when
-//!   the descriptor is refused; each descriptor is mounted again at once and every file read through it; the IVFC master of a small DLC is recomputed.
+//!   the descriptor is refused; each descriptor is mounted again at once and every file read through it; the IVFC master of a small DLC is recomputed.  An image
+//!   whose stamp (`<index>.img.inputs.json`) says the same container, DLC and mode made it, untouched since, is kept as it is.
 //! * [`prune`]: the images of DLC no longer attached go.
 
 use crate::error::{Error, Result, bail};
@@ -241,9 +242,95 @@ pub fn read_all(mount: &Mount, image: &Path) -> Result<(usize, u64)> {
 
 fn remove_image_files(image: &Path) {
     let src = sidecar_path(image);
-    for p in [image.to_path_buf(), src.clone(), part(image), part(&src)] {
+    for p in [
+        image.to_path_buf(),
+        src.clone(),
+        part(image),
+        part(&src),
+        stamp_path(image),
+    ] {
         let _ = std::fs::remove_file(p);
     }
+}
+
+/// `<index>.img.inputs.json`: what an image was made from, and what [`write`] reported for it, so a repeat build with the same DLC keeps it.
+fn stamp_path(image: &Path) -> PathBuf {
+    let mut s = image.as_os_str().to_owned();
+    s.push(".inputs.json");
+    PathBuf::from(s)
+}
+
+/// The inputs an image depends on: the container (its path and identity), the add-on content, and whether DirectArchive was asked
+/// (against which Documents root).
+fn stamp_inputs(c: &Chosen, direct: Option<&Path>) -> Option<serde_json::Value> {
+    let id = crate::sys::file_identity(&c.container).ok()?;
+    Some(serde_json::json!({
+        "container": c.container.to_string_lossy(),
+        "container_id": id,
+        "title_id": c.add_on.title_id,
+        "version": c.add_on.version,
+        "direct_root": direct.map(|d| d.to_string_lossy().into_owned()),
+    }))
+}
+
+/// The files of an image as they are now: the image's identity, and its sidecar's when it has one.
+fn image_ids(image: &Path, direct: bool) -> Option<serde_json::Value> {
+    let img = crate::sys::file_identity(image).ok()?;
+    let src = if direct {
+        Some(crate::sys::file_identity(&sidecar_path(image)).ok()?)
+    } else {
+        None
+    };
+    Some(serde_json::json!({"image": img, "sidecar": src}))
+}
+
+/// What an earlier build wrote for `c` at `image`, when its inputs are the same and the image (and sidecar) were not touched since.
+fn kept(c: &Chosen, image: &Path, direct: Option<&Path>) -> Option<Written> {
+    let text = std::fs::read_to_string(stamp_path(image)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if v.get("inputs")? != &stamp_inputs(c, direct)? {
+        return None;
+    }
+    let was_direct = v.get("direct")?.as_bool()?;
+    if v.get("files_on_disk")? != &image_ids(image, was_direct)? {
+        return None;
+    }
+    if crate::image_data::sidecar_of(image).ok()?.is_some() != was_direct {
+        return None;
+    }
+    Some(Written {
+        index: c.index,
+        title_id: c.add_on.title_id,
+        version: c.add_on.version,
+        image: image.to_path_buf(),
+        direct: was_direct,
+        refused: v.get("refused").and_then(|r| r.as_str()).map(str::to_owned),
+        files: v.get("files")?.as_u64()? as usize,
+        romfs_len: c.add_on.romfs.unwrap_or(0),
+        image_len: v.get("image_len")?.as_u64()?,
+        ivfc_master: v
+            .get("ivfc_master")
+            .and_then(|m| m.as_str())
+            .map(str::to_owned),
+    })
+}
+
+/// Records what `w` was made from (a failure only costs the next build a rewrite).
+fn stamp(c: &Chosen, w: &Written, direct: Option<&Path>) {
+    let (Some(inputs), Some(ids)) = (stamp_inputs(c, direct), image_ids(&w.image, w.direct)) else {
+        return;
+    };
+    let body = serde_json::json!({
+        "inputs": inputs,
+        "files_on_disk": ids,
+        "direct": w.direct,
+        "refused": w.refused,
+        "files": w.files,
+        "image_len": w.image_len,
+        "ivfc_master": w.ivfc_master,
+    })
+    .to_string();
+    let _ = hc_core::util::write_atomic(&stamp_path(&w.image), body.as_bytes());
 }
 
 fn part(p: &Path) -> PathBuf {
@@ -270,6 +357,21 @@ pub fn write(
         }
         let image = aoc.join(format!("{}.img", c.index));
         let name = name_of(&c.container);
+        if let Some(w) = kept(c, &image, direct) {
+            say(&format!(
+                "dlc: index {}: {} kept ({} from {name}, unchanged since the last build)",
+                c.index,
+                image.display(),
+                if w.direct {
+                    "DirectArchive descriptor"
+                } else {
+                    "full image"
+                }
+            ));
+            out.push(w);
+            continue;
+        }
+        let _ = std::fs::remove_file(stamp_path(&image));
         let romfs_len = c.add_on.romfs.unwrap_or(0);
         // the strong proof first, for a DLC that is cheap to read whole: the IVFC chain of its section, from the title key and the section layout down to the master hash
         let ivfc_master = if romfs_len <= VERIFY_UP_TO {
@@ -345,7 +447,8 @@ pub fn write(
         let (direct_done, files, image_len) = match done {
             Some(x) => x,
             None => {
-                remove_image_files(&image);
+                // the old image stays until the new one is renamed over it (`write_aoc_image` writes a `.part`)
+                let _ = std::fs::remove_file(part(&image));
                 let o = ImageOptions {
                     threads: 0,
                     allow_untested_ncz_envelope: false,
@@ -360,6 +463,10 @@ pub fn write(
                     &image,
                     &o,
                 )?;
+                // a descriptor left by an earlier build: its sidecar goes with it
+                let src = sidecar_path(&image);
+                let _ = std::fs::remove_file(part(&src));
+                let _ = std::fs::remove_file(&src);
                 say(&format!(
                     "dlc: index {}: full image {} ({} files, {} bytes) from {name}",
                     c.index,
@@ -370,7 +477,7 @@ pub fn write(
                 (false, r.files, r.image_len)
             }
         };
-        out.push(Written {
+        let w = Written {
             index: c.index,
             title_id: c.add_on.title_id,
             version: c.add_on.version,
@@ -381,12 +488,15 @@ pub fn write(
             romfs_len,
             image_len,
             ivfc_master,
-        });
+        };
+        stamp(c, &w, direct);
+        out.push(w);
     }
     Ok(out)
 }
 
-/// Removes what an earlier build left in `aoc` for an index that is not in `wanted`: `<index>.img`, its sidecar, and the `.part` of either.  Other names are left alone.
+/// Removes what an earlier build left in `aoc` for an index that is not in `wanted`: `<index>.img`, its sidecar, its stamp, and the `.part` of either.  Other names are left
+/// alone.
 /// Returns the indices removed.
 pub fn prune(aoc: &Path, wanted: &[u32]) -> Vec<u32> {
     let mut gone = Vec::new();
@@ -396,6 +506,7 @@ pub fn prune(aoc: &Path, wanted: &[u32]) -> Vec<u32> {
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let s = name.strip_suffix(".part").unwrap_or(&name);
+        let s = s.strip_suffix(".inputs.json").unwrap_or(s);
         let s = s.strip_suffix(".src").unwrap_or(s);
         let Some(num) = s.strip_suffix(".img") else {
             continue;
@@ -450,7 +561,9 @@ mod tests {
             "2.img.src",
             "2.img.part",
             "3.img.src.part",
+            "4.img.inputs.json",
             "12.img",
+            "12.img.inputs.json",
             "notes.txt",
             "x.img",
             "7.inputs.json",
@@ -458,7 +571,7 @@ mod tests {
             std::fs::write(d.join(n), b"x").unwrap();
         }
         let gone = prune(&d, &[1, 12]);
-        assert_eq!(gone, vec![2, 3]);
+        assert_eq!(gone, vec![2, 3, 4]);
         let mut left: Vec<String> = std::fs::read_dir(&d)
             .unwrap()
             .flatten()
@@ -471,6 +584,7 @@ mod tests {
                 "1.img",
                 "1.img.src",
                 "12.img",
+                "12.img.inputs.json",
                 "7.inputs.json",
                 "notes.txt",
                 "x.img"

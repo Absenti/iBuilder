@@ -36,7 +36,7 @@ for p in "$ENGINE"/dm/games/*/game.tsv; do
   [ -f "$p" ] || continue
   d="$(basename "$(dirname "$p")")"
   mkdir -p "$APP/dm/games/$d"; cp "$p" "$APP/dm/games/$d/game.tsv"
-  for extra in bf_want.tsv dual_want.tsv geo_mesh.tsv shader_facts_manual.tsv pso_manifest.tsv pso_manifest.tsv.gz shader_seen.tsv bench.tsv; do
+  for extra in bf_want.tsv dual_want.tsv geo_mesh.tsv shader_facts_manual.tsv pso_manifest.tsv pso_manifest.tsv.gz shader_seen.tsv bench.tsv gl_capture.tsv; do
     [ -f "$(dirname "$p")/$extra" ] && cp "$(dirname "$p")/$extra" "$APP/dm/games/$d/$extra"
     # NEXT: a table the shipped tree has for this game and the next one does not (upstream dropped dual_want.tsv for its general rule, three games lost a manual-facts or mesh table; v1.5.3
     # dropped bf_want.tsv everywhere and ships the prewarm seed list gzipped, pso_manifest.tsv.gz) is kept: nothing that ships today is left out. The next tree's own table always wins.
@@ -59,7 +59,7 @@ if [ -n "$OLD_ENGINE" ]; then
     d="$(basename "$(dirname "$p")")"
     [ -f "$ENGINE/dm/games/$d/game.tsv" ] && continue
     mkdir -p "$APP/dm/games/$d"; cp "$p" "$APP/dm/games/$d/game.tsv"
-    for extra in bf_want.tsv dual_want.tsv geo_mesh.tsv shader_facts_manual.tsv pso_manifest.tsv pso_manifest.tsv.gz shader_seen.tsv bench.tsv; do
+    for extra in bf_want.tsv dual_want.tsv geo_mesh.tsv shader_facts_manual.tsv pso_manifest.tsv pso_manifest.tsv.gz shader_seen.tsv bench.tsv gl_capture.tsv; do
       [ -f "$(dirname "$p")/$extra" ] && cp "$(dirname "$p")/$extra" "$APP/dm/games/$d/$extra"
     done
     for over in "$ROOT/app/game-tables/$d"/*.tsv; do [ -f "$over" ] && cp "$over" "$APP/dm/games/$d/$(basename "$over")"; done
@@ -77,7 +77,7 @@ done
 say "game tables: $tables"
 if [ -n "$OLD_ENGINE" ]; then
   say "per-game tables, next tree -> bundle (game.tsv, then the kinds the chain reads), and what the shipped tree had that the next one lacks:"
-  for k in game.tsv bf_want.tsv dual_want.tsv geo_mesh.tsv shader_facts_manual.tsv pso_manifest.tsv pso_manifest.tsv.gz shader_seen.tsv bench.tsv; do
+  for k in game.tsv bf_want.tsv dual_want.tsv geo_mesh.tsv shader_facts_manual.tsv pso_manifest.tsv pso_manifest.tsv.gz shader_seen.tsv bench.tsv gl_capture.tsv; do
     say "  $k: shipped tree $(ls "$OLD_ENGINE"/dm/games/*/"$k" 2>/dev/null | wc -l | tr -d ' '), next tree $(ls "$ENGINE"/dm/games/*/"$k" 2>/dev/null | wc -l | tr -d ' '), bundle $(ls "$APP"/dm/games/*/"$k" 2>/dev/null | wc -l | tr -d ' ')"
   done
   say "  carried from the shipped tree (absent in the next one):${carried:- none}"
@@ -112,11 +112,19 @@ fi
 # The chain is a property of the HOST we ship, not of whatever engine header is at hand: read it
 # from the host's own strings (a 12-hex token), and fall back to the engine header only when the
 # host says nothing.
-CHAIN="$( { strings -a "$APP/host-prebuilt.dylib" 2>/dev/null || true; } | awk '/^[0-9a-f]{12}$/ && !found { print; found = 1 }')"
-[ -n "$CHAIN" ] || CHAIN="$( { grep -o 'DMSH_CHAIN "[0-9a-f]*"' "$ENGINE/dm/gfx/nvn/dmsh_chain.h" 2>/dev/null || true; } | cut -d'"' -f2)"
+TREE_CHAIN="$( { grep -o 'DMSH_CHAIN "[0-9a-f]*"' "$ENGINE/dm/gfx/nvn/dmsh_chain.h" 2>/dev/null || true; } | cut -d'"' -f2)"
+CHAIN=""
+if [ -f "$APP/host-prebuilt.dylib" ]; then
+  if [ -n "$TREE_CHAIN" ] && { strings -a "$APP/host-prebuilt.dylib" 2>/dev/null || true; } | grep -qxF "$TREE_CHAIN"; then
+    CHAIN="$TREE_CHAIN"
+  elif [ "$ENGINE_NEXT" != 1 ]; then
+    CHAIN="$( { strings -a "$APP/host-prebuilt.dylib" 2>/dev/null || true; } | awk '/^[0-9a-f]{12}$/ && !found { print; found = 1 }')"
+  fi
+fi
 if [ "$ENGINE_NEXT" = 1 ]; then
-  TREE_CHAIN="$( { grep -o 'DMSH_CHAIN "[0-9a-f]*"' "$ENGINE/dm/gfx/nvn/dmsh_chain.h" || true; } | cut -d'"' -f2)"
-  [ "$CHAIN" = "$TREE_CHAIN" ] || { echo "bundle-data.sh: the host in the bundle carries the shader chain '$CHAIN' and the next engine tree $ENGINE says '$TREE_CHAIN': they are not the same build (rebuild the host: IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh device)" >&2; exit 1; }
+  [ -n "$TREE_CHAIN" ] && [ "$CHAIN" = "$TREE_CHAIN" ] || { echo "bundle-data.sh: the host in the bundle does not carry the next engine tree's shader chain '${TREE_CHAIN:-?}' ($ENGINE): they are not the same build (rebuild the host: IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh device)" >&2; exit 1; }
+else
+  [ -n "$CHAIN" ] || CHAIN="$TREE_CHAIN"
 fi
 HOSTSHA="$(shasum -a 256 "$APP/host-prebuilt.dylib" 2>/dev/null | cut -d' ' -f1)"
 APP_BUILD="$(date -u +%Y%m%d-%H%M%S)-$(printf '%s' "$HOSTSHA" | cut -c1-8)"
@@ -127,7 +135,7 @@ FRAMEWORK_ID="$(printf '%s%s' "$HOSTSHA" "$CHAIN" | shasum -a 256 | cut -c1-16)"
 # with the next engine the artifact says so, and which chain the Rust stage 3 builds libraries for (absent keys, as before, with the shipped engine: that plist is unchanged)
 EXTRA_KEYS=""
 [ "$ENGINE_NEXT" = 1 ] && EXTRA_KEYS="
-	<key>engine</key><string>next (nxnative 2b67b381 + NX2Apple v1.5.3)</string>
+	<key>engine</key><string>next (${NEXT_ENGINE_DESC:-nxnative 12809b7d0fa1 + NX2Apple 3eaf86bc})</string>
 	<key>rust_shader_chain</key><string>${NEXT_RUST_CHAIN:-unknown}</string>"
 cat > "$APP/HyperBuild.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

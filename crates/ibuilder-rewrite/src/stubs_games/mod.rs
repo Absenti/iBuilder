@@ -67,6 +67,7 @@ pub static PORTS: &[&GamePort] = &[
     &storm4::PORT,
     &xenox::PORT,
     &darksouls::PORT,
+    &storm4::PORT_EU,
     &tomodachi::PORT,
     &acnh::PORT,
     &astral::PORT,

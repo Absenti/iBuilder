@@ -476,7 +476,14 @@ pub fn ndve_shaders(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<Shader>> {
     let pack = 0x18 + 8 * u32le(d, 0x14)? as usize;
     let nets = pack + u32le(d, 0xc)? as usize;
     let mut out = ndsr_shaders(cx, sl(d, pack, nets), label)?;
-    let mut c = find(d, &CTL_MAGIC, nets);
+    out.extend(roulibr_networks(d, nets, label, "NDVE")?);
+    Ok(out)
+}
+
+/// `roulibr_networks(d, start, label, tag)`: roulibr's compute networks from `start` on
+pub fn roulibr_networks(d: &[u8], start: usize, label: &str, tag: &str) -> Res<Vec<Shader>> {
+    let mut out = Vec::new();
+    let mut c = find(d, &CTL_MAGIC, start);
     while let Some(cc) = c {
         if cc & 3 == 0 && cc + 0x48 <= d.len() && nvn2_ctl(at(d, cc, 0x48)) {
             let (own, n) = (u32le(d, cc + 0x30)? as usize, u32le(d, cc + 0x44)? as usize);
@@ -486,12 +493,93 @@ pub fn ndve_shaders(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<Shader>> {
                 && code.len() == n
                 && check(st, ctl, code)?.is_none()
             {
-                out.push(sh(format!("{label}#NDVE@{cc:#x}"), st, ctl, code));
+                out.push(sh(format!("{label}#{tag}@{cc:#x}"), st, ctl, code));
             }
         }
         c = find(d, &CTL_MAGIC, cc + 4);
     }
     Ok(out)
+}
+
+/// `roulibr_table(d)`: whether `d` starts as a bare roulibr network file without the NDVE wrapper
+pub fn roulibr_table(d: &[u8]) -> bool {
+    if d.len() < 0x20 {
+        return false;
+    }
+    let cnt = u32::from_le_bytes(d[0..4].try_into().unwrap()) as usize;
+    let one = u32::from_le_bytes(d[4..8].try_into().unwrap());
+    let tl = u32::from_le_bytes(d[8..12].try_into().unwrap()) as usize;
+    if one != 1 || cnt == 0 || cnt > 64 || tl != 16 + 16 * cnt || tl > d.len() {
+        return false;
+    }
+    for i in 0..cnt {
+        let base = 16 + 16 * i;
+        let c = u32::from_le_bytes(d[base..base + 4].try_into().unwrap()) as usize;
+        let cl = u32::from_le_bytes(d[base + 4..base + 8].try_into().unwrap()) as usize;
+        let kl = u32::from_le_bytes(d[base + 8..base + 12].try_into().unwrap()) as usize;
+        let z = u32::from_le_bytes(d[base + 12..base + 16].try_into().unwrap());
+        if z != 0
+            || c & 3 != 0
+            || c < tl
+            || c.checked_add(0x48).is_none_or(|e| e > d.len())
+            || c.checked_add(cl)
+                .and_then(|e| e.checked_add(kl))
+                .is_none_or(|e| e > d.len())
+            || !nvn2_ctl(&d[c..c + 0x48])
+            || u32::from_le_bytes(d[c + 0x30..c + 0x34].try_into().unwrap()) as usize != cl
+            || u32::from_le_bytes(d[c + 0x44..c + 0x48].try_into().unwrap()) as usize != kl
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// `nvn_loose_spans(d)`: header spans of a loose `.nvn` program file (`{cn, co, kn, ko}`)
+pub fn nvn_loose_spans(d: &[u8]) -> Option<(usize, usize, usize, usize)> {
+    if d.len() < 0x14 {
+        return None;
+    }
+    let cn = u32::from_le_bytes(d[0..4].try_into().unwrap()) as usize;
+    let co = u32::from_le_bytes(d[4..8].try_into().unwrap()) as usize;
+    let kn = u32::from_le_bytes(d[8..12].try_into().unwrap()) as usize;
+    let ko = u32::from_le_bytes(d[12..16].try_into().unwrap()) as usize;
+    let c_end = co.checked_add(cn)?;
+    let k_end = ko.checked_add(kn)?;
+    if cn < 0x760
+        || kn < 4
+        || co < 0x10
+        || ko < 0x10
+        || c_end > d.len()
+        || k_end > d.len()
+        || !(c_end <= ko || k_end <= co)
+    {
+        return None;
+    }
+    if d[co..co + 4] != CTL_MAGIC || (d[ko..ko + 4] != GFX_MAGIC && d[ko..ko + 4] != CS_MAGIC) {
+        return None;
+    }
+    Some((cn, co, kn, ko))
+}
+
+/// `nvn_loose(d, label)`: loose `.nvn` program file (Vengeance Hunters)
+pub fn nvn_loose(d: &[u8], label: &str) -> Res<Vec<Shader>> {
+    let Some((cn, co, kn, ko)) = nvn_loose_spans(d) else {
+        return Ok(vec![]);
+    };
+    let (ctl, code) = (&d[co..co + cn], &d[ko..ko + kn]);
+    let st = if starts(code, &CS_MAGIC) {
+        Some(St::Cs)
+    } else {
+        sph_stage(code)
+    };
+    let Some(st) = st else {
+        return Ok(vec![]);
+    };
+    if check(st, ctl, code)?.is_some() {
+        return Ok(vec![]);
+    }
+    Ok(vec![sh(format!("{label}#NVN@0x0"), st, ctl, code)])
 }
 
 pub fn mshd_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
@@ -1905,4 +1993,63 @@ pub fn hbh1_shader(d: &[u8], label: &str) -> Res<Shader> {
         red!("{wh}: {why}");
     }
     Ok(sh(format!("{label}#HBH1@{start:#x}"), stage, ctl, code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bethesda::testkit::{nvn2, shader};
+
+    #[test]
+    fn roulibr_bare_table_and_networks() {
+        let (ctl0, code0) = nvn2(501, St::Cs, 0x100, 0x80);
+        let (ctl1, code1) = nvn2(502, St::Cs, 0x100, 0x80);
+        let tl = 16 + 16 * 2;
+        let c0 = tl;
+        let c1 = c0 + ctl0.len() + code0.len();
+        let mut d = Vec::new();
+        d.extend_from_slice(&2u32.to_le_bytes()); // cnt
+        d.extend_from_slice(&1u32.to_le_bytes()); // one
+        d.extend_from_slice(&(tl as u32).to_le_bytes());
+        d.extend_from_slice(&0u32.to_le_bytes());
+        for (c, cl, kl) in [(c0, ctl0.len(), code0.len()), (c1, ctl1.len(), code1.len())] {
+            d.extend_from_slice(&(c as u32).to_le_bytes());
+            d.extend_from_slice(&(cl as u32).to_le_bytes());
+            d.extend_from_slice(&(kl as u32).to_le_bytes());
+            d.extend_from_slice(&0u32.to_le_bytes());
+        }
+        d.extend_from_slice(&ctl0);
+        d.extend_from_slice(&code0);
+        d.extend_from_slice(&ctl1);
+        d.extend_from_slice(&code1);
+
+        assert!(roulibr_table(&d));
+        let got = roulibr_networks(&d, 0, "/roulibr_nvn.dat", "ROULIBR").unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].st, St::Cs);
+        assert!(got[0].label.starts_with("/roulibr_nvn.dat#ROULIBR@"));
+        assert_eq!(got[1].st, St::Cs);
+    }
+
+    #[test]
+    fn loose_nvn_program_files() {
+        for st in [St::Vs, St::Cs] {
+            let (ctl, code) = shader(510 + st as u64, st, 0x100);
+            let co = 0x10usize;
+            let ko = co + ctl.len();
+            let mut d = Vec::new();
+            d.extend_from_slice(&(ctl.len() as u32).to_le_bytes());
+            d.extend_from_slice(&(co as u32).to_le_bytes());
+            d.extend_from_slice(&(code.len() as u32).to_le_bytes());
+            d.extend_from_slice(&(ko as u32).to_le_bytes());
+            d.extend_from_slice(&ctl);
+            d.extend_from_slice(&code);
+
+            assert_eq!(nvn_loose_spans(&d), Some((ctl.len(), co, code.len(), ko)));
+            let got = nvn_loose(&d, "/test.nvn").unwrap();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].label, "/test.nvn#NVN@0x0");
+            assert_eq!(got[0].st, st);
+        }
+    }
 }

@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): nvn_mtl.m: beside upstream's rt_mirror_drain in copy_b2t / clear_tex
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: tex_fast_rid hook moved into tex_fast_rid_meta (upstream's callers bypass the old wrapper); mlz_frame added to the new mtl_set_frame
 #
@@ -126,7 +127,7 @@
 # the blobs it was cut against.
 
 diff --git a/dm/gfx/nvn/nvn_geometry.inc b/dm/gfx/nvn/nvn_geometry.inc
-index 39a8fce..9111c2b 100644
+index d25976e..4b4bd9c 100644
 --- a/dm/gfx/nvn/nvn_geometry.inc
 +++ b/dm/gfx/nvn/nvn_geometry.inc
 @@ -296,7 +296,7 @@ static int geo_color_omit(void) {
@@ -139,10 +140,10 @@ index 39a8fce..9111c2b 100644
      NSUInteger dl = R.rt.has_dview && R.rt.dview.set_levels ? R.rt.dview.base_level : 0;
      NSUInteger w = mip_extent(d.width, dl), h = mip_extent(d.height, dl);
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 4c48c3b..a0713c1 100644
+index 88650e6..12ce9c8 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -3051,6 +3051,21 @@ void mtl_prepare(void) {
+@@ -3071,6 +3071,21 @@ void mtl_prepare(void) {
  static int g_msf_mode = -1, g_msf_n;
  static void msf_attach(MTL4RenderPassDescriptor *pd);   // rp_begin_ex_: put the resolves this pass ends with on its descriptor
  static int msf_store(int slot);                          // sd_finish: 1 when that colour slot's store must resolve
@@ -164,7 +165,7 @@ index 4c48c3b..a0713c1 100644
  void mtl_sub_begin(void) {
      mtl_init(); g_sub_serial++; g_seg = 0; g_vis_need = 1; g_fb_tiled_bar = 0;   // until its first samples-passed reset or report (vis_need_scan)
      g_msf_n = 0;   // 0542: a plan names an op of one submission's command memory (freed after it; a new one can reuse the address)
-@@ -4860,7 +4875,8 @@ static void mla_frame(uint64_t f) {
+@@ -5001,7 +5016,8 @@ static void mla_frame(uint64_t f) {
               (unsigned long long)g_mla.resolve, (unsigned long long)g_mla.resolve_later, (unsigned long long)g_mla.resolve_same,
               (unsigned long long)g_mla.load_undef, (unsigned long long)g_mla.alias, (unsigned long long)g_mla.alias_same, (unsigned long long)g_mla.clean);
  }
@@ -174,7 +175,7 @@ index 4c48c3b..a0713c1 100644
  // GPU timing registration: gpu_tag_begin(frame) before commit, gpu_tag_done(frame, GPU start, GPU end) on completion (seconds on the CACurrentMediaTime base).
  // g_gpu[k].frame stores frame + 1 (0 = empty slot, distinct from frame 0). When a new frame claims slot k, frame is cleared to 0 while fields reset and published with pending = 1
  // last (release), so readers never observe a newly claimed slot with pending = 0.
-@@ -8123,6 +8139,7 @@ int mtl_tex_gpu_owned(uint64_t serial) {
+@@ -8312,6 +8328,7 @@ int mtl_tex_gpu_owned(uint64_t serial) {
      return (((id<MTLTexture>)o).usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0 || objc_getAssociatedObject(o, &g_bcrt_gpu_key) != nil;
  }
  void mtl_tex_cpu_written(const tex_t *t) {
@@ -182,7 +183,7 @@ index 4c48c3b..a0713c1 100644
      uint64_t serial = t->serial;
      if (!serial) return;
      // nvn_ft_poll can mark a snapshot after Finalize. Serialize the live check with release (g_smu → g_cpu_tex_mu), so that mark goes straight to retired metadata.
-@@ -9425,6 +9442,7 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
+@@ -9719,6 +9736,7 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
      if (mt) tex_meta_set(mt, t, TEX_META_LINEAR, 0);
      if (!mt && t->pool && nvn_sparse_pool(t->pool)) mt = sparse_gpu_make(t);   // a sparse GPU texture: only mapped tiles take memory, and tiles share physical pages across textures
      if (!mt) {
@@ -190,7 +191,7 @@ index 4c48c3b..a0713c1 100644
          MTLTextureDescriptor *d = tex_desc(t, 0);
          if (!d) return NULL;
          tu = (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && rh_fits(t, d.usage);   // a render target another one may draw over (tu_pass)
-@@ -10457,7 +10475,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -10927,7 +10945,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
      for (int i = 0; i < R.rt.n; i++) {
          if (!R.rt.color[i] || (clear_only == 1 && !R.clear_c[i]) || (g_geo_omit_colors && !R.clear_c[i])) continue;
          if (dup_omit >> i & 1) continue;   // a duplicate slot omitted in favour of its active sibling (see rt_dup_omit)
@@ -199,7 +200,7 @@ index 4c48c3b..a0713c1 100644
          if (!pd.colorAttachments[i].texture) continue;
          any = 1;
          pd.colorAttachments[i].loadAction = R.clear_c[i] ? MTLLoadActionClear : MTLLoadActionLoad;
-@@ -10518,7 +10536,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -10988,7 +11006,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
      }
      // clear_only: 0 attach all, 1 only those with clears
      if (R.rt.depth && !(clear_only == 1 && !R.clear_d && !R.clear_s)) {
@@ -208,7 +209,7 @@ index 4c48c3b..a0713c1 100644
          id<MTLTexture> t = pd.depthAttachment.texture;
          MTLPixelFormat pf = t.pixelFormat;
          // Combined storage stays on both attachments: single-plane descriptors work
-@@ -10590,6 +10608,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -11060,6 +11078,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
              MTLRenderPassAttachmentDescriptor *a = i < (NSUInteger)R.rt.n ? pd.colorAttachments[i] : pd.depthAttachment.texture ? pd.depthAttachment : pd.stencilAttachment;
              int ds = i == (NSUInteger)R.rt.n, cd = ds && pd.depthAttachment.texture && pd.depthAttachment.loadAction == MTLLoadActionClear, cs = ds && pd.stencilAttachment.texture && pd.stencilAttachment.loadAction == MTLLoadActionClear;
              if (!a.texture || (ds ? !cd && !cs : a.loadAction != MTLLoadActionClear)) continue;
@@ -216,7 +217,7 @@ index 4c48c3b..a0713c1 100644
              NSUInteger nl = g_rp_layered ? 1 : att_layers(a, ds ? &R.rt.dview : &R.rt.cview[i], ds ? R.rt.has_dview : R.rt.has_cview[i]);
              if (nl < 2 && mip_extent(a.texture.width, a.level) <= pw && mip_extent(a.texture.height, a.level) <= ph) continue;
              MTL4RenderPassDescriptor *cp = [MTL4RenderPassDescriptor new];
-@@ -10627,6 +10646,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -11097,6 +11116,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
          }
      }
      if (g_msf_mode) msf_attach(pd);   // 0542 DM_NVN_MS_FUSE: the resolve this pass ends with rides on its store (before the audit and the store bookkeeping below, which see it)
@@ -224,7 +225,7 @@ index 4c48c3b..a0713c1 100644
      // Bandwidth ledger: attachments with Load count as load, all attachments count as store (currently always Store)
      mla_pass(pd);   // DM_MEMORYLESS_AUDIT: does this pass resolve its own multisample attachments?
      int nload = 0, natt = 0;
-@@ -10744,7 +10764,7 @@ static void rt_dims(NSUInteger *tw, NSUInteger *th) {
+@@ -11214,7 +11234,7 @@ static void rt_dims(NSUInteger *tw, NSUInteger *th) {
      for (int i = 0; i < R.rt.n && i < 8 && !t0; i++) if (R.rt.color[i]) {
          t0 = tex_mtl_replay(R.rt.color[i]); level = R.rt.has_cview[i] && R.rt.cview[i].set_levels ? R.rt.cview[i].base_level : 0;
      }
@@ -233,7 +234,7 @@ index 4c48c3b..a0713c1 100644
      *tw = t0 ? mip_extent(t0.width, level) : 16384; *th = t0 ? mip_extent(t0.height, level) : 16384;   // no targets: an attachment-less pass can be up to 16384 (bare_dims)
  }
  // There are pending clears but no draw in the pass: open a pass once to land the clears
-@@ -12768,6 +12788,7 @@ void mtl_reg_tex_gone(int tid) {
+@@ -13345,6 +13365,7 @@ void mtl_reg_tex_gone(int tid) {
  }
  void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
      int id_ = tid; if (id_ < 0) return;
@@ -241,7 +242,7 @@ index 4c48c3b..a0713c1 100644
      os_unfair_lock_lock(&g_rmu);
      if (!t && (id_ >= g_ntreg || !g_treg[id_].ok)) { os_unfair_lock_unlock(&g_rmu); return; }
      if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc_or_die(g_treg, n * sizeof *g_treg, "the texture registrations"); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
-@@ -13290,7 +13311,7 @@ static void img_fit_upgrade(void) {
+@@ -13881,7 +13902,7 @@ static void img_fit_upgrade(void) {
      r->im = (void *)CFBridgingRetain(v); r->im_of = (__bridge void *)t; r->im_rid = v.gpuResourceID._impl;
      *rid = r->im_rid; return v;
  }
@@ -250,7 +251,7 @@ index 4c48c3b..a0713c1 100644
      uint64_t ep = treg_ep();   // first, as in tex_fast
      if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].view && g_treg[tid].view_ser == ep && (!g_treg[tid].view_pkg || g_treg[tid].view_dirty == nvn_dirty_now())) {
          if (!g_pool_walk) g_treg[tid].used = g_tu_now;   // a binding: a use (tu_pass)
-@@ -13309,6 +13330,14 @@ static inline __attribute__((always_inline)) uint64_t tex_fast_rid_meta(int tid,
+@@ -13900,6 +13921,14 @@ static inline __attribute__((always_inline)) uint64_t tex_fast_rid_meta(int tid,
          return t.gpuResourceID._impl; }
      return 0;
  }
@@ -265,7 +266,7 @@ index 4c48c3b..a0713c1 100644
  static inline __attribute__((always_inline)) uint64_t tex_fast_rid(int tid, void **out) {
      return tex_fast_rid_meta(tid, out, NULL, NULL);
  }
-@@ -13334,6 +13363,7 @@ static inline __attribute__((always_inline)) int treg_fam_pool_ok(int tid, __uns
+@@ -13925,6 +13954,7 @@ static inline __attribute__((always_inline)) int treg_fam_pool_ok(int tid, __uns
      fam_track_pool_serial(fo, serial, fwh);
      return atomic_load_explicit(&fo->valid_wh, memory_order_acquire) == fwh;
  }
@@ -273,7 +274,7 @@ index 4c48c3b..a0713c1 100644
  static MTLSamplerAddressMode wrapm(int w) {
      switch (w) { case 0: case 7: return MTLSamplerAddressModeClampToEdge; case 1: return MTLSamplerAddressModeRepeat;
          case 3: case 2: return MTLSamplerAddressModeMirrorClampToEdge; case 5: case 4: return MTLSamplerAddressModeClampToBorderColor;
-@@ -22513,6 +22543,7 @@ static void sd_finish(void) {
+@@ -23635,6 +23665,7 @@ static void sd_finish(void) {
          // 0542 DM_NVN_MS_FUSE: a slot whose descriptor carries a resolve target (msf_attach) must resolve: Metal refuses any other final store for it (tools/metal-oracle F_cancel).
          // The samples are stored or not exactly as decided above: Store becomes StoreAndMultisampleResolve, DontCare becomes MultisampleResolve
          if (g_msf_n && !t->depth && msf_store(t->idx)) sa = dead ? MTLStoreActionMultisampleResolve : MTLStoreActionStoreAndMultisampleResolve;
@@ -281,7 +282,7 @@ index 4c48c3b..a0713c1 100644
          if (t->depth == 1) [g_enc setDepthStoreAction:sa]; else if (t->depth == 2) [g_enc setStencilStoreAction:sa]; else [g_enc setColorStoreAction:sa atIndex:(NSUInteger)t->idx];
          if (!dead && t->fam_tex) {
              fam_mark_valid((__bridge id<MTLTexture>)t->fam_tex);
-@@ -22524,6 +22555,7 @@ static void sd_finish(void) {
+@@ -23646,6 +23677,7 @@ static void sd_finish(void) {
          if (udc_on()) PD("U %llu %s ser=%llu lv%u sl%u runtime=%s reason=%s state=%d load=%d", g_stat_pass, t->depth == 1 ? "d" : t->depth == 2 ? "s" : "c", (unsigned long long)t->ser, t->lv, t->sl, t->wrote ? "written" : "unwritten", t->wwhy == 1 ? "image_write" : t->wwhy == 2 ? "color_write_mask" : t->wwhy == 4 ? "depth_write" : t->wwhy == 5 ? "stencil_write" : "none", t->state, t->load);
      }
      g_nsd = 0; g_sd_pend = 0; g_sd_dup_mask = 0;
@@ -289,7 +290,7 @@ index 4c48c3b..a0713c1 100644
  }
  // Continue scanning in real replay order: current list -> callers at each level (return stack from the top down) -> remaining handles of this submit; the render pass necessarily ends when the submit ends (rp_flush before commit)
  // Coverage proof (holds only if all are satisfied; anything unrecognized is treated as not holding):
-@@ -26347,6 +26379,7 @@ static int msf_plan(MTL4RenderPassDescriptor *pd, const p_copy_t2t *c, int *slot
+@@ -27672,6 +27704,7 @@ static int msf_plan(MTL4RenderPassDescriptor *pd, const p_copy_t2t *c, int *slot
      if (slot < 0) MSF_NO(MSF_W_SRC);   // another pass drew the samples, or two slots hold them
      MTLRenderPassColorAttachmentDescriptor *a = pd.colorAttachments[slot];
      id<MTLTexture> s = msf_have(st), d = msf_have(dt);
@@ -297,7 +298,7 @@ index 4c48c3b..a0713c1 100644
      if (!s || a.texture != s || bcrt_is(a.texture)) MSF_NO(MSF_W_FMT);   // attached through a view, a shadow, or not the texture the copy path would resolve
      if (!d) MSF_NO(MSF_W_DST);
      if (s.sampleCount <= 1 || (s.textureType != MTLTextureType2DMultisample && s.textureType != MTLTextureType2DMultisampleArray) || s.pixelFormat != d.pixelFormat
-@@ -26411,6 +26444,382 @@ static int msf_fused(int slot) {   // the pass opening (0543's mlz_pass, before
+@@ -27736,6 +27769,382 @@ static int msf_fused(int slot) {   // the pass opening (0543's mlz_pass, before
      PD("F %llu resolve %llu -> %llu: resolved at the store of this pass, no resolve pass", (unsigned long long)g_stat_pass, (unsigned long long)c->src->serial, (unsigned long long)c->dst->serial);
      return d;
  }
@@ -680,7 +681,7 @@ index 4c48c3b..a0713c1 100644
  // Whether a dispatch comes before the first op that would stop cs_hoist_try's scan, looking at op codes only. Most passes have none: the scan then saved and restored the
  // whole replay state (S, R) and marked every argument table dirty at each pass's first draw for nothing (BotW: 2.5% of the submit thread in those copies alone).
  // Ops it cannot rule out (draws whose reads may stop the full scan) count as passable, so a 1 here only means the full scan may move something
-@@ -27614,6 +28023,7 @@ static size_t copy_buf_align(id<MTLTexture> t, int bpb) {
+@@ -28998,6 +29407,7 @@ static size_t copy_buf_align(id<MTLTexture> t, int bpb) {
  static int rb_copy_shift(const tex_t *t, id<MTLTexture> mt) { return mt.buffer ? 0 : rb_packed_shift(t->d.format); }
  static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
      rp_flush();   // Materialize pending clears before reading, matching copy_t2t.
@@ -688,7 +689,7 @@ index 4c48c3b..a0713c1 100644
      g_wr_epoch++; g_mdx_epoch++;
      id<MTLTexture> t = tex_mtl_all(c->tex);
      if (!t) return;
-@@ -27700,6 +28110,7 @@ static void read_texels_storage(const tex_t *t, unsigned level, unsigned layer0,
+@@ -29085,6 +29495,7 @@ static void read_texels_storage(const tex_t *t, unsigned level, unsigned layer0,
  }
  // CPU texture read (ReadTexels): for packaged textures the pool memory is the ground truth, de-layout and read directly; the rest are read back from the MTLTexture by blit (the caller has already waited for the GPU per NVN rules)
  void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
@@ -696,15 +697,15 @@ index 4c48c3b..a0713c1 100644
      PD("U cpu_read ser=%llu lv%u sl%u xyz=%d,%d,%d size=%d,%d,%d dst=%p row=%lu img=%lu", t->serial, level, layer0, r->xoffset, r->yoffset, r->zoffset, r->width, r->height, r->depth, dst, (unsigned long)row, (unsigned long)img);
      int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
      size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (r->height + bh - 1) / bh, x0 = (size_t)(r->xoffset / bw) * bpb, y0 = r->yoffset / bh;
-@@ -27805,6 +28216,7 @@ static int b2tq_find_clean(const p_copy_b2t *c, size_t bytes, __strong id<MTLBuf
- }
+@@ -29191,6 +29602,7 @@ static int b2tq_find_clean(const p_copy_b2t *c, size_t bytes, __strong id<MTLBuf
  static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
      if (!c->tex) return;
+     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_tex(c->tex)) rt_mirror_drain();
 +    if (g_mlz_watch) mlz_tex_op(c->tex, MLZ_W_COPY_DST);   // 0543
      id<MTLTexture> t = tex_mtl_all(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t);
      if (!t) { PD("C ser=%llu (no host texture)", c->tex->serial); return; }
      tex_t pair; int paired = bcp_before(c->tex, t, &pair);   // a side of a compressed-alias pair: filled first, the copied region goes into its other side after
-@@ -28973,6 +29385,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+@@ -30360,6 +30772,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
  static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
      if (!c->src || !c->dst) return nil;
      if (g_msf_n && (c->flags & DM_COPY_RESOLVE)) { id<MTLTexture> fd = msf_take(c); if (fd) return fd; }   // 0542 DM_NVN_MS_FUSE: resolved by the store of the pass that drew it (the run's first op ends it)
@@ -712,7 +713,7 @@ index 4c48c3b..a0713c1 100644
      if (lc_sel_on()) {
          if (g_enc) rp_end();
          else {
-@@ -29544,6 +29957,7 @@ static int dlss_queue_encode(void (^encode)(id<MTL4CommandBuffer>)) {
+@@ -30987,6 +31400,7 @@ static int dlss_motion_to_input(dlss_scaler *e, p_dlss *a, __strong id<MTLTextur
  }
  static void dlss_eval(const p_dlss *c) {
      rp_flush();   // the passes before it land first: they write its inputs
@@ -720,15 +721,15 @@ index 4c48c3b..a0713c1 100644
      id<MTLTexture> col = c->tex[DLSS_COLOR] ? tex_mtl_replay(c->tex[DLSS_COLOR]) : nil, dep = c->tex[DLSS_DEPTH] ? tex_mtl_replay(c->tex[DLSS_DEPTH]) : nil, mot = c->tex[DLSS_MOTION] ? tex_mtl_replay(c->tex[DLSS_MOTION]) : nil,
                     out = c->tex[DLSS_OUTPUT] ? tex_mtl_replay(c->tex[DLSS_OUTPUT]) : nil, bias = c->tex[DLSS_BIAS] ? tex_mtl_replay(c->tex[DLSS_BIAS]) : nil;
      if (!col || !out) { static int once; if (!once++) MLOG("[RED] DLSS evaluated without %s", col ? "an output" : "an input colour"); return; }
-@@ -29714,6 +30128,7 @@ static int clear_tex_rect_zero(id<MTLTexture> t, id<MTLTexture> whole, unsigned
-     return 1;
+@@ -31162,6 +31576,7 @@ static int clear_tex_rect_zero(id<MTLTexture> t, id<MTLTexture> whole, unsigned
  }
  static void clear_tex(const p_clear_tex *c) {
+     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_tex(c->tex)) rt_mirror_drain();
 +    if (g_mlz_watch) mlz_tex_op(c->tex, MLZ_W_CLEAR_TEX);   // 0543
      id<MTLTexture> t = tex_mtl_all(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t);
      tex_t pair; int paired = t && bcp_before(c->tex, t, &pair);   // a side of a compressed-alias pair: filled first, the cleared region goes into its other side after
      PD("X ser=%llu view format %#x region %d,%d,%d %dx%dx%d mask %#x %s %g,%g,%g,%g", c->tex ? c->tex->serial : 0ull, c->has_view && c->view.set_format ? c->view.format : -1, c->r.xoffset, c->r.yoffset, c->r.zoffset, c->r.width, c->r.height, c->r.depth, c->mask,
-@@ -29972,6 +30387,7 @@ static void pass_split_try(void) {
+@@ -31427,6 +31842,7 @@ static void pass_split_try(void) {
      int n = pass_split_draws();
      if (n <= 0 || !g_enc || g_stat_draw - g_cut_draw0 < (uint64_t)n || rx_work_pending() || !sub_cut_ready()) return;
      if (g_sm_pass || g_split_skip_pass == g_setrt_n) return;
@@ -737,10 +738,10 @@ index 4c48c3b..a0713c1 100644
      if (pass_split_max() > 0 && g_split_n >= pass_split_max()) return;
      if (!pass_split_enough_left(MAX(n / 4, 16))) { g_split_skip_pass = g_setrt_n; return; }
 diff --git a/dm/gfx/nvn/nvn_owner.h b/dm/gfx/nvn/nvn_owner.h
-index f297d9a..d82b7fd 100644
+index 08ea5f9..8d5e813 100644
 --- a/dm/gfx/nvn/nvn_owner.h
 +++ b/dm/gfx/nvn/nvn_owner.h
-@@ -114,6 +114,10 @@ typedef struct { uint32_t n, serials, pinned; uint64_t bytes; } own_dead_stats;
+@@ -117,6 +117,10 @@ typedef struct { uint32_t n, serials, pinned; uint64_t bytes; } own_dead_stats;
  // covered entry of its pool with independent backing wrote after that last use, goes, max of them at most: from every serial entry that names it or a view of it (each a note), then from the sharing table
  // (retired). use_of is asked of every entry. *serials (malloc'ed, the caller frees it; NULL when none) lists the serials whose entries went, *nserials of them. Caller holds g_smu
  own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, own_use_fn use_of, uint32_t max, uint64_t **serials, uint32_t *nserials);
@@ -752,10 +753,10 @@ index f297d9a..d82b7fd 100644
  // A pool's Finalize: its sharing-table entries go (retired, own_hook_drop; a new epoch), so do the entries of its live texture objects, whatever they hold, and every serial entry,
  // live or ghost, that names one of those textures, one of `also` (may be NULL) or a part of one (own_hook_parts), or a view of one (each a note). → how many sharing-table entries
 diff --git a/dm/gfx/nvn/nvn_owner.m b/dm/gfx/nvn/nvn_owner.m
-index a3cf69e..ed4d7d8 100644
+index aa65089..b332d13 100644
 --- a/dm/gfx/nvn/nvn_owner.m
 +++ b/dm/gfx/nvn/nvn_owner.m
-@@ -655,6 +655,18 @@ own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, own_use_fn use
+@@ -712,6 +712,18 @@ own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, own_use_fn use
      free(vk); CFRelease(dead);
      return st;
  }
@@ -775,10 +776,10 @@ index a3cf69e..ed4d7d8 100644
  // Immutable host program descriptors: NVN reads an NVNprogram at BindProgram, so the game may finalize, reuse or unmap its guest storage before submitting the command buffer
  // (Xenoblade Chronicles 2 Switch 2 Edition, Torna). Keeping one never-freed host prog_t per initialization serial lets OP_BIND_PROGRAM carry immutable program identity in its
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 5c22e08..9b46d04 100644
+index a890e5b..1b7df30 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -851,6 +851,15 @@ check_t_ms_fuse: t_ms_fuse
+@@ -956,6 +956,13 @@ check_t_ms_fuse: t_ms_fuse
  	@for compiler in 0 1; do for enc in 0 1; do for barrier in full game; do \
  	    DM_PSO_MTL4=$$compiler DM_NVN_ENC_THREAD=$$enc DM_NVN_BARRIER=$$barrier MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1 ./t_ms_fuse || exit $$?; \
  	done; done; done
@@ -787,13 +788,11 @@ index 5c22e08..9b46d04 100644
 +	clang $(CFLAGS) -fobjc-arc -o $@ t_memless.m $(MTL_T_SRC) $(FW)
 +.PHONY: check_t_memless
 +check_t_memless: t_memless
-+	@for compiler in 0 1; do for enc in 0 1; do \
 +	    DM_PSO_MTL4=$$compiler DM_NVN_ENC_THREAD=$$enc MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1 ./t_memless || exit $$?; \
-+	done; done
 +	DM_PSO_MTL4=1 DM_NVN_ENC_THREAD=0 ./t_memless   # and once without the validation layer, which keeps what it tracked: case 1b's allocated size
- t_copy_alias: t_copy_alias.m $(MTL_T_DEP)
- 	clang $(CFLAGS) -fobjc-arc -o $@ t_copy_alias.m ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX)) $(FW)
  .PHONY: check_t_copy_alias
+ check_t_copy_alias: t_copy_alias
+ 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_copy_alias
 diff --git a/dm/gfx/tests/t_memless.m b/dm/gfx/tests/t_memless.m
 new file mode 100644
 index 0000000..87f4fd7
@@ -1109,10 +1108,10 @@ index 0000000..87f4fd7
 +    return failed != 0;
 +} }
 diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
-index 420ed27..f99ffc1 100644
+index 46d9549..ea802ff 100644
 --- a/docs/env_switches.tsv
 +++ b/docs/env_switches.tsv
-@@ -268,6 +268,7 @@ DM_NVN_MAGSCAN	diagnostic	`=<fs key>[:every[:phase]]`: device self-check that re
+@@ -270,6 +270,7 @@ DM_NVN_MAGSCAN	diagnostic	`=<fs key>[:every[:phase]]`: device self-check that re
  DM_NVN_MDX_PRESCAN	switch	`0` copies an indirect-count multi-draw's records at its own first draw, which splits a render pass an earlier draw opened; by default the draw that opens a pass copies those of the multi-draws after it first (ab with DM_AB)
  DM_NVN_MEM_PRESSURE	switch	Level at which OS memory pressure events (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`) trigger a trim (`mem_trim`: waiting recycled render-target heaps, packaged-texture spares, idle uploaded textures, idle upload staging blocks): `0` logs only, `1` trims at warn and critical (default on iOS), `2` trims at critical only (default on macOS)
  DM_NVN_METALWA	switch	`0` / `1`: turns KosmicKrisp's KK3 ballot rewrite (`dm_mwa3_fc`, `DMSH_MWA_FC`) off / on at runtime; off by default (`issue #3405`: enabling KK3 on macOS 26.7.3 / M2 Max corrupted Ocarina of Time), `1` opts in for testing or affected titles

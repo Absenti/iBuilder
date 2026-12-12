@@ -85,15 +85,14 @@ impl ShaderMemoryGate {
             {
                 let mut st = self.st.lock().unwrap();
                 let capped = cap.map(|c| st.active >= c).unwrap_or(false);
-                // a pause or cancel (`stop`) lets the job through at once: the build is winding down, and waiting for memory or for the other jobs would only delay it
-                let stopping = crate::stop::requested() != crate::stop::NONE;
+                // a pause or cancel (`stop`) does NOT let the job through: admitting every waiting job at once would run them all with no memory or thermal limit
+                // (Jetsam, C-2.5). The limits stay; the wait is still bounded by `MAX_WAIT_S`, and the callers check the stop request between jobs.
                 let elapsed = if self.clock.is_real() {
                     t0.elapsed().as_secs_f64()
                 } else {
                     waited_polls
                 };
                 if st.active == 0
-                    || stopping
                     || (!capped && (left == 0 || left >= Self::LOW || elapsed >= Self::MAX_WAIT_S))
                 {
                     st.active += 1;

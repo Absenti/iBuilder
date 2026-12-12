@@ -111,10 +111,11 @@ enum Storage {
         let docs = Engine.documents
         let gamesDir = docs.appendingPathComponent("games")
 
-        // 1. Games (.nsp/.xci/.nsz/.nup)
+        // 1. Games (.nsp/.xci/.nsz/.nup), in games/ and in imports/ (where the Inbox move puts them)
         var gameEntries: [GameBreakdownEntry] = []
         let gameFiles = (try? fm.contentsOfDirectory(at: gamesDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
-        for url in gameFiles {
+        let importFiles = (try? fm.contentsOfDirectory(at: Engine.importsDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+        for url in gameFiles + importFiles {
             let ext = url.pathExtension.lowercased()
             guard ["nsp", "xci", "nsz", "nup"].contains(ext) else { continue }
             let sz = entrySize(url)
@@ -266,43 +267,144 @@ enum Storage {
         return categories
     }
 
-    @discardableResult
-    static func deleteEntry(_ entry: GameBreakdownEntry) -> Int64 {
-        guard let path = entry.deletablePath else { return 0 }
-        let url = URL(fileURLWithPath: path)
-        // an exported IPA takes the RomFS.img / shader pack its export left in Exports/<game>/ with it
-        if url.pathExtension.lowercased() == "ipa",
-           url.deletingLastPathComponent().standardizedFileURL.path == IPAExport.exportsDir.standardizedFileURL.path {
-            return ExportedAppsModel.deleteIPA(at: url)
+    /// The hidden name a deleted item is renamed to in its own folder before its (long) delete: `.trash-<UUID>`.
+    nonisolated static let trashPrefix = ".trash-"
+
+    /// Renames `url` to a `.trash-<UUID>` sibling, on the main actor and at once (a rename in the same folder): from then on nothing
+    /// sees, rewrites or races the old item, as after a synchronous delete, and only the anonymous trash is left to delete off the main
+    /// thread.  nil when the rename fails (or there is nothing there): the caller deletes `url` itself, as before.
+    static func moveToTrash(_ url: URL) -> URL? {
+        let trash = url.deletingLastPathComponent().appendingPathComponent(trashPrefix + UUID().uuidString)
+        do {
+            try FileManager.default.moveItem(at: url, to: trash)
+            return trash
+        } catch {
+            return nil
         }
-        let sz = size(of: url)
-        try? FileManager.default.removeItem(at: url)
-        return sz
     }
 
-    /// Frees `extract/`: the RomFS image and the rewritten modules are rebuilt from the container.
+    /// The folders a storage delete leaves its `.trash-*` in: Documents (`extract/`, `shadercache/`, `Exports/`), `games/`, `imports/`,
+    /// `Exports/` and its game folders, `shaders/<profile>/`.
+    nonisolated static func trashParents() -> [URL] {
+        let fm = FileManager.default
+        let docs = Engine.documents
+        func subdirs(_ dir: URL) -> [URL] {
+            ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? [])
+                .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false }
+        }
+        let exports = docs.appendingPathComponent("Exports", isDirectory: true)
+        return [docs, Engine.gamesDir, Engine.importsDir, exports] + subdirs(exports)
+            + subdirs(docs.appendingPathComponent("shaders", isDirectory: true))
+    }
+
+    /// At launch: what a delete the app was killed in the middle of left as `.trash-*` goes, off the main thread.
+    static func purgeTrashAtLaunch() {
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            for dir in trashParents() {
+                for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where name.hasPrefix(trashPrefix) {
+                    try? fm.removeItem(at: dir.appendingPathComponent(name))
+                }
+            }
+        }
+    }
+
+    /// Runs a delete off the main thread (`shadercache/` holds tens of thousands of files, `extract/` tens of GB): `ShaderPrep.clearing` is up meanwhile,
+    /// so the delete buttons stay off and the shader preparation waits.
+    private static func removeOffMain<T: Sendable>(_ body: @escaping @Sendable () -> T) async -> T {
+        let prep = ShaderPrep.shared
+        prep.setClearing(true)
+        defer { prep.setClearing(false) }
+        return await Task.detached(priority: .userInitiated, operation: body).value
+    }
+
+    /// What a delete freed, and why it failed (`freed` is then 0: nothing is announced as freed when the delete did not go through).
+    struct FreeOutcome: Sendable {
+        let freed: Int64
+        let error: String?
+    }
+
+    /// `removeItem`, an item already gone counting as removed.
+    nonisolated private static func remove(_ url: URL) -> String? {
+        do {
+            try FileManager.default.removeItem(at: url)
+            return nil
+        } catch let e as CocoaError where e.code == .fileNoSuchFile {
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// Moves `url` to its trash now (`moveToTrash`), then deletes the trash off the main thread; when the rename fails, `url` itself is deleted there.
+    private static func trashAndRemove(_ url: URL, bytes: Int64) async -> FreeOutcome {
+        let target = moveToTrash(url) ?? url
+        return await removeOffMain {
+            if let error = remove(target) { return FreeOutcome(freed: 0, error: error) }
+            return FreeOutcome(freed: bytes, error: nil)
+        }
+    }
+
+    /// `entry.bytes`, the size the page shows, is what it frees (not walked again).
     @discardableResult
-    static func clearExtract() -> Int64 {
-        let url = Engine.documents.appendingPathComponent("extract")
-        let before = size(of: url)
-        try? FileManager.default.removeItem(at: url)
-        return before
+    static func deleteEntry(_ entry: GameBreakdownEntry) async -> Int64 {
+        await deleteEntryOutcome(entry).freed
+    }
+
+    static func deleteEntryOutcome(_ entry: GameBreakdownEntry) async -> FreeOutcome {
+        guard let path = entry.deletablePath else { return FreeOutcome(freed: 0, error: nil) }
+        let url = URL(fileURLWithPath: path)
+        let bytes = entry.bytes
+        // an exported IPA takes the RomFS.img / shader pack its export left in Exports/<game>/ with it
+        let exportsDir = IPAExport.exportsDir
+        if url.pathExtension.lowercased() == "ipa",
+           url.deletingLastPathComponent().standardizedFileURL.path == exportsDir.standardizedFileURL.path {
+            return await deleteIPA(at: url, exportsDir: exportsDir)
+        }
+        return await trashAndRemove(url, bytes: bytes)
+    }
+
+    /// The IPA and its companions (`ExportedAppsModel.deletePlan`, read off the main thread: it opens the other IPAs' central directories)
+    /// are moved to their trash together on the main actor, then deleted off it.
+    private static func deleteIPA(at url: URL, exportsDir: URL) async -> FreeOutcome {
+        let prep = ShaderPrep.shared
+        prep.setClearing(true)
+        defer { prep.setClearing(false) }
+        let plan = await Task.detached(priority: .userInitiated) { ExportedAppsModel.deletePlan(at: url, exportsDir: exportsDir) }.value
+        let ipa = moveToTrash(url) ?? url
+        let companions = plan.beside.map { (url: $0, target: moveToTrash($0) ?? $0) }
+        for c in companions { IPAExport.noteCompanion(c.url, written: false) }
+        let error = await Task.detached(priority: .userInitiated) { () -> String? in
+            var first = remove(ipa)
+            for c in companions {
+                if let e = remove(c.target), first == nil { first = e }
+                IPAExport.removeFolderIfDone(c.url.deletingLastPathComponent())
+            }
+            return first
+        }.value
+        return FreeOutcome(freed: error == nil ? plan.freed : 0, error: error)
+    }
+
+    /// Frees `extract/`: the RomFS image and the rewritten modules are rebuilt from the container.  `bytes`: the size the page showed.
+    @discardableResult
+    static func clearExtract(bytes: Int64) async -> Int64 { await clearExtractOutcome(bytes: bytes).freed }
+
+    static func clearExtractOutcome(bytes: Int64) async -> FreeOutcome {
+        await trashAndRemove(Engine.documents.appendingPathComponent("extract"), bytes: bytes)
     }
 
     @discardableResult
-    static func clearShaderCache() -> Int64 {
-        let url = Engine.documents.appendingPathComponent("shadercache")
-        let before = size(of: url)
-        try? FileManager.default.removeItem(at: url)
-        return before
+    static func clearShaderCache(bytes: Int64) async -> Int64 { await clearShaderCacheOutcome(bytes: bytes).freed }
+
+    static func clearShaderCacheOutcome(bytes: Int64) async -> FreeOutcome {
+        await trashAndRemove(Engine.documents.appendingPathComponent("shadercache"), bytes: bytes)
     }
 
     @discardableResult
-    static func clearExports() -> Int64 {
-        let url = Engine.documents.appendingPathComponent("Exports")
-        let before = size(of: url)
-        try? FileManager.default.removeItem(at: url)
-        return before
+    static func clearExports(bytes: Int64) async -> Int64 { await clearExportsOutcome(bytes: bytes).freed }
+
+    static func clearExportsOutcome(bytes: Int64) async -> FreeOutcome {
+        await trashAndRemove(Engine.documents.appendingPathComponent("Exports"), bytes: bytes)
     }
 
     static func openExports() {
@@ -334,6 +436,7 @@ enum Saves {
         let name: String
         let bytes: Int64
         let date: Date?
+        let hasSave: Bool
     }
 
     /// Why a snapshot exists.  `avantRestauration` is written by `restore` before it swaps.
@@ -389,8 +492,8 @@ enum Saves {
     }
 
     static var exportsDir: URL { Engine.documents.appendingPathComponent("Exports", isDirectory: true) }
-    static var snapshotsDir: URL { Engine.documents.appendingPathComponent("Saves", isDirectory: true) }
-    static func snapshotsDir(for titleID: String) -> URL {
+    nonisolated static var snapshotsDir: URL { Engine.documents.appendingPathComponent("Saves", isDirectory: true) }
+    nonisolated static func snapshotsDir(for titleID: String) -> URL {
         snapshotsDir.appendingPathComponent(titleID, isDirectory: true)
     }
 
@@ -399,20 +502,30 @@ enum Saves {
             .appendingPathComponent("save", isDirectory: true)
     }
 
-    static func all() -> [Entry] {
+    static func all(includeWithoutSave: Bool = false) -> [Entry] {
         let fm = FileManager.default
-        let dirs = (try? fm.contentsOfDirectory(at: Engine.gamesDir, includingPropertiesForKeys: nil,
+        let dirs = (try? fm.contentsOfDirectory(at: Engine.gamesDir, includingPropertiesForKeys: [.isDirectoryKey],
                                                options: [.skipsHiddenFiles])) ?? []
         return dirs.compactMap { dir in
+            let isDir = (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            guard isDir else { return nil }
             let save = dir.appendingPathComponent("save")
-            guard fm.fileExists(atPath: save.path) else { return nil }
+            let hasSave = fm.fileExists(atPath: save.path)
             let nameURL = dir.appendingPathComponent("name.txt")
+            if !hasSave {
+                guard includeWithoutSave else { return nil }
+                let tid = dir.lastPathComponent
+                let entries = (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
+                guard !BuiltStateLogic.isPreparationLeftover(entries) else { return nil }
+                let isGameFolder = fm.fileExists(atPath: nameURL.path) || (tid.count == 16 && tid.allSatisfy(\.isHexDigit))
+                guard isGameFolder else { return nil }
+            }
             let name = (try? String(contentsOf: nameURL, encoding: .utf8))?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let date = (try? save.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            let date = hasSave ? (try? save.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate : nil
             return Entry(id: dir.lastPathComponent,
                          name: (name?.isEmpty == false ? name! : dir.lastPathComponent.uppercased()),
-                         bytes: Storage.size(of: save), date: date)
+                         bytes: hasSave ? Storage.size(of: save) : 0, date: date, hasSave: hasSave)
         }
         .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
@@ -444,36 +557,58 @@ enum Saves {
         snapshot(titleID: entry.id, origin: origin, label: label)
     }
 
-    static func store(for titleID: String) -> SaveVault.Store { SaveVault.Store(root: snapshotsDir(for: titleID)) }
+    nonisolated static func store(for titleID: String) -> SaveVault.Store { SaveVault.Store(root: snapshotsDir(for: titleID)) }
+
+    /// What a snapshot attempt gave: a copy, no save to copy (or nothing new for `auto`), or a failure with its reason (disk full, ...),
+    /// so a failed copy is not said as "no save yet".
+    enum SnapshotOutcome {
+        case made(Snapshot)
+        case noSave
+        case unchanged
+        case failed(String)
+
+        var snapshot: Snapshot? { if case .made(let s) = self { return s } else { return nil } }
+    }
 
     /// `auto`: nothing is made when the save holds what the newest snapshot already holds (whatever that snapshot's origin), and the
     /// retention runs after.  Manual, before-restore and before-import snapshots are always made (a manifest only, when nothing changed).
     @discardableResult
     static func snapshot(titleID: String, origin: Origin = .manuelle, label: String? = nil) -> Snapshot? {
+        snapshotOutcome(titleID: titleID, origin: origin, label: label).snapshot
+    }
+
+    /// `snapshot(titleID:)` with the reason when nothing was made.
+    @discardableResult
+    static func snapshotOutcome(titleID: String, origin: Origin = .manuelle, label: String? = nil) -> SnapshotOutcome {
         let source = liveSave(titleID)
-        guard FileManager.default.fileExists(atPath: source.path) else { return nil }
+        guard FileManager.default.fileExists(atPath: source.path) else { return .noSave }
         let store = store(for: titleID)
         do {
             switch try SaveVault.takeSnapshot(live: source, store: store, titleID: titleID, origin: origin.rawValue, label: label,
                                               skipIfUnchanged: origin == .auto, app: appVersion) {
             case .unchanged:
                 RunJournal.app("sauvegarde inchangée : pas de nouvelle copie (\(titleID))")
-                return nil
+                return .unchanged
             case .created(let folder, _):
                 if origin == .auto {
                     let removed = SaveVault.applyRetention(store)
                     RunJournal.app("copie auto de la sauvegarde (\(titleID)) ; \(removed) ancienne(s) copie(s) auto retirée(s) par la règle de conservation")
                 }
-                return SaveVault.readStored(store.root.appendingPathComponent(folder, isDirectory: true)).map { make($0, titleID: titleID) }
+                guard let made = SaveVault.readStored(store.root.appendingPathComponent(folder, isDirectory: true)).map({ make($0, titleID: titleID) }) else {
+                    RunJournal.app("copie de la sauvegarde illisible après écriture (\(titleID)) : \(folder)")
+                    return .failed(String(localized: "la copie a été écrite mais ne se relit pas"))
+                }
+                return .made(made)
             }
         } catch {
             RunJournal.app("copie de la sauvegarde impossible (\(titleID)) : \(error)")
-            return nil
+            return .failed(error.localizedDescription)
         }
     }
 
     /// Newest first.  A legacy snapshot directory without a readable manifest still lists: its date comes from the filesystem.
-    static func snapshots(for titleID: String) -> [Snapshot] {
+    /// Reads the manifests only: callable off the main thread (`AutoSaveSync`).
+    nonisolated static func snapshots(for titleID: String) -> [Snapshot] {
         SaveVault.list(store(for: titleID)).map { make($0, titleID: titleID) }
     }
 
@@ -481,9 +616,9 @@ enum Saves {
         Array(snapshots(for: titleID).prefix(limit))
     }
 
-    private static func make(_ s: SaveVault.Stored, titleID: String) -> Snapshot {
+    nonisolated private static func make(_ s: SaveVault.Stored, titleID: String) -> Snapshot {
         let m = s.manifest
-        let bytes = m?.bytes ?? (s.legacyPayload ? Storage.size(of: s.payload) : 0)
+        let bytes = m?.bytes ?? (s.legacyPayload ? Storage.sizeOffMain(s.payload) : 0)
         let files = m?.entries?.count ?? m?.files ?? 0
         return Snapshot(titleID: titleID, folder: s.folder, url: s.dir, date: s.date, bytes: bytes, fileCount: files,
                         origin: Origin(rawValue: s.origin ?? "") ?? (s.manifestUnreadable ? .manuelle : .auto),

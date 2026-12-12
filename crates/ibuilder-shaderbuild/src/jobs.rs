@@ -296,38 +296,16 @@ pub fn tf_layout(
         let outputs: Vec<Value> = locs
             .iter()
             .zip(&sizes)
-            .map(|(o, n)| json!([*o as i64 - 0x20, *n as i64]))
+            .map(|(o, n)| json!([*o as i64 - 0x20, 0, *n as i64]))
             .collect();
         out.push(json!({"stride": strides[b], "outputs": outputs}));
     }
     Ok(Some(Value::Array(out)))
 }
 
-/// `dmsh_tess.control_mode`: a domain shader's tessellation mode from its control section (None: not a domain control section)
-fn tess_control_mode(ctl: &[u8]) -> Option<Value> {
-    if ctl.len() < 0x748 {
-        return None;
-    }
-    let u = |o: usize| u32::from_le_bytes(ctl[o..o + 4].try_into().unwrap());
-    let (mode, spacing, order) = (u(0x738), u(0x73c), u(0x744));
-    let m = match mode {
-        0x0004 => "triangles",
-        0x0007 => "quads",
-        0x8E7A => "isolines",
-        _ => return None,
-    };
-    let s = match spacing {
-        0x0202 => "equal",
-        0x8E7B => "fractional_odd",
-        0x8E7C => "fractional_even",
-        _ => return None,
-    };
-    let w = match order {
-        0x0900 => "cw",
-        0x0901 => "ccw",
-        _ => return None,
-    };
-    Some(json!({"mode": m, "spacing": s, "winding": w}))
+/// `dmsh_tess.control_mode`: a hull or domain shader's tessellation mode from its control section
+fn tess_control_mode(ctl: &[u8], stage: &str) -> Option<Value> {
+    ibuilder_shader::finish::tess::control_mode(ctl, stage).map(|m| m.to_json())
 }
 
 /// `dmsh_build.job_for(key, name, rec, w)` without the file write: `name` is the package file name (`ps_main.bin`: its first two letters are the stage), `rec` the whole record,
@@ -368,6 +346,13 @@ pub fn job_for(
         let inst = rd32(ctl, 0x38, "nvn2 inst_len")? as usize;
         code.truncate(inst);
         extra.push(("arch".into(), json!("sm86")));
+        if stage == "vs" || stage == "gs" {
+            match ibuilder_shader::tf::nvn2_transform_feedback(ctl) {
+                Ok(Some(tf)) => extra.push(("tf".into(), tf)),
+                Ok(None) => {}
+                Err(e) => notes.push(format!("[RED] {key}: {e}: no capture entry point")),
+            }
+        }
         // Compute lays out c[0] per shader. nxnative 2b67b381: the control section counts the words of all eight push blocks (+0xa9..+0xb0), then the entries in the uniform,
         // storage and texture tables (+0xb1..+0xb6); AMapC0 maps them to c[24] and the fixed driver tables:
         // `[*rec[ci+0xb1:ci+0xb4], u16 at +0xba, push[0], *rec[ci+0xb4:ci+0xb6], *push[1:]]`, push = 4 * the words of each block (was blocks 0 and 1 only). The graphics stages'
@@ -456,8 +441,8 @@ pub fn job_for(
     if stage == "ps" && early_fragment_tests(ctl, &code) {
         extra.push(("early_fragment_tests".into(), json!(true)));
     }
-    if stage == "ds"
-        && let Some(tm) = tess_control_mode(ctl)
+    if (stage == "hs" || stage == "ds")
+        && let Some(tm) = tess_control_mode(ctl, &stage)
     {
         extra.push(("tess_mode".into(), tm));
     }
@@ -530,7 +515,7 @@ mod tests {
         ctl[0x4dc] = 4;
         assert_eq!(
             tf_layout("k", &ctl, &mut notes).unwrap(),
-            Some(json!([{"stride": 16, "outputs": [[1, 4]]}, [], [], []]))
+            Some(json!([{"stride": 16, "outputs": [[1, 0, 4]]}, [], [], []]))
         );
         ctl[0x4dc] = 3; // stride no longer 4 * sum(sizes)
         assert_eq!(tf_layout("k", &ctl, &mut notes).unwrap(), None);
@@ -540,7 +525,7 @@ mod tests {
         d[0x73c..0x740].copy_from_slice(&0x0202u32.to_le_bytes());
         d[0x744..0x748].copy_from_slice(&0x0900u32.to_le_bytes());
         assert_eq!(
-            tess_control_mode(&d),
+            tess_control_mode(&d, "ds"),
             Some(json!({"mode": "triangles", "spacing": "equal", "winding": "cw"}))
         );
     }

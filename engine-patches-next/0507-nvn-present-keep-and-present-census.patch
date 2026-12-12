@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
 #
@@ -36,10 +37,10 @@
 # Rebased 2026-11-22 onto the new 0506 (upstream c96c45e9 + 79555b67 + the pool-end fallback): context only, same behaviour.
 
 diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
-index 6d89a34..00d2da5 100644
+index 777beef..771b798 100644
 --- a/dm/gfx/nvn/hle_nvn.c
 +++ b/dm/gfx/nvn/hle_nvn.c
-@@ -3895,7 +3895,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+@@ -3900,7 +3900,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
              trow(f, "@call_ms", (t0 - g_t0_ns) / 1e6);
          }
          trow(f, "@passes", (double)(ps - prev_pass)); trow(f, "@draws", (double)(dr - prev_draw));
@@ -50,10 +51,10 @@ index 6d89a34..00d2da5 100644
          trow(f, "@rt_load_mb", (l - pl) / 1048576.0); trow(f, "@rt_store_mb", (st - pst) / 1048576.0); trow(f, "@pass_full_rw", (double)(fu - pf));
          uint64_t udc = mtl_udc_saved_bytes(); trow(f, "@unwritten_dc_mb", (udc - pudc) / 1048576.0);
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index a322c74..cabfa6d 100644
+index c1b0ed1..bf2509d 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -9711,6 +9711,49 @@ void mtl_ab_gpu(uint64_t f, double gpu_ms, double frame_ms) {
+@@ -10005,6 +10005,49 @@ void mtl_ab_gpu(uint64_t f, double gpu_ms, double frame_ms) {
  }
  
  static uint64_t g_sd_dead_bytes, g_sd_n_dead, g_sd_n_all;
@@ -103,7 +104,7 @@ index a322c74..cabfa6d 100644
  static void sd_finish(void);
  static int pf_is_float(MTLPixelFormat f) {   // Float color formats that can store NaN (sentinel choice for the load-elision probe; RGB9E5 cannot store NaN and does not count)
      switch (f) { case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float: case MTLPixelFormatR32Float:
-@@ -22239,6 +22282,9 @@ static void sd_finish(void) {
+@@ -23361,6 +23404,9 @@ static void sd_finish(void) {
      if (ds_tex) for (int i = 0; i < g_nsd; i++) { sd_att *t = &g_sd[i]; if (t->depth && t->fam_tex == ds_tex && !(udc_on() && t->load && !t->wrote)) ds_store = 1; }
      for (int i = 0; i < g_nsd; i++) {
          sd_att *t = &g_sd[i]; int udc_dead = udc_on() && t->load && !t->wrote;
@@ -113,7 +114,7 @@ index a322c74..cabfa6d 100644
          // A loaded color tile with no raster output or clear holds only the old memory contents. Storing it can overwrite image writes to the same texture
          // (Dark Souls' image-only AO pass). This is required for correctness even when store optimizations are disabled; mixed tile/image writers retain their store.
          int img_dead = t->depth == 0 && t->load && t->img && !t->rast;
-@@ -30104,15 +30150,15 @@ void mtl_exec(const uint8_t *p) {
+@@ -31598,15 +31644,15 @@ void mtl_exec(const uint8_t *p) {
                  state_op(h.op, a); tf_state_gpu(b); break; }
              case OP_PRIM_RESTART: state_op(h.op, a); break;
              case OP_RAST_DISCARD: PD("Y rasterizer discard %d", ((const p_rast_discard *)a)->on); state_op(h.op, a); break;
@@ -132,7 +133,7 @@ index a322c74..cabfa6d 100644
                  break; }
              case OP_DLSS: g_fb_tiled_bar = 0; dlss_eval(a); break;
              case OP_AS_BUILD: as_exec_build(a); break;
-@@ -32804,6 +32850,9 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
+@@ -34322,6 +34368,9 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
          src = tex_made(t);
      }
      if (!src) { pres_seen_frame(atomic_load(&g_cur_frame)); return 0; }
@@ -143,11 +144,11 @@ index a322c74..cabfa6d 100644
      link_sync();
      {   // Test switch DM_TEST_LINK_STALL=start seconds,duration seconds: counting from the first present, pause the display link at that point (imitating the display link not calling back while in the foreground) and release it when the duration is up. For verifying the fallback; not set in the product
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 75f7105..10457e6 100644
+index abbd88c..8c53e84 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -352,6 +352,11 @@ t_gpu_only_addr: t_gpu_only_addr.m $(MTL_T_DEP)
- 	clang $(CFLAGS) -fobjc-arc -o $@ t_gpu_only_addr.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
+@@ -449,6 +449,11 @@ t_pool_retire: $(OBJ_DIR)/t/t_pool_retire.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
  t_vbuf_clamp: t_vbuf_clamp.m $(MTL_T_DEP)
  	clang $(CFLAGS) -fobjc-arc -o $@ t_vbuf_clamp.m $(MTL_T_SRC) $(FW)
 +t_present_keep: t_present_keep.m $(MTL_T_DEP)

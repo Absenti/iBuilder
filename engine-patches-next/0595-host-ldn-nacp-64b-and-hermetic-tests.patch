@@ -1,58 +1,90 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): hle_ldn.c / t_ldn.c: on upstream's check_nacp_lcid
 # engine-patches-next only: host/ldn: read full 64-byte LocalCommunicationId[8] table from control.nacp (matching lan_discovery.m) and make t_ldn hermetic against $HOME/dm-work/control.nacp.
 #
 # WHAT IT CHANGES: dm/host/hle_ldn.c (read 8 * uint64_t = 64 bytes), dm/host/tests/t_ldn.c (DM_CONTROL_NACP hermetic in main/check_nacp_lcid + 8-byte truncated file check). Chain identity unchanged.
 #
 diff --git a/dm/host/hle_ldn.c b/dm/host/hle_ldn.c
-index 914f800..8896d50 100644
+index f13c261..727b46e 100644
 --- a/dm/host/hle_ldn.c
 +++ b/dm/host/hle_ldn.c
-@@ -243,14 +243,15 @@ static int ldn_peer_allowed(const ldn_ctx *ctx, uint32_t ip_n) {
+@@ -241,17 +241,27 @@ static int ldn_peer_allowed(const ldn_ctx *ctx, uint32_t ip_n) {
+ 
+ // ApplicationControlProperty::LocalCommunicationId[0] (control.nacp +0x30B0, little-endian u64):
  // Horizon resolves nn::ldn AutoLocalCommunicationId (-1) to this entry so cross-version titles
- // advertise and filter on their shared ID; falls back to the runtime profile's program_id (0579),
- // then DM_GAME_PROGRAM_ID when absent, zero, or -1.
+-// advertise and filter on their shared ID; falls back to DM_GAME_PROGRAM_ID when absent or zero.
 -enum { NACP_LOCAL_COMM_ID = 0x30b0 };
++// advertise and filter on their shared ID; falls back to the runtime profile's program_id (0579),
++// then DM_GAME_PROGRAM_ID, then the profile's title ID (as LAN), when absent, zero, or -1.
 +enum { NACP_LOCAL_COMM_ID = 0x30b0, NACP_LOCAL_COMM_COUNT = 8 };
  
  static uint64_t ldn_resolve_lcid(const ldn_ctx *ctx, uint64_t lcid) {
      if (lcid != UINT64_MAX) return lcid;
      if (ctx->test_default_lcid) return ctx->test_default_lcid;
 -    uint64_t nacp_lcid = 0;
--    if (dm_control_read(NACP_LOCAL_COMM_ID, &nacp_lcid, sizeof nacp_lcid, NULL, 0) == 0 && nacp_lcid && nacp_lcid != UINT64_MAX)
+-    if (dm_control_read(NACP_LOCAL_COMM_ID, &nacp_lcid, sizeof nacp_lcid, NULL, 0) == 0 && nacp_lcid && nacp_lcid != UINT64_MAX)   // engine-patches-next/0587: -1 is no ID
 -        return nacp_lcid;
+-    uint64_t pid = dm_profile()->program_id;   // engine-patches/0579: a generic host (DM_GAME_PROGRAM_ID 0) takes the runtime profile's program ID
+-    return pid ? pid : DM_GAME_PROGRAM_ID;
 +    uint64_t nacp_lcids[NACP_LOCAL_COMM_COUNT] = { 0 };
 +    if (dm_control_read(NACP_LOCAL_COMM_ID, nacp_lcids, sizeof nacp_lcids, NULL, 0) == 0 &&
 +        nacp_lcids[0] && nacp_lcids[0] != UINT64_MAX)
 +        return nacp_lcids[0];
-     uint64_t pid = dm_profile()->program_id;
-     return pid ? pid : DM_GAME_PROGRAM_ID;
++    uint64_t pid = dm_profile()->program_id;
++    if (!pid) pid = DM_GAME_PROGRAM_ID;
++    if (!pid) {   // a generic host: the runtime profile's title ID (else DM_GAME_ID), as lan_discovery.m's ensure_instance (0576), so LDN and LAN agree
++        const char *t = dm_profile()->id;
++#ifdef DM_GAME_ID
++        if (!t[0] || strspn(t, "0") == strlen(t)) t = DM_GAME_ID;
++#endif
++        pid = strtoull(t, NULL, 16);
++    }
++    return pid;
  }
+ 
+ static const char *ldn_ip_str(uint32_t ip_n, char buf[INET_ADDRSTRLEN]) {
 diff --git a/dm/host/tests/t_ldn.c b/dm/host/tests/t_ldn.c
-index ef72a93..992da5d 100644
+index f6e4c04..216aac8 100644
 --- a/dm/host/tests/t_ldn.c
 +++ b/dm/host/tests/t_ldn.c
-@@ -459,16 +459,16 @@ static void check_nacp_lcid(void) {
-     if (f) { fwrite(nacp, 1, sizeof nacp, f); fclose(f); }
-     CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == fallback, "UINT64_MAX LocalCommunicationId[0] falls back to program_id");
+@@ -394,6 +394,7 @@ static void check_nacp_lcid(void) {
+     char nacp_path[128];
+     snprintf(nacp_path, sizeof nacp_path, "/tmp/t_ldn_nacp_%d.nacp", (int)getpid());
+     const uint64_t shared_lcid = (DM_GAME_PROGRAM_ID ^ 0x0000123400002000ull) | 0x0100000000000000ull;
++    const uint64_t fallback = dm_profile()->program_id ? dm_profile()->program_id : DM_GAME_PROGRAM_ID;   // engine-patches-next/0595
  
--    // 4. Truncated control.nacp falls back to program_id
-+    // 4. Truncated control.nacp (less than the full 8-entry / 64-byte LocalCommunicationId table) falls back to program_id
-+    memcpy(nacp + NACP_LOCAL_COMM_ID, &shared_lcid, sizeof shared_lcid);
+     // 1. Valid control.nacp with non-zero LocalCommunicationId[0] at +0x30B0 overrides DM_GAME_PROGRAM_ID
+     uint8_t nacp[0x4000];
+@@ -444,16 +445,23 @@ static void check_nacp_lcid(void) {
+     if (f) { fwrite(nacp, 1, sizeof nacp, f); fclose(f); }
+     CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == (dm_profile()->program_id ? dm_profile()->program_id : DM_GAME_PROGRAM_ID), "zero LocalCommunicationId[0] falls back to DM_GAME_PROGRAM_ID");
+ 
+-    // 3. Truncated control.nacp falls back to DM_GAME_PROGRAM_ID
++    // 3. Sentinel UINT64_MAX LocalCommunicationId[0] falls back to program_id
++    uint64_t auto_sentinel = UINT64_MAX;
++    memcpy(nacp + NACP_LOCAL_COMM_ID, &auto_sentinel, sizeof auto_sentinel);
      f = fopen(nacp_path, "wb");
 -    if (f) { fwrite(nacp, 1, NACP_LOCAL_COMM_ID + 4, f); fclose(f); }
--    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == fallback, "short control.nacp falls back to program_id");
+-    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == (dm_profile()->program_id ? dm_profile()->program_id : DM_GAME_PROGRAM_ID), "short control.nacp falls back to DM_GAME_PROGRAM_ID");
++    if (f) { fwrite(nacp, 1, sizeof nacp, f); fclose(f); }
++    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == fallback, "UINT64_MAX LocalCommunicationId[0] falls back to program_id");
+ 
+-    // 4. Missing control.nacp falls back to DM_GAME_PROGRAM_ID
++    // 4. Truncated control.nacp (less than the full 8-entry / 64-byte LocalCommunicationId table) falls back to program_id
++    memcpy(nacp + NACP_LOCAL_COMM_ID, &shared_lcid, sizeof shared_lcid);
++    f = fopen(nacp_path, "wb");
 +    if (f) { fwrite(nacp, 1, NACP_LOCAL_COMM_ID + 8, f); fclose(f); }
 +    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == fallback, "short control.nacp (< 64-byte table) falls back to program_id");
- 
--    // 5. Missing control.nacp falls back to program_id
++
 +    // 5. Missing control.nacp falls back to program_id (and keep DM_CONTROL_NACP hermetic for subsequent tests)
      unlink(nacp_path);
      setenv("DM_CONTROL_NACP", "/nonexistent/t_ldn/control.nacp", 1);
-     CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == fallback, "missing control.nacp falls back to program_id");
+-    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == (dm_profile()->program_id ? dm_profile()->program_id : DM_GAME_PROGRAM_ID), "missing control.nacp falls back to DM_GAME_PROGRAM_ID");
 -    unsetenv("DM_CONTROL_NACP");
++    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == fallback, "missing control.nacp falls back to program_id");
  }
  
- static void check_shell_teardown(void) {
-@@ -485,6 +485,8 @@ static void check_shell_teardown(void) {
+ static void check_profile_lcid(void) {
+@@ -477,6 +485,8 @@ static void check_shell_teardown(void) {
  }
  
  int main(void) {

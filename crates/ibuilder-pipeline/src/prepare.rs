@@ -1848,7 +1848,9 @@ fn worker(sh: Arc<Shared>, id: usize) {
         let it = &sh.plan.items[i];
         let prior = sh.done_rows.lock().unwrap().get(&it.name).cloned();
         let must_refresh_boot = it.boot && sh.refresh_boot.load(Ordering::Acquire);
+        // only a library inside b-<chain>.img: a loose .metal (an override, a learned shader) is not covered by the pack's identity and is read and hashed below
         if sh.pack_unchanged.load(Ordering::Acquire)
+            && it.span.is_some()
             && let Some((d, ms)) = &prior
             && (*ms < 0 || !must_refresh_boot)
         {

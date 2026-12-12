@@ -144,10 +144,12 @@ pub fn post_rewrites(src: &str, job: &Job) -> Result<PostOut, PostError> {
     }
     step!(cur, steps::precise(&cur));
     step!(cur, bit0::bit0_mask(&cur));
+    step!(cur, steps::const_subgroup_shuffle(&cur));
     step!(cur, guards::select_guards(&cur)?);
     step!(cur, ampere::mul_extended(&cur));
     step!(cur, ampere::float_add_msl(&cur)?);
     step!(cur, ampere::gather_offsets(&cur)?);
+    step!(cur, steps::ldsm_barriers(&cur));
     step!(cur, hmma::hmma_msl(&cur)?);
     step!(cur, ampere::shared_store_msl(&cur)?);
     step!(cur, pool::pool_arrays(&cur)?);
@@ -219,7 +221,10 @@ pub fn post_rewrites(src: &str, job: &Job) -> Result<PostOut, PostError> {
             if let Cow::Owned(o) = steps::raw_noinline(&text, "cs") {
                 text = o;
             }
-            // nxnative fed17fe7 (100a5f2): the sparse storage helpers plain `static` after raw_noinline (see sparse_storage_inline)
+            if let Cow::Owned(o) = steps::raw_cache_by_value(&text) {
+                text = o;
+            }
+            // nxnative fed17fe7 (100a5f2), updated in 12809b7d: sparse storage helpers plain `static` + dm_sparse_off gate
             if let Cow::Owned(o) = steps::sparse_storage_inline(&text, "cs") {
                 text = o;
             }
@@ -227,6 +232,7 @@ pub fn post_rewrites(src: &str, job: &Job) -> Result<PostOut, PostError> {
         }
         Stage::Vs => {
             step!(cur, steps::raw_noinline(&cur, "vs"));
+            step!(cur, steps::raw_cache_by_value(&cur));
             step!(cur, steps::sparse_storage_inline(&cur, "vs"));
             let mut s = vs::vs_init(&cur);
             s = vs::vs_layer(s)?;
@@ -252,6 +258,7 @@ pub fn post_rewrites(src: &str, job: &Job) -> Result<PostOut, PostError> {
         }
         Stage::Ps => {
             step!(cur, steps::raw_noinline(&cur, "ps"));
+            step!(cur, steps::raw_cache_by_value(&cur));
             step!(cur, steps::sparse_storage_inline(&cur, "ps"));
             let fu = fs_uint(&cur);
             // nxnative 2b67b381 (dmsh_build.py finish): a fragment shader whose only store is the host's pool read mark (or whose writable device array accessor is the

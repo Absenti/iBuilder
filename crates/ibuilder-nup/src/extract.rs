@@ -281,22 +281,30 @@ pub fn exefs(n: &Nup, k: &Package, dst: &Path, opts: &Options) -> Result<()> {
     let tmp = tmp_beside(dst, ".partial");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
-    let total: u64 = files
-        .iter()
-        .try_fold(0u64, |acc, (_, i)| acc.checked_add(n.file_size(*i)))
-        .ok_or_else(|| Error::Msg("ExeFS total size overflows u64".into()))?;
-    let meter = Meter::new("ExeFS", opts, total, files.len() as u64);
-    for (nm, i) in &files {
-        let mut f = std::fs::File::create(tmp.join(std::ffi::OsStr::from_bytes(nm)))?;
-        use std::io::Write;
-        n.copy_with(*i, &mut |c| f.write_all(c), &opts.cancel, &mut |b| {
-            meter.add_bytes(b)
-        })?;
-        meter.file_done();
+    let write = || -> Result<()> {
+        let total: u64 = files
+            .iter()
+            .try_fold(0u64, |acc, (_, i)| acc.checked_add(n.file_size(*i)))
+            .ok_or_else(|| Error::Msg("ExeFS total size overflows u64".into()))?;
+        let meter = Meter::new("ExeFS", opts, total, files.len() as u64);
+        for (nm, i) in &files {
+            let mut f = std::fs::File::create(tmp.join(std::ffi::OsStr::from_bytes(nm)))?;
+            use std::io::Write;
+            n.copy_with(*i, &mut |c| f.write_all(c), &opts.cancel, &mut |b| {
+                meter.add_bytes(b)
+            })?;
+            meter.file_done();
+        }
+        meter.report(true);
+        replace_dir(&tmp, dst)?;
+        Ok(())
+    };
+    // a cancel, a full disk or a damaged file: the partial folder does not stay behind (it held up to 100+ MB, on the very disk that was full)
+    let r = write();
+    if r.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
     }
-    meter.report(true);
-    replace_dir(&tmp, dst)?;
-    Ok(())
+    r
 }
 
 /// removes `p`, a folder or a file, if it is there
@@ -493,7 +501,63 @@ fn stamp_path(dst: &Path) -> PathBuf {
     tmp_beside(dst, ".inputs.json")
 }
 
-fn reusable(dst: &Path, digest: &str) -> bool {
+/// The mode [`write_image`] picks for `ents`: `Ok(relative container path)` for a DirectArchive image
+/// (`IBUILDER_ROMFS_SOURCE=1`), `Err(None)` when it is not asked for, `Err(Some(why))` when it is
+/// asked for but the data must be packed into the image (the reason goes to the log).
+fn direct_mode(
+    n: &Nup,
+    ents: &[Entry],
+    opts: &Options,
+) -> std::result::Result<PathBuf, Option<String>> {
+    if !opts.romfs_source {
+        return Err(None);
+    }
+    // Only possible when every file is one raw extent -- a zstd frame has no offset a guest read
+    // could land in.
+    let all_raw = ents
+        .iter()
+        .filter(|e| !e.is_dir)
+        .all(|e| n.files[e.node as usize].codec == 0);
+    if !all_raw {
+        return Err(Some(
+            "a file is stored compressed in the container; packing the data as before".into(),
+        ));
+    }
+    // The sidecar names its container **relative to Documents** (never an absolute
+    // `/var/mobile/Containers/...` path).  A container outside that root cannot be named that way.
+    crate::romfs_src::documents_root()
+        .and_then(|root| crate::romfs_src::relative_to(&root, &n.path))
+        .map_err(|e| Some(format!("{e}; packing the data into the image instead")))
+}
+
+/// Whether the image at `dst` is of the mode wanted now: a full image (`DMROMFS1`) when `direct` is
+/// None, else a DirectArchive one (`DMROMFS2`) whose sidecar names the container at `direct`
+/// (relative to Documents) -- a container moved or renamed since leaves a sidecar naming the old path.
+fn mode_matches(dst: &Path, direct: Option<&Path>) -> bool {
+    let mut magic = [0u8; 8];
+    let Ok(f) = std::fs::File::open(dst) else {
+        return false;
+    };
+    if f.read_exact_at(&mut magic, 0).is_err() {
+        return false;
+    }
+    let is_direct = &magic == crate::romfs_src::IMG_MAGIC_SOURCE;
+    let Some(rel) = direct else {
+        return !is_direct;
+    };
+    if !is_direct {
+        return false;
+    }
+    let Ok(root) = crate::romfs_src::documents_root() else {
+        return false;
+    };
+    match crate::romfs_src::read_sidecar_within(&root, &crate::romfs_nca::sidecar_path(dst)) {
+        Ok((container, _)) => Path::new(&container) == root.join(rel),
+        Err(_) => false,
+    }
+}
+
+fn reusable(dst: &Path, digest: &str, direct: Option<&Path>) -> bool {
     let Ok(text) = std::fs::read_to_string(stamp_path(dst)) else {
         return false;
     };
@@ -509,7 +573,9 @@ fn reusable(dst: &Path, digest: &str) -> bool {
         return false;
     }
     // A DirectArchive image (`DMROMFS2`) leaves its data region as a hole and cannot be read without its `<dst>.src` sidecar; if the sidecar is missing or damaged, force a repack.
-    crate::image_data::sidecar_of(dst).is_ok()
+    // The digest covers neither the mode nor the container's path: an image of the other mode (DirectArchive switched on or off), or whose
+    // sidecar names where the container was before a move, is packed again.
+    crate::image_data::sidecar_of(dst).is_ok() && mode_matches(dst, direct)
 }
 
 fn stamp(dst: &Path, digest: &str, image: [u64; 4]) -> Result<()> {
@@ -578,7 +644,7 @@ pub fn verify_image(
     let r: Result<()> = pool.install(|| {
         files
             .par_iter()
-            .try_for_each(|&(node, off, size)| -> Result<()> {
+            .try_for_each_init(Vec::new, |buf, &(node, off, size)| -> Result<()> {
                 if bad.load(Ordering::Relaxed) {
                     return Ok(());
                 }
@@ -586,7 +652,7 @@ pub fn verify_image(
                     halt.store(true, Ordering::Relaxed);
                     return Err(Error::Cancelled);
                 }
-                match romfs::hash_range(&f, off, size, &opts.cancel)? {
+                match romfs::hash_range(&f, off, size, &opts.cancel, buf)? {
                     Some(h) if h == n.file_sha(node as usize) => {}
                     _ => bad.store(true, Ordering::Relaxed),
                 }
@@ -648,31 +714,17 @@ fn write_image(
     use rayon::prelude::*;
     let end = romfs::assign_offsets(n, ents)?;
     let (mut head, idx) = romfs::layout(ents, end)?;
-    // DirectArchive (IBUILDER_ROMFS_SOURCE=1): the data stays in the container.  Only possible when
-    // every file is one raw extent -- a zstd frame has no offset a guest read could land in, so such
-    // an image is refused and the full pack runs instead (the log says which).
-    let all_raw = ents
-        .iter()
-        .filter(|e| !e.is_dir)
-        .all(|e| n.files[e.node as usize].codec == 0);
-    // The sidecar names its container **relative to Documents** (never an absolute
-    // `/var/mobile/Containers/...` path).  A container outside that root cannot be named that way,
-    // so the data is packed into the image instead — with the reason in the log.
-    let direct = opts.romfs_source
-        && all_raw
-        && match crate::romfs_src::documents_root()
-            .and_then(|root| crate::romfs_src::relative_to(&root, &n.path))
-        {
-            Ok(_) => true,
-            Err(e) => {
-                if let Some(say) = &opts.say {
-                    say(&format!(
-                        "DirectArchive: {e}; packing the data into the image instead"
-                    ));
-                }
-                false
+    // DirectArchive (IBUILDER_ROMFS_SOURCE=1): the data stays in the container when [`direct_mode`]
+    // allows it; else the full pack runs instead (the log says why).
+    let direct = match direct_mode(n, ents, opts) {
+        Ok(_) => true,
+        Err(why) => {
+            if let (Some(why), Some(say)) = (why, &opts.say) {
+                say(&format!("DirectArchive: {why}"));
             }
-        };
+            false
+        }
+    };
     if direct {
         let segs: Vec<crate::romfs_src::Segment> = ents
             .iter()
@@ -709,14 +761,6 @@ fn write_image(
         }
         return Ok(end + idx.len() as u64);
     }
-    if opts.romfs_source
-        && let Some(say) = &opts.say
-    {
-        say(
-            "DirectArchive: a file is stored compressed in the container; packing the data as before",
-        );
-    }
-    let (head, idx) = romfs::layout(ents, end)?;
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -790,10 +834,12 @@ pub fn pack(n: &Nup, d: u32, img: &Path, opts: &Options) -> Result<How> {
     }
     let mut ents = romfs::entries(n, d);
     let digest = image_digest(n, d);
-    if reusable(img, &digest) {
+    let direct = direct_mode(n, &ents, opts).ok();
+    if reusable(img, &digest, direct.as_deref()) {
         return Ok(How::Kept);
     }
-    if img.is_file() {
+    // only a full image can check against the container's hashes; a full one while DirectArchive is wanted is packed again (its data freed)
+    if img.is_file() && direct.is_none() {
         // a packer update changes the digest, not the image: check its bytes before unpacking minutes of data again
         opts.say(&format!("checking {} against {}", img.display(), n.label));
         if let Some(identity) = verify_image(n, &ents, img, opts, "checking the image")? {
@@ -999,8 +1045,21 @@ fn existing_ancestor(p: &Path) -> PathBuf {
     q
 }
 
-/// The Python's `extract_nup` check: the bytes the images need plus 512 MiB against the free space of the volume. An image that is already there at
-/// the size this container's RomFS gives is not asked for again (a repeat run keeps or verifies it; the Python would refuse it when the volume is
+/// The bytes the image of folder `d` writes: its whole data, or only its header and index when it is a DirectArchive image (the data
+/// region is a hole).
+fn image_need(n: &Nup, d: u32, opts: &Options) -> Result<u64> {
+    let mut ents = romfs::entries(n, d);
+    if direct_mode(n, &ents, opts).is_err() {
+        return Ok(n.tree_bytes(d));
+    }
+    let end = romfs::assign_offsets(n, &mut ents)?;
+    let (head, idx) = romfs::layout(&ents, end)?;
+    Ok((head.len() + idx.len()) as u64)
+}
+
+/// The Python's `extract_nup` check: the bytes the images need plus 512 MiB against the free space of the volume. The images are this version's,
+/// its other programs' and, when `aoc` is given, the DLC's; a DirectArchive image counts only its index. An image that is already there at the
+/// size this container's RomFS gives is not asked for again (a repeat run keeps or verifies it; the Python would refuse it when the volume is
 /// nearly full, though nothing is written).
 pub fn check_space(
     n: &Nup,
@@ -1008,28 +1067,44 @@ pub fn check_space(
     k: &Package,
     base: Option<&Package>,
     extract: &Path,
+    aoc: Option<&Path>,
     opts: &Options,
 ) -> Result<()> {
-    let need = romfs_bytes(n, sc, k, base)? + SPACE_MARGIN;
+    // (where the image goes, its folder)
+    let mut images = vec![(extract.join("RomFS.img"), romfs_of(n, k, base)?)];
+    for (idx, d) in sibling_romfs(n, sc, k) {
+        images.push((extract.join(PROGRAMS).join(format!("{idx}.img")), d));
+    }
+    if let Some(aoc) = aoc {
+        for (tid, ki) in &sc.dlc {
+            let d = n.packages[*ki].romfs;
+            if d != NO_DIR {
+                images.push((aoc.join(format!("{}.img", tid - sc.aoc_base)), d));
+            }
+        }
+    }
     let Some(have) = opts.free(&existing_ancestor(extract)) else {
         return Ok(());
     };
+    let mut need = SPACE_MARGIN;
+    for (_, d) in &images {
+        need = need.saturating_add(image_need(n, *d, opts)?);
+    }
     if have >= need {
         return Ok(());
     }
-    let img = extract.join("RomFS.img");
-    if let (Ok(m), Ok(want)) = (
-        std::fs::metadata(&img),
-        image_size(n, romfs_of(n, k, base)?),
-    ) {
-        let others_exist = sibling_romfs(n, sc, k).iter().all(|(idx, d)| {
-            std::fs::metadata(extract.join(PROGRAMS).join(format!("{idx}.img")))
-                .map(|m| image_size(n, *d).map(|w| w == m.len()).unwrap_or(false))
-                .unwrap_or(false)
-        });
-        if m.len() == want && others_exist {
-            return Ok(());
+    let (mut missing, mut all_there) = (0u64, true);
+    for (img, d) in &images {
+        let there = std::fs::metadata(img)
+            .map(|m| image_size(n, *d).map(|w| w == m.len()).unwrap_or(false))
+            .unwrap_or(false);
+        if !there {
+            all_there = false;
+            missing = missing.saturating_add(image_need(n, *d, opts)?);
         }
+    }
+    if all_there || have >= missing.saturating_add(SPACE_MARGIN) {
+        return Ok(());
     }
     bail!(
         "not enough space for {}: about {:.1} GB needed, {:.1} GB free",
@@ -1101,7 +1176,11 @@ pub fn extract_application(
     if base.is_none() {
         opts.say(NO_BASE);
     }
-    check_space(&n, &sc, k, base, extract, opts)?;
+    let aoc_dir = match aoc {
+        Some(aoc) if !sc.dlc.is_empty() => Some(aoc(&format!("{:016X}", sc.program_id))),
+        _ => None,
+    };
+    check_space(&n, &sc, k, base, extract, aoc_dir.as_deref(), opts)?;
     // what an earlier game left that this one may not carry: its control data (its other programs' images are pruned by `pack_version`, which keeps
     // this game's own: `check_space` counted on them being kept, and deleting them here unpacked them again, with the space it had not found)
     for leaf in ["control.nacp", "icon.jpg", "RomFS.img.id"] {
@@ -1115,8 +1194,8 @@ pub fn extract_application(
         sc.dlc.len()
     ));
     let how = pack_version(&n, &sc, k, base, extract, opts)?;
-    if let (false, Some(aoc)) = (sc.dlc.is_empty(), aoc) {
-        pack_dlc(&n, &sc, &aoc(&format!("{:016X}", sc.program_id)), opts)?;
+    if let Some(aoc) = &aoc_dir {
+        pack_dlc(&n, &sc, aoc, opts)?;
     }
     Ok(Extracted {
         title_id: format!("{:016X}", sc.program_id),

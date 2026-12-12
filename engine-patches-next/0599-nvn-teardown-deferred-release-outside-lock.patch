@@ -1,0 +1,66 @@
+# engine-patches-next only (2026-12-11): quitting Mario Kart World from the app hung for 20 s until the app closed itself during dm_host_teardown_for_shell.
+# Cause: dm_gfx_teardown() in nvn_teardown.inc held g_deferred_mu while assigning g_deferred = nil. Dropping the array destroyed an NvPkg still waiting behind a future fence;
+# -[NvPkg dealloc] (nvn_mtl.m) called defer_obj_release(tex) -> defer_obj_at() -> pthread_mutex_lock(&g_deferred_mu), self-deadlocking on the non-recursive mutex.
+# Fix: move g_deferred into a local variable under g_deferred_mu, unlock, then release outside the lock in a loop until g_deferred stays nil (handling any objects re-enqueued by dealloc).
+#
+# WHAT IT CHANGES: dm/gfx/nvn/nvn_teardown.inc (dm_gfx_teardown releases g_deferred outside g_deferred_mu in a loop), dm/gfx/tests/t_mtl_teardown.m (Case 5: deferred NvPkg with tex/spare
+# across dm_gfx_teardown: deadlocks/SIGALRM before, passes and releases both NvPkg and tex after). Chain identity unchanged.
+#
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index 31f54a0..9016af1 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -566,9 +566,17 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     g_snap_res = nil; g_snap_ev = nil;
+ 
+     defer_drain_wait();
+-    pthread_mutex_lock(&g_deferred_mu);
+-    g_deferred = nil;
+-    pthread_mutex_unlock(&g_deferred_mu);
++    for (;;) {
++        NSMutableArray<NvDeferredRelease *> *dropped = nil;
++        pthread_mutex_lock(&g_deferred_mu);
++        dropped = g_deferred;
++        g_deferred = nil;
++        pthread_mutex_unlock(&g_deferred_mu);
++        if (!dropped) break;
++        // Release outside g_deferred_mu: -[NvPkg dealloc] calls defer_obj_release() on its
++        // backing textures/buffers, which locks g_deferred_mu and repopulates g_deferred.
++        @autoreleasepool { dropped = nil; }
++    }
+     atomic_store(&g_defer_queued, 0);
+ 
+     os_unfair_lock_lock(&g_rh_lk);
+diff --git a/dm/gfx/tests/t_mtl_teardown.m b/dm/gfx/tests/t_mtl_teardown.m
+index 4b64ad9..2bcca05 100644
+--- a/dm/gfx/tests/t_mtl_teardown.m
++++ b/dm/gfx/tests/t_mtl_teardown.m
+@@ -132,6 +132,28 @@ int main(void) {
+         assert(g_edr_pot == 0 && g_edr_pushed == 0 && g_hdr_cap == -1 && g_hdr_s == 0);
+         assert(g_pq_used_q4 == 1);
+ 
++        // Case 5: dm_gfx_teardown releasing a deferred NvPkg must not self-deadlock on g_deferred_mu
++        // (-[NvPkg dealloc] calls defer_obj_release(tex) -> defer_obj_at -> pthread_mutex_lock(&g_deferred_mu))
++        {
++            __weak id weakPkg = nil;
++            __weak id weakTex = nil;
++            @autoreleasepool {
++                NvPkg *pk = [NvPkg new];
++                id dummyTex = [NSObject new];
++                pk->tex = dummyTex;
++                pk->spare = (id)[NSObject new];
++                weakPkg = pk;
++                weakTex = dummyTex;
++                defer_obj_at(pk, 0, g_fence + 100);
++            }
++            assert(weakPkg != nil && weakTex != nil);
++            dm_gfx_teardown();
++            pthread_mutex_lock(&g_deferred_mu);
++            assert(g_deferred == nil);
++            pthread_mutex_unlock(&g_deferred_mu);
++            assert(weakPkg == nil && weakTex == nil);
++        }
++
+         printf("t_mtl_teardown passed\n");
+         return 0;
+     }

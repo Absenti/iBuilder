@@ -190,6 +190,8 @@ fn which_synthetic_games_a_new_app_splits_again() {
                 // nxnative 100a5f2: bpak, drp, glslcobj, halley, hbh1, hvp, idcl, iga, ktgl-databin, liquid, parc, saber, tiger, vfs3 (new), mvgl 2, phyre 3, redengine 3, rpf6 2, snowdrop 3, ttdat 3, ue3 6, unreal-pak 6, zip 4
                 // (tools/gen_sync154.py, docs/SHADER-SPLIT-PORT-v154.md)
                 || n.starts_with("sync154-")
+                // nxnative 12809b7d: diesel, fromsoft (new), bethesda 2, kpka 2, pak2 2, ttdat 4, unity 4, unreal-pak 7
+                || *n == "kpka"
                 || *n == "misc"
                 || *n == "plain"
                 || *n == "zip",
@@ -237,11 +239,12 @@ fn which_synthetic_games_a_new_app_splits_again() {
         "sync154-archives1",
         "sync154-archives2",
         "sync154-engines",
+        "kpka",
     ] {
         assert!(names.contains(&must), "{must}: {legacy_stale:?}");
     }
     // plain holds agl BAHS shaders, whose reader changed (5df3dbe8): it is split again now
-    for keep in ["sync-registered", "kpka", "linkdata"] {
+    for keep in ["sync-registered", "linkdata"] {
         assert!(!names.contains(&keep), "{keep}: {legacy_stale:?}");
     }
 }

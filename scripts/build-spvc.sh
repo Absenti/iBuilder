@@ -5,7 +5,7 @@
 #   scripts/build-spvc.sh                -> $SPVC_OUT/libspvc-ios.a, libspvc-sim.a, include/
 #   SPVC_OUT=<dir> scripts/build-spvc.sh ios
 #
-# Fetches the pinned KhronosGroup/SPIRV-Cross tarball (vulkan-sdk-1.4.363.0, commit f11ba9f0b21ba8fc15153d50a2a1ae31ab1cf8f7) into $SPVC_OUT/dl,
+# Fetches the pinned KhronosGroup/SPIRV-Cross tarball (upstream main 2026-12-04, commit 41c2648c7d1d45b9c97922af2f6ad75e26802c29) into $SPVC_OUT/dl,
 # checks its SHA-256 against SPVC_SHA256, and builds static libraries for iOS device (arm64, iphoneos) and simulator (arm64, iphonesimulator)
 # with CMake (HLSL and CPP backends OFF; GLSL, MSL, JSON reflection, C API and util ON).
 #
@@ -13,8 +13,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-COMMIT="${SPVC_COMMIT:-f11ba9f0b21ba8fc15153d50a2a1ae31ab1cf8f7}"
-SHA256="${SPVC_SHA256:-92b0458889ed77eac9892b3be5a41e3cf716849fd90f39632e159e555abf3d03}"
+COMMIT="${SPVC_COMMIT:-41c2648c7d1d45b9c97922af2f6ad75e26802c29}"
+SHA256="${SPVC_SHA256:-4048936f59eb4992a2a6bfbbd421b4a8b7797bc443e74827beb140168c9f0173}"
 URL="https://github.com/KhronosGroup/SPIRV-Cross/archive/$COMMIT.tar.gz"
 OUT="${SPVC_OUT:-$ROOT/target/spvc}"
 MIN="${SPVC_MIN_IOS:-18.0}"

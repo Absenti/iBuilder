@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): nvn_mtl.m: DmMslCompileOptions after upstream's lib_tag_bytes / lib_mark_file
 # RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: span anchored on the new lib_from_map / lib_from_file: DmMslCompileOptions block + #define before upstream's lib_borrow text, #undef after lib_from_file
 #
@@ -40,12 +41,12 @@
 # Apply with: patch -p1, to the tree out-stage/out-engine/engine + engine-patches/0401..0534, in the order of the numbers of this folder (scripts/build-host.sh does).
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 01e1d50..a3f1848 100644
+index 987b6d2..e6418f4 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -11261,6 +11261,32 @@ static void pso_user_record(const char *fmt, ...) {
-     char hex[33]; for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
-     return @(hex);
+@@ -11767,6 +11767,32 @@ static void pso_user_record(const char *fmt, ...) {
+     if (lib && path.lastPathComponent.length) objc_setAssociatedObject(lib, &g_lib_file, path.lastPathComponent, OBJC_ASSOCIATION_COPY_NONATOMIC);
+     return lib;
  }
 +// ---- engine-patches/0535: the libraries compiled from Metal SOURCE are optimized for size (MTLCompileOptions.optimizationLevel = MTLLibraryOptimizationLevelSize; DM_MTL_OPT_SIZE) ----
 +// Apple, WWDC22 session 10102: a library compiled for size inlines and unrolls less, so the pipelines made from it compile up to 1.4x faster; the GPU may run them up to 4% slower.
@@ -76,21 +77,21 @@ index 01e1d50..a3f1848 100644
  // Metal retains a library's input data while its functions live. Borrowing one file mapping per library kept tens of thousands of separate VM regions in #2965's restricted iOS task
  // map. For packed shader images (b-<chain>.img), msl_image_whole_init maps the image once when the task map fits it plus a 2 GiB reserve and hands Metal dispatch_data subranges:
  // one VM mapping and clean reclaimable file pages on both macOS and iOS. Loose files (--shader-files, partial rebuilds) and images that do not fit whole follow lib_borrow: on iOS,
-@@ -11360,6 +11386,7 @@ static int lib_copy_mode(void) {
+@@ -11870,6 +11896,7 @@ static int lib_copy_mode(void) {
      if (m == MAP_FAILED) { if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:map_errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"mmap failed %@", path]}]; return nil; }
-     return lib_from_map((msl_map){.data = m, .size = len, .base = m, .base_len = len}, err);
+     return lib_mark_file(lib_from_map((msl_map){.data = m, .size = len, .base = m, .base_len = len}, err), path);
  }
 +#undef MTLCompileOptions   // engine-patches/0535: the span paches/0007's src_compile lands in ends here
  // NVN depth mode (nvnDeviceSetDepthMode): every vertex library has two entry points (dmsh_entry.py vs_depth): main0 rewrites z for the GL convention (near = -w, NVN's default),
  // main0_z leaves z as is (near = 0, which Link's Awakening, 13 Sentinels and Engage set). Loading picks by the mode the game set, so no game needs a setting for it.
  // Cache vertex, domain and mesh entries by depth convention. Geometry stages also own a depth-dependent raster reader.
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index da22c63..7c3a959 100644
+index 4f19316..75b440a 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1371,6 +1371,14 @@ t_mip_skip: t_mip_skip.m $(MTL_T_DEP)
- 	clang $(CFLAGS) -fobjc-arc -o $@ t_mip_skip.m $(MTL_T_SRC) $(FW)
- check_t_mip_skip: RUN_ENV = MTL_DEBUG_LAYER=1
+@@ -1499,6 +1499,14 @@ check_t_mip_skip: RUN_ENV = MTL_DEBUG_LAYER=1
+ clean:
+ 	rm -rf build
  check_t_bc_cpu: RUN_ENV = MTL_DEBUG_LAYER=1
 +# engine-patches/0535: the options of the libraries compiled from Metal source (DmMslCompileOptions, DM_MTL_OPT_SIZE), on and off
 +t_mtl_opt_size: t_mtl_opt_size.m $(MTL_T_DEP)

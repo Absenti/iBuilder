@@ -43,7 +43,10 @@ struct GameSheet: View {
         tess: false, geo: false, bloom: false, cubemap: false
     )
     @State private var showRemoteBackups = false
+    @State private var importingSave = false
     @State private var remoteBackups: [RemoteSourceFile] = []
+    /// The sources the last listing could not read (`"<source> : <reason>"`), shown above the list.
+    @State private var remoteBackupListErrors: [String] = []
     @State private var loadingRemoteBackups = false
     @State private var restoringRemoteBackup = false
     /// The NAS backup being fetched (its row shows the progress), its progress, cancel flag, the error of the last try, and the listing task.
@@ -73,6 +76,15 @@ struct GameSheet: View {
         return (tid.isEmpty ? nil : library.games.first { $0.id.caseInsensitiveCompare(tid) == .orderedSame }) ?? item.game
     }
     private var isBuilt: Bool { item.state == .built || (game?.built ?? false) }
+    /// the game's file is there locally to build from: imported, or a Files bookmark
+    private var hasSource: Bool { item.importEntry != nil || item.external != nil }
+    /// the local file is gone, but a copy of this game still sits on a NAS source
+    private var remoteFallback: RemoteFile? { hasSource ? nil : item.remote }
+    /// Why « Build » / « Reconstruire » is greyed, nil when it can start.
+    private var buildBlockedReason: String? {
+        EngineRebuildBannerLogic.buildBlockedReason(hasSource: hasSource, keysNeeded: item.kind != "NUP", keysPresent: library.keysPresent,
+                                                    deviceBlockReason: DeviceCompat.blockReason)
+    }
     private var resolvedItem: ShelfItem {
         var copy = item
         if let game {
@@ -94,6 +106,7 @@ struct GameSheet: View {
                         tabPicker(palette: palette)
                         feedbackBanner
                         nasSaveBanner
+                        glCaptureBanner
                         // « Médecin automatique » (System/FlagDoctor.swift): after a failed play run, on every tab (a search runs over several launches)
                         if !id.isEmpty && !ExportedGame.isPlayer {
                             FlagDoctorCard(
@@ -229,12 +242,24 @@ struct GameSheet: View {
                 restoringID: restoringBackupID,
                 progress: restoreProgress,
                 error: remoteBackupError,
+                listErrors: remoteBackupListErrors,
                 blocked: chain.running,
                 accent: palette.bright,
                 onRestore: { remote in restoreRemoteBackup(remote) },
                 onCancelRestore: { restoreCancel?.set() },
                 onClose: { showRemoteBackups = false }
             )
+        }
+        .safeFileImporter(isPresented: $importingSave, allowedContentTypes: JKSV.zipTypes, allowsMultipleSelection: false) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                importLocalSave(url)
+            case .failure(let error):
+                if (error as? CocoaError)?.code != .userCancelled {
+                    feedback = (error.localizedDescription, false)
+                }
+            }
         }
     }
 
@@ -706,11 +731,30 @@ struct GameSheet: View {
                 }
             }
             Hairline()
-            Button { dismiss(); shelf.enqueue(item, library: library, chain: chain, queue: queue) } label: {
-                ListRow(title: "Reconstruire (mettre en file)", symbol: "arrow.clockwise")
-            }.buttonStyle(.plain).disabled(item.importEntry == nil && item.external == nil)
+            if let remote = remoteFallback {
+                let downloading = sources.downloads[remote.id] != nil
+                Button { sources.download(remote); dismiss() } label: {
+                    ListRow(title: "Télécharger depuis la NAS",
+                            value: downloading ? "en cours…" : nil,
+                            symbol: "icloud.and.arrow.down",
+                            chevron: false,
+                            caption: "Le fichier local a disparu mais une copie est sur la NAS : retélécharge-la pour reconstruire le jeu.")
+                }
+                .buttonStyle(.plain).disabled(downloading)
+                .accessibilityIdentifier("game-redownload-nas")
+            } else {
+                let missing = EngineRebuildBannerLogic.sourceMissing(hasSource: hasSource)
+                Button { dismiss(); shelf.enqueue(item, library: library, chain: chain, queue: queue) } label: {
+                    ListRow(title: Text("Reconstruire (mettre en file)"), symbol: "arrow.clockwise", caption: missing.map { Text(verbatim: $0) })
+                }.buttonStyle(.plain).disabled(!hasSource)
+            }
             // a game of a previous engine whose library is of another shader chain: this host would refuse its library, only a rebuild moves it
-            if isBuilt, !id.isEmpty, !resolvedItem.previousEngineOtherChain {
+            if isBuilt, !id.isEmpty, let refused = EngineRebuildBannerLogic.reassembleRefused(otherChain: resolvedItem.previousEngineOtherChain) {
+                Hairline()
+                ListRow(title: Text("Réassembler le moteur"), symbol: "bolt.shield", chevron: false, caption: Text(verbatim: refused))
+                    .opacity(0.6)
+                    .accessibilityIdentifier("game-reassemble-refused")
+            } else if isBuilt, !id.isEmpty {
                 Hairline()
                 Button { reassembling = true; chain.reassembleHost(for: id) } label: {
                     ListRow(title: "Réassembler le moteur", value: chain.running && reassembling ? "en cours…" : nil, symbol: "bolt.shield", chevron: false,
@@ -726,7 +770,17 @@ struct GameSheet: View {
         let local = item.importEntry != nil || item.game != nil || item.external != nil
         // the memory advisory, before Play, only when the game will not fit this device; it never disables the button
         let memoryWarning = resolvedItem.state == .built ? memoryFit.flatMap { MemoryFitLogic.playWarning($0, device: DeviceCompat.deviceWord) } : nil
+        // « Build » greyed (no file to build from, no prod.keys, a device that cannot run games): said here, not only greyed
+        let sourceMissing = (resolvedItem.state == .notBuilt && remoteFallback == nil) ? buildBlockedReason : nil
         return VStack(spacing: 8) {
+        if let sourceMissing {
+            Label(sourceMissing, systemImage: "doc.badge.ellipsis")
+                .font(Theme.body(12))
+                .foregroundStyle(Theme.warn)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("game-source-missing")
+        }
         if let memoryWarning {
             Label(memoryWarning, systemImage: "memorychip")
                 .font(Theme.body(12))
@@ -748,15 +802,27 @@ struct GameSheet: View {
                 }
                 .buttonStyle(.plain).disabled(!canPlay)
             case .notBuilt:
-                let ok = (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
-                Button { dismiss(); shelf.build(item, library: library, chain: chain, queue: queue) } label: {
-                    Label(chain.running ? "Mettre en file" : "Build", systemImage: chain.running ? "list.number" : "hammer.fill")
-                        .font(Theme.display(16, .bold))
-                        .foregroundStyle(ok ? palette.onPrimary : Theme.dim)
-                        .frame(maxWidth: .infinity).frame(height: 50)
-                        .background(Capsule().fill(ok ? palette.primary : Theme.raised))
+                if let remote = remoteFallback {
+                    let downloading = sources.downloads[remote.id] != nil
+                    Button { sources.download(remote); dismiss() } label: {
+                        Label(downloading ? "Téléchargement en cours…" : "Télécharger depuis la NAS", systemImage: "icloud.and.arrow.down")
+                            .font(Theme.display(16, .bold))
+                            .foregroundStyle(downloading ? Theme.dim : palette.onPrimary)
+                            .frame(maxWidth: .infinity).frame(height: 50)
+                            .background(Capsule().fill(downloading ? Theme.raised : palette.primary))
+                    }
+                    .buttonStyle(.plain).disabled(downloading)
+                } else {
+                    let ok = hasSource && (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
+                    Button { dismiss(); shelf.build(item, library: library, chain: chain, queue: queue) } label: {
+                        Label(chain.running ? "Mettre en file" : "Build", systemImage: chain.running ? "list.number" : "hammer.fill")
+                            .font(Theme.display(16, .bold))
+                            .foregroundStyle(ok ? palette.onPrimary : Theme.dim)
+                            .frame(maxWidth: .infinity).frame(height: 50)
+                            .background(Capsule().fill(ok ? palette.primary : Theme.raised))
+                    }
+                    .buttonStyle(.plain).disabled(!ok)
                 }
-                .buttonStyle(.plain).disabled(!ok)
             case .paused:
                 let canResume = !chain.running && DeviceCompat.canRun
                 Button { dismiss(); shelf.resume(item, library: library, chain: chain, queue: queue) } label: {
@@ -868,8 +934,8 @@ struct GameSheet: View {
             if let banner {
                 let must = banner.kind == .mustRebuild
                 let tint = must ? Theme.warn : Theme.accent
-                let canRebuild = (item.importEntry != nil || item.external != nil)
-                    && (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
+                let canRebuild = hasSource && (library.keysPresent || item.kind == "NUP") && DeviceCompat.canRun
+                let missing = buildBlockedReason
                 VStack(alignment: .leading, spacing: 8) {
                     VStack(alignment: .leading, spacing: 4) {
                         Label(banner.title, systemImage: must ? "exclamationmark.arrow.triangle.2.circlepath" : "arrow.triangle.2.circlepath")
@@ -887,20 +953,43 @@ struct GameSheet: View {
                     .accessibilityLabel(Text(verbatim: EngineRebuildBannerLogic.accessibilityText(banner)))
                     .accessibilityHint(Text(verbatim: banner.reason ?? ""))
                     .accessibilityAddTraits(.isHeader)
-                    Button {
-                        dismiss()
-                        if must { shelf.build(item, library: library, chain: chain, queue: queue) }
-                        else { shelf.enqueue(item, library: library, chain: chain, queue: queue) }
-                    } label: {
-                        Label(chain.running ? String(localized: "Reconstruire (mettre en file)") : String(localized: "Reconstruire"),
-                              systemImage: "arrow.clockwise")
-                            .font(Theme.body(14, .semibold))
-                            .foregroundStyle(canRebuild ? palette.onPrimary : Theme.dim)
-                            .frame(maxWidth: .infinity).frame(minHeight: 44)
-                            .background(Capsule().fill(canRebuild ? palette.primary : Theme.raised))
+                    if let remote = remoteFallback {
+                        let downloading = sources.downloads[remote.id] != nil
+                        Button {
+                            sources.download(remote)
+                            dismiss()
+                        } label: {
+                            Label(downloading ? String(localized: "Téléchargement en cours…") : String(localized: "Télécharger depuis la NAS"),
+                                  systemImage: "icloud.and.arrow.down")
+                                .font(Theme.body(14, .semibold))
+                                .foregroundStyle(downloading ? Theme.dim : palette.onPrimary)
+                                .frame(maxWidth: .infinity).frame(minHeight: 44)
+                                .background(Capsule().fill(downloading ? Theme.raised : palette.primary))
+                        }
+                        .buttonStyle(.plain).disabled(downloading)
+                        .accessibilityIdentifier("game-engine-redownload-nas")
+                    } else {
+                        Button {
+                            dismiss()
+                            if must { shelf.build(item, library: library, chain: chain, queue: queue) }
+                            else { shelf.enqueue(item, library: library, chain: chain, queue: queue) }
+                        } label: {
+                            Label(chain.running ? String(localized: "Reconstruire (mettre en file)") : String(localized: "Reconstruire"),
+                                  systemImage: "arrow.clockwise")
+                                .font(Theme.body(14, .semibold))
+                                .foregroundStyle(canRebuild ? palette.onPrimary : Theme.dim)
+                                .frame(maxWidth: .infinity).frame(minHeight: 44)
+                                .background(Capsule().fill(canRebuild ? palette.primary : Theme.raised))
+                        }
+                        .buttonStyle(.plain).disabled(!canRebuild)
+                        .accessibilityIdentifier("game-engine-rebuild")
+                        if let missing {
+                            Text(verbatim: missing)
+                                .font(Theme.body(12)).foregroundStyle(Theme.warn)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("game-engine-rebuild-source-missing")
+                        }
                     }
-                    .buttonStyle(.plain).disabled(!canRebuild)
-                    .accessibilityIdentifier("game-engine-rebuild")
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(14)
@@ -939,6 +1028,32 @@ struct GameSheet: View {
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.accent.opacity(0.12)))
                 .accessibilityIdentifier("game-nas-save")
+            }
+        }
+    }
+
+    /// « Deux lancements nécessaires » (Library/EngineRebuildBannerLogic.swift `GLCaptureNoticeLogic`): an NVN game that also draws through OpenGL records
+    /// those shaders on its first session and gets them translated on the next boot; until then its menus can stay missing.  A few stats, so per render;
+    /// `tick` moves after a session and the note follows.
+    private var glCaptureBanner: some View {
+        Group {
+            if isBuilt, !id.isEmpty, let note = { () -> GLCaptureNoticeLogic.Notice? in
+                _ = tick
+                let p = GLCaptureNoticeLogic.probe(titleID: id, documentsDir: Engine.documents, bundleDir: Bundle.main.bundleURL)
+                return GLCaptureNoticeLogic.notice(usesGLCapture: p.usesGLCapture, hasGLLibrary: p.hasGLLibrary, captured: p.captured)
+            }() {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(note.title, systemImage: note.stage == .firstLaunch ? "arrow.triangle.2.circlepath" : "arrow.clockwise")
+                        .font(Theme.body(13, .semibold)).foregroundStyle(Theme.accent)
+                    Text(note.detail)
+                        .font(Theme.body(12)).foregroundStyle(Theme.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.accent.opacity(0.12)))
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("game-gl-capture")
             }
         }
     }
@@ -994,8 +1109,16 @@ struct GameSheet: View {
         }
     }
 
+    private func importSaveAction(_ accentColor: Color) -> some View {
+        Button { importingSave = true } label: {
+            Text("Importer").font(Theme.body(13, .semibold)).foregroundStyle((id.isEmpty || chain.running) ? Theme.dim : accentColor)
+        }
+        .buttonStyle(.plain)
+        .disabled(id.isEmpty || chain.running)
+        .accessibilityIdentifier("game-save-import")
+    }
     @ViewBuilder private func remoteSaveAction(_ accentColor: Color) -> some View {
-        if isBuilt && !id.isEmpty && !UploadStore.shared.targets.isEmpty {
+        if !id.isEmpty && !UploadStore.shared.targets.isEmpty {
             Button { openRemoteBackups() } label: {
                 Text("Depuis la NAS").font(Theme.body(13, .semibold)).foregroundStyle(chain.running ? Theme.dim : accentColor)
             }.buttonStyle(.plain).disabled(chain.running)
@@ -1015,20 +1138,20 @@ struct GameSheet: View {
 
     private func savesCard(palette: CoverPalette) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            // four actions do not fit beside the title on a 375–393 pt iPhone: the title goes above them, then they split in two rows
+            // five actions do not fit beside the title on a 375–393 pt iPhone: the title goes above them, then they split in two rows
             ViewThatFits(in: .horizontal) {
                 HStack {
                     SectionLabel(title: "Sauvegardes")
                     Spacer()
-                    HStack(spacing: 12) { remoteSaveAction(palette.bright); saveTimelineAction(); shareSaveAction(palette.bright); copySaveAction(palette.bright) }
+                    HStack(spacing: 12) { importSaveAction(palette.bright); remoteSaveAction(palette.bright); saveTimelineAction(); shareSaveAction(palette.bright); copySaveAction(palette.bright) }
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     SectionLabel(title: "Sauvegardes")
-                    HStack(spacing: 12) { remoteSaveAction(palette.bright); saveTimelineAction(); shareSaveAction(palette.bright); copySaveAction(palette.bright) }
+                    HStack(spacing: 12) { importSaveAction(palette.bright); remoteSaveAction(palette.bright); saveTimelineAction(); shareSaveAction(palette.bright); copySaveAction(palette.bright) }
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     SectionLabel(title: "Sauvegardes")
-                    HStack(spacing: 12) { saveTimelineAction(); copySaveAction(palette.bright) }
+                    HStack(spacing: 12) { importSaveAction(palette.bright); saveTimelineAction(); copySaveAction(palette.bright) }
                     HStack(spacing: 12) { shareSaveAction(palette.bright); remoteSaveAction(palette.bright) }
                 }
             }
@@ -1130,11 +1253,28 @@ struct GameSheet: View {
         }
     }
 
+    private func importLocalSave(_ url: URL) {
+        guard !id.isEmpty else { return }
+        guard !chain.running else {
+            feedback = (String(localized: "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant."), false)
+            return
+        }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let r = JKSV.importBackup(from: url, titleID: id, gameName: item.name)
+        feedback = (r.message, r.ok)
+        if r.ok { SaveSyncCheck.shared.clear(titleID: id) }
+        reload()
+    }
+
     private func copySave() {
-        if Saves.snapshot(titleID: id, origin: .manuelle) != nil {
+        switch Saves.snapshotOutcome(titleID: id, origin: .manuelle) {
+        case .made, .unchanged:
             feedback = (String(localized: "Copie de la sauvegarde faite."), true)
-        } else {
+        case .noSave:
             feedback = (String(localized: "Pas de copie : ce jeu n'a pas encore de sauvegarde."), false)
+        case .failed(let reason):
+            feedback = (String(localized: "Copie impossible : \(reason)"), false)
         }
         reload()
     }
@@ -1219,13 +1359,15 @@ struct GameSheet: View {
         guard !tid.isEmpty else { return }
         remoteBackupsTask?.cancel()
         remoteBackups = []
+        remoteBackupListErrors = []
         remoteBackupError = nil
         loadingRemoteBackups = true
         showRemoteBackups = true
         remoteBackupsTask = Task {
             let found = await SourceRemoteFiles.listSaveBackups(titleID: tid)
             guard !Task.isCancelled else { return }   // a newer listing (or the sheet closing) owns the state now
-            remoteBackups = found
+            remoteBackups = found.files
+            remoteBackupListErrors = found.errors
             loadingRemoteBackups = false
         }
     }
@@ -1349,7 +1491,8 @@ struct GameSheet: View {
 
     /// The tail of every log, as one zip the share sheet can take out (scrubbed: DiagnosticLogs, LogRedactor).
     private func shareLogs() {
-        shareURL = DiagnosticLogs.zip(name: item.name)
+        // nil: no log yet, or the zip could not be made; said instead of doing nothing
+        if let url = DiagnosticLogs.zip(name: item.name) { shareURL = url } else { feedback = (String(localized: "Pas de log à partager : il n'y en a pas encore, ou le zip n'a pas pu être créé."), false) }
     }
 }
 
@@ -1425,6 +1568,8 @@ private struct CapturePreviewSheet: View {
 struct CoverChooser: ViewModifier {
     @EnvironmentObject private var shelf: Shelf
     @EnvironmentObject private var library: LibraryStore
+    /// asked from the game's sheet on the phone: the dialog waits for that sheet to be gone (`deferCompanionChoice`), as « Mises à jour et DLC » does
+    @ObservedObject private var sources = SourceStore.shared
     @State private var photos = false
     @State private var files = false
     @State private var pendingFilesPicker = false
@@ -1432,7 +1577,7 @@ struct CoverChooser: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .confirmationDialog("Choisir une couverture", isPresented: Binding(get: { shelf.pickingCover != nil && !photos && !files && !pendingFilesPicker },
+            .confirmationDialog("Choisir une couverture", isPresented: Binding(get: { shelf.pickingCover != nil && !sources.deferCompanionChoice && !photos && !files && !pendingFilesPicker },
                                                                               set: { if !$0 && !photos && !files && !pendingFilesPicker { shelf.pickingCover = nil } }),
                                 titleVisibility: .visible) {
                 Button("Photothèque…") { photos = true }
@@ -1457,18 +1602,23 @@ struct CoverChooser: ViewModifier {
             .onChange(of: photo) { _, new in
                 guard let new else { return }
                 Task {
-                    if let data = try? await new.loadTransferable(type: Data.self) { apply(data) }
+                    do {
+                        if let data = try await new.loadTransferable(type: Data.self) { apply(data) } else { unreadable(nil) }
+                    } catch {
+                        unreadable(error)
+                    }
                     photo = nil; photos = false
                 }
             }
             .onChange(of: photos) { _, on in if !on && !files { if photo == nil { shelf.pickingCover = nil } } }
             .safeFileImporter(isPresented: $files, allowedContentTypes: [.image]) { result in
-                if case .success(let url) = result {
+                switch result {
+                case .success(let url):
                     let scoped = url.startAccessingSecurityScopedResource()
                     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    if let data = try? Data(contentsOf: url) { apply(data) } else { shelf.pickingCover = nil }
-                } else {
-                    shelf.pickingCover = nil
+                    do { apply(try Data(contentsOf: url)) } catch { unreadable(error) }
+                case .failure(let error):
+                    if (error as? CocoaError)?.code == .userCancelled { shelf.pickingCover = nil } else { unreadable(error) }
                 }
                 files = false
             }
@@ -1488,19 +1638,39 @@ struct CoverChooser: ViewModifier {
             let w = img.size.width * scale, h = img.size.height * scale
             img.draw(in: CGRect(x: (side - w) / 2, y: (side - h) / 2, width: w, height: h))
         }
-        guard let jpeg = out.jpegData(compressionQuality: 0.9) else { return }
+        guard let jpeg = out.jpegData(compressionQuality: 0.9) else {
+            shelf.notice = String(localized: "Couverture non changée : ce jeu n'a pas d'identifiant de titre ou l'image est illisible.")
+            return
+        }
         let dir = Engine.gameDir(id)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? jpeg.write(to: dir.appendingPathComponent("cover.jpg"), options: .atomic)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try jpeg.write(to: dir.appendingPathComponent("cover.jpg"), options: .atomic)
+        } catch {
+            shelf.notice = String(localized: "Couverture non changée : elle n'a pas pu être enregistrée (\(error.localizedDescription)).")
+            return
+        }
         shelf.notice = String(localized: "« \(item.name) » a la couverture que tu as choisie.")
         library.refresh()
     }
 
+    /// The picked image could not be read (Photos, Files): said, not dropped.
+    private func unreadable(_ error: Error?) {
+        shelf.notice = error.map { String(localized: "Couverture non changée : l'image n'a pas pu être lue (\($0.localizedDescription)).") }
+            ?? String(localized: "Couverture non changée : l'image n'a pas pu être lue.")
+        shelf.pickingCover = nil
+    }
+
     private func remove(_ id: String) {
         let dir = Engine.gameDir(id)
-        try? FileManager.default.removeItem(at: dir.appendingPathComponent("cover.jpg"))
-        shelf.notice = String(localized: "Couverture retirée : l'icône du paquet revient.")
         shelf.pickingCover = nil
+        do {
+            try FileManager.default.removeItem(at: dir.appendingPathComponent("cover.jpg"))
+        } catch {
+            shelf.notice = String(localized: "La couverture n'a pas pu être retirée : \(error.localizedDescription)")
+            return
+        }
+        shelf.notice = String(localized: "Couverture retirée : l'icône du paquet revient.")
         library.refresh()
     }
 }
@@ -1590,6 +1760,8 @@ private struct RemoteSaveBackupsSheet: View {
     let restoringID: String?
     let progress: Double
     let error: String?
+    /// The sources that could not be read: an empty list then does not mean there is no backup.
+    let listErrors: [String]
     /// A build runs: nothing can be restored now (the rows say so instead of doing nothing).
     let blocked: Bool
     let accent: Color
@@ -1610,11 +1782,21 @@ private struct RemoteSaveBackupsSheet: View {
                     Label("Un build est en cours : la restauration attendra qu'il soit fini.", systemImage: "hourglass")
                         .font(Theme.body(13)).foregroundStyle(Theme.warn)
                 }
+                if !loading {
+                    ForEach(listErrors, id: \.self) { line in
+                        Label(String(localized: "Lecture impossible : \(line)"), systemImage: "exclamationmark.triangle.fill")
+                            .font(Theme.body(13)).foregroundStyle(Theme.error)
+                    }
+                }
                 if loading {
                     HStack(spacing: 10) {
                         ProgressView()
                         Text("Recherche des sauvegardes sur la NAS…").font(Theme.body(14)).foregroundStyle(Theme.muted)
                     }
+                } else if backups.isEmpty && !listErrors.isEmpty {
+                    Text("Aucune sauvegarde trouvée pour « \(gameName) » sur les sources lisibles.")
+                        .font(Theme.body(14))
+                        .foregroundStyle(Theme.muted)
                 } else if backups.isEmpty {
                     Text("Aucune sauvegarde trouvée dans SaveBackups pour « \(gameName) ».")
                         .font(Theme.body(14))

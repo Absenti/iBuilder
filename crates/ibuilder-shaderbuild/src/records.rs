@@ -15,13 +15,18 @@ pub struct Package {
     index: HashMap<String, (u64, u64)>,
 }
 
-/// `record_index`: every marker's offset in the file (non-overlapping, as `re.finditer`), read in chunks
-pub fn marker_offsets(file: &File) -> std::io::Result<(Vec<u64>, u64)> {
+/// A marker offset and the 8-byte key after it, when it fits in the read window
+pub type MarkerHit = (u64, Option<[u8; 8]>);
+
+/// `record_index`: every marker's offset in the file (non-overlapping, as `re.finditer`), read in chunks,
+/// together with the 8-byte key immediately following the marker when it fits inside the chunk window.
+pub fn marker_offsets(file: &File) -> std::io::Result<(Vec<MarkerHit>, u64)> {
     let len = file.metadata()?.len();
     let finder = memchr::memmem::Finder::new(MARKER);
     let mut offs = Vec::new();
     const CHUNK: usize = 8 << 20;
-    let mut buf = vec![0u8; CHUNK + MARKER.len() - 1];
+    const OVERLAP: usize = MARKER.len() + 8 - 1;
+    let mut buf = vec![0u8; CHUNK + OVERLAP];
     let mut pos = 0u64; // start of the window
     let mut next_ok = 0u64; // first offset a match may start at (matches do not overlap)
     while pos < len {
@@ -30,9 +35,15 @@ pub fn marker_offsets(file: &File) -> std::io::Result<(Vec<u64>, u64)> {
         let win = &buf[..want];
         let mut from = 0usize;
         while let Some(i) = finder.find(&win[from..]) {
-            let at = pos + (from + i) as u64;
+            let rel = from + i;
+            let at = pos + rel as u64;
             if at >= next_ok {
-                offs.push(at);
+                let key = if at + 16 <= pos + want as u64 {
+                    Some(win[rel + 8..rel + 16].try_into().unwrap())
+                } else {
+                    None
+                };
+                offs.push((at, key));
                 next_ok = at + MARKER.len() as u64;
             }
             from += i + 1;
@@ -40,7 +51,7 @@ pub fn marker_offsets(file: &File) -> std::io::Result<(Vec<u64>, u64)> {
         if pos + want as u64 >= len {
             break;
         }
-        pos += CHUNK as u64; // the next window overlaps by MARKER.len() - 1 bytes, so a marker across the boundary is found once
+        pos += CHUNK as u64; // the next window overlaps by MARKER.len() + 8 - 1 bytes, so a marker + 8-byte key across the boundary is found once
     }
     Ok((offs, len))
 }
@@ -50,12 +61,18 @@ impl Package {
         let file = File::open(path)?;
         let (offs, len) = marker_offsets(&file)?;
         let mut index = HashMap::with_capacity(offs.len());
-        for (i, &o) in offs.iter().enumerate() {
-            let end = offs.get(i + 1).copied().unwrap_or(len);
-            let mut key = [0u8; 8];
-            if file.read_exact_at(&mut key, o + 8).is_err() {
-                continue; // a marker at the very end of the file: no record
-            }
+        for (i, &(o, cached_key)) in offs.iter().enumerate() {
+            let end = offs.get(i + 1).map(|&(next_o, _)| next_o).unwrap_or(len);
+            let key = match cached_key {
+                Some(k) => k,
+                None => {
+                    let mut k = [0u8; 8];
+                    if file.read_exact_at(&mut k, o + 8).is_err() {
+                        continue; // a marker at the very end of the file: no record
+                    }
+                    k
+                }
+            };
             index.insert(hex(&key), (o, end));
         }
         Ok(Package { file, index })
@@ -182,6 +199,12 @@ mod tests {
         assert_eq!(&r[..8], MARKER);
         let r0 = pk.read("1111111111111111").unwrap().unwrap();
         assert_eq!(r0.len(), (8 << 20) - 3);
+        let f = File::open(&p).unwrap();
+        let (offs, _) = marker_offsets(&f).unwrap();
+        assert_eq!(offs.len(), 3);
+        assert_eq!(offs[0], (0, Some([0x11; 8])));
+        assert_eq!(offs[1], ((8 << 20) - 3, Some([0x22; 8])));
+        assert_eq!(offs[2], ((8 << 20) + 50, Some([0x33; 8])));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

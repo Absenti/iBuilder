@@ -14039,4 +14039,86 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
             "expected fail-closed zsnap error, got: {err}"
         );
     }
+
+    #[test]
+    fn spec_constants_non_32bit_int_types_emit_exact_mtl_data_type_and_abi_suffix() {
+        // Compute shader declaring spec constants of 8/16/64-bit signed & unsigned int types.
+        // Verifies MTLDataType (Char=45, UChar=49, Short=37, UShort=41, Long=81, ULong=85)
+        // in the metallib CNST tag and Itanium ABI suffixes (_c, _h, _s, _t, _l, _m).
+        let mut w = vec![0x0723_0203u32, 0x0001_0300, 0, 40, 0];
+        w.extend(spv_ins(17, &[1])); // Capability Shader
+        w.extend(spv_ins(17, &[11])); // Capability Int64
+        w.extend(spv_ins(17, &[22])); // Capability Int16
+        w.extend(spv_ins(17, &[39])); // Capability Int8
+        w.extend(spv_ins(14, &[0, 1])); // MemoryModel Logical GLSL450
+        w.extend(spv_ins(15, &[5, 2, 0x6E69_616D, 0])); // EntryPoint GLCompute %2 "main"
+        w.extend(spv_ins(16, &[2, 17, 1, 1, 1])); // LocalSize 1 1 1
+
+        // SpecId decorations on %20..%25
+        for (idx, cid) in [20u32, 21, 22, 23, 24, 25].into_iter().enumerate() {
+            w.extend(spv_ins(71, &[cid, 1, idx as u32])); // OpDecorate %cid SpecId idx
+        }
+
+        // Types
+        w.extend(spv_ins(19, &[10])); // void
+        w.extend(spv_ins(33, &[11, 10])); // fn()
+        w.extend(spv_ins(21, &[12, 8, 1])); // i8 (char -> 45, _c)
+        w.extend(spv_ins(21, &[13, 8, 0])); // u8 (uchar -> 49, _h)
+        w.extend(spv_ins(21, &[14, 16, 1])); // i16 (short -> 37, _s)
+        w.extend(spv_ins(21, &[15, 16, 0])); // u16 (ushort -> 41, _t)
+        w.extend(spv_ins(21, &[16, 64, 1])); // i64 (long -> 81, _l)
+        w.extend(spv_ins(21, &[17, 64, 0])); // u64 (ulong -> 85, _m)
+
+        // OpSpecConstant (opcode 50)
+        w.extend(spv_ins(50, &[12, 20, 1]));
+        w.extend(spv_ins(50, &[13, 21, 2]));
+        w.extend(spv_ins(50, &[14, 22, 3]));
+        w.extend(spv_ins(50, &[15, 23, 4]));
+        w.extend(spv_ins(50, &[16, 24, 5, 0]));
+        w.extend(spv_ins(50, &[17, 25, 6, 0]));
+
+        // Empty main()
+        w.extend(spv_ins(54, &[10, 2, 0, 11]));
+        w.extend(spv_ins(248, &[30]));
+        w.extend(spv_ins(253, &[]));
+        w.extend(spv_ins(56, &[]));
+
+        let spv = spv_to_bytes(&w);
+        let opts = TranslateOptions {
+            platform: TargetPlatform::MacOS,
+            min_major: 14,
+            min_minor: 0,
+            binding_mode: BindingMode::Direct,
+            ..Default::default()
+        };
+        let lib =
+            translate_spirv(&spv, &opts).expect("non-32-bit int spec constants should compile");
+        assert!(lib.starts_with(b"MTLB"));
+
+        // Verify CNST entries inside the metallib carry the exact MTLDataType codes.
+        let expected: &[(&[u8], u8, &[u8])] = &[
+            (b"fc0\0", 45, b"MTL_FC_INIT_0_c"),
+            (b"fc1\0", 49, b"MTL_FC_INIT_1_h"),
+            (b"fc2\0", 37, b"MTL_FC_INIT_2_s"),
+            (b"fc3\0", 41, b"MTL_FC_INIT_3_t"),
+            (b"fc4\0", 81, b"MTL_FC_INIT_4_l"),
+            (b"fc5\0", 85, b"MTL_FC_INIT_5_m"),
+        ];
+        for (idx, &(name_nul, want_dt, want_sym)) in expected.iter().enumerate() {
+            let mut pat = Vec::new();
+            pat.extend_from_slice(name_nul);
+            pat.push(want_dt);
+            pat.extend_from_slice(&(idx as u16).to_le_bytes());
+            pat.push(0); // required = 0
+            assert!(
+                lib.windows(pat.len()).any(|win| win == pat.as_slice()),
+                "expected CNST entry for fc{idx} with MTLDataType={want_dt}"
+            );
+            assert!(
+                lib.windows(want_sym.len()).any(|win| win == want_sym),
+                "expected Itanium ABI symbol {:?} in metallib",
+                std::str::from_utf8(want_sym).unwrap()
+            );
+        }
+    }
 }

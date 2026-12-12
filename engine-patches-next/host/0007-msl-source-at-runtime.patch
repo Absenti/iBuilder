@@ -1,13 +1,14 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): nvn_mtl.m: prog_pend_skip before upstream's ad_dump / ad_draw
 # RE-CUT 2026-12-06 for engine-patches-next/host/: iOSBuilder paches/0007 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
 # Re-cut note: RECUT: prog_get / prog_fill / pending helpers re-built on upstream's prog_get_ref, stage mask and shader_missing_note; lib_borrow / lib_from_map kept before the source block
 #
 # --- header of the shipped patch (iOSBuilder paches/0007-msl-source-at-runtime.patch), unchanged ---
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 6dd4225..19e80c3 100644
+index bf2650d..d97e9dd 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -11478,10 +11478,11 @@ @implementation NvBfFn @end
+@@ -11975,10 +11975,11 @@ @implementation NvBfFn @end
  #include "nvn_feedback.h"
  @class NvRayProgram;
  enum { PROG_ST_MESH = 1u << 6, PROG_ST_UNKNOWN = 1u << 7 };   // NvProg.stages: bits 0..5 = sh[0..5] (loaded or not), PROG_ST_MESH = NVN2 mesh in slot 4, PROG_ST_UNKNOWN = any stage unresolved
@@ -21,7 +22,7 @@ index 6dd4225..19e80c3 100644
  @implementation WarmItem @end
  static NSMutableDictionary<NSString *, NvShader *> *g_shcache;
  
-@@ -11778,7 +11779,106 @@ static int lib_copy_mode(void) {
+@@ -12314,7 +12315,106 @@ static int lib_copy_mode(void) {
      }
      return lib;
  }
@@ -128,7 +129,7 @@ index 6dd4225..19e80c3 100644
      int fd = open(path.fileSystemRepresentation, O_RDONLY); struct stat st;
      if (fd < 0) {   // not in the folder: the library's image, whose one descriptor is shared
          int open_errno = errno, slot = -1; romfs_img *img; const img_ent *x = msl_image_file_slot(path, &img, &slot); msl_map f;
-@@ -12029,6 +12129,7 @@ @implementation FnOffSet @end
+@@ -12679,6 +12779,7 @@ static int cs_fn_lazy(NvShader *cs) {
      if (stage == 2 && !j) return nil;   // missing geometry translation: the caller's red line says so
      NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", dir, pc];
      id<MTLLibrary> lib = lib_from_file(lp, &e);
@@ -136,7 +137,7 @@ index 6dd4225..19e80c3 100644
      if (!lib || !j) { MLOG("[RED] failed to load shader %s: %s", pc.UTF8String, e ? e.localizedDescription.UTF8String : "no reflection json"); shader_missing_note(pc.UTF8String); return nil; }
      if (![j[@"chain"] isEqual:@DMSH_CHAIN]) { MLOG("[RED] shader %s has translation chain version %s, but this host expects %s", pc.UTF8String, [[j[@"chain"] description] UTF8String], DMSH_CHAIN); return nil; }
      if (layer && !j[@"entry_layer"]) { MLOG("[RED] vertex shader %s has no layer entry points", pc.UTF8String); return nil; }
-@@ -12158,9 +12259,11 @@ static int progpf_first(NSString *pc) {
+@@ -12809,9 +12910,11 @@ static int progpf_first(NSString *pc) {
          return o;
      }
      uint64_t bt = bp_now(); o = shader_load_z(pc, stage, 0, zero, gen);
@@ -149,7 +150,7 @@ index 6dd4225..19e80c3 100644
      g_bp_lib_n++; g_bp_lib_ns += bp_now() - bt;
      return o;
  }
-@@ -12235,18 +12338,10 @@ static uint8_t prog_stage_bit(NSString *stage) {
+@@ -12886,18 +12989,10 @@ static uint8_t prog_stage_bit(NSString *stage) {
  static inline void *prog_fast(const prog_t *p) { return p && p == g_pg_lp && p->serial == g_pg_lser && g_ser_gen == g_pg_lgen ? (__bridge void *)g_pg_lpr : NULL; }
  static inline void *prog_get_v(const prog_t *p) { void *f = prog_fast(p); return f ? f : prog_get_ref(p); }
  #define PROG_GET(p) ((__bridge NvProg *)prog_get_v(p))   // into an __unsafe_unretained variable: no retain, release or autorelease
@@ -171,7 +172,7 @@ index 6dd4225..19e80c3 100644
          // Key = sha256(first 0x880 bytes of the control section + code area): many of Mario's shaders share a control section but differ in code (dm/gfx/tools/shader_split.py). It was computed at SetShaders (hle_nvn.c): by now the game may have freed the control section
          uint8_t md[8]; if (!prog_key(p, i, md)) MDIE("program stage %u has no shader key", i);
          NSString *k = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]];
-@@ -12267,12 +12362,59 @@ static uint8_t prog_stage_bit(NSString *stage) {
+@@ -12918,12 +13013,59 @@ static uint8_t prog_stage_bit(NSString *stage) {
          int st = stage_of(stage);
          if (st >= 6) MDIE("[RED] ray-tracing modules require a ray-tracing program builder");
          o->stages |= prog_stage_bit(stage);
@@ -232,7 +233,7 @@ index 6dd4225..19e80c3 100644
      if (p->serial) { serial_put(p->serial, o); return (__bridge void *)o; }   // the serial table holds it
      return (void *)CFAutorelease(CFBridgingRetain(o));   // a program with no serial: alive until the caller's pool drains, as a returned object was
  }
-@@ -14729,9 +14871,12 @@ static inline __attribute__((always_inline)) void udc_note_draw(__unsafe_unretai
+@@ -15414,9 +15556,12 @@ static inline __attribute__((always_inline)) void udc_note_draw(__unsafe_unretai
      // if nothing changed (stale argument blocks, PR #2249). It can when the bound combination is the next to be replaced: more than NCMP combinations, a hit on the oldest, then a miss
      if (&cp[i] == S.prog) i = next++ % NCMP;
      if (cp[i].serial) serial_del(cp[i].serial);
@@ -248,7 +249,7 @@ index 6dd4225..19e80c3 100644
      memset(&cp[i], 0, sizeof cp[i]); cp[i].magic = MAGIC('P', 'R', 'O', 'G'); cp[i].serial = nvn_new_serial(); serial_put(cp[i].serial, o);
      { static int once; if (!once++) MLOG("per-stage program binding: first combined program (vertex %s fragment %s)", o->sh[0] ? o->sh[0]->key : "-", o->sh[1] ? o->sh[1]->key : "-"); }
      return &cp[i];
-@@ -18075,7 +18220,13 @@ static int pre_later_take(PreLater *l, int wait) {
+@@ -18810,7 +18955,13 @@ static int pre_later_take(PreLater *l, int wait) {
  // run, a name in the library, under g_pre_fail_lock
  static _Atomic int g_pre_nolib; static NSString *g_pre_nolib_file;
  // Whether the library has the file: in its folder, in its image (msl_image_file), or in the DM_ROMFS shader trailer
@@ -263,7 +264,7 @@ index 6dd4225..19e80c3 100644
  // 1 (and the file noted) when the library lacks <key><suffix>
  static int pre_lib_absent(NSString *key, NSString *suffix) {
      NSString *name = [key stringByAppendingString:suffix];
-@@ -23471,6 +23622,18 @@ static void shader_prefetch_rest(void) {
+@@ -24774,6 +24925,18 @@ static void shader_prefetch_rest(void) {
      }
      NSUInteger n = keys.count; if (n < 2) return;   // one alone loads as fast where its draw needs it
      uint64_t t0 = bp_now(); int hy = hybrid_on();
@@ -282,7 +283,7 @@ index 6dd4225..19e80c3 100644
      NSMutableArray *res = [NSMutableArray arrayWithCapacity:n]; for (NSUInteger i = 0; i < n; i++) [res addObject:NSNull.null];
      dispatch_apply(n, DISPATCH_APPLY_AUTO, ^(size_t i) { @autoreleasepool {
          NvShader *o = shader_load_z(keys[i], stages[i].intValue, 0, depths[i].intValue, gen);
-@@ -27989,7 +28152,15 @@ static __attribute__((noinline, cold)) void draw_passdump_cold(__unsafe_unretain
+@@ -29495,7 +29658,15 @@ static __attribute__((noinline, cold)) void draw_passdump_cold(__unsafe_unretain
  static uint64_t g_draw_cur_ps_pass, g_draw_mp_pass, g_draw_mp_gen;
  static __unsafe_unretained id<MTLDepthStencilState> g_draw_cur_ds;
  static uint64_t g_draw_cur_ds_pass;
@@ -296,6 +297,6 @@ index 6dd4225..19e80c3 100644
 +    return 1;
 +}
 +static void draw(const p_draw *dw, const p_draw_idx *di) { cp_stamp start = cp_begin(); if (prog_pend_skip()) {} else if (dw && dw->prim == DM_PRIM_MESH_TASKS) mesh_tasks_draw(dw); else draw_(dw, di); cp_end(5, start); }   // prog_pend_skip: paches/0007
- static void draw_(const p_draw *dw, const p_draw_idx *di) {
-     draw_body(dw, di);
-     if (__builtin_expect(g_ks_armed, 0)) ks_finish();
+ // The pass dump's line for every attachment of a draw pass and the alias decision (see g_ad), for matching against a frame map
+ static void ad_dump(MTL4RenderPassDescriptor *d, int need, int relaxed) {
+     if (!passdump()) return;

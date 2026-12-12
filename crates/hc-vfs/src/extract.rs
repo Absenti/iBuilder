@@ -592,12 +592,55 @@ struct Ticket {
     size: u64,
 }
 
+/// Where a (RSA-2048, the only layout the reader takes) ticket keeps its title key type and its rights id.
+const TICKET_TITLE_KEY_TYPE_AT: u64 = 0x281;
+const TICKET_RIGHTS_ID_AT: u64 = 0x2A0;
+
 impl Ticket {
-    fn read_title_key(&self, f: &File, keys: &Keys, revision: u8) -> Result<[u8; 16], Error> {
-        if self.size < 0x190 {
+    /// The rights id the ticket itself holds (`0x2A0`), `None` when it is too short or unreadable.
+    fn embedded_rights_id(&self, f: &File) -> Option<[u8; 16]> {
+        if self.size < TICKET_RIGHTS_ID_AT + 16 {
+            return None;
+        }
+        let mut id = [0u8; 16];
+        f.read_exact_at(&mut id, self.offset + TICKET_RIGHTS_ID_AT)
+            .ok()?;
+        Some(id)
+    }
+
+    /// The title key for the NCA of rights id `rights_id`: only a common ticket (`title_key_type == 0`) is read, and one
+    /// that names another rights id is refused (C-2.8). The signature is not checked.
+    fn read_title_key(
+        &self,
+        f: &File,
+        keys: &Keys,
+        revision: u8,
+        rights_id: [u8; 16],
+    ) -> Result<[u8; 16], Error> {
+        if self.size < TICKET_RIGHTS_ID_AT + 16 {
             return Err(Error::Bad(format!(
                 "ticket .tik trop court ({:#x} octets)",
                 self.size
+            )));
+        }
+        let mut kind = [0u8; 1];
+        f.read_exact_at(&mut kind, self.offset + TICKET_TITLE_KEY_TYPE_AT)?;
+        if kind[0] != 0 {
+            return Err(Error::Unsupported(format!(
+                "ticket personnalisé (title_key_type = {}) : seul un ticket commun est lisible, \
+                 la clé titre d'un ticket personnalisé est chiffrée pour une console",
+                kind[0]
+            )));
+        }
+        // An all-zero rights id says nothing (synthetic tickets); any other must be the NCA's.
+        if let Some(id) = self.embedded_rights_id(f)
+            && id != [0u8; 16]
+            && id != rights_id
+        {
+            return Err(Error::Bad(format!(
+                "ticket .tik pour le rights id {}, pas celui de la NCA ({})",
+                crate::hierarchical_sha256::hex(&id),
+                crate::hierarchical_sha256::hex(&rights_id)
             )));
         }
         let kek = keys
@@ -862,7 +905,7 @@ fn section_key(
     let ticket = ticket.ok_or(Error::NoKey(
         "ticket .tik (NCA à rights id sans ticket dans le conteneur)",
     ))?;
-    ticket.read_title_key(f, keys, header.master_revision())
+    ticket.read_title_key(f, keys, header.master_revision(), header.rights_id())
 }
 
 impl<'a> SectionReader<'a> {
@@ -898,6 +941,23 @@ impl<'a> SectionReader<'a> {
         // turn plaintext into noise, so it is read as it comes and the section's numbers are only
         // wanted for their layout.
         let compressed = nca.body.is_some();
+        // A plain NCA's section must end inside the NCA's own entry (C-2.7): past it are the
+        // container's next entries. (A `.ncz` body is bounded by its own virtual reader.)
+        if !compressed
+            && section
+                .offset()
+                .checked_add(section.size())
+                .is_none_or(|end| end > nca.r.size)
+        {
+            return Err(Error::Bad(format!(
+                "{}: section {} (0x{:x}+0x{:x}) hors de l'entrée ({} octets)",
+                nca.r.name,
+                section.index,
+                section.offset(),
+                section.size(),
+                nca.r.size
+            )));
+        }
         let cipher = if compressed {
             Cipher::None
         } else {
@@ -1024,7 +1084,8 @@ impl<'a> SectionReader<'a> {
     /// Streams `len` bytes at `rel` into `w`, one decrypted chunk at a time.
     fn copy_range(&self, rel: u64, len: u64, w: &mut dyn Write) -> Result<u64, Error> {
         let align = self.align();
-        let mut scratch = vec![0u8; CHUNK + 0x200 + 16];
+        // Sized for this range, not a whole chunk: most ranges are a few KiB (IVFC, DirectArchive).
+        let mut scratch = vec![0u8; len.min(CHUNK as u64) as usize + 0x200 + 16];
         let mut done = 0u64;
         while done < len {
             let n = (len - done).min(CHUNK as u64) as usize;
@@ -1917,14 +1978,17 @@ fn choose_program<'a>(
     Ok((source[position], candidates, found))
 }
 
-/// The control NCA: same title as the program, else any; the highest key generation wins.
-fn choose_control(ncas: &[NcaEntry], title: u64) -> Option<usize> {
-    let mut best: Option<(usize, (u8, u8))> = None;
+/// The control NCA: same title as the program, else any; then one `listed` names (the update's
+/// own control, when base and update are one file and both controls carry the title); the highest
+/// key generation wins.
+fn choose_control(ncas: &[NcaEntry], title: u64, listed: &[[u8; 16]]) -> Option<usize> {
+    let mut best: Option<(usize, (u8, u8, u8))> = None;
     for (i, n) in ncas.iter().enumerate() {
         if n.h.content != Content::Control {
             continue;
         }
-        let score = ((n.h.title_id == title) as u8, n.h.generation);
+        let named = content_id(&n.r.name).is_some_and(|id| listed.contains(&id));
+        let score = ((n.h.title_id == title) as u8, named as u8, n.h.generation);
         if best.map(|(_, s)| score > s).unwrap_or(true) {
             best = Some((i, score));
         }
@@ -2038,15 +2102,19 @@ struct Source {
 }
 
 impl Source {
-    /// The ticket an NCA is opened with: the one named by its rights id when the container has it, else the container's first (what every programme read has always used).
+    /// The ticket an NCA is opened with: the one named by its rights id when the container has it, else the container's
+    /// first `.tik` only when the rights id it holds is the NCA's (C-2.8: never a blind fallback). `None` for an NCA
+    /// without a rights id (its key area holds its keys).
     fn ticket_for(&self, nca: &NcaEntry) -> Option<Ticket> {
-        if nca.h.has_rights_id() {
-            let id = nca.h.rights_id();
-            if let Some((_, t)) = self.tickets.iter().find(|(r, _)| *r == id) {
-                return Some(*t);
-            }
+        if !nca.h.has_rights_id() {
+            return None;
+        }
+        let id = nca.h.rights_id();
+        if let Some((_, t)) = self.tickets.iter().find(|(r, _)| *r == id) {
+            return Some(*t);
         }
         self.ticket
+            .filter(|t| t.embedded_rights_id(&self.f) == Some(id))
     }
 }
 
@@ -2096,6 +2164,13 @@ fn open_source(container: &Path, keys: &Keys, opts: &Options<'_>) -> Result<Sour
         .ok_or(Error::NoKey("header_key (32 octets)"))?;
     let mut ncas = Vec::new();
     for r in &pack.ncas {
+        if r.size < nca::HEADER_LEN as u64 {
+            opts.say(format!(
+                "extract: {}: entrée de {} octets, plus courte qu'un en-tête NCA",
+                r.name, r.size
+            ));
+            continue;
+        }
         let h = match Header::read_at(&f, r.offset, &header_key) {
             Ok(h) => h,
             Err(e) => {
@@ -2841,8 +2916,11 @@ fn base_program(ncas: &[NcaEntry], title: u64, cnmts: &[Cnmt]) -> Option<usize> 
 //   programmes, its update's version and its name;
 // * [`Options::title`] picks one: every chooser then only looks at programme NCAs **of that title
 //   id**, and the update merged is that title's CTR-Ex programme, never another's;
-// * with no title, a container whose CNMTs list **one** application (or none) reads exactly as
-//   before; one that lists several builds [`default_application_id`]: the application whose own
+// * with no title, a container whose CNMTs list **one** application reads that application's
+//   programmes only (its sub-programmes `application + n` are never the programme built, nor the
+//   update merged: the same measured failure on a single game holding base + update in one file);
+//   one listing none reads as before (every programme); one that lists several builds
+//   [`default_application_id`]: the application whose own
 //   programme (base programme + its update programme, both of the application's id: never a
 //   sub-programme) is the largest, ties to the lowest id.  The others are logged.
 // * base and update in two files, no title: when the base file lists exactly one application,
@@ -2887,20 +2965,23 @@ fn default_of(srcs: &[&Source], cnmts: &[Cnmt]) -> Option<u64> {
 }
 
 /// The title the choosers are restricted to: [`Options::title`] when given (checked against the
-/// programme NCAs of `srcs`), else the default application of a container of several, else `None`
-/// (one application or none: the choosers see every programme, as they always have).
+/// programme NCAs of `srcs`), else the default application of a container of several, else the one
+/// application listed when a programme of its id is there, else `None` (no application: the
+/// choosers see every programme, as they always have).
 fn resolve_title(
     srcs: &[&Source],
     cnmts: &[Cnmt],
     opts: &Options<'_>,
 ) -> Result<Option<u64>, Error> {
-    if let Some(t) = opts.title {
-        let held = srcs.iter().any(|s| {
+    let held = |t: u64| {
+        srcs.iter().any(|s| {
             s.ncas
                 .iter()
                 .any(|n| n.h.content == Content::Program && n.h.title_id == t)
-        });
-        if !held {
+        })
+    };
+    if let Some(t) = opts.title {
+        if !held(t) {
             return Err(Error::NoSuchTitle {
                 title: t,
                 applications: application_ids(cnmts),
@@ -2910,6 +2991,10 @@ fn resolve_title(
         return Ok(Some(t));
     }
     let apps = application_ids(cnmts);
+    if apps.len() == 1 && held(apps[0]) {
+        // one game: its own programmes only, never a sub-programme `application + n` (larger, or with the largest CTR-Ex section)
+        return Ok(Some(apps[0]));
+    }
     if apps.len() < 2 {
         return Ok(None);
     }
@@ -3094,7 +3179,7 @@ pub fn applications(c: &Opened, keys: &Keys, opts: &Options<'_>) -> Vec<Applicat
                     })
                 })
                 .collect();
-            let name = choose_control(&src.ncas, app).and_then(|i| {
+            let name = choose_control(&src.ncas, app, &[]).and_then(|i| {
                 let n = &src.ncas[i];
                 match control_file(&src.f, keys, n, src.ticket_for(n), opts, CONTROL_NACP) {
                     Ok(Some(nacp)) => nacp_name(&nacp),
@@ -3309,7 +3394,7 @@ pub fn extract_to_with(
         write_romfs(program, &facts, out_dir, &mut report, opts)?;
     }
 
-    match choose_control(&src.ncas, program.h.title_id) {
+    match choose_control(&src.ncas, program.h.title_id, &[]) {
         Some(i) => {
             let control = &src.ncas[i];
             opts.say(format!(
@@ -3573,7 +3658,15 @@ pub fn extract_with_update_with(
         write_merged_romfs(update, &merged, out_dir, &mut report, opts)?;
     }
 
-    match choose_control(&update_src.ncas, update.h.title_id) {
+    // the update's own control (its CNMT `0x81` lists it): base and update in one file hold two
+    // controls of the title, often of one key generation, the base's first
+    let update_id = content_id(&update.r.name);
+    let listed: Vec<[u8; 16]> = cnmts
+        .iter()
+        .filter(|c| c.kind == 0x81 && update_id.is_some_and(|id| c.contents.contains(&id)))
+        .flat_map(|c| c.contents.iter().copied())
+        .collect();
+    match choose_control(&update_src.ncas, update.h.title_id, &listed) {
         Some(i) => {
             let control = &update_src.ncas[i];
             opts.say(format!(
@@ -6933,6 +7026,116 @@ mod xts_tail_tests {
         let mut sink = Vec::new();
         assert!(reader.copy_range(u64::MAX - 3, 8, &mut sink).is_err());
         assert!(reader.copy_range(u64::MAX - 3, 0x2000, &mut sink).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod ticket_and_bounds_tests {
+    use super::*;
+    use crate::testgen as g;
+
+    fn header(rights_id: [u8; 16]) -> Header {
+        let mut raw = vec![0u8; nca::HEADER_LEN];
+        raw[0x200..0x204].copy_from_slice(b"NCA3");
+        raw[0x230..0x240].copy_from_slice(&rights_id);
+        Header {
+            content: Content::Program,
+            generation: 0,
+            kaek_index: 0,
+            size: 0,
+            title_id: 0,
+            context_id: 0,
+            raw,
+        }
+    }
+
+    fn entry(size: u64, rights_id: [u8; 16]) -> NcaEntry {
+        NcaEntry {
+            r: NcaRef {
+                name: "x.nca".into(),
+                offset: 0,
+                size,
+                ncz: false,
+                envelope: ncz::Envelope::Pfs0,
+            },
+            h: header(rights_id),
+            body: None,
+        }
+    }
+
+    fn tik(kind: u8, rid: [u8; 16]) -> Vec<u8> {
+        let mut t = vec![0u8; 0x2C0];
+        t[0x281] = kind;
+        t[0x2A0..0x2B0].copy_from_slice(&rid);
+        t
+    }
+
+    fn file(tag: &str, bytes: &[u8]) -> (PathBuf, File) {
+        let path = std::env::temp_dir().join(format!("hc-vfs-c2-{tag}-{}.bin", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let f = File::open(&path).unwrap();
+        (path, f)
+    }
+
+    /// C-2.8: a personalized ticket is refused by name, a ticket naming another rights id is refused, a common one of
+    /// this rights id is read.
+    #[test]
+    fn only_a_common_ticket_of_the_ncas_rights_id_gives_a_title_key() {
+        let keys = Keys::parse(&g::keys_text_with_titlekek()).unwrap();
+        let rid = [0x01; 16];
+        let mut bytes = tik(1, rid);
+        bytes.extend(tik(0, [0x02; 16]));
+        bytes.extend(tik(0, rid));
+        let (path, f) = file("tik", &bytes);
+        let at = |i: u64| Ticket {
+            offset: i * 0x2C0,
+            size: 0x2C0,
+        };
+        assert!(matches!(
+            at(0).read_title_key(&f, &keys, 0, rid),
+            Err(Error::Unsupported(m)) if m.contains("personnalisé")
+        ));
+        assert!(matches!(
+            at(1).read_title_key(&f, &keys, 0, rid),
+            Err(Error::Bad(_))
+        ));
+        assert!(at(2).read_title_key(&f, &keys, 0, rid).is_ok());
+
+        // ticket_for: no blind fallback to the container's first .tik
+        let src = |ticket| Source {
+            f: f.try_clone().unwrap(),
+            kind: "NSP",
+            ncas: Vec::new(),
+            ticket: Some(ticket),
+            tickets: Vec::new(),
+        };
+        assert!(src(at(1)).ticket_for(&entry(0x4000, rid)).is_none());
+        assert_eq!(
+            src(at(2)).ticket_for(&entry(0x4000, rid)).map(|t| t.offset),
+            Some(0x580)
+        );
+        assert!(src(at(2)).ticket_for(&entry(0x4000, [0; 16])).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// C-2.7: a section that runs past the NCA's entry in the container is refused.
+    #[test]
+    fn a_section_past_the_ncas_entry_is_refused() {
+        let (path, f) = file("bounds", &[0u8; 0x1000]);
+        let keys = Keys::parse(&g::keys_text()).unwrap();
+        let section = Section {
+            index: 0,
+            start_block: 6,
+            end_block: 8, // 0xC00..0x1000
+            fs_type: 1,
+            encryption: 1,
+        };
+        assert!(matches!(
+            SectionReader::open(&f, &entry(0xE00, [0; 16]), section, &keys, None),
+            Err(Error::Bad(m)) if m.contains("hors de l'entrée")
+        ));
+        assert!(SectionReader::open(&f, &entry(0x1000, [0; 16]), section, &keys, None).is_ok());
         let _ = std::fs::remove_file(&path);
     }
 }

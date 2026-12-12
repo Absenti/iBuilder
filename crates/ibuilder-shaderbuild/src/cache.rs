@@ -638,18 +638,8 @@ impl Store {
     pub fn lookup(&self, digest: &str) -> Option<Stored> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         if let Some(pack) = &self.pack_cas
-            && let Ok(Some((meta, files))) = pack.get_and_pin(digest)
+            && let Ok(Some((meta, files_table))) = pack.get_header_and_pin(digest)
         {
-            let mut off = 0u64;
-            let files_table = files
-                .into_iter()
-                .map(|(n, d)| {
-                    let l = d.len() as u64;
-                    let row = (n, off, l);
-                    off += l;
-                    row
-                })
-                .collect();
             return Some(Stored {
                 path: PathBuf::new(),
                 meta,

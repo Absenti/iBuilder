@@ -271,7 +271,8 @@ unsafe fn cstr(p: *const c_char) -> Option<String> {
 /// `buf` is NULL or valid for `cap` bytes.
 unsafe fn fill(buf: *mut c_char, cap: c_int, s: &str) -> c_int {
     if !buf.is_null() && cap > 0 {
-        let n = s.len().min(cap as usize - 1);
+        // cut on a character boundary: a truncated text stays valid UTF-8 for the caller
+        let n = s.floor_char_boundary(s.len().min(cap as usize - 1));
         // SAFETY: n + 1 <= cap bytes are written into the caller's buffer.
         unsafe {
             std::ptr::copy_nonoverlapping(s.as_ptr(), buf as *mut u8, n);
@@ -1772,7 +1773,8 @@ pub unsafe extern "C" fn ibuilder_parse_stage(
         // SAFETY: NUL-terminated by contract.
         let p = parse_stage(&unsafe { cstr(line) }.unwrap_or_default());
         let mut text = [0 as c_char; 256];
-        for (i, b) in p.text.bytes().take(255).enumerate() {
+        let cut = p.text.floor_char_boundary(255); // whole characters only: the C string stays valid UTF-8
+        for (i, b) in p.text[..cut].bytes().enumerate() {
             text[i] = b as c_char;
         }
         // SAFETY: writable by contract.
@@ -2289,6 +2291,30 @@ mod tests {
     fn text_of(p: *const c_char) -> String {
         // SAFETY: `with_c_line` hands a NUL-terminated string that lives for the call.
         unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+
+    /// A text cut to the caller's buffer, or to the stage's 255 bytes, is cut between characters: the C string stays valid UTF-8.
+    #[test]
+    fn a_truncated_text_stays_valid_utf8() {
+        let mut buf = [0 as c_char; 4];
+        // SAFETY: 4 writable bytes.
+        assert_eq!(unsafe { fill(buf.as_mut_ptr(), 4, "aaé") }, 4);
+        // SAFETY: `fill` NUL-terminated it.
+        let got = unsafe { CStr::from_ptr(buf.as_ptr()) };
+        assert_eq!(got.to_str().unwrap(), "aa");
+        let line = CString::new(format!("stage 1/5: {}", "é".repeat(200))).unwrap();
+        let mut st = IbuilderStage {
+            valid: 0,
+            step: 0,
+            of: 0,
+            fraction: 0.0,
+            text: [0; 256],
+        };
+        // SAFETY: a NUL-terminated line, a writable stage.
+        unsafe { ibuilder_parse_stage(line.as_ptr(), &mut st) };
+        // SAFETY: the text is NUL-terminated (256 bytes, 255 at most written).
+        let text = unsafe { CStr::from_ptr(st.text.as_ptr()) };
+        assert!(text.to_str().is_ok(), "{text:?}");
     }
 
     /// The line a C callback gets: NUL-terminated, an inner NUL made a space (as `c_string`), the thread's buffer reused, and a call made from inside a callback still served.

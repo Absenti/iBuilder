@@ -1,0 +1,104 @@
+# engine-patches-next/load/: for nxnative 12809b7 (LNPANDY/NX2Apple 3eaf86bc main). (1) tools/build_host_ios.sh compiles the C++ sources (dm/gfx/vk/vk_spirv.cpp, the Vulkan layer's runtime SPIR-V -> MSL fallback) and the vendored dm/third_party/spirv-cross as libspirv-cross-<platform>.a, and load/prebuild_loadable.sh links it with -lc++: without it vk_spirv_translate/vk_spirv_free became generated 'return 0' stand-ins. (2) upstream DmGamepad.m has one touch layout plus Tap and no dm_pad_layout*: front_pad.m defines them over dm_pad_tap* (0 = the pad, 2 = Tap, 1 never offered), and the editor (front_edit.m) drops its 2D/3D switch when 3D is not offered. Without it the three were 'return 0' stand-ins and the gear's Controller layout menu was empty.
+
+diff --git a/load/front_pad.m b/load/front_pad.m
+--- a/load/front_pad.m
++++ b/load/front_pad.m
+@@ -40,9 +40,14 @@
+ 
+ UIView *dm_gamepad_view(CGRect frame);                  // DmGamepad.m
+ void dm_gamepad_arrange(UIView *view, DmLayout layout); // DmGamepad.m
+-int dm_pad_layout(void);                                // DmGamepad.m: 0 = 2D, 1 = 3D, 2 = Tap
+-bool dm_pad_layout_offered(int layout);                 // DmGamepad.m
+-void dm_pad_layout_set(int layout);                     // DmGamepad.m
++bool dm_pad_tap(void);                                  // DmGamepad.m
++bool dm_pad_tap_offered(void);                          // DmGamepad.m: handheld only
++void dm_pad_tap_set(bool on);                           // DmGamepad.m
++// nxnative 12809b7 (NX2Apple 3eaf86bc) has one touch layout plus Tap, and no dm_pad_layout*: these keep the gear's
++// menu and the editor (front_edit.m) on that API. 0 = the pad, 2 = Tap; 1 (the old 3D layout) is never offered.
++int dm_pad_layout(void) { return dm_pad_tap() ? 2 : 0; }
++bool dm_pad_layout_offered(int layout) { return layout == 0 || (layout == 2 && dm_pad_tap_offered()); }
++void dm_pad_layout_set(int layout) { if (layout == 0 || layout == 2) dm_pad_tap_set(layout == 2); }
+ 
+ #define DM_EXPORT __attribute__((visibility("default")))
+ 
+diff --git a/load/front_edit.m b/load/front_edit.m
+--- a/load/front_edit.m
++++ b/load/front_edit.m
+@@ -11,6 +11,7 @@
+ void dm_gamepad_reset(void);                 // DmGamepad.m: releases every key and touch
+ int dm_pad_layout(void);
+ void dm_pad_layout_set(int layout);
++bool dm_pad_layout_offered(int layout);   // front_pad.m
+ 
+ static TlLayout g_tl;
+ static BOOL g_tl_loaded;
+@@ -128,7 +129,7 @@
+              *def = panel_button(@"Save as default", [UIColor colorWithWhite:0.45 alpha:1], self, @selector(saveDefault)),
+              *done = panel_button(@"Done", UIColor.systemBlueColor, self, @selector(done));
+     UIStackView *col = [[UIStackView alloc] initWithArrangedSubviews:@[
+-        [self row:@[_title, _layoutPick]],
++        [self row:dm_pad_layout_offered(1) ? @[_title, _layoutPick] : @[_title]],   // one touch layout since nxnative 12809b7: no 2D/3D switch
+         [self row:@[sl, _size, _sizeValue]], [self row:@[ol, _opacity, _opacityValue]],
+         [self row:@[reset, def, cancel, done]]]];
+     col.axis = UILayoutConstraintAxisVertical; col.spacing = 6; col.translatesAutoresizingMaskIntoConstraints = NO;
+diff --git a/load/prebuild_loadable.sh b/load/prebuild_loadable.sh
+--- a/load/prebuild_loadable.sh
++++ b/load/prebuild_loadable.sh
+@@ -172,6 +172,8 @@
+ # cutscenes could not decode (and dav1d_open returned 0 with a NULL context). They are real libraries now.
+ VIDEO_LIBS=("$REPO/out-video/libvpx-$PLATFORM.a" "$REPO/out-video/libdav1d-$PLATFORM.a")
+ [ -f "$OUT/libopus-$PLATFORM.a" ] && VIDEO_LIBS+=("$OUT/libopus-$PLATFORM.a")
++# nxnative 1b7ed330: vk_spirv.cpp's SPIRV-Cross (tools/build_host_ios.sh 4c) and the C++ runtime it needs
++[ -f "$OUT/libspirv-cross-$PLATFORM.a" ] && VIDEO_LIBS+=("$OUT/libspirv-cross-$PLATFORM.a" -lc++)
+ if [ ! -f "${VIDEO_LIBS[0]}" ] || [ ! -f "${VIDEO_LIBS[1]}" ]; then
+     ENGINE="$ENGINE" bash "$REPO/tools/build_video_ios.sh" || { echo "build_video_ios.sh FAILED"; exit 1; }
+ fi
+diff --git a/tools/build_host_ios.sh b/tools/build_host_ios.sh
+--- a/tools/build_host_ios.sh
++++ b/tools/build_host_ios.sh
+@@ -144,6 +144,9 @@
+ done
+ 
+ CFLAGS=(-O2 -g -Wall -Wno-unused-function -fobjc-arc -target "$TRIPLE" -isysroot "$SDK")
++# C++ sources (nxnative 1b7ed330: dm/gfx/vk/vk_spirv.cpp over the vendored SPIRV-Cross), as dm/host/Makefile's HOST_CXXFLAGS
++SPIRV_CROSS="$ENGINE/dm/third_party/spirv-cross"
++CXXFLAGS=(-O2 -g -Wall -Wno-unused-function -std=c++17 -target "$TRIPLE" -isysroot "$SDK" -I"$SPIRV_CROSS")
+ 
+ # `: > results.tsv` must exist before parallel writers append (xargs >| would race otherwise)
+ : > "$OBJ/results.tsv"
+@@ -153,12 +156,16 @@
+   echo 'src="$1"; ENGINE="$2"; OBJ="$3"'
+   printf 'CFLAGS=(%s)\n' "$(printf '%q ' "${CFLAGS[@]}")"
+   printf 'INCS=(%s)\n'   "$(printf '%q ' "${INCS[@]}")"
++  printf 'CXXFLAGS=(%s)\n' "$(printf '%q ' "${CXXFLAGS[@]}")"
+   cat <<'HELP'
+ flat="$(echo "$src" | sed "s#$ENGINE/dm/##; s#/#__#g").o"
+ # gen_build.py renames main.c's entry point to dm_main for the framework (the app calls it after dlopen);
+ # the archive keeps the same shape so it links as a framework executable.
+ EXTRA=(); case "$(basename "$src")" in main.c) EXTRA=(-Dmain=dm_main);; esac
+-clang "${CFLAGS[@]}" "${INCS[@]}" "${EXTRA[@]}" -c "$src" -o "$OBJ/$flat" >"$OBJ/$flat.log" 2>&1
++case "$src" in
++    *.cpp) clang++ "${CXXFLAGS[@]}" "${INCS[@]}" -c "$src" -o "$OBJ/$flat" >"$OBJ/$flat.log" 2>&1 ;;
++    *)     clang "${CFLAGS[@]}" "${INCS[@]}" "${EXTRA[@]}" -c "$src" -o "$OBJ/$flat" >"$OBJ/$flat.log" 2>&1 ;;
++esac
+ rc=$?
+ if [ $rc -eq 0 ]; then echo "OK   $flat $src" >>"$OBJ/results.tsv"
+ else echo "FAIL $flat $src" >>"$OBJ/results.tsv"; fi
+@@ -221,4 +228,17 @@
+     ar rcs "$OUT/libopus-$PLATFORM.a" $OPUS_OBJS
+     say "== 4b. $OUT/libopus-$PLATFORM.a: $(ls -l "$OUT/libopus-$PLATFORM.a" | awk '{print $5}') bytes, $(echo "$OPUS_OBJS" | wc -l | tr -d ' ') objects =="
+ fi
++# 4c. vendored SPIRV-Cross (nxnative 1b7ed330: the Vulkan layer's runtime SPIR-V -> MSL fallback, dm/gfx/vk/vk_spirv.cpp), hidden like libopus
++if [ -d "$SPIRV_CROSS" ]; then
++    SPVC_OBJ="$OUT/spirv-cross-obj-$PLATFORM"; rm -rf "$SPVC_OBJ"; mkdir -p "$SPVC_OBJ"
++    for src in "$SPIRV_CROSS"/*.cpp; do
++        clang++ -O2 -g -std=c++17 -fvisibility=hidden -target "$TRIPLE" -isysroot "$SDK" -I"$SPIRV_CROSS" \
++            -c "$src" -o "$SPVC_OBJ/$(basename "${src%.cpp}").o" > "$SPVC_OBJ/$(basename "$src").log" 2>&1 &
++    done
++    wait
++    [ "$(ls "$SPVC_OBJ"/*.o 2>/dev/null | wc -l)" -eq "$(ls "$SPIRV_CROSS"/*.cpp | wc -l)" ] || { say "SPIRV-Cross compile FAILED (logs: $SPVC_OBJ)"; exit 1; }
++    rm -f "$OUT/libspirv-cross-$PLATFORM.a"
++    ar rcs "$OUT/libspirv-cross-$PLATFORM.a" "$SPVC_OBJ"/*.o
++    say "== 4c. $OUT/libspirv-cross-$PLATFORM.a: $(ls -l "$OUT/libspirv-cross-$PLATFORM.a" | awk '{print $5}') bytes, $(ls "$SPVC_OBJ"/*.o | wc -l | tr -d ' ') objects =="
++fi
+ say "log: $LOG   per-source logs: $OBJ/*.log"

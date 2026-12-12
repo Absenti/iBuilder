@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Security
 
 struct SettingsView: View {
     @EnvironmentObject private var library: LibraryStore
@@ -8,6 +9,8 @@ struct SettingsView: View {
     @State private var identifier: String = "—"
     @State private var pickingP12 = false
     @State private var pendingP12: Data?
+    /// the picked .p12 is being read (an iCloud file evicted from the device is downloaded first)
+    @State private var readingP12 = false
     @State private var passphrase = ""
     @State private var askingPassphrase = false
     @State private var identityStatus = ""
@@ -241,6 +244,7 @@ struct SettingsView: View {
                                         .foregroundStyle(Theme.text)
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(readingP12)
                                 Button {
                                     sideStoreCert.openSideStore()
                                 } label: {
@@ -266,12 +270,34 @@ struct SettingsView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         })
                     .safeFileImporter(isPresented: $pickingP12, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
+                        // « Annuler » in the copy picker (ImportMode.copyOnly) comes back as userCancelled: not a failure
+                        if case .failure(let error) = result, (error as? CocoaError)?.code != .userCancelled {
+                            identityNote = String(localized: "Le fichier .p12 n'a pas pu être ouvert : \(error.localizedDescription)")
+                        }
                         if case .success(let urls) = result, let url = urls.first {
-                            let scoped = url.startAccessingSecurityScopedResource()
-                            pendingP12 = try? Data(contentsOf: url)
-                            if scoped { url.stopAccessingSecurityScopedResource() }
-                            askingPassphrase = pendingP12 != nil
-                            passphrase = ""
+                            // read off the main thread through a file coordinator (as ProfilePacksCard does): an iCloud .p12 not on the device is downloaded first
+                            readingP12 = true
+                            Task {
+                                let (data, reason): (Data?, String?) = await Task.detached { () -> (Data?, String?) in
+                                    let scoped = url.startAccessingSecurityScopedResource()
+                                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                                    var err: NSError?
+                                    var read: Data?
+                                    var readError: Error?
+                                    NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &err) { u in
+                                        do { read = try Data(contentsOf: u) } catch { readError = error }
+                                    }
+                                    return (read, (err ?? readError)?.localizedDescription)
+                                }.value
+                                readingP12 = false
+                                pendingP12 = data
+                                passphrase = ""
+                                if data == nil {
+                                    identityNote = reason.map { String(localized: "Le fichier .p12 n'a pas pu être lu : \($0)") }
+                                        ?? String(localized: "Le fichier .p12 n'a pas pu être lu.")
+                                }
+                                askingPassphrase = data != nil
+                            }
                         }
                     }
                     .alert("Phrase du .p12", isPresented: $askingPassphrase) {
@@ -349,12 +375,16 @@ struct SettingsView: View {
             .alert("Vider « \(String(localized: "Exports")) » ?",
                    isPresented: Binding(get: { clearingExports != nil }, set: { if !$0 { clearingExports = nil } })) {
                 Button("Vider", role: .destructive) {
+                    let bytes = clearingExports ?? 0
                     clearingExports = nil
                     // the state may have changed while the confirmation was up
                     guard !exportsBusy else { freed = (Self.exportsBusyText, false); return }
-                    let n = Storage.clearExports()
-                    freed = (String(localized: "Exports supprimés : \(ByteCountFormatter.string(fromByteCount: n, countStyle: .file))"), true)
-                    reloadSaves()
+                    // off the main thread, the size the alert announced (not walked again)
+                    Task {
+                        let n = await Storage.clearExports(bytes: bytes)
+                        freed = (String(localized: "Exports supprimés : \(ByteCountFormatter.string(fromByteCount: n, countStyle: .file))"), true)
+                        reloadSaves()
+                    }
                 }
                 Button("Annuler", role: .cancel) { clearingExports = nil }
             } message: {
@@ -379,7 +409,7 @@ struct SettingsView: View {
                     importJKSV(URL(fileURLWithPath: ProcessInfo.processInfo.arguments[i + 1]), into: first)
                 }
                 // `-exportSaves` runs one export and writes the outcome where a test can read it.
-                if ProcessInfo.processInfo.arguments.contains("-exportSaves"), let first = saves.first {
+                if ProcessInfo.processInfo.arguments.contains("-exportSaves"), let first = saves.first(where: \.hasSave) {
                     let url = Saves.export(first)
                     let line = "export: \(url?.path ?? "nil") bytes \(url.map { Storage.size(of: $0) } ?? 0)\n"
                     let diag = Engine.documents.appendingPathComponent(".diag", isDirectory: true)
@@ -560,7 +590,7 @@ struct SettingsView: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(save.name).font(.hyper(13, .semibold)).foregroundStyle(Theme.text)
                 Spacer(minLength: 6)
-                Text(sizeText(save.bytes)).font(.hyper(10)).foregroundStyle(Theme.dim)
+                Text(save.hasSave ? sizeText(save.bytes) : String(localized: "Aucune sauvegarde")).font(.hyper(10)).foregroundStyle(Theme.dim)
             }
             if let date = save.date {
                 Text(verbatim: String(localized: "sauvegarde du \(Saves.humanStamp.string(from: date))"))
@@ -568,9 +598,12 @@ struct SettingsView: View {
             }
             HStack(spacing: 6) {
                 Button { takeSnapshot(save) } label: { smallPill("Snapshot maintenant") }
+                    .disabled(!save.hasSave).opacity(save.hasSave ? 1 : 0.4)
                 Button { exportSave(save) } label: { smallPill("Exporter") }
+                    .disabled(!save.hasSave).opacity(save.hasSave ? 1 : 0.4)
                 Menu {
                     Button { exportJKSV(game: save.name, folder: Saves.liveSave(save.id)) } label: { Label("Exporter vers JKSV", systemImage: "square.and.arrow.up") }
+                        .disabled(!save.hasSave)
                     Button { jksvTarget = save; jksvPicking = true } label: { Label("Importer une sauvegarde JKSV…", systemImage: "square.and.arrow.down") }
                         .disabled(chain.running)
                 } label: { smallPill(verbatim: "JKSV") }
@@ -714,6 +747,7 @@ struct SettingsView: View {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let r = JKSV.importBackup(from: url, titleID: save.id, gameName: save.name)
         freed = (r.message, r.ok)
+        if r.ok { SaveSyncCheck.shared.clear(titleID: save.id) }
         jksvTarget = nil
         reloadSaves()
     }
@@ -772,7 +806,7 @@ struct SettingsView: View {
             guard let bar = job.key.firstIndex(of: "|") else { return false }
             return URL(fileURLWithPath: String(job.key[job.key.index(after: bar)...])).resolvingSymlinksInPath().path.hasPrefix(dir)
         }
-        return chain.running || RunJournal.running || prep.busyElsewhere || prep.current != nil || uploading
+        return chain.running || RunJournal.running || prep.busyElsewhere || prep.current != nil || prep.clearing || uploading
     }
 
     private static var exportsBusyText: String {
@@ -830,7 +864,7 @@ struct SettingsView: View {
 
     /// The one reload the card needs: saves, their snapshots, exports and the storage totals.
     private func reloadSaves() {
-        saves = Saves.all()
+        saves = Saves.all(includeWithoutSave: true)
         exports = Saves.exports()
         var map: [String: [Saves.Snapshot]] = [:]
         for save in saves { map[save.id] = Saves.snapshots(for: save.id) }
@@ -891,6 +925,15 @@ struct SettingsView: View {
     private func storeP12() {
         defer { pendingP12 = nil; passphrase = "" }
         guard let data = pendingP12 else { return }
+        // A passphrase iOS says is wrong never replaces a working certificate. Only that answer refuses: iOS cannot
+        // read a .p12 without a MAC (SideStore's export) or some legacy RC2 ones (errSecDecode), which zsign
+        // (OpenSSL with its legacy provider) signs with, so those are stored as before.
+        var items: CFArray?
+        let options: NSDictionary = [kSecImportExportPassphrase as String: passphrase]
+        if SecPKCS12Import(data as CFData, options, &items) == errSecAuthFailed {
+            identityNote = String(localized: "Mauvaise phrase pour ce .p12 : rien n'a été importé, ton certificat actuel est conservé.")
+            return
+        }
         let rc = data.withUnsafeBytes { raw -> Int32 in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
             return passphrase.withCString { gameapp_identity_store_bytes(base, data.count, $0) }
@@ -906,7 +949,7 @@ struct SettingsView: View {
         }
         readFacts()
         storage = Storage.breakdown()
-        saves = Saves.all()
+        saves = Saves.all(includeWithoutSave: true)
         exports = Saves.exports()
     }
 }

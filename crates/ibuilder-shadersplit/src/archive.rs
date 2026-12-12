@@ -37,6 +37,9 @@ pub fn yaz0_size(s: &[u8]) -> usize {
 
 pub fn yaz0(s: &[u8], label: &str) -> Res<Vec<u8>> {
     let n = yaz0_size(s);
+    if n > inflate::MAX_DECODED {
+        red!("{label}: {}", inflate::cap_error(inflate::MAX_DECODED));
+    }
     let mut out: Vec<u8> = Vec::with_capacity(n.min(64 << 20));
     let mut si = 16usize;
     macro_rules! byte {
@@ -2659,6 +2662,19 @@ mod tests {
         assert_eq!(yaz0(&s, "t").unwrap(), b"abcabcz");
         s.truncate(s.len() - 1);
         assert!(yaz0(&s, "t").is_err());
+    }
+
+    #[test]
+    fn yaz0_rejects_declared_size_over_cap() {
+        let mut s = b"Yaz0".to_vec();
+        s.extend_from_slice(&((inflate::MAX_DECODED as u32) + 1).to_be_bytes());
+        s.extend_from_slice(&[0; 8]);
+        let err = yaz0(&s, "bomb.szs").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&inflate::cap_error(inflate::MAX_DECODED)),
+            "unexpected error: {msg}"
+        );
     }
 
     #[test]

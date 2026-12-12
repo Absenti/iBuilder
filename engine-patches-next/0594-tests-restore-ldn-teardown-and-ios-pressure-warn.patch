@@ -1,9 +1,10 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): t_ldn.c: beside upstream's check_nacp_lcid
 # engine-patches-next only: tests: restore t_ldn check_shell_teardown (from dropped 0567) and t_pso_warm warn-level pressure check under DM_NVN_MEM_PRESSURE=1 (from 0583).
 #
 # WHAT IT CHANGES: dm/host/tests/t_ldn.c (+6 checks in check_shell_teardown), dm/gfx/tests/t_pso_warm.m (+2 checks for g_mp_n[1] under DM_NVN_MEM_PRESSURE=1). Chain identity unchanged.
 #
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
-index b7601c2..1674aae 100644
+index a106fda..53373c6 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
 @@ -455,6 +455,14 @@ static void tail_floor_case(void) {
@@ -22,11 +23,11 @@ index b7601c2..1674aae 100644
      warm_load_begin(); warm_budget_begin(0); warm_tail_floor_begin();
      EXPECT("unbounded prewarm: no tail floor", 0, (long)atomic_load(&g_warm_avail_floor));
 diff --git a/dm/host/tests/t_ldn.c b/dm/host/tests/t_ldn.c
-index f849488..ef72a93 100644
+index 16ace5d..f6e4c04 100644
 --- a/dm/host/tests/t_ldn.c
 +++ b/dm/host/tests/t_ldn.c
-@@ -471,6 +471,19 @@ static void check_nacp_lcid(void) {
-     unsetenv("DM_CONTROL_NACP");
+@@ -463,6 +463,19 @@ static void check_profile_lcid(void) {
+     CHECK(ldn_resolve_lcid(&ctx, 0x0100123456780000ull) == 0x0100123456780000ull, "ldn_resolve_lcid preserves explicit lcid");
  }
  
 +static void check_shell_teardown(void) {
@@ -45,7 +46,7 @@ index f849488..ef72a93 100644
  int main(void) {
      check_profile_lcid();
      check_offline_hooks();
-@@ -478,6 +491,7 @@ int main(void) {
+@@ -470,6 +483,7 @@ int main(void) {
      check_pktinfo_send();
      check_nacp_lcid();
      check_loopback_room();

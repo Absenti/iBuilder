@@ -996,6 +996,17 @@ pub fn build_shaders(ctx: &mut Ctx) -> Result<Option<PathBuf>> {
 }
 
 fn build_shaders_with_mode(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> {
+    let r = nvn_library(ctx, mode);
+    // an NVN game that also draws through OpenGL (crate::glcapture): its GLSL is in `main`, still there at build time, so `gl/` is made before the first boot
+    let exe_dir = ctx.cfg.get_or("exe_dir", "").to_string();
+    if let (Ok(Some(_)), Some(tid), false) = (&r, ctx.title_id(), exe_dir.is_empty()) {
+        let main_nso = Path::new(&exe_dir).join("main");
+        crate::glcapture::from_game(ctx, &tid, &main_nso);
+    }
+    r
+}
+
+fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> {
     let tid = ctx.title_id();
     let chain = ctx.cfg.get_or("shader_chain", "").to_string();
     let Some(tid) = tid.filter(|_| !chain.is_empty()) else {

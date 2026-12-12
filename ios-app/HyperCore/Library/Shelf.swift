@@ -320,11 +320,13 @@ final class Shelf: ObservableObject {
             case .base: baseExternals.append(ext)
             }
         }
+        // games/ and imports/ listed once for every game's DLCs, not once per game (`DLCStore.files`)
+        let dlcListing = DLCStore.listing()
         func extras(_ id: String?) -> String? {
             guard let id = id?.uppercased(), !id.isEmpty else { return nil }
             var parts: [String] = []
             if updates[id] != nil || externalUpdates[id] != nil { parts.append(String(localized: "mise à jour")) }
-            let storedDLCs = DLCStore.files(id)
+            let storedDLCs = DLCStore.files(id, listing: dlcListing)
             let extDLCPaths = externalDLCs[id]?.map(\.name) ?? []
             let dlcCount = Set(storedDLCs.map(\.lastPathComponent) + extDLCPaths).count
             let totalDLC = (dlcCount > 0 || DLCStore.listExists(id)) ? dlcCount : (dlcs[id] ?? 0)
@@ -344,6 +346,22 @@ final class Shelf: ObservableObject {
         func externalFor(_ g: GameEntry) -> ExternalGame? {
             if let e = baseExternals.first(where: { Self.tid(of: $0)?.caseInsensitiveCompare(g.id) == .orderedSame }) { return e }
             return baseExternals.first { Self.clean($0.name).caseInsensitiveCompare(g.name) == .orderedSame || $0.name.caseInsensitiveCompare(g.name) == .orderedSame }
+        }
+        /// a built game whose local file was removed, when a base copy still sits on a NAS source:
+        /// attached to the built item so the game sheet can offer « Télécharger depuis la NAS » instead of only a greyed « Reconstruire »
+        let baseRemotes = sources.files.filter { r in
+            let rTid = (r.titleId ?? FolderScan.titleId(in: r.name))?.uppercased()
+            if case .base = ContentKind.of(titleId: rTid) { return true }
+            return false
+        }
+        func remoteFor(_ g: GameEntry) -> RemoteFile? {
+            if let r = baseRemotes.first(where: { ($0.titleId ?? FolderScan.titleId(in: $0.name))?.caseInsensitiveCompare(g.id) == .orderedSame }) {
+                return r
+            }
+            return baseRemotes.first {
+                Self.clean($0.display).caseInsensitiveCompare(g.name) == .orderedSame
+                    || Self.clean($0.name).caseInsensitiveCompare(g.name) == .orderedSame
+            }
         }
 
         // built games
@@ -400,6 +418,14 @@ final class Shelf: ObservableObject {
                 if chain.currentContainer == extFile {
                     if chain.buildRunning { item.state = .building; item.progress = chain.stageFraction }
                     else if chain.pausedContainer == extFile { item.state = .paused }
+                }
+            }
+            if entry == nil, item.external == nil, let rem = remoteFor(g) {
+                item.remote = rem
+                if item.kind.isEmpty { item.kind = (rem.name as NSString).pathExtension.uppercased() }
+                if item.size == 0 { item.size = rem.size }
+                if let st = sources.downloads[rem.id] {
+                    item.downloadState = st
                 }
             }
             if (entry != nil || item.external != nil), let upd = Self.newestUpdate(updates[g.id.uppercased()] ?? []), g.built, builtWithoutUpdate(g, newest: upd) { item.updateAvailable = true }
@@ -543,14 +569,19 @@ final class Shelf: ObservableObject {
             let extDLCs = Self.externalDLCs(for: tid, library: library)
             chain.start(game: item.game, container: nil, update: upd, external: ext, titleId: tid, externalUpdate: extUpd, externalDLCs: extDLCs)
         } else {
-            return   // nothing to build from: no heat watch left running for a run that never started
+            // nothing to build from: no heat watch left running for a run that never started, and the person is told why
+            notice = EngineRebuildBannerLogic.sourceMissing(hasSource: false)
+            return
         }
         queue.startHeat()
     }
 
     func enqueue(_ item: ShelfItem, library: LibraryStore, chain: ChainRunner, queue: BuildQueue) {
         if let why = DeviceCompat.blockReason { notice = why; return }
-        guard let file = item.fileName ?? item.external.map({ $0.name + "." + $0.kind.lowercased() }) else { return }
+        guard let file = item.fileName ?? item.external.map({ $0.name + "." + $0.kind.lowercased() }) else {
+            notice = EngineRebuildBannerLogic.sourceMissing(hasSource: false)
+            return
+        }
         var line = queue.add(name: file, display: item.name, rebuild: item.state == .built,
                              buildingNow: chain.buildRunning && chain.currentContainer == file)
         // a rebuild of a game whose engine is this version's is the player's call: say that nothing forces it
@@ -612,7 +643,11 @@ final class Shelf: ObservableObject {
                 await BootRefill.shared.run(game: g)
             }
             self.startingPlay = false
-            guard !ShaderPrep.shared.busyElsewhere else { return }
+            guard !ShaderPrep.shared.busyElsewhere else {
+                RunJournal.app("play refused: a build or a game is already running (\(g.name))")
+                self.notice = String(localized: "« \(g.name) » ne démarre pas : un build ou un jeu est déjà en cours.")
+                return
+            }
             // « Ce jeu ne dessinera rien »: a game whose build found no shader asks once before it plays (System/DrawNothing.swift)
             DrawNothing.guardPlay(g) {
                 HeatGate.shared.gate(g.name) { [weak self] in
@@ -657,10 +692,20 @@ final class Shelf: ObservableObject {
     /// Deletes the game: its folder under games/, the file it was built from.  With `keepSaves` a snapshot
     /// of the save is made first, in `Documents/Saves/` (outside the game's folder); when the game has a save and that
     /// snapshot could not be made (no space, no rights), nothing is deleted: the save lives in the folder that would go.
-    func delete(_ item: ShelfItem, keepSaves: Bool, library: LibraryStore, chain: ChainRunner) {
+    /// `removeSnapshots`: the save copies in `Documents/Saves/` go too (« Supprimer avec les sauvegardes »).
+    func delete(_ item: ShelfItem, keepSaves: Bool, removeSnapshots: Bool = false, library: LibraryStore, chain: ChainRunner) {
         if let why = deleteBlocker(item, chain: chain) { notice = why; return }
         let fm = FileManager.default
         var removed: [String] = []
+        // what could not be removed, said instead of a plain success (a file already gone is not a failure)
+        var failed: [String] = []
+        func remove(_ url: URL, _ what: String) -> Bool {
+            do { try fm.removeItem(at: url); return true } catch {
+                if !fm.fileExists(atPath: url.path) { return true }
+                failed.append("\(what) (\(error.localizedDescription))")
+                return false
+            }
+        }
         if let g = item.game, keepSaves, fm.fileExists(atPath: Saves.liveSave(g.id).path),
            Saves.snapshot(titleID: g.id, origin: .manuelle, label: "avant la suppression") == nil {
             notice = String(localized: "« \(item.name) » n'est pas supprimé : sa sauvegarde n'a pas pu être copiée (place ou droits). Libère de la place puis réessaie.")
@@ -670,13 +715,21 @@ final class Shelf: ObservableObject {
             // its shader preparation leaves the queue first: run later, it made `games/<ID>/` again for its `prepare.tsv`, and the library showed that folder
             // as a game to build, named by its id (Ocarina of Time, 2026-12-07: « Prêts à construire : 0400486024DEC000 », « Préparation des shaders · 1 jeu en attente »)
             ShaderPrep.shared.dequeue(g.id)
-            try? fm.removeItem(at: Engine.gameDir(g.id)); removed.append(String(localized: "jeu"))
+            let snaps = Saves.snapshotsDir(for: g.id)
+            if removeSnapshots, fm.fileExists(atPath: snaps.path), remove(snaps, String(localized: "copies de sauvegarde")) {
+                removed.append(String(localized: "copies de sauvegarde"))
+            }
+            if remove(Engine.gameDir(g.id), String(localized: "jeu")) { removed.append(String(localized: "jeu")) }
             Task.detached(priority: .utility) { BuildSlots.remove(g.id) }
             RunJournal.app("jeu supprimé de la bibliothèque : \(g.id.uppercased()) (dossier games/, emplacement et préparation des shaders en file ; le paquet de shaders reste)")
         }
-        if let e = item.importEntry { try? fm.removeItem(atPath: e.id); removed.append(String(localized: "fichier")) }
+        if let e = item.importEntry, remove(URL(fileURLWithPath: e.id), String(localized: "fichier")) { removed.append(String(localized: "fichier")) }
         if let ext = item.external { library.removeExternal(ext) }
-        notice = String(localized: "« \(item.name) » supprimé (\(removed.joined(separator: ", "))).")
+        if failed.isEmpty {
+            notice = String(localized: "« \(item.name) » supprimé (\(removed.joined(separator: ", "))).")
+        } else {
+            notice = String(localized: "« \(item.name) » n'est pas entièrement supprimé. Impossible de supprimer : \(failed.joined(separator: " ; ")).")
+        }
         library.refresh()
     }
 
@@ -689,7 +742,13 @@ final class Shelf: ObservableObject {
             notice = String(localized: "Rien n'est retiré : ce fichier ne vient d'aucune source.")
             return
         }
-        try? FileManager.default.removeItem(atPath: e.id)
+        do {
+            try FileManager.default.removeItem(atPath: e.id)
+        } catch where FileManager.default.fileExists(atPath: e.id) {
+            library.refresh()
+            notice = String(localized: "« \(item.name) » n'a pas pu être retiré : \(error.localizedDescription)")
+            return
+        } catch {}
         library.refresh()
         notice = String(localized: "« \(item.name) » retiré de l'\(DeviceCompat.deviceWord) ; il reste dans sa source.")
     }

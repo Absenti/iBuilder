@@ -199,7 +199,11 @@ pub fn upload(
         progress(done, total);
         while done < total {
             if cancel.load(Ordering::Relaxed) {
-                let _ = out.shutdown().await;
+                let closed = tokio::time::timeout(Duration::from_secs(5), out.shutdown()).await;
+                drop(out);
+                if !matches!(closed, Ok(Ok(()))) {
+                    cut_back(&sftp, &part, checkpoint).await;
+                }
                 return Err(Error::Cancelled);
             }
             let want = CHUNK.min((total - done) as usize);

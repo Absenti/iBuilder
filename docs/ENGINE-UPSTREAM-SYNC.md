@@ -248,3 +248,17 @@ Tests perdus avec leurs patchs : `t_mip_skip_limits`, `t_nobc_order`, `t_bc_astc
 3. **recompiler `dmsh_xlate`** (`shader-bridge/`) depuis les sources Ryujinx de l'arbre neuf ; réenregistrer l'oracle d'octets de `patch_nso.py` (11 commits, §6) ;
 4. **essai sur iPhone** : un jeu simple (Grizzy) puis Ocarina ; le seuil mémoire (0549), la cadence, `DM_NVN_MS_FUSE` / `DM_NVN_MEMLESS`, l'hôte simulateur (non lancé ici) ;
 5. basculer : `scripts/rust-shader-chain.txt`, le défaut de `IBUILDER_ENGINE_NEXT` dans `lib-engine-next.sh` (`:-0` -> `:-1`), `dist/host-next` devenant `dist/host`, `app/inputs.tsv`.
+
+## 10. Rebase sur NX2Apple `main` (2026-12-10)
+
+Base : `LNPANDY/NX2Apple` `3eaf86bcc8d63cde906347724abfc11e9414153a` (`main`), moteur `seedds/nxnative` `12809b7d0fa1`, chaîne de shaders **`1c374d88f11f`** (avant : `e64ecbbc`, `100a5f2f`). `make-next-base.sh` reproduit la base à l'identique (comparée au dépôt de rebase : aucune différence).
+
+**Série** : les 74 patchs de `engine-patches-next/` (base, racine, `host/`) recoupés commit par commit, chacun avec une ligne `# RE-BASED 2026-12-10` qui dit ce qui a été résolu à la main. Réduits parce que l'amont a la même chose : `0587` (LAN/LDN par le `LocalCommunicationId` de `control.nacp` : −660 lignes), `0586` (réserve et éviction des paquets : −206 lignes). Résolutions notables : `hle_vk.m` (compilation SPIR-V à l'exécution de l'amont, `module_fn`, `spec_fn` avec la bibliothèque), `nvn_ndve.inc` (plusieurs modèles NDVE), clés de pipeline de calcul avec `FN_OFF_SPARSE`, `DmGamepad.m` (une seule disposition tactile + Tap, `applyOpacity`, `pad_map` avec GL/GR).
+
+**Nouveaux** :
+- `0597` : tests seulement (`t_pso_warm` : clés avec `FN_OFF_SPARSE` ; `t_vk_msl_src` : `spec_fn(nil, …)` ; `t_oodle`, nouveau test de l'amont : bouche-trous des appels de chargement de `0557`).
+- `load/0211` : l'hôte iOS compile les sources C++ et `dm/third_party/spirv-cross` (`libspirv-cross-<plateforme>.a`, lié avec `-lc++`) : sans lui, `vk_spirv_translate` et `vk_spirv_free` devenaient des bouche-trous `return 0`. Et `front_pad.m` définit `dm_pad_layout*` sur `dm_pad_tap*` (l'amont n'a plus de 2D/3D) : sans lui, le menu « Controller layout » de la roue était vide ; l'éditeur tactile cache son choix 2D/3D.
+
+**Contrôles** (M1 Pro) : `build-host-next.sh device` **94/94** objets, chaîne `1c374d88f11f`, exports 3 331 -> 3 945 (aucun perdu hors liste permise), 21 symboles de l'app exportés, 134 noms `DM_*` de l'app : aucun perdu ; bouche-trous 12 -> **7**, les mêmes 7 que l'hôte neuf précédent. Tests ciblés (pas toute la suite) : `gfx` `pso_warm`, `pso_prewarm`, `pkg_evict`, `shmap_warm`, `vk_spirv`, `vk_msl_src`, `vk_compute`, `pso_skip_safe`, `sparse_pool_cache`, `pso_warm_stall`, `pso_pending` ; hôte `t_ldn` (149), `t_lan_discovery` (54), `t_oodle`, `t_pad_hid` (186), `t_switch2` (178), `t_hid` (810), `t_haptics` : **tous passent**.
+
+**Pour l'utilisateur** : nouvelle chaîne, donc **chaque jeu est à reconstruire** (les sauvegardes restent). Le portage Rust de la chaîne (étape 3) doit suivre (`scripts/rust-shader-chain.txt`), comme au §9.6-1.

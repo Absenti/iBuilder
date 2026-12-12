@@ -171,7 +171,7 @@ pub fn entries(path: &str, src: &dyn Source) -> Result<Option<Vec<Entry>>, Strin
         be(&h, 24) as u64,
         be(&h, 28) as u64,
     );
-    if version != 2 || (kind != -11 && kind != -13) {
+    if version != 2 || !matches!(kind, -13..=-11) {
         return Err(format!(
             "{path}: unsupported CC4 version {version}, layout {kind}"
         ));
@@ -256,10 +256,10 @@ pub fn entries(path: &str, src: &dyn Source) -> Result<Option<Vec<Entry>>, Strin
         let encoded = u64::from_be_bytes(data[f..f + 8].try_into().unwrap());
         let stored = be(&data, f + 8) as u64;
         let raw = (be(&data, f + 12) & 0x7fff_ffff) as u64;
-        let at = if kind == -11 {
-            encoded
-        } else {
+        let at = if kind == -13 {
             encoded & 0x00ff_ffff_ffff_ffff
+        } else {
+            encoded
         };
         range(at, stored, offset, &format!("{path}/{full}"))?;
         if !(0 < raw && raw <= MAX_MEMBER) {
@@ -697,5 +697,56 @@ mod tests {
             name_hash("SHADERS\\SAMPLE.NNX_SHADERS"),
             name_hash("/shaders/sample.nnx_shaders")
         );
+    }
+
+    #[test]
+    fn cc4_layout_minus_12() {
+        // Synthetic CC4 v2 DAT with layout -12: 64-bit FNV-1a hashes and full 64-bit offsets
+        let payload = b"dummy-shader-bytes";
+        let file_offset = 8u64;
+        let index_offset = file_offset + payload.len() as u64;
+
+        let name = b"test.nnx_shaders\0";
+        let mut idx = Vec::new();
+        idx.extend_from_slice(&0u32.to_be_bytes()); // hlen placeholder
+        idx.extend_from_slice(MAGIC);
+        idx.extend_from_slice(&(-12i32).to_be_bytes());
+        idx.extend_from_slice(&2u32.to_be_bytes()); // version 2
+        idx.extend_from_slice(&1u32.to_be_bytes()); // count
+        idx.extend_from_slice(&1u32.to_be_bytes()); // names
+        idx.extend_from_slice(&(name.len() as u32).to_be_bytes()); // strings
+        idx.extend_from_slice(name);
+        idx.extend_from_slice(&0u32.to_be_bytes()); // pad before names
+        // 1 name record: (no=0, parent=0, 0, 0, file_id=1)
+        idx.extend_from_slice(&0u32.to_be_bytes());
+        idx.extend_from_slice(&0u16.to_be_bytes());
+        idx.extend_from_slice(&0u16.to_be_bytes());
+        idx.extend_from_slice(&0u16.to_be_bytes());
+        idx.extend_from_slice(&1u16.to_be_bytes());
+        // kind + count before files
+        idx.extend_from_slice(&(-12i32).to_be_bytes());
+        idx.extend_from_slice(&1u32.to_be_bytes());
+        // 1 file record: full 64-bit offset, stored, raw
+        idx.extend_from_slice(&file_offset.to_be_bytes());
+        idx.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        idx.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        // 64-bit FNV-1a hash
+        let h = name_hash_kind("test.nnx_shaders", -12);
+        idx.extend_from_slice(&h.to_be_bytes());
+        let hlen = (idx.len() - 4) as u32;
+        idx[0..4].copy_from_slice(&hlen.to_be_bytes());
+
+        let mut dat = Vec::new();
+        dat.extend_from_slice(&(index_offset as u32).to_le_bytes());
+        dat.extend_from_slice(&(idx.len() as u32).to_le_bytes());
+        dat.extend_from_slice(payload);
+        dat.extend_from_slice(&idx);
+
+        let src = crate::source::MemSource(&dat);
+        let got = entries("test.dat", &src).unwrap().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "test.nnx_shaders");
+        assert_eq!(got[0].1, file_offset);
+        assert_eq!(got[0].2, payload.len() as u64);
     }
 }

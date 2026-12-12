@@ -1,3 +1,4 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # engine-patches-next only: iPhone Taptic Engine fallback for player 1 when a connected controller lacks haptics or localities (DM_PHONE_HAPTICS).
 
 diff --git a/dm/host/haptics_apple.m b/dm/host/haptics_apple.m

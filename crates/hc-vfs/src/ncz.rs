@@ -100,6 +100,9 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 /// anything that would make one block larger than 256 MiB.
 const MIN_EXP: u8 = 12;
 const MAX_EXP: u8 = 28;
+/// The in-memory block table (16 bytes per block) is refused past this: 16 Mi blocks, 64 GiB of
+/// 4 KiB blocks.  A forged count would otherwise allocate gigabytes before any block is checked.
+const MAX_BLOCK_TABLE: u64 = 256 << 20;
 /// Decompressed chunks held at once, whatever their mode.
 pub const CACHED_BLOCKS: usize = 4;
 /// The slice size a solid stream is read in; it is what the LRU caches.
@@ -642,6 +645,20 @@ impl Ncz {
                     have: size,
                 });
             }
+            // Every block holds at least one stored byte, and the table must stay reasonable.
+            if data_at + blocks as u64 > size {
+                return Err(Error::TooShort {
+                    what: "blocs NCZBLOCK",
+                    need: data_at + blocks as u64,
+                    have: size,
+                });
+            }
+            let table_bytes = blocks as u64 * std::mem::size_of::<(u32, u64)>() as u64;
+            if table_bytes > MAX_BLOCK_TABLE {
+                return Err(Error::Implausible(format!(
+                    "NCZBLOCK: {blocks} blocs ({table_bytes} octets de table)"
+                )));
+            }
             let mut raw = vec![0u8; 4 * blocks as usize];
             file.read_exact_at(&mut raw, base + sizes_at)?;
             let mut table = Vec::with_capacity(blocks as usize);
@@ -911,6 +928,24 @@ impl Ncz {
             )?);
             state.next = 0;
         }
+        let res = self.solid_forward(state, stream, index, out);
+        if res.is_err() {
+            // The decoder may have stopped in the middle of a slice: `next` no longer says where it
+            // stands, so a retry (a transient EIO re-read by DirectArchive) must restart it rather
+            // than hand back shifted bytes.  The spill only ever holds whole slices and stays valid.
+            state.stream = None;
+        }
+        res
+    }
+
+    /// [`Self::solid_chunk`] past the restart: decode forward from `state.next` up to `index`.
+    fn solid_forward(
+        &self,
+        state: &mut State,
+        stream: u64,
+        index: u64,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
         let mut scratch = Vec::new();
         while state.next < index {
             let n = self.chunk_len(state.next) as usize;
@@ -1445,6 +1480,10 @@ mod tests {
         // A declared decompressed size that is not the section table's sum.
         let e = block_entry(12, 1, 0x800, &[0x800], &vec![0u8; 0x800], 0x1000);
         assert!(matches!(open_bytes_try(&e), Err(Error::Inconsistent(_))));
+
+        // More blocks than stored bytes after the table: refused before the table is built.
+        let e = block_entry(12, 2, 0x1001, &[0, 0], &[], 0x1001);
+        assert!(matches!(open_bytes_try(&e), Err(Error::TooShort { .. })));
     }
 
     #[test]

@@ -638,9 +638,10 @@ fn a_stop_ends_the_wait_for_a_hot_phone() {
     stop::clear();
 }
 
-/// A job held back by the memory gate (less than 900 MiB left while another runs) waits up to 30 s; a stop request lets it through at once, so that the build can wind down.
+/// A job held back by the memory gate (less than 900 MiB left while another runs) waits up to 30 s; a stop request does NOT let it through at once
+/// (C-2.5: admitting every waiting job during a stop ran them all with no memory limit). It keeps the limits and the same bounded wait.
 #[test]
-fn a_stop_lets_a_job_through_the_memory_gate_at_once() {
+fn a_stop_does_not_let_a_job_through_the_memory_gate_unbounded() {
     let _g = serial();
     let mem = Arc::new(FakeMem::new(300 * (1 << 20)));
     let clock = Arc::new(StepClock {
@@ -676,8 +677,8 @@ fn a_stop_lets_a_job_through_the_memory_gate_at_once() {
     assert_eq!(ran, 7);
     assert_eq!(
         clock.slept.load(Ordering::SeqCst),
-        2,
-        "waited two sleeps, then the request let it through (without one it waits 120)"
+        120,
+        "the stop request (after two sleeps) does not lift the limit: the job waits the usual 30 s"
     );
     tx2.send(()).unwrap();
     runner.join().unwrap();

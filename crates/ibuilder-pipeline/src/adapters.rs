@@ -366,6 +366,16 @@ pub trait ShaderBackend: Send + Sync {
     fn build_layer(&self, _req: &LayerRequest<'_>, _log: &dyn Log) -> Result<Option<LayerResult>> {
         Ok(None)
     }
+    /// An NVN game's OpenGL shaders captured at run time (crate::glcapture): the GL layer library of the GLSL found in `roots` (folders of `<key>.vert` /
+    /// `<key>.frag`), written into `req.out_dir` (`gl/`); `req.romfs`, `req.main_nso` and `req.dlc` are not read. `Ok(None)`: this backend has no layer support.
+    fn build_gl(
+        &self,
+        _req: &LayerRequest<'_>,
+        _roots: &[PathBuf],
+        _log: &dyn Log,
+    ) -> Result<Option<LayerResult>> {
+        Ok(None)
+    }
 }
 
 /// [`ShaderBackend::build_layer`]'s inputs: the roots the engine's NSP script gives `vk_shaders.py` / `gl_shaders.py`

@@ -67,8 +67,10 @@ fn le_n(b: &[u8]) -> u128 {
     b.iter().rev().fold(0u128, |acc, &x| (acc << 8) | x as u128)
 }
 
-/// `doboz(b)`: Attila T. Afra's doboz, version 0
-pub fn doboz(b: &[u8]) -> Result<Vec<u8>, MvglError> {
+/// `doboz(b)`: Attila T. Afra's doboz, version 0.
+/// Caps decoded output at `ibuilder_shadersplit::inflate::MAX_DECODED`, validates `expected_size`
+/// when provided, and prevents match copies from overrunning the declared output size.
+pub fn doboz(b: &[u8], expected_size: Option<u64>) -> Result<Vec<u8>, MvglError> {
     if b.is_empty() {
         return verr("empty doboz stream");
     }
@@ -81,6 +83,19 @@ pub fn doboz(b: &[u8]) -> Result<Vec<u8>, MvglError> {
         return verr("truncated doboz header");
     }
     let size = le_n(&b[1..1 + w]);
+    if size > ibuilder_shadersplit::inflate::MAX_DECODED as u128 {
+        return verr(format!(
+            "doboz decoded size {size:#x} exceeds limit ({:#x})",
+            ibuilder_shadersplit::inflate::MAX_DECODED
+        ));
+    }
+    if let Some(expected) = expected_size
+        && size != expected as u128
+    {
+        return verr(format!(
+            "doboz decoded size {size:#x} does not match expected {expected:#x}"
+        ));
+    }
     let csize = le_n(&b[1 + w..1 + 2 * w]);
     let mut i = 1 + 2 * w;
     if a & 0x80 != 0 {
@@ -127,6 +142,9 @@ pub fn doboz(b: &[u8]) -> Result<Vec<u8>, MvglError> {
             i += m.4;
             if off == 0 || off > out.len() {
                 return verr("doboz match out of range");
+            }
+            if out.len().saturating_add(n) > size as usize {
+                return verr("doboz match exceeds output size");
             }
             let s = out.len() - off;
             if off >= n {
@@ -324,7 +342,7 @@ impl Archive {
         if self.wide {
             lz4_block(&b, n)
         } else {
-            doboz(&b)
+            doboz(&b, Some(n))
         }
     }
 }
@@ -367,7 +385,38 @@ mod tests {
     #[test]
     fn doboz_of_literals() {
         let d = b"abcdefghijklmnopqrstuvwxyz0123456789";
-        assert_eq!(doboz(&doboz_literals(d)).unwrap(), d);
+        assert_eq!(doboz(&doboz_literals(d), Some(d.len() as u64)).unwrap(), d);
+    }
+
+    #[test]
+    fn doboz_rejects_oversized_mismatched_and_overrunning_streams() {
+        // 1. Declared size > MAX_DECODED (4-byte width, stored flag set)
+        let mut huge = vec![0x80 | (3 << 3)];
+        huge.extend_from_slice(
+            &((ibuilder_shadersplit::inflate::MAX_DECODED as u32) + 1).to_le_bytes(),
+        );
+        huge.extend_from_slice(&0u32.to_le_bytes());
+        let e = doboz(&huge, None).unwrap_err();
+        assert!(e.value && e.msg.contains("exceeds limit"), "{e:?}");
+
+        // 2. Declared size != expected_size
+        let d = b"hello world";
+        let stream = doboz_literals(d);
+        let e = doboz(&stream, Some(d.len() as u64 + 1)).unwrap_err();
+        assert!(
+            e.value && e.msg.contains("does not match expected"),
+            "{e:?}"
+        );
+
+        // 3. Match copy exceeding declared output size (size > TAIL=8 so literal doesn't trigger tail loop):
+        // bit 0 = literal ('a'), bit 1 = MATCH[2] (off=1, n=14+3=17 -> 1+17=18 > 10).
+        let mut overrun = vec![0u8, 10, 10];
+        overrun.extend_from_slice(&0x8000_0002u32.to_le_bytes());
+        overrun.push(b'a');
+        let match_word: u16 = 2 | (14 << 2) | (1 << 6); // MATCH[2]: off=1, n=17
+        overrun.extend_from_slice(&match_word.to_le_bytes());
+        let e = doboz(&overrun, Some(10)).unwrap_err();
+        assert!(e.value && e.msg.contains("exceeds output size"), "{e:?}");
     }
 
     #[test]

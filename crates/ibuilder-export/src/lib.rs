@@ -2039,6 +2039,8 @@ mod tests {
         assert!(!game_file_exported("save.size", &md));
         assert!(!game_file_exported("save_device.size", &md));
         assert!(game_file_exported("settings.tsv", &md));
+        // the game sheet's language and HDR rows read it in the exported app
+        assert!(game_file_exported("launcher.json", &md));
         let _ = fs::remove_dir_all(&dir);
     }
 

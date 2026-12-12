@@ -35,7 +35,8 @@ use std::time::{Duration, Instant};
 /// 5: nxnative 2b67b381 (main: Tomodachi Life's 0x28-byte raw_shaders records, Visual Concepts' / BL's / Spelunky 2's readers; the pixel cover reads an NVN2 SPH at its own place;
 ///    the new readers of docs/SHADER-SPLIT-PORT-v153.md)
 /// 6: nxnative 100a5f2 (NX2Apple v1.5.4: separable unpaired BNSH cover, MVGL _vp/_fp pairing, main embedded SLLZ, Team Ninja GLSLC metadata, 14 new/updated formats of docs/SHADER-SPLIT-PORT-v154.md)
-pub const SPLIT_REV: u32 = 6;
+/// 7: nxnative 12809b7d (main CGSB + NVN2 FXP raw_shaders, loose .nvn + #NVN@, roulibr bare tables + SARC CTL_MAGIC, Diesel bundles, FromSoftware DCX KRAK/BND4/CGSB, Unity Switch 2 NVN2, UE LSLG RT + LZ4 sage_record, KPKA 4th SDF layout, TT CC4 -12, Bethesda NVN2 FXP + BSA padding, PAK2 v1.1 header)
+pub const SPLIT_REV: u32 = 7;
 
 /// The shader split this build runs, as a short digest (`ShaderBackend::split_version`): the GLOBAL revision. A change to one reader bumps its revision in
 /// `record::READERS` instead, and only the games that need that reader are split again. The crate version in the digest is the one it started with (0.1.0): a release of the
@@ -51,7 +52,7 @@ fn memo_version() -> String {
 }
 
 /// `shader_split.py`'s `SINGLE_STAGE`: sources whose every shader is a program of one stage
-const SINGLE_STAGE: [&str; 30] = [
+const SINGLE_STAGE: [&str; 31] = [
     "#GLSLC@",
     "#VIPER",
     "#CIVBSF@",
@@ -82,6 +83,7 @@ const SINGLE_STAGE: [&str; 30] = [
     "#HBH1@",     // 100a5f2: Level-5 HBH1 / NXGL
     "#SDC@",      // 100a5f2: Saber Interactive Switch shader caches
     "#BPAK@",     // 100a5f2: Jade Engine BPAK .sbc records
+    "#NVN@",      // 12809b7d: loose .nvn program files (Vengeance Hunters)
 ];
 
 /// Lets a job through when the memory allows (the pipeline's `ShaderMemoryGate::run`)
@@ -145,6 +147,8 @@ pub struct SplitOptions<'a> {
     pub carve: Carve,
     /// Optional Oodle / LZ5 decoder (the game's own decoder, in-process or via `dmhost`).
     pub oodle: Option<&'a dyn OodleDecoder>,
+    /// Optional cancellation predicate checked between passes and jobs.
+    pub cancel: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// Whether the carving fallback runs
@@ -230,6 +234,7 @@ impl<'a> SplitOptions<'a> {
             record: None,
             carve: Carve::Auto,
             oodle: None,
+            cancel: None,
         }
     }
 }
@@ -504,6 +509,8 @@ enum Work {
     Halley(crate::halley_pack::HalleyJob),
     /// 100a5f2: id Tech 6/7 IDCL v12 resource archive (Wolfenstein II)
     Idcl(crate::idcl::IdclJob),
+    /// 12809b7d: Diesel Switch bundle (PAYDAY 2)
+    Diesel(crate::diesel::DieselJob),
 }
 
 type Results = Vec<FileResult>;
@@ -528,7 +535,13 @@ fn work_file(w: &Work) -> Option<&FileRef> {
         Work::Liquid(j) => &j.file,
         Work::Halley(j) => &j.file,
         Work::Idcl(j) => &j.file,
+        Work::Diesel(j) => &j.file,
     })
+}
+
+fn is_cancelled(cancel: Option<&(dyn Fn() -> bool + Send + Sync)>) -> bool {
+    ibuilder_pipeline::stop::requested() != ibuilder_pipeline::stop::NONE
+        || cancel.is_some_and(|f| f())
 }
 
 fn run_pool<T: Send>(
@@ -538,7 +551,11 @@ fn run_pool<T: Send>(
     sink: &mut dyn FnMut(usize, T) -> Result<(), SplitError>,
     log: &(dyn Fn(&str) + Sync),
     progress: bool,
+    cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
 ) -> Result<(), SplitError> {
+    if is_cancelled(cancel) {
+        return Err(SplitError::Cancelled);
+    }
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     // a worker does not start job `i` while the merge is more than `window` jobs behind it: the results that wait for their turn (the merge takes them in job order, and a
@@ -555,7 +572,8 @@ fn run_pool<T: Send>(
             sc.spawn(move || {
                 ibuilder_pipeline::sys::qos::lower_worker_qos();
                 loop {
-                    if stop.load(Ordering::Relaxed) {
+                    if stop.load(Ordering::Relaxed) || is_cancelled(cancel) {
+                        stop.store(true, Ordering::Relaxed);
                         break;
                     }
                     let i = next.fetch_add(1, Ordering::Relaxed);
@@ -564,14 +582,18 @@ fn run_pool<T: Send>(
                     }
                     if i >= window {
                         let mut merged_to = ahead.0.lock().unwrap();
-                        while i >= *merged_to + window && !stop.load(Ordering::Relaxed) {
+                        while i >= *merged_to + window
+                            && !stop.load(Ordering::Relaxed)
+                            && !is_cancelled(cancel)
+                        {
                             merged_to = ahead
                                 .1
                                 .wait_timeout(merged_to, Duration::from_millis(100))
                                 .unwrap()
                                 .0;
                         }
-                        if stop.load(Ordering::Relaxed) {
+                        if stop.load(Ordering::Relaxed) || is_cancelled(cancel) {
+                            stop.store(true, Ordering::Relaxed);
                             break;
                         }
                     }
@@ -592,6 +614,14 @@ fn run_pool<T: Send>(
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok((i, r)) => {
+                    if is_cancelled(cancel) {
+                        if outcome.is_ok() {
+                            outcome = Err(SplitError::Cancelled);
+                        }
+                        stop.store(true, Ordering::Relaxed);
+                        ahead.1.notify_all();
+                        continue;
+                    }
                     match r {
                         Ok(v) => {
                             pending.insert(i, v);
@@ -601,16 +631,26 @@ fn run_pool<T: Send>(
                                 outcome = Err(SplitError::Unsupported(m));
                             }
                             stop.store(true, Ordering::Relaxed);
+                            ahead.1.notify_all();
                             continue;
                         }
                     }
                     done += 1;
                     while let Some(v) = pending.remove(&want) {
+                        if is_cancelled(cancel) {
+                            if outcome.is_ok() {
+                                outcome = Err(SplitError::Cancelled);
+                            }
+                            stop.store(true, Ordering::Relaxed);
+                            ahead.1.notify_all();
+                            break;
+                        }
                         if outcome.is_ok()
                             && let Err(e) = sink(want, v)
                         {
                             outcome = Err(e);
                             stop.store(true, Ordering::Relaxed);
+                            ahead.1.notify_all();
                         }
                         want += 1;
                         *ahead.0.lock().unwrap() = want;
@@ -625,7 +665,13 @@ fn run_pool<T: Send>(
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if progress
+                    if is_cancelled(cancel) {
+                        if outcome.is_ok() {
+                            outcome = Err(SplitError::Cancelled);
+                        }
+                        stop.store(true, Ordering::Relaxed);
+                        ahead.1.notify_all();
+                    } else if progress
                         && shown.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
                         && done < total
                     {
@@ -635,6 +681,9 @@ fn run_pool<T: Send>(
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
+        }
+        if outcome.is_ok() && is_cancelled(cancel) {
+            outcome = Err(SplitError::Cancelled);
         }
         if progress && outcome.is_ok() {
             log(&format!("progress: {done}/{total}"));
@@ -650,6 +699,10 @@ pub fn split(
     gate: &dyn JobGate,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<SplitStats, SplitError> {
+    let cancel = opts.cancel.as_deref();
+    if is_cancelled(cancel) {
+        return Err(SplitError::Cancelled);
+    }
     let game = Game::load(opts.profile_dir, opts.game_id).map_err(SplitError::Input)?;
     let prof = Profile::from_game(game).map_err(SplitError::Input)?;
     let registered = read_registered_sources(opts.registered)?;
@@ -675,6 +728,9 @@ pub fn split(
     let mut romfs_found_any = false;
     let mut uepak_roots_with_shaders: HashSet<usize> = HashSet::new();
     for (i, (romfs, mainnso)) in opts.versions.iter().enumerate() {
+        if is_cancelled(cancel) {
+            return Err(SplitError::Cancelled);
+        }
         let tag = if i > 0 {
             parent_name(romfs)
         } else {
@@ -906,6 +962,9 @@ pub fn split(
         results0.push((uniq, pairs));
     }
     for romfs in &opts.dlc {
+        if is_cancelled(cancel) {
+            return Err(SplitError::Cancelled);
+        }
         let name = romfs
             .components()
             .next_back()
@@ -978,31 +1037,26 @@ pub fn split(
         nro_dir: opts.nro_dir,
         zstd,
     };
+    if is_cancelled(cancel) {
+        return Err(SplitError::Cancelled);
+    }
     // 100a5f2: Liquid Engine (.idx/.str/.dat), Visual Concepts stores, and IDCL v12 are filtered before the other planners.
     let (liquid_jobs, liquid_taken) = crate::liquid::plan(&files);
     let (vc_jobs, vc_taken) = crate::vc::plan(&files);
     let mut idcl_files: Vec<FileRef> = Vec::new();
     let mut idcl_taken: HashSet<(usize, String)> = HashSet::new();
-    for f in &files {
-        if let Ok(src) = f.loc.open()
-            && src.read(0, 8).ok().as_deref() == Some(crate::idcl::MAGIC.as_slice())
-        {
-            idcl_taken.insert((f.root, f.rel.clone()));
-            idcl_files.push(f.clone());
-        }
-    }
-    let idcl_jobs = crate::idcl::jobs(&idcl_files);
     // Halley packs (`version_archive_jobs`): each version uses its own main, DLC uses the newest main.
     let mut halley_jobs: Vec<crate::halley_pack::HalleyJob> = Vec::new();
     let mut halley_taken: HashSet<(usize, String)> = HashSet::new();
     for f in &files {
         let k = (f.root, f.rel.clone());
-        if vc_taken.contains(&k) || liquid_taken.contains(&k) || idcl_taken.contains(&k) {
-            continue;
-        }
-        if let Ok(src) = f.loc.open()
-            && src.read(0, 8).ok().as_deref() == Some(crate::halley_pack::MAGIC.as_slice())
-        {
+        let already_taken = vc_taken.contains(&k) || liquid_taken.contains(&k);
+        let Ok(src) = f.loc.open() else { continue };
+        let Ok(head) = src.read(0, 8) else { continue };
+        if head.as_slice() == crate::idcl::MAGIC.as_slice() {
+            idcl_taken.insert(k);
+            idcl_files.push(f.clone());
+        } else if !already_taken && head.as_slice() == crate::halley_pack::MAGIC.as_slice() {
             let m = mains
                 .get(f.root)
                 .unwrap_or_else(|| mains.last().unwrap())
@@ -1014,6 +1068,7 @@ pub fn split(
             });
         }
     }
+    let idcl_jobs = crate::idcl::jobs(&idcl_files);
     let pfiles: Vec<FileRef> = files
         .iter()
         .filter(|f| {
@@ -1042,6 +1097,8 @@ pub fn split(
     let ea = crate::easf::EaShared::new(crate::easf::Keyring::new(
         opts.versions.iter().map(|(_, m)| m.to_path_buf()).collect(),
     ));
+    // Diesel bundles (PAYDAY 2: `bundle_db.blb` + `*_h.bundle` + `*_N.bundle`)
+    let (diesel_jobs, diesel_taken) = crate::diesel::plan(&files);
     let plain: Vec<FileRef> = files
         .iter()
         .filter(|f| {
@@ -1051,6 +1108,7 @@ pub fn split(
                 && !mvgl_taken.contains(&k)
                 && !pka_taken.contains(&k)
                 && !ea_taken.contains(&k)
+                && !diesel_taken.contains(&k)
                 && !fb_taken.contains(&k)
                 && !tt_taken.contains(&k)
                 && !dn_taken.contains(&k)
@@ -1067,6 +1125,7 @@ pub fn split(
         .iter()
         .position(|j| !matches!(j, crate::jobs::Special::Linkdata(..)))
         .unwrap_or(plan.jobs.len());
+    batches.splice(ea_at..ea_at, diesel_jobs.into_iter().map(Work::Diesel));
     batches.splice(ea_at..ea_at, ea_jobs.into_iter().map(Work::Ea));
     // `big = liquid + linkdata + halley + vc_work + ea_work + ...`
     batches.splice(ea_at..ea_at, vc_jobs.into_iter().map(Work::Vc));
@@ -1163,6 +1222,7 @@ pub fn split(
                 Work::Liquid(j) => Ok(vec![crate::liquid::scan(&cx, j)?]),
                 Work::Halley(j) => Ok(vec![crate::halley_pack::run(&cx, j)?]),
                 Work::Idcl(j) => Ok(vec![crate::idcl::run(&cx, j)?]),
+                Work::Diesel(j) => Ok(vec![crate::diesel::scan(&cx, j)?]),
             }
         };
     let job_key = |kind: &str, fs_: &[FileRef]| -> String {
@@ -1245,6 +1305,12 @@ pub fn split(
                     JobMemo::key(&refs)
                 }
                 Work::Idcl(j) => {
+                    let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
+                    parts.extend(j.identity());
+                    let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
+                    JobMemo::key(&refs)
+                }
+                Work::Diesel(j) => {
                     let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
                     parts.extend(j.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
@@ -1340,10 +1406,13 @@ pub fn split(
             }
             Ok(())
         };
-        run_pool(nj, batches.len(), &work, &mut sink, log, true)?;
+        run_pool(nj, batches.len(), &work, &mut sink, log, true, cancel)?;
     }
     for n in ea.notes() {
         log(&n);
+    }
+    if is_cancelled(cancel) {
+        return Err(SplitError::Cancelled);
     }
     // ---- second pass: Unity serialized files without type trees are scanned again with the borrowed trees -------------------------
     if !defer.is_empty() {
@@ -1420,7 +1489,10 @@ pub fn split(
             }
             Ok(())
         };
-        run_pool(nj, again.len(), &work, &mut sink, log, false)?;
+        run_pool(nj, again.len(), &work, &mut sink, log, false, cancel)?;
+    }
+    if is_cancelled(cancel) {
+        return Err(SplitError::Cancelled);
     }
     if !unreadable.is_empty() {
         log(&format!(
@@ -1442,6 +1514,7 @@ pub fn split(
                 gate,
                 log,
                 nj,
+                cancel,
             };
             // every file, as the fallback mode: `files` left out the Visual Concepts stores (taken by their reader), so a store that reader got nothing
             // from was never carved; one it got shaders from is in `handled`
@@ -1472,11 +1545,15 @@ pub fn split(
                     gate,
                     log,
                     nj,
+                    cancel,
                 };
                 carve_pass(&lim, &files_all, &handled, only, &env, &mcx, &mut merged)?;
             }
         }
         CarveMode::Off => {}
+    }
+    if is_cancelled(cancel) {
+        return Err(SplitError::Cancelled);
     }
     // play captures (ae5d8f51): game files, boot captures and add-ons keep any key they share with them
     let mut play_pairs: Vec<Pair> = Vec::new();
@@ -1655,6 +1732,9 @@ pub fn split(
         ));
     }
 
+    if is_cancelled(cancel) {
+        return Err(SplitError::Cancelled);
+    }
     // ---- the package: one record per key, sorted -------------------------------------------------------------------------------------
     fs::create_dir_all(opts.pkg_dir).map_err(io)?;
     for e in fs::read_dir(opts.pkg_dir).map_err(io)? {
@@ -1934,6 +2014,7 @@ struct CarveEnv<'e> {
     gate: &'e dyn JobGate,
     log: &'e (dyn Fn(&str) + Sync),
     nj: usize,
+    cancel: Option<&'e (dyn Fn() -> bool + Send + Sync)>,
 }
 
 /// The carving fallback over the files no reader got a shader from. Which files and how much of each is decided before anything is read, from sizes alone (so the same files are carved
@@ -1952,6 +2033,9 @@ fn carve_pass(
     let (mut planned, mut over_budget, mut media) = (0u64, 0usize, 0usize);
     let mut cands: Vec<&FileRef> = Vec::new();
     for f in files {
+        if is_cancelled(env.cancel) {
+            return Err(SplitError::Cancelled);
+        }
         let n = f.loc.len();
         let key = (f.root, f.rel.clone());
         if let Some(only) = only_files
@@ -2046,7 +2130,15 @@ fn carve_pass(
         }
         Ok(())
     };
-    run_pool(env.nj, chunks.len(), &work, &mut sink, log, false)?;
+    run_pool(
+        env.nj,
+        chunks.len(),
+        &work,
+        &mut sink,
+        log,
+        false,
+        env.cancel,
+    )?;
     log(&format!(
         "carve: {} file(s) carved, {} shader(s) added ({} found, {} already known), {} bytes scanned ({} expanded from {} stream(s)), {} candidate(s) rejected, {} limit(s) hit, {} file(s) left over the budget, {} media file(s) skipped, {:.1} s",
         total.files,
@@ -2145,6 +2237,7 @@ mod run_pool_tests {
             },
             &|line| logs.lock().unwrap().push(line.to_string()),
             true,
+            None,
         )
         .unwrap();
         let logs = logs.into_inner().unwrap();
@@ -2155,5 +2248,52 @@ mod run_pool_tests {
             "expected intermediate progress log after >500ms job, got {logs:?}"
         );
         assert_eq!(logs.last().map(String::as_str), Some("progress: 3/3"));
+    }
+
+    #[test]
+    fn run_pool_stops_when_cancel_predicate_fires() {
+        let flag = AtomicBool::new(false);
+        let ran = AtomicUsize::new(0);
+        let cancel = || flag.load(Ordering::Relaxed);
+        let err = run_pool(
+            1,
+            20,
+            &|i| {
+                ran.fetch_add(1, Ordering::Relaxed);
+                if i == 1 {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                Ok(i)
+            },
+            &mut |_, _| Ok(()),
+            &|_| {},
+            false,
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SplitError::Cancelled));
+        assert!(err.to_string().contains("cancelled"));
+        assert!(ran.load(Ordering::Relaxed) < 20);
+    }
+
+    #[test]
+    fn run_pool_stops_on_pipeline_stop_request() {
+        ibuilder_pipeline::stop::request(ibuilder_pipeline::stop::PAUSE);
+        let ran = AtomicUsize::new(0);
+        let res = run_pool(
+            1,
+            5,
+            &|i| {
+                ran.fetch_add(1, Ordering::Relaxed);
+                Ok(i)
+            },
+            &mut |_, _| Ok(()),
+            &|_| {},
+            false,
+            None,
+        );
+        ibuilder_pipeline::stop::clear();
+        assert!(matches!(res, Err(SplitError::Cancelled)));
+        assert_eq!(ran.load(Ordering::Relaxed), 0);
     }
 }

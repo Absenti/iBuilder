@@ -43,7 +43,7 @@ index aca1b6b..389b16b 100644
  }
  
  bool ZSignAsset::Init(
-@@ -959,6 +960,128 @@ bool ZSignAsset::Init(
+@@ -959,6 +960,133 @@ bool ZSignAsset::Init(
  	return true;
  }
  
@@ -105,7 +105,8 @@ index aca1b6b..389b16b 100644
 +		}
 +		// Attempt 3: a PKCS#12 (what the Keychain holds). The legacy provider carries the RC2/3DES an export uses.
 +		if (NULL == evpPKey) {
-+			OSSL_PROVIDER_load(NULL, "legacy");
++			static OSSL_PROVIDER* s_legacyProvider = OSSL_PROVIDER_load(NULL, "legacy");
++			(void)s_legacyProvider;
 +			BIO* bio = BIO_new_mem_buf(strP12Data.data(), (int)strP12Data.size());
 +			if (NULL != bio) {
 +				PKCS12* p12 = d2i_PKCS12_bio(bio, NULL);
@@ -144,6 +145,7 @@ index aca1b6b..389b16b 100644
 +				x509Cert = d2i_X509_bio(bioCert, NULL);
 +				if (NULL != x509Cert) {
 +					if (X509_check_private_key(x509Cert, evpPKey)) {
++						BIO_free(bioCert);
 +						break;
 +					}
 +					X509_free(x509Cert);
@@ -155,11 +157,14 @@ index aca1b6b..389b16b 100644
 +	}
 +
 +	if (NULL == x509Cert) {
++		EVP_PKEY_free(evpPKey);
 +		ZLog::Error(">>> Can't find paired certificate and private key!\n");
 +		return false;
 +	}
 +
 +	if (!GetCertSubjectCN(x509Cert, m_strSubjectCN)) {
++		X509_free(x509Cert);
++		EVP_PKEY_free(evpPKey);
 +		ZLog::Error(">>> Can't find paired certificate subject common name!\n");
 +		return false;
 +	}

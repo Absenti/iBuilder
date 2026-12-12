@@ -10,7 +10,7 @@ changed = total = 0
 for n in sorted(os.listdir(fdir)):
     if not n.endswith('.in'): continue
     base = os.path.join(fdir, n[:-3]); step = n.split('.')[0]
-    if step == 'first_store' and not hasattr(sd.rw, 'first_store'):   # nxnative bb260083 moved it into the translator: the fixtures keep the last Python's answer
+    if step in ('first_store', 'mesh_subgroup_noinline') and not hasattr(sd.rw, step):   # retired upstream: fixtures keep the last Python's answer
         retired = locals().get('retired', 0) + 1; continue
     text = open(base + '.in', newline='').read(); args = json.load(open(base + '.args.json'))
     try: out, meta = sd.STEPS[step](text, args); kind = 'OK'

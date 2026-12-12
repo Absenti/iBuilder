@@ -1,8 +1,9 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 diff --git a/dm/host/loader.c b/dm/host/loader.c
-index 1db6e06..788ac75 100644
+index 9305019..146516e 100644
 --- a/dm/host/loader.c
 +++ b/dm/host/loader.c
-@@ -642,10 +642,10 @@ void dm_fps_state_apply(void) {
+@@ -661,10 +661,10 @@ void dm_fps_state_apply(void) {
      if (g_fstep_variable) memset(g_state_page + FSTEP_RATIO_OFF, 0, FSTEP_VARIABLE_SIZE - FSTEP_RATIO_OFF);
      nvn_fstep_target_put(g_state_page, (float)t);
      // Render scale of the 3D views (the stubs at Tears of the Kingdom's main+0xd5cc0, Breath of the Wild's main+0x1266880, Hades II's render size, Ocarina of Time's view-size

@@ -282,6 +282,7 @@ int gameapp_nsz_to_nsp(const char *src, const char *dst, char *err, int errlen, 
         e[i].offset = le64(raw + 0x18 * i); e[i].size = le64(raw + 0x18 * i + 8); e[i].name_off = le32(raw + 0x18 * i + 16);
         if (e[i].name_off >= ssz) { free(raw); fail(err, errlen, "PFS0 entry %u has no name", i); goto done; }
         e[i].name = strdup(strs + e[i].name_off);
+        if (e[i].name == NULL) { free(raw); fail(err, errlen, "no memory"); goto done; }
         e[i].ncz = has_suffix(e[i].name, ".ncz");
         if (e[i].ncz) memcpy(e[i].name + strlen(e[i].name) - 4, ".nca", 4);
     }

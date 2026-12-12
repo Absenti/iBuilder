@@ -35,8 +35,11 @@ fn against_a_real_sshd() {
     let auth = Auth::key(&pem, None);
     let dir = std::path::PathBuf::from(&dir);
 
-    // files the server will list: two at the top, one in a subfolder, a NAS system folder, a hidden file, a non-game
+    // files the server will list: two at the top, one in a subfolder, one two levels down, one three levels down (not listed), a NAS system folder
+    // (also one level down), a hidden file
     fs::create_dir_all(dir.join("Sub")).unwrap();
+    fs::create_dir_all(dir.join("Sub").join("Deeper").join("Too Deep")).unwrap();
+    fs::create_dir_all(dir.join("Sub").join("#recycle")).unwrap();
     fs::create_dir_all(dir.join("@eaDir")).unwrap();
     let big: Vec<u8> = (0..3_500_000u32)
         .map(|i| (i.wrapping_mul(2654435761) >> 11) as u8)
@@ -47,6 +50,22 @@ fn against_a_real_sshd() {
         b"xci-bytes",
     )
     .unwrap();
+    fs::write(
+        dir.join("Sub")
+            .join("Deeper")
+            .join("Two [0100ABCDEF014000].nsp"),
+        b"two",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("Sub")
+            .join("Deeper")
+            .join("Too Deep")
+            .join("Three [0100ABCDEF015000].nsp"),
+        b"three",
+    )
+    .unwrap();
+    fs::write(dir.join("Sub").join("#recycle").join("old.nsp"), b"old").unwrap();
     fs::write(dir.join("@eaDir").join("thumb.nsp"), b"nas").unwrap();
     fs::write(dir.join(".hidden.nsp"), b"h").unwrap();
 
@@ -83,7 +102,7 @@ fn against_a_real_sshd() {
         Err(Error::Bad(_))
     ));
 
-    // 3. login with the key, list one level
+    // 3. login with the key, list two levels
     let login = Login {
         host,
         port,
@@ -99,12 +118,13 @@ fn against_a_real_sshd() {
         rels,
         vec![
             "Big Game [0100ABCDEF012000].nsp",
+            "Sub/Deeper/Two [0100ABCDEF014000].nsp",
             "Sub/Inside [0100ABCDEF013000].xci"
         ],
-        "hidden files and NAS folders are not listed"
+        "two levels down at most; hidden files and NAS folders are not listed"
     );
     assert_eq!(entries[0].size, big.len() as u64);
-    assert_eq!(test(&login, dir.to_str().unwrap()).unwrap().0, 2);
+    assert_eq!(test(&login, dir.to_str().unwrap()).unwrap().0, 3);
 
     // 4. a wrong key is a refused login, not a crash
     let other = Auth::key(

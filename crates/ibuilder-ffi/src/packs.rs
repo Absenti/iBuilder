@@ -274,7 +274,8 @@ pub fn jksv_export(save_dir: &Path, zip_path: &Path) -> io::Result<(u64, u64)> {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            z.add(
+            // single pass for a large save (the CRC patched in place; `BufWriter<File>` seeks)
+            z.add_seekable(
                 rel,
                 0o100644,
                 mtime,

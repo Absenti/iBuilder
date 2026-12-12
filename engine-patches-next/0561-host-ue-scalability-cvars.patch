@@ -1,7 +1,29 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 # host/ue: expose r.ViewDistanceScale, foliage.LODDistanceScale, r.Shadow.DistanceScale, and r.MipMapLODBias via DM_UE_VIEW_DISTANCE / DM_UE_FOLIAGE_DISTANCE / DM_UE_SHADOW_DISTANCE / DM_UE_LOD_BIAS
 
+# FIX 2026-12-11 (C-2.11): the scale-active flag and dm_ue_cvar_tick state live at file scope and are reset by dm_ue_cvar_teardown (called from lifecycle teardown).
+diff --git a/dm/host/hle_lifecycle.c b/dm/host/hle_lifecycle.c
+index 4371aa1..fff017f 100644
+--- a/dm/host/hle_lifecycle.c
++++ b/dm/host/hle_lifecycle.c
+@@ -109,6 +109,7 @@ __attribute__((weak)) void dm_gfx_teardown(void) {}
+ __attribute__((weak, visibility("hidden"))) void dm_msl_trailer_teardown(void) {}
+ __attribute__((weak)) void dm_fs_teardown(void) {}
+ __attribute__((weak)) void dm_ue_malloc_teardown(void) {}
++__attribute__((weak)) void dm_ue_cvar_teardown(void) {}
+ __attribute__((weak)) void dm_guest_clock_wake_teardown(void) {}
+ __attribute__((weak)) void dm_sf_stop_all(void) {}
+ __attribute__((weak)) void dm_sf_teardown(void) {}
+@@ -162,6 +163,7 @@ void dm_host_teardown_for_shell(void) {
+     dm_stack_alloc_teardown();
+     dm_guest_memory_release(1);
+     dm_ue_malloc_teardown();
++    dm_ue_cvar_teardown();
+     dm_exl_teardown();
+     dm_modules_teardown();
+     dm_thread_sig_teardown();
 diff --git a/dm/host/hle_uecvar.c b/dm/host/hle_uecvar.c
-index cffd142..8a2a396 100644
+index cffd142..5b59ab9 100644
 --- a/dm/host/hle_uecvar.c
 +++ b/dm/host/hle_uecvar.c
 @@ -4,6 +4,8 @@
@@ -31,6 +53,7 @@ index cffd142..8a2a396 100644
 +    int nlog;
 +} ue_scale_cvar_t;
 +
++static int g_ue_scale_active = -1;   // -1: the switches not read yet (dm_ue_cvar_teardown sets it back: the next game reads them again)
 +static void ue_scale_tick(uint8_t *base) {
 +    static ue_scale_cvar_t tab[4] = {
 +        { "DM_UE_VIEW_DISTANCE",    "r.ViewDistanceScale",      1, 0.2f, 1.0f, -1, 0, 0, 0, 0 },
@@ -38,12 +61,11 @@ index cffd142..8a2a396 100644
 +        { "DM_UE_SHADOW_DISTANCE",  "r.Shadow.DistanceScale",   1, 0.2f, 1.0f, -1, 0, 0, 0, 0 },
 +        { "DM_UE_LOD_BIAS",         "r.MipMapLODBias",          0, 1.0f, 4.0f, -1, 0, 0, 0, 0 },
 +    };
-+    static int any_active = -1;
-+    if (any_active == 0) return;
-+    if (any_active < 0) {
-+        any_active = 0;
++    if (g_ue_scale_active == 0) return;
++    if (g_ue_scale_active < 0) {
++        g_ue_scale_active = 0;
 +        for (int k = 0; k < 4; k++) {
-+            tab[k].init = 0;
++            tab[k].init = 0; tab[k].nlog = 0; tab[k].off = 0;
 +            const char *e = getenv(tab[k].env);
 +            if (!e || !*e) continue;
 +            char *end = NULL;
@@ -59,11 +81,11 @@ index cffd142..8a2a396 100644
 +            tab[k].off = dm_ue_cvar(tab[k].cvar);
 +            if (!tab[k].off) continue;
 +            tab[k].init = 1;
-+            any_active = 1;
++            g_ue_scale_active = 1;
 +            if (tab[k].is_float) LOG("main: Unreal %s at main+%#llx, capped at %.2f (%s)", tab[k].cvar, (unsigned long long)tab[k].off, tab[k].target_f, tab[k].env);
 +            else LOG("main: Unreal %s at main+%#llx, raised to %d (%s)", tab[k].cvar, (unsigned long long)tab[k].off, tab[k].target_i, tab[k].env);
 +        }
-+        if (!any_active) return;
++        if (!g_ue_scale_active) return;
 +    }
 +    if (!base) return;
 +    for (int k = 0; k < 4; k++) {
@@ -89,14 +111,21 @@ index cffd142..8a2a396 100644
 +    }
 +}
 +
++static int state = -1, target, nlog; static uint64_t obj_off; static const char *src;   // dm_ue_cvar_tick's: -1 not looked up yet, 0 off, 1 on
  void dm_ue_cvar_tick(void) {
-     static int state = -1, target, nlog; static uint64_t obj_off; static const char *src;
+-    static int state = -1, target, nlog; static uint64_t obj_off; static const char *src;
 +    uint8_t *main_base = NULL;
 +    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) main_base = g_mod[i].base;
 +    ue_scale_tick(main_base);
      if (!state) return;
      if (state < 0) {
          state = 0;
+@@ -42,3 +119,5 @@ void dm_ue_cvar_tick(void) {
+         if (nlog < 8) { nlog++; LOG("main: Unreal r.Streaming.PoolSize (%s thread) %d → %d MB (%s)", c ? "render" : "game", cur, target, src); }
+     }
+ }
++// engine-patches-next/0561: the next game in the same process (the shell's game switch, dm_host_teardown_for_shell) looks its variables up again in its own main
++void dm_ue_cvar_teardown(void) { g_ue_scale_active = -1; state = -1; target = 0; nlog = 0; obj_off = 0; src = NULL; }
 diff --git a/dm/host/tests/t_uecvar.c b/dm/host/tests/t_uecvar.c
 index 81e14bd..1448efd 100644
 --- a/dm/host/tests/t_uecvar.c

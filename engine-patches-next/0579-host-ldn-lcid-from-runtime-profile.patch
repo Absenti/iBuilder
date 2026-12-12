@@ -1,29 +1,30 @@
+# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): hle_ldn.c / t_ldn.c: on upstream's control.nacp LocalCommunicationId
 # engine-patches-next only: host/ldn: resolve default LCID from runtime profile (G-1.30a).
 #
 # WHY: In the generic iOS host, DM_GAME_PROGRAM_ID is 0, so ldn_resolve_lcid returned 0 for every game when lcid == UINT64_MAX, breaking room isolation and Switch interoperability.
 # WHAT IT CHANGES: dm/host/hle_ldn.c, dm/host/tests/Makefile, dm/host/tests/t_ldn.c: prefer dm_profile()->program_id when non-zero before falling back to DM_GAME_PROGRAM_ID. Chain identity unchanged.
 #
 diff --git a/dm/host/hle_ldn.c b/dm/host/hle_ldn.c
-index 396e119..784f211 100644
+index 55ecb19..91437cd 100644
 --- a/dm/host/hle_ldn.c
 +++ b/dm/host/hle_ldn.c
-@@ -242,7 +242,8 @@ static int ldn_peer_allowed(const ldn_ctx *ctx, uint32_t ip_n) {
- static uint64_t ldn_resolve_lcid(const ldn_ctx *ctx, uint64_t lcid) {
-     if (lcid != UINT64_MAX) return lcid;
-     if (ctx->test_default_lcid) return ctx->test_default_lcid;
+@@ -250,7 +250,8 @@ static uint64_t ldn_resolve_lcid(const ldn_ctx *ctx, uint64_t lcid) {
+     uint64_t nacp_lcid = 0;
+     if (dm_control_read(NACP_LOCAL_COMM_ID, &nacp_lcid, sizeof nacp_lcid, NULL, 0) == 0 && nacp_lcid)
+         return nacp_lcid;
 -    return DM_GAME_PROGRAM_ID;
-+    uint64_t pid = dm_profile()->program_id;
++    uint64_t pid = dm_profile()->program_id;   // engine-patches/0579: a generic host (DM_GAME_PROGRAM_ID 0) takes the runtime profile's program ID
 +    return pid ? pid : DM_GAME_PROGRAM_ID;
  }
  
  static const char *ldn_ip_str(uint32_t ip_n, char buf[INET_ADDRSTRLEN]) {
 diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
-index 0cef2f3..3d4e30c 100644
+index c6b571c..dc62ed9 100644
 --- a/dm/host/tests/Makefile
 +++ b/dm/host/tests/Makefile
-@@ -362,8 +362,8 @@ ssl: $(B)/t_ssl
- $(B)/t_ssl: t_ssl.m ../hle_ssl.c ../hle_ssl_apple.m ../ssl_backend.h test_ssl_transport.py $(NET_SRC) | $(B)
- 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ssl.m ../hle_net_backend.c ../hle_net_resolve.c ../hle_ssl_apple.m -framework Foundation -framework Security
+@@ -369,8 +369,8 @@ run: $(B)/t_lan_discovery
+ $(B)/t_lan_discovery: t_lan_discovery.m ../lan_discovery.m ../dm_lan_peers.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
+ 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_lan_discovery.m -framework Foundation -framework Network
  run: $(B)/t_ldn
 -$(B)/t_ldn: t_ldn.c ../hle_ldn.c ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
 -	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ldn.c
@@ -33,11 +34,28 @@ index 0cef2f3..3d4e30c 100644
  $(B)/t_pctl: t_pctl.c ../hle_misc.c ../hle.h ../dm.h $(GAME_H) | $(B)
  	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pctl.c
 diff --git a/dm/host/tests/t_ldn.c b/dm/host/tests/t_ldn.c
-index 0cf876d..f4e7930 100644
+index ddde116..16ace5d 100644
 --- a/dm/host/tests/t_ldn.c
 +++ b/dm/host/tests/t_ldn.c
-@@ -390,7 +390,15 @@ static void check_pktinfo_send(void) {
-     close(tx);
+@@ -442,21 +442,29 @@ static void check_nacp_lcid(void) {
+     memcpy(nacp + NACP_LOCAL_COMM_ID + 8, &shared_lcid, sizeof shared_lcid);
+     f = fopen(nacp_path, "wb");
+     if (f) { fwrite(nacp, 1, sizeof nacp, f); fclose(f); }
+-    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == DM_GAME_PROGRAM_ID, "zero LocalCommunicationId[0] falls back to DM_GAME_PROGRAM_ID");
++    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == (dm_profile()->program_id ? dm_profile()->program_id : DM_GAME_PROGRAM_ID), "zero LocalCommunicationId[0] falls back to DM_GAME_PROGRAM_ID");
+ 
+     // 3. Truncated control.nacp falls back to DM_GAME_PROGRAM_ID
+     f = fopen(nacp_path, "wb");
+     if (f) { fwrite(nacp, 1, NACP_LOCAL_COMM_ID + 4, f); fclose(f); }
+-    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == DM_GAME_PROGRAM_ID, "short control.nacp falls back to DM_GAME_PROGRAM_ID");
++    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == (dm_profile()->program_id ? dm_profile()->program_id : DM_GAME_PROGRAM_ID), "short control.nacp falls back to DM_GAME_PROGRAM_ID");
+ 
+     // 4. Missing control.nacp falls back to DM_GAME_PROGRAM_ID
+     unlink(nacp_path);
+     setenv("DM_CONTROL_NACP", "/nonexistent/t_ldn/control.nacp", 1);
+-    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == DM_GAME_PROGRAM_ID, "missing control.nacp falls back to DM_GAME_PROGRAM_ID");
++    CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == (dm_profile()->program_id ? dm_profile()->program_id : DM_GAME_PROGRAM_ID), "missing control.nacp falls back to DM_GAME_PROGRAM_ID");
+     unsetenv("DM_CONTROL_NACP");
  }
  
 +static void check_profile_lcid(void) {

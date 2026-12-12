@@ -173,19 +173,29 @@ enum GameImport {
         while true {
             if cancel.isSet { close(wfd); wClosed = true; try? FileManager.default.removeItem(at: part); throw SourceError(text: SourceError.cancelledText) }
             let n = read(rfd, buf, cap)
-            if n < 0 { throw SourceError(text: String(localized: "lecture interrompue (errno \(errno))")) }
+            if n < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                close(wfd); wClosed = true; try? FileManager.default.removeItem(at: part)
+                throw SourceError(text: String(localized: "lecture interrompue (errno \(err))"))
+            }
             if n == 0 { break }
             var off = 0
             while off < n {
                 let w = write(wfd, buf + off, n - off)
-                if w < 0 { try? FileManager.default.removeItem(at: part); throw SourceError(text: String(localized: "écriture interrompue (errno \(errno)) : disque plein ?")) }
+                if w < 0 {
+                    let err = errno
+                    if err == EINTR { continue }
+                    close(wfd); wClosed = true; try? FileManager.default.removeItem(at: part)
+                    throw SourceError(text: String(localized: "écriture interrompue (errno \(err)) : disque plein ?"))
+                }
                 off += w
             }
             done += Int64(n)
             if Date().timeIntervalSince(last) > 0.3 { last = Date(); progress(done, size) }
         }
         progress(done, size)
-        if size > 0, done < size { try? FileManager.default.removeItem(at: part); throw SourceError(text: String(localized: "copie incomplète (\(done) sur \(size) octets)")) }
+        if size > 0, done < size { close(wfd); wClosed = true; try? FileManager.default.removeItem(at: part); throw SourceError(text: String(localized: "copie incomplète (\(done) sur \(size) octets)")) }
     }
 }
 
@@ -193,11 +203,13 @@ enum GameImport {
 
 enum FolderScan {
     static let skipNames: Set<String> = ["@eaDir", "#recycle", "#snapshot", "@Recycle", "@Recently-Snapshot", "@__thumb", ".@__thumb", "Exports", "SaveBackups"]
-    static let maxSubfolders = 200
+    static let maxSubfolders = 400
+    static let maxDepth = 2
 
-    /// The folder's own game files and those of its direct subfolders (the first 200 by name).  Directory
-    /// entries only: no file is opened, no iCloud file is downloaded.  A name is listed once, the top
-    /// level first.
+    /// The folder's own game files and those of its subfolders down to `maxDepth` levels (at most
+    /// `maxSubfolders` subfolders in all, by name, the first level first; folder links not entered).
+    /// Directory entries only: no file is opened, no iCloud file is downloaded.  A name is listed once,
+    /// the top level first.
     static func scan(_ root: URL, sourceId: String) -> (files: [RemoteFile], note: String?) {
         let fm = FileManager.default
         var out: [RemoteFile] = []
@@ -238,16 +250,32 @@ enum FolderScan {
             }
         }
         var note: String?
-        if subfolders.count > maxSubfolders {
-            note = String(localized: "Seuls les \(maxSubfolders) premiers sous-dossiers (par nom) ont été lus : choisis un dossier plus étroit.")
-            subfolders = Array(subfolders.prefix(maxSubfolders))
-        }
-        for sub in subfolders {
-            for url in entries(sub).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let v = try? url.resourceValues(forKeys: [.isDirectoryKey])
-                if v?.isDirectory == true { continue }
-                take(url, rel: sub.lastPathComponent + "/" + url.lastPathComponent)
+        // one level at a time, each sorted by name, until maxDepth or the folder budget runs out
+        var level: [(url: URL, rel: String)] = subfolders.map { ($0, $0.lastPathComponent) }
+        var budget = maxSubfolders
+        var cut = false
+        for depth in 1...maxDepth {
+            level.sort { $0.rel < $1.rel }
+            if level.count > budget { cut = true; level = Array(level.prefix(budget)) }
+            budget -= level.count
+            var next: [(url: URL, rel: String)] = []
+            for sub in level {
+                for url in entries(sub.url).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                    let v = try? url.resourceValues(forKeys: Set(keys))
+                    let n = url.lastPathComponent
+                    if v?.isDirectory == true {
+                        if depth < maxDepth, v?.isSymbolicLink != true, !n.hasPrefix("."), !skipNames.contains(n) {
+                            next.append((url, sub.rel + "/" + n))
+                        }
+                        continue
+                    }
+                    take(url, rel: sub.rel + "/" + n)
+                }
             }
+            level = next
+        }
+        if cut {
+            note = String(localized: "Seuls les \(maxSubfolders) premiers sous-dossiers (par nom) ont été lus : choisis un dossier plus étroit.")
         }
         if skippedDuplicates > 0 {
             let extra = skippedDuplicates == 1
@@ -317,11 +345,14 @@ final class SourceStore: ObservableObject {
     /// A base game asked for while its source holds updates / DLCs not on this device yet, or « Depuis le NAS » for a game already here:
     /// « Mises à jour et DLC » (`CompanionChoiceSheet`, presented once at the root by `CompanionChoicePresenter`) asks which are downloaded.
     @Published var companionChoice: CompanionChoice?
-    /// True while `GameSheet` is presented modally on iPhone, so `CompanionChoicePresenter` waits for `onDismiss` instead of colliding with UIKit's dismissal.
+    /// True while `GameSheet` is presented modally on iPhone, so `CompanionChoicePresenter` (and the update / cover pickers asked from that sheet)
+    /// waits for `onDismiss` instead of colliding with UIKit's dismissal.
     @Published var deferCompanionChoice = false
     /// The update / DLC whose download failed and the ones chosen with it that were waiting behind it: the failure alert's « Réessayer ».
     @Published private(set) var retryCompanions: [RemoteFile]?
-    @Published private(set) var refreshing = false
+    @Published private(set) var refreshing = false {
+        didSet { if oldValue, !refreshing { runPendingRefresh() } }
+    }
     @Published var lastNotice: String?
     @Published var lastFailure: String?
     @Published var lastFailedFile: RemoteFile?
@@ -332,6 +363,8 @@ final class SourceStore: ObservableObject {
     private var activeBaseIds: [String: String] = [:]
     /// The cancel flag of the listing in flight (`cancelRefresh`).
     private var refreshCancel: CancelFlag?
+    /// Sources asked to be listed while another listing ran (a folder added meanwhile): listed once it ends, instead of being skipped with 0 games.
+    private var pendingRefresh: [String] = []
     private var lanMeter: [String: (Date, Int64)] = [:]
 
     /// Live byte size of a growing `.part` file via POSIX `stat` (unlike `URL.resourceValues`, never cached across ticks).
@@ -397,7 +430,20 @@ final class SourceStore: ObservableObject {
             showFailureAlert = true
             return
         }
-        if sources.contains(where: { $0.kind == .folder && $0.bookmark == bookmark }) { return }
+        // the same folder again: a new bookmark of it rarely has the same bytes, so its resolved path is compared too
+        let path = url.standardizedFileURL.path
+        let already = sources.first { s in
+            guard s.kind == .folder, let b = s.bookmark else { return false }
+            if b == bookmark { return true }
+            var stale = false
+            return (try? URL(resolvingBookmarkData: b, options: [], relativeTo: nil, bookmarkDataIsStale: &stale))?.standardizedFileURL.path == path
+        }
+        if let already {
+            lastFailedFile = nil
+            lastFailure = String(localized: "Ce dossier est déjà dans tes sources (« \(already.name) »).")
+            showFailureAlert = true
+            return
+        }
         let id = "folder" + String(Int(Date().timeIntervalSince1970))
         sources.append(GameSource(id: id, kind: .folder, name: url.lastPathComponent,
                                   location: Self.providerName(of: url), bookmark: bookmark))
@@ -437,9 +483,13 @@ final class SourceStore: ObservableObject {
         return id
     }
 
-    /// Edits a NAS: an empty `secret` keeps the one in the Keychain; an empty `name` shows the host, as `addSFTP` does.
+    /// Edits a NAS: an empty `secret` keeps the one in the Keychain (a passphrase typed alone still replaces the stored key's); an empty `name`
+    /// shows the host, as `addSFTP` does.
     func updateSFTP(_ id: String, _ cfg: SFTPConfig, secret: String, passphrase: String, name: String) {
         guard let i = sources.firstIndex(where: { $0.id == id }) else { return }
+        if secret.isEmpty, cfg.auth == "key", !passphrase.isEmpty {
+            SFTPSecrets.set(passphrase, source: id, field: "passphrase")
+        }
         if !secret.isEmpty {
             let stored = SFTPSecrets.set(secret, source: id, field: "secret")
             SFTPSecrets.set(passphrase, source: id, field: "passphrase")
@@ -481,6 +531,7 @@ final class SourceStore: ObservableObject {
         queuedCompanions.removeAll { $0.file.sourceId == id }
         if let c = companionChoice, c.base?.sourceId == id || c.companions.contains(where: { $0.sourceId == id }) { companionChoice = nil }
         retryCompanions?.removeAll { $0.sourceId == id }
+        pendingRefresh.removeAll { $0 == id }
         if source(id)?.kind == .sftp { SFTPSecrets.delete(source: id) }
         sources.removeAll { $0.id == id }
         files.removeAll { $0.sourceId == id }
@@ -493,6 +544,7 @@ final class SourceStore: ObservableObject {
     /// Stops the listing in flight (a LAN server that accepts but never answers would hold it for a minute) and the covers read after it.
     /// What was listed before stays; the source being listed keeps its previous list and state.
     func cancelRefresh() {
+        pendingRefresh.removeAll()
         refreshCancel?.set()
         RemoteCovers.shared.cancelRunning()
     }
@@ -534,7 +586,11 @@ final class SourceStore: ObservableObject {
     }
 
     func refresh(_ id: String) {
-        guard let src = source(id), !refreshing else { return }
+        guard let src = source(id) else { return }
+        guard !refreshing else {
+            if !pendingRefresh.contains(id) { pendingRefresh.append(id) }
+            return
+        }
         refreshing = true
         let cancel = CancelFlag()
         refreshCancel = cancel
@@ -571,6 +627,18 @@ final class SourceStore: ObservableObject {
                 self.save()
                 // the covers of the games that are only here, read from the head of their files (never the whole file)
                 if failure == nil { RemoteCovers.shared.scan(sourceId: id) }
+            }
+        }
+    }
+
+    /// The next source waiting for `refresh` (called when a listing ends; on the next turn, so the ending listing has finished its own updates).
+    private func runPendingRefresh() {
+        guard !pendingRefresh.isEmpty else { return }
+        Task { @MainActor in
+            // a source removed since it was queued is skipped, so it never holds back the ones behind it
+            while !self.refreshing, !self.pendingRefresh.isEmpty {
+                let next = self.pendingRefresh.removeFirst()
+                if self.source(next) != nil { self.refresh(next); return }
             }
         }
     }
@@ -799,6 +867,11 @@ final class SourceStore: ObservableObject {
         return CompanionChoice(base: base, titleId: titleId.uppercased(), title: title, companions: companions, entries: entries)
     }
 
+    private static func isBase(_ file: RemoteFile) -> Bool {
+        if case .base = ContentKind.of(titleId: file.titleId ?? FolderScan.titleId(in: file.name)) { return true }
+        return false
+    }
+
     /// Not in games/, not downloading, not queued: a chosen update / DLC that still has to be fetched (the choice may have waited).
     private func stillMissing(_ f: RemoteFile) -> Bool {
         !Self.localFileDirs.contains(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent(f.name).path) })
@@ -821,7 +894,8 @@ final class SourceStore: ObservableObject {
                 RunJournal.app("download blocked (low space): \(file.name) need=\(totalNeeded) free=\(free)")
                 lastFailedFile = file
                 lastFailure = msg
-                retryCompanions = nil
+                // an update / DLC keeps its « Réessayer » (with the ones chosen with it), as on a failed download
+                retryCompanions = Self.isBase(file) ? nil : [file] + companions
                 showFailureAlert = true
                 return false
             }
@@ -842,7 +916,14 @@ final class SourceStore: ObservableObject {
                 RunJournal.app("download blocked (low space): \(file.name) need=\(remaining) free=\(free)")
                 lastFailedFile = file
                 lastFailure = msg
-                retryCompanions = nil
+                // a queued update / DLC: it and the ones waiting behind it go to « Réessayer », as on a failed download
+                if Self.isBase(file) {
+                    retryCompanions = nil
+                } else {
+                    let baseId = parentBaseId ?? file.id
+                    retryCompanions = [file] + queuedCompanions.filter { $0.baseId == baseId }.map(\.file)
+                    queuedCompanions.removeAll { $0.baseId == baseId }
+                }
                 showFailureAlert = true
                 return false
             }
@@ -907,7 +988,7 @@ final class SourceStore: ObservableObject {
                     // an update / DLC that failed, and the ones chosen with it that waited behind it: « Réessayer » in the alert (they also stay
                     // offered by « Ajouter mise à jour ou DLC… › Depuis le NAS »)
                     let waiting = self.queuedCompanions.filter { $0.baseId == baseId }.map(\.file)
-                    if case .base = ContentKind.of(titleId: file.titleId ?? FolderScan.titleId(in: file.name)) {
+                    if Self.isBase(file) {
                         self.retryCompanions = nil
                     } else {
                         self.retryCompanions = [file] + waiting

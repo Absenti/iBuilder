@@ -154,6 +154,14 @@ struct RootView: View {
         } message: {
             Text("iOS a copié ce fichier au lieu de l'ouvrir sur place. Le déplacer est instantané (renommage APFS) ; le supprimer libère l'espace.")
         }
+        // what became of the last incoming file (added in place, a refused read, a shader pack, the Inbox move): after the Inbox alert, never on top of it
+        .alert("Fichier reçu", isPresented: Binding(
+            get: { router.pendingInbox == nil && router.lastResult != nil },
+            set: { if !$0 { router.clearLastResult() } })) {
+            Button("OK", role: .cancel) { router.clearLastResult() }
+        } message: {
+            Text(router.lastResult ?? "")
+        }
         .onChange(of: shelf.playing) { _, game in
             // Set before the fullScreenCover constructs GameView/GameMetalView so framebufferOnly starts aligned.
             if let game { GameLayerRegistry.requestedMode = Engine.metalFXRequestedMode(word: game.flags, gameID: game.id) }
@@ -332,6 +340,8 @@ struct RootView: View {
         guard !relaunchChecked, library.hasLoaded, !ExportedGame.isPlayer, !GameScreenController.debugPlayer, shelf.playing == nil else { return }
         relaunchChecked = true
         guard RelaunchGuardStore.hasPendingMarker(documentsDir: Engine.documents) else { return }
+        // the launch's verdict, whichever comes first (this or `LaunchRecovery`): once per process, kept in `lastVerdict` for the other
+        _ = RunJournal.previousRun()
         let verdict = RunJournal.lastVerdict
         let abnormal = verdict.map { $0.code != 0 && $0.code != 1 && $0.code != 5 } ?? false
         let decision = RelaunchGuardStore.consume(
@@ -563,11 +573,27 @@ struct DeleteAndUpdate: ViewModifier {
     @EnvironmentObject private var chain: ChainRunner
     @State private var pickingFiles = false
     @State private var message: String?
+    /// files picked in « Depuis Fichiers » being copied (several GB can take a while): shown so the app does not look idle
+    @State private var copyingCount = 0
     /// « Ajouter mise à jour ou DLC… » on a game a source holds updates / DLCs of: « Depuis le NAS » or « Depuis Fichiers »
     @State private var askOrigin: ShelfItem?
 
     func body(content: Content) -> some View {
         content
+            .overlay(alignment: .top) {
+                if copyingCount > 0 {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(copyingCount == 1 ? String(localized: "Copie de la mise à jour ou du DLC…") : String(localized: "Copie de \(copyingCount) fichiers…"))
+                            .font(Theme.body(12, .semibold)).foregroundStyle(Theme.text)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.top, 8)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
+            }
             .alert("Supprimer \(shelf.confirmDelete?.name ?? "") ?", isPresented: Binding(get: { shelf.confirmDelete != nil }, set: { if !$0 { shelf.confirmDelete = nil } })) {
                 Button("Supprimer, garder les sauvegardes") { if let it = shelf.confirmDelete { shelf.delete(it, keepSaves: true, library: library, chain: chain) }; shelf.confirmDelete = nil }
                 Button("Supprimer avec les sauvegardes", role: .destructive) {
@@ -576,8 +602,8 @@ struct DeleteAndUpdate: ViewModifier {
                         if let why = shelf.deleteBlocker(it, chain: chain) {
                             shelf.notice = why
                         } else {
-                            if let g = it.game { try? FileManager.default.removeItem(at: Saves.snapshotsDir(for: g.id)) }
-                            shelf.delete(it, keepSaves: false, library: library, chain: chain)
+                            // the save copies are removed by `delete`, which says when they could not be
+                            shelf.delete(it, keepSaves: false, removeSnapshots: true, library: library, chain: chain)
                         }
                     }
                     shelf.confirmDelete = nil
@@ -586,15 +612,16 @@ struct DeleteAndUpdate: ViewModifier {
             } message: {
                 Text("Libère le fichier du jeu, son build et ses réglages. Les sauvegardes sont gardées (une copie reste dans Exports et Saves) sauf si tu choisis de les supprimer. Cela ne peut pas être annulé.")
             }
-            // « Depuis le NAS » is asked only when a source holds updates / DLCs of this game that are not here; otherwise the Files picker
-            // opens at once, as before
+            // « Depuis le NAS » is asked whenever a source is set up (the scan may have paired nothing with this game: a name with no title id,
+            // a file deeper than one subfolder); with no source, the Files picker opens at once, as before.  Asked from the game's sheet on the
+            // phone: only once that sheet is gone (`deferCompanionChoice`), else the alert is lost in its dismissal and the button looks dead
             .onChange(of: shelf.pickingUpdate) { _, it in
-                guard let it else { return }
-                if let tid = Self.titleId(of: it), sources.companionChoice(forTitleId: tid, title: it.name) != nil {
-                    askOrigin = it
-                } else {
-                    pickingFiles = true
-                }
+                guard let it, !sources.deferCompanionChoice else { return }
+                askUpdateOrigin(it)
+            }
+            .onChange(of: sources.deferCompanionChoice) { _, deferred in
+                guard !deferred, let it = shelf.pickingUpdate, askOrigin == nil, !pickingFiles else { return }
+                askUpdateOrigin(it)
             }
             // closed some other way than its buttons: the game is let go once the tap is over (not in the setter, which can run before « Depuis Fichiers »
             // sets `pickingFiles`), else the next tap on the same game changed nothing and `onChange(of: shelf.pickingUpdate)` never asked again
@@ -607,7 +634,10 @@ struct DeleteAndUpdate: ViewModifier {
                     askOrigin = nil
                     shelf.pickingUpdate = nil
                     // « Mises à jour et DLC » for this game, presented at the root (`CompanionChoicePresenter`), no « Jeu seul »
-                    if let tid = Self.titleId(of: it) { sources.offerCompanions(forTitleId: tid, title: it.name) }
+                    if let tid = Self.titleId(of: it), !sources.offerCompanions(forTitleId: tid, title: it.name) {
+                        RunJournal.app("updates / DLCs from the sources: nothing found for \(tid)")
+                        message = String(localized: "Aucune mise à jour ni aucun DLC de ce jeu sur tes sources. Le nom du fichier doit contenir le title ID entre crochets, et le fichier doit être à la racine de la source ou dans ses sous-dossiers (deux niveaux au plus). Sinon, passe par « Depuis Fichiers ».")
+                    }
                 }
                 Button("Depuis Fichiers") {
                     askOrigin = nil
@@ -622,14 +652,26 @@ struct DeleteAndUpdate: ViewModifier {
                 DLCSheet(item: item, id: item.game?.id ?? item.titleId ?? "").environmentObject(library)
             }
             .safeFileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+                if case .failure(let error) = result {
+                    shelf.pickingUpdate = nil
+                    // « Annuler » in the copy picker (ImportMode.copyOnly) comes back as userCancelled: not a failure
+                    if (error as? CocoaError)?.code != .userCancelled {
+                        message = String(localized: "Les fichiers choisis n'ont pas pu être ouverts : \(error.localizedDescription)")
+                    }
+                    return
+                }
                 guard case .success(let urls) = result, let target = shelf.pickingUpdate else {
                     shelf.pickingUpdate = nil
                     return
                 }
                 shelf.pickingUpdate = nil
+                guard !urls.isEmpty else { return }
+                let copying = urls.count
+                copyingCount += copying   // a second copy started meanwhile keeps the overlay up until both end
                 Task.detached(priority: .userInitiated) {
                     let msg = Self.attach(urls, toTitleId: (target.game?.id ?? target.titleId)?.uppercased())
                     await MainActor.run {
+                        copyingCount = max(0, copyingCount - copying)
                         library.refresh()
                         message = msg
                     }
@@ -638,6 +680,14 @@ struct DeleteAndUpdate: ViewModifier {
             .alert("Mise à jour et DLC", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
                 Button("OK") { message = nil }
             } message: { Text(message ?? "") }
+    }
+
+    private func askUpdateOrigin(_ it: ShelfItem) {
+        if Self.titleId(of: it) != nil, !sources.sources.isEmpty {
+            askOrigin = it
+        } else {
+            pickingFiles = true
+        }
     }
 
     /// The base game's title id updates and DLCs are added to (the one `attach` pairs them with).

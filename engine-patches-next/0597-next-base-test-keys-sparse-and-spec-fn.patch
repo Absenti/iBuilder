@@ -1,0 +1,60 @@
+# engine-patches-next only (2026-12-10, rebase on nxnative 12809b7d0fa1 + LNPANDY/NX2Apple 3eaf86bc main): the tests of our patches follow two upstream changes.
+# t_pso_warm.m (0585/0591 cases): the compute pipelines' cache key now carries FN_OFF_SPARSE (upstream: the common pipeline is FN_OFF_BORDER | FN_OFF_SPARSE), as dispatch_pso and the prewarm already build it.
+# t_vk_msl_src.m (0538 case): spec_fn takes upstream 1b7ed330's library argument; nil is the game's library, through layer_fn_cv as before.
+# t_oodle.c (upstream's standalone test over hle_oodle.c): no-op load_modules, guest_thread_init and dm_modules_teardown, which 0557's dm_oodle_open/decode call and the test never reaches.
+#
+# WHAT IT CHANGES: dm/gfx/tests/t_pso_warm.m, dm/gfx/tests/t_vk_msl_src.m, dm/host/tests/t_oodle.c (tests only). Chain identity unchanged.
+
+diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
+index 53373c6..ef79a43 100644
+--- a/dm/gfx/tests/t_pso_warm.m
++++ b/dm/gfx/tests/t_pso_warm.m
+@@ -607,7 +607,7 @@ static void ndve_lazy_case(NSString *dir) {
+         EXPECT("NDVE convolution handed back to the game: its pipeline", 1, ps != nil);
+         EXPECT("NDVE convolution handed back: function and argument encoder as a full load's", 1,
+                lazy->fn != nil && !lazy->fn_lazy && lazy->arg_len == eager->arg_len && (lazy->ae != nil) == (eager->ae != nil) && [lazy->fn.name isEqualToString:eager->fn.name]);
+-        cps_key k = {(__bridge const void *)lazy, (uintptr_t)((!border_need(lazy, 5) ? FN_OFF_BORDER : 0) | (lazy->rf.pool && pool_mark_off() ? FN_OFF_POOL_MARK : 0))};
++        cps_key k = {(__bridge const void *)lazy, (uintptr_t)((!border_need(lazy, 5) ? FN_OFF_BORDER : 0) | (lazy->rf.pool && pool_mark_off() ? FN_OFF_POOL_MARK : 0) | (!sbuf_sparse_need_sh(lazy, 5) ? FN_OFF_SPARSE : 0))};   // dispatch_pso's key (upstream: FN_OFF_SPARSE)
+         EXPECT("NDVE convolution: its pipeline kept", 1, hm_get_id(&g_cps, &k) == ps);
+         EXPECT("NDVE convolution: the next dispatch finds it", 1, dispatch_pso(lazy) == ps);
+     }
+@@ -648,9 +648,9 @@ static void ab_case(NSString *dir) {
+     EXPECT("NDVE convolution prewarmed in full", 1, conv && conv->fn && !conv->fn_lazy);
+     for (NvShader *sh in @[pool ?: (id)NSNull.null, conv ?: (id)NSNull.null]) {
+         if ((id)sh == NSNull.null) continue;
+-        cps_key k = {(__bridge const void *)sh, FN_OFF_BORDER};
++        cps_key k = {(__bridge const void *)sh, FN_OFF_BORDER | FN_OFF_SPARSE};   // upstream: the common pipeline is without the sparse storage fallback too
+         EXPECT("ab: the probes' pipeline (pool, 1)", 1, hm_get_id(&g_cps, &k) != nil);
+-        k.off = FN_OFF_BORDER | FN_OFF_POOL_MARK; EXPECT("ab: the marking-off pipeline (pool, 5) the odd phases ask for", 1, hm_get_id(&g_cps, &k) != nil);
++        k.off = FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_POOL_MARK; EXPECT("ab: the marking-off pipeline (pool, 5) the odd phases ask for", 1, hm_get_id(&g_cps, &k) != nil);
+     }
+     [g_shmap removeObjectForKey:@"ba079f68ae288dba"];
+     g_shcache = nil; nvn_hm_clear(&g_cps, hm_rel);
+diff --git a/dm/gfx/tests/t_vk_msl_src.m b/dm/gfx/tests/t_vk_msl_src.m
+index 589de7c..3ef5d95 100644
+--- a/dm/gfx/tests/t_vk_msl_src.m
++++ b/dm/gfx/tests/t_vk_msl_src.m
+@@ -87,7 +87,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+     VkShaderModule ms = module(wspec, sizeof wspec);
+     CHECK(ms && ms->fn && ms->fn.functionConstantsDictionary.count == 1, "a function with a specialization constant");
+     int c7 = 7; VkSpecializationMapEntry me = {0, 0, 4}; VkSpecializationInfo si = {1, &me, 4, &c7};
+-    id<MTLFunction> sp = spec_fn(ms->fn, &si);
++    id<MTLFunction> sp = spec_fn(nil, ms->fn, &si);   // upstream 1b7ed330: the module's library first, nil for the game's
+     CHECK(sp && sp != ms->fn, "spec_fn specializes it through layer_fn_cv");
+     NSError *ce = nil;
+     CHECK(!layer_fn_cv([NSString stringWithFormat:@"vk_%s", knone], [MTLFunctionConstantValues new], &ce) && ce, "layer_fn_cv of a name without a library: nil and an error");
+diff --git a/dm/host/tests/t_oodle.c b/dm/host/tests/t_oodle.c
+index 5964d68..8224888 100644
+--- a/dm/host/tests/t_oodle.c
++++ b/dm/host/tests/t_oodle.c
+@@ -8,6 +8,10 @@ static module_t test_modules[1];
+ module_t *g_mod = test_modules;
+ int g_nmod = 1;
+ void *module_sym(module_t *m, const char *name) { (void)m; (void)name; return NULL; }
++// engine-patches-next/0557 (the in-process Oodle API): dm_oodle_open loads the game's modules and dm_oodle_decode starts a guest thread; this test calls neither
++void load_modules(const char *dir, const char **names, int n) { (void)dir; (void)names; (void)n; }
++void guest_thread_init(void) {}
++void dm_modules_teardown(void) {}
+ 
+ // Minimal ARM64 encoders for synthetic .text images
+ static uint32_t enc_adrp(unsigned rd, uint64_t pc, uint64_t target) {

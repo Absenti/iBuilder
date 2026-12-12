@@ -222,7 +222,8 @@ pub fn note_killed_run(ctx: &Ctx) -> BTreeMap<String, String> {
 }
 
 /// `take_continue`: the build this one continues (`Documents/gameapp.continue.run`: the app renamed gameapp.continue, or gameapp.killed's Resume wrote it), taken away so
-/// it is used once. Empty for a build that continues nothing.
+/// it is used once. Empty for a build that continues nothing, and for a note another game left (game A stopped for its shaders, then game B was started:
+/// B's build would skip reading its container and build A's `extract/` under B's name).
 pub fn take_continue(ctx: &Ctx) -> BTreeMap<String, String> {
     let mut note = BTreeMap::new();
     for path in [ctx.docs.continue_run(), ctx.docs.continue_file()] {
@@ -231,6 +232,16 @@ pub fn take_continue(ctx: &Ctx) -> BTreeMap<String, String> {
             note = got;
         }
         let _ = fs::remove_file(&path);
+    }
+    let game = ctx.cfg.get_or("game", "");
+    if let Some(other) = note.get("game").filter(|g| !g.is_empty())
+        && !game.is_empty()
+        && other != game
+    {
+        ctx.log(&format!(
+            "a continue note of another game ({other}) is ignored: this build ({game}) reads its own container"
+        ));
+        return BTreeMap::new();
     }
     if !note.is_empty() {
         ctx.log(&format!(
