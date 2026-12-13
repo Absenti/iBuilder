@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 # russh: Apache-2.0, pure Rust; `ring` instead of the default aws-lc-rs (which needs cmake and a C++ toolchain); `flate2` and `rsa` are what its README asks to keep when the default features are off.
-russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "rsa"] }
 # russh-sftp: Apache-2.0, pure Rust
 russh-sftp = "4"
 # a current-thread runtime per call: the app calls this from a worker thread and gets a blocking function

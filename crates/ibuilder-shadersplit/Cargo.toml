@@ -19,7 +19,7 @@ serde_json = "1"
 # inflate / gzip, pure Rust backend (miniz_oxide): builds for aarch64-apple-ios
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # C libzstd decoder (dictionaries included): shared across the workspace with ibuilder-shaderbuild and hc-vfs
-zstd = { version = "0.13", default-features = false }
+zstd = { version = "0.14", default-features = false }
 # raw LZMA1 for Unity bundles
 lzma-rs = "0.3"
 # CRC-32 of zip members (the crate flate2 already uses)
@@ -27,7 +27,7 @@ crc32fast = "1"
 
 [dev-dependencies]
 ibuilder-testkit = { path = "../ibuilder-testkit" }
-ruzstd = { version = "0.8", default-features = false, features = ["std", "hash"] }
+ruzstd = { version = "0.9", default-features = false, features = ["std", "hash"] }
 # the examples (memprofile): the allocation profiler
 ibuilder-alloc = { path = "../ibuilder-alloc", features = ["profile"] }
 
