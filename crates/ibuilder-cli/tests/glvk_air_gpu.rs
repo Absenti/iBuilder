@@ -230,11 +230,11 @@ fn run_probe(
 #[test]
 fn vk_vertex_and_gl_shaders_air_match_msl_pixel_for_pixel_on_gpu() {
     let Some(glslang) = host_tool_path("GLSLANG", "glslangValidator") else {
-        eprintln!("skipping GPU test: glslangValidator not found");
+        ibuilder_testkit::skip("glslangValidator not found");
         return;
     };
     let Some(spvc) = host_tool_path("SPIRV_CROSS", "spirv-cross") else {
-        eprintln!("skipping GPU test: spirv-cross not found");
+        ibuilder_testkit::skip("spirv-cross not found");
         return;
     };
 
