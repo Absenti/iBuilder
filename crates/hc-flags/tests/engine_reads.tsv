@@ -7,8 +7,10 @@
 #   engine = NX2Apple's tree (docs/ENGINE-UPSTREAM-SYNC.md, pin 34a7b06); a string literal of that name in its dm/ sources
 #   patch  = added by engine-patches-next/<number>-*.patch (a `+` line of a non-test file; the patched tree has it in its sources)
 #   host   = the app's host layer (load/), not the engine's dm/ tree: checked against `$IBUILDER_HOST_WORKTREE/load` when that checkout is reachable
+DM_AUDIO_MUTE	engine	dm/host/hle_audio.c
 DM_BC6H_RGB9E5	engine	dm/gfx/nvn/nvn_mtl.m
 DM_DYNAMIC_RESOLUTION	engine	dm/host/loader.c
+DM_FPS40_GENERIC	patch	0607 dm/gfx/nvn/hle_nvn.c
 DM_FPS_HOLD	engine	dm/gfx/nvn/hle_nvn.c
 DM_FPS_PAYBACK	patch	0503 dm/gfx/nvn/hle_nvn.c
 DM_FPS_TARGET	engine	dm/host/loader.c
@@ -17,8 +19,12 @@ DM_FRAMEGEN_SCALE	engine	dm/gfx/nvn/nvn_framegen.inc
 DM_FX_DYNIN	patch	0547 dm/gfx/nvn/nvn_mtl.m
 DM_GFX_SCALE	engine	dm/host/hle_oe.c
 DM_LIVE_SHADERS	host	load/front_pad.m
+DM_LOD_BIAS_AUTO	patch	0644 dm/gfx/nvn/nvn_mtl.m
 DM_LOW_MEMORY	engine	dm/gfx/nvn/nvn_mtl.m
+DM_MFX_INTERP	patch	0621 dm/gfx/nvn/nvn_fg.inc
+DM_MFX_TEMPORAL	patch	0620 dm/gfx/nvn/nvn_mtl.m
 DM_NETWORK	engine	dm/host/hle_net_backend.c
+DM_NO_BC_ASTC	engine	dm/gfx/nvn/nvn_mtl.m
 DM_NVN_ANISO	engine	dm/gfx/nvn/nvn_mtl.m
 DM_NVN_ANISO_CAP	patch	0564 dm/gfx/nvn/nvn_mtl.m
 DM_NVN_BARRIER	engine	dm/gfx/nvn/nvn_mtl.m
@@ -28,6 +34,7 @@ DM_NVN_MFX_DIRECT	engine	dm/gfx/nvn/nvn_mtl.m
 DM_NVN_MS_FUSE	patch	0542 dm/gfx/nvn/nvn_mtl.m
 DM_NVN_NO_TRILINEAR	patch	0564 dm/gfx/nvn/nvn_mtl.m
 DM_NVN_PASS_SPLIT	engine	dm/gfx/nvn/nvn_mtl.m
+DM_NVN_PASS_TRIM	patch	0611 dm/gfx/nvn/nvn_mtl.m
 DM_NVN_POOL_SKIP_RETIRED	patch	0500 dm/gfx/nvn/nvn_mtl.m
 DM_NVN_PREFETCH	engine	dm/ios/Sources/player_env.h
 DM_NVN_RES_TRICKLE_MB	patch	0552 dm/gfx/nvn/nvn_mtl.m
@@ -42,7 +49,12 @@ DM_OPMODE	engine	dm/host/hle_oe.c
 DM_PAD_MAP	engine	dm/ios/Sources/DmGamepad.m
 DM_PHONE_HAPTICS	patch	0556 dm/host/haptics_apple.m
 DM_PICTURE_FIT	host	load/front_pad.m
+DM_PRESENT_AA	patch	0601 dm/gfx/nvn/nvn_mtl.m
+DM_PRESENT_COLOR	patch	0602 dm/gfx/nvn/nvn_mtl.m
+DM_PRESENT_DITHER	patch	0644 dm/gfx/nvn/nvn_mtl.m
 DM_PRESENT_DRAIN	engine	dm/gfx/nvn/nvn_mtl.m
+DM_PRESENT_DRAWABLES	patch	0606 dm/gfx/nvn/nvn_mtl.m
+DM_PRESENT_FILTER	patch	0603 dm/gfx/nvn/nvn_mtl.m
 DM_PRESENT_LATCH	engine	dm/gfx/nvn/nvn_mtl.m
 DM_PRESENT_LATENCY	engine	dm/gfx/nvn/nvn_mtl.m
 DM_PRESENT_SHARP	patch	0555 dm/gfx/nvn/nvn_mtl.m
@@ -59,22 +71,29 @@ DM_PSO_PREPARE_TAIL	patch	0412 dm/gfx/nvn/nvn_mtl.m
 DM_PSO_SEEN_FIRST	patch	0545 dm/gfx/nvn/nvn_mtl.m
 DM_PSO_TAIL_QOS	patch	0545 dm/gfx/nvn/nvn_mtl.m
 DM_PSO_TAIL_THREADS	patch	0545 dm/gfx/nvn/nvn_mtl.m
+DM_PSO_WARM_MAX	engine	dm/gfx/nvn/nvn_mtl.m
 DM_QOS_EDGES	engine	dm/host/hle_thread.c
 DM_QOS_MAP	engine	dm/host/hle_thread.c
 DM_RENDER_SCALE	engine	dm/host/loader.c
+DM_RENDER_SCALE_MAX_SUPER	patch	0608 dm/host/loader.c
 DM_RT_COMP	engine	dm/gfx/nvn/hle_nvn.c
 DM_RT_FRAME	engine	dm/gfx/nvn/hle_nvn.c
 DM_RUMBLE_MIN	engine	dm/host/haptics_apple.m
 DM_SHOW_FPS	engine	dm/ios/Sources/GameMenu.swift
 DM_SPIN_POLL	engine	dm/host/hle_thread.c
+DM_TEX_ADAPTIVE	patch	0613 dm/gfx/nvn/nvn_mtl.m
+DM_TEX_LOSSY	patch	0612 dm/gfx/nvn/nvn_mtl.m
 DM_THERMAL_CAP	engine	dm/gfx/nvn/hle_nvn.c
 DM_TOUCH_HAPTICS	engine	dm/ios/Sources/DmGamepad.m
 DM_TOUCH_SIZE	engine	dm/ios/Sources/DmGamepad.m
+DM_TOUCH_SIZE_PORTRAIT	engine	dm/ios/Sources/DmGamepad.m
 DM_TOUCH_STICK	engine	dm/ios/Sources/DmGamepad.m
+DM_TOUCH_STICK_PORTRAIT	engine	dm/ios/Sources/DmGamepad.m
 DM_UE_FOLIAGE_DISTANCE	patch	0561 dm/host/hle_uecvar.c
 DM_UE_LOD_BIAS	patch	0561 dm/host/hle_uecvar.c
 DM_UE_SHADOW_DISTANCE	patch	0561 dm/host/hle_uecvar.c
 DM_UE_TEXTURE_POOL	engine	dm/host/hle_uecvar.c
 DM_UE_VIEW_DISTANCE	patch	0561 dm/host/hle_uecvar.c
 DM_UPSCALER	engine	dm/gfx/nvn/nvn_mtl.m
+DM_VIRTUAL_NMOUSE	engine	dm/host/hle_hid.c
 DM_YIELD_BACKOFF	engine	dm/host/hle_thread.c

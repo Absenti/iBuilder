@@ -562,6 +562,14 @@ pub fn scan_blob(
         out.push(crate::nvn::hbh1_shader(d, label)?);
         return Ok(());
     }
+    if starts(d, crate::nvn::NNDXDHSC) {
+        out.push(crate::nvn::nndxdhsc_shader(d, label)?);
+        return Ok(());
+    }
+    if starts(d, crate::cpck::CPCK) {
+        out.extend(crate::cpck::cpck_shaders(d, label)?);
+        return Ok(());
+    }
     // Cornfox & Bros.' VFS2 archive (ba82ccb9)
     if starts(d, crate::vfs2::MAGIC) {
         out.extend(crate::vfs2::vfs2_shaders(d, label)?);
@@ -620,8 +628,8 @@ pub fn scan_blob(
     {
         return monolith_shaders(cx, d, label, out, 0);
     }
-    if is_pacx4(d) {
-        // PACx 403 / 405 (2b67b381): LZ4 chunks: as with Yaz0, the budget counts decoded bytes
+    if is_pacx4(d) || crate::archive::pacx402_outer(d).is_some() {
+        // PACx 402 (chunked) / 403 / 405: LZ4 chunks: as with Yaz0, the budget counts decoded bytes
         let parts = pacx4_parts(d, label)?;
         let l: Left = match left {
             Some(l) => l.clone(),
@@ -648,7 +656,8 @@ pub fn scan_blob(
     let stored = d.len() as i64;
     let dec_buf: Vec<u8>;
     let mut d = d;
-    let compressed = starts(d, b"Yaz0") || starts(d, &ZSTD_MAGIC) || starts(d, crate::archive::EMZ);
+    let mut compressed =
+        starts(d, b"Yaz0") || starts(d, &ZSTD_MAGIC) || starts(d, crate::archive::EMZ);
     // what a compressed member may decode to when it is the file itself (no budget yet)
     let own_limit = (16i64 << 20).max(256 * stored);
     if starts(d, b"Yaz0") {
@@ -677,6 +686,35 @@ pub fn scan_blob(
             l.spend_expand(dec_buf.len() as i64);
         }
         d = &dec_buf;
+    } else if crate::codecs::signed(d) {
+        // Yay0, MIO0, XZ, framed Snappy, LZ2K: one that does not decode (or passes the budget) is read as the bytes it is
+        let limit = left.as_deref().map(Left::expand_left).unwrap_or(own_limit);
+        if let Ok(o) = crate::codecs::open_signed(
+            d,
+            limit.clamp(0, crate::inflate::MAX_DECODED as i64) as usize,
+        ) {
+            if let Some(l) = left.as_deref() {
+                l.spend_expand(o.out.len() as i64);
+            }
+            // a wrapper in the wrapper is a level of its own
+            if starts(&o.out, b"Yaz0")
+                || starts(&o.out, &ZSTD_MAGIC)
+                || crate::codecs::signed(&o.out)
+            {
+                let n = o.out.len() as i64;
+                let mut inner = match left {
+                    Some(l) => Left {
+                        members: std::rc::Rc::new(std::cell::Cell::new(nest * n)),
+                        expand: l.expand.clone(),
+                    },
+                    None => Left::new(nest * n),
+                };
+                return scan_blob(cx, &o.out, label, out, depth + 1, Some(&mut inner));
+            }
+            compressed = true;
+            dec_buf = o.out;
+            d = &dec_buf;
+        }
     }
     let l: Left = match left {
         Some(l) => {
@@ -715,8 +753,8 @@ pub fn scan_blob(
         }
         return Ok(());
     }
-    if starts(d, b"NARC") {
-        // Camelot's containers (cra.rs): each member packed by its first byte, so its size says nothing about the budget above
+    if starts(d, b"NARC") && sl(d, 4, 6) == b"\xfe\xff" {
+        // Camelot's containers (cra.rs, little-endian BOM 0xFFFE; skips unrelated NARC headers such as Ikaruga's .arc): each member packed by its first byte, so its size says nothing about the budget above
         return crate::cra::narc_scan(cx, d, label, out, depth);
     }
     if starts(d, b"BAHS") {
@@ -976,14 +1014,90 @@ fn ioerr(e: std::io::Error) -> Failure {
 /// below this size a file is read whole at once; above it, a file no container magic opens is only searched in chunks
 const STREAM_MIN: u64 = 16 << 20;
 
+/// Pure leaf media/font/subtitle extensions that never carry GPU shaders or mixed game archives.
+/// Mixed containers (`.cpk`, `.pak`, `.bin`, `.dat`, `.arc`, `.sarc`, `.szs`, `.zs`, `.uasset`,
+/// `.ucas`, `.upk`, `.bundle`, `.assets`, `.xnb`, `.wad`, `.pck`, `.pkg`, `.gz`, `.zip`, ...)
+/// must NEVER appear here.
+pub fn is_non_shader_media_ext(ext: &str) -> bool {
+    if ext.is_empty() || !ext.starts_with('.') {
+        return false;
+    }
+    let e = &ext[1..];
+    matches!(
+        e.to_ascii_lowercase().as_str(),
+        // Audio
+        "bfstm"
+            | "bcstm"
+            | "brstm"
+            | "bwav"
+            | "wav"
+            | "ogg"
+            | "opus"
+            | "mp3"
+            | "flac"
+            | "aac"
+            | "m4a"
+            | "aiff"
+            | "aif"
+            | "wem"
+            | "awb"
+            | "acb"
+            | "bnk"
+            | "hca"
+            | "adx"
+            | "at9"
+            | "xma"
+            | "mid"
+            | "midi"
+            // Video
+            | "mp4"
+            | "m4v"
+            | "webm"
+            | "mkv"
+            | "avi"
+            | "mov"
+            | "usm"
+            | "bik"
+            | "bk2"
+            | "ivf"
+            | "ogv"
+            | "flv"
+            | "wmv"
+            // Leaf raster images, fonts, subtitles
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "tga"
+            | "tif"
+            | "tiff"
+            | "ico"
+            | "svg"
+            | "ttf"
+            | "otf"
+            | "woff"
+            | "woff2"
+            | "bfttf"
+            | "srt"
+            | "ass"
+            | "vtt"
+            | "lrc"
+    )
+}
+
 /// `scan_file_in(args)` for a plain file job
 fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
     let rel = &f.rel;
     let (stem, ext) = splitext(rel);
+    if is_non_shader_media_ext(ext) {
+        return Ok(FileResult::empty(rel));
+    }
     if ext.eq_ignore_ascii_case(".drp") {
         let src = f.loc.open().map_err(ioerr)?;
         let mut found = Vec::new();
-        for (name, data) in crate::drp::shader_members(&src)? {
+        for (name, data) in crate::drp::shader_members(&src, cx.oodle)? {
             found.extend(glslc_shaders(&data, &format!("/{rel}#{name}"), true, &[])?);
         }
         if !found.is_empty() {
@@ -1185,6 +1299,10 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
         found = crate::sharc::sharc_shaders(&d, &label)?;
         return finish(cx, rel, found, [], trees);
     }
+    if sl(&head, 0, 8) == crate::godot_pck::GODOT_PCK3 {
+        found = crate::godot_pck::godot_pck_shaders(cx.zstd, &src, &label)?;
+        return finish(cx, rel, found, [], trees);
+    }
     if ext.eq_ignore_ascii_case(".hvp") && sl(&head, 0, 8) == crate::hvp::HVP6 {
         found = crate::hvp::hvp_shaders(&src, &label)?;
         let mut r = finish(cx, rel, found, [], trees)?;
@@ -1234,6 +1352,11 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
         // Cornfox & Bros.' VFS2 archive: indexed GLSLC outputs (ba82ccb9)
         let d = src.read_all().map_err(ioerr)?;
         found.extend(crate::vfs2::vfs2_shaders(&d, &label)?);
+        return finish(cx, rel, found, [], trees);
+    }
+    if crate::vfs3_early::is_early(&head) {
+        // Level-5's early VFS3 archive (Ni no Kuni): VFS2's tables, zstd 0.4 packs; 1.3 GB, read by ranges
+        found.extend(crate::vfs3_early::shaders(&src, &label)?);
         return finish(cx, rel, found, [], trees);
     }
     if starts(&head, crate::vfs3::HEADER) {
@@ -1379,6 +1502,8 @@ fn plain_start(head: &[u8], rel: &str) -> bool {
     !(h(0, 4) == b"SHN!"
         || h(0, 4) == crate::archive::EMZ
         || h(0, 4) == crate::nvn::HBH1
+        || h(0, 8) == crate::nvn::NNDXDHSC
+        || h(0, 4) == crate::cpck::CPCK
         || h(0, 8) == crate::dbx::MAGIC
         || h(0, 8) == CIVBSF
         || h(0, 3) == [0x1f, 0x8b, 0x08]
@@ -1396,6 +1521,8 @@ fn plain_start(head: &[u8], rel: &str) -> bool {
         || h(4, 8) == ZSTD_MAGIC
         || h(4, 8) == LZ4_FRAME_MAGIC
         || h(0, 4) == b"Yaz0"
+        || crate::codecs::signed(head)
+        || crate::codecs::named(rel)
         || h(0, 3) == b"XNB"
         || h(0, 8) == b"UnityFS\0")
 }
@@ -1512,9 +1639,10 @@ fn scan_plain_big(
     let pre = |a: usize| sl(head, 0, a);
     let by_head = pre(4) == b"MSHD"
         || pre(4) == b"NDSR"
-        || pre(4) == b"NARC"
+        || (pre(4) == b"NARC" && sl(head, 4, 6) == b"\xfe\xff")
         || pre(4) == b"NDVE"
         || is_pacx4(head)
+        || pre(8) == crate::archive::PACX402
         || pre(8) == SUMO_MUX
         || pre(12) == crate::forge::ANVIL_CODE;
     // a SARC may hold Yaz0 or zstd members (6b352934)
@@ -1550,9 +1678,22 @@ fn scan_after_read(
     let label = format!("/{rel}");
     let mut found: Vec<Shader> = Vec::new();
     let mut head: Vec<u8> = head.to_vec();
+    // Yay0, MIO0, LZ10 / LZ11, XZ, Snappy, Brotli, PRS, LZ2K: what is inside goes on as the file
+    if let Some(z) = crate::codecs::open_file(&d, rel, &|z| {
+        contains(z, &CTL_MAGIC) || contains(z, b"BNSH\0\0\0\0") || contains(z, b"BAHS")
+    }) {
+        d = if starts(&z, &ZSTD_MAGIC) {
+            unzs(cx, &z, &label)?
+        } else {
+            z
+        };
+        head = sl(&d, 0, 16).to_vec();
+    }
     if starts(&d, b"SHN!")
         || starts(&d, crate::archive::EMZ)
         || starts(&d, crate::nvn::HBH1)
+        || starts(&d, crate::nvn::NNDXDHSC)
+        || starts(&d, crate::cpck::CPCK)
         || starts(&d, CIVBSF)
     {
         scan_blob(cx, &d, &label, &mut found, 0, None)?;
@@ -1659,7 +1800,7 @@ fn scan_after_read(
         && !contains(&d, b"BAHS")
         && pre(4) != b"MSHD"
         && pre(4) != b"NDSR"
-        && pre(4) != b"NARC"
+        && !(pre(4) == b"NARC" && sl(&d, 4, 6) == b"\xfe\xff")
         && pre(4) != b"NDVE"
         && !roulibr_table(&d)
         && nvn_loose_spans(&d).is_none()
@@ -1669,6 +1810,7 @@ fn scan_after_read(
         && !contains(&d, MGFX)
         && !contains(&d, NEEDLE)
         && !is_pacx4(&d)
+        && pre(8) != crate::archive::PACX402
         && pre(8) != SUMO_MUX
         && !contains(&d, &sumo)
         && !contains(&d, NVNSH)
@@ -1746,6 +1888,7 @@ pub fn scan_main_image(
     if contains(img, crate::jobs::CGSB) {
         found.extend(crate::jobs::cgsb_scan(img, label)?);
     }
+    found.extend(crate::kha::kha_shaders(img, label)?);
     let known: HashSet<Vec<u8>> = found
         .iter()
         .map(|s| -> Res<Vec<u8>> {
@@ -1827,5 +1970,63 @@ mod tests {
             Some("pakchunk0-Switch")
         );
         assert_eq!(strip_ucas_shard("pakchunk0-Switch"), None);
+    }
+
+    #[test]
+    fn non_shader_media_ext_skips_leaf_media_and_never_containers() {
+        for skip in [
+            ".wem", ".bfstm", ".bwav", ".opus", ".ogg", ".wav", ".mp3", ".usm", ".mp4", ".webm",
+            ".bik", ".bk2", ".png", ".jpg", ".PNG", ".MP4", ".ttf", ".otf", ".srt", ".ass",
+        ] {
+            assert!(is_non_shader_media_ext(skip), "should skip {skip}");
+        }
+        for keep in [
+            "",
+            ".cpk",
+            ".pak",
+            ".bin",
+            ".dat",
+            ".arc",
+            ".sarc",
+            ".szs",
+            ".zs",
+            ".zst",
+            ".gz",
+            ".zip",
+            ".uasset",
+            ".ucas",
+            ".utoc",
+            ".upk",
+            ".bundle",
+            ".assets",
+            ".xnb",
+            ".zxnb",
+            ".wad",
+            ".pck",
+            ".pkg",
+            ".rdb",
+            ".drp",
+            ".tiger",
+            ".k",
+            ".fsb",
+            ".bnsh",
+            ".sharc",
+            ".glslcobj",
+            ".nsh",
+            ".spv",
+            ".json",
+            ".txt",
+        ] {
+            assert!(!is_non_shader_media_ext(keep), "must NOT skip {keep}");
+        }
+    }
+
+    #[test]
+    fn narc_bom_detection_matches_little_endian_fe_ff() {
+        // NARC header starts with "NARC" + BOM 0xFE 0xFF (stored LE as 0xFFFE).
+        let valid = b"NARC\xfe\xff\x00\x01";
+        let wrong = b"NARC\xff\xfe\x00\x01";
+        assert!(starts(valid, b"NARC") && sl(valid, 4, 6) == b"\xfe\xff");
+        assert!(!(starts(wrong, b"NARC") && sl(wrong, 4, 6) == b"\xfe\xff"));
     }
 }

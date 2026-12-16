@@ -348,8 +348,49 @@ pub fn table_stats(path: &Path, name: &str) -> Result<TableStats, String> {
     Ok(st)
 }
 
-/// The data lines of a table, streamed (`0` for a file that is not there).
+/// The data lines of a table (`0` for a file that is not there).  A file is read once per process as long as its size and date stay the same: the games list
+/// asks for every start list of the bundle (over 1 GB inflated), and the app calls it twice, once for the length and once for the text.
 pub fn count_rows(path: &Path) -> u64 {
+    type Key = (PathBuf, u64, std::time::SystemTime);
+    static SEEN: std::sync::Mutex<BTreeMap<Key, u64>> = std::sync::Mutex::new(BTreeMap::new());
+    let key: Option<Key> = fs::metadata(path)
+        .ok()
+        .and_then(|m| Some((path.to_path_buf(), m.len(), m.modified().ok()?)));
+    let Some(key) = key else {
+        return count_rows_read(path);
+    };
+    if let Ok(seen) = SEEN.lock()
+        && let Some(n) = seen.get(&key)
+    {
+        return *n;
+    }
+    let n = count_rows_read(path);
+    if let Ok(mut seen) = SEEN.lock() {
+        seen.insert(key, n);
+    }
+    n
+}
+
+/// Counts the start lists on a few threads, so that `count_rows` answers at once afterwards.
+fn count_lists_ahead(lists: Vec<PathBuf>) {
+    let threads = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .min(4);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                while let Some(p) =
+                    lists.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    count_rows(p);
+                }
+            });
+        }
+    });
+}
+
+fn count_rows_read(path: &Path) -> u64 {
     // a gzipped list (`pso_manifest.tsv.gz`, NX2Apple v1.5.3) is counted inflated, as the host reads it
     let Ok(f) = ibuilder_pipeline::seedlist::open_list(path) else {
         return 0;
@@ -909,6 +950,9 @@ fn fetch_titles(
 ) -> Result<usize, RefreshErr> {
     let mut titles = read_titles(root);
     let mut got = 0usize;
+    let mut changed = false;
+    // what this pass learned is kept even when it stops early (offline, rate limit): else the same folders are asked again each time
+    let mut stopped = None;
     for (id, tree) in &idx.games {
         if got >= limit {
             break;
@@ -928,20 +972,25 @@ fn fetch_titles(
                 if let Some(n) = game_name(&String::from_utf8_lossy(&net.body())) {
                     titles.insert(id.clone(), (tree.clone(), n));
                     got += 1;
+                    changed = true;
                 }
             }
             Ok(404) => {
                 // a folder without a game.tsv: no title, asked again when the folder changes
                 titles.insert(id.clone(), (tree.clone(), String::new()));
+                changed = true;
             }
-            Ok(s) => return Err(net.err(&url, s)),
+            Ok(s) => {
+                stopped = Some(net.err(&url, s));
+                break;
+            }
             Err(e) => {
                 log(&format!("refresh: title of {id}: {}", e.msg));
                 break;
             }
         }
     }
-    if got > 0 || !root.join(TITLES).exists() {
+    if changed || !root.join(TITLES).exists() {
         let mut s = String::new();
         for (id, (tree, n)) in &titles {
             s.push_str(&format!("{id}\t{tree}\t{n}\n"));
@@ -953,6 +1002,9 @@ fn fetch_titles(
     }
     if got > 0 {
         log(&format!("refresh: {got} titles of online-only games read"));
+    }
+    if let Some(e) = stopped {
+        return Err(e);
     }
     Ok(got)
 }
@@ -979,6 +1031,30 @@ fn first_note(game_tsv: &str) -> Option<String> {
         .map(|l| l.chars().take(180).collect())
 }
 
+/// What the list can say of a game's profile (`game.tsv`). About half of upstream's folders hold only a pipeline list, recorded without a profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileState {
+    /// in the app's bundle
+    Bundled,
+    /// upstream has one (read there for its title), or the app holds it in its cache
+    Online,
+    /// no profile known, a pipeline list at most: the game is built with the provisional profile
+    None,
+    /// only listed by the index: its folder has not been looked at yet
+    Unknown,
+}
+
+impl ProfileState {
+    fn name(self) -> &'static str {
+        match self {
+            ProfileState::Bundled => "bundled",
+            ProfileState::Online => "online",
+            ProfileState::None => "none",
+            ProfileState::Unknown => "unknown",
+        }
+    }
+}
+
 /// One line of the list of compatible games.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GameEntry {
@@ -988,6 +1064,7 @@ pub struct GameEntry {
     pub bundled: bool,
     /// upstream's `dm/games` lists it (as of the last index), or the app holds its upstream profile
     pub online: bool,
+    pub profile: ProfileState,
     /// the first remark of its `game.tsv` header that says something about the game
     pub note: Option<String>,
     /// the game version its `build` row names
@@ -1028,6 +1105,13 @@ pub fn games_list(docs: &Path, bundle_games: &Path) -> GamesList {
             }
         }
     }
+    count_lists_ahead(
+        ids.iter()
+            .flat_map(|id| [bundle_games.join(id), cache.join(id)])
+            .filter(|d| ibuilder_pipeline::seedlist::has_seed(d))
+            .map(|d| ibuilder_pipeline::seedlist::seed_in(&d))
+            .collect(),
+    );
     let mut games = Vec::new();
     for id in ids {
         let bundled = bundle_games.join(&id).join("game.tsv").is_file();
@@ -1079,6 +1163,20 @@ pub fn games_list(docs: &Path, bundle_games: &Path) -> GamesList {
                 l.starts_with('#') && l.contains("README.md") && l.to_lowercase().contains("status")
             })
         });
+        // an answer counts for the folder it was read in only: a changed folder may have gained a profile since
+        let asked = titles
+            .get(&id)
+            .filter(|(tree, _)| idx.games.get(&id) == Some(tree));
+        let profile = if bundled {
+            ProfileState::Bundled
+        } else if cached || asked.is_some_and(|(_, n)| !n.is_empty()) {
+            ProfileState::Online
+        } else if asked.is_some() || ibuilder_pipeline::seedlist::has_seed(&bundle_games.join(&id))
+        {
+            ProfileState::None
+        } else {
+            ProfileState::Unknown
+        };
         games.push(GameEntry {
             title: one("name").or_else(|| {
                 titles
@@ -1088,6 +1186,7 @@ pub fn games_list(docs: &Path, bundle_games: &Path) -> GamesList {
             }),
             bundled,
             online: idx.games.contains_key(&id) || cached,
+            profile,
             note: table.as_deref().and_then(first_note),
             version,
             fps_target: one("fps_target"),
@@ -1128,6 +1227,7 @@ impl GamesList {
                 "title": g.title,
                 "bundled": g.bundled,
                 "online": g.online,
+                "profile": g.profile.name(),
                 "note": g.note,
                 "version": g.version,
                 "fps_target": g.fps_target,
@@ -1193,6 +1293,17 @@ pub fn unknown_keys(new_game_tsv: &str, known: &BTreeSet<String>) -> Vec<String>
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn count_rows_follows_a_file_that_changes() {
+        let p = std::env::temp_dir().join(format!("ib-count-rows-{}.tsv", std::process::id()));
+        fs::write(&p, "# h\na\nb\n").unwrap();
+        assert_eq!((count_rows(&p), count_rows(&p)), (2, 2));
+        fs::write(&p, "# h\na\nb\nc\n").unwrap();
+        assert_eq!(count_rows(&p), 3);
+        fs::remove_file(&p).unwrap();
+        assert_eq!(count_rows(&p), 0);
+    }
 
     #[test]
     fn table_stats_handles_gzipped_seed_list() {

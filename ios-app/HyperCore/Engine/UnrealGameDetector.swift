@@ -189,6 +189,59 @@ enum UnrealGameDetector {
         return false
     }
 
+    /// The game's table (`game.tsv`): the game's folder, the profile-derived one, the app's bundle, then the profiles cache (the order of `isUnreal`).
+    static func gameTsvText(titleID: String, documentsDir: URL, bundleDir: URL?) -> String? {
+        let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !tid.isEmpty else { return nil }
+        var candidates: [URL] = [
+            documentsDir.appendingPathComponent("games/\(tid)/game.tsv"),
+            documentsDir.appendingPathComponent("profile-derived/\(tid)/game.tsv"),
+        ]
+        if let bundleDir { candidates.append(bundleDir.appendingPathComponent("dm/games/\(tid)/game.tsv")) }
+        candidates.append(documentsDir.appendingPathComponent("profiles-cache/\(tid)/game.tsv"))
+        for url in candidates {
+            if let text = try? String(contentsOf: url, encoding: .utf8) { return text }
+        }
+        return nil
+    }
+
+    /// The header of the build's `main.fixups.tsv` (slots, the active extraction, the rewrite cache), or nil before a build.
+    static func fixupsHeader(titleID: String, documentsDir: URL) -> String? {
+        let tid = titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !tid.isEmpty else { return nil }
+        var candidates: [URL] = [documentsDir.appendingPathComponent("slots/\(tid)/extract/flat/main.fixups.tsv")]
+        if activeExtractionTitle(in: documentsDir) == tid {
+            candidates.append(documentsDir.appendingPathComponent("extract/flat/main.fixups.tsv"))
+        }
+        candidates.append(documentsDir.appendingPathComponent("games/\(tid)/rewrite-cache/main/files/main.fixups.tsv"))
+        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+            if let h = readHeaderChunk(url: url) { return h }
+        }
+        return nil
+    }
+
+    /// `# RENDER_SCALE<TAB>n` of a fixups header (ibuilder-rewrite `output.rs`): the build has a render-scale stub whose largest scale is n (1 = it only lowers the size).
+    /// nil: no stub, so the host keeps the game's size whatever `DM_RENDER_SCALE` says.
+    static func fixupsRenderScaleMax(_ header: String) -> Int? {
+        for line in header.split(whereSeparator: \.isNewline) where line.hasPrefix("# RENDER_SCALE") {
+            let f = line.split(whereSeparator: { $0 == "\t" || $0 == " " })
+            guard f.count >= 3 else { continue }
+            let raw = String(f[2])
+            if raw.hasPrefix("0x") || raw.hasPrefix("0X") { return Int(raw.dropFirst(2), radix: 16) }
+            return Int(raw)
+        }
+        return nil
+    }
+
+    /// The game's table lets the host pace the present at the display's rate (`present_interval<TAB>display`): the condition of the engine's generic 40 (with no engine limiter).
+    static func gameTsvPresentsAtDisplayRate(_ text: String) -> Bool {
+        for line in text.split(whereSeparator: \.isNewline) where !line.hasPrefix("#") {
+            let f = line.split(separator: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
+            if f.count >= 2, f[0] == "present_interval", f[1] == "display" { return true }
+        }
+        return false
+    }
+
     private static func readHeaderChunk(url: URL) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }

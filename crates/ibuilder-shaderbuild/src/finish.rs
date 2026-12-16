@@ -136,6 +136,7 @@ pub trait Finisher: Send + Sync {
         _c1: &[u8],
         _mem: MemShaderInput<'_>,
         _need_tables: bool,
+        _partner_locs: Option<&BTreeSet<u32>>,
     ) -> Option<ibuilder_shader::finish::spv_direct::DirectAirPlan> {
         None
     }

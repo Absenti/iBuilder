@@ -226,8 +226,10 @@ pub fn tf_layout(key: &str, ctl: &[u8]) -> Result<(Option<Value>, Option<String>
     Ok((Some(Value::Array(out)), None))
 }
 
-/// `dmsh_ampere.transform_feedback(ctl)` (nxnative 12809b7d): read the single-buffer NVN2 layout whose entries name scalar varying components.
+/// `dmsh_ampere.transform_feedback(ctl)` (nxnative fdbc3d0d): read an NVN2 layout 1 transform feedback table
+/// (1..=4 buffers; raw scalar varyings when `ctl[0xa7] != 0`, or packed vec4 attribute slices otherwise).
 pub fn nvn2_transform_feedback(ctl: &[u8]) -> Result<Option<Value>, String> {
+    const STREAM_OUT_RAW: usize = 0xa7;
     if ctl.len() < 0xcc {
         return Ok(None);
     }
@@ -236,43 +238,153 @@ pub fn nvn2_transform_feedback(ctl: &[u8]) -> Result<Option<Value>, String> {
     if start == 0 || end == 0 || start == end {
         return Ok(None);
     }
-    if !(0xcc <= start && start <= end.saturating_sub(8) && end <= ctl.len()) {
+    if !(0xcc <= start && start <= end.saturating_sub(4) && end <= ctl.len()) {
         return Err("transform feedback table extends outside its control section".into());
     }
-    let buffers = u32::from_le_bytes([ctl[start], ctl[start + 1], ctl[start + 2], ctl[start + 3]]);
-    let stride = u16::from_le_bytes([ctl[start + 4], ctl[start + 5]]) as usize;
-    let stream = ctl[start + 6];
-    let count = ctl[start + 7] as usize;
-    if buffers != 1
-        || stream != 0
-        || count == 0
-        || stride != count * 4
-        || start + 8 + count * 3 > end
-    {
+    let buffers = ctl[0x54] as usize;
+    let raw_scalar = ctl[STREAM_OUT_RAW] != 0;
+    let mut table = start + 4 + 4 * buffers;
+    let layout_ver =
+        u32::from_le_bytes([ctl[start], ctl[start + 1], ctl[start + 2], ctl[start + 3]]);
+    if layout_ver != 1 || !(1..=4).contains(&buffers) || table > end {
         return Err(format!(
-            "unsupported transform feedback layout ({buffers} buffers, stream {stream}, stride {stride}, {count} scalar outputs)"
+            "unsupported transform feedback layout ({buffers} buffers)"
         ));
     }
-    let table = start + 8;
-    let attributes = &ctl[table..table + count];
-    if attributes.iter().any(|&a| !(0x20..0xa0).contains(&a))
-        || ctl[table + count..table + 2 * count]
-            .iter()
-            .any(|&b| b != 0)
-        || ctl[table + 2 * count..table + 3 * count]
-            .iter()
-            .any(|&b| b != 1)
-    {
-        return Err("unsupported transform feedback varying table".into());
+    let mut strides = [0usize; 4];
+    for (i, slot) in strides.iter_mut().take(buffers).enumerate() {
+        let off = start + 4 + 2 * i;
+        *slot = u16::from_le_bytes([ctl[off], ctl[off + 1]]) as usize;
     }
-    let outputs: Vec<Value> = attributes
-        .iter()
-        .map(|&a| serde_json::json!([(a as i64 - 0x20) / 4, a as i64 % 4, 1]))
-        .collect();
-    Ok(Some(serde_json::json!([
-        {"stride": stride, "outputs": outputs},
-        [],
-        [],
-        []
-    ])))
+    let streams = &ctl[start + 4 + 2 * buffers..start + 4 + 3 * buffers];
+    let counts = &ctl[start + 4 + 3 * buffers..table];
+
+    let mut feedback: Vec<Value> = vec![Value::Array(vec![]); 4];
+    for index in 0..buffers {
+        let stride = strides[index];
+        let stream = streams[index];
+        let count = counts[index] as usize;
+        if stream != 0 || !(1..=128).contains(&count) || table + 3 * count > end {
+            return Err(format!(
+                "unsupported transform feedback layout (buffer {index}, stream {stream}, stride {stride}, {count} outputs)"
+            ));
+        }
+        let attributes = &ctl[table..table + count];
+        let starts = &ctl[table + count..table + 2 * count];
+        let widths = &ctl[table + 2 * count..table + 3 * count];
+        let outputs: Vec<Value> = if raw_scalar {
+            if stride != count * 4 {
+                return Err(format!(
+                    "unsupported transform feedback layout (buffer {index}, stream {stream}, stride {stride}, {count} scalar outputs)"
+                ));
+            }
+            if attributes.iter().any(|&a| !(0x20..0xa0).contains(&a))
+                || starts.iter().any(|&s| s != 0)
+                || widths.iter().any(|&w| w != 1)
+            {
+                return Err("unsupported transform feedback varying table".into());
+            }
+            attributes
+                .iter()
+                .map(|&a| serde_json::json!([(a as i64 - 0x20) / 4, a as i64 % 4, 1]))
+                .collect()
+        } else {
+            if attributes.iter().any(|&a| !(0x20..0x40).contains(&a))
+                || starts
+                    .iter()
+                    .zip(widths.iter())
+                    .any(|(&s, &w)| !(1..=4).contains(&w) || (s as usize + w as usize) > 4)
+            {
+                return Err("unsupported transform feedback varying table".into());
+            }
+            let total_scalars: usize = widths.iter().map(|&w| w as usize).sum();
+            if total_scalars * 4 != stride {
+                return Err(format!(
+                    "unsupported transform feedback layout (buffer {index}, stream {stream}, stride {stride}, {total_scalars} scalar outputs)"
+                ));
+            }
+            attributes
+                .iter()
+                .zip(starts.iter())
+                .zip(widths.iter())
+                .map(|((&a, &s), &w)| serde_json::json!([a as i64 - 0x20, s as i64, w as i64]))
+                .collect()
+        };
+        feedback[index] = serde_json::json!({"stride": stride, "outputs": outputs});
+        table += 3 * count;
+    }
+    Ok(Some(Value::Array(feedback)))
+}
+
+#[cfg(test)]
+mod nvn2_tf_tests {
+    use super::*;
+
+    #[test]
+    fn nvn2_tf_reads_multi_buffer_packed_vec4_and_raw_scalar() {
+        // Packed vec4 (2 buffers): buffer 0 has 1 vec3 at loc 0x21 comp 1 (stride 12), buffer 1 has 1 vec4 at loc 0x22 comp 0 (stride 16)
+        let mut ctl = vec![0u8; 0x100];
+        ctl[0x54] = 2; // 2 buffers
+        ctl[0xa7] = 0; // packed vec4
+        let start = 0xd0usize;
+        let table = start + 4 + 4 * 2;
+        let end = table + 6;
+        ctl[0xc4..0xc8].copy_from_slice(&(start as u32).to_le_bytes());
+        ctl[0xc8..0xcc].copy_from_slice(&(end as u32).to_le_bytes());
+        ctl[start..start + 4].copy_from_slice(&1u32.to_le_bytes());
+        ctl[start + 4..start + 6].copy_from_slice(&12u16.to_le_bytes());
+        ctl[start + 6..start + 8].copy_from_slice(&16u16.to_le_bytes());
+        ctl[start + 8] = 0;
+        ctl[start + 9] = 0;
+        ctl[start + 10] = 1;
+        ctl[start + 11] = 1;
+        // buffer 0
+        ctl[table] = 0x21;
+        ctl[table + 1] = 1;
+        ctl[table + 2] = 3;
+        // buffer 1
+        ctl[table + 3] = 0x22;
+        ctl[table + 4] = 0;
+        ctl[table + 5] = 4;
+        let got = nvn2_transform_feedback(&ctl).unwrap().unwrap();
+        assert_eq!(
+            got,
+            serde_json::json!([
+                {"stride": 12, "outputs": [[1, 1, 3]]},
+                {"stride": 16, "outputs": [[2, 0, 4]]},
+                [],
+                []
+            ])
+        );
+
+        // Raw scalar (1 buffer, 2 scalars: 0x20, 0x25)
+        let mut raw = vec![0u8; 0x100];
+        raw[0x54] = 1;
+        raw[0xa7] = 1;
+        let rstart = 0xd0usize;
+        let rtable = rstart + 8;
+        let rend = rtable + 6;
+        raw[0xc4..0xc8].copy_from_slice(&(rstart as u32).to_le_bytes());
+        raw[0xc8..0xcc].copy_from_slice(&(rend as u32).to_le_bytes());
+        raw[rstart..rstart + 4].copy_from_slice(&1u32.to_le_bytes());
+        raw[rstart + 4..rstart + 6].copy_from_slice(&8u16.to_le_bytes());
+        raw[rstart + 6] = 0;
+        raw[rstart + 7] = 2;
+        raw[rtable] = 0x20;
+        raw[rtable + 1] = 0x25;
+        raw[rtable + 2] = 0;
+        raw[rtable + 3] = 0;
+        raw[rtable + 4] = 1;
+        raw[rtable + 5] = 1;
+        let got_raw = nvn2_transform_feedback(&raw).unwrap().unwrap();
+        assert_eq!(
+            got_raw,
+            serde_json::json!([
+                {"stride": 8, "outputs": [[0, 0, 1], [1, 1, 1]]},
+                [],
+                [],
+                []
+            ])
+        );
+    }
 }

@@ -1,24 +1,8 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# engine-patches-next only (0512 reduced): the headroom watermark of engine-patches/0512 on upstream's own memory-pressure trim; DM_MEM_PRESSURE=0 turns it off, DM_MEM_HEADROOM=<MB> is its test switch. Applies after 0546.
-#
-# WHY ONLY THIS PART OF 0512: the next base trims on memory pressure twice already (seedds/nxnative d08d7da6: the system source -> mem_pressure_event -> mem_trim at the next submission, with idle spares,
-# idle uploaded textures, geometry scratch, staging blocks and deferred releases; NX2Apple 0055: rh_mem_pressure_request) and has an app-callable trim (dm_gfx_memtrim, DM_CTL memtrim). What it has not is
-# what 0512 added beside the system source: a watermark on os_proc_available_memory(), for the case iOS ends the app without a pressure event first. 0512's other parts are not carried:
-#   - its trim body: upstream's mem_trim does a superset (0512 emptied the view cache, trimmed the render-target heaps, waited for the GPU and dropped the staging blocks);
-#   - mtl_mem_pressure_request(tier, reason), exported for the app: nothing in the app, the Rust crates or ios-app calls it (grep, 2026-11-29); dm_gfx_memtrim is the upstream equivalent;
-#   - DM_MEM_TRIM=<frame>:<tier> (a test switch): the new t_mem_headroom drives the same code without it.
-# WHAT IT CHANGES (dm/gfx/nvn/nvn_mtl.m; test t_mem_headroom, new): mw_tick(frame), called by mtl_set_frame, every 30 frames: under 300 MB left asks for a "warn" trim, under 150 MB for a "critical" one, the
-#   way the system source does on iOS (g_mp_want for mem_trim, and rh_mem_pressure_request) and under the same level switch (DM_NVN_MEM_PRESSURE), again at most every 300 frames unless the tier rises, forgotten
-#   once the room is over 600 MB (0512's numbers). It does not set g_rh_pressure (the source clears it with its "normal" event; a watermark has none). The stale "0512" comment 0541-0544's re-cut left on
-#   mtl_set_frame is replaced. On a Mac nothing is read (no os_proc_available_memory), so nothing changes there.
-# Default: on, as 0512 was. NOT run on an iPhone: a real watermark crossing is not verified; the Mac test drives it with DM_MEM_HEADROOM.
-# Tests (M1 Pro): t_mem_headroom 18 checks x 3 (on, DM_MEM_PRESSURE=0, DM_NVN_MEM_PRESSURE=0), 0 failed; in HOST_TESTS_EXTRA of the switch (scripts/lib-engine-next.sh).
-
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index abfcee2..5ef48ce 100644
+index 735824d..c307bcb 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -1379,6 +1379,43 @@ static void mem_pressure_start(void) {
+@@ -1393,6 +1393,43 @@ static void mem_pressure_start(void) {
      } });
      dispatch_resume(src);
  }
@@ -62,7 +46,7 @@ index abfcee2..5ef48ce 100644
  // The R32 storage under a 32-bit colour texture that takes image atomics (tex_upgrade): resident as long as the colour view over it lives, which is what the game's names hold
  @interface NvAtomicRaw : NSObject { @public id<MTLTexture> raw; } @end
  @implementation NvAtomicRaw
-@@ -5025,7 +5062,7 @@ static void mla_frame(uint64_t f) {
+@@ -5889,7 +5926,7 @@ static void mla_frame(uint64_t f) {
               (unsigned long long)g_mla.resolve, (unsigned long long)g_mla.resolve_later, (unsigned long long)g_mla.resolve_same,
               (unsigned long long)g_mla.load_undef, (unsigned long long)g_mla.alias, (unsigned long long)g_mla.alias_same, (unsigned long long)g_mla.clean);
  }
@@ -72,10 +56,10 @@ index abfcee2..5ef48ce 100644
  // g_gpu[k].frame stores frame + 1 (0 = empty slot, distinct from frame 0). When a new frame claims slot k, frame is cleared to 0 while fields reset and published with pending = 1
  // last (release), so readers never observe a newly claimed slot with pending = 0.
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 294d87b..6ba5839 100644
+index 047d7e5..c43276d 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -586,7 +586,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -637,7 +637,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      atomic_store(&g_mp_cur, 0);
      for (int i = 0; i < 3; i++) atomic_store(&g_mp_n[i], 0);
      atomic_store(&g_mp_trims, 0); atomic_store(&g_mp_freed, 0);
@@ -85,10 +69,10 @@ index 294d87b..6ba5839 100644
      g_ks_seq_cur = 0; g_ks_frame = 0; g_ks_pass = 0;
      memset(g_ks_samp, 0, sizeof g_ks_samp);
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 043f7cb..18d158d 100644
+index 7c131b6..06d206b 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -964,6 +964,12 @@ check_t_ms_fuse: t_ms_fuse
+@@ -971,6 +971,12 @@ check_t_ms_fuse: t_ms_fuse
  	    DM_PSO_MTL4=$$compiler DM_NVN_ENC_THREAD=$$enc DM_NVN_BARRIER=$$barrier MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1 ./t_ms_fuse || exit $$?; \
  	done; done; done
  # engine-patches/0543: DM_NVN_MEMLESS, both pipeline compilers and both encoding modes, under the validation layer with shader validation (it refuses a load or a store of a memoryless attachment)

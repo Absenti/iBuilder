@@ -1,50 +1,8 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): nvn_mtl.m: DmMslCompileOptions after upstream's lib_tag_bytes / lib_mark_file
-# RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
-# Re-cut note: RECUT: span anchored on the new lib_from_map / lib_from_file: DmMslCompileOptions block + #define before upstream's lib_borrow text, #undef after lib_from_file
-#
-# --- header of the shipped patch (engine-patches/0535-nvn-msl-source-libraries-optimized-for-size.patch), unchanged ---
-# nvn/msl: the shader libraries compiled from Metal SOURCE on the device are compiled for size (MTLCompileOptions.optimizationLevel = MTLLibraryOptimizationLevelSize; DM_MTL_OPT_SIZE)
-#
-# Origin:  written in this repository (speed-up W4), from Apple's WWDC22 session 10102 ("Target and optimize GPU binaries with Metal 3"): a library compiled for size inlines and
-#          unrolls less, so the pipelines made from it are set up up to 1.4x faster, and the GPU may run them up to 4% slower. No upstream commit. Applies after 0534 (patch -p1).
-# Licence: the licence of the tree it patches (the engine's MIT licence, Copyright (c) 2026 seedds and contributors).
-#
-# Why: the iPhone has no `xcrun metal`, so a game whose shaders were translated on the phone ships Metal source, and iOSBuilder's paches/0007 (src_compile; also the compile of 0008's
-#   live shaders) compiles each library at its first use, then every pipeline from it. Pipeline compiles are most of the first session's waits (0414's header: 580 s of the 930 s of
-#   compiles in frames of Ocarina of Time's session 2 were pipelines).
-# WHAT IT CHANGES (dm/gfx/nvn/nvn_mtl.m, after lib_digest; test dm/gfx/tests/t_mtl_opt_size.m):
-#   * paches/0007 is applied by load/prebuild_loadable.sh to a COPY of nvn_mtl.m after every engine patch, so its src_compile cannot be edited from here. Its options are made with
-#     [MTLCompileOptions new] between lib_digest and the end of lib_from_file (0007's hunk 2 lands there): this patch defines MTLCompileOptions to DmMslCompileOptions over that span
-#     only (#define before the comment of lib_from_file, #undef after its end, outside every hunk of 0007, 0008 and 0009, which apply as before, no fuzz). DmMslCompileOptions +new
-#     returns a REAL MTLCompileOptions with optimizationLevel Size: MTLCompileOptions is a facade (+alloc gives MTLCompileOptionsInternal), and an instance of a true subclass has none
-#     of its properties ("-[Sub setOptimizationLevel:]: unrecognized selector", tried on the Mac); +allocWithZone: gives the real class too. scripts/build-host.sh checks, on the
-#     copy prebuild_loadable.sh compiled, that 0007's "MTLCompileOptions *o = [MTLCompileOptions new];" lies between the #define and the #undef.
-#   * The options of a library compiled from source are then, in full: optimizationLevel Size (this patch), mathMode Relaxed, preserveInvariance YES (0007), languageVersion 4.0 only
-#     for a source containing "vertex_value<", else the default (0007); every other value is the default of [MTLCompileOptions new] (the test checks it: no preprocessor macros, no
-#     install name, no libraries, libraryType executable, mathFloatingPointFunctions, maxTotalThreadsPerThreadgroup and enableLogging as a plain object; fastMathEnabled is
-#     deprecated and follows mathMode).
-#   * The app's warm-up (GameAppWarm.cs WarmCompile) compiles the same sources ahead of time so that Metal's compile cache serves these compiles. The cache key includes the options:
-#     measured on the Mac (M1 Pro, macOS 27.3), a source compiled with a plain MTLCompileOptions {Relaxed, invariance, Size} in one process is found in the cache by a NEW process using
-#     DmMslCompileOptions (3.9 ms against 47 ms cold, and the other way round 2.6 against 44 ms), and a Default-level compile of the same source misses it (45.8 ms). So the warm-up
-#     must set optimizationLevel = Size too, or every library is compiled again here.
-#   * DM_MTL_OPT_SIZE (dm_envflag.h, read once, at the first compile): on by default; 0 / off gives the Default level, as before this patch, for an A/B. The app cannot follow a run-time
-#     switch it is not given: with DM_MTL_OPT_SIZE=0 the warm-up's compiles do not match and the cache serves none of them.
-#   * Not changed: the host's own shaders (dm/gfx/msl, built when the host is built and loaded as metallibs; their run-time fallback in host_msl.m), dev_lib's diagnostic and embedded
-#     kernels (options:nil), libraries loaded from a .metallib (built off the phone with ios_metal.py's own flags), the Metal 4 path (pso_mtl4 makes pipelines from the same libraries,
-#     it compiles no library of its own), 0414's pipeline archive (pipelines only: entries recorded from Default-level libraries miss once and are compiled again and re-added).
-#   * Log, at the first compile: "shader libraries from source: optimizationLevel Size (engine-patches/0535; DM_MTL_OPT_SIZE=0: Default)".
-# Effect on games already built: none on their files. Libraries compiled from source on the phone are compiled again once (the cache key changed), and so are their pipelines.
-# Games: every game whose library ships .metal sources (translated on the phone); a Mac-built .metallib is not affected. Switches: DM_MTL_OPT_SIZE.
-# Tests (M1 Pro): t_mtl_opt_size (on, and off with DM_MTL_OPT_SIZE=0; 7 checks each). The speed-up on a phone (pipeline setup, frame time) is NOT measured: nothing ran on an iPhone.
-#   On the Mac, a toy kernel's pipeline set up as fast from either level (4-5 ms): no gain measured there either.
-# Shader chain: not touched (b24b25240cad; scripts/build-host.sh checks it).
-# Apply with: patch -p1, to the tree out-stage/out-engine/engine + engine-patches/0401..0534, in the order of the numbers of this folder (scripts/build-host.sh does).
-
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 987b6d2..e6418f4 100644
+index 307541e..d76ee60 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -11767,6 +11767,32 @@ static void pso_user_record(const char *fmt, ...) {
+@@ -13253,6 +13253,32 @@ static void pso_user_record(const char *fmt, ...) {
      if (lib && path.lastPathComponent.length) objc_setAssociatedObject(lib, &g_lib_file, path.lastPathComponent, OBJC_ASSOCIATION_COPY_NONATOMIC);
      return lib;
  }
@@ -77,7 +35,7 @@ index 987b6d2..e6418f4 100644
  // Metal retains a library's input data while its functions live. Borrowing one file mapping per library kept tens of thousands of separate VM regions in #2965's restricted iOS task
  // map. For packed shader images (b-<chain>.img), msl_image_whole_init maps the image once when the task map fits it plus a 2 GiB reserve and hands Metal dispatch_data subranges:
  // one VM mapping and clean reclaimable file pages on both macOS and iOS. Loose files (--shader-files, partial rebuilds) and images that do not fit whole follow lib_borrow: on iOS,
-@@ -11870,6 +11896,7 @@ static int lib_copy_mode(void) {
+@@ -13356,6 +13382,7 @@ static int lib_copy_mode(void) {
      if (m == MAP_FAILED) { if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:map_errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"mmap failed %@", path]}]; return nil; }
      return lib_mark_file(lib_from_map((msl_map){.data = m, .size = len, .base = m, .base_len = len}, err), path);
  }
@@ -86,10 +44,10 @@ index 987b6d2..e6418f4 100644
  // main0_z leaves z as is (near = 0, which Link's Awakening, 13 Sentinels and Engage set). Loading picks by the mode the game set, so no game needs a setting for it.
  // Cache vertex, domain and mesh entries by depth convention. Geometry stages also own a depth-dependent raster reader.
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 4f19316..75b440a 100644
+index ee581c2..af31c0f 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1499,6 +1499,14 @@ check_t_mip_skip: RUN_ENV = MTL_DEBUG_LAYER=1
+@@ -1525,6 +1525,14 @@ check_t_mip_skip: RUN_ENV = MTL_DEBUG_LAYER=1
  clean:
  	rm -rf build
  check_t_bc_cpu: RUN_ENV = MTL_DEBUG_LAYER=1

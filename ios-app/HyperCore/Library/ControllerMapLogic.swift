@@ -123,10 +123,12 @@ enum ControllerMapLogic {
     /// The preset a map is, nil for a custom one.
     static func preset(of m: Map) -> Preset? { Preset.allCases.first { $0.map == m } }
 
-    // MARK: Touch controls (settings.tsv rows, DM_TOUCH_SIZE / DM_TOUCH_STICK)
+    // MARK: Touch controls (settings.tsv rows, DM_TOUCH_SIZE / DM_TOUCH_STICK + portrait overrides)
 
     static let touchSizeKey = "touch_size"
     static let touchStickKey = "touch_stick"
+    static let touchSizePortraitKey = "touch_size_portrait"
+    static let touchStickPortraitKey = "touch_stick_portrait"
     static let touchSizes = ["small", "medium", "large"]
     static let touchSticks = ["corner", "higher", "inward"]
 }

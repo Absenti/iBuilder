@@ -283,7 +283,7 @@ fn scan_piece(img: &[u8], lo: i64, hi: i64) -> ScanChunk {
             } else {
                 4
             };
-            if (-SPIN_WIN..=0).contains(&d) {
+            if (-SPIN_WIN..=0).contains(&d) && o + d + img.len() as i64 >= 0 {
                 spin.push((o + d, o));
             }
         }

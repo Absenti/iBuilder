@@ -1,89 +1,8 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# 0547 — nvn: three gaps against the blueprint: (1) the present's MetalFX scaler made once for the window texture's size and driven by inputContentWidth / Height (DM_FX_DYNIN, off by default),
-#        (2) memless_depth_passes / memless_stencil_passes / depth_scope_passes in the [memless-ab] lines and in log.txt, (3) the A/B's private twins in the residency set BEFORE frame N
-#
-# STATUS (2026-11-29): COMPILED in the real host build and TESTED on this Mac (M1 Pro = Apple7, macOS 27.3, Xcode 27.2) with real MetalFX and the Metal validation layer; NOT run with a game, NOT run
-# on a device (iPhone16,1 / A17 Pro = Apple9). Points 2 and 3 only add counters and move one allocation in a diagnostic (DM_NVN_MEMLESS_AB, itself opt-in); point 1 changes the MetalFX present
-# only with DM_FX_DYNIN=1 (and DM_PRESENT_UPSCALE=metalfx, both opt-in): both unset, every hook below is the code before this patch.
-#
-# 1. MetalFX PRESENT SCALER UNDER DYNAMIC RESOLUTION (blueprint 4.3; DM_FX_DYNIN=1)
-#    Before: fx_encode made the MTL4FXSpatialScaler for the content's size (the crop, r[2] x r[3]) and made it again whenever that size changed (10-35 ms; the present waits for the queue and for
-#    FX_REMAKE_PRESENTS presents between two, drawing bilinear meanwhile). A game that moves its crop with its dynamic resolution paid that at every step.
-#    Now (switch on): the scaler is made for the largest input the window can have, the window texture's whole size (MAX(raw.width, cw) x MAX(raw.height, ch)), and each present sets
-#    inputContentWidth / inputContentHeight to the crop's size, as the temporal scaler of DLSS (dlss_scaler_for) does. It is made again only when the output size or a format changes, or when the
-#    content no longer fits it (the window texture grew: inputWidth < cw); a scaler larger than a window texture that shrank is kept. The rate limit (FX_REMAKE_PRESENTS) and the refused-key memo
-#    (fx->refused, keyed on the scaler's size) are kept. The up_mfx_scaler_for path (a game's own upscaler) keys its LRU on the exact sizes and sets the content to the same sizes: it is not that
-#    model, and is not touched.
-#    What the Metal 4 headers say (MetalFX.framework, MTLFXSpatialScaler.h, macOS 27.2 SDK): inputContentWidth / inputContentHeight are "the width / height, in pixels, of the region within the
-#    color texture the scaler uses as its input", settable per frame; nothing states a bound, a minimum or a clamp. So the content is never set above the scaler's input (fits), the colour texture is the
-#    scaler's input size, and t_fx_dynin takes the content down to 1x1.
-#    WHAT THE HEADERS DO NOT SAY, MEASURED (t_fx_dynin, M1 Pro): the filter reads texels beyond the content rectangle. A content of 160x90 in a 192x108 texture whose margin was magenta tinted the last
-#    output column / row by up to 43 steps of 255 (a content of 1x1: 215), against a scaler made for exactly that size, which clamps at its texture's edge. So with the switch on a content smaller than
-#    the scaler's input is never read in place (the game's margin is whatever its earlier frames left there): it is copied (mfx_order's copy, as for a crop that is not at the origin) into the scaler's
-#    own input texture of the scaler's size, and fx_edge copies the content's last column and row FX_EDGE = 4 texels into the margin (24 one-texel / one-line copies from the window texture, none
-#    reading what another wrote), which is what clamping reads. With that, every picture from 192x108 down to 1x1 equals the exact-size scaler's byte for byte (max difference 0/255, 17 pictures).
-#    The content that is all of the window texture (cw == sw, ch == sh) is still read in place (DM_FX_INPLACE), no copy. Cost of the switch: the copy (and 24 tiny ones) on the frames whose content
-#    is smaller; gain: no scaler made, none waited for, no bilinear present at a resolution step. Not measured on a device; a device could differ in the filter's reach (FX_EDGE is 4 texels, exact on
-#    the Mac; smaller margins were not tried, the margin is cheap).
-#    fx_state gains driven_n (presents driven by a smaller content than the input).
-#
-# 2. SEPARATE MEMORYLESS COUNTERS (review Q4)
-#    memless_passes counted every memoryless attachment pass, a fused 4x colour one included: memless_passes >= 1 could be a colour pass while no depth plane ever went memoryless, and
-#    hc-validate's gate 1 could not tell. Now mlz_pass also counts, per frame and in all: g_mlz_fdp / g_mlz_dp (passes whose memoryless twin is a depth plane), g_mlz_fsp / g_mlz_sp (a stencil
-#    plane: a D24S8 pass is both), and g_mlz_fdscope (passes that attached a depth range in 0543's scope, in any state: what tells that the target has depth). The [memless-ab] lines gain
-#    memless_depth_passes=, memless_stencil_passes= and depth_scope_passes= right after memless_passes=, the [memless] line every 300 frames memless_depth_passes / memless_stencil_passes (total, last
-#    frame), and the `done` line twins_premade= / twins_late= (point 3). hc-validate (crates/hc-validate) reads them, backward compatible: a log without them is read as before, and gate 1 requires
-#    memless_depth_passes_in_B >= 1 when depth_scope_passes_in_B >= 1. t_memless: 30 depth planes + 4 colour passes = the 34 memoryless passes, 10 stencil planes (case 3's D24S8).
-#
-# 3. RESIDENCY OF THE A/B'S PRIVATE TWINS (review 1.2.4)
-#    Checked: the twin of A1..A3 was made by the engine's own path (tex_mtl_resolve: res_add, then the commit the frame's submission takes) at the FIRST PASS OF A1: not in the residency set before
-#    frame N + 1, so the B -> A1 switch made a texture, added it to the set and committed it in the frame being measured (t_memless_ab, control below: a residency commit in the A1 frame). Its
-#    memoryless twin never touches the set (mlz_make: "residency sets do not support memoryless resources", tools/metal-oracle G_d32_res), and a range's promotion and its memoryless frames commit
-#    nothing but the promotion's own removal of the private texture.
-#    Fixed: a range already memoryless at the frame before B (frame N - 1) gets its private texture made at that frame's pass (mlz_take -> mlz_premake -> tex_mtl_replay, with g_mlz_premake so
-#    mlz_made keeps it as a held twin, mlz_rec.hold, instead of demoting the range), in the sharing table and in the residency set (committed with that frame's own changes). B attaches the
-#    memoryless twin as ever (mlz_twin still answers it for a held twin outside A1..A3); A1..A3 find the private texture in the tables and make nothing; mlz_take gives it back at frame N + 4.
-#    saved_bytes: a held twin counts as held bytes only in the frames drawn private (mlz_frame), so B still says saved_bytes > 0 and A1..A3 say 0. A range not drawn at frame N - 1, or promoted
-#    later, gets its twin at A1 as in 0544; the `done` line says how many twins were made before B (twins_premade) and how many late (twins_late).
-#    Two things to know: (a) from frame N - 1 to N + 3 a promoted range carries its private texture's bytes again (the test needs it; the memoryless gain is not measured in that window), and the
-#    engine's detection of an unforeseen path that asks for the private texture (MLZ_W_REMADE) is blind for those ranges (the texture exists): such a path would read the twin's zero-filled content
-#    in B, a difference the gate's fidelity check sees; (b) with the engine's texture recycling on (the default) the private twin is placed in the heap the promotion gave back, which stays
-#    resident and waiting for the next texture of its size: that twin adds nothing to the set whenever it is made, and the heap, not the texture, is what the residency checks name;
-#    DM_NVN_RT_RECYCLE=0 gives every texture its own allocation and makes the difference visible (the control).
-#    DM_NVN_MEMLESS_AB_PREMAKE=0: 0544's lazy twins (the control).
-#
-# TESTS (this Mac, GAME=010015100B514000; the patched tree's own Makefile targets):
-#   check_t_memless_ab (extended): 83 checks x 4 (DM_PSO_MTL4 0/1 x DM_NVN_ENC_THREAD 0/1, under MTL_DEBUG_LAYER=1 + assert + MTL_SHADER_VALIDATION=1), 84 with DM_NVN_RT_RECYCLE=0, 82 for the control
-#     (DM_NVN_MEMLESS_AB_PREMAKE=0 DM_NVN_RT_RECYCLE=0), 0 failed. The lines carry the three counters (B: the one memoryless pass is a depth plane, no stencil; A1-A3: none; the target in scope in all
-#     four); after frame N - 1 the held private twin is in the sharing table, in the residency set, nothing pending, the memoryless twin not in the set; from there to the end of A3 no residency
-#     commit (the same commit count) -- with the control (own allocations, lazy twins) the twin made at A1 commits once; the twin leaves the set at N + 5 (own allocations); the memoryless frames after
-#     commit nothing; `done` says twins_premade=1 twins_late=0 (control: 0 / 1).
-#   check_t_memless (extended): 822 checks x 4 + 823, 0 failed (case 1: every one of its passes is a memoryless depth plane, none stencil; end: 30 depth planes, 10 stencil planes, 4 colour passes).
-#   check_t_ms_fuse: 314 x 8, 0 failed (unchanged). check_t_present_crop: 126 checks, unchanged (DM_FX_DYNIN unset).
-#   check_t_fx_dynin (new): DM_FX_DYNIN=1 (twice: DM_NVN_ENC_THREAD=0, and 1 under MTL_DEBUG_LAYER=1 + assert): 29 checks, 0 failed -- a 192x108 window texture whose content takes 17 sizes
-#     (176x99 ... 96x54, back to 192x108, 64x36 ... 1x1, 8x8 / 7x3 not 16:9): every one through MetalFX with the one scaler (made 1), driven 14 times by inputContentWidth / Height, the full-size ones in
-#     place, the others through the scaler's own input; four quadrant colours right and no magenta on the border; each picture equal to a scaler made for exactly that content size (max difference
-#     0/255); a smaller window texture (160x90): no new scaler, the same input texture; a larger one (256x144): bilinear within FX_REMAKE_PRESENTS presents, the scaler made again 30 presents later;
-#     another output size: the same rule; dynamic resolution on the new scaler: no new one. Unset (legacy): 4 checks, a change of size within the limit is bilinear. Without fx_edge (measured while
-#     writing it) the same test differs from the exact-size scaler by up to 215/255.
-#   scripts/build-host.sh device with 0401..0547 + 0550: 0 fuzz / offset lines for every patch; 78/78 host sources compiled; exports kept (see the commit message of this patch's series for the numbers).
-#
-# HOOKS (nvn_mtl.m of the patched tree; line numbers after this patch)
-#   mlz_rec.hold, g_mlz_premake, g_mab_late / g_mab_premade, mab_premake_now / mlz_hold_keep / mlz_premake before mlz_take; mlz_take (the twin's release test, the premake call), mlz_pass (the counters),
-#   mlz_made (premake / late), mlz_twin (held), mlz_demote_locked (hold off), mlz_frame (counters, saved), the [memless] line; mab_shot (counters), mab_frame, the [memless-ab] and `done` lines;
-#   fx_dynin / fx_edge before fx_encode, fx_encode (input size, fits, in_place, content, edge); docs/env_switches.tsv two rows (DM_FX_DYNIN, DM_NVN_MEMLESS_AB_PREMAKE) and one row amended;
-#   dm/gfx/tests/t_fx_dynin.m (new) and its rule, t_memless_ab.m, t_memless.m, Makefile.
-#
-# BASE (engine-patches-next/): the next tree (nxnative 34a7b06 + NX2Apple v1.5.2 + engine-patches-next/base + 0505..0546; nvn_mtl.m 28 034 lines, sha1 652cebd94284...; 28 104 after this patch). The same edits as
-# engine-patches/0547 on that base: nvn_mtl.m and the tests apply as they are but for t_memless_ab.m (present_now takes ev_val and latch_ts there).
-#
-# Apply with: `patch -p1` at the root of the next engine tree, after 0546 (scripts/build-host-next.sh does, in name order).
-
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 9419747..2843994 100644
+index f6f08f1..f50f464 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -3079,6 +3079,7 @@ void mtl_prepare(void) {
+@@ -3607,6 +3607,7 @@ void mtl_prepare(void) {
  // switch is unset (read at the first pass that attaches a depth target) and g_mlz_watch / g_mlz_pn / g_mlz_att stay 0 while no range is watched, so each hook below is one int test
  static int g_mlz_mode = -1, g_mlz_watch, g_mlz_pn; static uint32_t g_mlz_att;   // watch: ranges observed or memoryless; pn: ranges attached by the pass being encoded; att: its memoryless planes
  static int g_mlz_force_private;   // 0544 (DM_NVN_MEMLESS_AB): frames drawn private on purpose, the A of the A/B; the private twins they make are expected (mlz_made)
@@ -91,7 +10,7 @@ index 9419747..2843994 100644
  static int mlz_depth(MTL4RenderPassDescriptor *pd, int clear_only);           // rp_begin_ex_: 1 when it attached the depth target's memoryless twin itself (attach not called)
  static int mlz_color(MTL4RenderPassDescriptor *pd, int slot, int clear_only); // the same for a multisample colour slot whose resolve 0542 fuses
  static void mlz_pass(MTL4RenderPassDescriptor *pd, int clear_only);          // rp_begin_ex_, after msf_attach: what the pass does to the watched ranges, the twins' load actions
-@@ -3090,6 +3091,7 @@ void mtl_prepare(void) {
+@@ -3618,6 +3619,7 @@ void mtl_prepare(void) {
  static void mlz_frame(uint64_t f);                                            // mtl_set_frame
  // 0544, DM_NVN_MEMLESS_AB (the mab_* block after the mlz_* block): the A/B capture. g_mab_n is -1 when unset (read at the first frame), so each hook is one int test
  static long g_mab_n = -2;
@@ -99,7 +18,7 @@ index 9419747..2843994 100644
  static void mab_frame(uint64_t f); static void mab_pass(MTL4RenderPassDescriptor *pd);
  enum { MLZ_W_NONE, MLZ_W_LOAD, MLZ_W_LOAD_S, MLZ_W_OWN_CLEAR, MLZ_W_CLEAR_ONLY, MLZ_W_VIEW, MLZ_W_POOL, MLZ_W_SAMPLE, MLZ_W_COPY_SRC, MLZ_W_COPY_DST, MLZ_W_CLEAR_TEX,
         MLZ_W_CPU, MLZ_W_DLSS, MLZ_W_NOT_FUSED, MLZ_W_REMADE, MLZ_W_AHEAD, MLZ_W_PASS, MLZ_W_RELEASE, MLZ_W_MAKE, MLZ_W_HEAP, MLZ_W_N };
-@@ -27943,7 +27945,7 @@ static int msf_fused(int slot) {   // the pass opening (0543's mlz_pass, before
+@@ -29693,7 +29695,7 @@ static int msf_fused(int slot) {   // the pass opening (0543's mlz_pass, before
      uint64_t serial, seen, born;     // the last serial attached over it; the frame it was last attached in, first seen in
      int state, kind, why;            // kind 0 depth / depth-stencil, 1 multisample colour (0542-fused)
      uint32_t clean;                  // frames that used it with no fault, while observed
@@ -108,7 +27,7 @@ index 9419747..2843994 100644
      uint64_t passes, bytes;          // its memoryless passes; the bytes of the private texture it gave back
      __strong id<MTLTexture> m;       // the memoryless twin
  } mlz_rec;
-@@ -27953,6 +27955,9 @@ static int msf_fused(int slot) {   // the pass opening (0543's mlz_pass, before
+@@ -29703,6 +29705,9 @@ static int msf_fused(int slot) {   // the pass opening (0543's mlz_pass, before
  static int g_mlz_pr[1 + 8];      // the pass being encoded: record + 1 of its depth target, of colour slot i
  static int g_mlz_nocolor;        // a diagnostic reads colour attachments (DM_NVN_MAGSCAN / TEXDUMP / TEXSNAP): colour twins off
  static uint64_t g_mlz_passes, g_mlz_fpasses, g_mlz_last_fpasses, g_mlz_promos, g_mlz_demos, g_mlz_lossy, g_mlz_rejects, g_mlz_released, g_mlz_saved;
@@ -118,7 +37,7 @@ index 9419747..2843994 100644
  static uint64_t g_mlz_dwhy[MLZ_W_N], g_mlz_rwhy[MLZ_W_N]; static int g_mlz_nlog;
  static int mlz_on(void) {
      if (g_mlz_mode < 0) {
-@@ -28025,7 +28030,7 @@ static id mlz_demote_locked(mlz_rec *r, int why, int lossy) {
+@@ -29775,7 +29780,7 @@ static id mlz_demote_locked(mlz_rec *r, int why, int lossy) {
          MLOG("[RED] memoryless audit (DM_MEMORYLESS_AUDIT=%d): a promoted range met an operation the promotion did not foresee (%s, ser=%llu): stopping here", mla_mode(), k_mlz_why[why], (unsigned long long)r->serial);
          abort();
      }
@@ -127,7 +46,7 @@ index 9419747..2843994 100644
      return m;
  }
  static int mlz_find(const tex_t *t, int kind) {
-@@ -28106,6 +28111,25 @@ static int mlz_ahead(const mlz_rec *r) {
+@@ -29856,6 +29861,25 @@ static int mlz_ahead(const mlz_rec *r) {
  }
  // rp_begin_ex_, before the range's slot is attached (slot -1: the depth target): 1 when the twin is attached in a (attach() is not called), 0 for attach (private). A candidate is
  // promoted here, at a pass the twin can take, before the encoder opens; a memoryless range that this pass cannot take goes private here, attach then making its texture again
@@ -153,7 +72,7 @@ index 9419747..2843994 100644
  static int mlz_take(int i, int slot, int clear_only, MTLRenderPassAttachmentDescriptor *a, const tex_t *t, int has_v, const view_t *v) {
      mlz_rec *r = &g_mlz[i];
      os_unfair_lock_lock(&g_mlz_lk); int st = r->state, kind = r->kind, gdv = r->g_dv, gsv = r->g_sv, twin = r->twin, clean = (int)r->clean; id<MTLTexture> m = r->m; os_unfair_lock_unlock(&g_mlz_lk);
-@@ -28136,9 +28160,11 @@ static int mlz_take(int i, int slot, int clear_only, MTLRenderPassAttachmentDesc
+@@ -29886,9 +29910,11 @@ static int mlz_take(int i, int slot, int clear_only, MTLRenderPassAttachmentDesc
      } else {
          if (why) { os_unfair_lock_lock(&g_mlz_lk); id drop = mlz_demote_locked(r, why, why == MLZ_W_LOAD || why == MLZ_W_LOAD_S); mlz_recount_locked(); os_unfair_lock_unlock(&g_mlz_lk);
              defer_obj_unref(drop); return 0; }
@@ -166,7 +85,7 @@ index 9419747..2843994 100644
      a.texture = m; a.level = 0; a.slice = 0; a.depthPlane = 0;
      return 1;
  }
-@@ -28165,11 +28191,13 @@ static void mlz_pass(MTL4RenderPassDescriptor *pd, int clear_only) {
+@@ -29915,11 +29941,13 @@ static void mlz_pass(MTL4RenderPassDescriptor *pd, int clear_only) {
      if (di >= 0) {
          mlz_rec *r = &g_mlz[di]; g_mlz_pr[0] = di + 1; g_mlz_pn++;
          os_unfair_lock_lock(&g_mlz_lk);
@@ -181,7 +100,7 @@ index 9419747..2843994 100644
          } else if (r->state == MLZ_OBSERVE) {
              int dl = pd.depthAttachment.texture && pd.depthAttachment.loadAction == MTLLoadActionLoad && !R.clear_d;   // (with R.clear_d the clear went to a pass of its own: no read)
              int sl = pd.stencilAttachment.texture && pd.stencilAttachment.loadAction == MTLLoadActionLoad && !R.clear_s;
-@@ -28247,7 +28275,8 @@ static void mlz_made(const tex_t *t) {   // tex_mtl_ makes a host texture over a
+@@ -29997,7 +30025,8 @@ static void mlz_made(const tex_t *t) {   // tex_mtl_ makes a host texture over a
      os_unfair_lock_lock(&g_mlz_lk);
      for (int i = 0; i < MLZ_MAX; i++) { mlz_rec *r = &g_mlz[i];
          if (r->state != MLZ_MEMLESS || !mlz_key_eq(r, t)) continue;   // (another surface over the bytes is another host texture: mlz_tex_op)
@@ -191,7 +110,7 @@ index 9419747..2843994 100644
          id m = mlz_demote_locked(r, MLZ_W_REMADE, 1); if (m) drop[nd++] = m; }
      mlz_recount_locked();
      os_unfair_lock_unlock(&g_mlz_lk);
-@@ -28257,20 +28286,21 @@ static void mlz_made(const tex_t *t) {   // tex_mtl_ makes a host texture over a
+@@ -30007,20 +30036,21 @@ static void mlz_made(const tex_t *t) {   // tex_mtl_ makes a host texture over a
      if (!t || !g_mlz_watch || !t->pool || !mlz_quick(t)) return nil;
      id<MTLTexture> m = nil;
      os_unfair_lock_lock(&g_mlz_lk);
@@ -215,7 +134,7 @@ index 9419747..2843994 100644
      g_mlz_saved = saved; mlz_recount_locked();
      os_unfair_lock_unlock(&g_mlz_lk);
      for (int i = 0; i < nd; i++) defer_obj_unref(drop[i]);
-@@ -28280,8 +28310,10 @@ static void mlz_frame(uint64_t f) {   // a frame boundary (mtl_set_frame, the su
+@@ -30030,8 +30060,10 @@ static void mlz_frame(uint64_t f) {   // a frame boundary (mtl_set_frame, the su
          if (g_mlz_dwhy[k] && o < sizeof dw - 1) { int n = snprintf(dw + o, sizeof dw - o, "%s%s %llu", o ? "; " : "", k_mlz_why[k], (unsigned long long)g_mlz_dwhy[k]); if (n > 0) o = MIN(o + (size_t)n, sizeof dw - 1); }
          if (g_mlz_rwhy[k] && p < sizeof rw - 1) { int n = snprintf(rw + p, sizeof rw - p, "%s%s %llu", p ? "; " : "", k_mlz_why[k], (unsigned long long)g_mlz_rwhy[k]); if (n > 0) p = MIN(p + (size_t)n, sizeof rw - 1); } }
      MLOG("[memless] frame %llu: %d ranges memoryless (%.1f MB of private storage given back), %d observed; memless_passes %llu (%llu in the last frame), saved_bytes %llu; "
@@ -226,7 +145,7 @@ index 9419747..2843994 100644
           (unsigned long long)g_mlz_promos, (unsigned long long)g_mlz_demos, (unsigned long long)g_mlz_lossy, o ? " (" : "", dw, o ? ")" : "",
           (unsigned long long)g_mlz_rejects, p ? " (" : "", rw, p ? ")" : "");
  }
-@@ -28295,7 +28327,7 @@ static void mlz_frame(uint64_t f) {   // a frame boundary (mtl_set_frame, the su
+@@ -30045,7 +30077,7 @@ static void mlz_frame(uint64_t f) {   // a frame boundary (mtl_set_frame, the su
  // attachments (formats, sizes, samples, cleared or not: not their storage), gpu_ms / gpu_t0_ns / gpu_t1_ns the frame's GPU time and span as its command buffers' GPU times give
  // them (mtl_gpu_ms / mtl_gpu_span), gpu_ts the DM_NVN_GPU_TS mode of the run. hc-validate's `ab-check --memless-ab <dir>` reads exactly these files.
  // <dir>: DM_NVN_MEMLESS_AB_DIR, else the app's Documents on iOS ($HOME/Documents, which the app's ProofCard lists), else the working directory. Unset or negative: off
@@ -235,7 +154,7 @@ index 9419747..2843994 100644
  static int present_crop_rect(id<MTLTexture> src, const int crop[4], NSUInteger r[4]);
  static mab_shot g_mab[4];
  static pthread_mutex_t g_mab_mu = PTHREAD_MUTEX_INITIALIZER;   // g_mab between the present thread (the copies) and the writer
-@@ -28393,8 +28425,9 @@ static void mab_write(void) {   // frame N+4 begins: the files, on a queue of th
+@@ -30143,8 +30175,9 @@ static void mab_write(void) {   // frame N+4 begins: the files, on a queue of th
              if (!k) sig0 = s->sig; else if (s->sig != sig0) same = 0;
              char gbuf[32]; if (gms >= 0) snprintf(gbuf, sizeof gbuf, "%.3f", gms); else strlcpy(gbuf, "na", sizeof gbuf);
              char line[768];
@@ -247,7 +166,7 @@ index 9419747..2843994 100644
                       (unsigned long)s->x, (unsigned long)s->y, (unsigned long)s->w, (unsigned long)s->h, (unsigned long)s->w, (unsigned long)s->h, (unsigned long)s->pf, gbuf,
                       (unsigned long long)t0, (unsigned long long)t1, ts, ok ? "" : " missing=", ok ? "" : s->why);
              s->buf = nil;
-@@ -28403,8 +28436,8 @@ static void mab_write(void) {   // frame N+4 begins: the files, on a queue of th
+@@ -30153,8 +30186,8 @@ static void mab_write(void) {   // frame N+4 begins: the files, on a queue of th
              MLOG("%s", line); if (lf) fprintf(lf, "%s\n", line);
          }
          char line[512];
@@ -258,7 +177,7 @@ index 9419747..2843994 100644
          MLOG("%s", line); if (lf) { fprintf(lf, "%s\n", line); fclose(lf); }
          atomic_store(&g_mab_written, 1);
      } });
-@@ -28414,7 +28447,7 @@ static void mab_frame(uint64_t f) {   // frame f begins (mtl_set_frame, after 05
+@@ -30164,7 +30197,7 @@ static void mab_frame(uint64_t f) {   // frame f begins (mtl_set_frame, after 05
      uint64_t n = (uint64_t)g_mab_n;
      if (f >= n + 1 && f <= n + 4) {   // frame f - 1 of the four has ended: its counts
          int k = (int)(f - 1 - n);
@@ -267,7 +186,7 @@ index 9419747..2843994 100644
      }
      g_mab_sig = 1469598103934665603ull; g_mab_npass = 0;
      g_mlz_force_private = f >= n + 1 && f <= n + 3;   // A1 A2 A3: the promoted targets drawn private (0543 makes their twins, then gives them back)
-@@ -33534,8 +33567,9 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
+@@ -35488,8 +35521,9 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
  // format. Each texture of its own is made when a present first needs it. Queue barriers serialize both the frame's rendering and reuse of the scaler's textures across presents.
  // Replacing the scaler waits for earlier presents; throttle replacement during resizing, and keep standard scaling for refused sizes. Offscreen captures own separate state.
  #define FX_REMAKE_PRESENTS 30
@@ -279,7 +198,7 @@ index 9419747..2843994 100644
  static fx_state g_fx_present;   // only the present thread encodes or replaces the scaler
  static id<MTL4Compiler> g_fx_comp;
  static int g_fx_mode = -1;   // 1 = metalfx, 0 = off
-@@ -33551,6 +33585,18 @@ static int fx_mode(void) {
+@@ -35505,6 +35539,18 @@ static int fx_mode(void) {
      MLOG("present upscaling (DM_PRESENT_UPSCALE): %s", v ? "metalfx, MetalFX's spatial scaler where the picture is shown larger than the game renders it" : "off, bilinear");
      return g_fx_mode = v;
  }
@@ -298,7 +217,7 @@ index 9419747..2843994 100644
  // MetalFX scales the content (cw x ch) to its rectangle on the canvas (vp) when the rectangle is at least as large in both directions and larger in one
  static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
      NSUInteger w = (NSUInteger)vp.width, h = (NSUInteger)vp.height;
-@@ -33566,6 +33612,23 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
+@@ -35520,6 +35566,23 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
      t.label = label; res_add(t); res_commit();
      return *slot = t;
  }
@@ -322,7 +241,7 @@ index 9419747..2843994 100644
  // Encodes the upscale of the rectangle r of raw into cb (see above). Returns the scaled picture, which the present pass draws 1:1 into vp; or the canvas, when the scaler wrote it
  // (*wrote = 1: no pass); or nil (the bilinear pass). canvas: the present's target when the picture fills it unflipped (else nil), written by the scaler where it takes it.
  // remake_wait: fx is the present thread's, whose textures presents still on the GPU may read: a new scaler waits for them and for FX_REMAKE_PRESENTS presents since the last.
-@@ -33573,9 +33636,12 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
+@@ -35527,9 +35590,12 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
  static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteger r[4], MTLViewport vp, MTLPixelFormat out_pf, int remake_wait, id<MTLTexture> canvas, int *wrote) {
      NSUInteger cw = r[2], ch = r[3], ow = (NSUInteger)vp.width, oh = (NSUInteger)vp.height;
      if (fx_mode() != 1 || !fx_wanted(vp, cw, ch)) return nil;
@@ -337,7 +256,7 @@ index 9419747..2843994 100644
          if (!memcmp(key, fx->refused, sizeof key)) return nil;
          if (remake_wait && fx->made && g_present_n < fx->made_at + FX_REMAKE_PRESENTS) return nil;
          if (remake_wait) { pthread_mutex_lock(&g_pq_mu); while (g_pq_inflight) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu); }
-@@ -33583,29 +33649,33 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
+@@ -35537,29 +35603,33 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
          uint64_t t0 = now_ns(); NSError *e = nil;
          if (!g_fx_comp) g_fx_comp = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&e];
          MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
@@ -379,10 +298,10 @@ index 9419747..2843994 100644
      if (direct && !fx->direct_n++ && remake_wait) MLOG("present upscaling: MetalFX writes the drawable itself (%lux%lu), no present pass after it (DM_FX_DIRECT=0 keeps the pass)", (unsigned long)ow, (unsigned long)oh);
      *wrote = direct;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index bd2f209..87eb37b 100644
+index a64b89d..21e5537 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -976,6 +976,16 @@ t_memless_ab: t_memless_ab.m $(MTL_T_DEP)
+@@ -983,6 +983,16 @@ t_memless_ab: t_memless_ab.m $(MTL_T_DEP)
  .PHONY: check_t_memless_ab
  check_t_memless_ab: t_memless_ab
  	    DM_PSO_MTL4=$$compiler DM_NVN_ENC_THREAD=$$enc MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1 ./t_memless_ab || exit $$?; \
@@ -708,7 +627,7 @@ index 2038224..c345928 100644
      if (px[0]) {   // the damaged copy: B's PNG with one 16x16 block off by 60 in red
          NSMutableData *bad = [px[0] mutableCopy]; uint8_t *q = bad.mutableBytes;
 diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
-index 1fe96fe..9a9f727 100644
+index 5f63a14..61effa9 100644
 --- a/docs/env_switches.tsv
 +++ b/docs/env_switches.tsv
 @@ -81,6 +81,7 @@ DM_FSTEP_PROBE_RAMP	switch	`0` ends a frame-step probe's grace after its 30 fram
@@ -719,7 +638,7 @@ index 1fe96fe..9a9f727 100644
  DM_FX_INPLACE	switch	With `DM_PRESENT_UPSCALE=metalfx`, `0` keeps the copy into MetalFX's input; by default the scaler reads the presented texture itself when the picture is all of it
  DM_GAME	switch	Selects the game profile (a title ID under `dm/games` or `DM_GAMES_DIR`) for the Python tools and the rewriter; there is no default
  DM_GAMES_DIR	path	Profile folders outside the repository, separated by `:`, searched after `dm/games`; the NSP script points it at a provisional or derived profile
-@@ -271,8 +272,9 @@ DM_NVN_MDX_PRESCAN	switch	`0` copies an indirect-count multi-draw's records at i
+@@ -272,8 +273,9 @@ DM_NVN_MDX_PRESCAN	switch	`0` copies an indirect-count multi-draw's records at i
  DM_NVN_MEM_PRESSURE	switch	Level at which OS memory pressure events (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`) trigger a trim (`mem_trim`: waiting recycled render-target heaps, packaged-texture spares, idle uploaded textures, idle upload staging blocks): `0` logs only, `1` trims at warn and critical (default on iOS), `2` trims at critical only (default on macOS)
  DM_NVN_METALWA	switch	`0` / `1`: turns KosmicKrisp's KK3 ballot rewrite (`dm_mwa3_fc`, `DMSH_MWA_FC`) off / on at runtime; off by default (`issue #3405`: enabling KK3 on macOS 26.7.3 / M2 Max corrupted Ocarina of Time), `1` opts in for testing or affected titles
  DM_NVN_MEMLESS	switch	`=1` makes a depth or depth-stencil target memoryless (`MTLStorageModeMemoryless`) once three frames that use it show nothing reads it back (every pass clears it or loads a plane the guest never wrote; no copy, clear outside a pass, CPU access, texture ID over its bytes, DLSS input or view of it), and gives its private texture back; a multisample colour target whose resolve `DM_NVN_MS_FUSE` fuses likewise (stored `MultisampleResolve`); a range something reads later goes private for the session (a demotion, counted with its reason in the `[memless]` line; with `DM_MEMORYLESS_AUDIT` a demotion that lost content stops the process); off by default, not alternated by `DM_AB` (engine-patches/0543)

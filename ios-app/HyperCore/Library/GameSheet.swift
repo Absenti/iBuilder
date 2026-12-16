@@ -2,6 +2,28 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 
+private struct P12ImportModifier: ViewModifier {
+    @Binding var pickingP12: Bool
+    @Binding var askingPassphrase: Bool
+    @Binding var passphrase: String
+    let onPick: (Result<[URL], Error>) -> Void
+    let onCancel: () -> Void
+    let onCommit: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                Color.clear
+                    .safeFileImporter(isPresented: $pickingP12, allowedContentTypes: [.data], allowsMultipleSelection: false, onCompletion: onPick)
+            )
+            .alert("Phrase du .p12", isPresented: $askingPassphrase) {
+                SecureField("phrase", text: $passphrase)
+                Button("Annuler", role: .cancel) { onCancel() }
+                Button("Importer") { onCommit() }
+            }
+    }
+}
+
 /// The game's page: header with the cover, Play / Delete, three tiles, the settings the chain really reads,
 /// the accelerations, saves, the update, the cover, the logs.
 struct GameSheet: View {
@@ -21,6 +43,16 @@ struct GameSheet: View {
     /// the answer of the last action on this page (a copy, a restore, the advice, the re-assembly), shown under the buttons
     @State private var feedback: (text: String, ok: Bool)?
     @State private var reassembling = false
+    @State private var resigningCert = false
+    @ObservedObject private var sideStoreCert = SideStoreCertImport.shared
+    @State private var hasIdentity = false
+    @State private var pickingP12 = false
+    @State private var pendingP12: Data?
+    @State private var p12Passphrase = ""
+    @State private var askingP12Passphrase = false
+    @State private var certHealth: CertTeamCheck.CertHealth = .missing
+    @State private var certLabel = ""
+    @State private var certImportedAfterFailure = false
     @State private var diagnosis: CrashDoctor.Diagnosis?
     @State private var confirmFix = false
     @State private var showMods = false
@@ -36,6 +68,8 @@ struct GameSheet: View {
     @State private var memoryFit: MemoryFit?
     @State private var customProfiles: [CustomProfile] = []
     @State private var captures: [URL] = []
+    @State private var captureThumbs: [URL: UIImage] = [:]
+    @State private var isExportOnly = false
     @State private var viewingCapture: URL?
     @State private var gfxFeatures = GameGfxFeatures(
         hasRuntimeFile: false,
@@ -61,13 +95,24 @@ struct GameSheet: View {
     @State private var confirmNasSave: SaveSyncCheck.Found?
     /// the updates / DLCs of this game a source holds and this device does not (failed, skipped or added since): « Disponible sur le NAS »
     @State private var nasOffer: SourceStore.CompanionChoice?
+    /// the base game without its update while a newer version is known: « Mise à jour recommandée », which never disables « Build » or « Jouer »
+    @State private var updateAdvice: UpdateSelectionLogic.Recommendation?
+    /// the last build is a 32-bit program with a profile the app guessed
+    @State private var experimentalArm32 = false
 
     enum SheetTab: String, CaseIterable, Identifiable {
         case perf = "Perf"
         case settings = "Réglages"
         case files = "Mods & Fichiers"
         var id: String { rawValue }
-        var title: LocalizedStringKey { LocalizedStringKey(rawValue) }
+        /// literals, not `LocalizedStringKey(rawValue)`: the key extraction and `check-l10n.sh` only see literals
+        var title: LocalizedStringKey {
+            switch self {
+            case .perf: return "Perf"
+            case .settings: return "Réglages"
+            case .files: return "Mods & Fichiers"
+            }
+        }
     }
 
     private var id: String { item.game?.id ?? item.titleId ?? "" }
@@ -140,7 +185,13 @@ struct GameSheet: View {
                     .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 96)
                 }
             }
-            floatingCTA(palette: palette)
+            .scrollDismissesKeyboard(.immediately)
+            // stays behind the keyboard: above it, it would cover the results of the settings search
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                floatingCTA(palette: palette)
+            }
+            .ignoresSafeArea(.keyboard, edges: .bottom)
         }
         .background(Theme.sheet.ignoresSafeArea())
         .preferredColorScheme(.dark)
@@ -154,6 +205,7 @@ struct GameSheet: View {
         .onChange(of: item.id) { _, _ in
             feedback = nil
             memoryFit = nil
+            certImportedAfterFailure = false
             reload()
             loadPerfMeta()
             checkNasSave()
@@ -168,12 +220,12 @@ struct GameSheet: View {
             library.refresh()
             reload()
         }
-        .onChange(of: chain.running) { _, running in
-            guard !running, reassembling else { return }
-            reassembling = false
-            let ok = chain.lastRC == 0
-            let why = chain.lastResult.isEmpty ? String(localized: "voir les logs") : chain.lastResult
-            feedback = (ok ? String(localized: "Moteur réassemblé : « \(item.name) » utilise le moteur actif.") : String(localized: "Réassemblage impossible : \(why)"), ok)
+        .onChange(of: chain.running, handleChainRunningChange)
+        .onReceive(NotificationCenter.default.publisher(for: .identityDidChange)) { _ in
+            refreshIdentityState()
+            if hasIdentity && !certHealth.isProblem {
+                certImportedAfterFailure = true
+            }
         }
         .confirmationDialog(diagnosis?.fix?.title ?? "", isPresented: $confirmFix, titleVisibility: .visible) {
             if let fix = diagnosis?.fix {
@@ -218,6 +270,7 @@ struct GameSheet: View {
         .onAppear { refreshGuideLine(); refreshControlsLine() }
         .onChange(of: [sources.files.count, sources.downloads.count, sources.queuedCompanions.count], initial: true) { _, _ in refreshNasOffer() }
         .onChange(of: item.id) { _, _ in refreshNasOffer() }
+        .task(id: updateAdviceKey) { await loadUpdateAdvice(updateAdviceKey) }
         .alert("Restaurer cette sauvegarde ?", isPresented: Binding(get: { restoring != nil }, set: { if !$0 { restoring = nil } }), presenting: restoring) { snap in
             Button("Restaurer") {
                 // a build or a game reads that save folder: never swapped under it (same guard as the NAS restore and the timeline)
@@ -261,6 +314,14 @@ struct GameSheet: View {
                 }
             }
         }
+        .modifier(P12ImportModifier(
+            pickingP12: $pickingP12,
+            askingPassphrase: $askingP12Passphrase,
+            passphrase: $p12Passphrase,
+            onPick: handleP12Pick,
+            onCancel: { pendingP12 = nil; p12Passphrase = "" },
+            onCommit: commitPickedP12
+        ))
     }
 
     // MARK: Parts
@@ -371,6 +432,7 @@ struct GameSheet: View {
                 supportsUnreal: GameSettingsFile.supportsUnreal(id),
                 supportsDynRes: GameSettingsFile.supportsDynamicResolution(id),
                 gfxFeatures: gfxFeatures,
+                supportsSupersample: GameSettingsFile.supportsSupersample(id),
                 accepted: GameSettingsFile.accepted
             )
         }?.id
@@ -553,7 +615,7 @@ struct GameSheet: View {
             ScrollView(.horizontal) {
                 HStack(spacing: 10) {
                     ForEach(captures) { url in
-                        if let img = UIImage(contentsOfFile: url.path) {
+                        if let img = captureThumbs[url] {
                             Button { viewingCapture = url } label: {
                                 Image(uiImage: img)
                                     .resizable()
@@ -625,6 +687,50 @@ struct GameSheet: View {
         nasOffer = item.remote == nil && !id.isEmpty ? sources.companionChoice(forTitleId: id, title: item.name) : nil
     }
 
+    /// What `updateAdvice` depends on: read again when the game, its files, its build or the sources' offer change.
+    private struct UpdateAdviceKey: Equatable {
+        let id: String; let file: String?; let built: Bool; let update: String?; let sourceHasUpdate: Bool; let runs: Int
+    }
+
+    private var updateAdviceKey: UpdateAdviceKey {
+        let local = Shelf.updateFile(forTitleId: id, library: library)?.path ?? Shelf.externalUpdate(for: id, library: library)?.id
+        return UpdateAdviceKey(id: id, file: item.importEntry?.id ?? item.external?.id, built: isBuilt, update: local,
+                               sourceHasUpdate: nasOffer.map { CompanionChoiceLogic.counts($0.entries).updates > 0 } ?? false, runs: chain.runEndCount)
+    }
+
+    /// The table, the build ids and the file's content metas are read off the main thread.
+    private func loadUpdateAdvice(_ key: UpdateAdviceKey) async {
+        let titleId = key.id
+        experimentalArm32 = await Task.detached(priority: .utility) { RemoteCovers.isExperimentalArm32(titleId: titleId) }.value
+        guard !Task.isCancelled else { return }
+        guard !key.id.isEmpty, item.kind != "NUP", item.importEntry != nil || item.external != nil || isBuilt, key.update == nil else {
+            updateAdvice = nil
+            return
+        }
+        let path = item.importEntry?.id
+        let external = item.external
+        let advice = await Task.detached(priority: .utility) { () -> UpdateSelectionLogic.Recommendation? in
+            let stamp = UpdateSelectionLogic.BuiltUpdateStamp.stampURL(gameDir: Engine.gameDir(key.id))
+            let builtWithUpdate = key.built && FileManager.default.fileExists(atPath: stamp.path)
+            let metas: [PackageMeta]? = Engine.loadDirectKeys(reason: "mise à jour recommandée")
+                ? (path.flatMap { Engine.readContentMetas(path: $0) } ?? external.flatMap { ExternalLibrary.withURL($0) { Engine.readContentMetas(path: $0.path) } ?? nil })
+                : nil
+            let fileHasUpdate = metas.flatMap { m in m.isEmpty ? nil : m.contains { $0.kind == .patch && $0.applicationHex == key.id.uppercased() } }
+            return UpdateSelectionLogic.recommendation(gameTsv: RemoteCovers.knownGameTable(titleId: key.id),
+                                                       buildIds: key.built ? Mods.buildIDs(titleId: key.id) : [],
+                                                       hasUpdate: builtWithUpdate, fileHasUpdate: fileHasUpdate, sourceHasUpdate: key.sourceHasUpdate)
+        }.value
+        guard !Task.isCancelled else { return }
+        updateAdvice = advice
+    }
+
+    private static func updateAdviceText(_ advice: UpdateSelectionLogic.Recommendation) -> String {
+        if let v = advice.version {
+            return String(localized: "Mise à jour recommandée : la version \(v) est celle que le profil de ce jeu connaît. Sans elle, le jeu peut avoir des bugs ou ne pas se lancer.")
+        }
+        return String(localized: "Mise à jour recommandée : ce jeu est ici dans sa version de base. Sans sa mise à jour, il peut avoir des bugs ou ne pas se lancer.")
+    }
+
     /// « 1 mise à jour · 2 DLC »
     static func nasOfferLine(_ offer: SourceStore.CompanionChoice) -> String {
         let n = CompanionChoiceLogic.counts(offer.entries)
@@ -664,6 +770,27 @@ struct GameSheet: View {
                 Button { showMods = true } label: { ListRow(title: "Mods et cheats", value: modsLine, symbol: "wand.and.stars") }
                     .buttonStyle(.plain).accessibilityIdentifier("game-mods")
                 Hairline()
+                // the graphics mods catalogue (Mods.graphicsCatalogue, shipped empty): a section only when an entry matches this game
+                let suggested = Mods.suggestedGraphicsMods(id)
+                if !suggested.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Mods graphiques suggérés").font(Theme.body(13, .semibold)).foregroundStyle(Theme.text)
+                        ForEach(suggested, id: \.sourceURL) { m in
+                            if let url = URL(string: m.sourceURL) {
+                                Link(destination: url) {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(verbatim: m.name).font(Theme.body(13)).foregroundStyle(Theme.text)
+                                        Text("Licence : \(m.licence)").font(Theme.body(11)).foregroundStyle(Theme.muted)
+                                    }
+                                }
+                            }
+                        }
+                        Text("Lien vers la source du mod : rien n'est téléchargé par l'app.").font(Theme.body(11)).foregroundStyle(Theme.dim)
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .accessibilityIdentifier("game-graphics-mods")
+                    Hairline()
+                }
             }
             if !id.isEmpty {
                 Button { showGuide = true } label: { ListRow(title: "Guide et carte", value: guideLine, symbol: "map") }
@@ -754,14 +881,32 @@ struct GameSheet: View {
                 ListRow(title: Text("Réassembler le moteur"), symbol: "bolt.shield", chevron: false, caption: Text(verbatim: refused))
                     .opacity(0.6)
                     .accessibilityIdentifier("game-reassemble-refused")
+                if hasIdentity, !ExportedGame.isPlayer {
+                    Hairline()
+                    Button { resigningCert = true; reassembling = true; chain.resignFramework(for: id) } label: {
+                        ListRow(title: "Re-signer le jeu (nouveau .p12)", value: chain.running && resigningCert ? "en cours…" : nil, symbol: "signature", chevron: false,
+                                caption: "Re-signe uniquement le framework du jeu avec ton certificat .p12 actuel en quelques secondes, sans toucher au moteur ni aux shaders.")
+                    }
+                    .buttonStyle(.plain).disabled(chain.running)
+                    .accessibilityIdentifier("game-resign-cert")
+                }
             } else if isBuilt, !id.isEmpty {
                 Hairline()
                 Button { reassembling = true; chain.reassembleHost(for: id) } label: {
-                    ListRow(title: "Réassembler le moteur", value: chain.running && reassembling ? "en cours…" : nil, symbol: "bolt.shield", chevron: false,
+                    ListRow(title: "Réassembler le moteur", value: chain.running && reassembling && !resigningCert ? "en cours…" : nil, symbol: "bolt.shield", chevron: false,
                             caption: "Refait seulement le fichier du moteur de ce jeu, avec le moteur actif : plus rapide qu'une reconstruction, rien d'autre n'est retraité.")
                 }
                 .buttonStyle(.plain).disabled(chain.running)
                 .accessibilityIdentifier("game-reassemble")
+                if hasIdentity, !ExportedGame.isPlayer {
+                    Hairline()
+                    Button { resigningCert = true; reassembling = true; chain.resignFramework(for: id) } label: {
+                        ListRow(title: "Re-signer le jeu (nouveau .p12)", value: chain.running && resigningCert ? "en cours…" : nil, symbol: "signature", chevron: false,
+                                caption: "Re-signe uniquement le framework du jeu avec ton certificat .p12 actuel en quelques secondes, sans toucher au moteur ni aux shaders.")
+                    }
+                    .buttonStyle(.plain).disabled(chain.running)
+                    .accessibilityIdentifier("game-resign-cert")
+                }
             }
         }
     }
@@ -772,7 +917,53 @@ struct GameSheet: View {
         let memoryWarning = resolvedItem.state == .built ? memoryFit.flatMap { MemoryFitLogic.playWarning($0, device: DeviceCompat.deviceWord) } : nil
         // « Build » greyed (no file to build from, no prod.keys, a device that cannot run games): said here, not only greyed
         let sourceMissing = (resolvedItem.state == .notBuilt && remoteFallback == nil) ? buildBlockedReason : nil
+        // signed ad hoc for export only (no .p12 at build time): the boot refuses it, so « Jouer » is greyed and says why (FrameworkCheck.exportOnly)
+        let exportOnly = resolvedItem.state == .built && !ExportedGame.isPlayer && isExportOnly
+        let certBuildFailure = !ExportedGame.isPlayer
+            && !id.isEmpty
+            && (chain.lastRunGameID ?? "").caseInsensitiveCompare(id) == .orderedSame
+            && (chain.lastRC ?? 0) != 0
+            && (chain.lastResult.localizedCaseInsensitiveContains(".p12") || chain.lastResult.localizedCaseInsensitiveContains("signature"))
         return VStack(spacing: 8) {
+        if exportOnly {
+            let canResignNow = hasIdentity && !certHealth.isProblem && !id.isEmpty
+            Label(FrameworkCheck.exportOnlyReason(hasIdentity: canResignNow), systemImage: "signature")
+                .font(Theme.body(12))
+                .foregroundStyle(Theme.warn)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("game-export-only")
+            if canResignNow {
+                Button { resigningCert = true; reassembling = true; chain.resignFramework(for: id) } label: {
+                    Label(chain.running && resigningCert ? "Re-signature en cours…" : "Re-signer avec le .p12", systemImage: "signature")
+                        .font(Theme.body(13, .semibold))
+                        .foregroundStyle(Theme.text)
+                        .frame(maxWidth: .infinity).padding(.vertical, 8)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Theme.tint.opacity(0.24)))
+                }
+                .buttonStyle(.plain).disabled(chain.running)
+                .accessibilityIdentifier("game-export-only-resign")
+            } else {
+                if hasIdentity && certHealth.isProblem {
+                    Label(String(localized: "Certificat actuel inutilisable (\(certLabel)) : importe le bon .p12 pour re-signer ce jeu."), systemImage: "exclamationmark.triangle.fill")
+                        .font(Theme.body(12))
+                        .foregroundStyle(Theme.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                certQuickImportRow()
+            }
+        } else if certBuildFailure && !certImportedAfterFailure {
+            let failureHint = hasIdentity
+                ? String(localized: "Le certificat importé ne correspond pas ou est invalide : importe le bon .p12 puis relance.")
+                : String(localized: "Aucun certificat .p12 importé : importe-le puis relance.")
+            Label(failureHint, systemImage: "signature")
+                .font(Theme.body(12))
+                .foregroundStyle(Theme.warn)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            certQuickImportRow()
+        }
         if let sourceMissing {
             Label(sourceMissing, systemImage: "doc.badge.ellipsis")
                 .font(Theme.body(12))
@@ -789,10 +980,26 @@ struct GameSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityIdentifier("game-memory-warning")
         }
+        if let updateAdvice, resolvedItem.state != .building {
+            Label(Self.updateAdviceText(updateAdvice), systemImage: "arrow.up.circle")
+                .font(Theme.body(12))
+                .foregroundStyle(Theme.warn)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("game-update-recommended")
+        }
+        if experimentalArm32, resolvedItem.state != .building {
+            Label("Jeu 32 bits : expérimental. Son profil est deviné par l'app ; il peut ne pas démarrer ou s'arrêter en cours de partie.", systemImage: "testtube.2")
+                .font(Theme.body(12))
+                .foregroundStyle(Theme.warn)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("game-arm32-experimental")
+        }
         HStack(spacing: 10) {
             switch resolvedItem.state {
             case .built:
-                let canPlay = !chain.running && DeviceCompat.canRun
+                let canPlay = !chain.running && DeviceCompat.canRun && !exportOnly
                 Button { dismiss(); shelf.play(resolvedItem) } label: {
                     Label(chain.running ? "Build en cours…" : "Jouer", systemImage: "play.fill")
                         .font(Theme.display(16, .bold))
@@ -877,6 +1084,116 @@ struct GameSheet: View {
         .padding(.horizontal, 20)
         .padding(.vertical, 10)
         .background(.ultraThinMaterial)
+    }
+
+    private func certQuickImportRow() -> some View {
+        HStack(spacing: 8) {
+            ForEach(CertStore.offered) { store in
+                Button { sideStoreCert.openStore(store) } label: {
+                    Label("\(store.name) (1 tap)", systemImage: "arrow.down.app")
+                        .font(Theme.body(12, .semibold))
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .foregroundStyle(Theme.tint)
+                        .frame(maxWidth: .infinity).padding(.vertical, 7)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Theme.tint.opacity(0.20)))
+                }
+                .buttonStyle(.plain)
+            }
+            Button { pickingP12 = true } label: {
+                Label("Importer un .p12", systemImage: "key.horizontal")
+                    .font(Theme.body(12, .semibold))
+                    .foregroundStyle(Theme.text)
+                    .frame(maxWidth: .infinity).padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.08)))
+            }
+            .buttonStyle(.plain)
+            if SideStoreCertImport.runsInLiveContainer {
+                Button {
+                    sideStoreCert.importFromLiveContainer(automatic: false)
+                    feedback = (sideStoreCert.lastMessage, sideStoreCert.lastSuccess)
+                } label: {
+                    Label("LiveContainer", systemImage: "shippingbox")
+                        .font(Theme.body(12, .semibold))
+                        .foregroundStyle(Theme.tint)
+                        .padding(.horizontal, 10).padding(.vertical, 7)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Theme.tint.opacity(0.20)))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .accessibilityIdentifier("game-cert-quick-import")
+    }
+
+    private func handleChainRunningChange(_ oldValue: Bool, _ running: Bool) {
+        _ = oldValue
+        if running {
+            certImportedAfterFailure = false
+            return
+        }
+        guard reassembling else { return }
+        let wasResign = resigningCert
+        reassembling = false
+        resigningCert = false
+        let ok = chain.lastRC == 0
+        let why = chain.lastResult.isEmpty ? String(localized: "voir les logs") : chain.lastResult
+        if wasResign {
+            refreshIdentityState()
+            if ok {
+                if certHealth.isProblem {
+                    feedback = (String(localized: "Jeu re-signé, mais le certificat pose problème (\(certLabel)) : le lancement dans l'app risque d'échouer."), false)
+                } else if certHealth.isHealthy {
+                    feedback = (String(localized: "Jeu re-signé avec ton certificat .p12 actuel : prêt à jouer."), true)
+                } else {
+                    feedback = (String(localized: "Jeu re-signé avec ton certificat .p12 actuel."), true)
+                }
+            } else {
+                feedback = (String(localized: "Re-signature impossible : \(why)"), false)
+            }
+        } else {
+            feedback = (ok ? String(localized: "Moteur réassemblé : « \(item.name) » utilise le moteur actif.") : String(localized: "Réassemblage impossible : \(why)"), ok)
+        }
+    }
+
+    private func refreshIdentityState() {
+        var len = 0
+        let present = gameapp_identity_status(&len) == 1
+        hasIdentity = present
+        let eval = CertTeamCheck.evaluate(identityPresent: present, metadata: CertTeamCheck.loadMetadata())
+        certHealth = eval.health
+        certLabel = eval.label
+    }
+
+    private func handleP12Pick(_ result: Result<[URL], Error>) {
+        if case .failure(let error) = result, (error as? CocoaError)?.code != .userCancelled {
+            feedback = (String(localized: "Le fichier .p12 n'a pas pu être ouvert : \(error.localizedDescription)"), false)
+        }
+        if case .success(let urls) = result, let url = urls.first {
+            Task { @MainActor in
+                let (data, _) = await SideStoreCertImport.readPickedP12(at: url)
+                guard let data else {
+                    feedback = (String(localized: "Le fichier .p12 n'a pas pu être lu."), false)
+                    return
+                }
+                pendingP12 = data
+                p12Passphrase = ""
+                if CertTeamCheck.opensWithEmptyPassphrase(data) {
+                    let res = SideStoreCertImport.storeManualP12(data, passphrase: "")
+                    feedback = (res.message, res.ok)
+                    pendingP12 = nil
+                } else {
+                    askingP12Passphrase = true
+                }
+            }
+        }
+    }
+
+    private func commitPickedP12() {
+        if let data = pendingP12 {
+            let res = SideStoreCertImport.storeManualP12(data, passphrase: p12Passphrase)
+            feedback = (res.message, res.ok)
+        }
+        pendingP12 = nil
+        p12Passphrase = ""
     }
 
     private func loadPerfMeta() {
@@ -1086,6 +1403,8 @@ struct GameSheet: View {
         guard !chain.running, !chain.lastRunWasReassembly, let rc = chain.lastRC, CrashDoctor.isFailure(rc), !id.isEmpty,
               let failed = chain.lastRunGameID, failed.caseInsensitiveCompare(id) == .orderedSame else { diagnosis = nil; return }
         diagnosis = await CrashDoctor.diagnose(rc: rc, container: chain.lastRunContainer)
+        if diagnosis?.gameStarted == false { return }
+        CompatRecordStore.record(id, state: .crashes, settings: GameSettingsFile.allEffectiveRows(id))
     }
 
     @ViewBuilder private var diagnosisCard: some View {
@@ -1102,11 +1421,33 @@ struct GameSheet: View {
                     CapsuleButton(title: fix.title, kind: .secondary, height: 40, font: 14) { confirmFix = true }
                         .accessibilityIdentifier("diagnosis-fix")
                 }
+                if CrashDoctor.undoAvailable(id) {
+                    profileUndoButton
+                }
             }
             .padding(16)
             .background(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).fill(Theme.surface))
             .accessibilityIdentifier("game-diagnosis")
+        } else if CrashDoctor.undoAvailable(id) {
+            // the run after the fix went well: the card is gone, the way back stays
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Un correctif du diagnostic est actif pour ce jeu.").font(Theme.body(12)).foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                profileUndoButton
+            }
+            .padding(16)
+            .background(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).fill(Theme.surface))
+            .accessibilityIdentifier("game-diagnosis-undo")
         }
+    }
+
+    private var profileUndoButton: some View {
+        CapsuleButton(title: "Revenir au profil d'origine", symbol: "arrow.uturn.backward", kind: .secondary, height: 40, font: 14) {
+            let line = CrashDoctor.undo(id)
+            feedback = (line, true)
+            tick += 1
+        }
+        .accessibilityIdentifier("diagnosis-undo")
     }
 
     private func importSaveAction(_ accentColor: Color) -> some View {
@@ -1138,21 +1479,29 @@ struct GameSheet: View {
 
     private func savesCard(palette: CoverPalette) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            // five actions do not fit beside the title on a 375–393 pt iPhone: the title goes above them, then they split in two rows
+            // five actions do not fit beside the title on a 375–393 pt iPhone: the title goes above them, then they split in two rows.
+            // `fixedSize`: the title's own spacer would otherwise take its share of the line and squeeze labels that do fit (Japanese)
             ViewThatFits(in: .horizontal) {
                 HStack {
                     SectionLabel(title: "Sauvegardes")
                     Spacer()
-                    HStack(spacing: 12) { importSaveAction(palette.bright); remoteSaveAction(palette.bright); saveTimelineAction(); shareSaveAction(palette.bright); copySaveAction(palette.bright) }
+                    HStack(spacing: 12) { importSaveAction(palette.bright); remoteSaveAction(palette.bright); saveTimelineAction(); shareSaveAction(palette.bright); copySaveAction(palette.bright) }.fixedSize(horizontal: true, vertical: false)
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     SectionLabel(title: "Sauvegardes")
-                    HStack(spacing: 12) { importSaveAction(palette.bright); remoteSaveAction(palette.bright); saveTimelineAction(); shareSaveAction(palette.bright); copySaveAction(palette.bright) }
+                    HStack(spacing: 12) { importSaveAction(palette.bright); remoteSaveAction(palette.bright); saveTimelineAction(); shareSaveAction(palette.bright); copySaveAction(palette.bright) }.fixedSize(horizontal: true, vertical: false)
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     SectionLabel(title: "Sauvegardes")
-                    HStack(spacing: 12) { importSaveAction(palette.bright); saveTimelineAction(); copySaveAction(palette.bright) }
-                    HStack(spacing: 12) { shareSaveAction(palette.bright); remoteSaveAction(palette.bright) }
+                    HStack(spacing: 12) { importSaveAction(palette.bright); saveTimelineAction(); copySaveAction(palette.bright) }.fixedSize(horizontal: true, vertical: false)
+                    HStack(spacing: 12) { shareSaveAction(palette.bright); remoteSaveAction(palette.bright) }.fixedSize(horizontal: true, vertical: false)
+                }
+                // long labels (Japanese, German, large text): two per row, so none is squeezed into a narrow column
+                VStack(alignment: .leading, spacing: 10) {
+                    SectionLabel(title: "Sauvegardes")
+                    HStack(spacing: 16) { importSaveAction(palette.bright); saveTimelineAction() }
+                    HStack(spacing: 16) { copySaveAction(palette.bright); shareSaveAction(palette.bright) }
+                    remoteSaveAction(palette.bright)
                 }
             }
             if snaps.isEmpty {
@@ -1324,10 +1673,24 @@ struct GameSheet: View {
         else { modsLine = on == 1 ? String(localized: "1 actif") : String(localized: "\(on) actifs") }
         if Mods.rebuildNeeded(titleId: id), item.state == .built { modsLine += " · " + String(localized: "à reconstruire") }
         let gid = id
+        refreshIdentityState()
+        let capList = captures
         Task.detached {
             let build = gid.isEmpty ? 0 : Storage.sizeOffMain(Engine.gameDir(gid))
             let sh = gid.isEmpty ? 0 : Self.shaderBytes(forTitleID: gid)
-            await MainActor.run { sizes = (build, sh) }
+            let expOnly = !gid.isEmpty && !ExportedGame.isPlayer && FrameworkCheck.exportOnly(titleID: gid)
+            var thumbs: [URL: UIImage] = [:]
+            for u in capList {
+                if let img = UIImage(contentsOfFile: u.path) {
+                    thumbs[u] = img.preparingThumbnail(of: CGSize(width: 256, height: 144)) ?? img
+                }
+            }
+            let finalThumbs = thumbs
+            await MainActor.run {
+                sizes = (build, sh)
+                isExportOnly = expOnly
+                captureThumbs = finalThumbs
+            }
         }
     }
 

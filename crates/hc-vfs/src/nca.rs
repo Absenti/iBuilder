@@ -239,10 +239,9 @@ pub struct Section {
 /// ```
 ///
 /// The two `SkipLayerHash` kinds (firmware 14.0.0+) leave the hash layers unencrypted and only the
-/// data encrypted, which changes which bytes the counter applies to.  This crate has never read
-/// one (none in the corpus), so every reader refuses them by name —
-/// [`crate::extract::Error::UnsupportedSkipLayerHash`] — instead of decrypting them as plain
-/// CTR/CTR-Ex and serving noise for the hash layers.
+/// data encrypted, which changes which bytes the counter applies to.  For type 5 the limit is the
+/// hash layers' end; for type 6 the AES-CTR-Ex table flags each plaintext range.  `crate::extract`
+/// reads both; only synthetic fixtures prove it so far (no such title in the corpus).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncryptionType {
     Auto,
@@ -299,7 +298,7 @@ impl EncryptionType {
         }
     }
 
-    /// `AesCtrSkipLayerHash` (5) or `AesCtrExSkipLayerHash` (6): refused everywhere.
+    /// `AesCtrSkipLayerHash` (5) or `AesCtrExSkipLayerHash` (6), read by `crate::extract`.
     pub fn is_skip_layer_hash(self) -> bool {
         matches!(
             self,

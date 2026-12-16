@@ -1,25 +1,8 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# engine-patches-next only: gfx/nvn: tighten iOS prewarm head reserve and critical-pressure eviction (backport of nxnative c718f7ea).
-#
-# Upstream: seedds/nxnative c718f7ea (MIT, #3561 / #3625).
-#
-# WHY: On 6-8 GiB-limit iPhones (12 GB RAM with Increased Memory Limit), upfront head prewarm's 25% headroom allowance (~2 GiB)
-# still locked ~2 GB of permanent compiled-pipeline memory before frame 1, causing heavy area loads (Ocarina of Time Castle Town /
-# Temple of Time) to OOM while critical memory-pressure trims freed 0 MB of uploaded textures idle for <30 s.
-# Also fixes concurrent reads of g_res.allocatedSize outside g_res_commit_mu (caught by MTL_DEBUG_LAYER).
-# INTERACTION WITH 0583/0584: Complementary — warm_budget_floor tightens only the upfront head prewarm before frame 1 (12.5% spend /
-# up to 7 GiB reserve on iOS, 25% on >=12 GiB iPads and macOS); 0583's warm_tail_floor_begin keeps the absolute 1024 MB tail floor
-# (DM_PSO_TAIL_FLOOR_MB) during gameplay so the game's own pool growth does not starve Mario Kart 8 Deluxe's tail, and 0584 still stops
-# the tail immediately on OS memory pressure (reason 1, never lifted) or the tail floor. 0552's oom_trim_retry passes PKG_IDLE_CRIT_DS
-# (5 s) and nvn_teardown.inc resets g_res_alloc_bytes to 0 between games.
-# WHAT IT CHANGES: dm/gfx/nvn/nvn_mtl.m, dm/gfx/nvn/nvn_teardown.inc, dm/gfx/tests/t_pkg_evict.m, dm/gfx/tests/t_shmap_warm.m,
-# dm/gfx/tests/t_pso_warm.m. Chain identity unchanged.
-#
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 1b73f9c..7efbfa1 100644
+index 0f3b2ff..6112b1f 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -6950,7 +6950,7 @@ static int oom_trim_retry(const char *what) {
+@@ -7833,7 +7833,7 @@ static int oom_trim_retry(const char *what) {
      if (on_sub_thread()) {
          spare_trim(1, &sn);
          movie_trim(1);
@@ -29,10 +12,10 @@ index 1b73f9c..7efbfa1 100644
          for (unsigned s = 0; s < 3; s++) {
              if ((g_up_cb && s == g_up_cur_slot) || atomic_load(&g_up_alloc_busy[s])) continue;
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 1d3776d..2152d76 100644
+index 0d8526b..679cf08 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -596,6 +596,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -647,6 +647,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      g_res_objects = nil;
      g_res_last_use = nil;
      g_res = nil;
@@ -41,10 +24,10 @@ index 1d3776d..2152d76 100644
      pthread_mutex_unlock(&g_res_commit_mu);
  
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
-index 94b14cd..8f63d90 100644
+index 1e053da..7b90f1f 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
-@@ -458,6 +458,19 @@ static void tail_floor_case(void) {
+@@ -604,6 +604,19 @@ static void tail_floor_case(void) {
      // an unbounded prewarm keeps no floor
      warm_load_begin(); warm_budget_begin(0); warm_tail_floor_begin();
      EXPECT("unbounded prewarm: no tail floor", 0, (long)atomic_load(&g_warm_avail_floor));

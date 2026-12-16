@@ -1,84 +1,21 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
-# Re-cut note: RECUT: include line only
-#
-# --- header of the shipped patch (engine-patches/0412-nvn-prepare-head-then-background.patch), unchanged ---
-# nvn/pso: build only the head of the prewarm lists before the first frame, the tail in the background (DM_PSO_PREPARE_PERCENT)
-#
-# Origin:  written in this repository for the owner's decision "compile half of the prewarm lists before the first frame" (Ocarina of Time, Switch 2, 0400486024DEC000). No upstream
-#          commit: nvn_mtl.m's prepare step (warm_start -> warm_prepare) builds EVERY line of the lists before the first frame, on hw.activecpu workers (about 25k libraries and pipelines
-#          for this game on a first start). Applies after 0411 (patch -p1 --forward, no fuzz, no offset), to the tree out-stage/out-engine/engine + engine-patches/0401..0411.
-# Licence: the licence of the tree it patches (the engine's MIT licence, Copyright (c) 2026 seedds and contributors).
-#
-# WHAT IT ADDS
-#   DM_PSO_PREPARE_PERCENT=<1..100>   default 100 (unset, empty, or anything that is not a whole number from 1 to 100: ignored with one log line, i.e. 100).
-#       With p < 100 the prepare step builds the first ceil(n * p / 100) of the lists' n TASKS (the lists' order: the profile's pso_manifest.tsv, then this device's pso_user.tsv; a render
-#       task is the pipelines of one shader pair, so lines >= tasks) before the first frame, with the progress screen counting the head's lines, and does NOT build the rest (the tail) there.
-#   DM_PSO_PREPARE_TAIL=0             default on. On: the tail is built after the prepare step (the pipelines' prebuild included) by ONE serial worker at QOS_CLASS_UTILITY while the
-#       game runs. Off: the tail is not built at all, and a draw that needs one of its pipelines builds it on demand, as for any pipeline the lists do not hold.
-#   A draw that needs a tail pipeline before the worker reached it takes today's on-demand path (the app sets DM_PSO_NOWAIT=0: the draw waits for its compile). warm_claim keeps the first
-#   pipeline in the cache and drops the later duplicate, as it already did for the prefetch and the background prewarm.
-#   New: dm/gfx/nvn/nvn_warm_head.h (pure C: warm_head_count, warm_percent_parse, warm_claim_index), tests dm/gfx/tests/t_warm_head.c (no GPU) and t_pso_head.m (the real warm_start on the
-#   Mac's GPU with synthetic shaders), Makefile rules for both.
-#   Log lines (MLOG): "pipeline prepare: DM_PSO_PREPARE_PERCENT=p: head H lines (the first k of n tasks) before the first frame, tail T lines (m tasks) afterwards in the background |
-#   SKIPPED (DM_PSO_PREPARE_TAIL=0)...", "pipeline prepare: head D of H lines done in S s", "pipeline prewarm head done: ...", "pipeline prewarm tail: started ... / N of M tasks done (each
-#   60 s) / finished, in S s / stopped after N of M tasks", then the usual "pipeline prewarm done: ..." at the tail's end. With p = 100 none of these is printed.
-#
-# THE DEFAULT IS TODAY'S BEHAVIOUR (read the diff): prepare_percent() is 100 -> warm_head_count(n, 100) == n -> head == n, head_lines == lines, split == 0, tail == 0 -> warm_prepare gets
-#   head == tasks.count (its loop takes the same indexes: warm_claim_index(&next, n) is atomic_fetch_add + "i >= n" as it was), warm_finish_ex(1, 0) is the old warm_finish (same sweep,
-#   same text "pipeline prewarm done: ...", dictionary released, running cleared, arch_flush, pso_prebuild_bg; warm_finish() is kept as that call, t_pso_warm calls it), then
-#   prepare_prebuild() as before, warm_tail_start() is not reached. The background branch (DM_PSO_PREPARE=0, no window) is not touched. t_pso_head runs this path (unset, 100, 99 of 40
-#   tasks, invalid values) and checks lines, libraries, pipelines, dictionary, sweep, log; the Mac's t_pso_warm (123 checks, both compilers) still passes.
-#
-# CAREFUL POINT (a): WHAT RUNS AFTER THE HEAD AND WHAT ONLY AFTER THE TAIL
-#   After the head (warm_finish_ex(0, tail)): the log, g_warm_running = 0, arch_flush() (the head's captured bases are written now, as before the first frame today), NOT the archive
-#     sweep, and the shader dictionary and load table (g_warm_dict / g_warm_loads) are KEPT when a tail follows, released when none does. Then prepare_prebuild(), exactly as today, with
-#     g_warm_running = 0 (it relies on arch_flush() handing the period over and on the prebuilt.tsv stamp it writes afterwards: with the flag still 1 both would be held back).
-#   Then, only if a tail follows, warm_tail_start(): g_warm_bg = 1 and g_warm_running = 1 again (for the tail the prewarm is what it is in the app without a prepare step: running beside
-#     the game; the archive's timer flush then follows arch_warm_flush_due, 60 s then 120 s, ..., and not one file every 10 s), and one block on bg_group at utility QoS.
-#   Only after the tail (warm_finish, on the tail's thread): g_sweep_warm = 1 and arch_sweep(), the "done" line, release of the dictionary, g_warm_running = 0, arch_flush().
-#   Why the sweep waits: arch_sweep removes the archive files none of whose pipelines a lookup took in this run, on the premise that the lists asked for every pipeline (g_sweep_warm).
-#   After a head alone that is false: a file that holds only tail pipelines would go and be compiled again. So the sweep runs when every line was asked for (p = 100, or at the tail's end)
-#   and never with DM_PSO_PREPARE_TAIL=0 or after a stop. A start that compacts the archive (g_compact_enabled, more than 8 files in a tier) ignores the percentage and builds everything
-#   before the first frame: compaction recaptures what the prewarm finds in the old files and closes (deleting them) at the prewarm's end, so it has to see the whole prewarm, and the
-#   head's end, with g_warm_running = 0, would close it early (arch_hand_over).
-#   Threads: the head's workers (user-initiated QoS, all joined when warm_prepare returns: dispatch_group_wait) call warm_task concurrently as today: g_warm_dict / g_warm_loads under
-#   g_warm_dict_lock (never held across a library load: warm_shader waits on the load's dispatch group outside it), g_warm_items under g_warm_lock, g_warm_shaders / rps / cps / mps /
-#   skip_* / done atomics. From the head's end on ONE thread calls warm_task, the tail's worker (serial queue, its block starts after the head's workers joined and after the prebuild),
-#   and warm_shader is reached only from warm_task (grep: no other caller): the tail is the only user of g_warm_dict and g_warm_loads, so nothing races with them and nothing can use
-#   them after release. They are released by exactly one of: the tail's own end or stop branch (its last act, on its thread), the head's end when no tail follows (no tail thread exists),
-#   or dm_gfx_teardown AFTER its dispatch_group_wait(bg_group()), which has joined the tail (bg_async puts the tail on bg_group; teardown sets g_gfx_teardown first, a block not yet
-#   started returns at once, one under way ends at its next loop test). The game's own builds do not touch them (shader_get, pso_get_, the prefetch: other paths). The tail's results
-#   reach the game only through warm_enqueue / warm_claim (g_warm_lock; g_warm_ready release/acquire), exactly as the background prewarm's do. The one object a tail task and a draw can build
-#   at once, the same library or pipeline, is built twice at worst: warm_claim keeps the one already in g_shcache / g_pso.
-#   Verified on the Mac (t_pso_head): ThreadSanitizer 0 reports and AddressSanitizer 0 errors in both compiler modes, with the game's thread claiming and loading on demand beside the tail.
-# CAREFUL POINT (b): PROGRESS. warm_prepare takes the head's task count and the head's lines (the sum of the head tasks' lines): front_progress and the "pipeline prepare:" lines count
-#   g_warm_done (lines done) against the head's lines, so the screen reaches 100 % at the head's end. g_warm_done goes on counting in the tail (mtl_warm_stop's message prints it).
-# CAREFUL POINT (c): STOP, TEARDOWN, BACKGROUND. The tail honours g_gfx_teardown and g_warm_stop between two tasks (a render task also tests g_warm_stop between its pipelines, as today);
-#   either ends it without warm_finish ("stopped after N of M tasks", dictionary released, running cleared, no sweep): what is left is built at the next start or on demand. A start that
-#   finds the process or the graphics ending does not start the tail. dm_gfx_teardown waits for the task under way, no more. The head's own teardown handling is as it was.
-#   Going to the background (dm_gfx_suspend): not hooked, as for the background prewarm: the tail goes on until iOS suspends the process, and the archive writes the period under way
-#   (mtl_arch_save any_time) each time, which adds a small file per background while the tail runs. Pipeline compiles are not GPU command buffers, but nothing here was run on a phone.
-# CAREFUL POINT (d): prepare_prebuild (the pulling base of every pair of shader_pairs.tsv and pso_pairs.tsv, before the first frame, "Preparing pipelines", once per chain / depth mode /
-#   pair list: prebuilt.tsv) is LEFT AS IT IS and still builds every pair before the first frame whatever the percentage. It is also large for this game: pso_pairs.tsv has 6,472 rows and
-#   the engine tree's profile also has shader_pairs.tsv (28,179 lines; the prebuild reads both): the engine's own note measured 34,649 pairs, 493 s on an M4 Pro with 14 workers for
-#   the prebuild tool. So the head setting shortens only the lists' part of the first Play; on a cold start the prebuild may then be most of what is left (DM_PSO_PREBUILD=0, an existing
-#   switch, skips it and leaves the bases to the draws). It may also make the tail cheaper (the pulling bases of the tail's render pairs are then already built or archived): not measured.
-#
-# MEASURED on this Mac (M1 Pro): t_warm_head 455,404 checks 0 failed (also under UBSan+integer and TSan); t_pso_head 348 checks 0 failed with DM_PSO_MTL4=0 and =1 (also under TSan and
-#   ASan); a mutation (head end releasing the dictionary and allowing the sweep) makes 8 of its checks fail. NOT VERIFIED: anything on an iPhone (head or tail time, frame time while the
-#   tail runs, memory, the progress screen, a background / foreground), the app's way of setting the two variables, the pack's own manifest (14,753 rows). For the engine tree's profile
-#   manifest of this game (25,163 rows: a Python emulation of warm_parse without its shader-map test finds 23,191 tasks, 16,818 S, 5,166 R pairs with 7,138 pipelines, 1,043 C, 164 M),
-#   whose first fifth is almost only library loads (31 of its pipelines): at 50 % the head holds 51.9 % of the lines but 47.6 % of the render pipelines and 36.5 % of the compute ones.
-# RISKS: head-by-file-order is only meaningful if the manifest was recorded chronologically (it interleaves S runs and R/C rows: consistent with a recording order, not proven);
-#   background compiles cost frame time (the engine's own note: an iPhone 17 Pro Max's GPU frame went from about 13 ms to 15-18 ms in Breath of the Wild with background builds at
-#   user-initiated QoS; one utility worker should cost less, not measured); a draw that reaches a tail pipeline early hitches once; a killed process loses the tail's captures not yet
-#   written (the period under way, up to 60 s old at the start, then 120 s ...); many small archive files (a quit or a background during the tail writes one) can make a later start a
-#   compaction, which builds everything before the first frame.
-# Roll back: remove this file from engine-patches/ and run scripts/build-host.sh again (docs/BUILDING.md, "The engine host"); the two variables do nothing without it.
+From 81c8b2d95cc6b9dd7232d4cb68bc2d0fc42b22ca Mon Sep 17 00:00:00 2001
+From: Momo <47861319+Absenti@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:21:07 +0100
+Subject: [PATCH] 0412: nvn prepare head then background
+
+---
+ dm/gfx/nvn/nvn_mtl.m       | 100 ++++++++--
+ dm/gfx/nvn/nvn_warm_head.h |  39 ++++
+ dm/gfx/tests/Makefile      |  10 +
+ dm/gfx/tests/t_pso_head.m  | 384 +++++++++++++++++++++++++++++++++++++
+ dm/gfx/tests/t_warm_head.c | 159 +++++++++++++++
+ 5 files changed, 680 insertions(+), 12 deletions(-)
+ create mode 100644 dm/gfx/nvn/nvn_warm_head.h
+ create mode 100644 dm/gfx/tests/t_pso_head.m
+ create mode 100644 dm/gfx/tests/t_warm_head.c
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 87ec4f0..eafa3bc 100644
+index 3dcdf7b..24dff1a 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -57,6 +57,7 @@
@@ -89,19 +26,19 @@ index 87ec4f0..eafa3bc 100644
  #include "msl_image.h"
  #include "../msl_mount.h"
  static NSData *msl_trailer_data(NSString *path); static int msl_trailer_log_missing(void); static int msl_trailer_lib_map(NSString *path, msl_map *out_map, int *out_in_trailer); static int msl_trailer_has_path(NSString *path);
-@@ -18310,6 +18311,11 @@ static void warm_task(WarmTask *t) {
-     @autoreleasepool {
-         int zero = atomic_load(&g_depth_zero);
+@@ -20225,6 +20226,11 @@ static void warm_task(WarmTask *t) {
          uint32_t gen = atomic_load(&g_depth_dev_gen);
+         int compile_only = g_comp4 && g_arch_cap && (g_pre_tool || atomic_load_explicit(&g_warm_compile_only, memory_order_relaxed));
+         int allow_defer = atomic_load_explicit(&g_warm_defer_on, memory_order_relaxed);
 +        if (t->kind == 0) {
 +            NvShader *sh = warm_shader_z(t->key, t->stage, zero, gen);
 +            if (sh) { WarmItem *item = [WarmItem new]; item->kind = 0; item->key = shcache_key(t->key, t->stage, zero); item->shader = sh; warm_enqueue(item); }
 +            g_warm_done++; return;
 +        }
          if (t->kind == 2) {
-             NvShader *cs = warm_shader_z(t->key, 5, zero, gen); NSError *e = nil; id ps = cs ? cps_new_b(cs->fn, FN_OFF_BORDER | FN_OFF_SPARSE, &e) : nil;   // the common pipeline (g_cps)
-             if (cs && !ps) MLOG("[RED] background compute pipeline creation failed: %s", e.localizedDescription.UTF8String);
-@@ -18361,11 +18367,14 @@ static void warm_task(WarmTask *t) {
+             NvShader *cs = warm_shader_z(t->key, 5, zero, gen); NSError *e = nil;
+             if (compile_only) {
+@@ -20331,12 +20337,15 @@ static void warm_task(WarmTask *t) {
          }
      }
  }
@@ -111,33 +48,38 @@ index 87ec4f0..eafa3bc 100644
 +// keep_dict: the head of a split prewarm ends here and its tail goes on with warm_shader, whose dictionary and load table must stay until the tail has joined (the tail's own end drops them)
 +static void warm_finish_ex(int walked_all, int keep_dict) {
      int partial = atomic_load(&g_warm_capped) || atomic_load(&g_warm_budget_stop);
+     int compile_only = atomic_load(&g_warm_compile_only);
 -    if ((g_warm_rps + g_warm_cps + g_warm_mps) && !partial) { atomic_store(&g_sweep_warm, 1); arch_sweep(); }   // the lists asked for their pipelines: the files none was taken from go
--    MLOG("pipeline prewarm done: shaders %llu / render pipelines %llu (specialized fragment skipped %llu) / compute pipelines %llu, background time %.1f ms; shader keys not in the shader map (another game version) %llu",
--         (unsigned long long)g_warm_shaders, (unsigned long long)g_warm_rps, (unsigned long long)g_warm_skip_fz, (unsigned long long)g_warm_cps, (bp_now() - g_warm_t0) / 1e6, (unsigned long long)g_warm_skip_stale);
+-    MLOG("pipeline prewarm done: shaders %llu / render pipelines %llu (specialized fragment skipped %llu) / compute pipelines %llu, background time %.1f ms; shader keys not in the shader map (another game version) %llu%s",
+-         (unsigned long long)g_warm_shaders, (unsigned long long)g_warm_rps, (unsigned long long)g_warm_skip_fz, (unsigned long long)g_warm_cps, (bp_now() - g_warm_t0) / 1e6, (unsigned long long)g_warm_skip_stale,
 +    if (walked_all && !partial && (g_warm_rps + g_warm_cps + g_warm_mps)) { atomic_store(&g_sweep_warm, 1); arch_sweep(); }   // the lists asked for their pipelines: the files none was taken from go
-+    MLOG("pipeline prewarm %s: shaders %llu / render pipelines %llu (specialized fragment skipped %llu) / compute pipelines %llu, background time %.1f ms; shader keys not in the shader map (another game version) %llu",
-+         walked_all ? "done" : "head done", (unsigned long long)g_warm_shaders, (unsigned long long)g_warm_rps, (unsigned long long)g_warm_skip_fz, (unsigned long long)g_warm_cps, (bp_now() - g_warm_t0) / 1e6, (unsigned long long)g_warm_skip_stale);
++    MLOG("pipeline prewarm %s: shaders %llu / render pipelines %llu (specialized fragment skipped %llu) / compute pipelines %llu, background time %.1f ms; shader keys not in the shader map (another game version) %llu%s",
++         walked_all ? "done" : "head done", (unsigned long long)g_warm_shaders, (unsigned long long)g_warm_rps, (unsigned long long)g_warm_skip_fz, (unsigned long long)g_warm_cps, (bp_now() - g_warm_t0) / 1e6, (unsigned long long)g_warm_skip_stale,
+          compile_only ? [NSString stringWithFormat:@"; archive compile-only: %llu indexed, %llu compiled", (unsigned long long)atomic_load(&g_warm_arch_hits), (unsigned long long)atomic_load(&g_warm_compiled)].UTF8String : "");
      if (g_warm_mps) MLOG("pipeline prewarm: %llu native task / mesh pipelines; so far %llu taken from the pipeline archive, %llu built and captured for it, %llu built without it",
                           (unsigned long long)g_warm_mps, (unsigned long long)g_mtk_arch, (unsigned long long)g_mtk_built, (unsigned long long)g_mtk_dev);
-     char again[96] = "";   // only a compacting start captures bases again
-@@ -18377,7 +18386,7 @@ static void warm_finish(void) {
+@@ -20349,8 +20358,10 @@ static void warm_finish(void) {
                                           (unsigned long long)g_cps_arch, (unsigned long long)g_cps_run, (unsigned long long)g_cps_built, g_cps_look_ns / 1e6, g_cps_build_ns / 1e6);
      // All warm tasks have joined. WarmItems retain published shaders until the submit thread claims them.
      // Drop negative results too: demand loading keeps its existing retry behavior, independent of the warm dictionary.
 -    g_warm_dict = nil; g_warm_loads = nil;
-+    if (!keep_dict) { g_warm_dict = nil; g_warm_loads = nil; }
+-    os_unfair_lock_lock(&g_warm_seen_lock); nvn_hm_clear(&g_warm_seen, NULL); os_unfair_lock_unlock(&g_warm_seen_lock);
++    if (!keep_dict) {
++        g_warm_dict = nil; g_warm_loads = nil;
++        os_unfair_lock_lock(&g_warm_seen_lock); nvn_hm_clear(&g_warm_seen, NULL); os_unfair_lock_unlock(&g_warm_seen_lock);
++    }
      if (!g_pre_tool && !atomic_load(&g_warm_bg)) {
          uint64_t trimmed_bases = pbase_trim_archived();
          if (trimmed_bases) MLOG("pipeline prewarm: released %llu archived base pipelines after specialization (Metal's working set under 6 GB)", (unsigned long long)trimmed_bases);
-@@ -18386,6 +18395,7 @@ static void warm_finish(void) {
-     arch_flush();   // the period of the recaptured bases (compaction finishes once it is written), after the prewarm stops recapturing them; recaptures still queued close it (arch_harvest)
+@@ -20365,6 +20376,7 @@ static void warm_finish(void) {
+     } else arch_flush();   // the period of the recaptured bases (compaction finishes once it is written), after the prewarm stops recapturing them; recaptures still queued close it (arch_harvest)
      @autoreleasepool { pso_prebuild_bg(); }   // then, once, the bases every shader pair's hybrid draws need
  }
 +static void warm_finish(void) { warm_finish_ex(1, 0); }
  // The process is ending (dm_gfx_quit_begin, atexit): the prewarm and the pairs' prebuild take nothing more, so the archive's write does not share the compiler with them and no
  // capture joins a period after the exit handed it over; what they had not built is built at the next start. The compiles under way finish (the period's write waits for them)
  void mtl_warm_stop(void) {
-@@ -18409,6 +18419,11 @@ int mtl_warm_wait(int timeout_ms) {
+@@ -20388,6 +20400,11 @@ int mtl_warm_wait(int timeout_ms) {
  // Each start runs it: when everything is in the Metal shader cache and the pipeline archive it takes well under a second, and only past 0.5 s (with 0.3 s or more still to go) does the front end show its screen
  // ("Preparing shaders", a bar and a count: front_progress). A stamp that says the step ran would skip it exactly when the system dropped the Metal cache (an OS update, storage
  // pressure on iOS), which is when it is needed. DM_PSO_PREPARE=0: the prewarm runs in the background as before (as it does without a window); DM_PSO_PREPARE_THREADS=<n> sets the workers
@@ -149,7 +91,7 @@ index 87ec4f0..eafa3bc 100644
  void front_progress(const char *title, long done, long total);
  __attribute__((weak)) void front_progress(const char *title, long done, long total) { (void)title; (void)done; (void)total; }   // the front ends' (front.h); none in the unit tests
  static int prepare_on(void) {
-@@ -18423,14 +18438,26 @@ static int prepare_workers(void) {
+@@ -20402,8 +20419,20 @@ static int prepare_workers(void) {
      if (n <= 0) { size_t sz = sizeof n; if (sysctlbyname("hw.activecpu", &n, &sz, NULL, 0) || n < 2) n = 2; }
      return n;
  }
@@ -171,15 +113,19 @@ index 87ec4f0..eafa3bc 100644
 +    int workers = prepare_workers(); long n = head;
      uint64_t t0 = bp_now(), built0 = g_pb_built, arch0 = g_pb_archived, reused0 = g_pb_reused, spec0 = g_pb_spec;
      arch_batch_begin();
-     __block _Atomic long next = 0;
-     dispatch_group_t g = dispatch_group_create();
-     for (int w = 0; w < workers; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
--        for (;;) { if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break; long i = atomic_fetch_add(&next, 1); if (i >= n) break; warm_task(tasks[(NSUInteger)i]); }
-+        for (;;) { if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break; long i = warm_claim_index(&next, n); if (i < 0) break; warm_task(tasks[(NSUInteger)i]); }
-     });
-     int shown = 0;
-     while (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 50 * (int64_t)NSEC_PER_MSEC))) {
-@@ -19120,6 +19147,42 @@ int mtl_pso_prebuild_tool(void) {
+     warm_later_reset();
+@@ -20415,8 +20444,8 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
+             if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break;
+             WarmLater *wl = warm_later_take(0);
+             if (wl) { warm_run_later(wl); continue; }
+-            long i = atomic_fetch_add(&next, 1);
+-            if (i >= n) break;
++            long i = warm_claim_index(&next, n);
++            if (i < 0) break;
+             warm_task(tasks[(NSUInteger)i]);
+         }
+         for (WarmLater *wl; !atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop) && !warm_budget_exceeded() && (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
+@@ -21135,6 +21164,42 @@ int mtl_pso_prebuild_tool(void) {
      if (!g_comp4 || !g_arch_cap) { MLOG("[RED] pipeline prebuild: no Metal 4 compiler or pipeline serializer: nothing for the app"); return 2; }
      return pre_bundle_out(g_pre_out, lines);
  }
@@ -222,7 +168,7 @@ index 87ec4f0..eafa3bc 100644
  static void warm_start(void) {
      if (g_warm_started++) return;
      const char *manifest_env = getenv("DM_PSO_MANIFEST");
-@@ -19146,11 +19209,22 @@ static void warm_start(void) {
+@@ -21167,11 +21232,22 @@ static void warm_start(void) {
          if (skipped_community) atomic_store(&g_warm_capped, 1);
          if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
              MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
@@ -293,10 +239,10 @@ index 0000000..a5158fd
 +}
 +#endif
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 703097f..c917374 100644
+index 44100bd..72e3d2e 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -819,6 +819,16 @@ t_pso_warm: $(OBJ_DIR)/t/t_pso_warm.m.o $(MTL_T_OBJ)
+@@ -830,6 +830,16 @@ t_pso_warm: $(OBJ_DIR)/t/t_pso_warm.m.o $(MTL_T_OBJ)
  check_t_pso_warm: t_pso_warm
  	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_warm
  	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_warm
@@ -868,3 +814,6 @@ index 0000000..66067df
 +    printf("t_warm_head: %d checks, %d failed\n", checks, failed);
 +    return failed != 0;
 +}
+-- 
+2.54.0 (Apple Git-157)
+

@@ -217,7 +217,11 @@ impl Module {
 
     /// A type (no aggregate) or constant by its opcode and operands after the result id, declared once
     fn intern(&mut self, o: u16, ops: &[u32]) -> u32 {
-        if let Some(x) = self.globals.iter().find(|x| opc(x) == o && x[2..] == *ops) {
+        if let Some(x) = self
+            .globals
+            .iter()
+            .find(|x| x.len() >= 2 && opc(x) == o && x[2..] == *ops)
+        {
             return x[1];
         }
         let id = self.id();
@@ -464,19 +468,19 @@ struct Num {
 fn num_type(m: &Module, t: u32) -> Option<Num> {
     let x = m.global(t)?;
     match opc(x) {
-        op::OpTypeFloat if x[2] == 32 => Some(Num {
+        op::OpTypeFloat if x.len() >= 3 && x[2] == 32 => Some(Num {
             ty: t,
             n: 1,
             float: true,
             signed: false,
         }),
-        op::OpTypeInt if x[2] == 32 => Some(Num {
+        op::OpTypeInt if x.len() >= 4 && x[2] == 32 => Some(Num {
             ty: t,
             n: 1,
             float: false,
             signed: x[3] == 1,
         }),
-        op::OpTypeVector => {
+        op::OpTypeVector if x.len() >= 4 => {
             let c = num_type(m, x[2])?;
             (c.n == 1 && (2..=4).contains(&x[3])).then_some(Num {
                 ty: t,
@@ -490,19 +494,19 @@ fn num_type(m: &Module, t: u32) -> Option<Num> {
 
 fn const_value(m: &Module, id: u32) -> Option<u32> {
     let x = m.global(id)?;
-    (opc(x) == op::OpConstant && x.len() == 4).then_some(x[3])
+    (opc(x) == op::OpConstant && x.len() == 4).then(|| x[3])
 }
 
 /// pointee of a pointer type, with its storage class
 fn pointee(m: &Module, pt: u32) -> Option<(u32, u32)> {
     let x = m.global(pt)?;
-    (opc(x) == op::OpTypePointer).then_some((x[3], x[2]))
+    (opc(x) == op::OpTypePointer && x.len() >= 4).then(|| (x[3], x[2]))
 }
 
 /// (element type, length) of an OpTypeArray with a constant length
 fn array_of(m: &Module, t: u32) -> Option<(u32, u32)> {
     let x = m.global(t)?;
-    if opc(x) != op::OpTypeArray {
+    if opc(x) != op::OpTypeArray || x.len() < 4 {
         return None;
     }
     Some((x[2], const_value(m, x[3])?))
@@ -511,7 +515,7 @@ fn array_of(m: &Module, t: u32) -> Option<(u32, u32)> {
 /// The Position member of a gl_PerVertex block struct (its members are BuiltIns), or None when `t` is not one
 fn per_vertex_position(m: &Module, d: &Decos, t: u32) -> Option<Option<u32>> {
     let x = m.global(t)?;
-    if opc(x) != op::OpTypeStruct {
+    if opc(x) != op::OpTypeStruct || x.len() < 2 {
         return None;
     }
     let members = (x.len() - 2) as u32;
@@ -569,7 +573,7 @@ impl Low {
 
     fn new(bytes: &[u8], stage: &'static str, model: u32) -> R<Low> {
         let m = Module::parse(bytes).map_err(|e| format!("{stage}:{e}"))?;
-        if m.entries.len() != 1 || m.entries[0][1] != model {
+        if m.entries.len() != 1 || m.entries[0].len() < 3 || m.entries[0][1] != model {
             return Err(format!("{stage}:entry_point"));
         }
         let d = decos(&m);
@@ -2645,5 +2649,38 @@ mod tests {
                 &[pos[0], pos[1], pos[3]],
             );
         }
+    }
+
+    #[test]
+    fn truncated_type_opcodes_return_none_without_panicking() {
+        let mut m = Module::parse(&make_minimal_spv()).unwrap_or_else(|_| Module {
+            header: [0x07230203, 0x00010000, 0, 10, 0],
+            caps: vec![],
+            exts: vec![],
+            imports: vec![],
+            memmodel: vec![],
+            entries: vec![],
+            modes: vec![],
+            debug: vec![],
+            annos: vec![],
+            globals: vec![],
+            funcs: vec![],
+        });
+        // Truncated OpTypeInt (needs 4 words), OpTypeFloat (needs 3), OpTypeVector (needs 4), OpTypePointer (needs 4), OpTypeArray (needs 4).
+        m.globals.push(vec![op::OpTypeInt as u32 | (2 << 16), 1]);
+        m.globals.push(vec![op::OpTypeFloat as u32 | (2 << 16), 2]);
+        m.globals.push(vec![op::OpTypeVector as u32 | (2 << 16), 3]);
+        m.globals
+            .push(vec![op::OpTypePointer as u32 | (2 << 16), 4]);
+        m.globals.push(vec![op::OpTypeArray as u32 | (2 << 16), 5]);
+        assert!(num_type(&m, 1).is_none());
+        assert!(num_type(&m, 2).is_none());
+        assert!(num_type(&m, 3).is_none());
+        assert!(pointee(&m, 4).is_none());
+        assert!(array_of(&m, 5).is_none());
+    }
+
+    fn make_minimal_spv() -> Vec<u8> {
+        Vec::new()
     }
 }

@@ -989,30 +989,42 @@ fn write_image_of(
                 .get_or_insert(e);
             halt.store(true, Ordering::Relaxed);
         };
+        // Partition the file region `[0 .. HEAD_SIZE + len)` into `COPY_CHUNK`-aligned file
+        // slices (`0`, `1 MiB`, `2 MiB`, ...) so no two threads ever `pwrite` the same 4 KiB /
+        // 16 KiB APFS page of the sparse file (C-8.4.1: unaligned `HEAD_SIZE + k * COPY_CHUNK`
+        // writes overlapped on `[k * 1 MiB .. k * 1 MiB + 4 KiB)` and raced on APFS zero-fill).
+        let data_end = HEAD_SIZE as u64 + len;
         std::thread::scope(|s| {
             for _ in 0..copiers {
                 s.spawn(|| {
                     let mut buf = vec![0u8; COPY_CHUNK];
                     while !halt.load(Ordering::Relaxed) {
-                        let off = next.fetch_add(COPY_CHUNK as u64, Ordering::Relaxed);
-                        if off >= len {
+                        let file_off = next.fetch_add(COPY_CHUNK as u64, Ordering::Relaxed);
+                        if file_off >= data_end {
                             break;
                         }
-                        let n = (len - off).min(COPY_CHUNK as u64) as usize;
-                        let r = fill(off, &mut buf[..n])
+                        let chunk_end = (file_off + COPY_CHUNK as u64).min(data_end);
+                        let write_len = (chunk_end - file_off) as usize;
+                        let (romfs_off, romfs_n, dst_start) = if file_off == 0 {
+                            buf[..HEAD_SIZE].copy_from_slice(&head);
+                            (0u64, write_len - HEAD_SIZE, HEAD_SIZE)
+                        } else {
+                            (file_off - HEAD_SIZE as u64, write_len, 0)
+                        };
+                        let r = fill(romfs_off, &mut buf[dst_start..dst_start + romfs_n])
                             .map_err(|e| {
                                 Error::Msg(format!(
-                                    "{}: RomFS at {off:#x}: {e}",
+                                    "{}: RomFS at {romfs_off:#x}: {e}",
                                     container.display()
                                 ))
                             })
                             .and_then(|()| {
-                                file.write_all_at(&buf[..n], HEAD_SIZE as u64 + off)
+                                file.write_all_at(&buf[..write_len], file_off)
                                     .map_err(Error::from)
                             });
                         match r {
                             Ok(()) => {
-                                copied.fetch_add(n as u64, Ordering::Relaxed);
+                                copied.fetch_add(romfs_n as u64, Ordering::Relaxed);
                             }
                             Err(e) => fail(e),
                         }

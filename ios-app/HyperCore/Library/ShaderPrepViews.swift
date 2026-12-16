@@ -10,6 +10,8 @@ struct ShaderPrepSection: View {
     @State private var showQueue = false
     /// the player's choice for the next run; nil: the default (« Début du jeu » when the game has a list for it)
     @State private var scopeChoice: ShaderPrep.Scope?
+    @State private var gpuArchive = GpuArchiveStatus()
+    @State private var confirmGpuArchive = false
 
     private var scope: ShaderPrep.Scope { scopeChoice ?? prep.defaultScope(plan) }
     private var running: Bool { prep.isCurrent(game.id) }
@@ -73,6 +75,8 @@ struct ShaderPrepSection: View {
             Text(statusLine).font(Theme.body(13)).foregroundStyle(Theme.text).fixedSize(horizontal: false, vertical: true)
             if running { progress } else { buttons }
             if !running, let n = prep.notice { Text(n).font(Theme.body(12)).foregroundStyle(Theme.warn) }
+            Divider().background(Theme.line)
+            gpuArchiveBlock
         }
         .padding(16)
         .background(
@@ -80,9 +84,96 @@ struct ShaderPrepSection: View {
                 .fill(Theme.surface)
                 .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
         )
-        .onAppear { prep.refreshPlan(game.id, force: true) }
-        .onChange(of: chain.runEndCount) { _, _ in prep.refreshPlan(game.id, force: true) }
+        .onAppear {
+            prep.refreshPlan(game.id, force: true)
+            refreshGpuArchive()
+        }
+        .onChange(of: chain.runEndCount) { _, _ in
+            prep.refreshPlan(game.id, force: true)
+            refreshGpuArchive()
+        }
         .sheet(isPresented: $showQueue) { ShaderPrepQueueSheet() }
+        .alert("Pré-compiler l'archive GPU ?", isPresented: $confirmGpuArchive) {
+            Button("Pré-compiler au prochain lancement") {
+                GpuArchivePrepLogic.armPrecompile(gameDir: Engine.gameDir(game.id), clearExisting: gpuArchive.staleOS)
+                refreshGpuArchive()
+            }
+            Button("Annuler", role: .cancel) {}
+        } message: {
+            Text("Archive temporaire : valable uniquement pour cet iPhone et cette version d'iOS (recréée automatiquement après une mise à jour iOS). Supprime les saccades de compilation sans augmenter les FPS.")
+        }
+    }
+
+    private func refreshGpuArchive() {
+        let tid = game.id
+        let docs = Engine.documents
+        var dirs = [
+            docs.appendingPathComponent("profile-derived/\(tid)"),
+            docs.appendingPathComponent("profiles-cache/\(tid)"),
+        ]
+        if let bundle = Bundle.main.resourceURL {
+            dirs.append(bundle.appendingPathComponent("dm/games/\(tid)"))
+        }
+        gpuArchive = GpuArchivePrepLogic.inspect(gameDir: Engine.gameDir(tid), manifestDirs: dirs)
+    }
+
+    private var gpuArchiveStatusLine: String {
+        if gpuArchive.armed {
+            return String(localized: "Pré-compilation de l'archive GPU programmée pour le prochain lancement.")
+        }
+        if gpuArchive.staleOS {
+            return String(localized: "Archive GPU obsolète (mise à jour iOS détectée) · à pré-compiler.")
+        }
+        if gpuArchive.archivedPipelines > 0 {
+            let mb = String(format: "%.1f", Double(gpuArchive.archiveBytes) / 1_048_576.0)
+            return String(localized: "Archive GPU : \(grouped(gpuArchive.archivedPipelines)) pipelines (\(mb) Mo)")
+        }
+        if gpuArchive.userPipelines > 0 {
+            return String(localized: "Archive GPU vide · \(grouped(gpuArchive.userPipelines)) pipelines connus prêts à pré-compiler.")
+        }
+        if gpuArchive.hasSeedManifest {
+            return String(localized: "Archive GPU vide · liste du jeu prête à pré-compiler.")
+        }
+        return String(localized: "Aucune liste de pipelines encore connue : lance le jeu une fois pour enregistrer ses pipelines.")
+    }
+
+    private var gpuArchiveBlock: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                SectionLabel(title: "Archive GPU (temporaire)")
+                InfoHintButton(
+                    title: "Archive GPU temporaire",
+                    message: "Stocke les pipelines déjà compilés pour la puce de cet iPhone et cette version d'iOS. Utile après une mise à jour iOS ou après synchronisation NAS : supprime les saccades au lancement sans augmenter les FPS."
+                )
+                Spacer()
+            }
+            Text(gpuArchiveStatusLine)
+                .font(Theme.body(12))
+                .foregroundStyle(gpuArchive.staleOS ? Theme.warn : Theme.text)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Temporaire : valable uniquement pour cet iPhone et cette version d'iOS (recréée après une mise à jour iOS). Supprime les saccades sans augmenter les FPS.")
+                .font(Theme.body(11))
+                .foregroundStyle(Theme.dim)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                if gpuArchive.armed {
+                    CapsuleButton(title: "Annuler la pré-compilation", kind: .secondary, height: 40, font: 14) {
+                        GpuArchivePrepLogic.cancelPrecompile(gameDir: Engine.gameDir(game.id))
+                        refreshGpuArchive()
+                    }
+                } else {
+                    CapsuleButton(title: "Pré-compiler l'archive GPU", symbol: "cpu", kind: .secondary, height: 40, font: 14, enabled: gpuArchive.canPrecompile) {
+                        confirmGpuArchive = true
+                    }
+                }
+                if gpuArchive.archiveFiles > 0 {
+                    CapsuleButton(title: "Vider", kind: .secondary, height: 40, font: 14, expand: false) {
+                        GpuArchivePrepLogic.clearArchives(gameDir: Engine.gameDir(game.id))
+                        refreshGpuArchive()
+                    }
+                }
+            }
+        }
     }
 
     private var statusLine: String {

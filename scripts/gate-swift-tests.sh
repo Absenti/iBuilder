@@ -12,6 +12,7 @@
 #   - ios-app/HyperCore/System/SaveArchiveNaming.swift
 #   - ios-app/HyperCore/System/SaveVault.swift (save snapshots: content-addressed store, retention, GC, migration, safe swap)
 #   - ios-app/HyperCore/System/FlagDoctorLogic.swift (« Médecin automatique »: ddmin, crash signatures, known fixes)
+#   - ios-app/HyperCore/Settings/SettingsSearchLogic.swift (search field of the settings)
 #   - ios-app/HyperCore/System/SaveSyncLogic.swift (NAS save newer than the device's: sidecar manifest, verdict, names, throttle)
 #   - ios-app/HyperCore/Engine/GameLifecycleLogic.swift (what a running game is told when the app leaves or comes back)
 #   - ios-app/HyperCore/System/ShaderPackSyncLogic.swift (shader packs over the NAS: remote layout, sidecar, pull / push decisions)
@@ -30,7 +31,13 @@
 # Exit status: 0 all checks pass, 1 compile/test failure, 2 bad argument or missing tool.
 set -uo pipefail
 
-ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+SCRIPT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ "${1:-}" != "" ] && [[ "${1:-}" != -* ]]; then
+  ROOT="$1"
+  shift
+else
+  ROOT="$SCRIPT_ROOT"
+fi
 [ -d "$ROOT" ] || { echo "gate-swift-tests.sh: not a directory: $ROOT" >&2; exit 2; }
 command -v swiftc >/dev/null 2>&1 || { echo "gate-swift-tests.sh: swiftc is missing" >&2; exit 2; }
 command -v openssl >/dev/null 2>&1 || { echo "gate-swift-tests.sh: openssl is missing" >&2; exit 2; }
@@ -52,6 +59,21 @@ openssl pkcs12 -export \
   -out "$TMPDIR_SWIFT/test.p12" \
   -passout "pass:p&w=1#ok" >/dev/null 2>&1 || {
     echo "FAIL swift-tests: openssl pkcs12 failed" >&2
+    exit 1
+  }
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout "$TMPDIR_SWIFT/ou-key.pem" \
+  -out "$TMPDIR_SWIFT/ou-cert.pem" \
+  -days 30 -subj "/CN=Apple Development: Test/OU=OU98765432" >/dev/null 2>&1 || {
+    echo "FAIL swift-tests: openssl req (OU) failed" >&2
+    exit 1
+  }
+openssl pkcs12 -export \
+  -inkey "$TMPDIR_SWIFT/ou-key.pem" \
+  -in "$TMPDIR_SWIFT/ou-cert.pem" \
+  -out "$TMPDIR_SWIFT/test-ou.p12" \
+  -passout "pass:testpass" >/dev/null 2>&1 || {
+    echo "FAIL swift-tests: openssl pkcs12 (OU) failed" >&2
     exit 1
   }
 
@@ -82,6 +104,7 @@ swiftc -O -parse-as-library \
   "$ROOT/ios-app/HyperCore/System/SaveArchiveNaming.swift" \
   "$ROOT/ios-app/HyperCore/System/SaveVault.swift" \
   "$ROOT/ios-app/HyperCore/System/FlagDoctorLogic.swift" \
+  "$ROOT/ios-app/HyperCore/Settings/SettingsSearchLogic.swift" \
   "$ROOT/ios-app/HyperCore/System/TempSweepLogic.swift" \
   "$ROOT/ios-app/HyperCore/System/StorageLeftoverLogic.swift" \
   "$ROOT/ios-app/HyperCore/Library/DLCImportStaging.swift" \
@@ -115,4 +138,6 @@ swiftc -O -parse-as-library \
     exit 1
   }
 
-TEST_P12_PATH="$TMPDIR_SWIFT/test.p12" "$BIN"
+TEST_P12_PATH="$TMPDIR_SWIFT/test.p12" \
+TEST_P12_OU_PATH="$TMPDIR_SWIFT/test-ou.p12" \
+"$BIN" "$@"

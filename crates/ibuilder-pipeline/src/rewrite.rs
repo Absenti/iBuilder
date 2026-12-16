@@ -104,6 +104,26 @@ pub fn widescreen_aspect(ctx: &Ctx) -> Option<String> {
     found.and_then(|v| parse_widescreen_aspect(&v).map(|a| format!("{a:.6}")))
 }
 
+/// Whether `exe_dir/main.npdm` declares a 32-bit ARM program (`Is64BitInstruction == 0`).
+pub(crate) fn exefs_is_arm32(exe_dir: &Path) -> bool {
+    fs::read(exe_dir.join("main.npdm"))
+        .ok()
+        .as_deref()
+        .and_then(crate::preflight::npdm_flags)
+        .is_some_and(|(is64, _)| !is64)
+}
+
+/// Expected output files for one rewritten module in `dir`.
+fn rewrite_outputs_present(dir: &Path, module: &str, arm32: bool) -> bool {
+    if arm32 {
+        ["bin", "tr.bin", "tr.idx", "fixups.tsv"]
+            .iter()
+            .all(|ext| is_file(&dir.join(format!("{module}.{ext}"))))
+    } else {
+        is_file(&dir.join(format!("{module}.patched.bin")))
+    }
+}
+
 /// [`rewrite_key`] with the Turbo switch given instead of read from the environment.
 pub fn rewrite_key_with(
     ctx: &Ctx,
@@ -126,6 +146,11 @@ pub fn rewrite_key_with(
     }
     if turbo {
         h.update(b"turbo=1\0");
+    }
+    if let Some(exe_dir) = ctx.cfg.get_nonempty("exe_dir")
+        && exefs_is_arm32(Path::new(exe_dir))
+    {
+        h.update(b"arm32=1\0");
     }
     if src.file_name().and_then(|s| s.to_str()) == Some("main")
         && let Some(aspect) = widescreen_aspect(ctx)
@@ -205,6 +230,7 @@ pub fn do_rewrite(ctx: &mut Ctx) -> Result<PathBuf> {
         }
     }
     release_memory("before-rewrite", &*ctx.log, &*ctx.mem); // the profile stage's buffers go back first: stage 2 starts from what the process really holds
+    let is_arm32 = exefs_is_arm32(&exe_dir);
     // exefs patches (IPS, pchtxt) of the enabled mods, by build id
     let modplan = mods_plan(ctx, &exe_dir, &modules, false)?;
     let entry_of = |m: &str| modplan.iter().find(|(n, _)| n == m).map(|(_, e)| e);
@@ -247,9 +273,7 @@ pub fn do_rewrite(ctx: &mut Ctx) -> Result<PathBuf> {
             && is_file(&cache.join("key"))
         {
             let cached = read_text(&cache.join("key")).unwrap_or_default();
-            if cached.trim() == key
-                && is_file(&cache.join("files").join(format!("{m}.patched.bin")))
-            {
+            if cached.trim() == key && rewrite_outputs_present(&cache.join("files"), m, is_arm32) {
                 link_tree(&cache.join("files"), &sub)
                     .map_err(|e| PipelineError::io(format!("link the cached rewrite of {m}"), e))?;
                 ctx.log(&format!(
@@ -294,6 +318,7 @@ pub fn do_rewrite(ctx: &mut Ctx) -> Result<PathBuf> {
                 module: m,
                 jobs,
                 target_aspect: target_aspect.as_deref(),
+                arm32: is_arm32,
             },
             &ctx.view(),
         ) {
@@ -307,18 +332,23 @@ pub fn do_rewrite(ctx: &mut Ctx) -> Result<PathBuf> {
             });
         }
         ctx.rewrite_ran.push(m.clone());
-        let got = out_dir.join(m).join(format!("{m}.patched.bin"));
+        let ok_out = rewrite_outputs_present(&sub, m, is_arm32);
+        let primary = if is_arm32 {
+            sub.join(format!("{m}.tr.bin"))
+        } else {
+            sub.join(format!("{m}.patched.bin"))
+        };
         ctx.log(&format!(
             "  {m}: rc=0 {} ({:.1}s)",
-            if is_file(&got) {
-                format!("wrote {}", got.display())
+            if ok_out {
+                format!("wrote {}", primary.display())
             } else {
                 "NO OUTPUT".to_string()
             },
             t0.elapsed().as_secs_f64()
         ));
         if let (Some(key), Some(cache)) = (&key, &cache)
-            && is_file(&got)
+            && ok_out
         {
             let go = || -> std::io::Result<()> {
                 rmtree(cache);
@@ -342,18 +372,15 @@ pub fn rewrite_is_cached(ctx: &Ctx) -> bool {
     if !ctx.cfg.not_zero("rewrite_cache", "1") || rewriter_version(ctx).is_none() {
         return false;
     }
+    let exe_dir = Path::new(ctx.cfg.get_or("exe_dir", ""));
+    let is_arm32 = exefs_is_arm32(exe_dir);
     let modules = ctx.cfg.modules();
     // the patches' digests are part of the key; a plan that fails (an exception the Python lets through) is "not cached": stage 2 would fail on it first
-    let Ok(modplan) = mods_plan(
-        ctx,
-        Path::new(ctx.cfg.get_or("exe_dir", "")),
-        &modules,
-        true,
-    ) else {
+    let Ok(modplan) = mods_plan(ctx, exe_dir, &modules, true) else {
         return false;
     };
     for m in modules {
-        let src = Path::new(ctx.cfg.get_or("exe_dir", "")).join(&m);
+        let src = exe_dir.join(&m);
         if !is_file(&src) {
             continue;
         }
@@ -372,7 +399,7 @@ pub fn rewrite_is_cached(ctx: &Ctx) -> bool {
             },
             _ => return false,
         }
-        if !is_file(&cache.join("files").join(format!("{m}.patched.bin"))) {
+        if !rewrite_outputs_present(&cache.join("files"), &m, is_arm32) {
             return false;
         }
     }

@@ -9,6 +9,7 @@ struct CompatibleGame: Identifiable, Hashable {
     let title: String?
     let bundled: Bool
     let online: Bool
+    let profile: ProfileState
     let note: String?
     let version: String?
     let fpsTarget: String?
@@ -16,6 +17,9 @@ struct CompatibleGame: Identifiable, Hashable {
     let seenRows: Int?
     let statusInReadme: Bool
     let refreshedCommit: String?
+
+    /// `ProfileState` of crates/ibuilder-profile/src/refresh.rs: about half of upstream's folders hold a start list and no profile.
+    enum ProfileState: String { case bundled, online, none, unknown }
 
     /// A start has the game's seed list to compile its pipelines from (`pso_manifest.tsv` with rows): « démarrage rapide ».
     var quickStart: Bool { (seedRows ?? 0) > 0 }
@@ -56,6 +60,7 @@ final class CompatibleGamesModel: ObservableObject {
             func int(_ k: String) -> Int? { (g[k] as? NSNumber)?.intValue }
             s.games.append(CompatibleGame(
                 id: id, title: g["title"] as? String, bundled: g["bundled"] as? Bool ?? false, online: g["online"] as? Bool ?? false,
+                profile: CompatibleGame.ProfileState(rawValue: g["profile"] as? String ?? "") ?? .unknown,
                 note: g["note"] as? String, version: g["version"] as? String, fpsTarget: g["fps_target"] as? String,
                 seedRows: int("seed_rows"), seenRows: int("seen_rows"), statusInReadme: g["status_in_readme"] as? Bool ?? false,
                 refreshedCommit: g["refreshed_commit"] as? String))
@@ -77,7 +82,7 @@ struct CompatibleGamesView: View {
     @State private var filter = Filter.all
 
     enum Filter: String, CaseIterable, Identifiable {
-        case all, bundled, mine, quickStart, fps60, switch2, onlineOnly
+        case all, bundled, mine, quickStart, fps60, switch2, onlineOnly, noProfile
         var id: String { rawValue }
         var title: LocalizedStringKey {
             switch self {
@@ -88,6 +93,7 @@ struct CompatibleGamesView: View {
             case .fps60: "60 i/s"
             case .switch2: "Switch 2"
             case .onlineOnly: "En ligne (NXNative)"
+            case .noProfile: "Sans profil"
             }
         }
     }
@@ -110,7 +116,8 @@ struct CompatibleGamesView: View {
             case .quickStart: if !g.quickStart { return false }
             case .fps60: if !(g.fpsTarget?.contains("60") ?? false) { return false }
             case .switch2: if !g.id.uppercased().hasPrefix("04") { return false }
-            case .onlineOnly: if g.bundled { return false }
+            case .onlineOnly: if g.profile != .online && g.profile != .unknown { return false }
+            case .noProfile: if g.profile != .none { return false }
             }
             guard !q.isEmpty else { return true }
             return g.id.lowercased().contains(q) || (g.title ?? "").lowercased().contains(q) || (g.note ?? "").lowercased().contains(q)
@@ -157,11 +164,12 @@ struct CompatibleGamesView: View {
         let bundled = model.snapshot.games.filter(\.bundled).count
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text("\(bundled) intégrés iBuilderNX · \(total) au total")
+                Text("\(bundled) profils intégrés · \(total) jeux répertoriés")
                     .font(.hyper(13, .semibold)).foregroundStyle(Theme.text)
+                    .opacity(model.loading ? 0 : 1)   // not "0 games" while the list is read
                 InfoHintButton(
                     title: "Compatibilité iBuilderNX vs NXNative",
-                    message: "Intégré iBuilderNX : le profil et les tables de ce jeu sont déjà embarqués dans cette version du moteur.\n\nEn ligne (NXNative) : le profil existe dans le dépôt amont nxnative, mais n'est pas encore intégré localement dans ce moteur iBuilderNX (peut nécessiter une mise à jour)."
+                    message: "Profil intégré : les réglages propres à ce jeu sont déjà dans l'app.\n\nProfil en ligne : ils existent dans le dépôt nxnative ; avec « Profils en ligne » activé, l'app les récupère au build.\n\nSans profil : le dépôt n'a qu'une liste de démarrage, pas de réglages. L'app devine un profil au build, sans garantie que le jeu marche. Pour un jeu 32 bits, c'est expérimental."
                 )
             }
             if online {
@@ -241,7 +249,7 @@ struct CompatibleGamesView: View {
                             .foregroundStyle(Theme.text)
                             .lineLimit(2)
                     } else {
-                        Text("Titre pas encore lu")
+                        Text(g.profile == .none ? "Titre inconnu" : "Titre pas encore lu")
                             .font(Theme.display(15, .bold))
                             .foregroundStyle(Theme.dim)
                     }
@@ -273,6 +281,8 @@ struct CompatibleGamesView: View {
                             tint: g.quickStart ? Theme.ok : Theme.accent,
                             symbol: "checkmark.seal.fill"
                         )
+                    } else if g.profile == .none {
+                        StatusPill(text: "Sans profil", tint: Theme.dim, symbol: "questionmark.circle")
                     } else {
                         StatusPill(
                             text: "En ligne · NXNative",
@@ -290,7 +300,7 @@ struct CompatibleGamesView: View {
             }
 
             if !g.bundled {
-                Text("Profil NXNative en ligne uniquement — pas encore intégré à ce moteur iBuilderNX.")
+                profileNote(g.profile)
                     .font(Theme.body(11, .medium))
                     .foregroundStyle(Theme.warn)
                     .fixedSize(horizontal: false, vertical: true)
@@ -319,6 +329,14 @@ struct CompatibleGamesView: View {
                         .strokeBorder(g.bundled ? Theme.line : Theme.warn.opacity(0.28), lineWidth: 1)
                 )
         )
+    }
+
+    private func profileNote(_ p: CompatibleGame.ProfileState) -> Text {
+        switch p {
+        case .none: Text("Pas de réglages connus pour ce jeu : l'app devine un profil au build, sans garantie.")
+        case .unknown: Text("Pas encore vérifié : touche « Actualiser la liste ».")
+        default: Text("Le profil de ce jeu est en ligne : avec « Profils en ligne » activé, l'app le récupère au build.")
+        }
     }
 
     /// « version 1.4.1 · 30 i/s · 2512 lignes de départ · 40 shaders vus · tables du commit 2caac44f »: only what the tables say.

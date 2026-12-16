@@ -43,7 +43,7 @@ index aca1b6b..389b16b 100644
  }
  
  bool ZSignAsset::Init(
-@@ -959,6 +960,133 @@ bool ZSignAsset::Init(
+@@ -959,6 +960,148 @@ bool ZSignAsset::Init(
  	return true;
  }
  
@@ -52,6 +52,8 @@ index aca1b6b..389b16b 100644
 +// The logic below is Init's own, with only the three file reads (p12, provision, entitlements) replaced by the
 +// buffers the caller hands in, and a fresh memory BIO per attempt instead of BIO_reset (a read-only memory BIO is
 +// not reliably rewound by BIO_reset).
++// strProvData may be empty when signing a framework under an installer (such as LiveContainer) whose guest bundle
++// carries no embedded.mobileprovision: TeamId is then read from the leaf certificate's Subject OU.
 +bool ZSignAsset::InitFromMemory(const string& strP12Data, const string& strPassword,
 +								const string& strProvData, const string& strEntitleData,
 +								bool bSHA256Only)
@@ -62,26 +64,18 @@ index aca1b6b..389b16b 100644
 +	m_strProvData = strProvData;
 +	m_strEntitleData = strEntitleData;
 +
-+	if (m_strProvData.empty()) {
-+		ZLog::Error(">>> Can't find provision data!\n");
-+		return false;
-+	}
-+
 +	jvalue jvProv;
-+	string strProvContent;
-+	if (GetCMSContent(m_strProvData, strProvContent)) {
-+		if (jvProv.read_plist(strProvContent)) {
-+			m_strApplicationId = jvProv["Entitlements"]["application-identifier"].as_cstr();
-+			m_strTeamId = jvProv["TeamIdentifier"][0].as_cstr();
-+			if (m_strEntitleData.empty()) {
-+				jvProv["Entitlements"].style_write_plist(m_strEntitleData);
-+			}
++	if (!m_strProvData.empty()) {
++		string strProvContent;
++		if (!GetCMSContent(m_strProvData, strProvContent) || !jvProv.read_plist(strProvContent)) {
++			ZLog::Error(">>> Can't parse provisioning profile from memory!\n");
++			return false;
 +		}
-+	}
-+
-+	if (m_strTeamId.empty()) {
-+		ZLog::Error(">>> Can't find TeamId!\n");
-+		return false;
++		m_strApplicationId = jvProv["Entitlements"]["application-identifier"].as_cstr();
++		m_strTeamId = jvProv["TeamIdentifier"][0].as_cstr();
++		if (m_strEntitleData.empty()) {
++			jvProv["Entitlements"].style_write_plist(m_strEntitleData);
++		}
 +	}
 +
 +	X509* x509Cert = NULL;
@@ -137,7 +131,7 @@ index aca1b6b..389b16b 100644
 +		}
 +	}
 +
-+	if (NULL == x509Cert) {
++	if (NULL == x509Cert && !m_strProvData.empty()) {
 +		for (size_t i = 0; i < jvProv["DeveloperCertificates"].size(); i++) {
 +			string strCertData = jvProv["DeveloperCertificates"][i].as_data();
 +			BIO* bioCert = BIO_new_mem_buf(strCertData.c_str(), (int)strCertData.size());
@@ -159,6 +153,27 @@ index aca1b6b..389b16b 100644
 +	if (NULL == x509Cert) {
 +		EVP_PKEY_free(evpPKey);
 +		ZLog::Error(">>> Can't find paired certificate and private key!\n");
++		return false;
++	}
++
++	if (m_strTeamId.empty()) {
++		const X509_NAME* name = X509_get_subject_name(x509Cert);
++		if (NULL != name) {
++			int ouLoc = X509_NAME_get_index_by_NID(name, NID_organizationalUnitName, -1);
++			if (ouLoc >= 0) {
++				const X509_NAME_ENTRY* ouEntry = X509_NAME_get_entry(name, ouLoc);
++				const ASN1_STRING* ouAsn1 = ouEntry ? X509_NAME_ENTRY_get_data(ouEntry) : NULL;
++				if (ouAsn1) {
++					m_strTeamId.assign((const char*)ASN1_STRING_get0_data(ouAsn1), ASN1_STRING_length(ouAsn1));
++				}
++			}
++		}
++	}
++
++	if (m_strTeamId.empty()) {
++		X509_free(x509Cert);
++		EVP_PKEY_free(evpPKey);
++		ZLog::Error(">>> Can't find TeamId!\n");
 +		return false;
 +	}
 +

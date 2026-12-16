@@ -1,0 +1,205 @@
+From 0d47bdade499149c88bfd39c89e93992da870d63 Mon Sep 17 00:00:00 2001
+From: Momo <47861319+Absenti@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 16:49:09 +0100
+Subject: [PATCH] 0644: render quality (auto LOD bias + 8x aniso when
+ downscaled, SDR blue-noise dithering)
+
+---
+ dm/gfx/msl/present.metal    | 17 +++++++++++++----
+ dm/gfx/nvn/nvn_aniso.h      | 14 ++++++++++++++
+ dm/gfx/nvn/nvn_mtl.m        | 27 ++++++++++++++++++++++++++-
+ dm/gfx/nvn/nvn_teardown.inc |  1 +
+ dm/gfx/tests/t_host_stubs.c |  1 +
+ dm/host/loader.c            |  5 +++++
+ 6 files changed, 60 insertions(+), 5 deletions(-)
+
+diff --git a/dm/gfx/msl/present.metal b/dm/gfx/msl/present.metal
+index 43342b9..cd4c3ad 100644
+--- a/dm/gfx/msl/present.metal
++++ b/dm/gfx/msl/present.metal
+@@ -10,7 +10,7 @@ using namespace metal;
+ struct V { float4 p [[position]]; float2 uv; };
+ vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = uv; return o; }
+ // 16 floats (nvn_mtl.m present_uniforms): the crop's rectangle and its clamped edges in texture coordinates; BT.2446's terms for the peak L_HDR in nits (mtld3d hdr_uniforms:
+-// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); pq.x: paper white W in nits, pq.y: RCAS sharpening strength 0..1 (DM_PRESENT_SHARP), pq.z: 1 = FXAA (DM_PRESENT_AA), pq.w: an integer, bits 0-3 the SDR colour profile (DM_PRESENT_COLOR, fs only), bits 4-5 the pixel filter (DM_PRESENT_FILTER)
++// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); pq.x: paper white W in nits, pq.y: RCAS sharpening strength 0..1 (DM_PRESENT_SHARP), pq.z: 1 = FXAA (DM_PRESENT_AA), pq.w: an integer, bits 0-3 the SDR colour profile (DM_PRESENT_COLOR, fs only), bits 4-5 the pixel filter (DM_PRESENT_FILTER), bit 6 the SDR dither (DM_PRESENT_DITHER, fs only)
+ struct Crop { float4 rect; float4 edge; float4 itm; float4 pq; };
+ // Minification: texels per pixel the filter widens to at most (smaller pictures alias a little again). A radius-1 tent
+ // spans at most 2 * 3 = 6 texels an axis (3 bilinear fetches, 9 in 2D; at most 4 in 2D up to 2:1).
+@@ -116,7 +116,7 @@ static float4 src_sample(V in, texture2d<float> t, sampler s, constant Crop& c)
+     float2 uv = in.uv * c.rect.zw + c.rect.xy;
+     float2 size = float2(t.get_width(), t.get_height());
+     float2 step = abs(float2(dfdx(uv.x), dfdy(uv.y))) * size;   // texels per pixel: uv is linear over the triangle, so the derivatives are exact
+-    int fm = int(c.pq.w) >> 4;
++    int fm = (int(c.pq.w) >> 4) & 3;   // bit 6 is DM_PRESENT_DITHER
+     if (fm && step.x < 1.001 && step.y < 1.001) return float4(pixel_filter(t, uv, size, step, c.edge, fm, in.p.xy), 1.0);
+     if (step.x < 1.001 && step.y < 1.001) {
+         if (c.pq.z > 0.5f) {   // FXAA first, then RCAS (if on) sharpens the anti-aliased centre against the raw cross taps: at full strength it gives back part of the edge contrast
+@@ -158,9 +158,18 @@ static float3 present_color(float3 c, int mode) {
+     if (mode == 3) return saturate((c - 16.0f / 255.0f) * (255.0f / 219.0f));
+     return c;
+ }
++// Triangular (TPDF) R2 dithering, +/- 1 / 255, for SDR 8-bit output (DM_PRESENT_DITHER=1, bit 6 of c.pq.w): the 1 LSB TPDF width is what breaks up banding
++static float3 present_dither(float3 rgb, float2 pos) {
++    float n = fract(dot(pos, float2(0.7548776662f, 0.5698402909f)));
++    float tri = n * 2.0f - 1.0f;
++    tri = sign(tri) * (1.0f - sqrt(max(1.0f - abs(tri), 0.0f)));
++    return saturate(rgb + float3(tri * (1.0f / 255.0f)));
++}
+ fragment float4 fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
+-    float4 o = src_sample(in, t, s, c); int cm = int(c.pq.w) & 15;
+-    return cm ? float4(present_color(o.rgb, cm), 1.0f) : o;
++    float4 o = src_sample(in, t, s, c); int flags = int(c.pq.w); int cm = flags & 15;
++    float3 rgb = cm ? present_color(o.rgb, cm) : o.rgb;
++    if ((flags & 64) != 0) rgb = present_dither(rgb, in.p.xy);
++    return float4(rgb, cm ? 1.0f : o.a);
+ }
+ 
+ // BT.2446-A's SDR white is L_SDR = 100 nits (input 1.0)
+diff --git a/dm/gfx/nvn/nvn_aniso.h b/dm/gfx/nvn/nvn_aniso.h
+index b367b4b..c0562b0 100644
+--- a/dm/gfx/nvn/nvn_aniso.h
++++ b/dm/gfx/nvn/nvn_aniso.h
+@@ -72,3 +72,17 @@ static inline float nvn_lod_bias_apply(int minf, int magf, int cmp_mode, int red
+     float b = base_bias + extra_bias;
+     return b < -16.0f ? -16.0f : b > 15.99f ? 15.99f : b;
+ }
++
++// DM_LOD_BIAS_AUTO=1 (default 0): automatic negative mipmap LOD bias coupled to render scale
++// (log2(scale) clamped to [-2.0, 0.0]) plus safe 8x surface anisotropy floor when upscaling.
++static inline int nvn_lod_bias_auto_env(const char *e) {
++    return e && e[0] == '1' && e[1] == '\0';
++}
++
++static inline float nvn_lod_bias_for_scale(float render_scale) {
++    if (!(render_scale > 0.0f) || render_scale >= 0.99f) return 0.0f;
++    float b = log2f(render_scale);
++    if (b < -2.0f) b = -2.0f;
++    if (b > 0.0f) b = 0.0f;
++    return b;
++}
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 7ef6003..6751e5f 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -16112,6 +16112,7 @@ static inline void gfx_feat_note(uint32_t bit) {
+ static int g_aniso_floor = -1;
+ static int g_aniso_cap = -1;
+ static int g_no_trilinear = -1;
+ static float g_lod_bias_extra = -1.0f;
++static float g_lod_bias_auto = 1.0f;   // 1 = not read yet; else the negative bias DM_LOD_BIAS_AUTO=1 adds (0 = off, or no downscale)
+ static float g_exp_render_scale = -1.0f;
+ static nvn_serial_ring g_shadow_init_ring, g_cube_init_ring;
+@@ -16129,11 +16130,31 @@ static inline void gfx_feat_note(uint32_t bit) {
+         g_aniso_floor = nvn_aniso_env(getenv("DM_NVN_ANISO"));
+         if (g_aniso_floor) MLOG("DM_NVN_ANISO: surface samplers filter with anisotropy %d or more", g_aniso_floor);
+     }
++    float lod_bias_auto; __atomic_load(&g_lod_bias_auto, &lod_bias_auto, __ATOMIC_RELAXED);   // generic form: __atomic_*_n take integers only
++    if (lod_bias_auto > 0.0f) {
++        float bias = 0.0f;
++        if (nvn_lod_bias_auto_env(getenv("DM_LOD_BIAS_AUTO"))) {
++            // the scale the stubs were given (loader.c dm_fps_state_apply, before the game draws): a build without a render-scale stub, or a refused DM_RENDER_SCALE, keeps
++            // the game's size and gets no bias (not the raw variable: a generic preset sets it for every game)
++            extern float dm_render_scale_applied;
++            float v = dm_render_scale_applied;
++            bias = nvn_lod_bias_for_scale((v > 0.0f && isfinite(v)) ? v : 1.0f);
++            MLOG("DM_LOD_BIAS_AUTO=1: %s", bias < 0.0f ? [NSString stringWithFormat:@"surface samplers add %.2f mip LOD bias (render scale %.2f) and filter with anisotropy 8 or more", bias, v].UTF8String : "no effect, the game renders at its own size");
++        }
++        __atomic_store(&g_lod_bias_auto, &bias, __ATOMIC_RELAXED);
++        lod_bias_auto = bias;
++    }
++    int eff_aniso_floor = g_aniso_floor;
++    if (lod_bias_auto < 0.0f && eff_aniso_floor < 8) eff_aniso_floor = 8;   // only when rendering below native
+     if (g_aniso_cap < 0) {
+         g_aniso_cap = nvn_aniso_cap_env(getenv("DM_NVN_ANISO_CAP"));
+         if (g_aniso_cap) MLOG("DM_NVN_ANISO_CAP: capping surface sampler anisotropy at %dx", g_aniso_cap);
+     }
+-    float aniso = nvn_aniso_floor(p.minf, p.magf, p.cmp_mode, p.reduction, p.lod_min, p.lod_max, p.aniso, g_aniso_floor);
++    float aniso = nvn_aniso_floor(p.minf, p.magf, p.cmp_mode, p.reduction, p.lod_min, p.lod_max, p.aniso, eff_aniso_floor);
++    if (lod_bias_auto < 0.0f && nvn_is_surface_sampler(p.minf, p.magf, p.cmp_mode, p.reduction, p.lod_min, p.lod_max)) {
++        float b = d.lodBias + lod_bias_auto;   // on top of the game's SetLodBias and DM_NVN_LOD_BIAS, not in place of them
++        d.lodBias = b < -16.0f ? -16.0f : b > 15.99f ? 15.99f : b;
++    }
+     NSUInteger game_aniso = p.aniso < 1 ? 1 : p.aniso > 16 ? 16 : (NSUInteger)p.aniso;
+     aniso = nvn_aniso_cap(p.minf, p.magf, p.cmp_mode, p.reduction, p.lod_min, p.lod_max, aniso, g_aniso_cap);
+     d.maxAnisotropy = aniso < 1 ? 1 : aniso > 16 ? 16 : (NSUInteger)aniso;
+@@ -36652,6 +36670,11 @@ static int present_env_opt(_Atomic int *slot, const char *env, const char *const
+ static int present_color_val(void) { static const char *const k[] = {"off", "vivid", "cinema", "neutral"}; return present_env_opt(&g_present_color, "DM_PRESENT_COLOR", k, 4); }
+ void mtl_present_color_set(int mode) { atomic_store_explicit(&g_present_color, mode >= 0 && mode <= 3 ? mode : 0, memory_order_release); }
+ int mtl_present_color_get(void) { return present_color_val(); }
++// DM_PRESENT_DITHER=0|1 (default 0): subtle triangular R2 dithering on SDR 8-bit output (present.metal present_dither)
++static _Atomic int g_present_dither = -1;
++static int present_dither_val(void) { static const char *const k[] = {"off", "on"}; return present_env_opt(&g_present_dither, "DM_PRESENT_DITHER", k, 2); }
++void mtl_present_dither_set(int on) { atomic_store_explicit(&g_present_dither, on ? 1 : 0, memory_order_release); }
++int mtl_present_dither_get(void) { return present_dither_val(); }
+ // DM_PRESENT_FILTER=off|integer|lcd|crt (or 0..3, default off): the picture at a whole multiple of its texels (present_filter_vp), point sampled, plain or with an LCD grid or
+ // CRT scanlines (present.metal pixel_filter); no MetalFX for it
+ static _Atomic int g_present_filter = -1;
+@@ -36663,6 +36686,7 @@ static int present_env_opt(_Atomic int *slot, const char *env, const char *const
+     if (present_sharp_val() > 1e-4f) return "DM_PRESENT_SHARP sharpens it";
+     if (present_aa_val()) return "DM_PRESENT_AA anti-aliases it";
+     if (present_color_val()) return "DM_PRESENT_COLOR changes its colours";
++    if (present_dither_val()) return "DM_PRESENT_DITHER dithers 8-bit SDR gradients";
+     return NULL;
+ }
+ // The present pass's 16 constants (present.metal Crop): the crop rectangle of tex and its edges clamped to texel centres (r: x, y, w, h), flipped for the lower-left origin; for
+@@ -36687,6 +36711,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
+     u[14] = (float)present_aa_val();
+     u[15] = route == ROUTE_COPY ? (float)present_color_val() : 0.0f;   // the HDR routes and PQ-to-SDR take no colour profile
+     u[15] += 16.0f * present_filter_val();
++    if (route == ROUTE_COPY && present_dither_val()) u[15] += 64.0f;
+ }
+ // The layer the present wants (front_layer_hdr): HDR with DM_HDR=1 or 2 on a screen with EDR headroom, one layer for both HDR routes
+ static int hdr_layer_want(void) { return !hdr_mode() || !hdr_capable() ? HDR_LAYER_SDR : HDR_LAYER_HDR; }
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index b97cbd7..27addbd 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -694,6 +694,8 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     atomic_store_explicit(&g_present_aa, -1, memory_order_release);
+     atomic_store_explicit(&g_present_color, -1, memory_order_release);
+     atomic_store_explicit(&g_present_filter, -1, memory_order_release);
++    atomic_store_explicit(&g_present_dither, -1, memory_order_release);   // 0644: the next game reads its own DM_PRESENT_DITHER
++    { float one = 1.0f; __atomic_store(&g_lod_bias_auto, &one, __ATOMIC_RELAXED); }   // 0644 (G-8.1.7): next game re-reads DM_LOD_BIAS_AUTO
+     g_present_link_env = 0;
+     atomic_store(&g_fstep_fine, 0);
+     g_link_applied = 0; g_link_vrr_was = 0; g_link_gvrr_was = 0; g_link_hz_was = 0; g_link_waited = 0;
+diff --git a/dm/gfx/tests/t_host_stubs.c b/dm/gfx/tests/t_host_stubs.c
+index 30fe388..372a373 100644
+--- a/dm/gfx/tests/t_host_stubs.c
++++ b/dm/gfx/tests/t_host_stubs.c
+@@ -6,6 +6,7 @@ int dm_sdk_ounce(void) { return dm_test_sdk_ounce; }   // t_nvn switches SDK tar
+ #endif
+ __attribute__((weak)) uint64_t g_t0_ns;   // process start time (host main.c), read by hle_nvn's per-frame timing
+ __attribute__((weak)) _Atomic uint64_t dm_present_ns;   // when the last present was made, for DM_HITCH_DUMP (hle_thread.c)
++__attribute__((weak)) float dm_render_scale_applied = 1.0f;   // the render scale the stubs were given (loader.c, 0644), read by nvn_mtl.m's automatic LOD bias
+ __attribute__((weak)) int dm_guest_as_contains(uintptr_t address) { (void)address; return 0; }   // no guest address space (hle_bigstack.c)
+ int g_shape_w, g_shape_h; void front_picture_shape(int w, int h) { g_shape_w = w; g_shape_h = h; }   // the shape the present reports to the front end (t_present_crop reads it)
+ int g_layer_hdr = -1, g_layer_hdr_calls; void front_layer_hdr(int mode) { g_layer_hdr = mode; g_layer_hdr_calls++; }   // the HDR layer the present asks for (t_present_crop reads it)
+diff --git a/dm/host/loader.c b/dm/host/loader.c
+index 26fe177..6d35389 100644
+--- a/dm/host/loader.c
++++ b/dm/host/loader.c
+@@ -680,7 +680,11 @@ static int g_screen_portrait_narrow;      // front_ios.m: 1 on a narrow portrait
+ void dm_screen_set_portrait_narrow(int narrow) { g_screen_portrait_narrow = narrow != 0; }
+ // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
+ // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
++// 0644: the render scale the stubs were actually given (1 when the build has no state page or DM_RENDER_SCALE was refused): nvn_mtl.m's automatic LOD bias follows this, not the
++// raw variable, so a game that keeps its own size gets no bias
++float dm_render_scale_applied = 1.0f;
+ void dm_fps_state_apply(void) {
++    dm_render_scale_applied = 1.0f;
+     // Set the startup interval or runtime 60 fps cut mode after the launcher's settings are in place.
+     g_fps_cut_active = 0;
+     for (int i = 0; i < g_nmod; i++) {
+@@ -727,6 +731,7 @@ void dm_fps_state_apply(void) {
+     if (rs) { if (!dm_render_scale_parse(rs, hi, &sc)) { LOG("[RED] DM_RENDER_SCALE=%s: must be 0.33 to %.1f; keeping the game's size", rs, hi); sc = 1.0f; } else LOG("%s: 3D views rendered at %.2f of the game's size (DM_RENDER_SCALE)", g_fps_mod, sc); }
+     if (sc > g_render_scale_max) LOG("[RED] %s: DM_RENDER_SCALE=%.2f above the stub's tried %.1f (DM_RENDER_SCALE_MAX_SUPER=1): experimental; a stub that only lowers the size ignores it, one that multiplies it may outgrow the game's memory", g_fps_mod, sc, g_render_scale_max);
+     memcpy(g_state_page + 0x10, &sc, sizeof sc);
++    dm_render_scale_applied = sc;
+     // The game's own dynamic resolution, for builds whose stubs read it (the DYNAMIC_RESOLUTION capability of a frame step stub: Ocarina of Time's level function): 1 lets it
+     // run, 0 (the default) holds full resolution. Builds without such a stub ignore the field
+     const char *dr = getenv("DM_DYNAMIC_RESOLUTION"); uint32_t dyn = dr && !strcmp(dr, "1");
+-- 
+2.54.0 (Apple Git-157)
+

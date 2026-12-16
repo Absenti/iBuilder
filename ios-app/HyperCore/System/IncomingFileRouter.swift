@@ -34,12 +34,16 @@ final class IncomingFileRouter: ObservableObject {
             importShaderPack(url: url)
             return
         }
+        let inInbox = url.standardizedFileURL.path.contains("/Documents/Inbox/")
+        if Self.needsNormalization(url) {
+            stageForNormalization(url: url, inInbox: inInbox)
+            return
+        }
         let ext = url.pathExtension.lowercased()
         guard Self.kinds.contains(ext) else {
             PickerLog.shared.add("ignoré (extension inconnue) : \(url.lastPathComponent)")
             return
         }
-        let inInbox = url.standardizedFileURL.path.contains("/Documents/Inbox/")
         PickerLog.shared.add("entrant \(url.lastPathComponent) · openInPlace=\(openInPlace) · inbox=\(inInbox)")
 
         guard openInPlace && !inInbox else {
@@ -70,11 +74,120 @@ final class IncomingFileRouter: ObservableObject {
                 bookmark: bookmark,
                 added: Date())
             ExternalLibrary.add(game)
-            lastResult = String(localized: "\(game.name) ajouté sans copie (\(ByteCountFormatter.string(fromByteCount: probe.size, countStyle: .file)))")
+            lastResult = String(localized: "\(game.name) ajouté sans copie (\(fileByteText(probe.size)))")
             PickerLog.shared.add("bookmark enregistré (\(bookmark.count) octets) · \(lastResult ?? "")")
         } catch {
             lastResult = String(localized: "Bookmark impossible : \(error.localizedDescription)")
             PickerLog.shared.add("bookmarkData a échoué : \(error)")
+        }
+    }
+
+    /// An archive, a split-dump part, a `.xcz` / bare `.ncz`, or a split / loose-NCA folder: cannot be
+    /// bookmarked in place and is staged into `Documents/games/` so `GamesFolder` normalizes it once
+    /// all selected parts have landed (never touching the original outside `games/`).
+    nonisolated static func needsNormalization(_ url: URL) -> Bool {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let name = url.lastPathComponent
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        if isDir {
+            return GamesFolder.mayNeedPreparing(name, isDirectory: true) || GamesFolder.isLooseNcaFolder(url)
+        }
+        let lower = name.lowercased()
+        let ext = (lower as NSString).pathExtension
+        if ["zip", "7z", "rar", "xcz", "ncz"].contains(ext) { return true }
+        // Split parts (first AND later parts so multi-selecting all volumes copies every part into games/)
+        if (ext.hasPrefix("xc") || ext.hasPrefix("ns")) && ext.count > 2 && ext.dropFirst(2).allSatisfy(\.isNumber) {
+            return true
+        }
+        if ext.count >= 2 && ext.allSatisfy(\.isNumber) {
+            let stem = ((lower as NSString).deletingPathExtension as NSString).pathExtension
+            return ["nsp", "xci", "nsz", "xcz", "7z", "zip"].contains(stem)
+        }
+        return false
+    }
+
+    private static let stagingDestLock = NSLock()
+    nonisolated(unsafe) private static var reservedStagingDests = Set<String>()
+
+    nonisolated private static func reserveStagingDest(in gamesDir: URL, for name: String) -> URL {
+        stagingDestLock.lock()
+        defer { stagingDestLock.unlock() }
+        let fm = FileManager.default
+        var candidate = gamesDir.appendingPathComponent(name)
+        if !fm.fileExists(atPath: candidate.path) && !reservedStagingDests.contains(candidate.path) {
+            reservedStagingDests.insert(candidate.path)
+            return candidate
+        }
+        var n = 2
+        while true {
+            candidate = GamesFolder.uniqueCollisionURL(in: gamesDir, for: name, startingAt: n)
+            if !fm.fileExists(atPath: candidate.path) && !reservedStagingDests.contains(candidate.path) {
+                reservedStagingDests.insert(candidate.path)
+                return candidate
+            }
+            n += 1
+        }
+    }
+
+    nonisolated private static func releaseStagingDest(_ url: URL) {
+        stagingDestLock.lock()
+        reservedStagingDests.remove(url.path)
+        stagingDestLock.unlock()
+    }
+
+    /// Copies (or moves from Inbox) a file/folder that needs normalization into `Documents/games/`.
+    /// An external source is never deleted; `GamesFolder` removes only the staged copy once normalized.
+    private func stageForNormalization(url: URL, inInbox: Bool) {
+        let name = url.lastPathComponent
+        let gamesDir = Engine.gamesRootDir
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let fm = FileManager.default
+            var message: String
+            do {
+                try fm.createDirectory(at: gamesDir, withIntermediateDirectories: true)
+                let initial = gamesDir.appendingPathComponent(name)
+                if initial.resolvingSymlinksInPath().standardizedFileURL.path == url.resolvingSymlinksInPath().standardizedFileURL.path {
+                    message = String(localized: "\(initial.lastPathComponent) ajouté pour préparation")
+                    await MainActor.run {
+                        self?.lastResult = message
+                        GamesFolder.shared.scan()
+                    }
+                    return
+                }
+                let dest = Self.reserveStagingDest(in: gamesDir, for: name)
+                defer { Self.releaseStagingDest(dest) }
+                let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                if inInbox {
+                    try fm.moveItem(at: url, to: dest)
+                } else if isDir {
+                    let part = dest.appendingPathExtension("\(UUID().uuidString.prefix(8)).part")
+                    try? fm.removeItem(at: part)
+                    do {
+                        try fm.copyItem(at: url, to: part)
+                        try fm.moveItem(at: part, to: dest)
+                    } catch {
+                        try? fm.removeItem(at: part)
+                        throw error
+                    }
+                } else {
+                    _ = try GameImport.place(src: url, dest: dest, expected: 0, cancel: CancelFlag()) { _, _ in }
+                }
+                message = String(localized: "\(dest.lastPathComponent) ajouté pour préparation")
+                await MainActor.run {
+                    self?.lastResult = message
+                    PickerLog.shared.add("import préparable copié dans games/ : \(dest.lastPathComponent)")
+                    GamesFolder.shared.scan()
+                }
+            } catch {
+                message = String(localized: "Copie impossible : \(error.localizedDescription)")
+                await MainActor.run {
+                    self?.lastResult = message
+                    PickerLog.shared.add("copie pour préparation échouée (\(name)) : \(error)")
+                }
+            }
         }
     }
 

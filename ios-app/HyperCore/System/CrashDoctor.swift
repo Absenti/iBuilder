@@ -18,6 +18,8 @@ enum CrashDoctor {
         let question: String
         let rows: [(key: String, value: String)]
         let done: String
+        /// a rule of `ProfileFixRules` (the OpenGL capture marker, the « Mémoire » profile): undoable with « Revenir au profil d'origine »
+        var action: ProfileFixRules.Action? = nil
 
         static func == (a: Fix, b: Fix) -> Bool { a.title == b.title }
     }
@@ -26,6 +28,8 @@ enum CrashDoctor {
         let headline: String
         let explanation: String
         let fix: Fix?
+        /// false: iOS refused to load the game, nothing of it ran (the failure says nothing about the game's compatibility)
+        var gameStarted = true
     }
 
     /// Codes that are not failures: 0 ended well, 75 continuing after stage 2, 130 cancelled, 131 paused.
@@ -53,6 +57,39 @@ enum CrashDoctor {
                 headline: String(localized: "iOS a arrêté le build (mémoire probable)"),
                 explanation: String(localized: "Le système a tué l'app pendant le build, le plus souvent faute de mémoire. Le profil « Mémoire » demande moins : 30 images par seconde, une 3D à moitié taille, et pas de préparation de shaders en arrière-plan pendant la partie."),
                 fix: memoryFix)
+        }
+
+        // before any word of older lines: the game never started
+        if ProfileFixRules.signatureRefused(chainLog: chainText) {
+            return Diagnosis(
+                headline: String(localized: "iOS a refusé la signature du jeu"),
+                explanation: String(localized: "Le jeu n'a pas démarré : le certificat importé (.p12) n'est pas celui qui a servi à installer l'app, ou il a expiré. Importe le même .p12 que l'app (Réglages › Certificat), rouvre l'app, puis reconstruis le jeu."),
+                fix: nil, gameStarted: false)
+        }
+
+        // the profile-fix rules (FlagDoctorLogic.swift): whole log lines, not only the error ones (« draw with no usable program » has no error word)
+        switch ProfileFixRules.match(logText: prevText + "\n" + chainText + "\n" + guestText) {
+        case .rebuild?:
+            return Diagnosis(
+                headline: String(localized: "Un module du jeu manque au build"),
+                explanation: String(localized: "Le lancement a cherché un module de code (subsdk) que le build ne contient pas. Reconstruis le jeu ; si cela revient, partage les logs."),
+                fix: nil)
+        case .glCapture?:
+            return Diagnosis(
+                headline: String(localized: "Le jeu dessine sans programme OpenGL"),
+                explanation: String(localized: "Les programmes OpenGL de ce jeu n'ont pas été capturés : il dessine sans eux. La capture OpenGL les enregistre au prochain lancement."),
+                fix: Fix(title: String(localized: "Activer la capture OpenGL"),
+                         question: String(localized: "Le prochain lancement enregistrera les programmes OpenGL du jeu (un peu plus lent au début). « Revenir au profil d'origine » l'annule."),
+                         rows: [],
+                         done: String(localized: "La capture OpenGL est active pour le prochain lancement."),
+                         action: .glCapture))
+        case .memoryPreset?:
+            return Diagnosis(
+                headline: String(localized: "Mémoire insuffisante"),
+                explanation: String(localized: "Le jeu a demandé plus de mémoire qu'iOS n'en laisse. Le profil « Mémoire » demande moins : 30 images par seconde, une 3D à moitié taille, et pas de préparation de shaders en arrière-plan pendant la partie."),
+                fix: memoryFix)
+        case nil:
+            break
         }
 
         // the lines that report a problem, newest 200
@@ -121,7 +158,8 @@ enum CrashDoctor {
         Fix(title: String(localized: "Appliquer le profil Mémoire"),
             question: String(localized: "Dans les réglages de ce jeu, « Profil rapide » passera sur « Mémoire » : 30 images par seconde, 3D à moitié taille, moins de préparation de shaders. Tu pourras le changer ensuite."),
             rows: [("DM_PRESET", "memory")],
-            done: String(localized: "« Profil rapide » est sur « Mémoire »."))
+            done: String(localized: "« Profil rapide » est sur « Mémoire »."),
+            action: .memoryPreset)
     }
 
     /// Writes the fix's rows, each one only if the core accepts it; returns the sentence to show.
@@ -130,8 +168,78 @@ enum CrashDoctor {
         guard !titleID.isEmpty else { return String(localized: "Ce jeu n'a pas d'identifiant : rien n'a été écrit.") }
         let usable = fix.rows.filter { GameSettingsFile.accepts(key: $0.key, value: $0.value) }
         guard usable.count == fix.rows.count else { return String(localized: "Ce correctif n'est plus pris en charge par cette version : rien n'a été écrit.") }
+        if let action = fix.action { saveUndo(action, titleID: titleID, rows: Dictionary(usable.map { ($0.key, $0.value) }) { _, new in new }) }
         for r in usable { GameSettingsFile.set(titleID, r.key, r.value) }
+        if fix.action == .glCapture, !createGLCaptureMarker(titleID) {
+            return String(localized: "La capture OpenGL n'a pas pu être activée.")
+        }
         RunJournal.app("diagnostic (\(titleID)) : \(fix.title)")
         return fix.done
+    }
+
+    // MARK: - « Revenir au profil d'origine »
+
+    nonisolated static func undoURL(_ titleID: String) -> URL { Engine.gameDir(titleID).appendingPathComponent("profile-fix-undo.tsv") }
+    nonisolated static func glCaptureMarker(_ titleID: String) -> URL {
+        Engine.documents.appendingPathComponent("profile-derived/\(titleID.uppercased())/gl_capture.tsv")
+    }
+
+    /// A profile fix was applied and can be undone.
+    nonisolated static func undoAvailable(_ titleID: String) -> Bool {
+        !titleID.isEmpty && FileManager.default.fileExists(atPath: undoURL(titleID).path)
+    }
+
+    /// Saves settings.tsv as it is before the fix (once: a second fix keeps the first original), and whether a capture marker is a fix's own
+    /// (also when the capture fix comes after another fix).
+    private static func saveUndo(_ action: ProfileFixRules.Action, titleID: String, rows: [String: String]) {
+        let url = undoURL(titleID)
+        let existing = (try? String(contentsOf: url, encoding: .utf8)).flatMap(ProfileFixRules.Undo.decode)
+        let current = existing == nil ? (try? String(contentsOf: GameSettingsFile.url(titleID), encoding: .utf8)) : nil
+        let markerExisted = FileManager.default.fileExists(atPath: glCaptureMarker(titleID).path)
+        let undo = ProfileFixRules.Undo.record(existing: existing, action: action, settingsText: current, markerExisted: markerExisted, rows: rows)
+        if undo == existing { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? undo.encode().write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    /// The chain's `glcapture::wanted`: a `gl_capture.tsv` in the game's table folder (profile-derived is one of them).
+    private static func createGLCaptureMarker(_ titleID: String) -> Bool {
+        let url = glCaptureMarker(titleID)
+        if FileManager.default.fileExists(atPath: url.path) { return true }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "key\n".write(to: url, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Puts settings.tsv back as it was before the fix and removes the capture marker the fix created; returns the sentence to show.
+    @MainActor
+    static func undo(_ titleID: String) -> String {
+        let url = undoURL(titleID)
+        guard let text = try? String(contentsOf: url, encoding: .utf8), let undo = ProfileFixRules.Undo.decode(text) else {
+            try? FileManager.default.removeItem(at: url)
+            return String(localized: "Rien à annuler : le profil d'origine n'a pas été trouvé.")
+        }
+        let settings = GameSettingsFile.url(titleID)
+        if !undo.fixRows.isEmpty {
+            // only the fix's own rows, and only while they still hold the fix's value: what the player changed since then stays
+            for r in undo.restoreRows(current: { GameSettingsFile.value(titleID, $0) }) {
+                if let v = r.value { _ = GameSettingsFile.set(titleID, r.key, v) } else { _ = GameSettingsFile.remove(titleID, keys: [r.key]) }
+            }
+        } else if undo.action != .glCapture {
+            // a record of an earlier version (no rows noted): the whole file, as before (glCapture writes no settings.tsv rows)
+            if let s = undo.settingsText {
+                try? s.write(to: settings, atomically: true, encoding: .utf8)
+            } else {
+                try? FileManager.default.removeItem(at: settings)
+            }
+        }
+        if undo.glCaptureCreated { try? FileManager.default.removeItem(at: glCaptureMarker(titleID)) }
+        try? FileManager.default.removeItem(at: url)
+        RunJournal.app("diagnostic (\(titleID)) : retour au profil d'origine (\(undo.action.rawValue))")
+        return String(localized: "Le profil d'origine de ce jeu est revenu.")
     }
 }

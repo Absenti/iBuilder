@@ -121,7 +121,8 @@ final class BuildQueue: ObservableObject {
     /// Starts the next waiting game when nothing runs.  Returns false when there is nothing to start.
     @discardableResult
     func startNext(library: LibraryStore, chain: ChainRunner) -> Bool {
-        guard !chain.running, let item = nextQueued else {
+        guard !chain.running else { return false }
+        guard let item = nextQueued else {
             autostart = false
             save()
             BackgroundBuild.shared.releaseQueuedTask()
@@ -163,9 +164,10 @@ final class BuildQueue: ObservableObject {
     }
 
     func start(library: LibraryStore, chain: ChainRunner) {
+        guard nextQueued != nil else { return }
         autostart = true
         save()
-        if !startNext(library: library, chain: chain) { autostart = false; save() }
+        if !chain.running, !startNext(library: library, chain: chain) { autostart = false; save() }
     }
 
     func stop() {

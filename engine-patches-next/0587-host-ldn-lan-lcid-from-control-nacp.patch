@@ -1,26 +1,8 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): reduced, upstream has the control.nacp LocalCommunicationIds (lan_discovery.m, hle_ldn.c, tests); left: -1 is no ID, the profile's program ID, session_stop forgets the cached identity, t_lan_discovery links hle_profile.c
-# engine-patches-next only: host/ldn + host/lan: resolve LocalCommunicationId from control.nacp (+0x30B0) and pair discovery peers sharing an LCID (backport of nxnative 64e919d5 + f0c66cb1).
-#
-# Upstream: seedds/nxnative 64e919d5 (#3807) + f0c66cb1 (#3815), MIT.
-#
-# WHY: Cross-version Horizon titles (e.g. Pokemon Scarlet and Violet) have different title_id/program_id values but share
-# LocalCommunicationId[0] in control.nacp (+0x30B0). Without this backport, nn::ldn AutoLocalCommunicationId fell back directly
-# to each game's own program_id, and Bonjour HTTP discovery (lan_discovery.m) paired only identical nxtitle values — blocking
-# cross-version LAN/LDN discovery on iOS (where unentitled SO_BROADCAST is refused).
-# TITLE_ID vs PROGRAM_ID (settled):
-#   - Bonjour nxtitle & HTTP JSON "title" stay title_id (dm_profile()->id, fallback DM_GAME_ID, from 0576): identifies the app.
-#   - nn::ldn AutoLocalCommunicationId (hle_ldn.c) and Bonjour nxlcid[0] fallback (lan_discovery.m) read control.nacp +0x30B0
-#     (LocalCommunicationId[0..7]), falling back to program_id (dm_profile()->program_id, fallback DM_GAME_PROGRAM_ID, from 0579)
-#     when control.nacp is absent, short, or entry [0] is 0 / UINT64_MAX.
-#   - session_stop() also clears cached g_instance / g_title / g_lcid so a second game in the same iOS process reloads its own identity.
-# WHAT IT CHANGES: dm/host/dm_lan_peers.h, dm/host/hle_ldn.c, dm/host/lan_discovery.m, dm/host/tests/Makefile,
-# dm/host/tests/t_ldn.c, dm/host/tests/t_lan_discovery.m. Chain identity unchanged.
-#
 diff --git a/dm/host/hle_ldn.c b/dm/host/hle_ldn.c
-index 91437cd..f13c261 100644
+index ced5c32..777a1ef 100644
 --- a/dm/host/hle_ldn.c
 +++ b/dm/host/hle_ldn.c
-@@ -248,7 +248,7 @@ static uint64_t ldn_resolve_lcid(const ldn_ctx *ctx, uint64_t lcid) {
+@@ -249,7 +249,7 @@ static uint64_t ldn_resolve_lcid(const ldn_ctx *ctx, uint64_t lcid) {
      if (lcid != UINT64_MAX) return lcid;
      if (ctx->test_default_lcid) return ctx->test_default_lcid;
      uint64_t nacp_lcid = 0;
@@ -53,10 +35,10 @@ index 1304546..c9c110c 100644
      g_running = 0;
      g_advertise = 0;
 diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
-index dc62ed9..544883c 100644
+index 2a730b8..e7b819c 100644
 --- a/dm/host/tests/Makefile
 +++ b/dm/host/tests/Makefile
-@@ -366,8 +366,8 @@ $(B)/t_ssl: t_ssl.m ../hle_ssl.c ../hle_ssl_apple.m ../ssl_backend.h test_ssl_tr
+@@ -372,8 +372,8 @@ $(B)/t_ssl: t_ssl.m ../hle_ssl.c ../hle_ssl_apple.m ../ssl_backend.h test_ssl_tr
  	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ssl.m ../hle_net_backend.c ../hle_net_resolve.c ../hle_ssl_apple.m -framework Foundation -framework Security
  # HTTP discovery's TXT rule for DM_NETWORK=lan: the same title, or a LocalCommunicationId both games' control data list
  run: $(B)/t_lan_discovery

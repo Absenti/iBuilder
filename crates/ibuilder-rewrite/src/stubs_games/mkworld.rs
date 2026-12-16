@@ -18,10 +18,12 @@ pub static PORT: GamePort = GamePort {
             RulePort {
                 stub: frame_step_v0,
                 find: None,
+                locate: None,
             },
             RulePort {
                 stub: frame_step_1_8_0,
                 find: None,
+                locate: None,
             },
         ],
     )],

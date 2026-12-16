@@ -907,6 +907,30 @@ fn registered_games_tables_and_the_profiles_modules() {
         format!("title_id\t{tid}\nmodules\tmain sdk\n"),
     );
     assert_eq!(profile_modules(&fx.ctx).as_deref(), Some("main sdk"));
+    // versions with different modules (Mario Kart 8 Deluxe: the 32-bit 1.0.0 has subsdk1, the updates do not): the list is that of the version in the folder
+    write(
+        fx.p(&format!("profile-derived/{tid}/game.tsv")),
+        format!(
+            "title_id\t{tid}\nbuild\tv1\t4.0.1\tmain=aa\tsubsdk0=bb\tsdk=cc\nbuild\tv0\t1.0.0\tmain=dd\tsubsdk0=ee\tsubsdk1=ff\tsdk=11\nmodules\tmain subsdk0 subsdk1 sdk\n"
+        ),
+    );
+    let exefs = fx.p("exefs-version");
+    for m in ["main", "subsdk0", "sdk"] {
+        write(exefs.join(m), "NSO0");
+    }
+    let here = |fx: &Fx, d: &Path| profile_modules_in(&fx.ctx, d).unwrap();
+    assert_eq!(here(&fx, &exefs), "main subsdk0 sdk");
+    write(exefs.join("subsdk1"), "NSO0");
+    assert_eq!(here(&fx, &exefs), "main subsdk0 subsdk1 sdk");
+    // a build's flat/ holds the rewriter's files
+    let flat = fx.p("flat-version");
+    for m in ["main", "subsdk0", "sdk"] {
+        write(flat.join(format!("{m}.fixups.tsv")), "");
+    }
+    assert_eq!(here(&fx, &flat), "main subsdk0 sdk");
+    // no version has these: the whole list, so that the missing module is reported
+    fs::remove_file(exefs.join("subsdk0")).unwrap();
+    assert_eq!(here(&fx, &exefs), "main subsdk0 subsdk1 sdk");
 }
 
 struct TempBundle {
@@ -1421,6 +1445,26 @@ fn each_game_keeps_its_icon() {
 }
 
 // ---- the shader build's experiments are not the player's settings -----------------------------------------------------------------------------------------------------------
+
+/// Réglages › Expérimental: « FP16 des pixel shaders » (`shader_fp16_relax`) and « Fusion des shaders identiques » (`shader_struct_dedup`) are real options, off when the row is absent.
+#[test]
+fn the_app_settings_turn_on_fp16_relax_and_struct_dedup() {
+    let fx = Fx::new();
+    let path = fx.ctx.docs.app_settings();
+    assert!(!ibuilder_pipeline::shaderpack::fp16_relax_wanted(&fx.ctx));
+    assert!(!ibuilder_pipeline::shaderpack::struct_dedup_wanted(&fx.ctx));
+    assert!(!ibuilder_pipeline::shaderpack::gl_capture_wanted(&fx.ctx));
+    write(
+        &path,
+        "shader_fp16_relax\t1\nshader_struct_dedup\t1\nshader_gl_capture\t1\n",
+    );
+    assert!(ibuilder_pipeline::shaderpack::gl_capture_wanted(&fx.ctx));
+    assert!(ibuilder_pipeline::shaderpack::fp16_relax_wanted(&fx.ctx));
+    assert!(ibuilder_pipeline::shaderpack::struct_dedup_wanted(&fx.ctx));
+    write(&path, "shader_fp16_relax\t0\nshader_struct_dedup\t0\n");
+    assert!(!ibuilder_pipeline::shaderpack::fp16_relax_wanted(&fx.ctx));
+    assert!(!ibuilder_pipeline::shaderpack::struct_dedup_wanted(&fx.ctx));
+}
 
 /// Lazy side-variants drop the side libraries and their reflection (a pack that draws wrong) and the `fast::` rewrite measured nothing next to the engine's relaxed math: a row of the app's
 /// settings file cannot turn either on, and the tool memo still follows the player's `shader_cache_keep` (it was switched off on iOS whatever the player chose).

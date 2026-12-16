@@ -647,3 +647,129 @@ enum KnownFlagFixes {
         return candidates.filter { ids.contains($0.id) }
     }
 }
+
+/// The profile-fix rules of the game page's diagnosis: a log line after a failed or crashed launch -> one fix the player confirms, which the page can undo
+/// (« Revenir au profil d'origine »: the settings.tsv saved before the fix, and the OpenGL capture marker removed if the fix created it). Pure: the app reads the logs and writes.
+enum ProfileFixRules {
+    /// The last launch of the chain log stopped because iOS refused the signature of the game's framework: the game never started, so none of its
+    /// settings is the cause. Only the lines after the last « chain run start » count (the refusal may have been solved since).
+    static func signatureRefused(chainLog: String) -> Bool {
+        let last = chainLog.range(of: "chain run start", options: .backwards).map { chainLog[$0.upperBound...] } ?? chainLog[...]
+        return last.contains("iOS refused the signature of the game's framework")
+    }
+
+    enum Action: String, Equatable, CaseIterable {
+        /// `draw with no usable program` (the host's GL path, hle_gl.m): the game's GL programs were not captured. Fix: `profile-derived/<tid>/gl_capture.tsv`
+        /// (the chain's `glcapture::wanted`), the next run records them.
+        case glCapture = "gl_capture"
+        /// iOS killed the game for its memory (jetsam / out of memory). Fix: the « Mémoire » profile.
+        case memoryPreset = "memory"
+        /// A code module (subsdk) the boot looked for is missing from the build. Fix: rebuild the game (advice: nothing to write).
+        case rebuild = "rebuild"
+    }
+
+    struct Rule: Equatable {
+        let action: Action
+        /// a line matches when it contains one of `any` (lowercased) and, if `also` is not empty, one of `also`
+        let any: [String]
+        let also: [String]
+        /// whole-word needles (a regex `\b…\b` each), for short words such as « oom »
+        let words: [String]
+    }
+
+    /// First match wins, in this order (the most specific first).
+    static let table: [Rule] = [
+        Rule(action: .rebuild, any: ["subsdk"], also: ["missing", "not found", "no such file", "introuvable", "manquant", "absent", "cannot open", "can't open"], words: []),
+        Rule(action: .glCapture, any: ["no usable program"], also: [], words: []),
+        Rule(action: .memoryPreset, any: ["jetsam", "out of memory", "memorystatus", "exc_resource", "per-process-limit", "mémoire insuffisante"], also: [], words: ["oom"]),
+    ]
+
+    /// The newest lines decide (a log can hold an older, fixed cause): the lines are read from the end.
+    static func match(logText: String, maxLines: Int = 800) -> Action? {
+        let lines = logText.split(whereSeparator: \.isNewline).suffix(maxLines).reversed().map { $0.lowercased() }
+        for line in lines {
+            for rule in table where matches(rule, line) { return rule.action }
+        }
+        return nil
+    }
+
+    static func matches(_ rule: Rule, _ lowered: String) -> Bool {
+        let hitAny = rule.any.contains { lowered.contains($0) }
+            || rule.words.contains { w in lowered.range(of: "\\b\(NSRegularExpression.escapedPattern(for: w))\\b", options: .regularExpression) != nil }
+        guard hitAny else { return false }
+        return rule.also.isEmpty || rule.also.contains { lowered.contains($0) }
+    }
+
+    /// `games/<id>/profile-fix-undo.tsv`: what « Revenir au profil d'origine » puts back. Line 1 `#profile-fix<TAB><action>`, line 2 `#gl_capture_created<TAB>0|1`,
+    /// line 3 `#settings<TAB>present|absent`, then the settings.tsv text as it was.
+    struct Undo: Equatable {
+        let action: Action
+        let glCaptureCreated: Bool
+        /// nil: the game had no settings.tsv (undo removes it)
+        let settingsText: String?
+        /// The rows the fixes wrote (key → value). « Revenir au profil d'origine » puts back only these keys, and only while they still hold the fix's
+        /// value: a change made after the fix (the sheet, auto-tune, touch, language) stays. Empty: a record of an earlier version (whole file back).
+        var fixRows: [String: String] = [:]
+
+        init(action: Action, glCaptureCreated: Bool, settingsText: String?, fixRows: [String: String] = [:]) {
+            self.action = action
+            self.glCaptureCreated = glCaptureCreated
+            self.settingsText = settingsText
+            self.fixRows = fixRows
+        }
+
+        func encode() -> String {
+            let rows = fixRows.keys.sorted().map { "#row\t\($0)\t\(fixRows[$0]!)\n" }.joined()
+            return "#profile-fix\t\(action.rawValue)\n#gl_capture_created\t\(glCaptureCreated ? 1 : 0)\n" + rows
+                + "#settings\t\(settingsText == nil ? "absent" : "present")\n" + (settingsText ?? "")
+        }
+
+        static func decode(_ text: String) -> Undo? {
+            var rest = Substring(text)
+            func header(_ name: String) -> String? {
+                guard let nl = rest.firstIndex(of: "\n") else { return nil }
+                let line = rest[rest.startIndex..<nl]
+                let f = line.split(separator: "\t", maxSplits: 1)
+                guard f.count == 2, f[0] == "#" + name else { return nil }
+                rest = rest[rest.index(after: nl)...]
+                return String(f[1])
+            }
+            guard let a = header("profile-fix").flatMap(Action.init(rawValue:)),
+                  let gl = header("gl_capture_created"), gl == "0" || gl == "1" else { return nil }
+            var rows: [String: String] = [:]
+            while rest.hasPrefix("#row\t"), let r = header("row") {
+                let kv = r.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+                guard kv.count == 2, !kv[0].isEmpty else { return nil }
+                rows[String(kv[0])] = String(kv[1])
+            }
+            guard let st = header("settings"), st == "present" || st == "absent" else { return nil }
+            return Undo(action: a, glCaptureCreated: gl == "1", settingsText: st == "present" ? String(rest) : nil, fixRows: rows)
+        }
+
+        /// The value of `key` in the original settings text (nil: absent).
+        func originalValue(_ key: String) -> String? {
+            for line in (settingsText ?? "").split(separator: "\n") {
+                let f = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+                if f.count == 2, f[0] == Substring(key) { return String(f[1]) }
+            }
+            return nil
+        }
+
+        /// What undo writes for the rows of the fixes, given what settings.tsv holds now (`current(key)`): (key, original value or nil to remove).
+        /// A key the player changed since the fix is left as it is.
+        func restoreRows(current: (String) -> String?) -> [(key: String, value: String?)] {
+            fixRows.keys.sorted().compactMap { k in
+                current(k) == fixRows[k] ? (k, originalValue(k)) : nil
+            }
+        }
+
+        /// The record to keep when a fix is applied: the first original settings stay; a capture marker created by
+        /// any of the fixes is noted, so « Revenir au profil d'origine » removes it too; the rows of every fix are noted (the latest value wins).
+        static func record(existing: Undo?, action: Action, settingsText: String?, markerExisted: Bool, rows: [String: String] = [:]) -> Undo {
+            let created = action == .glCapture && !markerExisted
+            guard let existing else { return Undo(action: action, glCaptureCreated: created, settingsText: settingsText, fixRows: rows) }
+            return Undo(action: existing.action, glCaptureCreated: existing.glCaptureCreated || created, settingsText: existing.settingsText,
+                        fixRows: existing.fixRows.merging(rows) { _, new in new })
+        }
+    }
+}

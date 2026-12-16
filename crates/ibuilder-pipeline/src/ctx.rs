@@ -47,6 +47,9 @@ pub struct Ctx {
     /// stage 4b found no signing identity on this install and signed the framework ad hoc instead (`assemble::adhoc_fallback`): the build is for export only (stamped
     /// `signature=adhoc-export`), never booted here
     pub export_only: bool,
+    /// stage 4b signed the framework ad hoc because JIT (`CS_DEBUGGED`) was active in this process (`assemble::RELAXED_JIT_SIGNATURE`): stamped `signature=adhoc-relaxed:jit`
+    /// and re-checked at boot so launching later without JIT refuses cleanly instead of failing `dlopen`.
+    pub relaxed_jit: bool,
     /// the device's GPU has no BC texture formats (`MTLDevice.supportsBCTextureCompression` is false, measured by the app: `IBUILDER_FLAG_GPU_NO_BC`): every boot asks the host to decode
     /// them on the CPU (`DM_PROF_TEX_BC_CPU=1`, `boot::set_bc_cpu`). False also when it is not known: nothing changes then
     pub gpu_without_bc: bool,
@@ -232,6 +235,7 @@ impl CtxBuilder {
             boot_enabled: self.boot_enabled,
             status: BTreeMap::new(),
             export_only: false,
+            relaxed_jit: false,
             gpu_without_bc: self.gpu_without_bc,
             preassembled: None,
         }

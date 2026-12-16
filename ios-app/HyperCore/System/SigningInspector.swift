@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// What the process is actually signed as, read from the kernel (`csops`), not from `Info.plist`.
 ///
@@ -189,5 +190,373 @@ enum SigningInspector {
         guard length > 8 else { return nil }
         let n = min(length - 8, buf.count - 8)
         return Data(buf[8..<(8 + n)])
+    }
+}
+
+/// Non-blocking Team ID check for imported `.p12` signing certificates.
+///
+/// Compares the certificate subject's Organizational Unit (OU, OID `2.5.4.11` — Apple's Team ID)
+/// against the app's own `SigningInspector.current.teamIdentifier` (read from the kernel via
+/// `csops`, which is what iOS checks on `dlopen`). Placed alongside `SigningInspector` so it is
+/// compiled by `HyperCore.xcodeproj` and `gate-swift-tests.sh` without modifying the project file.
+enum CertTeamCheck {
+    /// OID 2.5.4.11 (`organizationalUnitName` / `OU`) encoded in DER (without tag/length).
+    private static let ouOID: [UInt8] = [0x55, 0x04, 0x0B]
+    /// OID 2.5.4.3 (`commonName` / `CN`) encoded in DER (without tag/length).
+    private static let cnOID: [UInt8] = [0x55, 0x04, 0x03]
+    private static let metadataDefaultsKey = "HyperCore.certMetadata.v1"
+
+    /// Public, non-secret metadata extracted from an imported `.p12`'s leaf certificate.
+    struct CertDetails: Equatable, Codable {
+        let teamID: String?
+        let commonName: String?
+        let notAfter: Date?
+
+        /// Distribution certificates lack `get-task-allow` and cannot run code `dlopen`'d from Documents.
+        var isDistribution: Bool {
+            guard let cn = commonName?.lowercased() else { return false }
+            return cn.contains("distribution")
+        }
+    }
+
+    /// High-level health status displayed in Settings (never blocks import).
+    enum CertHealth: Equatable {
+        case missing
+        case valid(team: String)
+        case wrongTeam(cert: String, app: String)
+        case expired
+        case distribution
+        case presentUnknown
+
+        var isHealthy: Bool {
+            if case .valid = self { return true }
+            return false
+        }
+
+        var isProblem: Bool {
+            switch self {
+            case .wrongTeam, .expired, .distribution: return true
+            case .missing, .valid, .presentUnknown: return false
+            }
+        }
+    }
+
+    /// Result of inspecting a `.p12` via OpenSSL (`nxpocket_p12_certificate`, which supports legacy
+    /// ciphers and MAC-less SideStore exports) with fallback to `SecPKCS12Import`.
+    enum PKCS12InspectResult: Equatable {
+        case ok(der: Data)
+        case wrongPassword
+        case invalid
+    }
+
+    /// Inspects a PKCS#12 blob using `nxpocket_p12_certificate` (OpenSSL + legacy provider, matching
+    /// zsign's exact rules for SideStore MAC-less exports). Falls back to `SecPKCS12Import` only
+    /// when `nxpocket_p12_certificate` is unavailable (e.g. unit test harness returning `< 0`).
+    static func inspectPKCS12(_ data: Data, passphrase: String) -> PKCS12InspectResult {
+        guard !data.isEmpty else { return .invalid }
+        var derBuf = [UInt8](repeating: 0, count: 64 * 1024)
+        var derLen: Int32 = 0
+        var errBuf = [CChar](repeating: 0, count: 256)
+        let rc: Int32 = data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+            return passphrase.withCString { pass in
+                nxpocket_p12_certificate(base, Int32(data.count), pass, &derBuf, Int32(derBuf.count), &derLen, &errBuf, Int32(errBuf.count))
+            }
+        }
+        if rc == 0, derLen > 0, Int(derLen) <= derBuf.count {
+            return .ok(der: Data(derBuf.prefix(Int(derLen))))
+        }
+        if rc == 1 { // NXPOCKET_P12_WRONG_PASSWORD
+            return .wrongPassword
+        }
+        if rc > 0 { // UNREADABLE / NO_CERTIFICATE / TOO_LARGE
+            return .invalid
+        }
+        // rc < 0: OpenSSL shim unavailable (macOS unit-test harness) -> fall back to SecPKCS12Import.
+        var items: CFArray?
+        let options: NSDictionary = [kSecImportExportPassphrase as String: passphrase]
+        let status = SecPKCS12Import(data as CFData, options, &items)
+        if status == errSecAuthFailed { return .wrongPassword }
+        guard status == errSecSuccess,
+              let list = items as? [[String: Any]] else {
+            return .invalid
+        }
+        for entry in list {
+            guard let raw = entry[kSecImportItemIdentity as String] else { continue }
+            let cfVal = raw as CFTypeRef
+            guard CFGetTypeID(cfVal) == SecIdentityGetTypeID() else { continue }
+            // swiftlint:disable:next force_cast
+            let identity = raw as! SecIdentity
+            var cert: SecCertificate?
+            if SecIdentityCopyCertificate(identity, &cert) == errSecSuccess, let cert {
+                return .ok(der: SecCertificateCopyData(cert) as Data)
+            }
+        }
+        return .invalid
+    }
+
+    /// Returns `true` when the `.p12` opens with an empty passphrase (`""`), including MAC-less
+    /// SideStore exports, allowing manual `.p12` import without showing the passphrase prompt.
+    static func opensWithEmptyPassphrase(_ data: Data) -> Bool {
+        if case .ok = inspectPKCS12(data, passphrase: "") { return true }
+        return false
+    }
+
+    /// Returns `true` when `passphrase` is explicitly rejected as wrong for `data`.
+    static func isWrongPassphrase(_ data: Data, passphrase: String) -> Bool {
+        inspectPKCS12(data, passphrase: passphrase) == .wrongPassword
+    }
+
+    /// Extracts public certificate metadata (OU/Team ID, CN, `notAfter`) from a PKCS#12 blob via
+    /// OpenSSL (`nxpocket_p12_certificate`, supporting SideStore MAC-less exports) or `SecPKCS12Import`.
+    static func certificateDetails(fromPKCS12 data: Data, passphrase: String) -> CertDetails? {
+        guard case .ok(let der) = inspectPKCS12(data, passphrase: passphrase) else {
+            return nil
+        }
+        return certificateDetails(fromCertificateDER: der)
+    }
+
+    /// Extracts the certificate's Organizational Unit (OU / Team ID) from a PKCS#12 blob.
+    static func teamID(fromPKCS12 data: Data, passphrase: String) -> String? {
+        certificateDetails(fromPKCS12: data, passphrase: passphrase)?.teamID
+    }
+
+    /// Persists ONLY non-secret public certificate metadata (Team ID, CN, expiration) after a
+    /// successful import so Settings can show a clear status badge. Clears stale metadata when
+    /// iOS cannot read the newly imported `.p12`.
+    static func saveMetadata(forPKCS12 data: Data, passphrase: String, defaults: UserDefaults = .standard) {
+        if let details = certificateDetails(fromPKCS12: data, passphrase: passphrase),
+           let encoded = try? JSONEncoder().encode(details) {
+            defaults.set(encoded, forKey: metadataDefaultsKey)
+        } else {
+            defaults.removeObject(forKey: metadataDefaultsKey)
+        }
+    }
+
+    static func loadMetadata(defaults: UserDefaults = .standard) -> CertDetails? {
+        guard let raw = defaults.data(forKey: metadataDefaultsKey) else { return nil }
+        return try? JSONDecoder().decode(CertDetails.self, from: raw)
+    }
+
+    /// Evaluates the certificate status for display in Settings.
+    static func evaluate(
+        identityPresent: Bool,
+        metadata: CertDetails?,
+        appTeamID: String? = SigningInspector.current.teamIdentifier,
+        now: Date = Date()
+    ) -> (health: CertHealth, label: String) {
+        guard identityPresent else {
+            return (.missing, String(localized: "non importé (export seulement)"))
+        }
+        guard let meta = metadata else {
+            return (.presentUnknown, String(localized: "présent (équipe non vérifiable)"))
+        }
+        if let exp = meta.notAfter, exp <= now {
+            return (.expired, String(localized: "expiré (à renouveler)"))
+        }
+        let certTeam = meta.teamID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let appTeam = appTeamID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !certTeam.isEmpty && !appTeam.isEmpty && certTeam.caseInsensitiveCompare(appTeam) != .orderedSame {
+            return (.wrongTeam(cert: certTeam, app: appTeam), String(localized: "mauvaise équipe (\(certTeam) ≠ \(appTeam))"))
+        }
+        if meta.isDistribution {
+            return (.distribution, String(localized: "certificat Distribution (export uniquement)"))
+        }
+        if !certTeam.isEmpty && !appTeam.isEmpty {
+            return (.valid(team: certTeam), String(localized: "valide (équipe \(certTeam))"))
+        }
+        if !certTeam.isEmpty {
+            return (.presentUnknown, String(localized: "présent (équipe \(certTeam), équipe de l'app inconnue)"))
+        }
+        return (.presentUnknown, String(localized: "présent (équipe non vérifiable)"))
+    }
+
+    /// Pure DER parser: extracts `subject` OU (OID `2.5.4.11`), `subject` CN (OID `2.5.4.3`), and
+    /// `validity.notAfter` from an X.509 certificate (ignoring `issuer`). Returns `nil` on
+    /// malformed or truncated DER input.
+    static func certificateDetails(fromCertificateDER der: Data) -> CertDetails? {
+        let bytes = [UInt8](der)
+        var rootIdx = 0
+        // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+        guard let certSeq = readTLV(bytes, at: &rootIdx), certSeq.tag == 0x30 else { return nil }
+
+        var certIdx = certSeq.valueRange.lowerBound
+        let certEnd = certSeq.valueRange.upperBound
+        // tbsCertificate ::= SEQUENCE { [0] version OPTIONAL, serialNumber, signature, issuer, validity, subject, ... }
+        guard let tbs = readTLV(bytes, at: &certIdx, limit: certEnd), tbs.tag == 0x30 else { return nil }
+
+        var tbsIdx = tbs.valueRange.lowerBound
+        let tbsEnd = tbs.valueRange.upperBound
+
+        guard let first = readTLV(bytes, at: &tbsIdx, limit: tbsEnd) else { return nil }
+        // Optional explicit [0] version tag (0xA0); otherwise `first` is already serialNumber (0x02).
+        if first.tag == 0xA0 {
+            guard let serial = readTLV(bytes, at: &tbsIdx, limit: tbsEnd), serial.tag == 0x02 else { return nil }
+        } else if first.tag != 0x02 {
+            return nil
+        }
+        // signature (SEQUENCE), issuer (SEQUENCE), validity (SEQUENCE), subject (SEQUENCE)
+        guard let sig = readTLV(bytes, at: &tbsIdx, limit: tbsEnd), sig.tag == 0x30,
+              let issuer = readTLV(bytes, at: &tbsIdx, limit: tbsEnd), issuer.tag == 0x30,
+              let validity = readTLV(bytes, at: &tbsIdx, limit: tbsEnd), validity.tag == 0x30,
+              let subject = readTLV(bytes, at: &tbsIdx, limit: tbsEnd), subject.tag == 0x30 else {
+            return nil
+        }
+        _ = (sig, issuer)
+
+        // validity ::= SEQUENCE { notBefore Time, notAfter Time }
+        var notAfter: Date?
+        var valIdx = validity.valueRange.lowerBound
+        let valEnd = validity.valueRange.upperBound
+        if readTLV(bytes, at: &valIdx, limit: valEnd) != nil,
+           let notAfterTLV = readTLV(bytes, at: &valIdx, limit: valEnd) {
+            notAfter = decodeDERTime(bytes, tag: notAfterTLV.tag, range: notAfterTLV.valueRange)
+        }
+
+        // subject ::= SEQUENCE OF SET (RDN) OF SEQUENCE (AttributeTypeAndValue { OID, value })
+        var ouValue: String?
+        var cnValue: String?
+        var subIdx = subject.valueRange.lowerBound
+        let subEnd = subject.valueRange.upperBound
+        while subIdx < subEnd {
+            guard let rdn = readTLV(bytes, at: &subIdx, limit: subEnd), rdn.tag == 0x31 else { return nil }
+            var rdnIdx = rdn.valueRange.lowerBound
+            let rdnEnd = rdn.valueRange.upperBound
+            while rdnIdx < rdnEnd {
+                guard let atv = readTLV(bytes, at: &rdnIdx, limit: rdnEnd), atv.tag == 0x30 else { return nil }
+                var atvIdx = atv.valueRange.lowerBound
+                let atvEnd = atv.valueRange.upperBound
+                guard let oid = readTLV(bytes, at: &atvIdx, limit: atvEnd), oid.tag == 0x06,
+                      let val = readTLV(bytes, at: &atvIdx, limit: atvEnd) else {
+                    continue
+                }
+                if ouValue == nil,
+                   bytes[oid.valueRange].elementsEqual(ouOID),
+                   let decoded = decodeDERString(bytes, tag: val.tag, range: val.valueRange) {
+                    let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { ouValue = trimmed }
+                } else if cnValue == nil,
+                          bytes[oid.valueRange].elementsEqual(cnOID),
+                          let decoded = decodeDERString(bytes, tag: val.tag, range: val.valueRange) {
+                    let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { cnValue = trimmed }
+                }
+            }
+        }
+        return CertDetails(teamID: ouValue, commonName: cnValue, notAfter: notAfter)
+    }
+
+    /// Pure DER parser: extracts the first Organizational Unit (OU, OID `2.5.4.11`) from the
+    /// `subject` `Name` of an X.509 certificate (ignoring `issuer`).
+    static func organizationalUnit(fromCertificateDER der: Data) -> String? {
+        certificateDetails(fromCertificateDER: der)?.teamID
+    }
+
+    /// Returns a non-blocking warning when both `certTeamID` and `appTeamID` are known and differ.
+    static func mismatchWarning(certTeamID: String?, appTeamID: String?) -> String? {
+        guard let cert = certTeamID?.trimmingCharacters(in: .whitespacesAndNewlines), !cert.isEmpty,
+              let app = appTeamID?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty else {
+            return nil
+        }
+        guard cert.caseInsensitiveCompare(app) != .orderedSame else {
+            return nil
+        }
+        return String(
+            localized: "Attention : ce certificat (équipe \(cert)) n'est pas celui de l'app (équipe \(app)). Les jeux Oodle et le lancement des jeux échoueront. Importe le .p12 qui a servi à installer l'app."
+        )
+    }
+
+    /// Extracts the Team ID from a `.p12` blob and compares it with `appTeamID` (defaults to
+    /// `SigningInspector.current.teamIdentifier`). Returns `nil` when either side is unknown or they match.
+    static func mismatchWarning(
+        forPKCS12 data: Data,
+        passphrase: String,
+        appTeamID: String? = SigningInspector.current.teamIdentifier
+    ) -> String? {
+        mismatchWarning(
+            certTeamID: teamID(fromPKCS12: data, passphrase: passphrase),
+            appTeamID: appTeamID
+        )
+    }
+
+    // MARK: - Minimal DER TLV Reader
+
+    private struct TLV {
+        let tag: UInt8
+        let valueRange: Range<Int>
+    }
+
+    private static func readTLV(_ bytes: [UInt8], at index: inout Int, limit: Int? = nil) -> TLV? {
+        let end = limit ?? bytes.count
+        guard index < end else { return nil }
+        let tag = bytes[index]
+        index += 1
+        // High-tag-number form (unused by X.509 fields we inspect, but skip cleanly if encountered).
+        if (tag & 0x1F) == 0x1F {
+            while index < end {
+                let b = bytes[index]
+                index += 1
+                if (b & 0x80) == 0 { break }
+            }
+        }
+        guard index < end else { return nil }
+        let lenByte = bytes[index]
+        index += 1
+        let length: Int
+        if lenByte < 0x80 {
+            length = Int(lenByte)
+        } else if lenByte == 0x80 {
+            // Indefinite length is forbidden in DER.
+            return nil
+        } else {
+            let numOctets = Int(lenByte & 0x7F)
+            guard numOctets >= 1, numOctets <= 4, index + numOctets <= end else { return nil }
+            var acc = 0
+            for _ in 0..<numOctets {
+                acc = (acc << 8) | Int(bytes[index])
+                index += 1
+            }
+            length = acc
+        }
+        guard length >= 0, index <= end - length else { return nil }
+        let range = index..<(index + length)
+        index += length
+        return TLV(tag: tag, valueRange: range)
+    }
+
+    private static func decodeDERString(_ bytes: [UInt8], tag: UInt8, range: Range<Int>) -> String? {
+        let slice = Data(bytes[range])
+        switch tag {
+        case 0x0C, 0x13, 0x16, 0x14: // UTF8String, PrintableString, IA5String, TeletexString
+            return String(data: slice, encoding: .utf8) ?? String(data: slice, encoding: .isoLatin1)
+        case 0x1E: // BMPString (UCS-2 / UTF-16BE)
+            return String(data: slice, encoding: .utf16BigEndian)
+        default:
+            return nil
+        }
+    }
+
+    /// Parses DER UTCTime (`0x17`, `YYMMDDHHMMSSZ`) or GeneralizedTime (`0x18`, `YYYYMMDDHHMMSSZ`).
+    private static func decodeDERTime(_ bytes: [UInt8], tag: UInt8, range: Range<Int>) -> Date? {
+        guard tag == 0x17 || tag == 0x18,
+              let s = String(data: Data(bytes[range]), encoding: .ascii),
+              s.hasSuffix("Z") else {
+            return nil
+        }
+        let body = String(s.dropLast())
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        if tag == 0x17, body.count == 12 {
+            // RFC 5280: YY >= 50 -> 19YY, YY < 50 -> 20YY
+            guard let yy = Int(body.prefix(2)) else { return nil }
+            let fullYear = yy >= 50 ? 1900 + yy : 2000 + yy
+            fmt.dateFormat = "yyyyMMddHHmmss"
+            return fmt.date(from: String(format: "%04d%@", fullYear, String(body.dropFirst(2))))
+        } else if tag == 0x18, body.count == 14 {
+            fmt.dateFormat = "yyyyMMddHHmmss"
+            return fmt.date(from: body)
+        }
+        return nil
     }
 }

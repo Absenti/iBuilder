@@ -1,31 +1,8 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
-# Re-cut note: RECUT: pool_census() moved before the new mtl_mem_stat (sys_mem); its call added
-#
-# --- header of the shipped patch (engine-patches/0505-nvn-pool-census-log.patch), unchanged ---
-# nvn/memory: a census of the memory pools in the residency set every 600 frames ("[pools]" log lines), diagnostic only
-#
-# Source:    https://github.com/cheemu21/kid-with-sword-remake  branch L, commit 1449bc502ff5dfe19a39aa61b9485458449ea7ce ("L7.2.1", 2026-11-18)
-# Author:    patpat (the commit's name)
-# Licence:   MIT, Copyright (c) 2026 seedds and contributors (nxnative LICENSE; the fork is MIT too); the attribution above is kept as the licence asks.
-#
-# WHAT IT CHANGES (dm/gfx/nvn/nvn_mtl.m: pool_census(), called from mtl_mem_stat every 600 frames)
-#   One log line per 600 frames: how many pool buffers, how many in the residency set and their MB, how many of those only texture uploads reached (they hold what the GPU samples
-#   from host textures, not from the pool, so they could leave the set), how many the game gave an address of, the large pools, and the 8 largest held with their ages.
-#   Nothing else changes. Takes the pool mutex (g_mu) for the walk (a few hundred entries).
-# Why: the graphics ledger is 2.4-3.9 GB of Ocarina of Time's footprint on an iPhone 18 Pro (fork) and 5.2 GB GPU allocated in ours; this says which pools are wired and why, to decide what can leave
-#   the set. Default: on (a line per 600 frames, about 30 s at 20 fps).
-# Shader chain: not touched. Checked: patch -p1 --forward --dry-run, no fuzz, in the series; nvn_mtl.m passes clang -fsyntax-only -fobjc-arc with the host's include paths. NOT run.
-
-# REVISION 2 (2026-11-21, review L5): pool_census formatted floating-point values ("%.0f" of MB and ages as doubles) in a hook that runs on the guest thread's small stack, which the file's own
-#   comment above (mtl_mem_stat) asks to avoid: sizes are now whole MB (bytes + 512 KB) >> 20, ages whole seconds; the line reads as before. Test: t_pool_census (12 checks: the line over three pool
-#   entries, and a source guard that pool_census holds no double, no "%.0f", no "1e9"; `make -C dm/gfx/tests GAME=<profile> check_t_pool_census`).
-
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 7fbebae..3d33baa 100644
+index 23382f6..cc2d95c 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -9570,7 +9570,37 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
+@@ -11047,7 +11047,37 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
  };
  static dispatch_data_t g_msl_slot_data[MSL_MAX_LIBS];
  #define g_msl_img_whole_state (g_msl_slots[0].whole_state)
@@ -64,10 +41,10 @@ index 7fbebae..3d33baa 100644
      sys_mem_t sm = sys_mem();
      unsigned long long dr = rss_mb > last_rss ? rss_mb - last_rss : last_rss - rss_mb, dg = gpu > last_gpu ? gpu - last_gpu : last_gpu - gpu, dw = sm.wired > last_wired ? sm.wired - last_wired : last_wired - sm.wired;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 142034c..8318a91 100644
+index ea1723c..6fba354 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -852,6 +852,9 @@ check_t_pso_tail_resume: t_pso_tail_resume
+@@ -859,6 +859,9 @@ check_t_pso_tail_resume: t_pso_tail_resume
  # dm/host/dm_envflag.h (engine-patches/0415, review L7): one reading of on / off switches, no GPU
  t_env_flag: t_env_flag.c ../../host/dm_envflag.h
  	clang -O1 -Wall -Wextra -Werror -o $@ t_env_flag.c

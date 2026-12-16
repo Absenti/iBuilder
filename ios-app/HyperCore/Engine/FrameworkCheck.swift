@@ -107,6 +107,60 @@ enum FrameworkCheck {
         return (prev.chain.isEmpty ? app.chain : prev.chain, id.isEmpty ? app.frameworkId : id)
     }
 
+    /// The stamp says stage 4b signed the framework ad hoc, for export only (`signature=adhoc-export`: no .p12 imported at build time, ibuilder-pipeline
+    /// markers.rs).  The boot refuses such a framework (boot.rs, `framework_is_export_only`), so « Jouer » says why instead of a launch that never starts.
+    static func isExportOnly(_ text: String?) -> Bool {
+        for raw in (text ?? "").split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard let eq = line.firstIndex(of: "="), eq != line.startIndex else { continue }
+            if line[..<eq].trimmingCharacters(in: .whitespaces) == "signature" {
+                return line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces) == "adhoc-export"
+            }
+        }
+        return false
+    }
+
+    /// The framework of the built game `titleID` (the active one in Documents, else its slot) is signed ad hoc for export only.
+    static func exportOnly(titleID: String) -> Bool {
+        let tid = titleID.uppercased()
+        let stamp: URL
+        if BuildSlots.isActive(tid) {
+            stamp = stampURL
+        } else if BuildSlots.hasSlot(tid) {
+            stamp = BuildSlots.slotDir(tid).appendingPathComponent("gameapp.framework")
+        } else {
+            return false
+        }
+        return isExportOnly(try? String(contentsOf: stamp, encoding: .utf8))
+    }
+
+    /// Strips `signature=adhoc-export` from a `gameapp.framework` stamp after a successful in-place
+    /// re-sign, preserving every other line (`app_build`, `framework_id`, `shader_chain`, etc.) verbatim.
+    static func removingExportOnlySignature(_ text: String) -> String {
+        var kept: [Substring] = []
+        for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if let eq = line.firstIndex(of: "="), eq != line.startIndex,
+               line[..<eq].trimmingCharacters(in: .whitespaces) == "signature",
+               line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces) == "adhoc-export" {
+                continue
+            }
+            kept.append(raw)
+        }
+        return kept.joined(separator: "\n")
+    }
+
+    static var exportOnlyReason: String {
+        exportOnlyReason(hasIdentity: false)
+    }
+
+    static func exportOnlyReason(hasIdentity: Bool) -> String {
+        if hasIdentity {
+            return String(localized: "Ce build est signé ad hoc (export seulement) : il ne peut pas se lancer ici tel quel. Touche « Re-signer avec le .p12 » ci-dessous pour le signer avec ton certificat sans tout reconstruire.")
+        }
+        return String(localized: "Ce build est signé ad hoc (aucun certificat .p12 importé) : il sert seulement à l'export et ne peut pas se lancer ici. Importe ton certificat .p12 ci-dessous, puis re-signe le jeu sans tout reconstruire.")
+    }
+
     static func parsePreviousEngine(_ out: String) -> PreviousEngine {
         if out == "ok" { return PreviousEngine(bootable: true, chain: "", reason: "") }
         if out.hasPrefix("ok ") { return PreviousEngine(bootable: true, chain: String(out.dropFirst(3)), reason: "") }

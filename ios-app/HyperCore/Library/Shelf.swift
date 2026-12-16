@@ -107,6 +107,40 @@ final class Shelf: ObservableObject {
     @Published var preparing: String?
     /// bumped whenever UI preferences affecting sorting/badges (e.g. favorites) change
     @Published var prefsVersion: Int = 0
+    /// bumped when the background disk snapshot for `items(...)` finishes refreshing
+    @Published private var diskGen: Int = 0
+
+    private struct DiskSnapshot {
+        var sourceByGameId: [String: String] = [:]
+        var dlcFileNamesByTid: [String: [String]] = [:]
+        var dlcListExistsByTid: Set<String> = []
+        var fw: FrameworkCheck.Facts = FrameworkCheck.Facts(state: .none)
+        var prevEngineByGameId: [String: (bootable: Bool, chain: String, reason: String)] = [:]
+        var updateAvailableByGameId: Set<String> = []
+    }
+
+    private struct ItemsCacheKey: Equatable {
+        var games: [String]
+        var imports: [String]
+        var externals: [String]
+        var remotes: [String]
+        var downloads: [String]
+        var chainCurrent: String?
+        var chainBuilding: Bool
+        var chainFractionMilli: Int
+        var chainPaused: String?
+        var hidden: Set<String>
+        var prefsVersion: Int
+        var diskGen: Int
+        var remoteCoversRevision: Int
+    }
+
+    private var diskSnapshot: DiskSnapshot?
+    private var diskKey = ""
+    private var diskRefreshedAt: Date = .distantPast
+    private var diskRefreshInFlight = false
+    private var cachedItemsKey: ItemsCacheKey?
+    private var cachedItems: [ShelfItem] = []
     /// Dynamic ambient glow hue matching the currently focused game in Library Cover Flow. Kept in `FocusGlow`, NOT published here: it changes
     /// for every cover slid past the centre, and a change of the shelf re-renders every view observing it (the whole Library recomputed its items).
     var focusedGlow: Color {
@@ -291,20 +325,146 @@ final class Shelf: ObservableObject {
         return FrameworkCheck.previousEngine(stampAt: FrameworkCheck.stampURL, titleID: g.id, flags: g.flags).bootable ? nil : fw.staleReason
     }
 
+    /// Refreshes all disk-backed metadata used by `items(...)` (`source.txt`, `dlc.list`, `FrameworkCheck`, `update.used`)
+    /// off the main thread so SwiftUI `body` renders never perform filesystem I/O.
+    private func scheduleDiskRefresh(key: String, games: [GameEntry], imports: [ImportEntry], externals: [ExternalGame]) {
+        guard !diskRefreshInFlight else { return }
+        diskRefreshInFlight = true
+        let gameSpecs = games.map { ($0.id, $0.built, $0.inSlot, $0.flags) }
+        let importSpecs = imports.map { ($0.id, $0.titleId, $0.meta, $0.size) }
+        let externalTids = externals.compactMap { Self.tid(of: $0)?.uppercased() }
+        Task.detached(priority: .utility) { [weak self] in
+            var snap = DiskSnapshot()
+            let fm = FileManager.default
+            for (gid, _, _, _) in gameSpecs {
+                let url = Engine.gameDir(gid).appendingPathComponent("source.txt")
+                if let text = try? String(contentsOf: url, encoding: .utf8),
+                   let first = text.split(whereSeparator: \.isNewline).first {
+                    let trimmed = first.trimmingCharacters(in: .whitespaces)
+                    if !trimmed.isEmpty { snap.sourceByGameId[gid] = trimmed }
+                }
+            }
+            let dlcListing = DLCStore.listing()
+            var tidsToCheck = Set(gameSpecs.map { $0.0.uppercased() })
+            for tid in externalTids where !tid.isEmpty { tidsToCheck.insert(tid) }
+            var updatesByBase: [String: [ImportEntry]] = [:]
+            for (iid, titleId, meta, size) in importSpecs {
+                let fname = URL(fileURLWithPath: iid).lastPathComponent
+                let tid = (titleId ?? FolderScan.titleId(in: fname))?.uppercased()
+                if let tid, !tid.isEmpty { tidsToCheck.insert(tid) }
+                let kind = ContentKind.of(meta: meta, titleId: tid)
+                if case .update(let of) = kind {
+                    updatesByBase[of, default: []].append(ImportEntry(id: iid, name: fname, size: size, kind: "", titleId: titleId, meta: meta))
+                }
+            }
+            for tid in tidsToCheck {
+                if DLCStore.listExists(tid) { snap.dlcListExistsByTid.insert(tid) }
+                let stored = DLCStore.files(tid, listing: dlcListing)
+                if !stored.isEmpty {
+                    snap.dlcFileNamesByTid[tid] = stored.map(\.lastPathComponent)
+                }
+            }
+            let fw = FrameworkCheck.current()
+            snap.fw = fw
+            if fw.state == .stale {
+                for (gid, built, inSlot, flags) in gameSpecs where built && !inSlot {
+                    let prev = FrameworkCheck.previousEngine(stampAt: FrameworkCheck.stampURL, titleID: gid, flags: flags)
+                    snap.prevEngineByGameId[gid] = (prev.bootable, prev.chain, prev.reason)
+                }
+            }
+            for (gid, built, _, _) in gameSpecs where built {
+                if let upds = updatesByBase[gid.uppercased()], !upds.isEmpty {
+                    let candidates = upds.map { e -> UpdateSelectionLogic.Candidate in
+                        let u = URL(fileURLWithPath: e.id)
+                        let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                        let ver: UInt32? = e.meta?.kind == .patch ? e.meta?.version : nil
+                        return UpdateSelectionLogic.Candidate(
+                            path: e.id, name: u.lastPathComponent, metaVersion: ver,
+                            size: vals?.fileSize.map(Int64.init) ?? e.size, modifiedAt: vals?.contentModificationDate
+                        )
+                    }
+                    if let best = UpdateSelectionLogic.selectNewest(candidates),
+                       UpdateSelectionLogic.BuiltUpdateStamp.needsRebuild(gameDir: Engine.gameDir(gid), currentUpdate: best) {
+                        snap.updateAvailableByGameId.insert(gid)
+                    }
+                }
+            }
+            _ = fm
+            await MainActor.run {
+                guard let self else { return }
+                self.diskRefreshInFlight = false
+                self.diskSnapshot = snap
+                self.diskKey = key
+                self.diskRefreshedAt = Date()
+                self.diskGen &+= 1
+            }
+        }
+    }
+
     func items(library: LibraryStore, sources: SourceStore, chain: ChainRunner, queue: BuildQueue) -> [ShelfItem] {
         let hidden = UIPrefs.hidden
+        let gamesKey = library.games.map { "\($0.id)|\($0.built)|\($0.name)|\($0.flags)|\($0.inSlot)|\($0.slotStaleReason ?? "")|\($0.icon?.count ?? 0)" }
+        let importsKey = library.imports.map { "\($0.id)|\($0.size)|\($0.titleId ?? "")|\($0.icon?.count ?? 0)" }
+        let externalsKey = library.externals.map { "\($0.id)|\($0.size)|\($0.titleId ?? "")" }
+        let dKey = "\(gamesKey.joined(separator: ";"))#\(importsKey.joined(separator: ";"))#\(externalsKey.joined(separator: ";"))#\(chain.buildRunning)#\(prefsVersion)"
+        if diskSnapshot == nil || diskKey != dKey || Date().timeIntervalSince(diskRefreshedAt) > 3.0 {
+            scheduleDiskRefresh(key: dKey, games: library.games, imports: library.imports, externals: library.externals)
+        }
+        let cacheKey = ItemsCacheKey(
+            games: gamesKey,
+            imports: importsKey,
+            externals: externalsKey,
+            remotes: sources.files.map { "\($0.id)|\($0.size)|\($0.titleId ?? "")" },
+            downloads: sources.downloads.map { "\($0.key)|\($0.value.done)|\($0.value.total)|\(Int($0.value.rate))" }.sorted(),
+            chainCurrent: chain.currentContainer,
+            chainBuilding: chain.buildRunning,
+            chainFractionMilli: Int((chain.stageFraction * 1000).rounded()),
+            chainPaused: chain.pausedContainer,
+            hidden: hidden,
+            prefsVersion: prefsVersion,
+            diskGen: diskGen,
+            remoteCoversRevision: RemoteCovers.shared.revision
+        )
+        if cachedItemsKey == cacheKey {
+            return cachedItems
+        }
+        let disk = diskSnapshot ?? DiskSnapshot()
         var out: [ShelfItem] = []
         var usedImports = Set<String>()
         var updates: [String: [ImportEntry]] = [:]   // base id -> update files
         var dlcs: [String: Int] = [:]
         var baseImports: [ImportEntry] = []
+        // Use the background-refreshed `source.txt` map so `body` never performs filesystem I/O.
+        let sourceByGameId = disk.sourceByGameId
+        var tidsByImportId: [String: Set<String>] = [:]
+        var kindByImportId: [String: ContentKind] = [:]
+        var fileByImportId: [String: String] = [:]
+        tidsByImportId.reserveCapacity(library.imports.count)
+        kindByImportId.reserveCapacity(library.imports.count)
+        fileByImportId.reserveCapacity(library.imports.count)
+        for e in library.imports {
+            let fname = URL(fileURLWithPath: e.id).lastPathComponent
+            fileByImportId[e.id] = fname
+            let nameTid = FolderScan.titleId(in: fname)?.uppercased()
+            var set = Set<String>()
+            if let t = e.titleId { set.insert(t.uppercased()) }
+            if let t = nameTid { set.insert(t) }
+            tidsByImportId[e.id] = set
+            kindByImportId[e.id] = ContentKind.of(meta: e.meta, titleId: e.titleId ?? nameTid)
+        }
+        func fastTie(_ e: ImportEntry, to g: GameEntry) -> Int {
+            let file = fileByImportId[e.id] ?? URL(fileURLWithPath: e.id).lastPathComponent
+            if let src = sourceByGameId[g.id], src.caseInsensitiveCompare(file) == .orderedSame { return 2 }
+            return (tidsByImportId[e.id]?.contains(g.id.uppercased()) ?? false) ? 1 : 0
+        }
         for e in library.imports {
             // a file that is a built game's own source (by source.txt or by id) is that game, whatever kind its head's id reads as; an update / DLC whose
             // name carries the game's id is not (`PackageMetaLogic.isBuiltGameFile`)
+            let kind = kindByImportId[e.id] ?? .base
             if library.games.contains(where: {
-                PackageMetaLogic.isBuiltGameFile(tie: Self.tie(e, to: $0), metaKind: e.meta?.kind, kind: Self.contentKind(of: e), headTitleId: e.titleId, gameId: $0.id)
+                PackageMetaLogic.isBuiltGameFile(tie: fastTie(e, to: $0), metaKind: e.meta?.kind, kind: kind, headTitleId: e.titleId, gameId: $0.id)
             }) { baseImports.append(e); continue }
-            switch Self.contentKind(of: e) {
+            switch kind {
             case .update(let of): updates[of, default: []].append(e); usedImports.insert(e.id)
             case .dlc(let of): dlcs[of, default: 0] += 1; usedImports.insert(e.id)
             case .base: baseImports.append(e)
@@ -320,27 +480,25 @@ final class Shelf: ObservableObject {
             case .base: baseExternals.append(ext)
             }
         }
-        // games/ and imports/ listed once for every game's DLCs, not once per game (`DLCStore.files`)
-        let dlcListing = DLCStore.listing()
         func extras(_ id: String?) -> String? {
             guard let id = id?.uppercased(), !id.isEmpty else { return nil }
             var parts: [String] = []
             if updates[id] != nil || externalUpdates[id] != nil { parts.append(String(localized: "mise à jour")) }
-            let storedDLCs = DLCStore.files(id, listing: dlcListing)
+            let storedDLCNames = disk.dlcFileNamesByTid[id] ?? []
             let extDLCPaths = externalDLCs[id]?.map(\.name) ?? []
-            let dlcCount = Set(storedDLCs.map(\.lastPathComponent) + extDLCPaths).count
-            let totalDLC = (dlcCount > 0 || DLCStore.listExists(id)) ? dlcCount : (dlcs[id] ?? 0)
+            let dlcCount = Set(storedDLCNames + extDLCPaths).count
+            let totalDLC = (dlcCount > 0 || disk.dlcListExistsByTid.contains(id)) ? dlcCount : (dlcs[id] ?? 0)
             if totalDLC > 0 { parts.append("\(totalDLC) DLC") }
             return parts.isEmpty ? nil : parts.joined(separator: " · ")
         }
         /// the import of a built game: its source.txt first, then the same title id, then the same name
         func importFor(_ g: GameEntry) -> ImportEntry? {
             for want in [2, 1] {
-                if let e = baseImports.first(where: { Self.tie($0, to: g) == want }) { return e }
+                if let e = baseImports.first(where: { fastTie($0, to: g) == want }) { return e }
             }
             return baseImports.first { $0.name.caseInsensitiveCompare(g.name) == .orderedSame }
         }
-        func fileOf(_ e: ImportEntry) -> String { URL(fileURLWithPath: e.id).lastPathComponent }
+        func fileOf(_ e: ImportEntry) -> String { fileByImportId[e.id] ?? URL(fileURLWithPath: e.id).lastPathComponent }
         /// a built game opened in place (no import): its bookmark, by title id, then by name. Without it the built game had no container: « Build » after an
         /// engine update did nothing, « Reconstruire » was greyed out (the bookmark's own row is left out, its title id being a built game's)
         func externalFor(_ g: GameEntry) -> ExternalGame? {
@@ -349,23 +507,29 @@ final class Shelf: ObservableObject {
         }
         /// a built game whose local file was removed, when a base copy still sits on a NAS source:
         /// attached to the built item so the game sheet can offer « Télécharger depuis la NAS » instead of only a greyed « Reconstruire »
-        let baseRemotes = sources.files.filter { r in
+        var baseRemoteByTid: [String: RemoteFile] = [:]
+        var untitledBaseRemotes: [RemoteFile] = []
+        for r in sources.files {
             let rTid = (r.titleId ?? FolderScan.titleId(in: r.name))?.uppercased()
-            if case .base = ContentKind.of(titleId: rTid) { return true }
-            return false
+            if case .base = ContentKind.of(titleId: rTid) {
+                if let rTid {
+                    if baseRemoteByTid[rTid] == nil { baseRemoteByTid[rTid] = r }
+                } else {
+                    untitledBaseRemotes.append(r)
+                }
+            }
         }
         func remoteFor(_ g: GameEntry) -> RemoteFile? {
-            if let r = baseRemotes.first(where: { ($0.titleId ?? FolderScan.titleId(in: $0.name))?.caseInsensitiveCompare(g.id) == .orderedSame }) {
-                return r
-            }
-            return baseRemotes.first {
+            if let r = baseRemoteByTid[g.id.uppercased()] { return r }
+            // by name only for a file whose title ID is unknown: one with another ID is another game (another region's release), not this one
+            return untitledBaseRemotes.first {
                 Self.clean($0.display).caseInsensitiveCompare(g.name) == .orderedSame
                     || Self.clean($0.name).caseInsensitiveCompare(g.name) == .orderedSame
             }
         }
 
         // built games
-        let fw = FrameworkCheck.current()
+        let fw = disk.fw
         for g in library.games {
             let entry = importFor(g)
             if let entry { usedImports.insert(entry.id) }
@@ -382,8 +546,7 @@ final class Shelf: ObservableObject {
             var previousOtherChain = g.inSlot && g.slotPreviousEngineOtherChain
             var activeStale = fw.state == .stale
             var activeRefusal: String?
-            if g.built, !g.inSlot, activeStale {
-                let prev = FrameworkCheck.previousEngine(stampAt: FrameworkCheck.stampURL, titleID: g.id, flags: g.flags)
+            if g.built, !g.inSlot, activeStale, let prev = disk.prevEngineByGameId[g.id] {
                 if prev.bootable {
                     activeStale = false
                     previousNote = fw.previousEngineNote
@@ -428,7 +591,7 @@ final class Shelf: ObservableObject {
                     item.downloadState = st
                 }
             }
-            if (entry != nil || item.external != nil), let upd = Self.newestUpdate(updates[g.id.uppercased()] ?? []), g.built, builtWithoutUpdate(g, newest: upd) { item.updateAvailable = true }
+            if (entry != nil || item.external != nil), g.built, disk.updateAvailableByGameId.contains(g.id) { item.updateAvailable = true }
             _ = entry
             out.append(item)
         }
@@ -520,9 +683,12 @@ final class Shelf: ObservableObject {
             }
             out.append(item)
         }
-        return out
+        let final = out
             .filter { !hidden.contains($0.titleId ?? $0.name) || $0.state == .building }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        cachedItemsKey = cacheKey
+        cachedItems = final
+        return final
     }
 
     /// Whether the game's last successful build did not take this update: no `update.used`, or one naming another
@@ -603,6 +769,8 @@ final class Shelf: ObservableObject {
     func play(_ item: ShelfItem) {
         if let why = DeviceCompat.blockReason { notice = why; return }
         guard let g = item.game, g.built, item.state == .built, preparing == nil, !BootRefill.shared.isBusy, !startingPlay else { return }
+        // signed ad hoc for export only (no .p12 at build time): the boot would refuse it, so say what to do instead (FrameworkCheck.exportOnly)
+        if !ExportedGame.isPlayer && FrameworkCheck.exportOnly(titleID: g.id) { notice = FrameworkCheck.exportOnlyReason; return }
         startingPlay = true
         let go = { [weak self] in
             guard let self else { return }

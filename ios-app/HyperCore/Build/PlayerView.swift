@@ -52,6 +52,7 @@ struct PlayerView: View {
     var failure: String? = nil
     let onQuit: () -> Void
     @State private var controls = false
+    @State private var hasFailure = false
     @State private var askQuit = false
     @State private var quitting = false
     @State private var amiiboSheet = false
@@ -236,6 +237,7 @@ struct PlayerView: View {
             }
         }
         .onChange(of: failure) { _, err in
+            hasFailure = (err != nil)
             if err != nil {
                 controls = false
                 gamepad.state.isOpen = false
@@ -245,11 +247,12 @@ struct PlayerView: View {
             a11yPrefs = AccessibilityCard.loadPrefs()
         }
         .onAppear {
+            hasFailure = (failure != nil)
             a11yPrefs = AccessibilityCard.loadPrefs()
             counterMode = InGameLiveBridge.currentCounterMode(gameID: gameID)
             gamepad.state.isOpen = controls
             gamepad.accessibilityPrefsProvider = { AccessibilityCard.loadPrefs() }
-            gamepad.canOpenOverlay = { failure == nil && !quitting && !guideOpen }   // never behind the guide viewer
+            gamepad.canOpenOverlay = { !hasFailure && !quitting && !guideOpen }   // never behind the guide viewer
             gamepad.capabilitiesProvider = { [gameID] in
                 OverlayGamepadCapabilities(
                     hasLowLatency: InGameLiveBridge.isLowLatencySupported,
@@ -257,12 +260,12 @@ struct PlayerView: View {
                     hasPadLayouts: !InGameLiveBridge.offeredPadLayouts().isEmpty,
                     hasGameID: !(gameID ?? "").isEmpty,
                     presetCount: 4,
-                    showApplyAndQuit: !ExportedGame.isPlayer && failure == nil && !(gameID ?? "").isEmpty
+                    showApplyAndQuit: !ExportedGame.isPlayer && !hasFailure && !(gameID ?? "").isEmpty
                 )
             }
             gamepad.onAction = { action in
                 if case .setOpen(let open) = action {
-                    if open && (failure != nil || quitting || guideOpen) {
+                    if open && (hasFailure || quitting || guideOpen) {
                         gamepad.state.isOpen = false
                         return
                     }
@@ -525,7 +528,7 @@ private struct FpsCounterPill: View {
             Circle()
                 .fill(perf.thermal.rawValue >= 2 ? Theme.warn : Theme.ok)
                 .frame(width: 6, height: 6)
-            Text(perf.liveFps.map { String(format: "%.0f i/s", $0) } ?? "-- i/s")
+            Text(String(localized: "\(perf.liveFps.map { String(format: "%.0f", $0) } ?? "--") i/s"))
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                 .foregroundStyle(Theme.text)
         }
@@ -617,7 +620,7 @@ private struct PlayerGameBarOverlay: View {
                 Circle()
                     .fill(perf.thermal.rawValue >= 2 ? Theme.warn : Theme.ok)
                     .frame(width: 7, height: 7)
-                Text(perf.liveFps.map { String(format: "%.0f i/s", $0) } ?? "— i/s")
+                Text(String(localized: "\(perf.liveFps.map { String(format: "%.0f", $0) } ?? "—") i/s"))
                     .font(Theme.display(12, .bold))
                     .foregroundStyle(Theme.text)
                 if size.width >= 520 {
@@ -1004,7 +1007,7 @@ private struct PlayerGameBarOverlay: View {
                     .foregroundStyle(Theme.text)
                     .lineLimit(1)
                 Spacer()
-                Text(perf.liveFps.map { String(format: "%.0f i/s", $0) } ?? "—")
+                Text(perf.liveFps.map { String(localized: "\(String(format: "%.0f", $0)) i/s") } ?? "—")
                     .font(Theme.display(12, .bold))
                     .foregroundStyle(Theme.accent)
             }
@@ -1024,8 +1027,8 @@ private struct PlayerGameBarOverlay: View {
                 let cur = activePreset.isEmpty ? GameSettingsFile.preset(gid) : activePreset
                 let options: [(String, String)] = [
                     ("coolboost", String(localized: "Éco")),
-                    (GameSettingsFile.supports40(gid) ? "quality_40" : "standard",
-                     GameSettingsFile.supports40(gid) ? String(localized: "40 i/s") : "Standard"),
+                    (GameSettingsFile.autoTuneAllows40(gid) ? "quality_40" : "standard",
+                     GameSettingsFile.autoTuneAllows40(gid) ? String(localized: "40 i/s") : "Standard"),
                     ("turbo_fps", String(localized: "Max")),
                     ("memory", String(localized: "Mémoire")),
                 ]
@@ -1220,7 +1223,7 @@ private struct PlayerGameBarOverlay: View {
             onSaveCheckpoint()
         case .selectPreset(let idx):
             guard let gid = gameID, !gid.isEmpty else { return }
-            let keys = ["coolboost", GameSettingsFile.supports40(gid) ? "quality_40" : "standard", "turbo_fps", "memory"]
+            let keys = ["coolboost", GameSettingsFile.autoTuneAllows40(gid) ? "quality_40" : "standard", "turbo_fps", "memory"]
             guard keys.indices.contains(idx) else { return }
             _ = GameSettingsFile.applyBuiltInPreset(keys[idx], to: gid)
             activePreset = keys[idx]
@@ -1319,4 +1322,62 @@ private struct PlayerGameBarOverlay: View {
 
 private extension Notification.Name {
     static let hyperCoreOverlayGamepadAction = Notification.Name("HyperCoreOverlayGamepadAction")
+}
+
+/// Keys read from `Bundle.main` (`Localizable.strings`) by the host dylib's Objective-C in-game
+/// gear menu (`load/front_pad.m`, `front_edit.m`, `front_pads.m`, `front_capture.m`, `cheats_menu.m`).
+/// Referenced here so `scripts/l10n-extract.sh` and `scripts/check-l10n.sh` track every key.
+private enum InGameMenuL10nKeys {
+    static func registerForExtraction(player: Int, name: String, seconds: Int) -> [String] {
+        [
+            // front_pad.m
+            String(localized: "Docké"),
+            String(localized: "Ajuster"),
+            String(localized: "Remplir l'écran"),
+            String(localized: "Mettre le jeu en pause un instant"),
+            String(localized: "Continuer à jouer (affiché juste après)"),
+            String(localized: "Désactivé (affiché sans)"),
+            String(localized: "Frame generation, mémoire, résolution : dans les réglages du jeu (prochain lancement)"),
+            String(localized: "Afficher les fps"),
+            String(localized: "HUD perf"),
+            // front_edit.m
+            String(localized: "Modifier les contrôles"),
+            String(localized: "Par défaut"),
+            String(localized: "Portrait : glisse ou pince un contrôle"),
+            String(localized: "Paysage : glisse ou pince un contrôle"),
+            String(localized: "Impossible d'enregistrer la disposition"),
+            String(localized: "Enregistré par défaut pour les jeux sans disposition propre"),
+            // front_pads.m
+            String(localized: "Manettes"),
+            String(localized: "Aucune manette connectée : les contrôles tactiles sont joueur 1"),
+            String(localized: "Joueur \(player)"),
+            String(localized: "Joueur \(player) : \(name)"),
+            String(localized: "Joueur \(player) : boutons"),
+            String(localized: "Numéro de joueur"),
+            String(localized: "Reconfigurer les boutons"),
+            String(localized: "Réinitialiser les boutons"),
+            String(localized: "\(name). Touche un bouton Switch, puis appuie sur le bouton voulu."),
+            String(localized: "Appuie sur un bouton de la manette…"),
+            String(localized: "aucun"),
+            // front_capture.m
+            String(localized: "Enregistrer un clip"),
+            String(localized: "Arrêter l'enregistrement"),
+            String(localized: "Garder les 30 dernières s prêtes"),
+            String(localized: "Enregistrer les 30 dernières s"),
+            String(localized: "Accès à Photos désactivé : autorise l'ajout dans Réglages › Confidentialité › Photos"),
+            String(localized: "Aucune image à enregistrer pour l'instant"),
+            String(localized: "Capture enregistrée dans Photos"),
+            String(localized: "Impossible d'enregistrer la capture"),
+            String(localized: "L'enregistrement d'écran n'est pas disponible ici"),
+            String(localized: "L'enregistrement n'a pas démarré"),
+            String(localized: "Enregistrement en cours : ouvre le menu et touche Arrêter l'enregistrement"),
+            String(localized: "Aucun clip n'a été conservé"),
+            String(localized: "Impossible de démarrer le buffer de clip"),
+            String(localized: "Aucun clip enregistré : le buffer était désactivé ou vide"),
+            String(localized: "Les \(seconds) dernières secondes sont dans Photos"),
+            String(localized: "Impossible d'enregistrer le clip"),
+            // cheats_menu.m
+            String(localized: "Cheats"),
+        ]
+    }
 }

@@ -16,7 +16,12 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+case "$TARGET_DIR" in /*) ;; *) TARGET_DIR="$PWD/$TARGET_DIR" ;; esac
 OUT="${1:-$TARGET_DIR/dist/ios}"
+case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
+if [ -n "${FFI_CACHE_DIR:-}" ]; then
+  case "$FFI_CACHE_DIR" in /*) ;; *) FFI_CACHE_DIR="$PWD/$FFI_CACHE_DIR" ;; esac
+fi
 FEATURES="${FEATURES-real-stages}"
 TARGETS="${TARGETS:-aarch64-apple-ios aarch64-apple-ios-sim}"
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
@@ -47,8 +52,8 @@ feat=()
 [ -n "$FEATURES" ] && feat=(--features "$FEATURES")
 
 # ---- the cache (lever 17): the library of the previous build is reused ONLY when everything that goes into it is exactly the same ------------------------------------------------------
-# The key, one line per ingredient so a MISS can say which one changed: the sha256 of each of the crates' sources (src/, include/, Cargo.toml, build.rs: the same fingerprints build-app.sh
-# prints as the tree id), Cargo.lock, the workspace Cargo.toml (profiles) and any .cargo/config*, `rustc -vV` and `cargo -V`, RUSTFLAGS (which carry the path remaps), the cargo features,
+# The key, one line per ingredient so a MISS can say which one changed: the sha256 of each of the crates' sources (src/, include/, c/, vendor/, Cargo.toml, build.rs: the same fingerprints build-app.sh
+# prints as the tree id), contracts/host-surface.tsv, Cargo.lock, the workspace Cargo.toml (profiles) and any .cargo/config*, `rustc -vV` and `cargo -V`, RUSTFLAGS (which carry the path remaps), the cargo features,
 # the target, the build-related environment (CARGO_*, RUSTC*, CC/CFLAGS, IPHONEOS_*, SDKROOT), the iPhoneOS/simulator SDK and the C compiler (the crates compile C), and the sha256 of this
 # script and of scripts/lib-hash.sh. A key that differs by one byte is a miss and cargo runs. FFI_CACHE=0 never looks at the cache and never writes to it.
 . "$ROOT/scripts/lib-hash.sh"
@@ -57,7 +62,7 @@ sha_of() { shasum -a 256 | cut -d' ' -f1; }
 ffi_key() {   # $1 = rust target; prints the key text
   local t="$1" sdk
   case "$t" in aarch64-apple-ios) sdk=iphoneos ;; *) sdk=iphonesimulator ;; esac
-  echo "key-format 2"
+  echo "key-format 3"
   echo "target $t"
   echo "features ${FEATURES:-<none>}"
   echo "rustflags $(printf '%s' "$CARGO_ENCODED_RUSTFLAGS" | tr '\037' ' ')"
@@ -69,6 +74,7 @@ ffi_key() {   # $1 = rust target; prints the key text
   echo "env $(env | grep -E '^(CARGO_|RUSTC|RUSTUP_|CC|CXX|AR|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS|TARGET_|HOST_|CRATE_|IPHONEOS_|SDKROOT|MACOSX_|DEVELOPER_DIR|LIBRARY_PATH)' | grep -v '^CARGO_TARGET_DIR=' | LC_ALL=C sort | tr '\n' '|')"
   echo "Cargo.lock $(sha_of < Cargo.lock)"
   echo "Cargo.toml $(sha_of < Cargo.toml)"
+  echo "host-surface $(file_sha_or_dash "$ROOT/contracts/host-surface.tsv")"
   # every cargo config cargo itself would read: ./.cargo and the .cargo of each parent folder of the checkout, then $CARGO_HOME (review r5 L4)
   echo "cargo-config $( { d="$PWD"; while :; do cat "$d/.cargo/config" "$d/.cargo/config.toml" 2>/dev/null || true; [ "$d" = / ] && break; d="$(dirname "$d")"; done
                           cat "${CARGO_HOME:-$HOME/.cargo}/config" "${CARGO_HOME:-$HOME/.cargo}/config.toml" 2>/dev/null || true; } | sha_of)"

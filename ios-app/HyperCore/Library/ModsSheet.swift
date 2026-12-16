@@ -67,7 +67,12 @@ struct ModsSheet: View {
             }
         }
         .safeFileImporter(isPresented: $picking, allowedContentTypes: [.zip, .folder]) { result in
-            if case .success(let url) = result { run(url) }
+            switch result {
+            case .success(let url):
+                run(url)
+            case .failure(let error):
+                report = (String(localized: "Non ajouté"), error.localizedDescription)
+            }
         }
         .alert(report?.title ?? "", isPresented: Binding(get: { report != nil }, set: { if !$0 { report = nil } })) {
             Button("OK") { report = nil }
@@ -126,12 +131,15 @@ struct ModsSheet: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(Theme.warn)
-                    Text(built ? "Patchs de code modifiés : reconstruction requise" : "Appliqués au prochain build")
+                    // an exported app cannot rebuild: its code patches are the ones built into it, only RomFS files and cheats change here
+                    Text(ExportedGame.isPlayer
+                         ? "Les patchs de code (exefs) ne s'appliquent pas dans une app exportée : seuls les fichiers RomFS et les cheats sont pris en compte. Ajoute-les dans iBuilderNX puis réexporte."
+                         : (built ? "Patchs de code modifiés : reconstruction requise" : "Appliqués au prochain build"))
                         .font(Theme.body(12, .medium))
                         .foregroundStyle(Theme.warn)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
-                    if built {
+                    if built && !ExportedGame.isPlayer {
                         Button("Reconstruire") { dismiss(); onRebuild() }
                             .font(Theme.display(12, .bold))
                             .foregroundStyle(Theme.onAccent)
@@ -144,7 +152,7 @@ struct ModsSheet: View {
                 .padding(10)
                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.warn.opacity(0.12)))
                 .accessibilityIdentifier("mods-note")
-            } else {
+            } else if !ExportedGame.isPlayer {
                 Text("Rien à reconstruire : les patchs actifs sont à jour.")
                     .font(Theme.body(12))
                     .foregroundStyle(Theme.dim)
@@ -177,9 +185,9 @@ struct ModsSheet: View {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
                             Text(mod.name).font(Theme.body(15, .semibold)).foregroundStyle(Theme.text)
-                            if !mod.patches.isEmpty { typePill("Code", tint: gameAccent) }
-                            if !mod.cheats.isEmpty { typePill("Cheat", tint: Theme.warn) }
-                            if mod.patches.isEmpty && mod.cheats.isEmpty { typePill("RomFS", tint: Theme.ok) }
+                            if mod.exefsFiles > 0 || !mod.patches.isEmpty { typePill("Code", tint: gameAccent) }
+                            if mod.cheatFiles > 0 || !mod.cheats.isEmpty { typePill("Cheat", tint: Theme.warn) }
+                            if mod.romfsFiles > 0 { typePill("RomFS", tint: Theme.ok) }
                         }
                         if !mod.summary.isEmpty {
                             Text(mod.summary).font(Theme.body(12)).foregroundStyle(Theme.muted)

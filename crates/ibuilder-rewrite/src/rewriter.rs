@@ -338,13 +338,15 @@ pub struct Rw<'o> {
     /// the function a MATCH_FRAME_STEP rule matched (`FS_MATCH`)
     pub fs_match: Option<crate::stubs::FsMatch>,
     /// the function a MATCH_STUBS rule matched (`STUB_MATCH`)
-    pub stub_match: Option<crate::stubs::FsMatch>,
+    pub stub_matches: Vec<crate::stubs::FsMatch>,
     /// the shared (sdk_patches.py / engine_patches.py) MATCH_STUBS groups that matched (`SHARED_STUB_MATCHES`)
     pub shared_stub_matches: Vec<crate::stubs::FsMatch>,
     pub native_fps_blocked: bool,
     pub match_tsv: Option<String>,
     /// the applied cuts that exist only to fit an iPhone's alias region (`ALIAS_APPLIED`): (offset, old, new), fixups ALIAS_CUT rows
     pub alias_applied: Vec<(i64, String, String)>,
+    /// runtime-selectable 60 fps cuts (`FPS_CUTS`): compiled into patch-area trampolines reading `TIMING_PAGE` (`FPS_CUT_MODE`)
+    pub fps_cuts: Vec<CutRow>,
     // spin waits: (head, back-edges that enter the copy, instructions) and the text words they cover
     pub spin_sites: Vec<(i64, Vec<i64>, usize)>,
     pub spin_words: Vec<i64>,
@@ -674,11 +676,12 @@ pub fn rewrite_once(file: &[u8], file_name: &str, name: &str, opts: &Options) ->
         render_scale: 0,
         fs_capabilities: Vec::new(),
         fs_match: None,
-        stub_match: None,
+        stub_matches: Vec::new(),
         shared_stub_matches: Vec::new(),
         native_fps_blocked: false,
         match_tsv: None,
         alias_applied: Vec::new(),
+        fps_cuts: Vec::new(),
         spin_sites: Vec::new(),
         spin_words: Vec::new(),
     };
@@ -962,6 +965,7 @@ impl Rw<'_> {
         let registered = patches::cuts_for(&self.build_id);
         // ALIAS_CUTS: those of the build's CUTS that exist only to fit an iPhone's small alias region (and the cuts of matched alias_only rules, below)
         let mut alias_offs: Vec<i64> = patches::alias_cuts_for(&self.build_id).to_vec();
+        let mut fps60_offs: Vec<i64> = Vec::new();
         let mut stray: Vec<i64> = alias_offs
             .iter()
             .copied()
@@ -1039,6 +1043,7 @@ impl Rw<'_> {
                 Some(&mut outcomes),
                 true,
                 Some(&mut alias_offs),
+                Some(&mut fps60_offs),
             )
             .map_err(|e| Fail::new(e.0))?;
             let r2 = matching::resolve_in(
@@ -1048,6 +1053,7 @@ impl Rw<'_> {
                 Some(&mut sdk_outcomes),
                 false,
                 Some(&mut alias_offs),
+                Some(&mut fps60_offs),
             )
             .map_err(|e| Fail::new(e.0))?;
             for l in lines {
@@ -1078,17 +1084,49 @@ impl Rw<'_> {
                 self.match_tsv = Some(t);
             }
         }
+        if !fps60_offs.is_empty() && self.name != "main" {
+            return Err(Fail::new(format!(
+                "fps_60 MATCH_CUTS are only supported on main (got {})",
+                self.name
+            )));
+        }
+        let mut fps_cuts: Vec<CutRow> = Vec::new();
+        let mut static_cuts: Vec<CutRow> = Vec::with_capacity(cuts.len());
+        for c in cuts {
+            if fps60_offs.contains(&c.off) {
+                fps_cuts.push(c);
+            } else {
+                static_cuts.push(c);
+            }
+        }
+        cuts = static_cuts;
         // the frame step of a main with no FRAME_STEP of its build, placed by the function it patches (MATCH_FRAME_STEP)
         crate::stubs::locate(self)?;
-        // The frame step state page is the page after the key page. An appended patch area starts on the first 64 KB
-        // boundary after the key page, which is that page itself when the key page ends on such a boundary: a main that gets the
-        // state page then starts its patch area 64 KB later.
-        if crate::stubs::has_frame_step(self)
-            && self.name == "main"
-            && !self.far
-            && self.patch_off < self.key_page_off + 0x4000 + 0x1000
-        {
-            self.patch_off += 0x10000;
+        let has_fs = self.name == "main" && crate::stubs::has_frame_step(self);
+        let timing_page = self.key_page_off + 0x4000;
+        if !fps_cuts.is_empty() && has_fs {
+            self.say(format!(
+                "[RED] {}: fps_60 cuts conflict with another timing-page user; keeping the original timing",
+                self.name
+            ));
+            fps_cuts.clear();
+        }
+        if !fps_cuts.is_empty() && timing_page - self.patch_off.min(0) >= (1i64 << 32) {
+            self.say(format!(
+                "[RED] {}: fps_60 timing page is out of range; keeping the original timing",
+                self.name
+            ));
+            fps_cuts.clear();
+        }
+        self.fps_cuts = fps_cuts;
+        // Keep the timing data on the writable page just after the key page. When that
+        // is also the start of the appended patch area, move the executable area up.
+        if has_fs || !self.fps_cuts.is_empty() {
+            if self.far {
+                self.image_size = self.image_size.max(timing_page + 0x4000);
+            } else if self.patch_off == timing_page {
+                self.patch_off += 0x10000;
+            }
         }
         self.alias_applied = cuts
             .iter()

@@ -1,15 +1,17 @@
-# engine-patches-next only (2026-12-10, rebase on nxnative 12809b7d0fa1 + LNPANDY/NX2Apple 3eaf86bc main): the tests of our patches follow two upstream changes.
-# t_pso_warm.m (0585/0591 cases): the compute pipelines' cache key now carries FN_OFF_SPARSE (upstream: the common pipeline is FN_OFF_BORDER | FN_OFF_SPARSE), as dispatch_pso and the prewarm already build it.
-# t_vk_msl_src.m (0538 case): spec_fn takes upstream 1b7ed330's library argument; nil is the game's library, through layer_fn_cv as before.
-# t_oodle.c (upstream's standalone test over hle_oodle.c): no-op load_modules, guest_thread_init and dm_modules_teardown, which 0557's dm_oodle_open/decode call and the test never reaches.
-#
-# WHAT IT CHANGES: dm/gfx/tests/t_pso_warm.m, dm/gfx/tests/t_vk_msl_src.m, dm/host/tests/t_oodle.c (tests only). Chain identity unchanged.
-
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
-index 53373c6..ef79a43 100644
+index b3630f1..d509c16 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
-@@ -607,7 +607,7 @@ static void ndve_lazy_case(NSString *dir) {
+@@ -540,7 +540,7 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
+             atomic_store(&g_warm_compile_only, 1);
+             atomic_store(&g_warm_running, 1);
+             long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(@[manifest], &lines);
+-            warm_prepare(tasks, lines);
++            warm_prepare(tasks, (long)tasks.count, lines);
+             warm_finish();
+             EXPECT("compact compile-only: recaptured compacted entries", 1, atomic_load(&g_compacted) >= 1);
+             EXPECT("compact compile-only: no compaction failure", 0, atomic_load(&g_compact_bad));
+@@ -753,7 +753,7 @@ static void ndve_lazy_case(NSString *dir) {
          EXPECT("NDVE convolution handed back to the game: its pipeline", 1, ps != nil);
          EXPECT("NDVE convolution handed back: function and argument encoder as a full load's", 1,
                 lazy->fn != nil && !lazy->fn_lazy && lazy->arg_len == eager->arg_len && (lazy->ae != nil) == (eager->ae != nil) && [lazy->fn.name isEqualToString:eager->fn.name]);
@@ -18,7 +20,7 @@ index 53373c6..ef79a43 100644
          EXPECT("NDVE convolution: its pipeline kept", 1, hm_get_id(&g_cps, &k) == ps);
          EXPECT("NDVE convolution: the next dispatch finds it", 1, dispatch_pso(lazy) == ps);
      }
-@@ -648,9 +648,9 @@ static void ab_case(NSString *dir) {
+@@ -794,9 +794,9 @@ static void ab_case(NSString *dir) {
      EXPECT("NDVE convolution prewarmed in full", 1, conv && conv->fn && !conv->fn_lazy);
      for (NvShader *sh in @[pool ?: (id)NSNull.null, conv ?: (id)NSNull.null]) {
          if ((id)sh == NSNull.null) continue;

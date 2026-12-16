@@ -193,7 +193,9 @@ pub fn shader_jobs_for_memory(
     jobs
 }
 
-/// Default `per_job` of `shader_jobs_for_memory`.
+/// Default `per_job` of `shader_jobs_for_memory`. It also holds with AIR emit on: a shader the direct path refuses still goes
+/// through SPIRV-Cross and the post passes, then the AIR translator, with the MSL and the metallib held together, so a job peaks
+/// at least as high as in source mode. Lower it only after a per-thread peak footprint is measured on a device.
 pub const SHADER_PER_JOB: u64 = 450 * MIB;
 
 /// `rewrite_jobs`: threads for the rewrite of the big module (paches/engine/0301, DECISIONS 80). Rust has no GIL, so the thread count

@@ -88,12 +88,15 @@ enum DownloadMetricsFormatter {
         }
         let hours = mins / 60
         let remMins = mins % 60
-        return String(format: "%d h %02d rest.", hours, remMins)
+        return String(format: "%ld h %02ld rest.", hours, remMins)
     }
 
     static func formatTransferred(done: Int64, total: Int64) -> String {
         guard total > 0 else {
-            return ByteCountFormatter.string(fromByteCount: max(0, done), countStyle: .file)
+            let f = ByteCountFormatter()
+            f.countStyle = .file
+            f.allowsNonnumericFormatting = false
+            return f.string(fromByteCount: max(0, done))
         }
         let gb: Double = 1_000_000_000
         let mb: Double = 1_000_000

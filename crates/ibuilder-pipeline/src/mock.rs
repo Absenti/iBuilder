@@ -306,6 +306,7 @@ impl ShaderBackend for MockShaders {
             api: "gl".into(),
             shaders: n,
             lines: vec![],
+            air: 0,
         }))
     }
 }

@@ -1,33 +1,5 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): t_cpu_tex.m / t_pool_chunks.m: upstream's tests taken
-# engine-patches-next only (no counterpart in engine-patches/): what the engine's own self-tests found on the re-cut series (HOST_TESTS=1, 2026-11-29). Applies after 0545.
-#
-# SOURCE (nvn_mtl.m, hle_thread.c):
-#   * 0414's dva_rps / dva_mps / dva_cps replace dev_rps / dev_mps / dev_cps (macros) and did not carry upstream d0824312's guards ("nvn/pipeline: reject missing required render functions": a
-#     descriptor without a vertex function, a mesh descriptor without mesh / fragment function, or a compute pipeline without a compute function, returns a build error instead of reaching Metal,
-#     where the debug layer asserts and a release build is undefined). t_pso_warm caught it (validateWithDevice: vertexFunction must not be nil). The guards are now in dva_rps / dva_mps / dva_cps.
-#   * hle_thread.c lock_acquire_for (used by SignalProcessWideKey 0x1D and WaitProcessWideKeyAtomic 0x1C timeout): adds the SDK 22+ kernel-ID owner lookup fallback that case 0x1A (ArbitrateLock) already has.
-#   * upstream 59fc8445's rop_f16_probe builds a pipeline inside mtl_init through dev_rps, which is 0414's archive path: it opened the device archive there, before the run's
-#     environment was read (DM_PSO_BINARY_ARCHIVE, the memory guard), and counted as a sixth pipeline. It now compiles plainly, as the archive-less engine did.
-# TESTS, ours, fitted to what upstream changed under them:
-#   t_pso_binary_archive (0414): upstream's dm_gfx_suspend writes the archives on a background group (gfx_archive_worker): the test waits for it (nvn_hle_wait_suspend) first;
-#   t_memless (0543): rh_trim_all(&n) is rh_trim_n(1, &n); t_memless_ab (0544): present_now takes ev_val and latch_ts; t_vk_msl_src (0538): spec_fn(fn, si);
-#   t_pso_pending: its fake device lacks supportsBCTextureCompression, which tex_desc -> bc_astc -> no_bc() (NX2Apple 0081) now sends.
-#   t_rt_recycle (line 85, "its heap is what the residency set holds") and t_pool_chunks (line 130, "and into the table a draw already encoded reads") failed the same way on the PURE NX2Apple v1.5.2
-#   tree (nxnative 34a7b06 + its 41 patches, nothing of ours; measured 2026-11-29): both tests assert what upstream changed on purpose, so they are fitted here (the code is not touched):
-#     - t_rt_recycle: res_add_at now adds a placed texture's own descriptor to the residency set beside its heap ("fragment sampling through its views also needs the parent texture descriptor"),
-#       so the check is heap AND texture resident, not heap and not texture;
-#     - t_pool_chunks: a newly read ID goes into a table by copy-on-write (pool_snap_set: "never mutating a buffer an in-flight submission may read"), so the table a draw already encoded reads is
-#       NOT written and the entry is in a fork of it (tb2 != tb, e[301] still the stand-in, e2[301] the new view): the check asserted the in-place write the old code made.
-#   With these, t_pso_pending is fixed above and every test of the host-unit / graphics list passes on the re-cut series (HOST_TESTS=1).
-#   v1.5.3 (2026-12-02) test updates: t_pso_warm (3-arg warm_prepare), t_shmap_warm (g_pso_user_fd & 3-arg warm_prepare), t_memless_ab (14-arg present_now), t_cpu_tex (owner-held retired
-#   descriptor views persist across submissions until treg_drop_transient_all(1)), t_pkg_evict (defer_drain_wait after mtl_drain to avoid completion-handler race).
-# A NEW TEST, t_chain_refuse: a shader library of another translation chain is refused by name and nothing aborts, as the next host (ce42b3f44d72) must do with a library the Rust stage 3 of the shipped
-#   chain (6c53446391cc) built: shader_load logs "[RED] shader <name> has translation chain version <old>, but this host expects <new>" and returns nil; shmap_read, with no folder b-<chain> for
-#   the host's chain, logs "[RED] shader library <dir>/b-<new> (a folder or a .img file) does not exist: translation chain version <new> ..." and does not use the old chain's folder. 7 checks, 0 failed.
-
-# FIX 2026-12-11 (C-2.13, C-2.16): pso_nw_get compiles on a pool of serial queues (no semaphore wait inside a concurrent queue); tu_env reads DM_NVN_RT_DEAD_MAX/EVERY once.
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index db1be09..9419747 100644
+index 7441a58..f6f08f1 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -574,6 +574,7 @@ static void dva_save(int wait_ms, int ending) {
@@ -53,7 +25,7 @@ index db1be09..9419747 100644
      plain_compile_begin(); NSError *e = nil; id ps = nil; int arch = 0;
      if (@available(iOS 18.0, macOS 15.0, *)) arch = dva_on();
      if (arch) ps = dva_lookup(2, d);
-@@ -1779,7 +1783,7 @@ static void rop_f16_probe(void) {
+@@ -1807,7 +1811,7 @@ static void rop_f16_probe(void) {
          d.vertexFunction = [lib newFunctionWithName:@"clr_vs"];
          d.fragmentFunction = [lib newFunctionWithName:@"clr_fs_0_float"];
          d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
@@ -62,7 +34,7 @@ index db1be09..9419747 100644
          if (!ps) return;
          MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1 height:1 mipmapped:NO];
          td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared;
-@@ -18683,24 +18687,26 @@ static uint64_t nw_left_ns(void) {
+@@ -20188,24 +20192,26 @@ static uint64_t nw_left_ns(void) {
      uint64_t b = (uint64_t)(nw_budget_ms() * 1e6); return g_nw_spent < b ? b - g_nw_spent : 0;
  }
  static void nw_spend_ns(uint64_t ns) { g_nw_spent += ns; }
@@ -98,7 +70,7 @@ index db1be09..9419747 100644
              pthread_mutex_lock(&g_nw_mu); g_nw[kd] = built ? (id)built : (id)g_nw_failed; pthread_cond_broadcast(&g_nw_cv); pthread_mutex_unlock(&g_nw_mu);
          });
          v = NSNull.null;
-@@ -21384,7 +21390,14 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
+@@ -23056,7 +23062,14 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
  enum { TU_IDLE = 30, TU_MAX_DEF = 256, TU_EVERY_DEF = 10 };
  #endif
  // DM_NVN_RT_DEAD_MAX / DM_NVN_RT_DEAD_EVERY override the two (for A/B runs: 256 and 10 are the pacing before L6.3, 32 and 2 iOS's now)
@@ -115,10 +87,10 @@ index db1be09..9419747 100644
  #define TU_EVERY (tu_env("DM_NVN_RT_DEAD_EVERY", TU_EVERY_DEF))
  // DM_LOW_MEMORY: unused for 1 s (tu_idle) and looked for every 100 ms (tu_period, tu_tick) instead of 3 s and every TU_EVERY, so a target another drew over goes about 2.9 s
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 5ace11b..bd2f209 100644
+index a589f2c..a64b89d 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1545,6 +1545,12 @@ check_t_mtl_opt_size: t_mtl_opt_size
+@@ -1571,6 +1571,12 @@ check_t_mtl_opt_size: t_mtl_opt_size
  	MTL_DEBUG_LAYER=1 ./t_mtl_opt_size && MTL_DEBUG_LAYER=1 ./t_mtl_opt_size off
  
  
@@ -276,10 +248,10 @@ index dd0f36a..fa83b47 100644
      if ((self = [super init])) {
          pthread_mutex_init(&_mu, NULL); pthread_cond_init(&_cv, NULL);
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
-index b620dee..8db0fd8 100644
+index b37b12f..f7ebf0f 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
-@@ -404,7 +404,7 @@ static void budget_stop_case(NSString *dir) {
+@@ -406,7 +406,7 @@ static void budget_stop_case(NSString *dir) {
      NSArray<WarmTask *> *tasks = warm_parse_cap(@[manifest], 1, &lines, &skipped);
      EXPECT("budget parse keeps 1 row and skips 1", 1, lines == 1 && skipped == 1 && atomic_load(&g_warm_capped) == 1);
      g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
@@ -288,7 +260,7 @@ index b620dee..8db0fd8 100644
      warm_finish();
      EXPECT("capped prepare builds only 1 pipeline", 1, g_warm_rps);
      EXPECT("capped prepare does not trigger archive sweep", 0, atomic_load(&g_sweep_warm));
-@@ -418,7 +418,7 @@ static void budget_stop_case(NSString *dir) {
+@@ -420,7 +420,7 @@ static void budget_stop_case(NSString *dir) {
      warm_budget_begin(1);
      atomic_fetch_add(&g_mp_n[2], 1);
      g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
@@ -298,7 +270,7 @@ index b620dee..8db0fd8 100644
      EXPECT("memory pressure stops prepare before compiling", 0, g_warm_rps);
      EXPECT("pressure-stopped prepare sets budget stop reason 1", 1, atomic_load(&g_warm_budget_stop));
 diff --git a/dm/gfx/tests/t_shmap_warm.m b/dm/gfx/tests/t_shmap_warm.m
-index 7812e13..c948e8e 100644
+index 564a41b..db5d75d 100644
 --- a/dm/gfx/tests/t_shmap_warm.m
 +++ b/dm/gfx/tests/t_shmap_warm.m
 @@ -148,14 +148,16 @@ int main(void) { @autoreleasepool {
@@ -351,7 +323,7 @@ index 7812e13..c948e8e 100644
      user_out = [NSString stringWithContentsOfFile:user_tsv encoding:NSUTF8StringEncoding error:nil];
      EXPECT_EQ("pso_user_record promotes skipped seed row when capped", 1,
                [user_out isEqualToString:@"C\t4444444444444444_b\nC\t6666666666666666_b\nC\t8888888888888888_b\n"]);
-@@ -482,7 +486,7 @@ int main(void) { @autoreleasepool {
+@@ -553,7 +557,7 @@ int main(void) { @autoreleasepool {
      warm_budget_begin(1);
      atomic_fetch_add(&g_mp_n[1], 1);
      g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
@@ -374,10 +346,10 @@ index 5662353..589de7c 100644
      NSError *ce = nil;
      CHECK(!layer_fn_cv([NSString stringWithFormat:@"vk_%s", knone], [MTLFunctionConstantValues new], &ce) && ce, "layer_fn_cv of a name without a library: nil and an error");
 diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
-index 0fa169c..0ba03fd 100644
+index d690bd7..394585b 100644
 --- a/dm/host/hle_thread.c
 +++ b/dm/host/hle_thread.c
-@@ -394,7 +394,10 @@ static uint32_t lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag) {
+@@ -395,7 +395,10 @@ static uint32_t lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag) {
          if (v == 0) { if (cas32(addr, &v, tag)) { wake(t, 0); return 0; } continue; }
          if (cas32(addr, &v, v | WAITERS_BIT)) break;
      }

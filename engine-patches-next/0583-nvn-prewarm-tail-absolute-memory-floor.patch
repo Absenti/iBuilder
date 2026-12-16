@@ -1,19 +1,9 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# engine-patches-next only: gfx/nvn: the prewarm tail stops at an absolute memory floor (DM_PSO_TAIL_FLOOR_MB, default 1024 MB), not at the head's 25% one.
-#
-# WHY: warm_budget_begin sets the prewarm's floor 25% below the headroom at its start (os_proc_available_memory, before the first frame), and warm_budget_exceeded
-# applied it to the tail too. The tail runs while the game loads and fills its own memory pool, which the floor read as the prewarm's cost: on an iPhone 15 Pro
-# (8 GB), Mario Kart 8 Deluxe's tail stopped after 222 of 6,000 lines with 4.6 GB of headroom left ("stopping early at 4605 MB memory headroom (floor 4794 MB)"),
-# and 537 pipelines were then built synchronously on the submit thread during the races: 9.5 s of hitches in under two minutes of play.
-# WHAT IT CHANGES: dm/gfx/nvn/nvn_mtl.m: warm_tail_start calls warm_tail_floor_begin, which moves a bounded prewarm's floor to DM_PSO_TAIL_FLOOR_MB (default 1024;
-# 0: none) and lifts a stop of reason 2 (the head's floor) while the headroom is above it; a stop on the OS's memory pressure (reason 1) is never lifted, and the
-# head (before the first frame) keeps its 25% floor. dm/gfx/tests/t_pso_warm.m: tail_floor_case. Chain identity unchanged.
-#
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index cff7eb3..9ee94b9 100644
+index 527d501..361edb9 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -19465,6 +19465,28 @@ static int warm_budget_exceeded(void) {
+@@ -21023,6 +21023,28 @@ static int arch_index_has(MTL4PipelineDescriptor *d, int plain, int *need_compac
+         }
      }
      return 0;
  }
@@ -41,8 +31,7 @@ index cff7eb3..9ee94b9 100644
 +}
  static void warm_load_begin(void) {
      warm_dict_reset();
-     atomic_store(&g_warm_done, 0);
-@@ -20698,6 +20720,7 @@ static void warm_tail_save(long next) {   // crash-safe: a .tmp renamed over the
+@@ -22362,6 +22383,7 @@ static void warm_tail_save(long next) {   // crash-safe: a .tmp renamed over the
  static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent, long head_lines, long total_lines) {
      long n = (long)tasks.count, tail_lines = total_lines - head_lines;
      if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) return;   // the process or the graphics are ending: the tail is built at the next start
@@ -51,13 +40,14 @@ index cff7eb3..9ee94b9 100644
      if (bad_w) MLOG("pipeline prewarm tail: DM_PSO_TAIL_THREADS=%s is not a whole number from 1 to 8: %d worker(s)", getenv("DM_PSO_TAIL_THREADS"), workers);
      if (bad_q) MLOG("pipeline prewarm tail: DM_PSO_TAIL_QOS=%s is not utility or background: %s", getenv("DM_PSO_TAIL_QOS"), qos == QOS_CLASS_BACKGROUND ? "background" : "utility");
 diff --git a/dm/gfx/tests/t_pso_warm.m b/dm/gfx/tests/t_pso_warm.m
-index 8db0fd8..8ee99f4 100644
+index f7ebf0f..260fe91 100644
 --- a/dm/gfx/tests/t_pso_warm.m
 +++ b/dm/gfx/tests/t_pso_warm.m
-@@ -426,6 +426,41 @@ static void budget_stop_case(NSString *dir) {
-     g_shcache = nil; nvn_hm_clear(&g_pso, hm_rel);
+@@ -571,7 +571,42 @@ static void run_compile_only_suite(const char *self_path, NSString *dir) {
+     [NSFileManager.defaultManager removeItemAtPath:arch error:nil];
  }
  
+-int main(int argc, char **argv) { @autoreleasepool {
 +// engine-patches-next/0583: the head's floor (25% below the start) stops the prewarm when the game's own memory grows; the tail moves to an absolute floor
 +// (DM_PSO_TAIL_FLOOR_MB, default 1 GB) and goes on, and still stops under it. A stop on the OS's pressure (reason 1) is never lifted.
 +static uint64_t g_fake_avail;
@@ -93,13 +83,14 @@ index 8db0fd8..8ee99f4 100644
 +    unsetenv("DM_PSO_TAIL_FLOOR_MB"); g_warm_avail_fn = NULL; warm_load_begin();
 +}
 +
- int main(void) { @autoreleasepool {
++int main(int argc, char **argv) { @autoreleasepool {
      alarm(60);   // A regression in owner/waiter progress must fail rather than hang the suite.
-     setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_NVN_PREDICT", "0", 1);
-@@ -440,6 +475,7 @@ int main(void) { @autoreleasepool {
-     native_mesh(@(dir));
+     if (argc == 4 && !strncmp(argv[1], "--compile-only-", 15))
+         return run_compile_only_sub(argv[1], @(argv[2]), @(argv[3]));
+@@ -588,6 +624,7 @@ int main(int argc, char **argv) { @autoreleasepool {
      geometry_reader(@(dir));
      budget_stop_case(@(dir));
+     if (g_comp4) run_compile_only_suite(argv[0], @(dir));
 +    tail_floor_case();
      const char *mode = getenv("DM_PSO_MTL4");
      if (mode) EXPECT("requested compiler path selected", strcmp(mode, "0") != 0, g_comp4 != nil);

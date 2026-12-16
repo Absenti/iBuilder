@@ -42,6 +42,11 @@
 
 #include "ibuilder.h"
 #include "inapp_shim.h"   /* sign/inapp_shim.h -- the zsign adapter */
+#include "relaxed_signing.h"
+
+#if !TARGET_OS_SIMULATOR
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+#endif
 
 /* ---- one line into Documents/gameapp.chain.log (one open per line: usable at any point of a launch) ----------------------------------------- */
 
@@ -206,20 +211,25 @@ static int export_cancel_cb(void *user)
     return ibuilder_export_is_cancelled();
 }
 
-/* The device identity path: embedded.mobileprovision + the Keychain .p12, both in memory (no secret file). rc as the header says: 10 no profile,
- * 11 unreadable, 12 no certificate, 13 the item carries no .p12, 14 the passphrase does not fit the buffer or is not a string, 20 zsign refused, 21 cancelled. */
+/* The device identity path: optional embedded.mobileprovision + the Keychain .p12, both in memory (no secret file).
+ * A framework does not need a provisioning profile (e.g. under LiveContainer, where the guest bundle has none): when
+ * embedded.mobileprovision is absent, zsign signs with the .p12 alone and reads TeamId from the certificate's Subject OU.
+ * rc: 0 signed, 11 unreadable profile or OOM, 12 no certificate, 13 the item carries no .p12, 14 the passphrase does not
+ * fit the buffer or is not a string, 20 zsign refused, 21 cancelled. */
 static int device_identity_sign(const char *framework, const char *exe, const char *identifier)
 {
     char profPath[4096];
     provision_path(profPath, sizeof profPath);
     struct stat pst;
-    if (profPath[0] == 0 || stat(profPath, &pst) != 0) return 10;
-
-    FILE *pf = fopen(profPath, "rb");
     uint8_t *prov = NULL; size_t provLen = 0;
-    if (pf) { prov = malloc((size_t) pst.st_size); if (prov) provLen = fread(prov, 1, (size_t) pst.st_size, pf); fclose(pf); }
-    if (prov == NULL || provLen == 0) { free(prov); return 11; }
-    logln("[gameapp] identity: embedded.mobileprovision %zu bytes, in memory (never a file)", provLen);
+    if (profPath[0] != 0 && stat(profPath, &pst) == 0) {
+        FILE *pf = fopen(profPath, "rb");
+        if (pf) { prov = malloc((size_t) pst.st_size); if (prov) provLen = fread(prov, 1, (size_t) pst.st_size, pf); fclose(pf); }
+        if (prov == NULL || provLen == 0) { free(prov); return 11; }
+        logln("[gameapp] identity: embedded.mobileprovision %zu bytes, in memory (never a file)", provLen);
+    } else {
+        logln("[gameapp] identity: no embedded.mobileprovision in bundle, signing framework with .p12 only");
+    }
 
     int where = 0;
     CFTypeRef item = identity_blob_copy(&where);
@@ -297,7 +307,10 @@ int gameapp_identity_status(size_t *p12Len)
 {
     if (p12Len) *p12Len = 0;
     CFTypeRef item = identity_blob_copy(NULL);
-    if (item == NULL) return 0;
+    if (item == NULL) {
+        ibuilder_set_has_signing_cert(0);
+        return 0;
+    }
 
     int holding = 0;
     CFDataRef blobData = (CFDataRef) item;
@@ -311,6 +324,7 @@ int gameapp_identity_status(size_t *p12Len)
     }
     if (pl) CFRelease(pl);
     CFRelease(item);
+    ibuilder_set_has_signing_cert(holding);
     return holding;
 }
 
@@ -360,11 +374,13 @@ int gameapp_identity_store_bytes(const uint8_t *p12, size_t len, const char *pas
         char path[PATH_MAX];
         if (identity_file_path(path, sizeof path) == 0) unlink(path);   /* the Keychain holds it now: no file left */
         CFRelease(blob);
+        ibuilder_set_has_signing_cert(1);
         return 0;
     }
     /* errSecMissingEntitlement: this install has no Keychain access group. The identity goes into the protected file instead; 1 tells the app where. */
     int rc = (status == errSecMissingEntitlement && identity_file_write(blob) == 0) ? 1 : (int) status;
     CFRelease(blob);
+    if (rc == 1) ibuilder_set_has_signing_cert(1);
     return rc;
 }
 
@@ -376,6 +392,45 @@ static void fill(char *dst, int cap, const char *src)
     if (dst == NULL || cap <= 0) return;
     snprintf(dst, (size_t) cap, "%s", src ? src : "");
 }
+
+#if !TARGET_OS_SIMULATOR
+static int detect_trollstore_marker(void)
+{
+    char bundle_path[PATH_MAX] = {0};
+    CFBundleRef bundle = CFBundleGetMainBundle();
+    CFURLRef bundleURL = bundle ? CFBundleCopyBundleURL(bundle) : NULL;
+    if (!bundleURL) return 0;
+    Boolean ok = CFURLGetFileSystemRepresentation(bundleURL, true, (UInt8 *) bundle_path, (CFIndex) sizeof bundle_path);
+    CFRelease(bundleURL);
+    if (!ok || bundle_path[0] == 0) return 0;
+    char marker[PATH_MAX] = {0};
+    if (trollstore_marker_path(bundle_path, marker, sizeof marker) != 0) return 0;
+    struct stat st;
+    return stat(marker, &st) == 0 ? 1 : 0;
+}
+
+static int detect_ios_app_on_mac(void)
+{
+    Class cls = objc_getClass("NSProcessInfo");
+    if (cls == Nil) return 0;
+    SEL pi_sel = sel_registerName("processInfo");
+    if (!class_respondsToSelector(object_getClass((id) cls), pi_sel)) return 0;
+    id pi = ((id (*)(id, SEL)) objc_msgSend)((id) cls, pi_sel);
+    if (pi == nil) return 0;
+    SEL mac_sel = sel_registerName("isiOSAppOnMac");
+    if (!class_respondsToSelector(object_getClass(pi), mac_sel)) return 0;
+    return ((BOOL (*)(id, SEL)) objc_msgSend)(pi, mac_sel) ? 1 : 0;
+}
+
+static const char *detect_relaxed_signing_env(void)
+{
+    uint32_t cs_flags = 0;
+    if (csops(getpid(), CS_OPS_STATUS, &cs_flags, sizeof cs_flags) != 0) cs_flags = 0;
+    int has_trollstore = detect_trollstore_marker();
+    int is_mac = detect_ios_app_on_mac();
+    return relaxed_signing_env(cs_flags, has_trollstore, is_mac);
+}
+#endif
 
 static int sign_cb(void *user, const char *framework_dir, const char *exe, char *mode, int mode_cap, char *identifier, int identifier_cap,
                    char *err, int err_cap)
@@ -393,15 +448,37 @@ static int sign_cb(void *user, const char *framework_dir, const char *exe, char 
     char prof[4096];
     provision_path(prof, sizeof prof);
     struct stat pst;
-    if (prof[0] != 0 && stat(prof, &pst) == 0) {
-        fill(mode, mode_cap, "device(zsign, in-memory .p12)");
+    int has_prof = (prof[0] != 0 && stat(prof, &pst) == 0);
+    int has_identity = (gameapp_identity_where() != 0);
+    ibuilder_set_has_signing_cert(has_identity ? 1 : 0);
+    if (has_identity) {
+        fill(mode, mode_cap, has_prof ? "device(zsign, in-memory .p12)" : "device(zsign, in-memory .p12, no profile)");
         return device_identity_sign(framework_dir, exe, ident);
     }
+#if TARGET_OS_SIMULATOR
     fill(mode, mode_cap, "adhoc(zsign, no certificate)");
     char e[1024] = {0};
     int rc = nxpocket_sign_adhoc_cancellable(framework_dir, exe, ident, export_cancel_cb, NULL, e, (int) sizeof e);
     fill(err, err_cap, e);
     return rc == NXPOCKET_SIGN_CANCELLED ? 21 : rc;
+#else
+    const char *relaxed = detect_relaxed_signing_env();
+    if (relaxed != NULL) {
+        char m[128];
+        snprintf(m, sizeof m, "adhoc(zsign, no certificate, relaxed: %s)", relaxed);
+        fill(mode, mode_cap, m);
+        char e[1024] = {0};
+        int rc = nxpocket_sign_adhoc_cancellable(framework_dir, exe, ident, export_cancel_cb, NULL, e, (int) sizeof e);
+        fill(err, err_cap, e);
+        logln("[gameapp] no signing identity, relaxed environment (%s): %s/%s signed ad hoc -> %d%s%s",
+              relaxed, framework_dir ? framework_dir : "?", exe ? exe : "?", rc, e[0] ? ": " : "", e);
+        return rc == NXPOCKET_SIGN_CANCELLED ? 21 : rc;
+    }
+    /* On a device with neither a profile nor a certificate (e.g. LiveContainer before importing a .p12), do not
+     * silently sign ad hoc with rc=0: return 12 so stage 4b takes sign_adhoc_cb and marks the build export-only. */
+    fill(mode, mode_cap, "device(zsign, no certificate)");
+    return 12;
+#endif
 }
 
 /* iBuilderNX (SwiftUI): the callbacks above are static, so the Swift options builder cannot name
@@ -415,7 +492,7 @@ int gameapp_sign(void *user, const char *framework_dir, const char *exe, char *m
 int gameapp_sign_adhoc(void *user, const char *framework_dir, const char *exe, char *mode, int mode_cap,
                        char *identifier, int identifier_cap, char *err, int err_cap);
 
-/* Stage 4b's fallback (ibuilder_options.sign_adhoc): the chain calls it when sign_cb found no identity on this install (rc 10 no embedded.mobileprovision, 12 no certificate,
+/* Stage 4b's fallback (ibuilder_options.sign_adhoc): the chain calls it when sign_cb found no identity on this install (rc 12 no certificate,
  * 13 the item holds no .p12). The same zsign ad hoc mode as the simulator's branch above: the framework is then built for EXPORT ONLY (the stamp says signature=adhoc-export), because
  * iOS does not map an ad hoc framework from Documents on a device; an installer re-signs every executable of an exported IPA, so "Export as its own app" works without a .p12. */
 static int sign_adhoc_cb(void *user, const char *framework_dir, const char *exe, char *mode, int mode_cap, char *identifier, int identifier_cap,
@@ -445,8 +522,8 @@ int gameapp_sign_adhoc(void *user, const char *framework_dir, const char *exe, c
 }
 
 /* "Sign again to play": a framework a build signed ad hoc because no .p12 was here (export only) is signed again with the identity the player has imported since, the way stage 4b
- * signs (device_identity_sign: embedded.mobileprovision + the Keychain .p12, in memory). No rebuild: the Mach-O, its Info.plist and its rewritten modules stay as they are. rc as
- * device_identity_sign: 0 signed, 10 no profile, 11 unreadable, 12 no certificate, 13 no .p12, 14 the passphrase does not fit, 20 zsign refused. The app rewrites the stamp on 0. */
+ * signs (device_identity_sign: optional embedded.mobileprovision + the Keychain .p12, in memory). No rebuild: the Mach-O, its Info.plist and its rewritten modules stay as they are. rc as
+ * device_identity_sign: 0 signed, 11 unreadable, 12 no certificate, 13 no .p12, 14 the passphrase does not fit, 20 zsign refused, 21 cancelled. The app rewrites the stamp on 0. */
 int gameapp_sign_framework_again(const char *framework_dir, const char *exe)
 {
     if (framework_dir == NULL || exe == NULL || framework_dir[0] == 0 || exe[0] == 0) return 11;

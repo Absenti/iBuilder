@@ -54,7 +54,7 @@ enum JKSV {
     }
 
     /// "12 fichiers · 4,2 Mo" from `files=N bytes=M`.
-    static func summary(_ said: String) -> String {
+    nonisolated static func summary(_ said: String) -> String {
         var files = 0, bytes: Int64 = 0
         for part in said.split(separator: " ") {
             let kv = part.split(separator: "=")
@@ -66,7 +66,7 @@ enum JKSV {
 
     /// Puts a JKSV backup (a zip or a folder, read where it is: the caller holds its security scope) in place of the game's save.
     /// The current save is kept first as a snapshot « avant-import ».
-    static func importBackup(from source: URL, titleID: String, gameName: String) -> Outcome {
+    nonisolated static func importBackup(from source: URL, titleID: String, gameName: String) -> Outcome {
         let fm = FileManager.default
         guard !titleID.isEmpty else { return Outcome(ok: false, message: String(localized: "Jeu absent : \(titleID)")) }
         let gameDir = Engine.gamesDir.appendingPathComponent(titleID, isDirectory: true)
@@ -131,6 +131,12 @@ enum JKSV {
         }
         // the swap a snapshot restore uses too (`SaveVault.swapIn`): the live save is set aside, never deleted first; if the new one cannot
         // take its place the old one goes back, so « l'ancienne est intacte » stays true; the staging is removed on every failure
+        func formatStamp(_ date: Date) -> String {
+            let f = DateFormatter()
+            f.locale = Locale.current
+            f.setLocalizedDateFormatFromTemplate("d MMM yyyy HH:mm")
+            return f.string(from: date)
+        }
         switch SaveVault.swapIn(staging: staging, live: live) {
         case .swapped:
             break
@@ -140,7 +146,7 @@ enum JKSV {
         case .liveAside(let aside):
             RunJournal.app("JKSV : l'ancienne sauvegarde de \(gameName) est restée dans \(aside.lastPathComponent)")
             // `kept` exists here (a live save is always snapshotted first): that snapshot is where the old save is
-            let stamp = kept.map { Saves.humanStamp.string(from: $0.date) } ?? "?"
+            let stamp = kept.map { formatStamp($0.date) } ?? "?"
             return Outcome(ok: false, message: String(localized: "Remplacement de la sauvegarde impossible : restaure le snapshot avant-import du \(stamp)."))
         }
         let nameURL = gameDir.appendingPathComponent("name.txt")
@@ -149,7 +155,7 @@ enum JKSV {
         }
         RunJournal.app("JKSV : import dans \(gameName) (\(said))" + (kept.map { " · ancienne sauvegarde gardée : \($0.folder)" } ?? ""))
         let what = summary(said)
-        let message = kept.map { String(localized: "Sauvegarde JKSV importée dans \(gameName) (\(what)) · l'ancienne est gardée (snapshot avant-import du \(Saves.humanStamp.string(from: $0.date))).") }
+        let message = kept.map { String(localized: "Sauvegarde JKSV importée dans \(gameName) (\(what)) · l'ancienne est gardée (snapshot avant-import du \(formatStamp($0.date))).") }
             ?? String(localized: "Sauvegarde JKSV importée dans \(gameName) (\(what)).")
         return Outcome(ok: true, message: message)
     }

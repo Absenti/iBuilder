@@ -470,21 +470,20 @@ fn pack_relative(pack: &Path, docs: &Path) -> Result<String> {
         .into_owned())
 }
 
+fn short_bundle_name(name: &str) -> String {
+    name.chars()
+        .take(15)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
 /// The Info.plist of the player: the app's, with its own identity.
 fn player_info_plist(src: &Value, id: &str, name: &str, tid: &str, icons: bool) -> Value {
     let mut d = src.clone();
     d.set("CFBundleIdentifier", Value::String(id.into()));
     d.set("CFBundleDisplayName", Value::String(name.into()));
-    d.set(
-        "CFBundleName",
-        Value::String(
-            name.chars()
-                .take(15)
-                .collect::<String>()
-                .trim_end()
-                .to_string(),
-        ),
-    );
+    d.set("CFBundleName", Value::String(short_bundle_name(name)));
     d.set("IBExportedGame", Value::String(tid.into()));
     // The player builds nothing and imports nothing: the app's document types and background build tasks stay behind.
     for k in [
@@ -513,6 +512,25 @@ fn player_info_plist(src: &Value, id: &str, name: &str, tid: &str, icons: bool) 
     d
 }
 
+/// Rewrites a localized `*.lproj/InfoPlist.strings` plist so iOS displays the exported game's name instead of `iBuilderNX`.
+fn player_info_plist_strings(raw: &[u8], game_name: &str) -> Option<Vec<u8>> {
+    let mut d = Value::parse(raw).ok()?;
+    if !matches!(d, Value::Dict(_)) {
+        return None;
+    }
+    d.set("CFBundleDisplayName", Value::String(game_name.into()));
+    d.set("CFBundleName", Value::String(short_bundle_name(game_name)));
+    for k in [
+        "NSLocalNetworkUsageDescription",
+        "NSPhotoLibraryAddUsageDescription",
+    ] {
+        if let Some(s) = d.get(k).and_then(Value::as_str).map(str::to_string) {
+            d.set(k, Value::String(s.replace("iBuilderNX", game_name)));
+        }
+    }
+    Some(d.to_xml())
+}
+
 /// The framework's Info.plist, complete: what the chain wrote is only what zsign reads; an installer also wants an
 /// identifier of its own, a version and the platform.
 fn framework_info_plist(original: Option<Value>, app: &Value, id: &str) -> Value {
@@ -537,6 +555,26 @@ fn framework_info_plist(original: Option<Value>, app: &Value, id: &str) -> Value
         }
     }
     d
+}
+
+/// A `key<TAB>value` row of the app's `gameapp.settings.tsv` that says on (`1`, `on`, `yes`, `true`; a `#` comment after the value is not read)
+fn app_setting_on(path: &Path, key: &str) -> bool {
+    fs::read_to_string(path).is_ok_and(|t| {
+        t.lines().any(|l| {
+            l.split_once('\t').is_some_and(|(k, v)| {
+                k.trim() == key
+                    && matches!(
+                        v.split('#')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_lowercase()
+                            .as_str(),
+                        "1" | "on" | "yes" | "true"
+                    )
+            })
+        })
+    })
 }
 
 fn text_kv(text: &str, key: &str) -> String {
@@ -690,6 +728,14 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
                 src: Src::Link(t.to_string_lossy().into_owned()),
                 size: 0,
             });
+            continue;
+        }
+        if rel.ends_with(".lproj/InfoPlist.strings")
+            && let Ok(raw) = fs::read(&path)
+            && let Some(bytes) = player_info_plist_strings(&raw, req.game_name)
+        {
+            sizes.app += bytes.len() as u64;
+            add_bytes(&mut entries, name, bytes);
             continue;
         }
         let kind = macho::kind(&path).map_err(io_err(format!("lecture de {}", path.display())))?;
@@ -1209,6 +1255,10 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
         }
     }
     kv("shader_chain", &shader_chain);
+    // Réglages › Expérimental › « Shaders OpenGL gardés d'une session à l'autre » of the app: the player turns it on at its first launch (`ExportedGame.installIfNeeded`)
+    if app_setting_on(&docs.join("gameapp.settings.tsv"), "shader_gl_capture") {
+        kv("gl_capture", "on");
+    }
     kv(
         "app_version",
         src_info
@@ -1945,6 +1995,22 @@ fn pack_sparse_dmromfs2(img: &Path, img_len: u64) -> Result<(Vec<u8>, u64, u64)>
 mod tests {
     use super::*;
 
+    /// « Shaders OpenGL gardés d'une session à l'autre » of the app travels in the manifest only when it is on
+    #[test]
+    fn the_gl_capture_setting_is_read_from_the_app_settings() {
+        let d = std::env::temp_dir().join(format!("export-glcap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let p = d.join("gameapp.settings.tsv");
+        assert!(!app_setting_on(&p, "shader_gl_capture"), "no file");
+        fs::write(&p, "shader_carve\t1\nshader_gl_capture\t0\n").unwrap();
+        assert!(!app_setting_on(&p, "shader_gl_capture"));
+        fs::write(&p, "shader_gl_capture\t1 # note\n").unwrap();
+        assert!(app_setting_on(&p, "shader_gl_capture"));
+        assert!(!app_setting_on(&p, "shader_gl"), "the whole key");
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// A real write error that coincides with « Annuler » is still reported as itself, not as a cancel; only the copy's own stop is one.
     #[test]
     fn a_write_error_is_not_turned_into_a_cancel() {
@@ -2062,5 +2128,69 @@ mod tests {
         let out = player_info_plist(&src, "dev.ibuildernx.game.0100", "Game", "0100", false);
         assert!(out.get("CFBundleURLTypes").is_none());
         assert!(out.get("LSApplicationQueriesSchemes").is_none());
+    }
+
+    #[test]
+    fn player_info_plist_strings_rewrites_name_and_usage_descriptions() {
+        let mut src = Value::dict();
+        src.set("CFBundleDisplayName", Value::String("iBuilderNX".into()));
+        src.set("CFBundleName", Value::String("iBuilderNX".into()));
+        src.set(
+            "NSLocalNetworkUsageDescription",
+            Value::String("iBuilderNX accède au réseau local.".into()),
+        );
+        src.set(
+            "NSPhotoLibraryAddUsageDescription",
+            Value::String("iBuilderNX enregistre des captures.".into()),
+        );
+        src.set("OtherKey", Value::String("kept".into()));
+
+        let game = "The Legend of  Zelda";
+        let rewritten = player_info_plist_strings(&src.to_xml(), game).unwrap();
+        let out = Value::parse(&rewritten).unwrap();
+        assert_eq!(
+            out.get("CFBundleDisplayName").and_then(Value::as_str),
+            Some(game)
+        );
+        assert_eq!(
+            out.get("CFBundleName").and_then(Value::as_str),
+            Some("The Legend of")
+        );
+        assert_eq!(
+            out.get("NSLocalNetworkUsageDescription")
+                .and_then(Value::as_str),
+            Some("The Legend of  Zelda accède au réseau local.")
+        );
+        assert_eq!(
+            out.get("NSPhotoLibraryAddUsageDescription")
+                .and_then(Value::as_str),
+            Some("The Legend of  Zelda enregistre des captures.")
+        );
+        assert_eq!(out.get("OtherKey").and_then(Value::as_str), Some("kept"));
+
+        // Usage description keys are not invented when absent.
+        let mut minimal = Value::dict();
+        minimal.set("CFBundleDisplayName", Value::String("iBuilderNX".into()));
+        let minimal_out =
+            Value::parse(&player_info_plist_strings(&minimal.to_xml(), "Pikmin").unwrap()).unwrap();
+        assert_eq!(
+            minimal_out
+                .get("CFBundleDisplayName")
+                .and_then(Value::as_str),
+            Some("Pikmin")
+        );
+        assert_eq!(
+            minimal_out.get("CFBundleName").and_then(Value::as_str),
+            Some("Pikmin")
+        );
+        assert!(minimal_out.get("NSLocalNetworkUsageDescription").is_none());
+        assert!(
+            minimal_out
+                .get("NSPhotoLibraryAddUsageDescription")
+                .is_none()
+        );
+
+        // Invalid plist returns None so the exporter keeps the original file.
+        assert!(player_info_plist_strings(b"not a plist", "Pikmin").is_none());
     }
 }

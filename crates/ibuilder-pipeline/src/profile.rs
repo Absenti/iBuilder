@@ -50,6 +50,40 @@ pub fn profile_modules(ctx: &Ctx) -> Option<String> {
     None
 }
 
+/// `profile_modules` for the version whose modules are in `dir` (an ExeFS, or a build's `flat/`). A game's versions may differ in modules, and the `modules` row lists those of
+/// all of them: Mario Kart 8 Deluxe 1.0.0 has subsdk1 to subsdk4, its updates do not. When `dir` holds exactly the modules of one `build` row, they are the list (in the
+/// `modules` row's order, like the engine's `build_modules`); anything else keeps the whole row, so a module that is really missing is still reported.
+pub fn profile_modules_in(ctx: &Ctx, dir: &Path) -> Option<String> {
+    let all = profile_modules(ctx)?;
+    let text = read_text(&table_dir(ctx, &ctx.title_id()?)?.join("game.tsv")).ok()?;
+    Some(version_modules(&text, &all, |m| {
+        is_file(&dir.join(m)) || is_file(&dir.join(format!("{m}.fixups.tsv")))
+    }))
+}
+
+fn version_modules(game_tsv: &str, all: &str, present: impl Fn(&str) -> bool) -> String {
+    let here: Vec<&str> = all.split_whitespace().filter(|m| present(m)).collect();
+    let a_version = game_tsv
+        .lines()
+        .filter_map(|l| l.strip_prefix("build\t"))
+        .any(|row| {
+            let named: Vec<&str> = row
+                .split('\t')
+                .skip(2)
+                .filter_map(|c| Some(c.trim().split_once('=')?.0))
+                .filter(|k| all.split_whitespace().any(|m| m == *k))
+                .collect();
+            here.contains(&"main")
+                && named.len() == here.len()
+                && here.iter().all(|m| named.contains(m))
+        });
+    if a_version {
+        here.join(" ")
+    } else {
+        all.to_string()
+    }
+}
+
 // ---- the engine's heap check (dm/games/profile_guess.py) ------------------------------------------------------------------------------------
 
 /// `profile_guess.heap_signals(log, g)`: `{key: (value, reason)}` from a heap-check run's host log (hle_svc.c SetHeapSize); `g` is the profile the run used.

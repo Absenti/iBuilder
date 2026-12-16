@@ -19,6 +19,7 @@ pub static PORT: GamePort = GamePort {
         &[RulePort {
             stub: correct_timers,
             find: None,
+            locate: None,
         }],
     )],
 };

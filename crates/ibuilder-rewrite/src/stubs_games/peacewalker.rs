@@ -13,12 +13,13 @@ const RULES: &[(&str, &[RulePort])] = &[(
     &[RulePort {
         stub: peace_walker_render_thread_sync_stub,
         find: None,
+        locate: None,
     }],
 )];
 
 pub static PORT: GamePort = GamePort {
     profile: "010099801C4FA001",
-    digest: "726c8d81baa8b1b1",
+    digest: "0705de0a3a9783a0",
     frame_step: &[],
     stubs: &[],
     match_frame_step: &[],
@@ -27,7 +28,7 @@ pub static PORT: GamePort = GamePort {
 
 pub static PORT_JP: GamePort = GamePort {
     profile: "0100C6F01C4F8001",
-    digest: "726c8d81baa8b1b1",
+    digest: "0705de0a3a9783a0",
     frame_step: &[],
     stubs: &[],
     match_frame_step: &[],

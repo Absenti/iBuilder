@@ -126,7 +126,7 @@
 //! the block and its offset.  In base + update mode the ExeFS — and so the check — is the
 //! **update's**.  The `extract` and `extract-with-update` bins and the chain's stage 1 turn it on.
 //!
-//! # Refused by name: `NCZBLOCK` in an `.xcz`, and `SkipLayerHash`
+//! # Refused by name: `NCZBLOCK` in an `.xcz`
 //!
 //! * A `.ncz` whose body is `NCZBLOCK` decodes by default in a PFS0 (`.nsz`, proven on a real
 //!   `nsz -C -B` file) and as a bare `.ncz`.  Inside an XCI/HFS0 (`.xcz`) it is refused as
@@ -137,9 +137,8 @@
 //!   decoder exactly the HFS0 entry's `(offset, size)`, and requires neither a GameCard signature
 //!   nor the header's size/hash fields (`0x138`/`0x140`) to match after recompression: integrity
 //!   is the HierarchicalSha256/IVFC inside each NCA.
-//! * A section whose `EncryptionType` is `AesCtrSkipLayerHash` (5) or `AesCtrExSkipLayerHash` (6),
-//!   firmware 14.0.0+, is refused as [`Error::UnsupportedSkipLayerHash`] by every reader here
-//!   (ExeFS, RomFS, sparse, merge, CNMT, control), `.ncz` bodies included.
+//! * `AesCtrSkipLayerHash` (5) and `AesCtrExSkipLayerHash` (6), firmware 14.0.0+, are decoded by
+//!   this crate (proven on synthetic fixtures only so far).
 
 #![deny(unsafe_code)]
 
@@ -223,8 +222,8 @@ pub enum Error {
     /// Recognised, not implemented (compressed container, section encryption, delta RomFS).
     Unsupported(String),
     /// A section encrypted `AesCtrSkipLayerHash` (5) or `AesCtrExSkipLayerHash` (6), firmware
-    /// 14.0.0+ (blueprint §2.2.5): never met in the corpus, so refused by name rather than decrypted
-    /// as plain CTR / CTR-Ex.
+    /// 14.0.0+ (blueprint §2.2.5), for a reader that cannot serve it.  [`SectionReader`] can, so
+    /// nothing here returns it today.
     UnsupportedSkipLayerHash {
         /// `file name (title id)`.
         nca: String,
@@ -888,6 +887,52 @@ struct SectionReader<'a> {
     nca: u64,
     section: Section,
     cipher: Cipher,
+    /// For `AesCtrSkipLayerHash` (5, FW 14.0.0+): bytes in `0..skip_hash_end` are the unencrypted
+    /// hash layers (IVFC levels 0..N-2, or PFS0 hash table) and are left untouched by
+    /// [`Self::decrypt`]. `0` for all other encryption types, `AesCtrExSkipLayerHash` (6)
+    /// included: see [`skip_layer_hash_boundary`].
+    skip_hash_end: u64,
+}
+
+fn is_ctr_ex(encryption: u8) -> bool {
+    encryption == ctr_ex::ENCRYPTION_AES_CTR_EX
+        || encryption == EncryptionType::AES_CTR_EX_SKIP_LAYER_HASH
+}
+
+/// Section-relative byte offset where encryption begins for an `AesCtrSkipLayerHash` (5) section
+/// (FW 14.0.0+): the hash layers before this boundary are stored in plaintext, while the data layer
+/// at and after it is encrypted with normal AES-CTR counters.
+///
+/// Type 6 (`AesCtrExSkipLayerHash`) has no such boundary.  Its section is a *packed* patch, whose
+/// physical offsets are not the IVFC's virtual ones: which ranges are plaintext is said entry by
+/// entry by the AES-CTR-Ex table, and [`CtrEx`] honours it.  Applying the IVFC boundary there would
+/// leave the first encrypted bytes of the patch undecrypted.
+fn skip_layer_hash_boundary(fs: &[u8], section: Section) -> Result<u64, Error> {
+    if section.encryption != EncryptionType::AES_CTR_SKIP_LAYER_HASH {
+        return Ok(0);
+    }
+    match section.fs_type {
+        0 => {
+            let ivfc =
+                romfs::Ivfc::parse(&fs[8..8 + romfs::IVFC_SUPERBLOCK_LEN]).ok_or_else(|| {
+                    Error::Bad(format!(
+                        "section {} SkipLayerHash sans superbloc IVFC",
+                        section.index
+                    ))
+                })?;
+            Ok(ivfc.data_start() as u64)
+        }
+        1 => {
+            let h = HierarchicalSha256::parse(fs).map_err(|e| {
+                Error::Bad(format!(
+                    "section {} SkipLayerHash sans table HierarchicalSha256: {e}",
+                    section.index
+                ))
+            })?;
+            Ok(h.layers[1].offset)
+        }
+        _ => Ok(0),
+    }
 }
 
 /// The content key of one key-area slot: the NCA's own key area (KAEK by generation), or, for a
@@ -916,9 +961,6 @@ impl<'a> SectionReader<'a> {
         keys: &Keys,
         ticket: Option<Ticket>,
     ) -> Result<SectionReader<'a>, Error> {
-        // Before anything else, a `.ncz` body included: its fs-header still says what the section
-        // was, and a skip-layer-hash section is not one this crate has ever read.
-        refuse_skip_layer_hash(nca, section)?;
         let fs = &nca.h.raw[FS_HEADER_AT + section.index * FS_HEADER_STRIDE..][..FS_HEADER_LEN];
         let upper = section.upper_counter(&nca.h);
         // A sparse section is a *map*, not a contiguous run: this reader would serve the gap
@@ -972,12 +1014,12 @@ impl<'a> SectionReader<'a> {
                     key[16..].copy_from_slice(&b);
                     Cipher::Xts(Box::new(Xts::new(&key)))
                 }
-                3 => Cipher::Ctr {
+                3 | EncryptionType::AES_CTR_SKIP_LAYER_HASH => Cipher::Ctr {
                     key: section_key(f, keys, &nca.h, 2, ticket)?,
                     upper,
                 },
-                4 => {
-                    // CTR-Ex: slot 2 as well (measured on the MK8D update NCA, see `ctr_ex`).
+                4 | EncryptionType::AES_CTR_EX_SKIP_LAYER_HASH => {
+                    // CTR-Ex (and CTR-Ex SkipLayerHash): slot 2 as well.
                     let key = section_key(f, keys, &nca.h, 2, ticket)?;
                     let patch = PatchInfo::parse(fs)?;
                     let table = &patch.aes_ctr_ex;
@@ -1019,11 +1061,17 @@ impl<'a> SectionReader<'a> {
         };
         // A compressed NCA's offsets are already virtual: every read below adds 0 to them.
         let nca_base = if compressed { 0 } else { nca.r.offset };
+        let skip_hash_end = if compressed {
+            0
+        } else {
+            skip_layer_hash_boundary(fs, section)?
+        };
         Ok(SectionReader {
             reads,
             nca: nca_base,
             section,
             cipher,
+            skip_hash_end,
         })
     }
 
@@ -1038,6 +1086,20 @@ impl<'a> SectionReader<'a> {
 
     /// Decrypts `buf`, which starts `rel` bytes into the section.
     fn decrypt(&self, rel: u64, buf: &mut [u8]) -> Result<(), Error> {
+        let (rel, buf) = if self.skip_hash_end > 0 {
+            let end = rel.saturating_add(buf.len() as u64);
+            if end <= self.skip_hash_end {
+                return Ok(());
+            }
+            if rel < self.skip_hash_end {
+                let plain = (self.skip_hash_end - rel) as usize;
+                (self.skip_hash_end, &mut buf[plain..])
+            } else {
+                (rel, buf)
+            }
+        } else {
+            (rel, buf)
+        };
         match &self.cipher {
             Cipher::None => Ok(()),
             Cipher::Ctr { key, upper } => {
@@ -1219,7 +1281,7 @@ impl Compression {
 /// with no rounding to 64 KiB.  Its **stored** length for LZ4 is `physical size`, never
 /// `next.physical offset - physical offset`.
 fn parse_compression(
-    reader: &SectionReader<'_>,
+    mut read_bytes: impl FnMut(u64, usize) -> Result<Vec<u8>, Error>,
     fs: &[u8],
     hash_start: u64,
 ) -> Result<Option<Compression>, Error> {
@@ -1248,7 +1310,7 @@ fn parse_compression(
         .checked_add(table_off)
         .and_then(|at| at.checked_add(BKTR_NODE as u64).map(|_| at))
         .ok_or_else(|| Error::Bad("table de compression : offset qui déborde".into()))?;
-    let mut table = reader.read_bytes(table_at, BKTR_NODE)?;
+    let mut table = read_bytes(table_at, BKTR_NODE)?;
     let le32 = |at: usize| u32::from_le_bytes(table[at..at + 4].try_into().unwrap());
     let sets = le32(4) as usize;
     let len = u64::from_le_bytes(table[8..16].try_into().unwrap());
@@ -1274,7 +1336,7 @@ fn parse_compression(
         )));
     }
     // The entry nodes, exactly — never the unused tail `table_size` may reserve.
-    table.extend(reader.read_bytes(table_at + BKTR_NODE as u64, BKTR_NODE * sets)?);
+    table.extend(read_bytes(table_at + BKTR_NODE as u64, BKTR_NODE * sets)?);
     let mut entries = Vec::with_capacity(count as usize);
     let mut previous: Option<u64> = None;
     for set in 0..sets {
@@ -1413,6 +1475,122 @@ struct Image<'a> {
     compression: Option<Compression>,
 }
 
+/// Sparse storage backed by a decrypted `.ncz` virtual NCA stream.
+struct NczSectionSource {
+    ncz: Arc<Ncz>,
+    base: u64,
+    len: u64,
+}
+
+impl crate::sparse::ReadAt for NczSectionSource {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), crate::sparse::Error> {
+        let end = offset.checked_add(buf.len() as u64).ok_or(
+            crate::sparse::Error::StorageOutOfRange {
+                offset,
+                len: buf.len() as u64,
+                storage: self.len,
+            },
+        )?;
+        if end > self.len {
+            return Err(crate::sparse::Error::StorageOutOfRange {
+                offset,
+                len: buf.len() as u64,
+                storage: self.len,
+            });
+        }
+        let at = self
+            .base
+            .checked_add(offset)
+            .ok_or(crate::sparse::Error::StorageOutOfRange {
+                offset,
+                len: buf.len() as u64,
+                storage: self.len,
+            })?;
+        self.ncz
+            .read_at(at, buf)
+            .map_err(|e| crate::sparse::Error::Io(std::io::Error::other(e.to_string())))
+    }
+
+    fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+/// Copies `len` logical bytes at `rel` from a compressed (`CompressionInfo`) image whose underlying
+/// compressed storage starts at section/virtual offset `base`.
+fn copy_compressed_range(
+    c: &Compression,
+    base: u64,
+    rel: u64,
+    len: u64,
+    w: &mut dyn Write,
+    mut read_phys: impl FnMut(u64, usize) -> Result<Vec<u8>, Error>,
+) -> Result<u64, Error> {
+    if rel.checked_add(len).is_none_or(|end| end > c.len) {
+        return Err(Error::Bad(format!(
+            "lecture de 0x{rel:x}+0x{len:x} hors de l'image ({} octets)",
+            c.len
+        )));
+    }
+    let mut done = 0u64;
+    while done < len {
+        let at = rel + done;
+        let (i, next) = c
+            .find(at)
+            .ok_or_else(|| Error::Bad(format!("aucun bloc pour l'offset 0x{at:x}")))?;
+        let n = (next - at).min(len - done);
+        let e = c.entries[i];
+        let from = at - e.virt;
+        let span = next
+            .checked_sub(e.virt)
+            .ok_or_else(|| Error::Bad(format!("bloc comprimé {i} de taille négative")))?;
+        if from.checked_add(n).is_none_or(|end| end > span) {
+            return Err(Error::Bad(format!(
+                "bloc 0x{:x} plus court qu'annoncé",
+                e.virt
+            )));
+        }
+        let phys = |off: u64| {
+            base.checked_add(e.phys)
+                .and_then(|p| p.checked_add(off))
+                .ok_or_else(|| {
+                    Error::Bad(format!("bloc comprimé {i} : offset physique qui déborde"))
+                })
+        };
+        match e.kind {
+            // 0: stored as it is at its physical offset
+            0 => {
+                let mut copied = 0u64;
+                while copied < n {
+                    let k = (n - copied).min(CHUNK as u64);
+                    w.write_all(&read_phys(phys(from + copied)?, k as usize)?)?;
+                    copied += k;
+                }
+            }
+            // 1: zeros
+            1 => {
+                std::io::copy(&mut std::io::Read::take(std::io::repeat(0), n), w)?;
+            }
+            // 3: LZ4 — `physical_size` compressed bytes, `span` decompressed
+            3 => {
+                if e.phys_size > LZ4_STORED_MAX || span > LZ4_DECODED_MAX {
+                    return Err(Error::Bad(format!(
+                        "bloc LZ4 {i} de 0x{:x} octets stockés pour 0x{span:x} décodés \
+                         (au plus 0x{LZ4_STORED_MAX:x} et 0x{LZ4_DECODED_MAX:x})",
+                        e.phys_size
+                    )));
+                }
+                let src = read_phys(phys(0)?, e.phys_size as usize)?;
+                let data = lz4_block(&src, span as usize)?;
+                w.write_all(&data[from as usize..(from + n) as usize])?;
+            }
+            k => return Err(Error::Unsupported(format!("bloc comprimé de type {k}"))),
+        }
+        done += n;
+    }
+    Ok(len)
+}
+
 impl<'a> Image<'a> {
     fn open(
         f: &'a File,
@@ -1422,8 +1600,32 @@ impl<'a> Image<'a> {
         ticket: Option<Ticket>,
         opts: &Options<'_>,
     ) -> Result<Image<'a>, Error> {
-        // The sparse path below does not go through `SectionReader::open`: refuse here too.
-        refuse_skip_layer_hash(nca, section)?;
+        Self::open_inner(f, nca, section, keys, ticket, opts, true)
+    }
+
+    /// Opens the raw (pre-compression) section: used by [`open_merge`] because `IndirectStorage`
+    /// layers raw base and patch sections, and `CompressionInfo` is applied after the merge.
+    fn open_raw(
+        f: &'a File,
+        nca: &NcaEntry,
+        section: Section,
+        keys: &Keys,
+        ticket: Option<Ticket>,
+        opts: &Options<'_>,
+    ) -> Result<Image<'a>, Error> {
+        Self::open_inner(f, nca, section, keys, ticket, opts, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_inner(
+        f: &'a File,
+        nca: &NcaEntry,
+        section: Section,
+        keys: &Keys,
+        ticket: Option<Ticket>,
+        opts: &Options<'_>,
+        parse_comp: bool,
+    ) -> Result<Image<'a>, Error> {
         let fs = &nca.h.raw[FS_HEADER_AT + section.index * FS_HEADER_STRIDE..][..FS_HEADER_LEN];
         let ivfc = romfs::Ivfc::parse(&fs[8..8 + romfs::IVFC_SUPERBLOCK_LEN]).ok_or_else(|| {
             Error::Bad(format!(
@@ -1455,7 +1657,11 @@ impl<'a> Image<'a> {
         }
         let len = ivfc.data_len();
         let reader = SectionReader::open(f, nca, section, keys, ticket)?;
-        let compression = parse_compression(&reader, fs, base)?;
+        let compression = if parse_comp {
+            parse_compression(|at, n| reader.read_bytes(at, n), fs, base)?
+        } else {
+            None
+        };
         let len = match &compression {
             Some(c) => c.len,
             None => len,
@@ -1466,6 +1672,15 @@ impl<'a> Image<'a> {
                 nca.r.name, section.index
             )));
         }
+        let end = base.checked_add(len).ok_or_else(|| {
+            Error::Bad(format!(
+                "{}: section {} IVFC déborde (base=0x{:x} len=0x{:x})",
+                nca.r.name, section.index, base, len
+            ))
+        })?;
+        // no `end <= section.size()` test here: an update section stores only the patch while its IVFC spans the whole
+        // patched image (`open_merge`); whether the image fits is decided where it is read (`fits`, the merge ranges)
+        let _ = end;
         Ok(Image {
             reader: Some(reader),
             sparse: None,
@@ -1514,27 +1729,30 @@ impl<'a> Image<'a> {
                 nca.r.name, section.index
             )));
         }
+        let _ = base.checked_add(len).ok_or_else(|| {
+            Error::Bad(format!(
+                "{}: section {} IVFC déborde (base=0x{:x} len=0x{:x})",
+                nca.r.name, section.index, base, len
+            ))
+        })?;
+        let compressed_ncz = nca.body.is_some();
         let map = if info.table.header.entry_count == 0 {
             // `generation != 0 && entry_count == 0`: the whole section is zeros, in the clear.
             // Nothing is read and nothing is decrypted.
             SparseMap::all_zero()
         } else {
-            if nca.body.is_some() {
-                return Err(Error::Unsupported(format!(
-                    "{}: base sparse en .nsz : fournir le .nsp",
-                    nca.r.name
-                )));
-            }
-            match section.encryption {
-                // Only the two shapes whose sparse table this crate can decrypt.
-                1 | 3 => {}
-                other => {
-                    return Err(Error::Unsupported(format!(
-                        "{}: section {} sparse chiffrée en {}",
-                        nca.r.name,
-                        section.index,
-                        EncryptionType::from_byte(other)
-                    )));
+            if !compressed_ncz {
+                match section.encryption {
+                    // Plain, AES-CTR, and AES-CTR SkipLayerHash.
+                    1 | 3 | EncryptionType::AES_CTR_SKIP_LAYER_HASH => {}
+                    other => {
+                        return Err(Error::Unsupported(format!(
+                            "{}: section {} sparse chiffrée en {}",
+                            nca.r.name,
+                            section.index,
+                            EncryptionType::from_byte(other)
+                        )));
+                    }
                 }
             }
             let size = info.table.size;
@@ -1553,9 +1771,10 @@ impl<'a> Image<'a> {
                 )));
             }
             let table_at = info.table_offset();
-            if table_at
-                .checked_add(size)
-                .is_none_or(|end| end > nca.r.size)
+            if !compressed_ncz
+                && table_at
+                    .checked_add(size)
+                    .is_none_or(|end| end > nca.r.size)
             {
                 return Err(Error::Bad(format!(
                     "{}: table sparse (0x{table_at:x}+0x{size:x}) hors de la NCA",
@@ -1563,13 +1782,18 @@ impl<'a> Image<'a> {
                 )));
             }
             let mut raw = vec![0u8; size as usize];
-            f.read_exact_at(&mut raw, nca.r.offset + table_at)?;
-            if section.encryption == 1 {
+            if let Some(ncz) = &nca.body {
+                ncz.read_at(table_at, &mut raw)?;
                 SparseMap::parse(&info.table.header, &raw)?
             } else {
-                let key = section_key(f, keys, &nca.h, 2, ticket)?;
-                let upper = section.upper_counter(&nca.h);
-                SparseMap::from_sparse_info(&key, upper, &info, &raw)?
+                f.read_exact_at(&mut raw, nca.r.offset + table_at)?;
+                if section.encryption == 1 {
+                    SparseMap::parse(&info.table.header, &raw)?
+                } else {
+                    let key = section_key(f, keys, &nca.h, 2, ticket)?;
+                    let upper = section.upper_counter(&nca.h);
+                    SparseMap::from_sparse_info(&key, upper, &info, &raw)?
+                }
             }
         };
         let storage_size = info
@@ -1582,7 +1806,8 @@ impl<'a> Image<'a> {
         // An all-zero section stores nothing, so its base is only a number: measured on Last Stop,
         // section 0 has `physical_offset == the NCA's own size`, exactly at the end, and must not be
         // refused for it.  Only a section that really stores bytes has an extent to bound.
-        if !map.is_all_zero()
+        if !compressed_ncz
+            && !map.is_all_zero()
             && physical_base
                 .checked_add(storage_size)
                 .is_none_or(|end| end > nca.r.size)
@@ -1602,8 +1827,19 @@ impl<'a> Image<'a> {
                 map.zero_bytes()
             },
         };
-        let source = SectionSource::new(f, nca.r.offset + physical_base, storage_size);
-        let image = SparseImage::open_owned(Box::new(source), map)?;
+        let source: Box<dyn crate::sparse::ReadAt + 'a> = match &nca.body {
+            Some(ncz) => Box::new(NczSectionSource {
+                ncz: ncz.clone(),
+                base: physical_base,
+                len: storage_size,
+            }),
+            None => Box::new(SectionSource::new(
+                f,
+                nca.r.offset + physical_base,
+                storage_size,
+            )),
+        };
+        let image = SparseImage::open_owned(source, map)?;
         // The table's virtual stream covers the section from byte 0, hash pads included; the
         // *image* starts at the IVFC data level.  So the stream's length is `base + len`, and a
         // table that stops before the image is a broken one, not a hole to fill silently.
@@ -1615,7 +1851,11 @@ impl<'a> Image<'a> {
                 base + len
             )));
         }
-        let image = if section.encryption == 3 {
+        let image = if !compressed_ncz
+            && matches!(
+                section.encryption,
+                3 | EncryptionType::AES_CTR_SKIP_LAYER_HASH
+            ) {
             let key = section_key(f, keys, &nca.h, 2, ticket)?;
             let upper = section.upper_counter(&nca.h);
             // `section.offset()` is S, the *virtual* base: the counter of a stored bucket is
@@ -1686,87 +1926,26 @@ impl<'a> Image<'a> {
     /// Writes `[from, from + n)` of entry `i`'s decoded block to `w`; `next` is the offset the
     /// following entry starts at.
     ///
-    /// Only an LZ4 block is decoded whole, and it is bounded: Nintendo's reader refuses one that
-    /// stores more than [`LZ4_STORED_MAX`], so it cannot decode to more than [`LZ4_DECODED_MAX`].
-    /// A stored (0) or zero (1) block has no such limit (the tree's end offset is a `u64` of the
-    /// file), so it is streamed a chunk at a time and never allocated at its virtual size.
-    fn copy_block(
-        &self,
-        i: usize,
-        next: u64,
-        from: u64,
-        n: u64,
-        w: &mut dyn Write,
-    ) -> Result<(), Error> {
-        let c = self
-            .compression
-            .as_ref()
-            .expect("copy_block() on a plain image");
-        let e = c.entries[i];
-        let span = next
-            .checked_sub(e.virt)
-            .ok_or_else(|| Error::Bad(format!("bloc comprimé {i} de taille négative")))?;
-        if from.checked_add(n).is_none_or(|end| end > span) {
-            return Err(Error::Bad(format!(
-                "bloc 0x{:x} plus court qu'annoncé",
-                e.virt
-            )));
-        }
-        let reader = self
-            .reader
-            .as_ref()
-            .ok_or_else(|| Error::Bad("bloc comprimé dans une section sans lecteur".into()))?;
-        let phys = |off: u64| {
-            self.base
-                .checked_add(e.phys)
-                .and_then(|p| p.checked_add(off))
-                .ok_or_else(|| {
-                    Error::Bad(format!("bloc comprimé {i} : offset physique qui déborde"))
-                })
-        };
-        match e.kind {
-            // 0: stored as it is at its physical offset
-            0 => {
-                let mut done = 0u64;
-                while done < n {
-                    let k = (n - done).min(CHUNK as u64);
-                    w.write_all(&reader.read_bytes(phys(from + done)?, k as usize)?)?;
-                    done += k;
-                }
-            }
-            // 1: zeros
-            1 => {
-                std::io::copy(&mut std::io::Read::take(std::io::repeat(0), n), w)?;
-            }
-            // 3: LZ4 — `physical_size` compressed bytes, `span` decompressed
-            3 => {
-                if e.phys_size > LZ4_STORED_MAX || span > LZ4_DECODED_MAX {
-                    return Err(Error::Bad(format!(
-                        "bloc LZ4 {i} de 0x{:x} octets stockés pour 0x{span:x} décodés \
-                         (au plus 0x{LZ4_STORED_MAX:x} et 0x{LZ4_DECODED_MAX:x})",
-                        e.phys_size
-                    )));
-                }
-                let src = reader.read_bytes(phys(0)?, e.phys_size as usize)?;
-                let data = lz4_block(&src, span as usize)?;
-                w.write_all(&data[from as usize..(from + n) as usize])?;
-            }
-            k => return Err(Error::Unsupported(format!("bloc comprimé de type {k}"))),
-        }
-        Ok(())
-    }
-
     fn read_bytes(&self, rel: u64, len: usize) -> Result<Vec<u8>, Error> {
         if let Some(s) = &self.sparse {
             // The sparse table's virtual offsets start at the section, not at the image.
-            return Ok(s.image.read_bytes(self.base + rel, len)?);
+            let at = self
+                .base
+                .checked_add(rel)
+                .ok_or_else(|| Error::Bad("offset IVFC hors bornes".into()))?;
+            return Ok(s.image.read_bytes(at, len)?);
         }
         match &self.compression {
-            None => self
-                .reader
-                .as_ref()
-                .ok_or_else(|| Error::Bad("section sans lecteur".into()))?
-                .read_bytes(self.base + rel, len),
+            None => {
+                let at = self
+                    .base
+                    .checked_add(rel)
+                    .ok_or_else(|| Error::Bad("offset IVFC hors bornes".into()))?;
+                self.reader
+                    .as_ref()
+                    .ok_or_else(|| Error::Bad("section sans lecteur".into()))?
+                    .read_bytes(at, len)
+            }
             Some(_) => {
                 let mut out = Vec::with_capacity(len);
                 self.copy_range(rel, len as u64, &mut out)?;
@@ -1805,23 +1984,10 @@ impl<'a> Image<'a> {
                 .ok_or_else(|| Error::Bad("section sans lecteur".into()))?
                 .copy_range(self.base + rel, len, w),
             Some(c) => {
-                if rel.checked_add(len).is_none_or(|end| end > self.len) {
-                    return Err(Error::Bad(format!(
-                        "lecture de 0x{rel:x}+0x{len:x} hors de l'image ({} octets)",
-                        self.len
-                    )));
-                }
-                let mut done = 0u64;
-                while done < len {
-                    let at = rel + done;
-                    let (i, next) = c
-                        .find(at)
-                        .ok_or_else(|| Error::Bad(format!("aucun bloc pour l'offset 0x{at:x}")))?;
-                    let n = (next - at).min(len - done);
-                    self.copy_block(i, next, at - c.entries[i].virt, n, w)?;
-                    done += n;
-                }
-                Ok(len)
+                let reader = self.reader.as_ref().ok_or_else(|| {
+                    Error::Bad("bloc comprimé dans une section sans lecteur".into())
+                })?;
+                copy_compressed_range(c, self.base, rel, len, w, |at, n| reader.read_bytes(at, n))
             }
         }
     }
@@ -2477,20 +2643,6 @@ fn write_exefs(
     Ok(())
 }
 
-/// Blueprint §2.2.5: `AesCtrSkipLayerHash` / `AesCtrExSkipLayerHash` (FW 14.0.0+) are refused by
-/// name, wherever a section is about to be read.
-fn refuse_skip_layer_hash(nca: &NcaEntry, section: Section) -> Result<(), Error> {
-    let encryption = section.encryption_type();
-    if encryption.is_skip_layer_hash() {
-        return Err(Error::UnsupportedSkipLayerHash {
-            nca: format!("{} ({:016X})", nca.r.name, nca.h.title_id),
-            section: section.index,
-            encryption,
-        });
-    }
-    Ok(())
-}
-
 /// Blueprint §5.1.1: the ExeFS section's `HierarchicalSha256` chain, recomputed through the same
 /// reader that writes the modules (decrypted, or a `.ncz` stream read plain), against the master
 /// hash of the NCA's fs-header.  Logs the result; a failure is [`Error::ExeFsHash`].
@@ -2599,26 +2751,44 @@ fn write_romfs(
 /// ranges, 7,326,008,368 bytes from the base and 4,829,965,776 from the update, covering
 /// `0..0x2d48d7200` with no hole.  A range's length is the next range's virtual offset.
 struct Merged<'a> {
-    /// The base RomFS, read image-relative.
+    /// The base RomFS, read raw (pre-compression, section-relative).
     base: Image<'a>,
-    /// The update RomFS (CTR-Ex), read image-relative.
+    /// The update RomFS (CTR-Ex), read raw (pre-compression, section-relative).
     patch: Image<'a>,
     /// Where image-relative 0 is inside the update section: the tree's virtual offsets include the
     /// IVFC hash layers, so every read is translated through this.
     patch_origin: u64,
     table: IndirectTable,
+    /// Optional LZ4 compression (`CompressionInfo`) sitting above the merged virtual section.
+    compression: Option<Compression>,
 }
 
 impl Merged<'_> {
-    /// The logical image's length (the update's IVFC data size).
+    /// The logical image's length (decompressed when `CompressionInfo` is present, else the
+    /// update's IVFC data size).
     fn len(&self) -> u64 {
-        self.patch.len
+        self.compression.as_ref().map_or(self.patch.len, |c| c.len)
+    }
+
+    fn compressed(&self) -> bool {
+        self.compression.is_some()
+    }
+
+    fn compression_read(&self) -> Option<CompressionRead> {
+        self.compression.as_ref().map(Compression::read)
     }
 
     /// Copies `len` bytes of the logical image, starting `rel` bytes into it, splitting at every
-    /// indirect range edge.
+    /// indirect range edge (and decompressing LZ4 blocks when `CompressionInfo` is present).
     fn copy_range(&self, rel: u64, len: u64, w: &mut dyn Write) -> Result<u64, Error> {
-        self.copy_virtual(self.patch_origin + rel, len, w)
+        match &self.compression {
+            None => self.copy_virtual(self.patch_origin + rel, len, w),
+            Some(c) => copy_compressed_range(c, self.patch_origin, rel, len, w, |at, n| {
+                let mut buf = vec![0u8; n];
+                self.read_virtual(at, &mut buf)?;
+                Ok(buf)
+            }),
+        }
     }
 
     /// Copies `len` bytes of the **virtual section** at `virt` — hash layers included, while
@@ -2701,9 +2871,7 @@ fn open_merge<'a>(
         .h
         .romfs_section()
         .ok_or_else(|| Error::NoRomFs(base.r.name.clone()))?;
-    refuse_skip_layer_hash(update, update_section)?;
-    refuse_skip_layer_hash(base, base_section)?;
-    if update_section.encryption != ctr_ex::ENCRYPTION_AES_CTR_EX {
+    if !is_ctr_ex(update_section.encryption) {
         return Err(Error::Bad(format!(
             "{}: section RomFS chiffrée en {} — pas de PatchInfo à suivre",
             update.r.name, update_section.encryption
@@ -2725,7 +2893,10 @@ fn open_merge<'a>(
         )));
     }
 
-    let patch_image = Image::open(update_f, update, update_section, keys, update_ticket, opts)?;
+    // Both patch and base are opened raw (pre-compression): `IndirectStorage` layers the raw
+    // sections (including any sparse base), and `CompressionInfo` (if present on the update) sits
+    // above the merged virtual section, exactly as Horizon OS / LibHac stack them.
+    let patch_image = Image::open_raw(update_f, update, update_section, keys, update_ticket, opts)?;
     // A base may itself be sparse (`SparseInfo.generation != 0`): measured on Jack Move, the base
     // stores 59 MB in buckets and leaves 1.45 GB as `is_zero`, and the update's indirect tree is
     // exactly what fills those spans.  The merge is the one path that can read such a base, so it
@@ -2736,23 +2907,7 @@ fn open_merge<'a>(
         allow_unproven_sparse: true,
         ..*opts
     };
-    let base_image = Image::open(base_f, base, base_section, keys, base_ticket, &base_opts)?;
-    if patch_image.compression.is_some() {
-        // CTR-Ex ranges are offsets in the update *section*; a compressed section has no such
-        // layout.  (The two markers do not coexist in the format; refuse rather than misread.)
-        return Err(Error::Unsupported(format!(
-            "{}: section de mise à jour à la fois CTR-Ex et compressée",
-            update.r.name
-        )));
-    }
-    if base_image.compressed() {
-        // An indirect base offset is a version of the base *section*'s own layout; a compressed base
-        // has none (its image is a logical stream), so this pair is refused rather than misread.
-        return Err(Error::Unsupported(format!(
-            "{}: RomFS de base stocké LZ4, offsets indirects non transposables",
-            base.r.name
-        )));
-    }
+    let base_image = Image::open_raw(base_f, base, base_section, keys, base_ticket, &base_opts)?;
 
     let mut raw = vec![0u8; patch.indirect.size as usize];
     let table = match &update.body {
@@ -2780,7 +2935,13 @@ fn open_merge<'a>(
 
     // The tree must cover the logical image, and every range must fit in the storage it names.
     let patch_origin = patch_image.base;
-    if table.end() < patch_origin + patch_image.len {
+    let patch_end = patch_origin.checked_add(patch_image.len).ok_or_else(|| {
+        Error::Bad(format!(
+            "{}: image de mise à jour hors bornes (base=0x{:x} len=0x{:x})",
+            update.r.name, patch_origin, patch_image.len
+        ))
+    })?;
+    if table.end() < patch_end {
         return Err(Error::Bad(format!(
             "{}: arbre indirect jusqu'à 0x{:x}, image de {} octets depuis 0x{:x}",
             update.r.name,
@@ -2790,12 +2951,17 @@ fn open_merge<'a>(
         )));
     }
     let base_origin = base_image.base;
-    let base_end = base_image.base + base_image.len;
+    let base_end = base_image.base.checked_add(base_image.len).ok_or_else(|| {
+        Error::Bad(format!(
+            "{}: image de base hors bornes (base=0x{:x} len=0x{:x})",
+            base.r.name, base_image.base, base_image.len
+        ))
+    })?;
     for (i, entry) in table.entries().iter().enumerate() {
         let (start, end) = table.span(i);
         // Only bytes inside the logical image are ever read; the tree rounds its last range up to
         // 0x200, so that range may reach past the image — and past the base's own end.
-        let end = end.min(patch_origin + patch_image.len);
+        let end = end.min(patch_end);
         if end <= start {
             continue;
         }
@@ -2838,17 +3004,29 @@ fn open_merge<'a>(
         }
     }
 
-    Ok(Merged {
+    let mut merged = Merged {
         base: base_image,
         patch: patch_image,
         patch_origin,
         table,
-    })
+        compression: None,
+    };
+    merged.compression = parse_compression(
+        |at, len| {
+            let mut buf = vec![0u8; len];
+            merged.read_virtual(at, &mut buf)?;
+            Ok(buf)
+        },
+        fs,
+        patch_origin,
+    )?;
+    Ok(merged)
 }
 
-/// The update programme: a Program NCA whose RomFS is CTR-Ex, highest generation first.  With
-/// `title`, only that title's: in a container of several applications an update is paired with its
-/// own title, never with the "best" one of another (same ranking among them).
+/// The update programme: a Program NCA whose RomFS is CTR-Ex (or CTR-Ex SkipLayerHash), highest
+/// generation first.  With `title`, only that title's: in a container of several applications an
+/// update is paired with its own title, never with the "best" one of another (same ranking among
+/// them).
 fn update_program(ncas: &[NcaEntry], title: Option<u64>) -> Option<usize> {
     let mut best: Option<(usize, (u8, u64))> = None;
     for (i, n) in ncas.iter().enumerate() {
@@ -2861,10 +3039,51 @@ fn update_program(ncas: &[NcaEntry], title: Option<u64>) -> Option<usize> {
         let Some(section) = n.h.romfs_section() else {
             continue;
         };
-        if section.encryption != ctr_ex::ENCRYPTION_AES_CTR_EX {
+        if !is_ctr_ex(section.encryption) {
             continue;
         }
         let score = (n.h.generation, section.size());
+        if best.map(|(_, b)| score > b).unwrap_or(true) {
+            best = Some((i, score));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// A full (non-CTR-Ex) update programme: a self-contained Program NCA in the update container that
+/// replaces the whole RomFS without needing a base merge.
+fn full_update_program(
+    ncas: &[NcaEntry],
+    title: Option<u64>,
+    cnmts: &[Cnmt],
+    same_container: bool,
+) -> Option<usize> {
+    let listed_as_patch = |n: &NcaEntry| {
+        content_id(&n.r.name).is_some_and(|id| {
+            cnmts
+                .iter()
+                .any(|c| c.kind == 0x81 && c.contents.contains(&id))
+        })
+    };
+    let mut best: Option<(usize, (u8, u8, u64))> = None;
+    for (i, n) in ncas.iter().enumerate() {
+        if n.h.content != Content::Program {
+            continue;
+        }
+        if title.is_some_and(|t| n.h.title_id != t) {
+            continue;
+        }
+        let Some(section) = n.h.romfs_section() else {
+            continue;
+        };
+        if is_ctr_ex(section.encryption) {
+            continue;
+        }
+        let patch_flag = listed_as_patch(n);
+        if same_container && !patch_flag {
+            continue;
+        }
+        let score = (patch_flag as u8, n.h.generation, section.size());
         if best.map(|(_, b)| score > b).unwrap_or(true) {
             best = Some((i, score));
         }
@@ -2887,10 +3106,7 @@ fn base_program(ncas: &[NcaEntry], title: u64, cnmts: &[Cnmt]) -> Option<usize> 
         if n.h.content != Content::Program || n.h.title_id != title {
             continue;
         }
-        if n.h
-            .romfs_section()
-            .is_some_and(|s| s.encryption == ctr_ex::ENCRYPTION_AES_CTR_EX)
-        {
+        if n.h.romfs_section().is_some_and(|s| is_ctr_ex(s.encryption)) {
             continue;
         }
         let score = (listed(n) as u8, n.r.size, -(n.h.generation as i16));
@@ -3172,10 +3388,7 @@ pub fn applications(c: &Opened, keys: &Keys, opts: &Options<'_>) -> Vec<Applicat
                         bytes: n.r.size,
                         generation: n.h.generation,
                         from_update: in_update && !in_base,
-                        ctr_ex: n
-                            .h
-                            .romfs_section()
-                            .is_some_and(|s| s.encryption == ctr_ex::ENCRYPTION_AES_CTR_EX),
+                        ctr_ex: n.h.romfs_section().is_some_and(|s| is_ctr_ex(s.encryption)),
                     })
                 })
                 .collect();
@@ -3229,8 +3442,8 @@ fn write_merged_romfs(
         name: ROMFS_IMG.into(),
         bytes,
     });
-    report.romfs_compressed = merged.patch.compressed();
-    report.compression = merged.patch.compression_read();
+    report.romfs_compressed = merged.compressed();
+    report.compression = merged.compression_read();
     opts.say(format!(
         "extract: {ROMFS_IMG} — {bytes} octets, fusion {} + {} ({} plages : {} depuis la base, {} depuis la mise à jour)",
         report.merge.as_ref().map(|m| m.base.as_str()).unwrap_or("?"),
@@ -3489,27 +3702,91 @@ pub fn extract_with_update_with(
     )?;
     let cnmts: Vec<Cnmt> = base_cnmts.into_iter().chain(update_cnmts).collect();
 
-    if update_program(&update_src.ncas, title).is_none() {
-        // An `AesCtrExSkipLayerHash` update is not CTR-Ex to `update_program`: say what it is.
-        for n in update_src
-            .ncas
-            .iter()
-            .filter(|n| n.h.content == Content::Program)
-        {
-            if let Some(section) = n.h.romfs_section() {
-                refuse_skip_layer_hash(n, section)?;
+    let Some(update_index) = update_program(&update_src.ncas, title) else {
+        if let Some(full_idx) = full_update_program(
+            &update_src.ncas,
+            title,
+            &cnmts,
+            base_container == update_container,
+        ) {
+            let update = &update_src.ncas[full_idx];
+            let facts = romfs_facts(
+                &update_src.f,
+                update,
+                keys,
+                update_src.ticket_for(update),
+                opts,
+            )?;
+            let version = program_version(&cnmts, update);
+            opts.say(format!(
+                "extract: mise à jour complète {} (RomFS autonome de {}, sans fusion CTR-Ex)",
+                update.r.name,
+                gigabytes(facts.image.len),
+            ));
+            fs::create_dir_all(out_dir)?;
+            let mut report = Report {
+                kind: update_src.kind,
+                title_id: update.h.title_id,
+                version,
+                program: update.r.name.clone(),
+                program_generation: update.h.generation,
+                ..Report::default()
+            };
+            write_exefs(
+                &update_src.f,
+                keys,
+                update,
+                update_src.ticket_for(update),
+                out_dir,
+                &mut report,
+                opts,
+            )?;
+            if opts.skip_romfs {
+                opts.say(format!(
+                    "extract: {ROMFS_IMG} non écrit (demandé) — {} de RomFS laissés dans {}",
+                    gigabytes(facts.image.len),
+                    update.r.name
+                ));
+            } else {
+                write_romfs(update, &facts, out_dir, &mut report, opts)?;
             }
+            let update_id = content_id(&update.r.name);
+            let listed: Vec<[u8; 16]> = cnmts
+                .iter()
+                .filter(|c| c.kind == 0x81 && update_id.is_some_and(|id| c.contents.contains(&id)))
+                .flat_map(|c| c.contents.iter().copied())
+                .collect();
+            match choose_control(&update_src.ncas, update.h.title_id, &listed) {
+                Some(i) => {
+                    let control = &update_src.ncas[i];
+                    report.control = Some(control.r.name.clone());
+                    if let Err(e) = write_control(
+                        &update_src.f,
+                        keys,
+                        control,
+                        update_src.ticket_for(control),
+                        out_dir,
+                        &mut report,
+                        opts,
+                    ) {
+                        opts.say(format!("extract: control non extrait ({e})"));
+                    }
+                }
+                None => {
+                    remove_if_present(&out_dir.join(CONTROL_NACP));
+                    remove_if_present(&out_dir.join(ICON));
+                }
+            }
+            return Ok(report);
         }
-    }
-    let update_index = update_program(&update_src.ncas, title).ok_or_else(|| {
-        Error::Unsupported(format!(
+        return Err(Error::Unsupported(format!(
             "{}: aucune NCA programme à RomFS CTR-Ex (mise à jour) à fusionner{}",
             update_container.display(),
             title
                 .map(|t| format!(" pour le titre {t:016X}"))
                 .unwrap_or_default()
-        ))
-    })?;
+        )));
+    };
     let update = &update_src.ncas[update_index];
     opts.say(format!(
         "extract: mise à jour {} — gen {}, section RomFS CTR-Ex",
@@ -5401,28 +5678,245 @@ mod tests {
     }
 
     #[test]
-    fn a_sparse_ncz_is_refused_explicitly() {
+    fn a_sparse_ncz_base_merges_with_update() {
         let exefs = pfs0(&[("main", b"MAIN".to_vec())]);
-        let mut image = romfs_image(&[("data.bin", b"hello")]);
-        image.resize(SPARSE_IMAGE_LEN as usize, 0xAB);
-        let nca = sparse_program_p_ne_s(exefs, image);
-        let base_ncz = ncz_entry(&nca);
+        let (image, mut base_image) = pair_images();
+        base_image.resize(base_image.len().max(0x4000), 0);
+        // Build a sparse base NCA with plaintext (unencrypted) section & table — what `.ncz` holds.
+        let mut section = vec![0u8; 0x1000];
+        section.extend_from_slice(&base_image);
+        let stored_len = section.len() as u64;
+        let sparse_table = bucket_table_sparse(stored_len, &[(0, 0, false)]);
+        let table_off = stored_len;
+        section.extend_from_slice(&sparse_table);
+        let exefs_len = (exefs.len() as u64).div_ceil(0x200) * 0x200;
+        let phys_off = 0x4000 + exefs_len;
+        let mut sp = sparse_info(table_off, sparse_table.len() as u64, 1, 1);
+        sp[0x20..0x28].copy_from_slice(&phys_off.to_le_bytes());
+        let layouts = [
+            Layout {
+                fs_type: 1,
+                encryption: 3,
+                upper: 0,
+                ivfc: None,
+                patch_info: None,
+                sparse: None,
+                compression: None,
+                plain: exefs,
+            },
+            Layout {
+                fs_type: 0,
+                encryption: 3,
+                upper: 0,
+                ivfc: Some(ivfc(0x1000, base_image.len() as u64)),
+                patch_info: None,
+                sparse: Some(sp),
+                compression: None,
+                plain: section,
+            },
+        ];
+        let base_nca = nca_sealed_at(0, 0, &layouts, 0x4000, &|_, _, _| {});
+        let base_ncz = ncz_entry(&base_nca);
         let (_, update_ncz, _) = ncz_pair();
 
-        let dir = tmpdir("sparse-ncz-refused");
+        let dir = tmpdir("sparse-ncz-merge");
         let base_nsz = dir.join("base.nsz");
         let upd_nsz = dir.join("upd.nsz");
         fs::write(&base_nsz, pfs0(&[("base.ncz", base_ncz)])).unwrap();
         fs::write(&upd_nsz, pfs0(&[("update.ncz", update_ncz)])).unwrap();
         let out = dir.join("extract");
-        let err = extract_with_update(&base_nsz, &upd_nsz, &keys(), &out).unwrap_err();
-        match err {
-            Error::Unsupported(msg) => assert!(
-                msg.contains("base sparse en .nsz"),
-                "message inattendu : {msg}"
-            ),
-            other => panic!("attendu Error::Unsupported pour base sparse .nsz, reçu {other:?}"),
+        let report = extract_with_update(&base_nsz, &upd_nsz, &keys(), &out).unwrap();
+        assert_eq!(report.merge.as_ref().unwrap().len, image.len() as u64);
+        assert_eq!(fs::read(out.join(ROMFS_IMG)).unwrap(), image);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    fn bucket_table_sparse(end: u64, entries: &[(u64, u64, bool)]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x8000];
+        // L1 offset node
+        buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        buf[8..16].copy_from_slice(&end.to_le_bytes());
+        buf[0x10..0x18].copy_from_slice(&0u64.to_le_bytes());
+        // L2 entry node
+        let node = &mut buf[0x4000..0x8000];
+        node[0..4].copy_from_slice(&0u32.to_le_bytes());
+        node[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        node[8..16].copy_from_slice(&end.to_le_bytes());
+        for (i, &(virt, phys, is_zero)) in entries.iter().enumerate() {
+            let e = 0x10 + i * 0x14;
+            node[e..e + 8].copy_from_slice(&virt.to_le_bytes());
+            node[e + 8..e + 16].copy_from_slice(&phys.to_le_bytes());
+            node[e + 16..e + 20].copy_from_slice(&(u32::from(is_zero)).to_le_bytes());
         }
+        buf
+    }
+
+    #[test]
+    fn ctr_ex_update_with_lz4_compression_merges_and_decompresses() {
+        let exefs = pfs0(&[("main", b"MAIN-LZ4-UPD".to_vec())]);
+        let logical = romfs_image(&[("hello.txt", b"Asterix & Obelix Mission Babylon!")]);
+        // Base holds the stored payload at `0x1000..0x1000 + 0x2000`.
+        let mut base_romfs = logical.clone();
+        base_romfs.resize(0x2000, 0);
+        let base = program(exefs.clone(), base_romfs);
+
+        // Build compression BKTR table (at virtual offset `0x1000 + 0x2000` in the merged section).
+        let mut comp_table = vec![0u8; 0x8000];
+        comp_table[4..8].copy_from_slice(&1u32.to_le_bytes());
+        comp_table[8..16].copy_from_slice(&(logical.len() as u64).to_le_bytes());
+        let l2 = &mut comp_table[0x4000..0x8000];
+        l2[0..4].copy_from_slice(&0u32.to_le_bytes());
+        l2[4..8].copy_from_slice(&1u32.to_le_bytes());
+        l2[8..16].copy_from_slice(&(logical.len() as u64).to_le_bytes());
+        // Entry 0: virt=0, phys=0, kind=0 (stored)
+        l2[0x10..0x18].copy_from_slice(&0u64.to_le_bytes());
+        l2[0x18..0x20].copy_from_slice(&0u64.to_le_bytes());
+        l2[0x20] = 0;
+
+        // Update section stores ONLY the compression table at physical 0..0x8000, then indirect + ctr_ex tables!
+        let indirect_at: u64 = 0x8000;
+        let ctr_ex_at: u64 = 0x10000;
+        let merged_ivfc_len: u64 = 0x2000 + comp_table.len() as u64;
+        let vlen = 0x1000 + merged_ivfc_len;
+        // 0 = Base, 1 = Update
+        let ind_entries = [(0u64, 0u64, 0u32), (0x1000 + 0x2000, 0u64, 1u32)];
+        let indirect = indirect_table(vlen, &ind_entries);
+        let ctr_table = bucket_table(indirect_at, &[(0, PATCH_GEN)]);
+        let mut upd_section = Vec::new();
+        upd_section.extend_from_slice(&comp_table);
+        upd_section.extend_from_slice(&indirect);
+        upd_section.extend_from_slice(&ctr_table);
+
+        let layouts = [
+            Layout {
+                fs_type: 1,
+                encryption: 3,
+                upper: 0,
+                ivfc: None,
+                patch_info: None,
+                sparse: None,
+                compression: None,
+                plain: exefs,
+            },
+            Layout {
+                fs_type: 0,
+                encryption: 4,
+                upper: PATCH_UPPER,
+                ivfc: Some(ivfc(0x1000, merged_ivfc_len)),
+                patch_info: Some(patch_info(
+                    (indirect_at, indirect.len() as u64, ind_entries.len() as u32),
+                    (ctr_ex_at, ctr_table.len() as u64, 1),
+                )),
+                sparse: None,
+                compression: Some(compression_info(0x2000, comp_table.len() as u64, 1)),
+                plain: upd_section,
+            },
+        ];
+        let upd_nca = nca_sealed_at(0, 1, &layouts, 0x4000, &|_, _, _| {});
+        let upd_ncz = ncz_entry(&upd_nca);
+
+        let dir = tmpdir("ctrex-lz4");
+        let nsp = dir.join("combo.nsz");
+        fs::write(&nsp, pfs0(&[("base.nca", base), ("upd.ncz", upd_ncz)])).unwrap();
+        let out = dir.join("out");
+        let report = extract_with_update(&nsp, &nsp, &keys(), &out).unwrap();
+        assert!(report.romfs_compressed);
+        assert_eq!(fs::read(out.join(ROMFS_IMG)).unwrap(), logical);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn full_non_ctr_ex_update_extracts_without_merge() {
+        let base_exefs = pfs0(&[("main", b"BASE".to_vec())]);
+        let upd_exefs = pfs0(&[("main", b"FULL-UPDATE".to_vec())]);
+        let base_img = romfs_image(&[("v.txt", b"v1")]);
+        let upd_img = romfs_image(&[("v.txt", b"v2-full")]);
+        let base = program(base_exefs, base_img);
+        let upd = program(upd_exefs, upd_img.clone());
+
+        let dir = tmpdir("full-update");
+        let base_nsp = dir.join("base.nsp");
+        let upd_nsp = dir.join("upd.nsp");
+        fs::write(&base_nsp, pfs0(&[("base.nca", base)])).unwrap();
+        fs::write(&upd_nsp, pfs0(&[("upd.nca", upd)])).unwrap();
+        let out = dir.join("out");
+        let report = extract_with_update(&base_nsp, &upd_nsp, &keys(), &out).unwrap();
+        assert!(report.merge.is_none());
+        assert_eq!(fs::read(out.join("ExeFS/main")).unwrap(), b"FULL-UPDATE");
+        assert_eq!(fs::read(out.join(ROMFS_IMG)).unwrap(), upd_img);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A delta whose RomFS section is `AesCtrExSkipLayerHash` (6): which ranges are plaintext comes
+    /// from the AES-CTR-Ex table, never from the IVFC data offset.  The changed bytes sit at
+    /// physical 0, below that offset (0x1000), and they **are** encrypted.
+    #[test]
+    fn a_ctr_ex_skip_layer_hash_update_follows_the_table_not_the_ivfc_boundary() {
+        let exefs = pfs0(&[("main", b"MAIN-V22".to_vec())]);
+        let (image, base_image) = pair_images();
+        let base = program(exefs.clone(), base_image);
+        let vlen = (0x1000 + image.len() as u64).div_ceil(0x200) * 0x200;
+        let entries = pair_indirect();
+        // [0, 0x10) encrypted, [0x10, tables) stored in plaintext.
+        let mut ctr_table = bucket_table(PATCH_INDIRECT_AT, &[(0, PATCH_GEN), (0x10, PATCH_GEN)]);
+        ctr_table[0x4000 + 0x10 + 0x10 + 8] = 1;
+        let section = pair_section(&indirect_table(vlen, &entries), &ctr_table);
+        let mut layouts = pair_layouts(exefs, &image, section, entries.len());
+        layouts[1].encryption = EncryptionType::AES_CTR_EX_SKIP_LAYER_HASH;
+        layouts[1].patch_info = Some(patch_info(
+            (PATCH_INDIRECT_AT, 0x8000, entries.len() as u32),
+            (PATCH_CTR_EX_AT, 0x8000, 2),
+        ));
+        let update = nca_sealed(0, 1, &layouts, &|index, start, buf| {
+            if index == 0 {
+                Ctr::decrypt(&KEY, 0, start, buf);
+                return;
+            }
+            let header = ctr_ex::BucketTreeHeader {
+                magic: ctr_ex::BKTR_MAGIC,
+                version: ctr_ex::BKTR_VERSION,
+                entry_count: 2,
+            };
+            let (tables, end) = (PATCH_INDIRECT_AT as usize, PATCH_END as usize);
+            let ctr = CtrEx::new(&KEY, PATCH_UPPER, start, &header, &ctr_table).unwrap();
+            ctr.decrypt_range(0, &mut buf[..tables]).unwrap();
+            assert_ne!(&buf[..8], b"V22-DATA", "la plage 0 doit être chiffrée");
+            Ctr::decrypt(
+                &KEY,
+                PATCH_UPPER,
+                start + PATCH_INDIRECT_AT,
+                &mut buf[tables..end],
+            );
+        });
+
+        let dir = tmpdir("ctrex-skip");
+        let nsp = dir.join("pair.nsp");
+        fs::write(&nsp, pfs0(&[("base.nca", base), ("update.nca", update)])).unwrap();
+        let out = dir.join("merged");
+        extract_with_update(&nsp, &nsp, &keys(), &out).unwrap();
+        assert_eq!(fs::read(out.join(ROMFS_IMG)).unwrap(), image);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A full update whose RomFS cannot be read says why, instead of "no CTR-Ex programme".
+    #[test]
+    fn a_broken_full_update_reports_its_own_error() {
+        let base = program(
+            pfs0(&[("main", b"BASE".to_vec())]),
+            romfs_image(&[("v", b"1")]),
+        );
+        let mut upd = program(
+            pfs0(&[("main", b"FULL".to_vec())]),
+            romfs_image(&[("v", b"2")]),
+        );
+        upd.truncate(upd.len() - 0x200);
+        let dir = tmpdir("full-update-bad");
+        let (b, u) = (dir.join("base.nsp"), dir.join("upd.nsp"));
+        fs::write(&b, pfs0(&[("base.nca", base)])).unwrap();
+        fs::write(&u, pfs0(&[("upd.nca", upd)])).unwrap();
+        let err = extract_with_update(&b, &u, &keys(), &dir.join("out")).unwrap_err();
+        assert!(!err.to_string().contains("aucune NCA programme"), "{err}");
+        fs::remove_dir_all(&dir).ok();
     }
 
     /// Rule 2: an update stored as a `.ncz` carries its `PatchInfo.indirect` table **in the clear**
@@ -5897,7 +6391,18 @@ mod integrity_tests {
             let mut block = s.plain.clone();
             block.resize((end - start) as usize, 0);
             if seal {
-                Ctr::decrypt(&KEY, 0, start, &mut block);
+                let enc_from = if s.encryption == EncryptionType::AES_CTR_SKIP_LAYER_HASH {
+                    if s.fs_type == 1 {
+                        data_at as usize
+                    } else {
+                        0x1000
+                    }
+                } else {
+                    0
+                };
+                if enc_from < block.len() {
+                    Ctr::decrypt(&KEY, 0, start + enc_from as u64, &mut block[enc_from..]);
+                }
             }
             out[start as usize..end as usize].copy_from_slice(&block);
         }
@@ -6016,75 +6521,39 @@ mod integrity_tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// Blueprint §2.2.5: `AesCtrSkipLayerHash` (5) and `AesCtrExSkipLayerHash` (6) are refused by
-    /// name, on the RomFS (chosen first) and on the ExeFS, and through a `.ncz` body too.
+    /// `AesCtrSkipLayerHash` (5, FW 14.0.0+) leaves hash layers plaintext and encrypts only the
+    /// data layer with normal AES-CTR counters (on ExeFS, RomFS, and `.ncz`).
     #[test]
-    fn skip_layer_hash_sections_are_refused_by_name() {
+    fn skip_layer_hash_sections_are_decoded_and_verified() {
         let dir = tmpdir("skip");
-        let cases = [
-            (3u8, 6u8, 1usize, EncryptionType::AesCtrExSkipLayerHash),
-            (3, 5, 1, EncryptionType::AesCtrSkipLayerHash),
-            (5, 3, 0, EncryptionType::AesCtrSkipLayerHash),
-            (6, 3, 0, EncryptionType::AesCtrExSkipLayerHash),
-        ];
-        for (exefs, romfs, want_section, want) in cases {
-            let (prog, _, _) = program(exefs, romfs, 0xC00, true);
+        let say = |_: &str| {};
+        for (exefs, romfs) in [(5u8, 3u8), (3, 5), (5, 5)] {
+            let (prog, master, _) = program(exefs, romfs, 0xC00, true);
             let nsp = nsp_of(
                 &dir,
                 &format!("skip-{exefs}-{romfs}.nsp"),
                 &[("prog.nca", prog)],
             );
-            let err = extract_to(&nsp, &keys(), &dir.join("o")).unwrap_err();
-            match &err {
-                Error::UnsupportedSkipLayerHash {
-                    nca,
-                    section,
-                    encryption,
-                } => {
-                    assert!(nca.starts_with("prog.nca"), "{nca}");
-                    assert_eq!((*section, *encryption), (want_section, want));
-                }
-                other => panic!("({exefs}, {romfs}): {other}"),
-            }
-            let text = err.to_string();
-            assert!(
-                text.contains(want.name()) && text.contains("14.0.0"),
-                "{text}"
-            );
+            let out = dir.join(format!("o-{exefs}-{romfs}"));
+            let report = extract_to_with(
+                &nsp,
+                &keys(),
+                &out,
+                &Options::with_say(&say).with_exefs_verification(),
+            )
+            .unwrap();
+            let proof = report.exefs_hash.expect("preuve ExeFS");
+            assert_eq!(proof.master, master);
+            assert!(proof.master_ok);
+            assert_eq!(fs::read(out.join("ExeFS/main.npdm")).unwrap(), b"META-NPDM");
         }
 
-        // An `AesCtrExSkipLayerHash` update is not a CTR-Ex update to the merge: it is named too,
-        // not reported as "no update to merge".
-        let (prog, _, _) = program(3, 6, 0xC00, true);
-        let upd = nsp_of(&dir, "update.nsp", &[("upd.nca", prog)]);
-        let err = extract_with_update(&upd, &upd, &keys(), &dir.join("m")).unwrap_err();
-        assert!(
-            matches!(
-                &err,
-                Error::UnsupportedSkipLayerHash {
-                    section: 1,
-                    encryption: EncryptionType::AesCtrExSkipLayerHash,
-                    ..
-                }
-            ),
-            "{err}"
-        );
-
-        // A `.ncz` body is plaintext, but its fs-header still says what the section was.
+        // A `.ncz` body is already plaintext and extracts cleanly even when its fs-header names
+        // `AesCtrSkipLayerHash`.
         let (nca, _, _) = program(5, 3, 0x4000, false);
         let nsz = nsp_of(&dir, "skip.nsz", &[("prog.ncz", solid_ncz(&nca))]);
-        let err = extract_to(&nsz, &keys(), &dir.join("z")).unwrap_err();
-        assert!(
-            matches!(
-                &err,
-                Error::UnsupportedSkipLayerHash {
-                    section: 0,
-                    encryption: EncryptionType::AesCtrSkipLayerHash,
-                    ..
-                }
-            ),
-            "{err}"
-        );
+        let report = extract_to(&nsz, &keys(), &dir.join("z")).unwrap();
+        assert_eq!(report.program, "prog.ncz");
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -6545,7 +7014,7 @@ pub struct LogicalSource {
 
 enum LogicalBody<'a> {
     One(Image<'a>),
-    Merged(Merged<'a>),
+    Merged(Box<Merged<'a>>),
 }
 
 /// The RomFS image a container's programme presents, as a positioned stream.
@@ -6648,14 +7117,40 @@ pub fn logical_merged_romfs<'a>(
         &update_cnmts,
         opts,
     )?;
-    let update_index = update_program(&update_c.src.ncas, title).ok_or_else(|| {
-        Error::Unsupported(format!(
+    let Some(update_index) = update_program(&update_c.src.ncas, title) else {
+        if let Some(full_idx) = full_update_program(
+            &update_c.src.ncas,
+            title,
+            &cnmts,
+            std::ptr::eq(base_c, update_c),
+        ) {
+            let update = &update_c.src.ncas[full_idx];
+            let facts = romfs_facts(
+                &update_c.src.f,
+                update,
+                keys,
+                update_c.src.ticket_for(update),
+                opts,
+            )?;
+            let source = LogicalSource {
+                title_id: update.h.title_id,
+                program: update.r.name.clone(),
+                update: Some(update.r.name.clone()),
+                compressed: facts.image.compressed(),
+                solid_ncz: solid_ncz(update),
+            };
+            return Ok(LogicalRomFs {
+                body: LogicalBody::One(facts.image),
+                source,
+            });
+        }
+        return Err(Error::Unsupported(format!(
             "aucune NCA programme à RomFS CTR-Ex (mise à jour) à fusionner{}",
             title
                 .map(|t| format!(" pour le titre {t:016X}"))
                 .unwrap_or_default()
-        ))
-    })?;
+        )));
+    };
     let update = &update_c.src.ncas[update_index];
     let (base_src, base_index) = match base_program(&base_c.src.ncas, update.h.title_id, &cnmts) {
         Some(i) => (&base_c.src, i),
@@ -6684,11 +7179,11 @@ pub fn logical_merged_romfs<'a>(
         title_id: update.h.title_id,
         program: base.r.name.clone(),
         update: Some(update.r.name.clone()),
-        compressed: merged.patch.compressed(),
+        compressed: merged.compressed(),
         solid_ncz: solid_ncz(base) || solid_ncz(update),
     };
     Ok(LogicalRomFs {
-        body: LogicalBody::Merged(merged),
+        body: LogicalBody::Merged(Box::new(merged)),
         source,
     })
 }
@@ -6984,6 +7479,7 @@ mod xts_tail_tests {
             nca: 0,
             section,
             cipher: Cipher::Xts(Box::new(Xts::new(&key))),
+            skip_hash_end: 0,
         };
 
         for &(rel, len) in &[(0u64, 5usize), (3, 17), (15, 29), (0x1F5, 33), (0x200, 1)] {
@@ -7021,6 +7517,7 @@ mod xts_tail_tests {
             nca: 0,
             section,
             cipher: Cipher::None,
+            skip_hash_end: 0,
         };
         assert!(reader.read_bytes(u64::MAX - 3, 8).is_err());
         let mut sink = Vec::new();

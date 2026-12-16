@@ -57,6 +57,73 @@ static ENDED: AtomicBool = AtomicBool::new(false);
 /// spent ([`host_spent`]). The app tells the player to close and reopen it.
 static RELOAD_REFUSED: AtomicBool = AtomicBool::new(false);
 
+/// Whether the app currently holds a signing certificate (.p12): -1 unknown, 0 absent, 1 present.
+static HAS_SIGNING_CERT: AtomicI32 = AtomicI32::new(-1);
+/// Tests: held by every writer of [`HAS_SIGNING_CERT`] (the assembler's stamp too) and by the test that reads it back, which the parallel test threads would race
+#[cfg(test)]
+pub(crate) static SIGNING_CERT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn set_has_signing_cert(present: Option<bool>) {
+    let v = match present {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    };
+    HAS_SIGNING_CERT.store(v, Ordering::SeqCst);
+}
+
+pub fn has_signing_cert() -> Option<bool> {
+    match HAS_SIGNING_CERT.load(Ordering::SeqCst) {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+
+/// True when the current process has JIT (`CS_DEBUGGED`) enabled on an iOS device (C-8.1.1).
+/// Simulator and non-iOS hosts do not enforce device code-signing, so they return `true`.
+pub fn process_has_jit() -> bool {
+    #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
+    {
+        const CS_OPS_STATUS: libc::c_uint = 0;
+        const CS_DEBUGGED: u32 = 0x1000_0000;
+        unsafe extern "C" {
+            fn csops(
+                pid: libc::pid_t,
+                ops: libc::c_uint,
+                useraddr: *mut libc::c_void,
+                usersize: libc::size_t,
+            ) -> libc::c_int;
+        }
+        let mut flags: u32 = 0;
+        // SAFETY: `flags` is a valid 4-byte out buffer for `csops(CS_OPS_STATUS)`.
+        let rc = unsafe {
+            csops(
+                libc::getpid(),
+                CS_OPS_STATUS,
+                (&mut flags as *mut u32).cast::<libc::c_void>(),
+                std::mem::size_of::<u32>(),
+            )
+        };
+        rc == 0 && (flags & CS_DEBUGGED) != 0
+    }
+    #[cfg(not(all(target_os = "ios", not(target_abi = "sim"))))]
+    {
+        true
+    }
+}
+
+/// Pure check for C-8.1.1: a framework stamped `signature=adhoc-relaxed:jit` cannot be booted when JIT is not active.
+pub fn jit_boot_refusal(requires_jit: bool, has_jit: bool) -> Option<&'static str> {
+    if requires_jit && !has_jit {
+        Some(
+            "the framework was signed ad hoc under JIT (signature=adhoc-relaxed:jit) and JIT is not active in this process -- relaunch with JIT enabled (e.g. LiveContainer + JIT / StikDebug), or import your .p12 certificate in Settings > Certificate and sign it again",
+        )
+    } else {
+        None
+    }
+}
+
 /// The last boot was refused by sys::fwload (another build of the framework is loaded in this process) or because the host is spent ([`host_spent`]): only closing and reopening
 /// the app lets it boot.
 pub fn boot_refused_reload() -> bool {
@@ -753,11 +820,20 @@ impl DlopenBoot {
         let h = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if h.is_null() {
             host_marker_end(&docs_root, "dlopen-failed");
-            let line = format!("[gameapp] dlopen FAILED: {}", dlerror_text());
-            log.line(&line);
-            // The same line on fd 2, which is the guest log until `restore_output`: `markers::note_boot_result` reads the refusal ("file system sandbox blocked mmap()") from THERE, as the
+            let raw = dlerror_text();
+            log.line(&format!("[gameapp] dlopen detail: {raw}"));
+            let has_cert = if crate::markers::stamp_is_export_only(&v.docs.framework_stamp())
+                || crate::markers::stamp_requires_jit(&v.docs.framework_stamp())
+            {
+                Some(false)
+            } else {
+                has_signing_cert()
+            };
+            let reason = fwload::dlopen_failure_reason_with_cert(&raw, has_cert);
+            log.line(&format!("[gameapp] dlopen FAILED: {reason}"));
+            // The raw dlerror on fd 2 (the guest log until `restore_output`): `markers::note_boot_result` reads the refusal ("file system sandbox blocked mmap()") from THERE, as the
             // C shim's `logln` (chain log + stderr) put it there. The chain log alone never reached it (review r5 P1 follow-up: in the Rust build the load-blocked record was never written).
-            redirect::write_fd2(&line);
+            redirect::write_fd2(&format!("[gameapp] dlopen FAILED: {raw}"));
             crate::env::restore_boot_env(); // the host never ran: the boot's variables go
             redirect::restore_output();
             return (3, -1);
@@ -1213,5 +1289,30 @@ mod tests {
             Ok(()) // the body is dropped, not run: nothing is signalled
         });
         assert!(started.get() && log.lines().is_empty(), "{:?}", log.lines());
+    }
+
+    #[test]
+    fn has_signing_cert_round_trips_and_drives_dlopen_reason() {
+        let _guard = SIGNING_CERT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = has_signing_cert();
+        set_has_signing_cert(Some(false));
+        assert_eq!(has_signing_cert(), Some(false));
+        let no_cert =
+            fwload::dlopen_failure_reason_with_cert("code signature invalid", has_signing_cert());
+        assert!(no_cert.contains("no signing certificate (.p12) is imported"));
+        assert!(no_cert.contains("relaunch with JIT enabled"));
+
+        set_has_signing_cert(Some(true));
+        assert_eq!(has_signing_cert(), Some(true));
+        let wrong_cert =
+            fwload::dlopen_failure_reason_with_cert("code signature invalid", has_signing_cert());
+        assert!(wrong_cert.contains("does not match the one this app was installed with"));
+        assert!(!wrong_cert.contains("no signing certificate"));
+
+        set_has_signing_cert(None);
+        assert_eq!(has_signing_cert(), None);
+        set_has_signing_cert(prev);
     }
 }

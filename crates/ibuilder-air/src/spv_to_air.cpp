@@ -817,6 +817,8 @@ struct SideConfig {
   bool enable_loop_guard = false;
   bool enable_zsnap = false;
   bool enable_atomic_fadd = false;
+  bool flip_vert_y = false;
+  bool use_opname_for_user_attr = false;
 };
 
 inline bool spv_op_has_result(uint16_t op) {
@@ -854,6 +856,8 @@ inline SideConfig make_base_side_config(uint32_t flags) {
   cfg.enable_loop_guard = (flags & 0x200u) != 0;
   cfg.enable_zsnap = (flags & 0x400u) != 0;
   cfg.enable_atomic_fadd = (flags & 0x800u) != 0;
+  cfg.flip_vert_y = (flags & 0x1000u) != 0;
+  cfg.use_opname_for_user_attr = (flags & 0x4000u) != 0;
   return cfg;
 }
 
@@ -1657,7 +1661,7 @@ int translate_single_module(
         bool has_offsets = (dit != decos.end() && !dit->second.member_offsets.empty());
         bool use_packed = false;
         if (has_offsets) {
-          uint32_t cur_off = 0;
+          uint64_t cur_off = 0;
           bool layout_ok = true;
           for (uint16_t k = 2; k < iv.wc; ++k) {
             uint32_t mi = static_cast<uint32_t>(k - 2);
@@ -1669,16 +1673,20 @@ int translate_single_module(
             t.depth = std::max(t.depth, mit->second.depth + 1);
             auto oit = dit->second.member_offsets.find(mi);
             if (oit != dit->second.member_offsets.end()) {
-              uint32_t target_off = oit->second;
+              uint64_t target_off = oit->second;
               if (target_off < cur_off) { layout_ok = false; break; }
               if (target_off > cur_off) {
-                mems.push_back(m.arrayTy(m.intTy(8), target_off - cur_off));
+                uint64_t pad = target_off - cur_off;
+                if (pad > UINT32_MAX) { layout_ok = false; break; }
+                mems.push_back(m.arrayTy(m.intTy(8), static_cast<uint32_t>(pad)));
                 cur_off = target_off;
               }
             }
+            uint64_t msz = air_exact_size(mty);
+            if (cur_off + msz > UINT32_MAX) { layout_ok = false; break; }
             t.member_air_idx.push_back(static_cast<uint32_t>(mems.size()));
             mems.push_back(mty);
-            cur_off += air_exact_size(mty);
+            cur_off += msz;
           }
           if (!layout_ok) {
             set_err(err_buf, err_cap, "overlapping struct member offset");
@@ -3577,7 +3585,9 @@ int translate_single_module(
         // what metalfe writes for `float gl_ClipDistance [[clip_distance]] [N]`
         out_mds.push_back(m.mdNode({m.mdString("air.clip_distance"), m.mdString("air.clip_distance_array_size"), m.mdValue(m.constInt(i32, clip_count)), m.mdString("air.arg_type_name"), m.mdString("float"), m.mdString("air.arg_name"), m.mdString("gl_ClipDistance")}));
       } else if (exec_model == EM_Vertex && fo.builtin < 0) {
-        std::string loc = "user(locn" + std::to_string(std::max(0, fo.location)) + ")";
+        std::string loc = (side.use_opname_for_user_attr && !fo.name.empty())
+                              ? ("user(" + fo.name + ")")
+                              : ("user(locn" + std::to_string(std::max(0, fo.location)) + ")");
         out_mds.push_back(m.mdNode({m.mdString("air.vertex_output"), m.mdString(loc), m.mdString("air.arg_type_name"), m.mdString(tname), m.mdString("air.arg_name"), m.mdString(fo.name)}));
       } else if (exec_model == EM_Fragment && fo.builtin == BI_FragDepth) {
         if (side.mode == SideMode::Typed && side.u_depth && pred_dm_wd.first) {
@@ -3675,7 +3685,9 @@ int translate_single_module(
         const char *interp = (iv->builtin == BI_BaryCoordNoPerspKHR) ? "air.no_perspective" : "air.perspective";
         in_mds.push_back(m.mdNode({m.mdValue(m.constInt(i32, ai)), m.mdString("air.barycentric_coord"), m.mdString("air.center"), m.mdString(interp), m.mdString("air.arg_type_name"), m.mdString("float3"), m.mdString("air.arg_name"), m.mdString(iv->name)}));
       } else if (iv->builtin < 0) {
-        std::string loc = "user(locn" + std::to_string(std::max(0, iv->location)) + ")";
+        std::string loc = (side.use_opname_for_user_attr && !iv->name.empty())
+                              ? ("user(" + iv->name + ")")
+                              : ("user(locn" + std::to_string(std::max(0, iv->location)) + ")");
         const char *interp = iv->flat ? "air.flat" : iv->no_perspective ? "air.no_perspective" : "air.perspective";
         std::vector<airbc::Metadata *> md_ops = {
             m.mdValue(m.constInt(i32, ai)),
@@ -10675,6 +10687,11 @@ int translate_single_module(
               auto *nz = b.binop(airbc::FAdd, b.binop(airbc::FMul, z, half, kFmfRelaxed), b.binop(airbc::FMul, w_comp, half, kFmfRelaxed), kFmfRelaxed);
               lv = b.insertElement(lv, nz, m.constInt(i32, 2));
             }
+            if (side.flip_vert_y && exec_model == EM_Vertex && fo.builtin == BI_Position) {
+              auto *y = b.extractElement(lv, m.constInt(i32, 1));
+              auto *ny = b.binop(airbc::FSub, m.constFloat(-0.0f), y, kFmfRelaxed);
+              lv = b.insertElement(lv, ny, m.constInt(i32, 1));
+            }
             return lv;
           };
 
@@ -11320,6 +11337,7 @@ int translate_spirv_impl(
   Argbuf0Expect argbuf0;
   if (!make_argbuf0_expect(expected_argbuf0_slots, argbuf0_layout, argbuf0_layout_count, argbuf0, err_buf, err_cap)) return 1;
   bool emit_vs_depth_variants = (flags & 0x01u) != 0;
+  bool fixup_clipspace = (flags & 0x2000u) != 0;
   bool enable_border_emu = (flags & 0x02u) != 0;
   bool enable_blend_zero = (flags & 0x04u) != 0;
   bool emit_vs_gs = (flags & 0x08u) != 0;
@@ -11357,7 +11375,7 @@ int translate_spirv_impl(
   z_out.name = fn_z_name;
   rc = translate_single_module(
       parsed, platform, min_major, min_minor,
-      fn_name, binding_mode, emit_vs_depth_variants,
+      fn_name, binding_mode, emit_vs_depth_variants || fixup_clipspace,
       enable_border_emu, enable_blend_zero, argbuf0,
       vs_pad_locs, vs_pad_count, bc0, meta0, err_buf, err_cap, main_cfg,
       emit_ps_early_variant ? &early_out : nullptr,

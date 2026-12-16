@@ -10,8 +10,9 @@ struct CompanionChoicePresenter: ViewModifier {
         content.sheet(item: Binding(
             get: { sources.deferCompanionChoice ? nil : sources.companionChoice },
             set: { if $0 == nil, !sources.deferCompanionChoice { sources.cancelCompanionChoice() } }
-        )) { choice in
+        ), onDismiss: { sources.companionSheetUp = false }) { choice in
             CompanionChoiceSheet(choice: choice).id(choice.id)
+                .onAppear { sources.companionSheetUp = true }
         }
     }
 }

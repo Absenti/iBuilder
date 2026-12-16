@@ -440,7 +440,8 @@ mod tests {
         let mut c = RemoteConfig::new(d);
         c.block_size = 4096;
         c.max_bytes = 64 << 10;
-        c.per_block = Duration::from_millis(50);
+        // large: a loaded CI machine can take more than 50 ms for one block; the timeout test sets its own
+        c.per_block = Duration::from_secs(5);
         c
     }
 

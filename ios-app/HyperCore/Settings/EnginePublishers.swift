@@ -34,7 +34,7 @@ struct TrustPublisherSheet: View {
                 box {
                     Text("Moteur proposé").font(.hyper(11, .semibold)).foregroundStyle(Theme.muted)
                     Text(assessment.title).font(.hyper(14, .semibold)).foregroundStyle(Theme.text)
-                    Text("révision \(assessment.version) · \(assessment.label) · chaîne \(assessment.chain) · \(ByteCountFormatter.string(fromByteCount: assessment.size, countStyle: .file))")
+                    Text("révision \(assessment.version) · \(assessment.label) · chaîne \(assessment.chain) · \(fileByteText(assessment.size))")
                         .font(.system(size: 10, design: .monospaced)).foregroundStyle(Theme.dim)
                     if !assessment.engineBase.isEmpty {
                         Text("base : \(assessment.engineSeries.isEmpty ? assessment.engineBase : "\(assessment.engineBase) · \(assessment.engineSeries)")")

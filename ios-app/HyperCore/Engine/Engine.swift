@@ -88,6 +88,7 @@ enum Engine {
         if rc == 0 {
             directKeysLoaded = true
             directKeysStamp = stamp
+            excludeKeysFromBackup()
             NSLog("[DirectArchive] %@: keys loaded from Documents/prod.keys (for the mounts of this process; never logged, never written)", reason)
         } else {
             NSLog("[DirectArchive] %@: ibuilder_direct_set_keys failed (%d): %@", reason, rc, lastError())
@@ -117,8 +118,20 @@ enum Engine {
             throw NSError(domain: "ProdKeys", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: String(localized: "prod.keys refusé par le moteur : vérifie le fichier et réessaie.")])
         }
         // the engine holds the new keys: loaded again from their final place (and its stamp kept), or from the old file when the rename failed
+        excludeKeysFromBackup()
         loadDirectKeys(reason: reason, force: true)
         if renameErrno != 0 { throw POSIXError(POSIXErrorCode(rawValue: renameErrno) ?? .EIO) }
+    }
+
+    /// Keeps `prod.keys` and `title.keys` out of iCloud / computer backups (« sur cet appareil seulement »).
+    private static func excludeKeysFromBackup() {
+        for name in ["prod.keys", "title.keys"] {
+            var u = documents.appendingPathComponent(name)
+            guard fm.fileExists(atPath: u.path) else { continue }
+            var vals = URLResourceValues()
+            vals.isExcludedFromBackup = true
+            try? u.setResourceValues(vals)
+        }
     }
 
     /// Documents in the Files app: where `prod.keys` goes (a file with no in-app importer by design,
@@ -458,6 +471,54 @@ enum Engine {
         let out = path.withCString { p in text { buf, cap in rc = ibuilder_content_meta(p, buf, cap); return rc } }
         guard rc >= 0 else { return nil }
         return PackageMetaLogic.parse(out)
+    }
+
+    // MARK: - A game file made usable once, at import (`ibuilder_import_normalize`)
+
+    struct ImportNormalized {
+        var made: [String]      // the files written (empty: usable as it is)
+        var sources: [String]   // what they replace: every volume, every part, or the split folder
+    }
+
+    enum ImportNormalizeError: Error {
+        case cancelled
+        case failed(String)
+    }
+
+    private final class ImportProgress {
+        let report: (Double) -> Void
+        init(_ report: @escaping (Double) -> Void) { self.report = report }
+    }
+
+    /// A .zip / .7z / .rar unpacked next to itself, a solid .nsz recut in blocks, a .xcz turned .nsz, a split dump joined.  `progress` is called from
+    /// the working thread.  Blocking and long (minutes for a big game): call it off the main thread.
+    static func importNormalize(path: String, cancel: UnsafeMutablePointer<Int32>? = nil,
+                                progress: @escaping (Double) -> Void) -> Result<ImportNormalized, ImportNormalizeError> {
+        let box = ImportProgress(progress)
+        var buf = [CChar](repeating: 0, count: 65_536)
+        let rc: Int32 = withExtendedLifetime(box) {
+            let user = Unmanaged.passUnretained(box).toOpaque()
+            return path.withCString { p in
+                buf.withUnsafeMutableBufferPointer { b in
+                    ibuilder_import_normalize(p, cancel, { user, fraction in
+                        guard let user else { return }
+                        Unmanaged<ImportProgress>.fromOpaque(user).takeUnretainedValue().report(fraction)
+                    }, user, b.baseAddress, Int32(b.count))
+                }
+            }
+        }
+        let text = String(cString: buf)
+        if rc == SFTP.cancelled { return .failure(.cancelled) }
+        guard rc >= 0 else { return .failure(.failed(text.isEmpty ? "erreur \(rc)" : text)) }
+        var out = ImportNormalized(made: [], sources: [])
+        if !text.isEmpty && !text.hasSuffix("\n") {
+            return .failure(.failed("rapport d'import tronqué"))
+        }
+        for line in text.split(separator: "\n") {
+            if line.hasPrefix("+ ") { out.made.append(String(line.dropFirst(2))) }
+            if line.hasPrefix("- ") { out.sources.append(String(line.dropFirst(2))) }
+        }
+        return .success(out)
     }
 
     // MARK: - The buf/cap protocol of ibuilder.h, in one place

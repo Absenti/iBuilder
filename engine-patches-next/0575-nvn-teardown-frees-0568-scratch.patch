@@ -1,15 +1,3 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): nvn_teardown.inc: upstream's g_mdi_wr reset kept
-# engine-patches-next only: nvn/teardown: free 0568's protection scratch lists and reset 0569's indirect-count write stamp when a game is torn down (ours, from the release review).
-#
-# Upstream: none (iBuilderNX; the Mac host does not tear down in process). Follows 0568 (nxnative e3f73525) and 0569 (nxnative 20498f7a).
-#
-# WHY: Gemini's review of 0568-0574: nvn_dirty_teardown freed g_open but not 0568's g_prot / g_ov scratch lists, so each relaunch of a game in the same iOS process
-# leaked a few KB, and the protection counters g_prot_begun / g_prot_done kept their old values; nvn_teardown.inc reset g_mdi_epoch but not 0569's g_mdi_wr.
-#
-# WHAT IT CHANGES: dm/gfx/nvn/nvn_dirty.c (nvn_dirty_teardown), dm/gfx/nvn/nvn_teardown.inc. Tests: t_dirty_slots, t_dirty_race, t_nvn (599 checks).
-# Default: on. Chain identity unchanged (no shader-chain file is touched).
-#
-
 diff --git a/dm/gfx/nvn/nvn_dirty.c b/dm/gfx/nvn/nvn_dirty.c
 index 9d71ba1..3fdba04 100644
 --- a/dm/gfx/nvn/nvn_dirty.c
@@ -26,10 +14,10 @@ index 9d71ba1..3fdba04 100644
      pthread_mutex_unlock(&g_slot_mu);
  }
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 3ca7fe7..6f73798 100644
+index 2fcbc48..db31707 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -681,7 +681,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -732,7 +732,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      g_pso_fsfn = nil; g_pso_lmap = NULL; g_pso_fz = (pso_fz_desc){0};
      g_ev = nil; g_ext_ev = nil;
      g_read_ev = nil; g_read_v = 0;

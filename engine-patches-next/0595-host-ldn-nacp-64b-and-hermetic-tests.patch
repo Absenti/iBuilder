@@ -1,13 +1,8 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): hle_ldn.c / t_ldn.c: on upstream's check_nacp_lcid
-# engine-patches-next only: host/ldn: read full 64-byte LocalCommunicationId[8] table from control.nacp (matching lan_discovery.m) and make t_ldn hermetic against $HOME/dm-work/control.nacp.
-#
-# WHAT IT CHANGES: dm/host/hle_ldn.c (read 8 * uint64_t = 64 bytes), dm/host/tests/t_ldn.c (DM_CONTROL_NACP hermetic in main/check_nacp_lcid + 8-byte truncated file check). Chain identity unchanged.
-#
 diff --git a/dm/host/hle_ldn.c b/dm/host/hle_ldn.c
-index f13c261..727b46e 100644
+index 777a1ef..31eb35e 100644
 --- a/dm/host/hle_ldn.c
 +++ b/dm/host/hle_ldn.c
-@@ -241,17 +241,27 @@ static int ldn_peer_allowed(const ldn_ctx *ctx, uint32_t ip_n) {
+@@ -242,17 +242,27 @@ static int ldn_peer_allowed(const ldn_ctx *ctx, uint32_t ip_n) {
  
  // ApplicationControlProperty::LocalCommunicationId[0] (control.nacp +0x30B0, little-endian u64):
  // Horizon resolves nn::ldn AutoLocalCommunicationId (-1) to this entry so cross-version titles
@@ -43,10 +38,10 @@ index f13c261..727b46e 100644
  
  static const char *ldn_ip_str(uint32_t ip_n, char buf[INET_ADDRSTRLEN]) {
 diff --git a/dm/host/tests/t_ldn.c b/dm/host/tests/t_ldn.c
-index f6e4c04..216aac8 100644
+index afeb1cc..20fea19 100644
 --- a/dm/host/tests/t_ldn.c
 +++ b/dm/host/tests/t_ldn.c
-@@ -394,6 +394,7 @@ static void check_nacp_lcid(void) {
+@@ -447,6 +447,7 @@ static void check_nacp_lcid(void) {
      char nacp_path[128];
      snprintf(nacp_path, sizeof nacp_path, "/tmp/t_ldn_nacp_%d.nacp", (int)getpid());
      const uint64_t shared_lcid = (DM_GAME_PROGRAM_ID ^ 0x0000123400002000ull) | 0x0100000000000000ull;
@@ -54,7 +49,7 @@ index f6e4c04..216aac8 100644
  
      // 1. Valid control.nacp with non-zero LocalCommunicationId[0] at +0x30B0 overrides DM_GAME_PROGRAM_ID
      uint8_t nacp[0x4000];
-@@ -444,16 +445,23 @@ static void check_nacp_lcid(void) {
+@@ -497,16 +498,23 @@ static void check_nacp_lcid(void) {
      if (f) { fwrite(nacp, 1, sizeof nacp, f); fclose(f); }
      CHECK(ldn_resolve_lcid(&ctx, UINT64_MAX) == (dm_profile()->program_id ? dm_profile()->program_id : DM_GAME_PROGRAM_ID), "zero LocalCommunicationId[0] falls back to DM_GAME_PROGRAM_ID");
  
@@ -84,7 +79,7 @@ index f6e4c04..216aac8 100644
  }
  
  static void check_profile_lcid(void) {
-@@ -477,6 +485,8 @@ static void check_shell_teardown(void) {
+@@ -530,6 +538,8 @@ static void check_shell_teardown(void) {
  }
  
  int main(void) {

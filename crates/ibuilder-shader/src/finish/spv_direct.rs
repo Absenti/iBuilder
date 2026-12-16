@@ -124,6 +124,8 @@ pub struct DirectAirFlags {
     pub early_fragment_tests: bool,
     pub emit_vs_depth_variants: bool,
     pub rewrite_vp_base_instance: bool,
+    pub vs_pad_locs: Vec<u32>,
+    pub enable_loop_guard: bool,
     pub expected_argbuf0_slots: Option<u32>,
     pub argbuf0_layout: Vec<DirectArgSlot>,
     pub has_bx: bool,
@@ -393,6 +395,31 @@ pub fn try_direct_air_plan(
     code: &[u8],
     need_tables: bool,
 ) -> Option<DirectAirPlan> {
+    try_direct_air_plan_with_partners(
+        ctx,
+        key,
+        job,
+        c1,
+        spv_in,
+        res_json_bytes,
+        code,
+        need_tables,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_direct_air_plan_with_partners(
+    ctx: &Ctx,
+    key: &str,
+    job: &Value,
+    c1: &[u8],
+    spv_in: &[u8],
+    res_json_bytes: &[u8],
+    code: &[u8],
+    need_tables: bool,
+    partner_locs: Option<&BTreeSet<u32>>,
+) -> Option<DirectAirPlan> {
     if std::env::var_os("IBUILDER_AIR_DIRECT").is_some_and(|v| v == "0") {
         return None;
     }
@@ -413,13 +440,13 @@ pub fn try_direct_air_plan(
     if stage == "vs" && ctx.opts.pulling {
         return None;
     }
-    if stage == "vs" && ctx.is_paired(key) {
-        // Paired VS may need `vs_pad`; keep on direct path only when vs_pad is handled identically.
-        // Actually `vs_pad` changes `_b.metal` output struct & `vs_pad` in `_b.json` — bail when paired
-        // unless partner_locs is empty, to avoid any discrepancy.
-        if !ctx.pairs_of(key).is_empty() {
-            return None;
-        }
+    if stage == "vs"
+        && ctx.is_paired(key)
+        && !ctx.pairs_of(key).is_empty()
+        && partner_locs.is_none()
+    {
+        // Paired VS needs partner PS locations for `vs_pad`; allow direct path when caller provides them.
+        return None;
     }
 
     let res: Value = serde_json::from_slice(res_json_bytes).ok()?;
@@ -535,6 +562,8 @@ pub fn try_direct_air_plan(
             // GroupNonUniform (332..=365) or Subgroup (320..=331) on ps/cs may trigger metalwa
             op if (320..=365).contains(&op) => return None,
             OP_LOOP_MERGE => {
+                // CS loops need the loop guard, and the engine binds its state buffer (28) only when the
+                // reflection lists `loop_sites`: the MSL path writes them (finish/mod.rs), this path does not
                 if stage == "cs" {
                     return None;
                 }
@@ -1151,12 +1180,12 @@ pub fn try_direct_air_plan(
         (cat, rv.binding, rv.id)
     });
 
-    // Check for any writable SSBO (if present on PS, bail conservatively on early_fragment_tests/pool_early edge cases)
+    // Check for any writable SSBO (if present on PS with explicit early_fragment_tests, bail conservatively)
     let has_writable_ssbo = resources
         .iter()
         .any(|rv| res_as(rv) == 1 && !rv.non_writable)
         || !sbuf_written.is_empty();
-    if stage == "ps" && has_writable_ssbo {
+    if stage == "ps" && has_writable_ssbo && spv_early_fragment_tests {
         return None;
     }
 
@@ -1696,8 +1725,28 @@ pub fn try_direct_air_plan(
             .with("screen", J::Arr(Vec::new())),
         _ => J::obj(),
     };
+    let vs_pad_locs: Vec<u32> = if stage == "vs"
+        && let Some(pl) = partner_locs
+        && !pl.is_empty()
+    {
+        let mut declared = BTreeSet::new();
+        for v in &outputs {
+            if v.builtin < 0 && v.location >= 0 {
+                declared.insert(v.location as u32);
+            }
+        }
+        pl.iter()
+            .copied()
+            .filter(|loc| !declared.contains(loc))
+            .collect()
+    } else {
+        Vec::new()
+    };
     refl.set("raster", raster);
-    refl.set("vs_pad", J::Arr(Vec::new()));
+    refl.set(
+        "vs_pad",
+        J::Arr(vs_pad_locs.iter().map(|&x| J::Int(i64::from(x))).collect()),
+    );
 
     // Side metadata for PS (_bx)
     if (bx_mask & 0x01) != 0 {
@@ -1747,6 +1796,9 @@ pub fn try_direct_air_plan(
             early_fragment_tests: stage == "ps" && spv_early_fragment_tests,
             emit_vs_depth_variants: stage == "vs",
             rewrite_vp_base_instance: stage == "vs",
+            vs_pad_locs,
+            // never set here: CS loops bail above (no `loop_sites` in this path's reflection)
+            enable_loop_guard: false,
             expected_argbuf0_slots,
             argbuf0_layout,
             has_bx,
@@ -1889,7 +1941,7 @@ mod tests {
         let res = br#"{"notes":[]}"#;
         assert!(try_direct_air_plan(&ctx, key, &job_ps, &[], &spv_sub, res, &[], true).is_none());
 
-        // CS with OpLoopMerge bails
+        // CS with OpLoopMerge bails: the guard needs `loop_sites` in the reflection, which only the MSL path writes
         let mut b = Vec::new();
         b.extend(insn(OP_ENTRY_POINT, &[5, 1, 0x6E69_616D, 0])); // GLCompute
         b.extend(insn(OP_TYPE_VOID, &[2]));
@@ -2247,5 +2299,177 @@ struct spvDescriptorSetBuffer0 {\n\
             .expect("PS with EarlyFragmentTests should plan");
         assert_eq!(plan_on.refl["raster"]["early_z"], 1);
         assert!(plan_on.flags.early_fragment_tests);
+    }
+
+    #[test]
+    fn cs_loop_merge_bails_direct_path_without_loop_sites() {
+        let key = "0123456789abcdef";
+        let ctx = Ctx::from_tables(
+            "test-chain",
+            Options::ios_source_mode(false),
+            &format!("pack\tidx\tstage\tkey\tpc\ngame.bin\t0\tcs\t{key}\tcomp\n"),
+            "",
+            &[],
+            "",
+        );
+        let job = serde_json::json!({ "stage": "cs", "local": [8, 8, 1] });
+        let res = br#"{"cbufs":[],"notes":[]}"#;
+        let mut b = Vec::new();
+        b.extend(insn(OP_ENTRY_POINT, &[5, 1, 0x6E69_616D, 0]));
+        b.extend(insn(OP_EXECUTION_MODE, &[1, 17, 8, 8, 1]));
+        b.extend(insn(OP_TYPE_VOID, &[2]));
+        b.extend(insn(33, &[3, 2]));
+        b.extend(insn(OP_FUNCTION, &[2, 1, 0, 3]));
+        b.extend(insn(248, &[9]));
+        b.extend(insn(OP_LOOP_MERGE, &[10, 11, 0]));
+        b.extend(insn(253, &[]));
+        b.extend(insn(OP_FUNCTION_END, &[]));
+        let spv = spv_bytes(12, &b);
+
+        // a direct plan would carry the loop guard without `loop_sites`, so the engine would not bind buffer(28)
+        assert!(try_direct_air_plan(&ctx, key, &job, &[], &spv, res, &[], true).is_none());
+    }
+
+    #[test]
+    fn paired_vs_with_partner_locs_takes_direct_path_and_sets_vs_pad() {
+        let vs_key = "1111111111111111";
+        let ps_key = "2222222222222222";
+        let ctx = Ctx::from_tables(
+            "test-chain",
+            Options::ios_source_mode(false),
+            &format!(
+                "pack\tidx\tstage\tkey\tpc\ngame.bin\t0\tvs\t{vs_key}\tvert\ngame.bin\t1\tps\t{ps_key}\tfrag\n"
+            ),
+            "",
+            &[format!("vs\tps\n{vs_key}\t{ps_key}\n").as_str()],
+            "",
+        );
+        let job = serde_json::json!({ "stage": "vs" });
+        let res = br#"{"cbufs":[],"notes":[]}"#;
+        let mut b = Vec::new();
+        b.extend(insn(OP_ENTRY_POINT, &[0, 1, 0x6E69_616D, 0]));
+        b.extend(insn(OP_TYPE_VOID, &[2]));
+        b.extend(insn(33, &[3, 2]));
+        b.extend(insn(OP_FUNCTION, &[2, 1, 0, 3]));
+        b.extend(insn(248, &[9]));
+        b.extend(insn(OP_SELECTION_MERGE, &[10, 0]));
+        b.extend(insn(253, &[]));
+        b.extend(insn(OP_FUNCTION_END, &[]));
+        let spv = spv_bytes(12, &b);
+
+        // Without partner_locs, paired VS conservatively returns None.
+        assert!(try_direct_air_plan(&ctx, vs_key, &job, &[], &spv, res, &[], true).is_none());
+
+        // With partner_locs provided, paired VS takes the direct AIR path and populates vs_pad.
+        let partner = BTreeSet::from([0u32, 3u32]);
+        let plan = try_direct_air_plan_with_partners(
+            &ctx,
+            vs_key,
+            &job,
+            &[],
+            &spv,
+            res,
+            &[],
+            true,
+            Some(&partner),
+        )
+        .expect("Paired VS with partner_locs should take direct AIR path");
+        assert_eq!(plan.flags.vs_pad_locs, vec![0, 3]);
+        assert_eq!(plan.refl["vs_pad"], serde_json::json!([0, 3]));
+    }
+
+    #[test]
+    fn direct_ps_writable_ssbo_plan_and_early_z_bail() {
+        let key = "0123456789abcdef";
+        let ctx = test_ctx(key);
+        let job = serde_json::json!({ "stage": "ps" });
+
+        let build_ps_ssbo = |writable: bool, early_z: bool| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend(insn(OP_ENTRY_POINT, &[4, 1, 0x6E69_616D, 0]));
+            if early_z {
+                b.extend(insn(OP_EXECUTION_MODE, &[1, 9])); // EarlyFragmentTests = 9
+            }
+            b.extend(op_name_words(8, "m_0"));
+            b.extend(op_name_words(13, "fp_s0"));
+            b.extend(insn(OP_DECORATE, &[8, DEC_LOCATION, 0]));
+            b.extend(insn(OP_DECORATE, &[11, DEC_BLOCK]));
+            b.extend(insn(OP_DECORATE, &[13, DEC_DESCRIPTOR_SET, 0]));
+            b.extend(insn(OP_DECORATE, &[13, DEC_BINDING, 0]));
+            if !writable {
+                b.extend(insn(OP_DECORATE, &[13, DEC_NON_WRITABLE]));
+            }
+            b.extend(insn(OP_TYPE_VOID, &[2]));
+            b.extend(insn(OP_TYPE_FLOAT, &[4, 32]));
+            b.extend(insn(OP_TYPE_VECTOR, &[5, 4, 4]));
+            b.extend(insn(OP_TYPE_POINTER, &[6, SC_OUTPUT, 5]));
+            b.extend(insn(OP_TYPE_INT, &[9, 32, 0]));
+            b.extend(insn(OP_TYPE_RUNTIME_ARRAY, &[10, 9]));
+            b.extend(insn(OP_TYPE_STRUCT, &[11, 10]));
+            b.extend(insn(OP_TYPE_POINTER, &[12, SC_STORAGE_BUFFER, 11]));
+            b.extend(insn(OP_TYPE_POINTER, &[14, SC_STORAGE_BUFFER, 9]));
+            b.extend(insn(33, &[3, 2]));
+            b.extend(insn(OP_VARIABLE, &[6, 8, SC_OUTPUT]));
+            b.extend(insn(OP_VARIABLE, &[12, 13, SC_STORAGE_BUFFER]));
+            b.extend(insn(OP_CONSTANT, &[9, 15, 0]));
+            b.extend(insn(OP_FUNCTION, &[2, 1, 0, 3]));
+            b.extend(insn(248, &[16]));
+            b.extend(insn(OP_ACCESS_CHAIN, &[14, 17, 13, 15, 15]));
+            if writable {
+                b.extend(insn(OP_STORE, &[17, 15]));
+            } else {
+                b.extend(insn(OP_LOAD, &[9, 18, 17]));
+            }
+            b.extend(insn(253, &[]));
+            b.extend(insn(OP_FUNCTION_END, &[]));
+            spv_bytes(20, &b)
+        };
+
+        let res_rw = serde_json::to_vec(&serde_json::json!({
+            "cbufs": [],
+            "sbufs": [{"binding": 0, "cb_slot": 0, "cb_offset": abi::C0_SSBO_PS / 4, "flags": 1}],
+            "notes": []
+        }))
+        .unwrap();
+        let res_ro = serde_json::to_vec(&serde_json::json!({
+            "cbufs": [],
+            "sbufs": [{"binding": 0, "cb_slot": 0, "cb_offset": abi::C0_SSBO_PS / 4, "flags": 0}],
+            "notes": []
+        }))
+        .unwrap();
+
+        // 1. Writable SSBO without EarlyFragmentTests: direct path succeeds, marks rw=true, omits s0 from cb_tokens
+        let spv_rw = build_ps_ssbo(true, false);
+        let plan_rw = try_direct_air_plan(&ctx, key, &job, &[], &spv_rw, &res_rw, &[], true)
+            .expect("PS with writable SSBO (no EarlyFragmentTests) should take direct AIR path");
+        let binds_rw = plan_rw.refl["bindings"].as_array().unwrap();
+        assert_eq!(binds_rw.len(), 1);
+        assert_eq!(binds_rw[0]["kind"], abi::KIND_SBUF);
+        assert_eq!(binds_rw[0]["msl_name"], "fp_s0");
+        assert_eq!(binds_rw[0]["msl_type"], "device fp_s0*");
+        assert_eq!(binds_rw[0]["reg"], 0);
+        assert_eq!(binds_rw[0]["rw"], true);
+        assert_eq!(plan_rw.cb_tokens, None);
+        assert_eq!(plan_rw.refl["raster"]["early_z"], 0);
+        assert!(!plan_rw.flags.early_fragment_tests);
+
+        // 2. Writable SSBO with EarlyFragmentTests: bails conservatively to the MSL path
+        let spv_rw_ez = build_ps_ssbo(true, true);
+        assert!(
+            try_direct_air_plan(&ctx, key, &job, &[], &spv_rw_ez, &res_rw, &[], true).is_none(),
+            "PS with writable SSBO + EarlyFragmentTests must fall back to MSL path"
+        );
+
+        // 3. Read-only SSBO (NonWritable, no stores) with EarlyFragmentTests: direct path succeeds and emits s0
+        let spv_ro_ez = build_ps_ssbo(false, true);
+        let plan_ro = try_direct_air_plan(&ctx, key, &job, &[], &spv_ro_ez, &res_ro, &[], true)
+            .expect("PS with read-only SSBO + EarlyFragmentTests should take direct AIR path");
+        let binds_ro = plan_ro.refl["bindings"].as_array().unwrap();
+        assert_eq!(binds_ro.len(), 1);
+        assert_eq!(binds_ro[0]["msl_type"], "const device fp_s0*");
+        assert_eq!(binds_ro[0]["rw"], false);
+        assert_eq!(plan_ro.cb_tokens.as_deref(), Some("s0"));
+        assert_eq!(plan_ro.refl["raster"]["early_z"], 1);
+        assert!(plan_ro.flags.early_fragment_tests);
     }
 }

@@ -230,7 +230,7 @@ pub fn find_ring(img: &[u8], text_end: i64, ro_off: i64, data_off: i64) -> Ring 
             format!("[RED] Unreal's {NAME} but not one registration of it"),
         );
     };
-    if var + 4 > img.len() as i64 {
+    if var < 0 || var + 4 > img.len() as i64 {
         return (
             None,
             0,
@@ -281,4 +281,17 @@ pub fn find_ring(img: &[u8], text_end: i64, ro_off: i64, data_off: i64) -> Ring 
             rot[0]
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_ring_handles_minimal_image_without_panic() {
+        let img = vec![0u8; 64];
+        let (off, _, _, why) = find_ring(&img, 16, 16, 48);
+        assert!(off.is_none());
+        assert!(why.contains("no "));
+    }
 }

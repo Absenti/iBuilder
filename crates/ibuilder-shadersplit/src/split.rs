@@ -36,7 +36,9 @@ use std::time::{Duration, Instant};
 ///    the new readers of docs/SHADER-SPLIT-PORT-v153.md)
 /// 6: nxnative 100a5f2 (NX2Apple v1.5.4: separable unpaired BNSH cover, MVGL _vp/_fp pairing, main embedded SLLZ, Team Ninja GLSLC metadata, 14 new/updated formats of docs/SHADER-SPLIT-PORT-v154.md)
 /// 7: nxnative 12809b7d (main CGSB + NVN2 FXP raw_shaders, loose .nvn + #NVN@, roulibr bare tables + SARC CTL_MAGIC, Diesel bundles, FromSoftware DCX KRAK/BND4/CGSB, Unity Switch 2 NVN2, UE LSLG RT + LZ4 sage_record, KPKA 4th SDF layout, TT CC4 -12, Bethesda NVN2 FXP + BSA padding, PAK2 v1.1 header)
-pub const SPLIT_REV: u32 = 7;
+/// 8: memo fingerprint uses file basename instead of full path (C-4.10)
+/// 9: nxnative c0c465fa (id Tech 6 RES v5, Godot 4 W4 PCK v3, CryEngine CPCK v10 + LZSS, Kha/Kinc base64 in main, Level-5 NNDXDHSC, NLG1/HSOG, PACx402 chunked, DRP YS\x0e\x7f Oodle pack, NARC BOM \xfe\xff guard)
+pub const SPLIT_REV: u32 = 9;
 
 /// The shader split this build runs, as a short digest (`ShaderBackend::split_version`): the GLOBAL revision. A change to one reader bumps its revision in
 /// `record::READERS` instead, and only the games that need that reader are split again. The crate version in the digest is the one it started with (0.1.0): a release of the
@@ -51,8 +53,18 @@ fn memo_version() -> String {
     format!("{} {}", split_version(), crate::record::revisions())
 }
 
+/// Per-job memo version including the Oodle decoder tier (`none`, `builtin`, `builtin+game`, `game`),
+/// so a fallback pass with the game's decoder never reuses a `.job` written by the built-in decoder alone (G-8.4.1).
+fn job_memo_version(oodle: Option<&dyn OodleDecoder>) -> String {
+    format!(
+        "{} oodle={}",
+        memo_version(),
+        oodle.map_or("none", |d| d.memo_tag())
+    )
+}
+
 /// `shader_split.py`'s `SINGLE_STAGE`: sources whose every shader is a program of one stage
-const SINGLE_STAGE: [&str; 31] = [
+const SINGLE_STAGE: [&str; 33] = [
     "#GLSLC@",
     "#VIPER",
     "#CIVBSF@",
@@ -81,9 +93,11 @@ const SINGLE_STAGE: [&str; 31] = [
     "#PFX@",      // 2b67b381: KT Engine's PFX effects (PPKG v2)
     "#LIQUID@",   // 100a5f2: Liquid Engine (Frostpunk)
     "#HBH1@",     // 100a5f2: Level-5 HBH1 / NXGL
+    "#NNDXDHSC",  // c0c465fa: Level-5 NNDXDHSC
     "#SDC@",      // 100a5f2: Saber Interactive Switch shader caches
     "#BPAK@",     // 100a5f2: Jade Engine BPAK .sbc records
     "#NVN@",      // 12809b7d: loose .nvn program files (Vengeance Hunters)
+    "#CPCK",      // c0c465fa: CryEngine CPCK v10
 ];
 
 /// Lets a job through when the memory allows (the pipeline's `ShaderMemoryGate::run`)
@@ -509,6 +523,8 @@ enum Work {
     Halley(crate::halley_pack::HalleyJob),
     /// 100a5f2: id Tech 6/7 IDCL v12 resource archive (Wolfenstein II)
     Idcl(crate::idcl::IdclJob),
+    /// c0c465fa: id Tech 6 RES v5 resource archive (DOOM 2016)
+    IdtechRes(crate::idtech_res::IdtechResJob),
     /// 12809b7d: Diesel Switch bundle (PAYDAY 2)
     Diesel(crate::diesel::DieselJob),
 }
@@ -535,6 +551,7 @@ fn work_file(w: &Work) -> Option<&FileRef> {
         Work::Liquid(j) => &j.file,
         Work::Halley(j) => &j.file,
         Work::Idcl(j) => &j.file,
+        Work::IdtechRes(j) => &j.file,
         Work::Diesel(j) => &j.file,
     })
 }
@@ -710,7 +727,57 @@ pub fn split(
         return Err(SplitError::Input("no RomFS and main were given".into()));
     }
     let memo = match opts.memo_dir {
-        Some(d) => Some(JobMemo::open(d).map_err(io)?),
+        Some(d) => {
+            let m = JobMemo::open(d).map_err(io)?;
+            let mut fp_inputs: Vec<(String, u64, u64)> = Vec::new();
+            for (i, (romfs, mainnso)) in opts.versions.iter().enumerate() {
+                for (tag, p) in [
+                    (format!("v{i}:romfs"), *romfs),
+                    (format!("v{i}:main"), *mainnso),
+                ] {
+                    let meta = fs::metadata(p).ok();
+                    let len = meta.as_ref().map(|x| x.len()).unwrap_or(0);
+                    let mtime = meta
+                        .as_ref()
+                        .and_then(|x| x.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    // the file's name, not its absolute path: the app's container path changes with a reinstall, and the memo of the same files must stay (review C-4)
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    fp_inputs.push((format!("{tag}:{name}"), len, mtime));
+                }
+            }
+            for (i, d_root) in opts.dlc.iter().enumerate() {
+                let meta = fs::metadata(d_root).ok();
+                let len = meta.as_ref().map(|x| x.len()).unwrap_or(0);
+                let mtime = meta
+                    .as_ref()
+                    .and_then(|x| x.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                fp_inputs.push((format!("dlc{i}:{}", d_root.display()), len, mtime));
+            }
+            let fp_refs: Vec<(&str, u64, u64)> = fp_inputs
+                .iter()
+                .map(|(s, l, t)| (s.as_str(), *l, *t))
+                .collect();
+            let fp = JobMemo::fingerprint(&memo_version(), opts.game_id, &fp_refs);
+            // the memo only saves time on a resume: a memo that cannot be checked or reset is set aside, the split itself goes on (review C-4)
+            match m.validate_or_invalidate(&fp) {
+                Ok(_) => Some(m),
+                Err(e) => {
+                    log(&format!(
+                        "split memo: set aside ({e}): this split runs without resume"
+                    ));
+                    None
+                }
+            }
+        }
         None => None,
     };
     let empty_trees = Trees::new();
@@ -1045,14 +1112,18 @@ pub fn split(
     let (vc_jobs, vc_taken) = crate::vc::plan(&files);
     let mut idcl_files: Vec<FileRef> = Vec::new();
     let mut idcl_taken: HashSet<(usize, String)> = HashSet::new();
+    let mut res_heads: Vec<Vec<u8>> = Vec::with_capacity(files.len());
     // Halley packs (`version_archive_jobs`): each version uses its own main, DLC uses the newest main.
     let mut halley_jobs: Vec<crate::halley_pack::HalleyJob> = Vec::new();
     let mut halley_taken: HashSet<(usize, String)> = HashSet::new();
     for f in &files {
         let k = (f.root, f.rel.clone());
         let already_taken = vc_taken.contains(&k) || liquid_taken.contains(&k);
-        let Ok(src) = f.loc.open() else { continue };
-        let Ok(head) = src.read(0, 8) else { continue };
+        let head = f
+            .loc
+            .open()
+            .and_then(|src| src.read(0, 8))
+            .unwrap_or_default();
         if head.as_slice() == crate::idcl::MAGIC.as_slice() {
             idcl_taken.insert(k);
             idcl_files.push(f.clone());
@@ -1067,8 +1138,14 @@ pub fn split(
                 main: m,
             });
         }
+        res_heads.push(head);
     }
     let idcl_jobs = crate::idcl::jobs(&idcl_files);
+    let (idtech_res_jobs, idtech_res_taken_idx) = crate::idtech_res::plan(&files, &res_heads);
+    let idtech_res_taken: HashSet<(usize, String)> = idtech_res_taken_idx
+        .into_iter()
+        .map(|idx| (files[idx].root, files[idx].rel.clone()))
+        .collect();
     let pfiles: Vec<FileRef> = files
         .iter()
         .filter(|f| {
@@ -1076,6 +1153,7 @@ pub fn split(
             !vc_taken.contains(&k)
                 && !liquid_taken.contains(&k)
                 && !idcl_taken.contains(&k)
+                && !idtech_res_taken.contains(&k)
                 && !halley_taken.contains(&k)
         })
         .cloned()
@@ -1136,6 +1214,7 @@ pub fn split(
     batches.extend(dn_jobs.into_iter().map(Work::Datnx));
     batches.extend(pka_jobs.into_iter().map(Work::Pka));
     batches.extend(idcl_jobs.into_iter().map(Work::Idcl));
+    batches.extend(idtech_res_jobs.into_iter().map(Work::IdtechRes));
     batches.extend(
         plain
             .chunks(16)
@@ -1222,11 +1301,13 @@ pub fn split(
                 Work::Liquid(j) => Ok(vec![crate::liquid::scan(&cx, j)?]),
                 Work::Halley(j) => Ok(vec![crate::halley_pack::run(&cx, j)?]),
                 Work::Idcl(j) => Ok(vec![crate::idcl::run(&cx, j)?]),
+                Work::IdtechRes(j) => Ok(vec![crate::idtech_res::run(&cx, j)?]),
                 Work::Diesel(j) => Ok(vec![crate::diesel::scan(&cx, j)?]),
             }
         };
+    let jmv = job_memo_version(opts.oodle);
     let job_key = |kind: &str, fs_: &[FileRef]| -> String {
-        let mut parts: Vec<String> = vec![kind.to_string(), memo_version()];
+        let mut parts: Vec<String> = vec![kind.to_string(), jmv.clone()];
         for f in fs_ {
             parts.push(format!("{}:{}:{}", f.root, f.rel, f.loc.len()));
         }
@@ -1239,79 +1320,85 @@ pub fn split(
             let key = match job {
                 Work::Batch(b) => job_key("scan_batch", &b.files),
                 Work::Special(sp) => {
-                    let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
+                    let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
                     parts.extend(sp.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
                     JobMemo::key(&refs)
                 }
                 Work::Kit(k) => {
-                    let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
+                    let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
                     parts.extend(k.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
                     JobMemo::key(&refs)
                 }
                 Work::Mvgl(m) => {
-                    let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
+                    let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
                     parts.extend(m.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
                     JobMemo::key(&refs)
                 }
                 Work::Pka(p) => {
-                    let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
+                    let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
                     parts.extend(p.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
                     JobMemo::key(&refs)
                 }
                 Work::Ea(e) => {
-                    let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
+                    let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
                     parts.extend(e.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
                     JobMemo::key(&refs)
                 }
                 Work::Frostbite(j) => {
-                    let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
+                    let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
                     parts.extend(j.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
                     JobMemo::key(&refs)
                 }
                 Work::Ttdat(j) => {
-                    let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
+                    let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
                     parts.extend(j.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
                     JobMemo::key(&refs)
                 }
                 Work::Datnx(j) => {
-                    let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
+                    let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
                     parts.extend(j.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
                     JobMemo::key(&refs)
                 }
                 Work::Vc(j) => {
-                    let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
+                    let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
                     parts.extend(j.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
                     JobMemo::key(&refs)
                 }
                 Work::Liquid(j) => {
-                    let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
+                    let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
                     parts.extend(j.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
                     JobMemo::key(&refs)
                 }
                 Work::Halley(j) => {
-                    let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
+                    let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
                     parts.extend(j.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
                     JobMemo::key(&refs)
                 }
                 Work::Idcl(j) => {
-                    let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
+                    let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
+                    parts.extend(j.identity());
+                    let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
+                    JobMemo::key(&refs)
+                }
+                Work::IdtechRes(j) => {
+                    let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
                     parts.extend(j.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
                     JobMemo::key(&refs)
                 }
                 Work::Diesel(j) => {
-                    let mut parts: Vec<String> = vec!["special".to_string(), memo_version()];
+                    let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
                     parts.extend(j.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
                     JobMemo::key(&refs)
@@ -1322,10 +1409,14 @@ pub fn split(
             {
                 return Ok(hit);
             }
+            let misses_before = opts.oodle.map_or(0, |d| d.misses());
             let mut res: Option<Result<Results, String>> = None;
             gate.run(&mut || res = Some(scan_batch(job, &empty_trees, &zdicts)));
             let res = res.unwrap();
-            if let (Some(m), Ok(r)) = (&memo, &res) {
+            let misses_after = opts.oodle.map_or(0, |d| d.misses());
+            if let (Some(m), Ok(r)) = (&memo, &res)
+                && misses_after == misses_before
+            {
                 m.put(&key, r);
             }
             res
@@ -1426,7 +1517,7 @@ pub fn split(
             let key = match &again[i] {
                 Again::File(p) => job_key("scan_file", std::slice::from_ref(&files[*p])),
                 Again::Cpk(j) => {
-                    let mut parts: Vec<String> = vec!["again".to_string(), memo_version()];
+                    let mut parts: Vec<String> = vec!["again".to_string(), jmv.clone()];
                     parts.extend(j.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
                     JobMemo::key(&refs)
@@ -1437,6 +1528,7 @@ pub fn split(
             {
                 return Ok(hit);
             }
+            let misses_before = opts.oodle.map_or(0, |d| d.misses());
             let mut res: Option<Result<Results, String>> = None;
             gate.run(&mut || {
                 let cx = make_cx(
@@ -1458,7 +1550,10 @@ pub fn split(
                 });
             });
             let res = res.unwrap();
-            if let (Some(m), Ok(r)) = (&memo, &res) {
+            let misses_after = opts.oodle.map_or(0, |d| d.misses());
+            if let (Some(m), Ok(r)) = (&memo, &res)
+                && misses_after == misses_before
+            {
                 m.put(&key, r);
             }
             res
@@ -2295,5 +2390,42 @@ mod run_pool_tests {
         ibuilder_pipeline::stop::clear();
         assert!(matches!(res, Err(SplitError::Cancelled)));
         assert_eq!(ran.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn oodle_memo_version_distinguishes_builtin_and_game_decoders() {
+        struct GameOnly;
+        impl OodleDecoder for GameOnly {
+            fn decode(&self, _: &[u8], _: usize, _: bool) -> Result<Vec<u8>, String> {
+                Err("stub".into())
+            }
+        }
+        struct BuiltinPlusGame;
+        impl OodleDecoder for BuiltinPlusGame {
+            fn decode(&self, _: &[u8], _: usize, _: bool) -> Result<Vec<u8>, String> {
+                Err("stub".into())
+            }
+            fn memo_tag(&self) -> &'static str {
+                "builtin+game"
+            }
+        }
+
+        let builtin = crate::BuiltinOodle::new();
+        let game = GameOnly;
+        let both = BuiltinPlusGame;
+
+        let v_none = job_memo_version(None);
+        let v_builtin = job_memo_version(Some(&builtin));
+        let v_game = job_memo_version(Some(&game));
+        let v_both = job_memo_version(Some(&both));
+
+        assert_ne!(v_none, v_builtin);
+        assert_ne!(v_builtin, v_game);
+        assert_ne!(v_builtin, v_both);
+        assert_ne!(v_game, v_both);
+        assert_ne!(
+            JobMemo::key(&["scan_batch", &v_builtin, "0:a.pak:100"]),
+            JobMemo::key(&["scan_batch", &v_both, "0:a.pak:100"])
+        );
     }
 }

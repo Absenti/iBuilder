@@ -60,6 +60,11 @@ final class DynamicScaleGovernor {
         return wants120Hz() ? min(maxHz, 120) : 60
     }
 
+    /// « Auto » for the running game (`auto_tune` row): the session the governor's tick feeds (`AutoTuneLogic`), nil when off.
+    private(set) var autoTune: AutoTuneLogic.Session?
+    /// Whether « Auto » may choose 40 for the running game (set by the app: the build's own 40, or a game whose table presents at the display's rate).
+    var autoTuneAllows40 = false
+
     private(set) var stage: ThermalStage = .nominal
     private(set) var isGPUBound = false
     private var coolBoostEnabled = false
@@ -105,10 +110,12 @@ final class DynamicScaleGovernor {
         isBackgrounded = false
         stage = .nominal
         lastWarmPause = nil
+        autoTune = nil
         guard let gid = gameID, !gid.isEmpty else {
             coolBoostEnabled = false
             return
         }
+        if GameSettingsFile.effective(gid, "auto_tune")?.value == "1" { autoTune = AutoTuneLogic.Session() }
         let cbSetting = GameSettingsFile.effective(gid, "coolboost")?.value
         coolBoostEnabled = cbSetting == "balanced" || cbSetting == "1" || cbSetting == "max" || cbSetting == "qos"
 
@@ -138,7 +145,21 @@ final class DynamicScaleGovernor {
         }
     }
 
+    /// The cap of the first ~60 s, once per session, as soon as it is known (the app writes the row for the next launch).
+    func takeAutoTuneCap() -> Int? {
+        autoTune?.takeCap(screenMaxHz: Self.screenMaxHz(), allows40: autoTuneAllows40)
+    }
+
+    /// Ends the « Auto » session and hands it back (the app turns it into rows for the next launch).
+    func takeAutoTuneSession() -> AutoTuneLogic.Session? {
+        defer { autoTune = nil }
+        return autoTune
+    }
+
     func step(p95Ms: Double?, thermal: ProcessInfo.ThermalState) {
+        if autoTune != nil, !isBackgrounded {
+            autoTune?.tick(p95Ms: p95Ms, thermal: thermal.rawValue)
+        }
         guard coolBoostEnabled, !isBackgrounded else { return }
 
         let prevStage = stage
@@ -219,5 +240,86 @@ final class DynamicScaleGovernor {
         guard let fn = cachedWarmPause else { return }
         lastWarmPause = pause
         fn(pause ? 1 : 0)
+    }
+}
+
+/// « Auto » (`auto_tune` row of settings.tsv, app-only: the core has no switch for it). The engine has no live setter for the frame cap or the render size, so the
+/// decisions are rows for the NEXT launch: the first ~60 s of play choose the cap from the GPU p95, and the thermal state steps the 3D size down before it reaches
+/// « serious » (and back up after a cool session), only for a build whose render-scale stub honours `DM_RENDER_SCALE`. Pure logic: the app feeds it and writes the rows.
+enum AutoTuneLogic {
+    /// Seconds of measured play (one p95 a second) before the cap is chosen.
+    static let windowSeconds = 60
+    /// The sizes the thermal step walks (the sheet's values): 100 % → 75 % → 67 % → 50 %.
+    static let scaleLadder: [Double] = [1.0, 0.75, 0.67, 0.5]
+    /// A session spent at `nominal` for this long lets the size step back up one notch.
+    static let coolSecondsToStepUp = 300
+
+    /// The 95th percentile of the per-second GPU p95 values (nil when empty).
+    static func p95(_ samples: [Double]) -> Double? {
+        let v = samples.filter { $0.isFinite && $0 > 0 }.sorted()
+        guard !v.isEmpty else { return nil }
+        let idx = min(v.count - 1, Int((Double(v.count) * 0.95).rounded(.up)) - 1)
+        return v[max(0, idx)]
+    }
+
+    /// The cap for the next launch: 60 if the GPU p95 is under 15 ms, 40 on a 120 Hz screen under 22 ms when 40 is allowed for the game, else 30.
+    /// nil before `windowSeconds` samples.
+    static func capDecision(p95Samples: [Double], screenMaxHz: Int, allows40: Bool) -> Int? {
+        guard p95Samples.count >= windowSeconds, let p = p95(p95Samples) else { return nil }
+        if p < 15 { return 60 }
+        if screenMaxHz >= 120, allows40, p < 22 { return 40 }
+        return 30
+    }
+
+    /// The ladder's notch for a size (the nearest at or below it); `nil`/auto is 100 %.
+    static func notch(for scale: Double?) -> Int {
+        guard let scale else { return 0 }
+        return scaleLadder.firstIndex(where: { $0 <= scale + 0.001 }) ?? scaleLadder.count - 1
+    }
+
+    /// The 3D size for the next launch, or nil to leave it: one notch down when the session reached `fair` (before `serious`) or worse; one notch up after
+    /// `coolSecondsToStepUp` seconds at `nominal` with no warm moment. `honoured` false (no render-scale stub): never.
+    /// `thermalPeak` / ProcessInfo.ThermalState raw values: 0 nominal, 1 fair, 2 serious, 3 critical.
+    static func scaleDecision(current: Double?, thermalPeak: Int, nominalSeconds: Int, honoured: Bool) -> Double? {
+        guard honoured else { return nil }
+        let n = notch(for: current)
+        if thermalPeak >= 1 {
+            return n + 1 < scaleLadder.count ? scaleLadder[n + 1] : nil
+        }
+        if nominalSeconds >= coolSecondsToStepUp, current != nil, n > 0 {
+            return scaleLadder[n - 1]
+        }
+        return nil
+    }
+
+    /// The settings.tsv value of a size: `auto` at 100 % (the game's own size), else the sheet's value.
+    static func scaleRowValue(_ scale: Double) -> String {
+        switch scale {
+        case 1.0: return "auto"
+        case 0.75: return "0.75"
+        case 0.67: return "0.67"
+        default: return "0.5"
+        }
+    }
+
+    /// Accumulates one session's seconds (the governor's tick): per-second p95 for the first window, the thermal peak and the nominal seconds.
+    struct Session {
+        private(set) var p95Samples: [Double] = []
+        private(set) var thermalPeak = 0
+        private(set) var nominalSeconds = 0
+        private(set) var capDecided = false
+
+        mutating func tick(p95Ms: Double?, thermal: Int) {
+            if let p95Ms, p95Ms > 0, p95Samples.count < AutoTuneLogic.windowSeconds { p95Samples.append(p95Ms) }
+            thermalPeak = max(thermalPeak, thermal)
+            if thermal == 0 { nominalSeconds += 1 }
+        }
+
+        /// The cap, once per session, as soon as the window is full.
+        mutating func takeCap(screenMaxHz: Int, allows40: Bool) -> Int? {
+            guard !capDecided, let c = AutoTuneLogic.capDecision(p95Samples: p95Samples, screenMaxHz: screenMaxHz, allows40: allows40) else { return nil }
+            capDecided = true
+            return c
+        }
     }
 }

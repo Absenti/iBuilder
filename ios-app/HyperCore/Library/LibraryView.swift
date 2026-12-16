@@ -55,7 +55,15 @@ struct LibraryView: View {
         case switch2 = "Switch 2"
         case unbuilt = "À construire"
         var id: String { rawValue }
-        var title: LocalizedStringKey { LocalizedStringKey(rawValue) }
+        /// literals, not `LocalizedStringKey(rawValue)`: the key extraction and `check-l10n.sh` only see literals
+        var title: LocalizedStringKey {
+            switch self {
+            case .all: return "Tous"
+            case .ready: return "Prêts"
+            case .switch2: return "Switch 2"
+            case .unbuilt: return "À construire"
+            }
+        }
     }
 
     private var items: [ShelfItem] {
@@ -96,6 +104,7 @@ struct LibraryView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     header(count: allItems.count, local: allItems.filter { $0.game != nil || $0.importEntry != nil }.count)
                     banners
+                    PreparingBanner(games: games)
                     if !allItems.isEmpty && !pad && (showSearch || hasActiveFilterOrSearch) {
                         searchAndFilters
                     }
@@ -172,10 +181,16 @@ struct LibraryView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                     .accessibilityAddTraits(.isHeader)
-                Text(subtitle(count, local: local))
-                    .font(Theme.body(12))
-                    .foregroundStyle(Theme.muted)
-                    .lineLimit(1)
+                // one line when it fits beside the buttons, else the free space goes on a second line (never cut inside a word or a number)
+                ViewThatFits(in: .horizontal) {
+                    Text(verbatim: "\(countText(count, local: local)) · \(freeSpaceText)").lineLimit(1)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(verbatim: countText(count, local: local)).lineLimit(1).minimumScaleFactor(0.75)
+                        Text(verbatim: freeSpaceText).lineLimit(1).minimumScaleFactor(0.75)
+                    }
+                }
+                .font(Theme.body(12))
+                .foregroundStyle(Theme.muted)
             }
             Spacer(minLength: 6)
             if !pad {
@@ -347,11 +362,14 @@ struct LibraryView: View {
         }
     }
 
-    private func subtitle(_ count: Int, local: Int) -> String {
+    private func countText(_ count: Int, local: Int) -> String {
         var parts = [count == 0 ? String(localized: "Aucun jeu") : count == 1 ? String(localized: "1 jeu") : String(localized: "\(count) jeux")]
         if local > 0 { parts.append(String(localized: "\(local) sur l'\(DeviceCompat.deviceWord)")) }
-        parts.append(library.freeBytes > 0 ? String(localized: "\(byteText(library.freeBytes)) libres") : String(localized: "espace inconnu"))
         return parts.joined(separator: " · ")
+    }
+
+    private var freeSpaceText: String {
+        library.freeBytes > 0 ? String(localized: "\(byteText(library.freeBytes)) libres") : String(localized: "espace inconnu")
     }
 
     // MARK: Banners
@@ -856,7 +874,7 @@ struct CoverFlowStage: View {
         }
         let tid = item.game?.id ?? item.titleId ?? ""
         if !tid.isEmpty, let rec = SessionTelemetryStore.load(titleID: tid, documentsDir: Engine.documents), rec.avgFps > 0 {
-            parts.append(String(format: "%.0f i/s", rec.avgFps))
+            parts.append(String(localized: "\(String(format: "%.0f", rec.avgFps)) i/s"))
         }
         let playtime = tid.isEmpty ? "" : UIPrefs.formatPlaytime(UIPrefs.playtimeSeconds(for: tid))
         if !playtime.isEmpty {
@@ -1098,6 +1116,32 @@ struct GridView: View {
         case .downloading:
             CapsuleButton(title: "Annuler", symbol: "xmark", kind: .secondary, height: 36, font: 13,
                           enabled: sources.downloads[item.remote?.id ?? ""]?.cancellable ?? false) { if let r = item.remote { sources.cancel(r) } }
+        }
+    }
+}
+
+/// A file of `Documents/Games/` being made usable (with Annuler), or the last one that could not be (a tap dismisses it).
+/// Shown by both library layouts.
+struct PreparingBanner: View {
+    @ObservedObject var games: GamesFolder
+
+    var body: some View {
+        if let name = games.preparing {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Préparation de \(name)…").font(Theme.body(12)).foregroundStyle(Theme.muted)
+                    Spacer()
+                    Button("Annuler") { games.cancelPreparing() }.font(Theme.body(12))
+                }
+                ProgressView(value: games.preparingFraction)
+            }
+        } else if let failure = games.preparingFailure {
+            Text("Import impossible : \(failure)").font(Theme.body(12)).foregroundStyle(Theme.muted)
+                .onTapGesture { games.clearPreparingFailure() }
+        } else if let made = games.preparingNotice {
+            Text("\(made) ne contient qu'un seul NCA : il ne suffit pas pour jouer. Ajoutez le jeu complet (.nsp, .xci, .nsz) ou tous ses .nca/.ncz dans un même dossier.")
+                .font(Theme.body(12)).foregroundStyle(Theme.muted)
+                .onTapGesture { games.clearPreparingNotice() }
         }
     }
 }

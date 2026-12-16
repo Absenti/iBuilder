@@ -1,0 +1,150 @@
+diff --git a/dm/gfx/msl/present.metal b/dm/gfx/msl/present.metal
+index 3a153c5..63fb62b 100644
+--- a/dm/gfx/msl/present.metal
++++ b/dm/gfx/msl/present.metal
+@@ -10,7 +10,7 @@ using namespace metal;
+ struct V { float4 p [[position]]; float2 uv; };
+ vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = uv; return o; }
+ // 16 floats (nvn_mtl.m present_uniforms): the crop's rectangle and its clamped edges in texture coordinates; BT.2446's terms for the peak L_HDR in nits (mtld3d hdr_uniforms:
+-// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); pq.x: paper white W in nits, pq.y: RCAS sharpening strength 0..1 (DM_PRESENT_SHARP), pq.z: 1 = FXAA (DM_PRESENT_AA), pq.w spare
++// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); pq.x: paper white W in nits, pq.y: RCAS sharpening strength 0..1 (DM_PRESENT_SHARP), pq.z: 1 = FXAA (DM_PRESENT_AA), pq.w: an integer, bits 0-3 the SDR colour profile (DM_PRESENT_COLOR, fs only)
+ struct Crop { float4 rect; float4 edge; float4 itm; float4 pq; };
+ // Minification: texels per pixel the filter widens to at most (smaller pictures alias a little again). A radius-1 tent
+ // spans at most 2 * 3 = 6 texels an axis (3 bilinear fetches, 9 in 2D; at most 4 in 2D up to 2:1).
+@@ -114,7 +114,32 @@ static float4 src_sample(V in, texture2d<float> t, sampler s, constant Crop& c)
+     if (wy.z > 0.0) sum += wy.z * sample_row(t, s, px, wx, py.z);
+     return float4(sum.rgb, 1.0);
+ }
+-fragment float4 fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) { return src_sample(in, t, s, c); }
++// DM_PRESENT_COLOR (the SDR route only: nvn_mtl.m present_uniforms sets it for ROUTE_COPY, and only fs reads it), on the stored (sRGB-encoded) values, black and white kept in [0, 1]:
++//   1 vivid   saturation x 1.12 about BT.709 luma, held inside the gamut (never below the source's), then a toe x - 0.25 x (1 - x)^3 that deepens near-black for OLED
++//             (0.05 -> 0.039, 0.2 -> 0.174) and keeps 1.0 at 1.0: grey and white do not move or clip
++//   2 cinema  softer contrast (a quarter of the way back from smoothstep's S curve, 0.015 black lift) and a warmer white (R 1.0, G 0.975, B 0.93)
++//   3 neutral limited range (16-235) expanded to full range: for a game whose output looks washed out; it clips below 16 and above 235
++static float3 present_color(float3 c, int mode) {
++    if (mode == 1) {
++        float l = dot(c, float3(0.2126f, 0.7152f, 0.0722f)), k = 1.12f;
++        float3 d = c - l; float hi = max(d.r, max(d.g, d.b)), lo = min(d.r, min(d.g, d.b));
++        if (hi > 1e-5f) k = min(k, max((1.0f - l) / hi, 1.0f));
++        if (lo < -1e-5f) k = min(k, max(l / -lo, 1.0f));
++        c = saturate(l + d * k);
++        float3 r = 1.0f - c;
++        return c - 0.25f * c * r * r * r;
++    }
++    if (mode == 2) {
++        c = saturate(c); c = c + 0.25f * (c - c * c * (3.0f - 2.0f * c));
++        return (0.015f + 0.985f * c) * float3(1.0f, 0.975f, 0.93f);
++    }
++    if (mode == 3) return saturate((c - 16.0f / 255.0f) * (255.0f / 219.0f));
++    return c;
++}
++fragment float4 fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
++    float4 o = src_sample(in, t, s, c); int cm = int(c.pq.w) & 15;
++    return cm ? float4(present_color(o.rgb, cm), 1.0f) : o;
++}
+ 
+ // BT.2446-A's SDR white is L_SDR = 100 nits (input 1.0)
+ constant float P_SDR = 5.6969577f;   // 1 + 32 * (L_SDR / 10000)^(1/2.4)
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 6d5b4ae..41dbbcf 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -36263,14 +36263,20 @@ static int present_env_opt(_Atomic int *slot, const char *env, const char *const
+ static int present_aa_val(void) { static const char *const k[] = {"off", "on"}; return present_env_opt(&g_present_aa, "DM_PRESENT_AA", k, 2); }
+ void mtl_present_aa_set(int on) { atomic_store_explicit(&g_present_aa, on ? 1 : 0, memory_order_release); }
+ int mtl_present_aa_get(void) { return present_aa_val(); }
++// DM_PRESENT_COLOR=off|vivid|cinema|neutral (or 0..3, default off): an SDR colour profile in the present pass (present.metal present_color), on the SDR route (ROUTE_COPY) only
++static _Atomic int g_present_color = -1;
++static int present_color_val(void) { static const char *const k[] = {"off", "vivid", "cinema", "neutral"}; return present_env_opt(&g_present_color, "DM_PRESENT_COLOR", k, 4); }
++void mtl_present_color_set(int mode) { atomic_store_explicit(&g_present_color, mode >= 0 && mode <= 3 ? mode : 0, memory_order_release); }
++int mtl_present_color_get(void) { return present_color_val(); }
+ // Why the present pass must draw the picture itself (it changes its pixels), NULL when it would only copy it: then MetalFX may write the drawable directly (present_encode_m4)
+ static const char *present_pass_why(void) {
+     if (present_sharp_val() > 1e-4f) return "DM_PRESENT_SHARP sharpens it";
+     if (present_aa_val()) return "DM_PRESENT_AA anti-aliases it";
++    if (present_color_val()) return "DM_PRESENT_COLOR changes its colours";
+     return NULL;
+ }
+ // The present pass's 16 constants (present.metal Crop): the crop rectangle of tex and its edges clamped to texel centres (r: x, y, w, h), flipped for the lower-left origin; for
+-// ROUTE_ITM the BT.2446 terms of L_HDR (mtld3d hdr_uniforms: L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); the paper white; pq.y = RCAS sharp (0..1); pq.z = FXAA on (1)
++// ROUTE_ITM the BT.2446 terms of L_HDR (mtld3d hdr_uniforms: L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); the paper white; pq.y = RCAS sharp (0..1); pq.z = FXAA on (1); pq.w = colour profile (ROUTE_COPY)
+ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, const NSUInteger r[4], int flipped, int route) {
+     NSUInteger tw = tex.width, th = tex.height, cx = r[0], cy = r[1], cw = r[2], ch = r[3];
+     memset(u, 0, sizeof(float) * PRESENT_UNIFORMS);
+@@ -36289,6 +36295,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
+     u[12] = MTL_HDR_PAPER_WHITE;
+     u[13] = present_sharp_val();
+     u[14] = (float)present_aa_val();
++    u[15] = route == ROUTE_COPY ? (float)present_color_val() : 0.0f;   // the HDR routes and PQ-to-SDR take no colour profile
+ }
+ // The layer the present wants (front_layer_hdr): HDR with DM_HDR=1 or 2 on a screen with EDR headroom, one layer for both HDR routes
+ static int hdr_layer_want(void) { return !hdr_mode() || !hdr_capable() ? HDR_LAYER_SDR : HDR_LAYER_HDR; }
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index 89457db..9d8e2b3 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -692,6 +692,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     atomic_store_explicit(&g_nw_budget_milli, -1, memory_order_release);
+     atomic_store_explicit(&g_present_sharp_milli, -1, memory_order_release);
+     atomic_store_explicit(&g_present_aa, -1, memory_order_release);
++    atomic_store_explicit(&g_present_color, -1, memory_order_release);
+     g_present_link_env = 0;
+     atomic_store(&g_fstep_fine, 0);
+     g_link_applied = 0; g_link_vrr_was = 0; g_link_gvrr_was = 0; g_link_hz_was = 0; g_link_waited = 0;
+diff --git a/dm/gfx/tests/t_present_filters.m b/dm/gfx/tests/t_present_filters.m
+index 68335f9..074dab9 100644
+--- a/dm/gfx/tests/t_present_filters.m
++++ b/dm/gfx/tests/t_present_filters.m
+@@ -77,6 +77,44 @@ static void test_aa(void) {
+     CHECK(present_pass_why() == NULL, "AA off again: direct MetalFX write allowed again");
+ }
+ 
++// DM_PRESENT_COLOR (0602): columns of white, black, mid grey, near-black (13), a saturated colour, limited-range black (16) and white (235)
++static const uint8_t k_patch[7][3] = {{255, 255, 255}, {0, 0, 0}, {128, 128, 128}, {13, 13, 13}, {200, 80, 60}, {16, 16, 16}, {235, 235, 235}};
++static const uint8_t *patch_px(const uint8_t *img, int i) { return at(img, TW, i * 4 + 1, 9); }   // B, G, R
++static double sat_of(const uint8_t *bgr) { int mx = MAX(bgr[0], MAX(bgr[1], bgr[2])), mn = MIN(bgr[0], MIN(bgr[1], bgr[2])); return mx ? (double)(mx - mn) / mx : 0; }
++static void test_color(void) {
++    static uint8_t px[TW * TH * 4], off[TW * TH * 4], vivid[TW * TH * 4], cinema[TW * TH * 4], neutral[TW * TH * 4];
++    for (int y = 0; y < TH; y++) for (int x = 0; x < TW; x++) {
++        const uint8_t *c = k_patch[MIN(x / 4, 6)]; uint8_t *p = px + ((size_t)y * TW + x) * 4;
++        p[0] = c[0]; p[1] = c[1]; p[2] = c[2]; p[3] = 255;
++    }
++    id<MTLTexture> src = make_src(px);
++    CHECK(present_color_val() == 0, "DM_PRESENT_COLOR unset: off");
++    render(src, TW, TH, off);
++    CHECK(same_as_src(px, off), "colour off: the 1:1 present is the source, byte for byte");
++    mtl_present_color_set(1); render(src, TW, TH, vivid);
++    CHECK(present_pass_why() && strstr(present_pass_why(), "DM_PRESENT_COLOR"), "colour on: the present pass draws the picture");
++    mtl_present_color_set(2); render(src, TW, TH, cinema);
++    mtl_present_color_set(3); render(src, TW, TH, neutral);
++    const uint8_t *w = patch_px(vivid, 0), *k = patch_px(vivid, 1), *g = patch_px(vivid, 2), *nb = patch_px(vivid, 3), *sc = patch_px(vivid, 4);
++    CHECK(w[0] == 255 && w[1] == 255 && w[2] == 255 && k[0] == 0 && k[1] == 0, "vivid: white and black kept (white %u,%u,%u)", w[2], w[1], w[0]);
++    CHECK(nb[1] < 13 && nb[1] >= 8, "vivid: near-black deepened, not crushed (13 -> %u)", nb[1]);
++    CHECK(g[1] < 128 && g[1] >= 120 && g[0] == g[1] && g[2] == g[1], "vivid: mid grey stays grey, a little deeper (128 -> %u)", g[1]);
++    CHECK(sat_of(sc) > sat_of(patch_px(off, 4)) + 0.02, "vivid: the colour is more saturated (%.3f -> %.3f)", sat_of(patch_px(off, 4)), sat_of(sc));
++    w = patch_px(cinema, 0); k = patch_px(cinema, 1); g = patch_px(cinema, 2);
++    CHECK(w[2] == 255 && w[0] < w[1] && w[1] < w[2] && w[0] >= 230, "cinema: white warmer, not dimmed (R %u G %u B %u)", w[2], w[1], w[0]);
++    CHECK(k[2] > 0 && k[2] <= 6, "cinema: black lifted a little (%u)", k[2]);
++    CHECK(patch_px(cinema, 3)[2] > 13 && patch_px(cinema, 6)[2] < 235, "cinema: softer contrast (13 -> %u, 235 -> %u)", patch_px(cinema, 3)[2], patch_px(cinema, 6)[2]);
++    CHECK(patch_px(neutral, 5)[1] == 0 && patch_px(neutral, 6)[1] == 255 && patch_px(neutral, 1)[1] == 0 && patch_px(neutral, 0)[1] == 255,
++          "neutral: 16 -> 0, 235 -> 255 (%u, %u)", patch_px(neutral, 5)[1], patch_px(neutral, 6)[1]);
++    CHECK(abs((int)patch_px(neutral, 2)[1] - 130) <= 1, "neutral: 128 -> 130 (%u)", patch_px(neutral, 2)[1]);
++    // The HDR routes and PQ-to-SDR never get it: present_uniforms gives it to ROUTE_COPY only
++    float u[PRESENT_UNIFORMS]; NSUInteger r[4] = {0, 0, TW, TH};
++    present_uniforms(u, src, r, 0, ROUTE_COPY); CHECK(u[15] == 3.0f, "ROUTE_COPY carries the profile (%g)", u[15]);
++    for (int route = ROUTE_ITM; route < ROUTE_N; route++) { present_uniforms(u, src, r, 0, route); CHECK(u[15] == 0.0f, "route %d (HDR / PQ) carries no profile (%g)", route, u[15]); }
++    mtl_present_color_set(0); render(src, TW, TH, vivid);
++    CHECK(!memcmp(vivid, off, sizeof off) && present_pass_why() == NULL, "colour set back off: the present is as before");
++}
++
+ int main(void) { @autoreleasepool {
+     mtl_init();
+     for (int y = 0; y < TH; y++) for (int x = 0; x < TW; x++) {
+@@ -84,6 +122,7 @@ int main(void) { @autoreleasepool {
+         p[0] = p[1] = p[2] = v; p[3] = 255;
+     }
+     test_aa();
++    test_color();
+     printf("t_present_filters: %d checks, %d failed\n", checks, failed);
+     return failed ? 1 : 0;
+ } }

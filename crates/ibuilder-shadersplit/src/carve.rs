@@ -1,10 +1,10 @@
 //! The carving fallback: shaders found by their bytes in the files no reader got a shader from.
 //!
 //! The readers of this crate port the engine's `shader_split.py` and open a container by its layout. A container the engine has no reader for (yet) holds its shaders all the same: a BNSH,
-//! a BAHS or a GLSLC output somewhere in the file, or inside a zlib / zstd / gzip / Yaz0 / LZ4 stream somewhere in the file. [`carve_source`] looks for those:
+//! a BAHS or a GLSLC output somewhere in the file, or inside a zlib / zstd / gzip / Yaz0 / LZ4 (or Yay0 / MIO0 / XZ / framed Snappy / LZ2K) stream somewhere in the file. [`carve_source`] looks for those:
 //!
 //! 1. the file's bytes are searched, a window at a time, for the signatures `BNSH\0\0\0\0`, `BAHS`, the GLSLC magic and the magics of the compressed streams (`28 B5 2F FD` zstd,
-//!    `78 01` / `78 9C` / `78 DA` zlib with a valid FCHECK, `1F 8B 08` gzip, `Yaz0`, `04 22 4D 18` LZ4 frame);
+//!    `78 01` / `78 9C` / `78 DA` zlib with a valid FCHECK, `1F 8B 08` gzip, `Yaz0`, `04 22 4D 18` LZ4 frame, and the magics of `codecs.rs`);
 //! 2. a signature of a shader format is handed to **the reader the engine runs in place** for that format (`nvn::bnsh_shaders`, `nvn::bahs_shaders`, `glslc::glslc_shaders_window`), with the
 //!    same checks (`ctl::check` on every control section and code area): a candidate they refuse is dropped, never repaired;
 //! 3. a compressed stream is decoded within a bound (output bytes per stream, per file, and a ratio to the input the stream took) and the result is searched the same way, down to `depth` levels;
@@ -16,6 +16,7 @@
 
 use crate::archive::{lz4_frame_capped, yaz0, yaz0_size};
 use crate::bytes::*;
+use crate::codecs;
 use crate::ctl::{CTL_MAGIC, GLSLC_MAGIC};
 use crate::glslc::{glslc_layout, glslc_shaders_window, glslc_window, raw_shaders};
 use crate::inflate::{self, Wrap};
@@ -125,7 +126,7 @@ pub fn is_media(head: &[u8]) -> bool {
 /// the window searched at a time
 const WINDOW: usize = 4 << 20;
 /// the longest signature minus one (a signature that straddles two windows is found in the first)
-const OVERLAP: usize = 8;
+const OVERLAP: usize = 9;
 /// the bytes of a stream tried before the whole of it is read: a start that is not one fails within them
 const PROBE: usize = 2048;
 
@@ -139,6 +140,8 @@ enum Kind {
     Gzip,
     Yaz0,
     Lz4,
+    /// a wrapper of `codecs.rs` that has a magic
+    Signed,
     /// a control section: only noted (the raw scan runs when one is there)
     Ctl,
 }
@@ -196,6 +199,11 @@ impl<'a, 'c> Carver<'a, 'c> {
                 f(Kind::Gzip, b"\x1f\x8b\x08"),
                 f(Kind::Yaz0, b"Yaz0"),
                 f(Kind::Lz4, &LZ4_FRAME_MAGIC),
+                f(Kind::Signed, codecs::YAY0),
+                f(Kind::Signed, codecs::MIO0),
+                f(Kind::Signed, codecs::XZ),
+                f(Kind::Signed, codecs::SNAPPY),
+                f(Kind::Signed, codecs::LZ2K),
                 f(Kind::Ctl, &CTL_MAGIC),
             ],
             out: Vec::new(),
@@ -489,6 +497,21 @@ impl<'a, 'c> Carver<'a, 'c> {
                     yaz0(&inp, "carve")
                         .map(|out| Decoded { out, used: None })
                         .map_err(|_| Why::Bad)
+                }
+            }
+            Kind::Signed => {
+                inp = read(src, o, want_in);
+                let cap = self.cap(room, inp.len());
+                match codecs::open_signed(&inp, cap) {
+                    Ok(r) if r.out.len() > self.lim.ratio.saturating_mul(r.used.max(PROBE)) => {
+                        Err(Why::Cap)
+                    }
+                    Ok(r) => Ok(Decoded {
+                        out: r.out,
+                        used: Some(r.used),
+                    }),
+                    Err(codecs::Refused::Cap) => Err(Why::Cap),
+                    Err(codecs::Refused::Bad) => Err(Why::Bad),
                 }
             }
             _ => return None,

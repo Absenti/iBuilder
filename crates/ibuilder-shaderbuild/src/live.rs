@@ -403,3 +403,117 @@ pub fn live_translate(
     let _ = Sha256::new();
     Ok(out)
 }
+
+fn is_valid_gl_stage(stage: &str) -> bool {
+    matches!(stage, "vs" | "ps" | "cs" | "gs" | "tcs" | "tes")
+}
+
+fn is_safe_chain_id(chain: &str) -> bool {
+    !chain.is_empty()
+        && chain.len() <= 64
+        && chain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// #15 — Persists a live-captured OpenGL shader (GLSL source or SPIR-V bytes) into the game's
+/// live shader pack folder so subsequent sessions reuse it instead of re-translating on the fly.
+/// Key includes `chain` so translation-chain upgrades automatically invalidate old entries.
+/// Returns the deterministic `gl_<16hex>` key and whether it was newly written (`true`) or already present.
+pub fn live_gl_persist(
+    pack_dir: &Path,
+    chain: &str,
+    stage: &str,
+    source_or_spirv: &[u8],
+    translated_msl: &[u8],
+) -> Result<(String, bool), String> {
+    if !is_safe_chain_id(chain) {
+        return Err(format!("live_gl_persist: invalid chain id '{chain}'"));
+    }
+    if !is_valid_gl_stage(stage) {
+        return Err(format!("live_gl_persist: invalid stage '{stage}'"));
+    }
+    if source_or_spirv.is_empty() || translated_msl.is_empty() {
+        return Err("live_gl_persist: empty input or translated MSL".into());
+    }
+    let mut h = Sha256::new();
+    h.update(b"GL_LIVE_V2\0");
+    h.update(chain.as_bytes());
+    h.update(b"\0");
+    h.update(stage.as_bytes());
+    h.update(b"\0");
+    h.update(source_or_spirv);
+    let key: String = format!(
+        "gl_{}",
+        h.finalize()
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    let gl_dir = pack_dir.join("live_gl");
+    std::fs::create_dir_all(&gl_dir).map_err(|e| e.to_string())?;
+    let msl_path = gl_dir.join(format!("{key}.{stage}.metal"));
+    if msl_path.exists() {
+        return Ok((key, false));
+    }
+    write_atomic(&msl_path, translated_msl).map_err(|e| e.to_string())?;
+    let idx = gl_dir.join("live_gl_index.tsv");
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&idx)
+            .map_err(|e| e.to_string())?;
+        writeln!(f, "{key}\t{chain}\t{stage}\t{}", translated_msl.len())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok((key, true))
+}
+
+#[cfg(test)]
+mod live_gl_tests {
+    use super::*;
+
+    #[test]
+    fn live_gl_persist_is_deterministic_and_deduplicates() {
+        let dir = std::env::temp_dir().join(format!("ibuilder-live-gl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (k1, fresh1) = live_gl_persist(
+            &dir,
+            "c154",
+            "ps",
+            b"#version 450\nvoid main(){}",
+            b"fragment float4 main0(){return float4(1);}",
+        )
+        .unwrap();
+        assert!(k1.starts_with("gl_"));
+        assert!(fresh1);
+        let (k2, fresh2) = live_gl_persist(
+            &dir,
+            "c154",
+            "ps",
+            b"#version 450\nvoid main(){}",
+            b"fragment float4 main0(){return float4(1);}",
+        )
+        .unwrap();
+        assert_eq!(k1, k2);
+        assert!(!fresh2);
+        // Different chain must produce a different key.
+        let (k3, fresh3) = live_gl_persist(
+            &dir,
+            "c155",
+            "ps",
+            b"#version 450\nvoid main(){}",
+            b"fragment float4 main0(){return float4(1);}",
+        )
+        .unwrap();
+        assert_ne!(k1, k3);
+        assert!(fresh3);
+        // Path traversal stage and invalid chain rejected.
+        assert!(live_gl_persist(&dir, "c154", "../evil", b"a", b"b").is_err());
+        assert!(live_gl_persist(&dir, "../evil", "ps", b"a", b"b").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

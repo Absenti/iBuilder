@@ -223,7 +223,7 @@ struct MemorylessEvidenceCard: View {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(item.name).font(.hyper(12, .medium)).foregroundStyle(Theme.text)
                 Spacer(minLength: 4)
-                Text(ByteCountFormatter.string(fromByteCount: item.bytes, countStyle: .file))
+                Text(fileByteText(item.bytes))
                     .font(.hyper(9)).foregroundStyle(Theme.dim)
             }
             if let date = item.date {

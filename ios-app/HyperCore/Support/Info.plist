@@ -11,6 +11,11 @@
 		<string>en</string>
 		<string>fr</string>
 		<string>es</string>
+		<string>de</string>
+		<string>it</string>
+		<string>pt-BR</string>
+		<string>ja</string>
+		<string>ko</string>
 		<string>zh-Hans</string>
 	</array>
 	<key>CFBundleDisplayName</key>
@@ -33,6 +38,14 @@
 	<key>IBNXReportEmail</key>
 	<string>citerne-ampere-6y@icloud.com</string>
 	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<!-- Game Mode (iOS 18): the system gives the game CPU/GPU priority, lowers background work and Bluetooth
+	     controller latency. An exported game app inherits these keys (ibuilder-export player_info_plist copies the app's plist). -->
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.games</string>
+	<key>LSSupportsGameMode</key>
+	<true/>
+	<key>GCSupportsGameMode</key>
 	<true/>
 	<key>MinimumOSVersion</key>
 	<string>17.0</string>
@@ -105,6 +118,8 @@
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>sidestore</string>
+		<string>altstore-classic</string>
+		<string>feather</string>
 	</array>
 	<!-- The engine's in-game menu (Capture: screenshot, recording, last seconds; load/front_capture.m in the host) saves into Photos with
 	     PHAccessLevelAddOnly. iOS terminates an app that asks for Photos access without this sentence. -->

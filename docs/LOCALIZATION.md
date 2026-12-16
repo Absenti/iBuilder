@@ -1,15 +1,25 @@
 # Localization
 
-The app speaks English (development language), French, Spanish and Simplified Chinese. A device language the app does not list gets
-**English** (`CFBundleDevelopmentRegion = en`; verified: `-AppleLanguages (de)` shows English).
+The app speaks English (development language), French, Spanish, German, Italian, Brazilian Portuguese, Japanese, Korean and Simplified Chinese. A device language the app does not list gets
+**English** (`CFBundleDevelopmentRegion = en`; any Portuguese gets `pt-BR`).
 
-* **One file per language**: `ios-app/HyperCore/Localization/{en,fr,es,zh-Hans}.lproj/{Localizable,AppShortcuts,InfoPlist}.strings`
+* **One file per language**: `ios-app/HyperCore/Localization/{en,fr,es,de,it,pt-BR,ja,ko,zh-Hans}.lproj/{Localizable,AppShortcuts,InfoPlist}.strings`
   (classic `.strings`, no `.xcstrings` catalog).
 * **The keys are the French source strings, unchanged.** `fr.lproj` maps every key to itself and is generated; never edit it.
-  `en`, `es`, `zh-Hans` are translated from `Localization/keys.tsv`. A key missing from a language shows its French key.
+  `en`, `es`, `de`, `it`, `pt-BR`, `ja`, `ko`, `zh-Hans` are translated from `Localization/keys.tsv`. A key missing from a language shows its French key.
 * The language follows iOS (Settings > iBuilderNX > Language) unless the app's own Réglages › « Langue » menu picks one: it writes the app's
   `AppleLanguages` (plus `AppLanguageChoice`), « Système » removes both; `Bundle.main` reads it at launch, so the change shows after a relaunch
   (`AppLanguageLogic`). Each game's language is a separate row of its settings (`DM_LANG`, `GameLanguageLogic`).
+
+## Adding a language
+
+1. `Localization/<code>.lproj/` with the three `.strings` files (translated from `keys.tsv`; the project picks the folder up at the next
+   `xcodegen generate`, which `scripts/package-ipa.sh` runs: no hand edit of the Xcode project).
+2. `<code>` in `CFBundleLocalizations` (`Support/Info.plist`), in `AppLanguageLogic.codes` (the « Langue » menu) and in `LANGS` (`scripts/l10n.py`).
+3. `scripts/check-l10n.sh` must pass.
+
+Not covered by these files: messages written by the Rust core (build, import, export, NAS errors and progress lines) stay in French whatever
+the app language.
 
 ## Words kept in English
 
@@ -24,7 +34,7 @@ Simplified Chinese follows the usual Chinese UI terms.
 ```
 scripts/l10n-extract.sh            # compile (simulator SDK), read the compiler's .stringsdata, write keys.tsv, regenerate fr.lproj
 scripts/l10n-extract.sh --no-build # same, from the last build (build/DerivedData-l10n or the one package-ipa.sh simulator left)
-scripts/check-l10n.sh              # en es zh-Hans (+ fr): missing / extra / format specifiers / syntax. Exit 1 on any. Fast, no build.
+scripts/check-l10n.sh              # every language of l10n.py LANGS (+ fr): missing / extra / format specifiers / syntax. Exit 1 on any. Fast, no build.
 scripts/check-l10n.sh -v           # every problem instead of the first 8 per category
 ```
 

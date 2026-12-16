@@ -47,6 +47,7 @@ struct SaveTimelineView: View {
     @State private var snaps: [Saves.Snapshot] = []
     /// per snapshot (same order): what it changed against the one before it
     @State private var deltas: [SaveVault.Diff?] = []
+    @State private var thumbnails: [String: UIImage] = [:]
     @State private var storedBytes: Int64 = 0
     @State private var loading = true
     @State private var feedback: (text: String, ok: Bool)?
@@ -102,7 +103,7 @@ struct SaveTimelineView: View {
                         Text("Aucune copie pour l'instant. Une copie se fait toute seule avant chaque partie, et au lancement suivant si la sauvegarde a changé.")
                             .font(Theme.body(13)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                     } else {
-                        VStack(spacing: 0) {
+                        LazyVStack(spacing: 0) {
                             ForEach(Array(snaps.enumerated()), id: \.element.id) { i, s in
                                 row(s, delta: i < deltas.count ? deltas[i] : nil, first: i == 0, last: i == snaps.count - 1, oldest: i == snaps.count - 1)
                             }
@@ -324,7 +325,7 @@ struct SaveTimelineView: View {
                     StatusPill(text: s.origin.label, tint: tint)
                 }
                 HStack(alignment: .top, spacing: 10) {
-                    if let thumb = Self.loadThumbnail(for: s) {
+                    if let thumb = thumbnails[s.id] {
                         Image(uiImage: thumb)
                             .resizable()
                             .scaledToFill()
@@ -427,9 +428,20 @@ struct SaveTimelineView: View {
         deltas = SaveVault.deltas(newestFirst: snaps.map(\.entries))
         picked = picked.filter { id in snaps.contains { $0.id == id } }
         let folder = Saves.snapshotsDir(for: titleID)
+        let currentSnaps = snaps
         Task.detached(priority: .utility) {
             let bytes = Saves.storedBytes(folder)
-            await MainActor.run { storedBytes = bytes }
+            var loadedThumbs: [String: UIImage] = [:]
+            for s in currentSnaps {
+                if let img = Self.loadThumbnail(for: s) {
+                    loadedThumbs[s.id] = img
+                }
+            }
+            let finalThumbs = loadedThumbs
+            await MainActor.run {
+                storedBytes = bytes
+                thumbnails = finalThumbs
+            }
         }
     }
 
@@ -520,13 +532,13 @@ struct SaveTimelineView: View {
 
     // MARK: Formatting
 
-    private static func loadThumbnail(for snap: Saves.Snapshot) -> UIImage? {
+    nonisolated private static func loadThumbnail(for snap: Saves.Snapshot) -> UIImage? {
         let url = snap.url.appendingPathComponent(LiveSaveCopy.thumbnailFileName)
         guard let data = try? Data(contentsOf: url) else { return nil }
         return UIImage(data: data)
     }
 
-    static func size(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
+    static func size(_ n: Int64) -> String { fileByteText(n) }
 
     private static let relative: RelativeDateTimeFormatter = {
         let f = RelativeDateTimeFormatter()

@@ -22,10 +22,30 @@ struct SessionRecord: Codable, Equatable {
         points.last?.tSec ?? 0
     }
 
+    /// The session's mean frame rate, every second counted: one with no new frame (a freeze, a long loading) is a 0, not a missing sample.
+    /// The meter takes no point before the game's first frame nor in the background, so the boot and the shader preparation are not in it.
+    static func averageFps(_ points: [SessionPoint]) -> Double {
+        let v = points.map(\.fps).filter { $0.isFinite && $0 >= 0 }
+        return v.isEmpty ? 0 : v.reduce(0, +) / Double(v.count)
+    }
+
+    /// The GPU times of the seconds that drew something: on a frozen game the meter's rolling mean only repeats its last frames.
+    private static func gpuSamples(_ points: [SessionPoint]) -> [Double] {
+        points.filter { $0.fps > 0 }.compactMap(\.gpuMs).filter { $0.isFinite && $0 > 0 }
+    }
+
+    /// The GPU p95 an advice can rest on; nil when the session is too short or drew images in too few of its points.
+    var gpuP95ForAdvice: Double? {
+        guard durationSec >= 60 else { return nil }
+        let v = Self.gpuSamples(points).sorted()
+        guard v.count >= 10 else { return nil }
+        return v[min(v.count - 1, Int((Double(v.count - 1) * 0.95).rounded()))]
+    }
+
     /// The session's mean GPU time: the mean of its per-second samples that have one. (The record used to take the meter's rolling mean of
     /// its last few hundred frames at the moment of the save, so the « session » figure was the last seconds'.)
     static func averageGpuMs(_ points: [SessionPoint]) -> Double? {
-        let v = points.compactMap(\.gpuMs).filter { $0.isFinite && $0 > 0 }
+        let v = gpuSamples(points)
         return v.isEmpty ? nil : v.reduce(0, +) / Double(v.count)
     }
 

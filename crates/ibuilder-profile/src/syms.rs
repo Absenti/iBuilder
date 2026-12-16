@@ -26,20 +26,31 @@ fn rd<const N: usize>(img: &[u8], off: usize) -> Result<[u8; N]> {
         })
 }
 
-/// `dynsyms(img)`: reads `MOD0`, the dynamic table (first of each tag wins), then the symbol table; symbol 0 and
-/// empty names are skipped.
-pub fn dynsyms(img: &[u8]) -> Result<Vec<Sym>> {
-    let mod0 = u32::from_le_bytes(rd(img, 4)?) as usize;
-    if mod0.checked_add(4).and_then(|e| img.get(mod0..e)) != Some(b"MOD0") {
-        return fmt_err("no MOD0");
-    }
-    let rel = i32::from_le_bytes(rd(img, mod0.saturating_add(4))?) as i64;
-    let dyn_off = usize::try_from(mod0 as i64 + rel)
-        .map_err(|_| Error::Format("negative dynamic table offset".into()))?;
+/// Where a module's dynamic symbols are: `nso_syms.py` `_read_symtab`.
+struct Symtab {
+    elf32: bool,
+    symtab: usize,
+    strtab: usize,
+    n: i64,
+}
+
+/// The `(tag, value)` rows of a dynamic table at `dyn_off`, first of each tag, up to its DT_NULL or the end of the image: 16-byte ELF64 rows, or
+/// the 8-byte ELF32 rows of a 32-bit ARM module.
+fn dynamic_rows(img: &[u8], dyn_off: usize, elf32: bool) -> Vec<(i64, u64)> {
+    let size = if elf32 { 8 } else { 16 };
     let mut tags: Vec<(i64, u64)> = Vec::new();
     for i in 0..4096usize {
-        let t = i64::from_le_bytes(rd(img, dyn_off.saturating_add(i * 16))?);
-        let v = u64::from_le_bytes(rd(img, dyn_off.saturating_add(i * 16 + 8))?);
+        let at = dyn_off.saturating_add(i * size);
+        let row = if elf32 {
+            rd(img, at)
+                .and_then(|t| Ok((i32::from_le_bytes(t) as i64, rd(img, at.saturating_add(4))?)))
+                .map(|(t, v)| (t, u32::from_le_bytes(v) as u64))
+        } else {
+            rd(img, at)
+                .and_then(|t| Ok((i64::from_le_bytes(t), rd(img, at.saturating_add(8))?)))
+                .map(|(t, v)| (t, u64::from_le_bytes(v)))
+        };
+        let Ok((t, v)) = row else { break };
         if t == 0 {
             break;
         }
@@ -47,22 +58,57 @@ pub fn dynsyms(img: &[u8]) -> Result<Vec<Sym>> {
             tags.push((t, v));
         }
     }
-    let tag = |t: i64| tags.iter().find(|(k, _)| *k == t).map(|(_, v)| *v);
-    let (Some(symtab), Some(strtab)) = (tag(6), tag(5)) else {
-        return fmt_err("KeyError: the dynamic table has no DT_SYMTAB / DT_STRTAB");
-    };
-    let n: i64 = match tag(4) {
-        // offsets a damaged image says: saturating (an overflow panicked in a debug build, and wrapped to the head of the image in a release one)
-        Some(hash) => u32::from_le_bytes(rd(img, (hash as usize).saturating_add(4))?) as i64,
-        None => (strtab as i64).saturating_sub(symtab as i64).div_euclid(24),
-    };
+    tags
+}
+
+/// The symbol table `MOD0`'s dynamic table names: read as ELF64 (DT_SYMENT 24), else as ELF32 (a 32-bit ARM module).
+fn read_symtab(img: &[u8]) -> Result<Symtab> {
+    let mod0 = u32::from_le_bytes(rd(img, 4)?) as usize;
+    if mod0.checked_add(4).and_then(|e| img.get(mod0..e)) != Some(b"MOD0") {
+        return fmt_err("no MOD0");
+    }
+    let rel = i32::from_le_bytes(rd(img, mod0.saturating_add(4))?) as i64;
+    let dyn_off = usize::try_from(mod0 as i64 + rel)
+        .map_err(|_| Error::Format("negative dynamic table offset".into()))?;
+    for (elf32, entry) in [(false, 24u64), (true, 16)] {
+        let tags = dynamic_rows(img, dyn_off, elf32);
+        let tag = |t: i64| tags.iter().find(|(k, _)| *k == t).map(|(_, v)| *v);
+        let (Some(symtab), Some(strtab)) = (tag(6), tag(5)) else {
+            continue;
+        };
+        if tag(11).unwrap_or(entry) != entry {
+            continue;
+        }
+        let n: i64 = match tag(4) {
+            // offsets a damaged image says: saturating (an overflow panicked in a debug build, and wrapped to the head of the image in a release one)
+            Some(hash) => u32::from_le_bytes(rd(img, (hash as usize).saturating_add(4))?) as i64,
+            None => (strtab as i64)
+                .saturating_sub(symtab as i64)
+                .div_euclid(entry as i64),
+        };
+        return Ok(Symtab {
+            elf32,
+            symtab: symtab as usize,
+            strtab: strtab as usize,
+            n,
+        });
+    }
+    fmt_err("KeyError: the dynamic table has no DT_SYMTAB / DT_STRTAB")
+}
+
+/// `dynsyms(img)`: reads `MOD0`, the dynamic table (first of each tag wins), then the symbol table; symbol 0 and
+/// empty names are skipped. An ELF64 module's, or a 32-bit ARM module's (ELF32).
+pub fn dynsyms(img: &[u8]) -> Result<Vec<Sym>> {
+    let t = read_symtab(img)?;
+    // the place of st_info and st_shndx in an entry: Elf64_Sym (24 bytes), Elf32_Sym (16 bytes)
+    let (size, info_at, shndx_at) = if t.elf32 { (16, 12, 14) } else { (24, 4, 6) };
     let mut out = Vec::new();
-    for i in 1..n.max(0) as usize {
-        let base = (symtab as usize).saturating_add(i.saturating_mul(24));
+    for i in 1..t.n.max(0) as usize {
+        let base = t.symtab.saturating_add(i.saturating_mul(size));
         let name = u32::from_le_bytes(rd(img, base)?) as usize;
-        let info = rd::<1>(img, base.saturating_add(4))?[0];
-        let shndx = u16::from_le_bytes(rd(img, base.saturating_add(6))?);
-        let s0 = (strtab as usize).saturating_add(name);
+        let info = rd::<1>(img, base.saturating_add(info_at))?[0];
+        let shndx = u16::from_le_bytes(rd(img, base.saturating_add(shndx_at))?);
+        let s0 = t.strtab.saturating_add(name);
         let tail = img
             .get(s0..)
             .ok_or_else(|| Error::Format("subsection not found".into()))?;

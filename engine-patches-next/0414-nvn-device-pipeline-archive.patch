@@ -1,93 +1,20 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
-# Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
-#
-# --- header of the shipped patch (engine-patches/0414-nvn-device-pipeline-archive.patch), unchanged ---
-# nvn/pso: the MTLDevice path's pipeline archive in the engine: render, compute and mesh pipelines, no adds dropped for heat, written at every end, survives a failed write
-#
-# Origin:  written in this repository after the Ocarina of Time (Switch 2) device session of 2026-11-20 (iPhone 15 Pro). It takes over the role of iOSBuilder's paches/0009 (a host-level
-#          patch load/prebuild_loadable.sh applies to a copy of nvn_mtl.m after 0007 and 0008): same file, same switches, the defects below fixed. No upstream commit. Applies after 0413
-#          (patch -p1 --forward, no fuzz). paches/0007, 0008, 0009 still apply on top of it and land exactly where they did; 0009's code is then compiled but never reached (below).
-# Licence: the licence of the tree it patches (the engine's MIT licence, Copyright (c) 2026 seedds and contributors).
-#
-# CLAIM CHECKED ("the pipeline archive gives 0 hits because arch_sweep deletes the files whose pipelines no lookup took, on the premise that the lists asked for every pipeline")
-#   REFUTED for this device. "archive lookups found 0 / 0.0 ms, found none 0 / 0.0 ms" counts the Metal 4 archive (arch_lookup), which iOS does not run: pso4_on() is 0 there unless
-#   DM_PSO_MTL4=1 or the profile's pso_mtl4 (the log: "render pipelines through the MTLDevice (iOS: DM_PSO_MTL4=1 ... turns on the Metal 4 bases, the pipeline archive ..."), so
-#   pso4_init returns before opening anything, g_arch_use is empty and arch_sweep returns at its first test; "found none 0" shows that no lookup was even tried. 0412 already keeps the
-#   sweep until the tail has asked for every line (warm_finish_ex(0, ..) after a head). The archive iOS does use is paches/0009's MTLBinaryArchive; the device log shows why it kept
-#   nothing:
-#   * session 1 ended by SIGTERM about 90 s after its start, before 0009's first timed write (60 s after the archive opened at the first present, t = 56.8 s); the graceful exit
-#     (hle_lifecycle.c) ends with _exit(0), which skips 0009's end-of-run write (an atexit handler), and dm_gfx_quit_begin / dm_gfx_quit write only the Metal 4 archive
-#     (mtl_arch_save returns at once without g_arch_cap): no file, so session 2 started "(new)";
-#   * session 2: "written, 3.3 MB: 4 pipelines taken from it, 472 built, 24 added, 451 dropped (queue full or too hot)": 0009 drops every batch at thermal Serious or worse and every
-#     descriptor beyond 48 waiting, and the session ran at thermal state 2 for its first 1,150 s (on-screen lines "thermal 2" up to frame 4200);
-#   * then "[RED] pipeline binary archive: off for this run (Failed to generate machO: ... missing 'vertex' stage in pipeline no. '32')": the third write failed although the second
-#     (40 pipelines) had been written, and 0009 turns itself off for the rest of the run;
-#   * mesh pipelines (dev_mps) are never archived: 57 mesh pipelines took 92.1 s on the submit thread in session 2 (37 of them, 50.0 s, in frame 4342). Compute pipelines did: 136 built,
-#     196.4 s, the first 11 of them 117.5 s (frame 270: "new pipelines 12 ... 117714.1 ms").
-#   Of the session's 930 s of compiles in frames (the [longframe] lines), 580 s were pipelines, the part an archive can save (the 350 s of libraries are Metal's compile cache's).
-#
-# WHAT IT CHANGES (DM_PSO_BINARY_ARCHIVE: on unless 0 / off, as 0009's; only where pso4_on() is 0: iOS, or the Mac with DM_PSO_MTL4=0; a folder from DM_PSO_BINARY_DIR or DM_SAVE)
-#   * dva_rps / dva_cps / dva_mps after dev_lib, and three #defines that make every later call of dev_rps / dev_cps / dev_mps go through them: a lookup in the archive first
-#     (binaryArchives + MTLPipelineOptionFailOnBinaryArchiveMiss; a miss or a busy archive is the compile made before), then the compile and an offer. paches/0009's dev_* above the
-#     #defines are not called any more, so its pa_on never runs: one archive, one writer. Same file <folder>/pipelines-<chain>-<gpu>.mtlarchive and .hdr (now "iBuilderPSO2" with the
-#     kern.osversion build too: an 0009 file is dropped once, as any new host build's was), DM_PSO_ARCHIVE_SECS (60); DM_PSO_ARCHIVE_MB now 24 by default (was 256: see REVISION 2).
-#   * Heat holds adds back, never drops them: below thermal Serious every waiting descriptor is added at the 2 s tick, at Serious DVA_HOT_BATCH (8) a tick, at Critical or below 400 MiB
-#     available none (they wait, ticks every 10 s). At most DVA_PENDING_MAX (512) wait; more are dropped (they come again at the next start). One add per write-lock hold.
-#   * Mesh pipelines: addMeshRenderPipelineFunctionsWithDescriptor and the mesh descriptor's binaryArchives (iOS 18 / macOS 15; the host's minimum is iOS 26).
-#   * Writes: DM_PSO_ARCHIVE_SECS after the last, or the file's size at 512 KB/s when longer (every write rewrites the file: a 100 MB file every 200 s), plus at every end the host
-#     controls, through mtl_arch_save, the call the Metal 4 archive already had: dm_gfx_suspend(1) (the app's DidEnterBackground, app patch 0030), dm_gfx_quit_begin and dm_gfx_quit
-#     (the graceful exit, waiting up to DM_QUIT_ARCH_MS), atexit, and the DidEnterBackground notification itself. An end first adds what waits, whatever the heat, within
-#     DVA_BG_ADD_MS (4 s) or half of the wait. Written to .tmp and renamed, under the host's serialization gate (ser_begin), as 0009 did.
-#   * A failed write: the archive goes on from its last written file (newBinaryArchiveWithDescriptor on it); what was added since is lost and built again when drawn; off after
-#     DVA_FAIL_MAX (3) failures in a run. Any other failure turns it off for the run, as before. It is a cache, never a condition of drawing.
-#   * Log: "pipeline binary archive (engine-patches/0414): <file>, X MB of the 256 MB cap ...", "written, X MB in T ms: H taken from it, B built, A added, W waiting, D dropped
-#     (queue full), K adds held back for heat or memory", "at exit: written in T ms (...)", "[RED] ... the write failed (...); it goes on from its last written file".
-#
-# MEASURED on this Mac (M1 Pro, macOS 27.3; an MTLBinaryArchive probe first: render, rasterization-off, compute and mesh pipelines added, serialized, and all four found by a SECOND
-#   process with FailOnBinaryArchiveMiss): dm/gfx/tests t_pso_binary_archive, 11 sessions (processes), 0 failed: a session that quits, one that ends by SIGTERM's graceful exit
-#   (_exit), and one that goes to the background (dm_gfx_suspend(1)) and is then killed with SIGKILL each leave a file from which the next process takes all five pipelines (two render,
-#   a rasterization-off one, a compute, a mesh) and builds the one it never saw; a header for another host build is dropped, an unreadable file started again; Critical / low memory
-#   add none, Serious 8 a tick, nominal the rest, nothing dropped for heat; the 512 cap; a failed write goes on from the last file (a pipeline written before is still found, the one
-#   added since is built again), off after 3; the Metal 4 path and DM_PSO_BINARY_ARCHIVE=0 do not use it. The engine's other tests unchanged.
-#   Mutations (target/agent-work/eng/tools/mutate.py): nothing added at Serious, an end that does not add what waits, and off at the first failed write each fail sessions.
-#   NOT reproduced on the Mac: the device's "missing 'vertex' stage" write failure (the rasterization-off pipeline is archived and found here); the recovery is what was tested.
-# NOT VERIFIED (iPhone only): hits in a second session on the phone, the time a lookup and an add take there, a write's time for a large file, whether iOS's write failure comes back
-#   after a reopen, frame time while adds run at Serious, flash wear.
-# REVISION 2 (2026-11-21, after the read-only review target/agent-work/review-eng/REVIEW.txt, findings H1, M1, M2, M3, L1):
-#   * H1 (HIGH): opening an MTLBinaryArchive costs a phys_footprint that grows with the SQUARE of the file and is not given back (the review's probe on this Mac: 22.8 MB / 400 pipelines
-#     +46 MB, 68.6 MB / 1,200 +367 MB, 103 MB / 1,800 +843 MB; Ocarina already ended a session at 4.2 GB). Now: DM_PSO_ARCHIVE_MB 24 by default (1..4096), DM_PSO_ARCHIVE_COUNT 400
-#     pipelines by default (1..100000, the count kept in the .hdr's "pipelines=" line); dva_add never grows the archive past either (the size at the file's bytes per pipeline so far),
-#     an offer past the count is dropped, a file past either cap (or of unknown count: an archive of revision 1) is DELETED UNOPENED; the open is measured with
-#     os_proc_available_memory() before and after (one log line on iOS) and a drop past DM_PSO_ARCHIVE_GUARD_MB (150 by default, 0 = no guard) turns the archive off for the run and
-#     deletes the file ("opening it took X MB of available memory, over DM_PSO_ARCHIVE_GUARD_MB ...: the file is deleted"), so the next start does not pay it again.
-#   * M1: a lookup that finds an add holding the lock waits for it up to DVA_LOOKUP_WAIT_US (30 ms; a compile costs far more), one that finds a write (g_dva_writing) misses at once;
-#     dva_tick spaces its adds by DVA_ADD_GAP_US (1 ms). Counters "lookups waited for an add" / "missed it busy" in the exit line.
-#   * M2: going to the background (mtl_arch_save(0, 0)): inside a UIApplication background task (beginBackgroundTaskWithName / endBackgroundTask, found at run time with
-#     NSClassFromString: no UIKit link; none on the Mac), what is already added is written FIRST, then what waits is added within DVA_BG_FIRST_ADD_MS (0.5 s, was 4 s) and written again.
-#     The prewarm tail is paused by dm_gfx_suspend(1) before (engine-patches/0415), so the write is not beside its compiles.
-#   * M3: the descriptors added since the last good write are put back at the front of the waiting list when a write fails (they were lost for the run); a run whose last write
-#     failed is counted in <archive>.fail (removed by a good write), and after DVA_FAIL_SESSIONS (2) such runs in a row the next start deletes the archive and begins empty.
-#   * L1: DM_PSO_ARCHIVE_MB, _SECS (1..86400), _COUNT, _GUARD_MB are bounded whole numbers (one log line for a bad value): no shift or multiplication overflows.
-#   MEASURED (this Mac): t_pso_binary_archive 21 sessions (processes), 0 failed: the 11 of revision 1, plus the count cap (3 kept of 5, the .hdr says 3, a reopen takes the 3, a cap of
-#   2 deletes the file unopened), the memory guard (a test hook: 1000 MB before the open, 700 after -> off, file deleted), the background save (one task begun and ended, two writes:
-#   the 2 added first, then the 3 waiting), M1 (a lookup waits through a 10 ms add and hits, gives up after ~30 ms on a 200 ms one, misses at once during a write), M3 (the pipeline
-#   added since a failed write is queued again and found once re-added; two runs ending on failed writes, then the third starts empty). NOT VERIFIED on an iPhone: the footprint of an
-#   open there, the background task's time, whether the "missing 'vertex' stage" failure comes back.
-# RISKS: every MTLDevice pipeline (the host's own blits and kernels too, as with 0009) is looked up first; a write holds new compiles back for its length (ser_begin, as 0009's did);
-#   a small cap keeps fewer pipelines (400 of this game's ~8,300: the ones built first, i.e. drawn first; raise DM_PSO_ARCHIVE_COUNT / _MB only after measuring the open on the phone). A later revision of paches/0009 that hooks elsewhere than dev_rps / dev_cps could run beside this one: check its pa_on.
-# Roll back: DM_PSO_BINARY_ARCHIVE=0 turns it off (no archive at all, 0009's included); removing this file brings 0009's archive back.
+From 680c3ad9d5c0b82b362e08feaa8f53be502e75d4 Mon Sep 17 00:00:00 2001
+From: Momo <47861319+Absenti@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:21:20 +0100
+Subject: [PATCH] 0414: nvn device pipeline archive
 
-# REVISION 3 (2026-11-21, review L2, engine-patches/0414 only): g_dva_state is an _Atomic int, written with release and read with acquire (DVA_ST / DVA_ST_SET). The double-checked
-#   init published state 1 after the queue, the waiting list and the archive with a plain int: on ARM64 another thread could see 1 before them (one window, once per process).
-#   Test: t_pso_binary_archive session --race (8 threads start the archive together: each that gets 1 sees every object; a compile-time check that the type stays atomic). 22 sessions now.
+---
+ dm/gfx/nvn/nvn_mtl.m                | 393 ++++++++++++++++++++++++++++
+ dm/gfx/tests/Makefile               |   6 +
+ dm/gfx/tests/t_pso_binary_archive.m | 379 +++++++++++++++++++++++++++
+ 3 files changed, 778 insertions(+)
+ create mode 100644 dm/gfx/tests/t_pso_binary_archive.m
 
-# FIX 2026-12-11 (C-2.18, C-2.19): iOS background task ends once (live set under a lock: expiration handler and dva_bg_end_ui no longer both end it); dva_write writes the header before the rename (a header write failure fails the write).
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 70509a3..9305689 100644
+index 73d1fdb..66665e0 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -160,6 +160,398 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+@@ -161,6 +161,398 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
  static id<MTLLibrary> dev_lib(NSString *source, NSError **out) {
      plain_compile_begin(); NSError *e = nil; id lib = [g_dev newLibraryWithSource:source options:nil error:&e]; return compile_done(lib, e, out);
  }
@@ -486,19 +413,19 @@ index 70509a3..9305689 100644
  // The shaders the host writes itself (built-in kernels, clears, copies, index conversions, geometry packing, the present: dm/gfx/msl), compiled when the host is built and loaded by
  // name (host_msl_lib), so none is compiled at run time. The diagnostic overrides (DM_NVN_HILITE, DM_NVN_MAGSCAN, DM_NVN_TEXDUMP) still compile theirs from source
  static id<MTLLibrary> host_lib_from(id<MTL4Compiler> compiler, const char *name, NSError **out) {
-@@ -16829,6 +17221,7 @@ static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
+@@ -18596,6 +18988,7 @@ static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
  // 4-9 s). A write the exit then cuts short is not a compaction that crashed Metal: its marker goes, and none is written from here on (arch_mark). A wait (wait_ms > 0) first lets the
  // harvest queue capture what it holds (arch_harvest_wait), within the same time. Every end the host controls stops the prewarm first (mtl_warm_stop) and waits MTL_QUIT_ARCH_MS
  void mtl_arch_save(int wait_ms, int ending) {
 +    dva_save(wait_ms, ending);   // engine-patches/0414: the MTLDevice path's archive (iOS), written at the same moments
+     arch_compat_save();
      if (!g_arch_cap) return;
      uint64_t t0 = bp_now(); dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ms * NSEC_PER_MSEC);
-     long late = wait_ms > 0 && arch_harvest_wait(until);
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 3639d07..b2ef0cd 100644
+index f36c709..9e4a5fc 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -836,6 +836,12 @@ t_pso_user_first: t_pso_user_first.m $(MTL_T_DEP)
+@@ -847,6 +847,12 @@ t_pso_user_first: t_pso_user_first.m $(MTL_T_DEP)
  check_t_pso_user_first: t_pso_user_first
  	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_user_first
  	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_user_first
@@ -896,3 +823,6 @@ index 0000000..2bd56e2
 +    printf("t_pso_binary_archive: %d sessions, %d failed; orchestrator %d checks, %d failed\n", runs, bad, checks, failed);
 +    return bad || failed;
 +} }
+-- 
+2.54.0 (Apple Git-157)
+

@@ -176,6 +176,12 @@ pub(crate) fn finish(mut rw: Rw) -> Res<Rewritten> {
     if rw.fps_target_f32 {
         f.push_str("# FPS_TARGET_F32\t0x1\n");
     }
+    if !rw.fps_cuts.is_empty() {
+        f.push_str(&format!(
+            "# FPS_CUT_MODE\t{:#x}\n",
+            rw.key_page_off + 0x4000
+        ));
+    }
     if let Some(m) = rw.monolith_interval {
         f.push_str(&format!("# MONOLITH_INTERVAL\t{m:#x}\n"));
     }

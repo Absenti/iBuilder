@@ -241,7 +241,7 @@ final class LibraryStore: ObservableObject {
                 name: url.deletingPathExtension().lastPathComponent,
                 size: size,
                 kind: kind,
-                titleId: head.flatMap { $0.titleId == 0 ? nil : String(format: "%016X", $0.titleId) } ?? meta?.titleIdHex,
+                titleId: head.flatMap { $0.titleId == 0 ? nil : String(format: "%016llX", $0.titleId) } ?? meta?.titleIdHex,
                 icon: head?.icon,
                 meta: meta)
         }

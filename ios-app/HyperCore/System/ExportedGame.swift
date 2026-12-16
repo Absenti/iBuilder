@@ -31,6 +31,9 @@ enum ExportedGame {
     }()
 
     static var isPlayer: Bool { manifest != nil }
+    /// « Shaders OpenGL gardés d'une session à l'autre » (`shader_gl_capture`, the chain's crate::glcapture): the export carries the app's choice (manifest
+    /// `gl_capture on`), which the player takes at its first launch unless it already chose; it changes it in its own Réglages (`PlayerSettingsSheet`).
+    static let glCaptureKey = "shader_gl_capture"
     static var titleId: String? { manifest?["title_id"] }
 
     // MARK: « Sans les shaders »
@@ -155,6 +158,12 @@ enum ExportedGame {
         let done = (try? String(contentsOf: marker, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
         let fresh = done != exported
 
+        // 0. the app's « Shaders OpenGL gardés d'une session à l'autre », when it was on at the export and the player has not chosen yet
+        if m["gl_capture"] == "on", AppSettings.string(glCaptureKey) == nil {
+            AppSettings.set(glCaptureKey, bool: true)
+            say("shaders OpenGL gardés d'une session à l'autre : activé comme dans iBuilderNX")
+        }
+
         // 1. the small files: build-owned files overwrite when `fresh == true`, while user settings/saves stay
         let small = root.appendingPathComponent("documents", isDirectory: true)
         let smallRoot = small.resolvingSymlinksInPath().path + "/"
@@ -165,9 +174,11 @@ enum ExportedGame {
                 let resolvedPath = url.resolvingSymlinksInPath().path
                 guard resolvedPath.hasPrefix(smallRoot) else { continue }
                 let rel = String(resolvedPath.dropFirst(smallRoot.count))
+                // the NAS link (`NASLink`) is read from the bundle once, never copied where a backup of Documents could take it
+                if rel.hasSuffix("/" + NASLink.fileName) { continue }
                 let dest = docs.appendingPathComponent(rel)
                 // hyperflags.tsv (the cache profile the shaders were built for) follows the IPA: the player has no screen to change it
-                let isUserOwned = rel.hasSuffix("/settings.tsv") || rel.contains("/save/") || rel.contains("/saves/") || rel.contains("/save_device/") || rel.contains("/snapshots/") || rel.hasSuffix("/save.size") || rel.hasSuffix("/save_device.size")
+                let isUserOwned = rel.hasSuffix("/settings.tsv") || rel.hasSuffix("/mods.tsv") || rel.contains("/mods/") || rel.contains("/save/") || rel.contains("/saves/") || rel.contains("/save_device/") || rel.contains("/snapshots/") || rel.hasSuffix("/save.size") || rel.hasSuffix("/save_device.size")
                 let shouldOverwrite = rel == "gameapp.framework" || (fresh && !isUserOwned)
                 if fm.fileExists(atPath: dest.path) && !shouldOverwrite { continue }
                 try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)

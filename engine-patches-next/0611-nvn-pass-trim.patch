@@ -1,0 +1,609 @@
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 8aa7837..fbb1bd0 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -3796,6 +3796,12 @@ void mtl_prepare(void) {
+ static void mlz_made(const tex_t *t);                                         // tex_mtl_ makes a host texture: over a memoryless range, an engine path asked for its private texture
+ static id<MTLTexture> mlz_twin(const tex_t *t);                               // the twin a memoryless range is attached as (rt_dims, msf_plan, geo_color_omit_): its size and format
+ static void mlz_frame(uint64_t f);                                            // mtl_set_frame
++// engine-patches-next/0611, DM_NVN_PASS_TRIM (the ptr_* block after the mlz_* block): stores nothing reads before the next clear become DontCare, learned per range. g_ptr_mode is
++// -1 until the first pass reads the switch, 0 when it is unset; g_ptr_watch stays 0 while no range is tracked, so each hook is one int test (0543's op hooks test both counts)
++static int g_ptr_mode = -1, g_ptr_watch;
++static void ptr_pass_begin(void);              // rp_begin_ex_, after the store records: pending stores decided by this pass's loads, its ordinals taken
++static int ptr_store(int i, int dead);         // sd_finish: 1 when g_sd[i]'s store becomes DontCare
++static void ptr_tex_op(const tex_t *t, int why);   // mlz_tex_op: an operation outside a pass over a tracked range (a read)
+ // 0544, DM_NVN_MEMLESS_AB (the mab_* block after the mlz_* block): the A/B capture. g_mab_n is -1 when unset (read at the first frame), so each hook is one int test
+ static long g_mab_n = -2;
+ static uint64_t g_mab_late, g_mab_premade;   // 0547: held twins made one frame before B, twins made at A1 after all
+@@ -9592,7 +9598,7 @@ int mtl_tex_gpu_owned(uint64_t serial) {
+     return (((id<MTLTexture>)o).usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0 || objc_getAssociatedObject(o, &g_bcrt_gpu_key) != nil;
+ }
+ void mtl_tex_cpu_written(const tex_t *t) {
+-    if (g_mlz_watch) mlz_tex_op(t, MLZ_W_CPU);   // 0543
++    if (g_mlz_watch | g_ptr_watch) mlz_tex_op(t, MLZ_W_CPU);   // 0543 (0611)
+     uint64_t serial = t->serial;
+     if (!serial) return;
+     // nvn_ft_poll can mark a snapshot after Finalize. Serialize the live check with release (g_smu → g_cpu_tex_mu), so that mark goes straight to retired metadata.
+@@ -13004,6 +13010,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+                    g_nsd++;
+                    pd.stencilAttachment.storeAction = MTLStoreActionUnknown; }
+     }
++    if (g_ptr_mode) ptr_pass_begin();   // 0611 DM_NVN_PASS_TRIM: the pending stores this pass decides (a load reads, a clear ends), its ordinals (before the clears below are reset)
+     uint32_t ds_clear = (R.clear_d && pd.depthAttachment.texture ? FB_DS_DEPTH : 0) |
+                         (R.clear_s && pd.stencilAttachment.texture ? FB_DS_STENCIL : 0);
+     memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
+@@ -15277,7 +15284,7 @@ void mtl_reg_tex_gone(int tid) {
+ }
+ void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
+     int id_ = tid; if (id_ < 0) return;
+-    if (g_mlz_watch && t) mlz_tex_op(t, MLZ_W_POOL);   // 0543 DM_NVN_MEMLESS: a texture ID over a watched range (a shader may sample it)
++    if ((g_mlz_watch | g_ptr_watch) && t) mlz_tex_op(t, MLZ_W_POOL);   // 0543 DM_NVN_MEMLESS: a texture ID over a watched range (a shader may sample it)
+     os_unfair_lock_lock(&g_rmu);
+     if (!t && (id_ >= g_ntreg || !g_treg[id_].ok)) { os_unfair_lock_unlock(&g_rmu); return; }
+     if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc_or_die(g_treg, n * sizeof *g_treg, "the texture registrations"); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+@@ -15843,7 +15850,7 @@ static inline __attribute__((always_inline)) uint64_t tex_fast_rid_meta_(int tid
+ // in it (tex_fast_rid_meta_ is the lookup itself)
+ static inline __attribute__((always_inline)) uint64_t tex_fast_rid_meta(int tid, void **out, uint8_t *tt, uint32_t *pf) {
+     uint64_t r = tex_fast_rid_meta_(tid, out, tt, pf);
+-    if (__builtin_expect(g_mlz_watch, 0) && tid >= 0 && tid < g_ntreg && g_treg[tid].ok) mlz_tex_op(&g_treg[tid].t, MLZ_W_SAMPLE);
++    if (__builtin_expect(g_mlz_watch | g_ptr_watch, 0) && tid >= 0 && tid < g_ntreg && g_treg[tid].ok) mlz_tex_op(&g_treg[tid].t, MLZ_W_SAMPLE);
+     return r;
+ }
+ static inline __attribute__((always_inline)) uint64_t tex_fast_rid(int tid, void **out) {
+@@ -26251,6 +26258,7 @@ static void sd_finish(void) {
+         // (Dark Souls' image-only AO pass). This is required for correctness even when store optimizations are disabled; mixed tile/image writers retain their store.
+         int img_dead = t->depth == 0 && t->load && t->img && !t->rast;
+         int dead = (udc_dead || img_dead) && !(ds_store && t->depth && t->fam_tex == ds_tex);
++        if (g_ptr_mode > 0) dead |= ptr_store(i, dead);   // 0611 DM_NVN_PASS_TRIM: a store learned dead (nothing reads it before the next clear) is DontCare
+         MTLStoreAction sa = dead ? MTLStoreActionDontCare : MTLStoreActionStore;
+         mla_att(t->ser, t->samples, t->load, t->wrote, sa != MTLStoreActionDontCare, t->depth);   // DM_MEMORYLESS_AUDIT: what a memoryless target would need here
+         // 0542 DM_NVN_MS_FUSE: a slot whose descriptor carries a resolve target (msf_attach) must resolve: Metal refuses any other final store for it (tools/metal-oracle F_cancel).
+@@ -30829,6 +30837,7 @@ static void mlz_store(int depth, int idx, int wrote, MTLStoreAction *sa) {
+ // it): another surface over the bytes is another host texture, which the engine keeps apart from this one (its storage pairs and shared heaps are out of 0543's scope), so it
+ // reads nothing of the range; it only ends the guest's content of it
+ static void mlz_tex_op(const tex_t *t, int why) {
++    if (g_ptr_watch) ptr_tex_op(t, why);   // 0611 DM_NVN_PASS_TRIM: a read of a tracked range
+     if (!t || !g_mlz_watch || !t->pool || !mlz_quick(t)) return;
+     id drop[MLZ_MAX]; int nd = 0;
+     os_unfair_lock_lock(&g_mlz_lk);
+@@ -30889,6 +30898,258 @@ static void mlz_frame(uint64_t f) {   // a frame boundary (mtl_set_frame, the su
+          (unsigned long long)g_mlz_promos, (unsigned long long)g_mlz_demos, (unsigned long long)g_mlz_lossy, o ? " (" : "", dw, o ? ")" : "",
+          (unsigned long long)g_mlz_rejects, p ? " (" : "", rw, p ? ")" : "");
+ }
++// ---------- engine-patches-next/0611, DM_NVN_PASS_TRIM: store actions of attachments nothing reads afterwards, learned per range ----------
++// On TBDR every attachment a pass stores is written back in full when the pass ends. sd_finish already drops the store of an attachment the pass did not change (udc); a store of
++// content nothing ever reads is the other waste: a depth buffer drawn and then cleared again at the next frame, a scratch target redrawn from a Clear every time. Whether a store is
++// read is a property of the future, so it is learned, per range (the pool bytes and the surface over them, as 0543 keys them) and per plane (colour, depth, stencil), per ordinal
++// (the k-th pass of the frame that stores that plane): a store is pending until the next pass that attaches the same plane of the same range begins. If that pass clears the plane,
++// the pending store was dead (nothing read it in between: no hook below fired); if it loads the plane, or an operation outside a pass touches the bytes first (a copy from or into
++// them, a clear outside a pass, a CPU read or write, a texture ID registered over them, a sampled texture ID, DLSS), it was read. An ordinal whose store was dead for
++// DM_NVN_PASS_TRIM_FRAMES consecutive frames (default 60) with the same pass signature (the pass's attachments and load actions) is promoted: its later stores become DontCare. An
++// ordinal ever read is never promoted. Pending stores carry across the frame boundary, so the next frame's first use decides the last store of a frame.
++// Scope (everything else is never trimmed): a GPU-only physical pool (CPU_NO_ACCESS: no CPU mapping reads it), not virtual or sparse, no DISPLAY / VIDEO_DECODE / LINEAR /
++// LINEAR_RENDER_TARGET / SPARSE / IMAGE flag, one level and one layer, 2D or 2D multisample, attached whole (no format / level / layer view), its own private Metal texture (not a
++// resolution family's or storage pair's shared heap, not a shadow, not 0543's memoryless twin, not the framebuffer-pool depth root), not a texture the game presents, not
++// sanitized by the compressed-family rule (fam_san), and no texture ID over its bytes when first seen. A shader can read a registered texture through a pool without any synchronous
++// hook (the pool's read marks arrive after the GPU ran), so a registration excludes the range for the session (a sampled render target is never trimmed).
++// A read after a promoted store was trimmed is a fault: the content of that store is lost for that read (the decision was taken when the pass ended), the range is stored again
++// from then on, for the rest of the session ([RED] line, counted). DM_NVN_MAGSCAN / TEXDUMP / TEXSNAP (diagnostics that read attachments) turn the switch off.
++// Load side: a pass whose first command fully clears an attachment already loads it Clear (the lazy clears, clear-only and oversized-clear passes in rp_begin_ex_); a Load is
++// kept wherever the pass may not overwrite every pixel (the engine has no coverage proof for a pass), so this switch changes no load action.
++//   unset or 0   off: the default, no hook does anything (one int test each)
++//   1            on
++//   audit        the same learning and logs, but no store action changes ("would trim" counts, faults counted as "would have lost")
++// Lines: [passtrim] at a promotion, an exclusion, a fault, and every 300 frames (ranges, promoted ordinals, stores trimmed, bytes saved last frame, faults)
++enum { PTR_MAX = 64, PTR_ORD = 16, PTR_IDLE = 3600, PTR_LEARN_DFLT = 60 };
++enum { PTR_LEARN, PTR_DEAD, PTR_NEED };     // an ordinal: learning, promoted (its stores DontCare), read once (stored for the session)
++enum { PTR_FREE, PTR_TRACK, PTR_BLACK };    // a range: free slot, tracked, stored for the session
++enum { PTR_W_VIEW = MLZ_W_N, PTR_W_PRESENT, PTR_W_FAMILY, PTR_W_HEAP, PTR_W_KIND, PTR_W_N };
++typedef struct { uint32_t sig; uint16_t streak; uint8_t st; } ptr_ord;
++typedef struct { uint8_t on, ord, trimmed; uint32_t sig; uint64_t bytes, frame; } ptr_pend;
++typedef struct {
++    const void *pool; int64_t off; uint64_t size; uint32_t fmt, w, h, samples;   // the range (never the NVNtexture pointer), as 0543's mlz_rec
++    uint64_t serial, seen;           // the last serial attached over it, the frame it was last attached in
++    int state, why;
++    uint64_t pf[3]; uint8_t pn[3];   // per plane (0 colour, 1 depth, 2 stencil): the frame of its last store, the stores so far in that frame
++    ptr_pend pend[3];
++    ptr_ord o[3][PTR_ORD];
++    uint8_t opread;                  // an op outside a pass touched it while a pass that attaches it was open: that pass's store is read (the hooks run before the pass ends)
++    uint64_t trims, faults;
++} ptr_rec;
++static ptr_rec g_ptr[PTR_MAX];
++static os_unfair_lock g_ptr_lk = OS_UNFAIR_LOCK_INIT;   // a leaf lock (the op hooks run under g_rmu: never take g_rmu while holding it)
++static int g_ptr_learn = PTR_LEARN_DFLT;
++static struct { int rec; uint8_t ord; } g_ptr_sd[SD_ATT_MAX];   // the pass being encoded: g_sd[i]'s range and ordinal (rec -1: out of scope)
++static uint32_t g_ptr_sig; static uint64_t g_ptr_f = UINT64_MAX;
++static uint64_t g_ptr_trims, g_ptr_bytes, g_ptr_fbytes, g_ptr_last_fbytes, g_ptr_promos, g_ptr_faults, g_ptr_needs, g_ptr_excl, g_ptr_loads, g_ptr_atts;
++static uint64_t g_ptr_why[PTR_W_N]; static int g_ptr_nlog;
++static const char *ptr_why_name(int why) {
++    if (why >= 0 && why < MLZ_W_N) return k_mlz_why[why];
++    return why == PTR_W_VIEW ? "attached through a view, a level or a layer" : why == PTR_W_PRESENT ? "a texture the game presents" :
++           why == PTR_W_FAMILY ? "sanitized by the compressed-family rule (fam_san)" : why == PTR_W_HEAP ? "not its own private texture (a shared heap, a shadow, a memoryless twin, the framebuffer-pool depth)" :
++           why == PTR_W_KIND ? "not a plain render target (a CPU-visible, virtual or sparse pool; a display, video, linear, sparse or image texture; levels or layers)" : "?";
++}
++// The switch: 0 off, 1 on, 2 audit (a pure function of the value, for the unit test)
++static int ptr_parse(const char *e) {
++    if (!e || !*e) return 0;
++    if (!strcmp(e, "audit")) return 2;
++    return atoi(e) > 0 ? 1 : 0;
++}
++static int ptr_on(void) {
++    if (g_ptr_mode < 0) {
++        int m = ptr_parse(getenv("DM_NVN_PASS_TRIM"));
++        const char *n = getenv("DM_NVN_PASS_TRIM_FRAMES"); if (n && atoi(n) > 0) g_ptr_learn = MIN(atoi(n), 60000);
++        if (m && (getenv("DM_NVN_MAGSCAN") || getenv("DM_NVN_TEXDUMP") || getenv("DM_NVN_TEXSNAP"))) { MLOG("DM_NVN_PASS_TRIM: off, a diagnostic reads attachments (DM_NVN_MAGSCAN / TEXDUMP / TEXSNAP)"); m = 0; }
++        g_ptr_mode = m;
++        if (m) MLOG("DM_NVN_PASS_TRIM=%s: a store nothing reads before the next clear of the same range becomes DontCare after %d frames of proof (engine-patches-next/0611)%s",
++                    m == 2 ? "audit" : "1", g_ptr_learn, m == 2 ? "; audit: no store action changes" : "");
++    }
++    return g_ptr_mode;
++}
++static int ptr_key_eq(const ptr_rec *r, const tex_t *t) {
++    return r->pool == (const void *)t->pool && r->off == t->off && r->size == t->L.size && r->fmt == t->d.format && r->w == t->d.width && r->h == t->d.height && r->samples == t->d.samples;
++}
++static int ptr_overlap(const ptr_rec *r, const tex_t *t) {
++    return r->pool == (const void *)t->pool && t->off < r->off + (int64_t)r->size && r->off < t->off + (int64_t)(t->L.size ? t->L.size : 1);
++}
++// The tex_t-level scope (0543's mlz_scope_t, any render target format): -> 0 in scope, else the reason
++static int ptr_scope_t(const tex_t *t) {
++    if (!t || !t->serial || t->magic != MAGIC('T', 'E', 'X', 0) || !t->pool || t->pool->magic != MAGIC('P', 'O', 'O', 'L') || !t->mem || !t->L.size) return PTR_W_KIND;
++    if (!(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || nvn_sparse_pool(t->pool)) return PTR_W_KIND;
++    if (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_IMAGE)) return PTR_W_KIND;
++    if (t->d.levels > 1 || t->d.depth > 1) return PTR_W_KIND;
++    if (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != NVN_TEXTURE_TARGET_2D_MULTISAMPLE) return PTR_W_KIND;
++    return 0;
++}
++// The Metal-level scope of the attached texture: its own private allocation or alone in a recycled heap, attached whole
++static int ptr_scope_m(id<MTLTexture> p) {
++    if (!p || p.parentTexture || bcrt_is(p) || p.storageMode != MTLStorageModePrivate || p.mipmapLevelCount != 1 || p.arrayLength != 1) return PTR_W_HEAP;
++    if (g_fb_pool_root && p == g_fb_pool_root) return PTR_W_HEAP;
++    if (!mlz_heap_ok(p)) return PTR_W_HEAP;
++    return 0;
++}
++static void ptr_say(const ptr_rec *r, const char *what, int why, int red) {
++    if (g_ptr_nlog++ >= 64 && !red) return;
++    MLOG("%s[passtrim] frame %llu: ser=%llu %ux%u format %#x samples %u %s%s%s", red ? "[RED] " : "", (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)r->serial,
++         r->w, r->h, r->fmt, r->samples, what, why > 0 ? ": " : "", why > 0 ? ptr_why_name(why) : "");
++}
++static void ptr_recount_locked(void) { int n = 0; for (int i = 0; i < PTR_MAX; i++) n += g_ptr[i].state == PTR_TRACK; g_ptr_watch = n; }
++static void ptr_black_locked(ptr_rec *r, int why) {   // stored for the rest of the session
++    if (r->state != PTR_TRACK) return;
++    r->state = PTR_BLACK; r->why = why; g_ptr_excl++; g_ptr_why[why < PTR_W_N && why >= 0 ? why : 0]++;
++    memset(r->pend, 0, sizeof r->pend);
++    ptr_say(r, "stored for the rest of the session", why, 0);
++    ptr_recount_locked();
++}
++// The pending store of one plane is read (a load, an op): its ordinal is needed; a trimmed one is a fault
++static void ptr_read_locked(ptr_rec *r, int plane, int why) {
++    ptr_pend *p = &r->pend[plane];
++    if (!p->on) return;
++    p->on = 0;
++    if (p->trimmed) {
++        r->faults++; g_ptr_faults++;
++        char what[160]; snprintf(what, sizeof what, "read after its store #%u of frame %llu was %s", p->ord, (unsigned long long)p->frame, g_ptr_mode == 1 ? "trimmed (that content is lost for this read)" : "marked trimmable (audit: would have been lost)");
++        ptr_say(r, what, why, g_ptr_mode == 1);
++        ptr_black_locked(r, why);
++        return;
++    }
++    if (p->ord < PTR_ORD && r->o[plane][p->ord].st != PTR_NEED) { r->o[plane][p->ord].st = PTR_NEED; g_ptr_needs++; }
++}
++// The pending store of one plane was dead: the plane is cleared before anything read it
++static void ptr_dead_locked(ptr_rec *r, int plane) {
++    ptr_pend *p = &r->pend[plane];
++    if (!p->on) return;
++    p->on = 0;
++    if (p->ord >= PTR_ORD) return;
++    ptr_ord *o = &r->o[plane][p->ord];
++    if (o->st != PTR_LEARN) return;
++    if (o->sig != p->sig) { o->sig = p->sig; o->streak = 0; }
++    if (++o->streak >= g_ptr_learn) {
++        o->st = PTR_DEAD; g_ptr_promos++;
++        char what[160]; snprintf(what, sizeof what, "%s store #%u of the frame promoted after %d dead frames: %s", plane == 1 ? "depth" : plane == 2 ? "stencil" : "colour", p->ord,
++                                 g_ptr_learn, g_ptr_mode == 1 ? "DontCare from now on" : "audit, would be DontCare");
++        ptr_say(r, what, 0, 0);
++    }
++}
++static void ptr_frame(uint64_t f) {   // the first pass of a new frame (lazily: mtl_set_frame is not hooked): idle ranges go, the summary line every 300 frames
++    g_ptr_last_fbytes = g_ptr_fbytes; g_ptr_fbytes = 0;
++    uint64_t prev = g_ptr_f; g_ptr_f = f;
++    int nt = 0, nb = 0, npro = 0;
++    os_unfair_lock_lock(&g_ptr_lk);
++    for (int i = 0; i < PTR_MAX; i++) { ptr_rec *r = &g_ptr[i]; if (!r->state) continue;
++        if (f > r->seen + PTR_IDLE) { memset(r, 0, sizeof *r); continue; }
++        if (r->state == PTR_TRACK) { nt++; for (int p = 0; p < 3; p++) for (int k = 0; k < PTR_ORD; k++) npro += r->o[p][k].st == PTR_DEAD; } else nb++; }
++    ptr_recount_locked();
++    os_unfair_lock_unlock(&g_ptr_lk);
++    if (prev == UINT64_MAX || f / 300 == prev / 300) return;
++    char ww[384] = ""; size_t o = 0;
++    for (int k = 1; k < PTR_W_N; k++) if (g_ptr_why[k] && o < sizeof ww - 1) { int n = snprintf(ww + o, sizeof ww - o, "%s%s %llu", o ? "; " : "", ptr_why_name(k), (unsigned long long)g_ptr_why[k]); if (n > 0) o = MIN(o + (size_t)n, sizeof ww - 1); }
++    MLOG("[passtrim] frame %llu (%s): %d ranges tracked, %d stored for the session%s%s%s; %d ordinals promoted, %llu read; %llu stores %s (%.1f MB), %.1f MB in the last frame; "
++         "%llu faults; %llu of %llu attachments loaded",
++         (unsigned long long)f, g_ptr_mode == 2 ? "audit" : "on", nt, nb, o ? " (" : "", ww, o ? ")" : "", npro, (unsigned long long)g_ptr_needs, (unsigned long long)g_ptr_trims,
++         g_ptr_mode == 2 ? "would be trimmed" : "trimmed", g_ptr_bytes / 1048576.0, g_ptr_last_fbytes / 1048576.0, (unsigned long long)g_ptr_faults,
++         (unsigned long long)g_ptr_loads, (unsigned long long)g_ptr_atts);
++}
++static int ptr_find_locked(const tex_t *t) { for (int i = 0; i < PTR_MAX; i++) if (g_ptr[i].state && ptr_key_eq(&g_ptr[i], t)) return i; return -1; }
++static int ptr_new(const tex_t *t) {   // the submit thread: a range seen for the first time (the registration scan takes g_rmu: outside g_ptr_lk)
++    int reg = mlz_registered(t);
++    os_unfair_lock_lock(&g_ptr_lk);
++    int k = ptr_find_locked(t);
++    if (k < 0) for (int i = 0; i < PTR_MAX && k < 0; i++) if (!g_ptr[i].state) k = i;
++    if (k < 0) { os_unfair_lock_unlock(&g_ptr_lk); static int once; if (!once++) MLOG("[passtrim] the range table is full (%d ranges): further targets are stored as before", PTR_MAX); return -1; }
++    ptr_rec *r = &g_ptr[k];
++    if (!r->state) {
++        memset(r, 0, sizeof *r);
++        r->pool = t->pool; r->off = t->off; r->size = t->L.size; r->fmt = t->d.format; r->w = t->d.width; r->h = t->d.height; r->samples = t->d.samples;
++        r->serial = t->serial; r->seen = atomic_load(&g_cur_frame); for (int p = 0; p < 3; p++) r->pf[p] = UINT64_MAX;
++        r->state = PTR_TRACK;
++        if (reg) ptr_black_locked(r, MLZ_W_POOL);
++        ptr_recount_locked();
++    }
++    os_unfair_lock_unlock(&g_ptr_lk);
++    return k;
++}
++// rp_begin_ex_, after the store records (g_sd) are made: each in-scope plane's pending store is decided by this pass's load action, and this pass's ordinals are taken
++static void ptr_pass_begin(void) {
++    if (ptr_on() <= 0) return;
++    uint64_t f = atomic_load(&g_cur_frame);
++    if (f != g_ptr_f) ptr_frame(f);
++    uint32_t sig = 2166136261u;
++    const tex_t *tt[SD_ATT_MAX]; int why[SD_ATT_MAX];
++    for (int i = 0; i < g_nsd && i < SD_ATT_MAX; i++) {
++        const sd_att *a = &g_sd[i]; g_ptr_sd[i].rec = -1;
++        const tex_t *t = a->depth ? R.rt.depth : a->idx >= 0 && a->idx < 8 ? R.rt.color[a->idx] : NULL;
++        tt[i] = t; g_ptr_atts++; g_ptr_loads += a->load;
++        uint64_t parts[6] = {(uint64_t)(uintptr_t)(t ? t->pool : NULL), t ? (uint64_t)t->off : 0, t ? t->d.format : 0, t ? ((uint64_t)t->d.width << 32 | t->d.height) : 0,
++                             (uint64_t)a->depth << 8 | (uint64_t)(a->idx & 0xff), (uint64_t)a->load << 1 | a->fam_san};
++        const uint8_t *b = (const uint8_t *)parts; for (size_t k = 0; k < sizeof parts; k++) sig = (sig ^ b[k]) * 16777619u;
++        int w = ptr_scope_t(t);
++        if (!w && (a->lv || a->sl)) w = PTR_W_VIEW;
++        if (!w && !(a->depth ? mlz_view_ok(R.rt.has_dview, &R.rt.dview) : mlz_view_ok(R.rt.has_cview[a->idx], &R.rt.cview[a->idx]))) w = PTR_W_VIEW;
++        if (!w && a->fam_san) w = PTR_W_FAMILY;
++        if (!w) w = ptr_scope_m((__bridge id<MTLTexture>)a->fam_tex);
++        if (!w && a->depth == 0 && ps_find(a->ser)) w = PTR_W_PRESENT;
++        why[i] = w;
++    }
++    g_ptr_sig = sig;
++    for (int i = 0; i < g_nsd && i < SD_ATT_MAX; i++) {
++        const sd_att *a = &g_sd[i]; const tex_t *t = tt[i];
++        if (!t || !t->pool) continue;
++        int k = -1;
++        if (!ptr_scope_t(t)) {   // (out of the tex_t scope: never a record of its own)
++            os_unfair_lock_lock(&g_ptr_lk); k = ptr_find_locked(t); os_unfair_lock_unlock(&g_ptr_lk);
++            if (k < 0 && !why[i]) k = ptr_new(t);
++        }
++        os_unfair_lock_lock(&g_ptr_lk);
++        if (a->load && g_ptr_watch)   // another surface over the same bytes loaded: read, as far as the ranges it overlaps know (it could be the same host texture)
++            for (int j = 0; j < PTR_MAX; j++) if (j != k && g_ptr[j].state == PTR_TRACK && ptr_overlap(&g_ptr[j], t)) for (int p = 0; p < 3; p++) ptr_read_locked(&g_ptr[j], p, MLZ_W_PASS);
++        if (k >= 0) {
++            ptr_rec *r = &g_ptr[k]; int plane = a->depth;
++            r->seen = f; r->serial = t->serial;
++            if (why[i]) { ptr_read_locked(r, plane, MLZ_W_PASS); ptr_black_locked(r, why[i]); }   // attached another way: what it held may be needed, and it is stored from now on
++            else if (r->state == PTR_TRACK) {
++                if (a->load) ptr_read_locked(r, plane, a->depth == 2 ? MLZ_W_LOAD_S : MLZ_W_LOAD); else ptr_dead_locked(r, plane);
++                if (r->state == PTR_TRACK) {
++                    if (r->pf[plane] != f) { r->pf[plane] = f; r->pn[plane] = 0; }
++                    uint8_t ord = r->pn[plane]; if (r->pn[plane] < 255) r->pn[plane]++;
++                    g_ptr_sd[i].rec = k; g_ptr_sd[i].ord = ord; r->opread = 0;
++                }
++            }
++        }
++        os_unfair_lock_unlock(&g_ptr_lk);
++    }
++}
++// sd_finish: g_sd[i]'s store as decided (dead: DontCare already). -> 1 when it becomes DontCare here (mode 1 and a promoted ordinal of the same pass signature)
++static int ptr_store(int i, int dead) {
++    if (i < 0 || i >= SD_ATT_MAX || g_ptr_sd[i].rec < 0) return 0;
++    int k = g_ptr_sd[i].rec, trim = 0; g_ptr_sd[i].rec = -1;
++    const sd_att *a = &g_sd[i]; int plane = a->depth; uint8_t ord = g_ptr_sd[i].ord;
++    os_unfair_lock_lock(&g_ptr_lk);
++    ptr_rec *r = &g_ptr[k];
++    if (r->state == PTR_TRACK) {
++        if (r->opread && ord < PTR_ORD) { if (r->o[plane][ord].st != PTR_NEED) { if (r->o[plane][ord].st == PTR_DEAD) g_ptr_promos--; r->o[plane][ord].st = PTR_NEED; g_ptr_needs++; } }   // read before its pass ended
++        else if (ord < PTR_ORD && !dead) {
++            ptr_ord *o = &r->o[plane][ord];
++            if (o->st == PTR_DEAD) { if (o->sig == g_ptr_sig) trim = 1; else { o->st = PTR_LEARN; o->streak = 0; o->sig = g_ptr_sig; g_ptr_promos--; } }   // another pass at that ordinal: learned again
++        }
++        r->pend[plane] = (ptr_pend){.on = 1, .ord = ord, .trimmed = (uint8_t)trim, .sig = g_ptr_sig, .bytes = a->bytes, .frame = atomic_load(&g_cur_frame)};
++        if (trim) { r->trims++; g_ptr_trims++; g_ptr_bytes += a->bytes; g_ptr_fbytes += a->bytes; }
++    }
++    os_unfair_lock_unlock(&g_ptr_lk);
++    return g_ptr_mode == 1 ? trim : 0;
++}
++// An operation outside a render pass over a tracked range's bytes (0543's hooks, any thread): the pending stores are read; a registration, a sampled texture ID, the CPU or DLSS
++// may read it again at any time: stored for the session
++static void ptr_tex_op(const tex_t *t, int why) {
++    if (!t || !t->pool || !g_ptr_watch) return;
++    os_unfair_lock_lock(&g_ptr_lk);
++    for (int i = 0; i < PTR_MAX; i++) { ptr_rec *r = &g_ptr[i];
++        if (r->state != PTR_TRACK || !ptr_overlap(r, t)) continue;
++        r->opread = 1;
++        for (int p = 0; p < 3 && r->state == PTR_TRACK; p++) ptr_read_locked(r, p, why);
++        if (why == MLZ_W_POOL || why == MLZ_W_SAMPLE || why == MLZ_W_CPU || why == MLZ_W_DLSS) ptr_black_locked(r, why); }
++    os_unfair_lock_unlock(&g_ptr_lk);
++}
+ // ---------- 0544, DM_NVN_MEMLESS_AB=<N>: the A/B capture of the memoryless promotion, in one run ----------
+ // Frame N is drawn as the run draws it (B: the promoted targets memoryless, 0543); frames N+1, N+2 and N+3 are drawn private (A1, A2 the stability witness, A3 a spare): each
+ // promoted target gets a private twin again for those three frames (made by the attach path, released at its next memoryless pass), so the four frames differ in nothing else.
+@@ -32399,7 +32660,7 @@ static void copy_d24s8_to_buffer(id<MTLTexture> t, const NVNcopyRegion *r, unsig
+ 
+ static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
+     rp_flush();   // Materialize pending clears before reading, matching copy_t2t.
+-    if (g_mlz_watch) mlz_tex_op(c->tex, MLZ_W_COPY_SRC);   // 0543
++    if (g_mlz_watch | g_ptr_watch) mlz_tex_op(c->tex, MLZ_W_COPY_SRC);   // 0543 (0611)
+     g_wr_epoch++; g_mdx_epoch++;
+     id<MTLTexture> t = tex_mtl_all(c->tex);
+     if (!t) return;
+@@ -32510,7 +32771,7 @@ static void read_texels_storage(const tex_t *t, unsigned level, unsigned layer0,
+ }
+ // CPU texture read (ReadTexels): for packaged textures the pool memory is the ground truth, de-layout and read directly; the rest are read back from the MTLTexture by blit (the caller has already waited for the GPU per NVN rules)
+ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
+-    if (g_mlz_watch) mlz_tex_op(t, MLZ_W_CPU);   // 0543
++    if (g_mlz_watch | g_ptr_watch) mlz_tex_op(t, MLZ_W_CPU);   // 0543 (0611)
+     PD("U cpu_read ser=%llu lv%u sl%u xyz=%d,%d,%d size=%d,%d,%d dst=%p row=%lu img=%lu", t->serial, level, layer0, r->xoffset, r->yoffset, r->zoffset, r->width, r->height, r->depth, dst, (unsigned long)row, (unsigned long)img);
+     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+     size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (r->height + bh - 1) / bh, x0 = (size_t)(r->xoffset / bw) * bpb, y0 = r->yoffset / bh;
+@@ -32620,7 +32881,7 @@ static int b2tq_find_clean(const p_copy_b2t *c, size_t bytes, __strong id<MTLBuf
+ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
+     if (!c->tex) return;
+     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_tex(c->tex)) rt_mirror_drain();
+-    if (g_mlz_watch) mlz_tex_op(c->tex, MLZ_W_COPY_DST);   // 0543
++    if (g_mlz_watch | g_ptr_watch) mlz_tex_op(c->tex, MLZ_W_COPY_DST);   // 0543 (0611)
+     id<MTLTexture> t = tex_mtl_all(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t);
+     if (!t) { PD("C ser=%llu (no host texture)", c->tex->serial); return; }
+     tex_t pair; int paired = bcp_before(c->tex, t, &pair);   // a side of a compressed-alias pair: filled first, the copied region goes into its other side after
+@@ -33800,7 +34061,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
+     if (!c->src || !c->dst) return nil;
+     if (g_msf_n && (c->flags & DM_COPY_RESOLVE)) { id<MTLTexture> fd = msf_take(c); if (fd) return fd; }   // 0542 DM_NVN_MS_FUSE: resolved by the store of the pass that drew it (the run's first op ends it)
+-    if (g_mlz_watch) { mlz_tex_op(c->src, MLZ_W_COPY_SRC); mlz_tex_op(c->dst, MLZ_W_COPY_DST); }   // 0543 DM_NVN_MEMLESS: a copy (a resolve in a pass of its own too) reads or writes a watched range
++    if (g_mlz_watch | g_ptr_watch) { mlz_tex_op(c->src, MLZ_W_COPY_SRC); mlz_tex_op(c->dst, MLZ_W_COPY_DST); }   // 0543 DM_NVN_MEMLESS: a copy (a resolve in a pass of its own too) reads or writes a watched range
+     if (lc_sel_on()) {
+         if (g_enc) rp_end();
+         else {
+@@ -34468,7 +34729,7 @@ static int dlss_motion_to_input(dlss_scaler *e, p_dlss *a, __strong id<MTLTextur
+ }
+ static void dlss_eval(const p_dlss *c) {
+     rp_flush();   // the passes before it land first: they write its inputs
+-    if (g_mlz_watch) for (int k = 0; k < DLSS_TEXTURES; k++) mlz_tex_op(c->tex[k], MLZ_W_DLSS);   // 0543
++    if (g_mlz_watch | g_ptr_watch) for (int k = 0; k < DLSS_TEXTURES; k++) mlz_tex_op(c->tex[k], MLZ_W_DLSS);   // 0543 (0611)
+     id<MTLTexture> col = c->tex[DLSS_COLOR] ? tex_mtl_replay(c->tex[DLSS_COLOR]) : nil, dep = c->tex[DLSS_DEPTH] ? tex_mtl_replay(c->tex[DLSS_DEPTH]) : nil, mot = c->tex[DLSS_MOTION] ? tex_mtl_replay(c->tex[DLSS_MOTION]) : nil,
+                    out = c->tex[DLSS_OUTPUT] ? tex_mtl_replay(c->tex[DLSS_OUTPUT]) : nil, bias = c->tex[DLSS_BIAS] ? tex_mtl_replay(c->tex[DLSS_BIAS]) : nil;
+     if (!col || !out) { static int once; if (!once++) MLOG("[RED] DLSS evaluated without %s", col ? "an output" : "an input colour"); return; }
+@@ -34692,7 +34953,7 @@ static int clear_tex_rect_zero(id<MTLTexture> t, id<MTLTexture> whole, unsigned
+ }
+ static void clear_tex(const p_clear_tex *c) {
+     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_tex(c->tex)) rt_mirror_drain();
+-    if (g_mlz_watch) mlz_tex_op(c->tex, MLZ_W_CLEAR_TEX);   // 0543
++    if (g_mlz_watch | g_ptr_watch) mlz_tex_op(c->tex, MLZ_W_CLEAR_TEX);   // 0543 (0611)
+     id<MTLTexture> t = tex_mtl_all(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t);
+     tex_t pair; int paired = t && bcp_before(c->tex, t, &pair);   // a side of a compressed-alias pair: filled first, the cleared region goes into its other side after
+     PD("X ser=%llu view format %#x region %d,%d,%d %dx%dx%d mask %#x %s %g,%g,%g,%g", c->tex ? c->tex->serial : 0ull, c->has_view && c->view.set_format ? c->view.format : -1, c->r.xoffset, c->r.yoffset, c->r.zoffset, c->r.width, c->r.height, c->r.depth, c->mask,
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 2eedda3..443247f 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1011,6 +1011,13 @@ t_memless: t_memless.m $(MTL_T_DEP)
+ check_t_memless: t_memless
+ 	    DM_PSO_MTL4=$$compiler DM_NVN_ENC_THREAD=$$enc MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1 ./t_memless || exit $$?; \
+ 	DM_PSO_MTL4=1 DM_NVN_ENC_THREAD=0 ./t_memless   # and once without the validation layer, which keeps what it tracked: case 1b's allocated size
++# engine-patches-next/0611: DM_NVN_PASS_TRIM, stores nothing reads become DontCare (learned per range, plane and ordinal); both encoder threadings, under the validation layer
++t_pass_trim: t_pass_trim.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_pass_trim.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_pass_trim
++check_t_pass_trim: t_pass_trim
++	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert ./t_pass_trim
++	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert ./t_pass_trim
+ # engine-patches/0544: DM_NVN_MEMLESS_AB, the A/B capture (shots + log.txt in /tmp/t_memless_ab-pso<c>-enc<e>, the input of hc-validate's ab-check --memless-ab)
+ t_memless_ab: t_memless_ab.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_memless_ab.m $(MTL_T_SRC) $(FW)
+diff --git a/dm/gfx/tests/t_pass_trim.m b/dm/gfx/tests/t_pass_trim.m
+new file mode 100644
+index 0000000..b26e3b0
+--- /dev/null
++++ b/dm/gfx/tests/t_pass_trim.m
+@@ -0,0 +1,204 @@
++// DM_NVN_PASS_TRIM (engine-patches-next/0611): stores nothing reads before the next clear become DontCare, learned per range, plane and ordinal, through the replay (mtl_exec) of
++// hand-made records, frame by frame (mtl_set_frame), against the same records with the switch off. make GAME=<id> check_t_pass_trim (under MTL_DEBUG_LAYER=1 with assert mode)
++//   0  the switch's values (unset / 0 / 1 / audit / other)
++//   1  a colour + depth pass cleared every frame and never read: both stores promoted after DM_NVN_PASS_TRIM_FRAMES (3 here) dead frames, DontCare from then on (sd_finish's dead count)
++//   2  read later, never trimmed: the colour copied after the pass every frame (a copy op), the depth loaded by a second pass (its first store kept, its second one trimmed); the
++//      copy's bytes and the second pass's picture == off (memcmp)
++//   3  audit: the same learning as 1, no store action changes (the dead count == off), the would-trim count = 1's trim count
++//   4  a fault: promoted, then copied in a later submission: counted, [RED] line, stored for the rest of the session
++//   5  out of scope: registered in a texture pool (a shader may sample it), a 3-level texture: never tracked / trimmed
++//   6  another pass at a promoted ordinal (the pass signature changes): learned again before it is trimmed
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
++enum { TW = 64, TH = 64, NF = 8, LEARN = 3 };
++static uint8_t *commands; static size_t used;
++static void emit(unsigned op, const void *p, size_t n) {
++    size_t size = (8 + n + 7) & ~7ull; op_hdr h = {op, (uint32_t)size};
++    memcpy(commands + used, &h, 8); if (n) memcpy(commands + used + 8, p, n); used += size;
++}
++static pool_t g_pool; static int64_t g_next_off = 0;
++static prog_t program = {.serial = 987001};
++static tex_t target(uint64_t serial, NVNformat format, int levels) {   // a render target in a GPU-only pool
++    tex_t t = {.magic = MAGIC('T','E','X',0), .serial = serial, .pool = &g_pool, .off = g_next_off};
++    t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = format, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE, .width = TW, .height = TH, .depth = 1, .levels = levels, .samples = 1};
++    nvn_tex_layout(&t.d, &t.L); t.mem = g_pool.mem + t.off; g_next_off += (int64_t)((t.L.size + 0xffff) & ~0xffffull);
++    mtl_tex_init(&t); return t;
++}
++static void ds_state(int dt, int dw, int df) {
++    ds_st s; memset(&s, 0, sizeof s); s.dt = dt; s.dw = dw; s.df = df; s.st = 0; s.sf_f = s.sf_b = NVN_STENCIL_FUNC_ALWAYS;
++    s.fail_f = s.fail_b = s.zfail_f = s.zfail_b = s.zpass_f = s.zpass_b = NVN_STENCIL_OP_KEEP;
++    p_bind_state b = {.kind = 5}; memcpy(b.bytes, &s, sizeof s); emit(OP_BIND_STATE, &b, 8 + sizeof s);
++}
++static void set_rt(tex_t *c, tex_t *c1, tex_t *d) { p_set_rt rt = {.n = c1 ? 2 : 1}; rt.color[0] = c; rt.color[1] = c1; rt.depth = d; emit(OP_SET_RT, &rt, sizeof rt); }
++static void clear_c(int idx) { p_clear_color cl = {.index = idx, .mask = 15, .rgba = {0.05f, 0.05f, 0.1f, 1}}; emit(OP_CLEAR_COLOR, &cl, sizeof cl); }
++static void clear_d(void) { p_clear_ds c = {.depth = 1.0f, .depth_mask = 1, .stencil = 0, .stencil_mask = 0}; emit(OP_CLEAR_DS, &c, sizeof c); }
++static void vp(void) { p_viewports v = {.n = 1}; v.v[0][2] = TW; v.v[0][3] = TH; emit(OP_VIEWPORTS, &v, sizeof v); }
++static void prog(void) { p_bind_program bp = {&program, 3}; emit(OP_BIND_PROGRAM, &bp, sizeof bp); }
++static void tdraw(int first, int count) { p_draw dr = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .first = first, .count = count, .instances = 1}; emit(OP_DRAW, &dr, sizeof dr); }
++static void copy(tex_t *s, tex_t *d) { p_copy_t2t c = {.src = s, .dst = d}; c.sr = (NVNcopyRegion){0, 0, 0, TW, TH, 1}; c.dr = c.sr; emit(OP_COPY_T2T, &c, sizeof c); }
++// One submission of the records built since the last one; read: a texture read back after it (a blit of the test's own, outside the engine's ops: only for textures a copy op made)
++static NSData *submit(tex_t *read) {
++    emit(OP_END, NULL, 0);
++    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(commands); rp_end();
++    id<MTLBuffer> out = [g_dev newBufferWithLength:TW * TH * 4 options:MTLResourceStorageModeShared]; res_add(out);
++    if (read) enc_b_copy_texture_buffer(blit(), tex_mtl(read), 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(TW, TH, 1), out, 0, TW * 4, TW * TH * 4);
++    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completes");
++    CHECK(!mtl_last_commit_error(), "submission has no Metal error (commit feedback)");
++    NSData *px = read ? [NSData dataWithBytes:out.contents length:TW * TH * 4] : nil;
++    mtl_drain(); res_remove(out); used = 0;
++    return px;
++}
++static uint64_t g_frame = 10;
++static void frame(void) { mtl_set_frame(g_frame++); }
++static void reset_mode(int m) {   // a fresh table in mode m (the test runs every mode in one process)
++    os_unfair_lock_lock(&g_ptr_lk); memset(g_ptr, 0, sizeof g_ptr); g_ptr_watch = 0; os_unfair_lock_unlock(&g_ptr_lk);
++    g_ptr_mode = m; g_ptr_learn = LEARN; g_ptr_f = UINT64_MAX;
++}
++static ptr_rec *rec_of(const tex_t *t) { os_unfair_lock_lock(&g_ptr_lk); int k = ptr_find_locked(t); os_unfair_lock_unlock(&g_ptr_lk); return k >= 0 ? &g_ptr[k] : NULL; }
++// Scene A: one pass (clear colour + depth, depth-tested triangles) into c / d, nothing read. copy_at: a frame whose later submission copies c into e (-1 none)
++static void scene_a(tex_t *c, tex_t *d, tex_t *e, int copy_at, int extra_from, tex_t *c1) {
++    for (int f = 0; f < NF; f++) {
++        frame();
++        int two = extra_from >= 0 && f >= extra_from;
++        set_rt(c, two ? c1 : NULL, d); clear_c(0); if (two) clear_c(1); clear_d(); vp(); prog(); ds_state(1, 1, NVN_DEPTH_FUNC_LESS); tdraw(0, 12);
++        submit(NULL);
++        if (f == copy_at) { copy(c, e); submit(e); }
++    }
++}
++// Scene B: pass 1 (c, d: both cleared), its colour copied into e; pass 2 (c2 cleared, d loaded: the depth test against pass 1's depth), its colour copied into e2
++static NSData *g_b1[NF], *g_b2[NF];
++static void scene_b(tex_t *c, tex_t *c2, tex_t *d, tex_t *e, tex_t *e2) {
++    for (int f = 0; f < NF; f++) {
++        frame();
++        set_rt(c, NULL, d); clear_c(0); clear_d(); vp(); prog(); ds_state(1, 1, NVN_DEPTH_FUNC_LESS); tdraw(0, 12);
++        copy(c, e);
++        set_rt(c2, NULL, d); clear_c(0); vp(); prog(); ds_state(1, 1, NVN_DEPTH_FUNC_LESS); tdraw(12, 3);   // (depth written: a real store, not udc's)
++        copy(c2, e2);
++        g_b1[f] = submit(e);
++        g_b2[f] = submit(e2);
++    }
++}
++static int colours(NSData *px) {
++    const uint32_t *p = px.bytes; uint32_t c[4] = {p[0]}; int n = 1;
++    for (int i = 1; i < TW * TH && n < 4; i++) { int seen = 0; for (int k = 0; k < n; k++) seen |= c[k] == p[i]; if (!seen) c[n++] = p[i]; }
++    return n;
++}
++int main(void) { @autoreleasepool {
++    setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1);
++    setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_PSO_HYBRID", "0", 1); setenv("DM_NVN_PREDICT", "0", 1);
++    unsetenv("DM_NVN_MEMLESS"); unsetenv("DM_NVN_MAGSCAN"); unsetenv("DM_NVN_TEXDUMP"); unsetenv("DM_NVN_TEXSNAP");
++    // ---- 0. the switch
++    CHECK(ptr_parse(NULL) == 0 && ptr_parse("") == 0 && ptr_parse("0") == 0, "0. unset / empty / 0: off");
++    CHECK(ptr_parse("1") == 1 && ptr_parse("audit") == 2, "0. 1: on, audit: audit");
++    CHECK(ptr_parse("no") == 0 && ptr_parse("auditx") == 0, "0. anything else: off");
++    setenv("DM_NVN_PASS_TRIM", "audit", 1); setenv("DM_NVN_PASS_TRIM_FRAMES", "7", 1); g_ptr_mode = -1;
++    CHECK(ptr_on() == 2 && g_ptr_learn == 7, "0. DM_NVN_PASS_TRIM=audit, DM_NVN_PASS_TRIM_FRAMES=7 read once");
++    setenv("DM_NVN_PASS_TRIM", "1", 1); setenv("DM_NVN_TEXDUMP", "1", 1); g_ptr_mode = -1;
++    CHECK(ptr_on() == 0, "0. a diagnostic that reads attachments turns it off");
++    unsetenv("DM_NVN_TEXDUMP"); unsetenv("DM_NVN_PASS_TRIM"); unsetenv("DM_NVN_PASS_TRIM_FRAMES"); g_ptr_mode = -1; g_ptr_learn = PTR_LEARN_DFLT;
++    CHECK(ptr_on() == 0 && g_ptr_learn == PTR_LEARN_DFLT, "0. unset: off, the default 60 frames");
++
++    mtl_init();
++    void *memory = NULL; if (posix_memalign(&memory, getpagesize(), 1 << 20)) abort(); memset(memory, 0, 1 << 20); mtl_pool_add(memory, 1 << 20); commands = memory;
++    void *pm = NULL; if (posix_memalign(&pm, 16384, 32 << 20)) abort(); memset(pm, 0, 32 << 20);
++    g_pool = (pool_t){.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem = pm, .size = 32 << 20};
++    NSError *error = nil;
++    id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
++        "struct V { float4 p [[position]]; float4 c [[flat]]; };\n"
++        "vertex V v(uint n [[vertex_id]]) {\n"
++        "  const float2 p[15] = {float2(-0.9,-0.8), float2(0.7,-0.95), float2(-0.2,0.85),  float2(-0.6,0.9), float2(0.95,0.1), float2(-0.1,-0.97),\n"
++        "                        float2(0.1,0.95), float2(-0.95,-0.3), float2(0.8,-0.6),   float2(-0.3,-0.5), float2(0.9,0.9), float2(-0.85,0.6),\n"
++        "                        float2(-1,-1), float2(3,-1), float2(-1,3)};\n"
++        "  const float z[5] = {0.6, 0.3, 0.45, 0.15, 0.5};\n"
++        "  const float4 c[5] = {float4(1,0.2,0.2,1), float4(0.2,1,0.2,1), float4(0.2,0.2,1,1), float4(1,1,0.2,1), float4(0.9,0.5,1,1)};\n"
++        "  V o; uint t = n / 3; o.p = float4(p[n], z[t], 1); o.c = c[t]; return o; }\n"
++        "fragment float4 f(V in [[stage_in]]) { return in.c; }\n" options:nil error:&error];
++    CHECK(lib != nil, "fixture shaders compile"); if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 1; }
++    NvProg *pr = [NvProg new];
++    pr->sh[0] = [NvShader new]; pr->sh[0]->stage = 0; pr->sh[0]->fn = fn4_note([lib newFunctionWithName:@"v"], lib, @"v", nil);
++    NvShader *fs = [NvShader new]; pr->sh[1] = fs; fs->stage = 1; fs->fn = fn4_note([lib newFunctionWithName:@"f"], lib, @"f", nil);
++    fs->rf.color_known = 1; fs->rf.color_mask = 3;
++    serial_put(program.serial, pr);   // NOLINT(clang-analyzer-osx.cocoa.RetainCount): serial_put retains it
++
++    // ---- 1. never read: both stores promoted after LEARN dead frames
++    uint64_t dead_off, dead_on, trims_on;
++    { reset_mode(0); tex_t c = target(987010, NVN_FORMAT_RGBA8, 1), d = target(987011, NVN_FORMAT_DEPTH32F, 1);
++      uint64_t d0 = g_sd_n_dead; scene_a(&c, &d, NULL, -1, -1, NULL); dead_off = g_sd_n_dead - d0;
++      CHECK(rec_of(&c) == NULL && g_ptr_watch == 0, "1. off: nothing tracked"); }
++    { reset_mode(1); tex_t c = target(987020, NVN_FORMAT_RGBA8, 1), d = target(987021, NVN_FORMAT_DEPTH32F, 1);
++      uint64_t d0 = g_sd_n_dead, t0 = g_ptr_trims, b0 = g_ptr_bytes; scene_a(&c, &d, NULL, -1, -1, NULL); dead_on = g_sd_n_dead - d0; trims_on = g_ptr_trims - t0;
++      ptr_rec *rc = rec_of(&c), *rd = rec_of(&d);
++      CHECK(rc && rd && rc->state == PTR_TRACK && rd->state == PTR_TRACK, "1. both ranges tracked");
++      CHECK(rc && rc->o[0][0].st == PTR_DEAD && rd && rd->o[1][0].st == PTR_DEAD, "1. the colour and the depth store #0 promoted");
++      // the store of frame f is decided at frame f + 1's pass: frames 0..LEARN-1 prove it, frames LEARN..NF-1 are trimmed
++      CHECK(rc && rc->trims == NF - LEARN && rd && rd->trims == NF - LEARN, "1. trimmed from frame LEARN on, one colour and one depth store a frame");
++      CHECK(dead_on == dead_off + 2 * (NF - LEARN), "1. sd_finish's DontCare count grows by exactly those stores");
++      CHECK(g_ptr_bytes - b0 == (uint64_t)(NF - LEARN) * (TW * TH * 4 + TW * TH * 4), "1. the bytes trimmed (RGBA8 + Depth32Float, 64x64)");
++      printf("1. never read: %llu stores trimmed (%llu bytes), DontCare stores %llu off -> %llu on\n", (unsigned long long)trims_on, (unsigned long long)(g_ptr_bytes - b0),
++             (unsigned long long)dead_off, (unsigned long long)dead_on); }
++    // ---- 2. read later: never trimmed; what the reads see == off
++    {   NSData *r1[NF], *r2[NF];
++        reset_mode(0); { tex_t c = target(987030, NVN_FORMAT_RGBA8, 1), c2 = target(987031, NVN_FORMAT_RGBA8, 1), d = target(987032, NVN_FORMAT_DEPTH32F, 1),
++                         e = target(987033, NVN_FORMAT_RGBA8, 1), e2 = target(987034, NVN_FORMAT_RGBA8, 1);
++                         scene_b(&c, &c2, &d, &e, &e2); for (int f = 0; f < NF; f++) { r1[f] = g_b1[f]; r2[f] = g_b2[f]; } }
++        CHECK(colours(r2[0]) >= 2, "2. the second pass's picture depends on the loaded depth");
++        reset_mode(1);
++        tex_t c = target(987040, NVN_FORMAT_RGBA8, 1), c2 = target(987041, NVN_FORMAT_RGBA8, 1), d = target(987042, NVN_FORMAT_DEPTH32F, 1),
++              e = target(987043, NVN_FORMAT_RGBA8, 1), e2 = target(987044, NVN_FORMAT_RGBA8, 1);
++        scene_b(&c, &c2, &d, &e, &e2);
++        int same1 = 1, same2 = 1; for (int f = 0; f < NF; f++) { same1 &= [g_b1[f] isEqualToData:r1[f]]; same2 &= [g_b2[f] isEqualToData:r2[f]]; }
++        CHECK(same1 && same2, "2. the copies of both passes' colour == off, every frame (memcmp)");
++        ptr_rec *rc = rec_of(&c), *rc2 = rec_of(&c2), *rd = rec_of(&d);
++        CHECK(rc && rc->trims == 0 && rc->o[0][0].st == PTR_NEED, "2. the colour copied after its pass: never trimmed (read)");
++        CHECK(rc2 && rc2->trims == 0 && rc2->o[0][0].st == PTR_NEED, "2. the second colour copied too: never trimmed");
++        CHECK(rd && rd->o[1][0].st == PTR_NEED, "2. the depth's first store (loaded by the second pass): never promoted");
++        CHECK(rd && rd->o[1][1].st == PTR_DEAD && rd->trims == NF - LEARN, "2. its second store (cleared at the next frame before any read): trimmed");
++        CHECK(g_ptr_faults == 0, "2. no fault");
++        printf("2. read later: colour stores kept, depth store #0 kept, depth store #1 trimmed %llu times, copies == off\n", rd ? (unsigned long long)rd->trims : 0ull);
++    }
++    // ---- 3. audit: the same learning, no store action changes
++    {   reset_mode(2); tex_t c = target(987050, NVN_FORMAT_RGBA8, 1), d = target(987051, NVN_FORMAT_DEPTH32F, 1);
++        uint64_t d0 = g_sd_n_dead, t0 = g_ptr_trims; scene_a(&c, &d, NULL, -1, -1, NULL);
++        CHECK(g_sd_n_dead - d0 == dead_off, "3. audit: sd_finish's DontCare count == off (nothing changed)");
++        CHECK(g_ptr_trims - t0 == trims_on, "3. audit: the would-trim count == 1's trim count");
++        ptr_rec *rc = rec_of(&c); CHECK(rc && rc->o[0][0].st == PTR_DEAD, "3. audit: promoted (logged) all the same");
++        printf("3. audit: %llu stores would be trimmed, DontCare stores %llu == off %llu\n", (unsigned long long)(g_ptr_trims - t0), (unsigned long long)(g_sd_n_dead - d0), (unsigned long long)dead_off);
++    }
++    // ---- 4. a fault: a read after a trimmed store; stored from then on
++    {   reset_mode(1); tex_t c = target(987060, NVN_FORMAT_RGBA8, 1), d = target(987061, NVN_FORMAT_DEPTH32F, 1), e = target(987062, NVN_FORMAT_RGBA8, 1);
++        uint64_t fa0 = g_ptr_faults; scene_a(&c, &d, &e, 5, -1, NULL);
++        ptr_rec *rc = rec_of(&c), *rd = rec_of(&d);
++        CHECK(g_ptr_faults == fa0 + 1 && rc && rc->state == PTR_BLACK && rc->why == MLZ_W_COPY_SRC, "4. the copy after a trimmed store: one fault, stored for the session");
++        CHECK(rc && rc->trims == 5 - LEARN + 1, "4. the colour trimmed at frames LEARN..5 only (frames 6, 7 stored)");
++        CHECK(rd && rd->state == PTR_TRACK && rd->trims == NF - LEARN, "4. the depth, which nothing read, still trimmed");
++        uint64_t d0 = g_sd_n_dead; frame(); set_rt(&c, NULL, &d); clear_c(0); clear_d(); vp(); prog(); ds_state(1, 1, NVN_DEPTH_FUNC_LESS); tdraw(0, 12); submit(NULL);
++        CHECK(g_sd_n_dead - d0 == 1, "4. the next frame: only the depth store is DontCare");
++    }
++    // ---- 5. out of scope
++    {   reset_mode(1); tex_t c = target(987070, NVN_FORMAT_RGBA8, 1), d = target(987071, NVN_FORMAT_DEPTH32F, 1); mtl_reg_tex(970, &c, NULL);
++        scene_a(&c, &d, NULL, -1, -1, NULL);
++        ptr_rec *rc = rec_of(&c); CHECK(rc && rc->state == PTR_BLACK && rc->why == MLZ_W_POOL && rc->trims == 0, "5. registered in a texture pool: never trimmed (a shader may sample it)");
++        mtl_reg_tex_gone(970);
++        reset_mode(1); tex_t m = target(987073, NVN_FORMAT_RGBA8, 3), d3 = target(987074, NVN_FORMAT_DEPTH32F, 1); scene_a(&m, &d3, NULL, -1, -1, NULL);
++        CHECK(rec_of(&m) == NULL, "5. a texture with levels: never tracked");
++        uint64_t t0 = g_ptr_trims; reset_mode(1); tex_t c4 = target(987075, NVN_FORMAT_RGBA8, 1), d4 = target(987076, NVN_FORMAT_DEPTH32F, 1);
++        mtl_reg_tex(971, &c4, NULL); scene_a(&c4, &d4, NULL, -1, -1, NULL); mtl_reg_tex_gone(971);
++        CHECK(g_ptr_trims - t0 == NF - LEARN, "5. its depth (not registered) is still trimmed");
++    }
++    // ---- 6. another pass at a promoted ordinal: learned again
++    {   reset_mode(1); tex_t c = target(987080, NVN_FORMAT_RGBA8, 1), c1 = target(987081, NVN_FORMAT_RGBA8, 1), d = target(987082, NVN_FORMAT_DEPTH32F, 1);
++        scene_a(&c, &d, NULL, -1, 4, &c1);   // frames 0-3 one colour, 4-7 two: the signature changes at frame 4
++        ptr_rec *rc = rec_of(&c);
++        // frames 3 (trimmed: promoted after 0..2), 4 (signature differs: stored, learning again from 4's proof), 7 (promoted again after 4, 5, 6)
++        CHECK(rc && rc->trims == 2 && rc->o[0][0].st == PTR_DEAD, "6. trimmed at frame 3, stored while the new signature is learned, trimmed again at frame 7");
++        printf("6. signature change: colour trimmed %llu times over %d frames\n", rc ? (unsigned long long)rc->trims : 0ull, NF);
++    }
++    printf("t_pass_trim: %d checks, %d failed\n", checks, failed);
++    return failed != 0;
++} }

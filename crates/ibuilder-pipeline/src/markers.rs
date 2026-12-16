@@ -7,7 +7,7 @@
 //! (`attempted ...`: a boot began from it and never came back; a launch does NOT start it again -- that would be a retry loop -- but the file stays, so a tap
 //! boots once more for the price of a dlopen instead of a rebuild).
 
-use crate::assemble::EXPORT_ONLY_SIGNATURE;
+use crate::assemble::{EXPORT_ONLY_SIGNATURE, RELAXED_JIT_SIGNATURE};
 use crate::ctx::Ctx;
 use crate::state::BOOT_ONLY_ATTEMPTED;
 use crate::timings::read_kv;
@@ -51,6 +51,8 @@ pub fn write_framework_stamp(ctx: &Ctx) {
     );
     if ctx.export_only {
         text.push_str(&format!("signature={EXPORT_ONLY_SIGNATURE}\n"));
+    } else if ctx.relaxed_jit {
+        text.push_str(&format!("signature={RELAXED_JIT_SIGNATURE}\n"));
     }
     let path = ctx.docs.framework_stamp();
     match crate::util::write_atomic(&path, text.as_bytes()) {
@@ -65,6 +67,8 @@ pub fn write_framework_stamp(ctx: &Ctx) {
             if game.is_empty() { "-" } else { &game },
             if ctx.export_only {
                 format!(", signature={EXPORT_ONLY_SIGNATURE}: signed ad hoc, for export only")
+            } else if ctx.relaxed_jit {
+                format!(", signature={RELAXED_JIT_SIGNATURE}: signed ad hoc under JIT")
             } else {
                 String::new()
             }
@@ -109,8 +113,23 @@ pub fn engine_stamp_lines(shader_chain: &str, hyper_abi: u32) -> String {
 }
 
 /// The stamp of the framework on disk says it was signed ad hoc for export only (`signature=adhoc-export`).
+pub fn stamp_is_export_only(stamp_path: &std::path::Path) -> bool {
+    crate::config::Config::read(stamp_path).get_or("signature", "") == EXPORT_ONLY_SIGNATURE
+}
+
+/// The stamp of the framework on disk says it was signed ad hoc for export only (`signature=adhoc-export`).
 pub fn framework_is_export_only(ctx: &Ctx) -> bool {
-    read_framework_stamp(ctx).get_or("signature", "") == EXPORT_ONLY_SIGNATURE
+    stamp_is_export_only(&ctx.docs.framework_stamp())
+}
+
+/// The stamp of the framework on disk says it was signed ad hoc under JIT (`signature=adhoc-relaxed:jit`).
+pub fn stamp_requires_jit(stamp_path: &std::path::Path) -> bool {
+    crate::config::Config::read(stamp_path).get_or("signature", "") == RELAXED_JIT_SIGNATURE
+}
+
+/// The stamp of the framework on disk says it was signed ad hoc under JIT (`signature=adhoc-relaxed:jit`).
+pub fn framework_requires_jit(ctx: &Ctx) -> bool {
+    stamp_requires_jit(&ctx.docs.framework_stamp())
 }
 
 /// `boot_only_mark_attempted`: the boot is about to start: rewrite the request, in place, as `attempted`. It is not removed.

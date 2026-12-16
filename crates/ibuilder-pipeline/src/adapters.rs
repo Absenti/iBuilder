@@ -44,13 +44,15 @@ pub trait ProfileDeriver: Send + Sync {
 pub struct RewriteRequest<'a> {
     /// the NSO (`ExeFS/<module>`)
     pub src: &'a Path,
-    /// where the rewrite writes `<module>.patched.bin`, `.fixups.tsv`, `.gates.tsv`, `.sites.tsv`, ... (`rewrite/<module>`)
+    /// where the rewrite writes `<module>.patched.bin` (AArch64) or `<module>.{bin,tr.bin,tr.idx,fixups.tsv}` (ARM32) (`rewrite/<module>`)
     pub out_dir: &'a Path,
     pub module: &'a str,
     /// DM_REWRITE_JOBS: threads for the big module's scans; the output is identical for any count
     pub jobs: usize,
     /// Optional widescreen aspect ratio target (e.g. `"16:10"`, `"19.5:9"`, `"21:9"`).
     pub target_aspect: Option<&'a str>,
+    /// True when `main.npdm` has `Is64BitInstruction == 0` (32-bit ARM module translated via `arm32_xlate`).
+    pub arm32: bool,
 }
 
 pub trait Rewriter: Send + Sync {
@@ -390,6 +392,9 @@ pub struct LayerRequest<'a> {
     pub jobs: usize,
     /// SPIRV-Cross (gated); the GL layer's glslang is the backend's own
     pub tools: &'a ShaderTools,
+    /// `shader_air_emit` ([`crate::shaderpack::air_emit_wanted`]): the Vulkan functions whose MSL interface the AIR compiler provably matches also go to
+    /// `<out_dir>/vk/air/<key>.metallib` (`ibuilder_glvk::air`); the host's loader prefers them and keeps the `.metal` source for the rest
+    pub air: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -399,6 +404,8 @@ pub struct LayerResult {
     pub shaders: usize,
     /// what the tools printed (failed shaders, skipped stages)
     pub lines: Vec<String>,
+    /// AIR libraries written (`vk/air/`): 0 unless [`LayerRequest::air`]
+    pub air: usize,
 }
 
 // ---- stage 4: assemble and sign ----------------------------------------------------------------------------------------------

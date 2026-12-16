@@ -4,8 +4,7 @@
 //! 0x12345678, u32 stored length, u32 decoded length, u32 flags}, then a u32 hash per resource. Flags 0 = raw (stored length = decoded length), 0x04040404 = a zlib-wrapped LZHAM stream
 //! (dictionary 2^15). The index holds hashes, not names, so every member is decoded and probed with `ttdat_programs(data, label, strict=False)` ([`crate::ttdat::programs_strict`]).
 //!
-//! LZHAM: the Python builds the bundled LZHAM decoder (`lzham.load()`) as soon as one archive has an LZHAM member. There is no pure-Rust LZHAM: the archives are planned as the Python plans
-//! them, and the first LZHAM member a job reads ends the split ([`Failure::Unsupported`]), as an Oodle member does, instead of giving the game fewer shaders than it has.
+//! LZHAM: members flagged `FLAG_LZHAM` (0x04040404) are decoded in-process via [`ibuilder_lzham::decompress`] (dictionary 2^15, zlib-wrapped + Adler-32, matching `dm/gfx/tools/lzham.py`).
 
 use crate::error::{Failure, Res, SplitError};
 use crate::red;
@@ -148,7 +147,7 @@ pub fn entries(path: &str, src: &dyn Source) -> Result<Option<Vec<Entry>>, Strin
     Ok(Some(out))
 }
 
-/// `datnx.read(f, entry)`: a member's bytes; `Err(Red)` carries `str(e)` of the `ValueError` / `OSError` (the caller names the member). An LZHAM member is unsupported here
+/// `datnx.read(f, entry)`: a member's bytes (raw, or LZHAM via `ibuilder-lzham`); `Err(Red)` carries `str(e)` of the `ValueError` / `OSError` (the caller names the member).
 pub fn read(src: &dyn Source, e: &Entry, label: &str) -> Res<Vec<u8>> {
     let (idx, off, stored, decoded, flags) = *e;
     let raw = if stored != 0 {
@@ -364,5 +363,82 @@ mod tests {
             "p: DATNX entry 0 (0x10+0x8) overlaps DATNX index"
         );
         assert_eq!(entries("p", &MemSource(&[0; 23])).unwrap(), None);
+    }
+
+    /// Build a minimal valid zlib-wrapped LZHAM stream holding one raw block (`cRawBlock`) + `cEOFBlock` + Adler-32.
+    fn lzham_raw_stream(payload: &[u8]) -> Vec<u8> {
+        struct Bits {
+            out: Vec<u8>,
+            cur: u8,
+            used: u8,
+        }
+        impl Bits {
+            fn push(&mut self, val: u32, n: u8) {
+                for i in (0..n).rev() {
+                    self.cur = (self.cur << 1) | (((val >> i) & 1) as u8);
+                    self.used += 1;
+                    if self.used == 8 {
+                        self.out.push(self.cur);
+                        self.cur = 0;
+                        self.used = 0;
+                    }
+                }
+            }
+            fn align(&mut self) {
+                if self.used != 0 {
+                    self.push(0, 8 - self.used);
+                }
+            }
+        }
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for &b in payload {
+            s1 = (s1 + b as u32) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        let adler = (s2 << 16) | s1;
+        let n = (payload.len() - 1) as u32;
+        let check = ((n & 0xff) ^ ((n >> 8) & 0xff) ^ ((n >> 16) & 0xff)) & 0xff;
+        let mut b = Bits {
+            out: Vec::new(),
+            cur: 0,
+            used: 0,
+        };
+        // Zlib header for LZHAM (method 14 = 0x0e, dict 15 -> 0x7e0f % 31 == 0)
+        b.push(0x7e, 8);
+        b.push(0x0f, 8);
+        // cRawBlock = 2 (2 bits), 24-bit length-1, 8-bit XOR check, byte-aligned payload
+        b.push(2, 2);
+        b.push(n, 24);
+        b.push(check, 8);
+        b.align();
+        b.out.extend_from_slice(payload);
+        // cEOFBlock = 3 (2 bits), byte-aligned 32-bit Adler-32
+        b.push(3, 2);
+        b.align();
+        b.push(adler >> 16, 16);
+        b.push(adler & 0xffff, 16);
+        b.out
+    }
+
+    #[test]
+    fn lzham_member_is_decoded_and_bad_stream_rejected() {
+        let want = b"DATNX_LZHAM_OK_1234";
+        let z = lzham_raw_stream(want);
+        let ok = archive(
+            &[(16, MARKER, z.len() as u32, want.len() as u32, FLAG_LZHAM)],
+            &z,
+        );
+        let src = MemSource(&ok);
+        let es = entries("p", &src).unwrap().unwrap();
+        assert_eq!(read(&src, &es[0], "/p#0").unwrap(), want);
+
+        let bad_z = [0x7e, 0x0f, 0xff, 0xff];
+        let bad = archive(&[(16, MARKER, bad_z.len() as u32, 16, FLAG_LZHAM)], &bad_z);
+        let err = read(&MemSource(&bad), &(0, 16, 4, 16, FLAG_LZHAM), "/p#0").unwrap_err();
+        assert!(
+            matches!(err, Failure::Red(ref m) if m.contains("LZHAM")),
+            "{err:?}"
+        );
     }
 }

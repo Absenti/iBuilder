@@ -92,8 +92,7 @@ struct EngineHostCard: View {
                 remoteListTask = nil
                 if let url = pendingDownloadedPack {
                     pendingDownloadedPack = nil
-                    install(url)
-                    try? FileManager.default.removeItem(at: url)
+                    install(url, deleteSource: true)
                 }
             }) {
                 RemoteHostPacksSheet(
@@ -416,9 +415,10 @@ struct EngineHostCard: View {
         refresh()
     }
 
-    private func install(_ url: URL) {
+    private func install(_ url: URL, deleteSource: Bool = false) {
         // re-checked here: a build or a batch may have started while a picker or the NAS list was open (`HostStore.install` does not check)
         guard !busy, !batch.running else {
+            if deleteSource { try? FileManager.default.removeItem(at: url) }
             say(String(localized: "Un build ou un réassemblage est en cours : réessaie quand il sera fini."), error: true)
             return
         }
@@ -428,13 +428,16 @@ struct EngineHostCard: View {
         working = true
         Task.detached(priority: .userInitiated) {
             let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+                if deleteSource { try? FileManager.default.removeItem(at: url) }
+            }
             var err: NSError?
             var copied = false
             var copyError: Error?
             NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &err) { u in
                 do { try FileManager.default.copyItem(at: u, to: tmp); copied = true } catch { copyError = error }
             }
-            if scoped { url.stopAccessingSecurityScopedResource() }
             guard copied else {
                 // the real reason: the coordinator's (file not downloaded, no access) or the copy's (no space left)
                 let reason = copyError?.localizedDescription ?? err?.localizedDescription
@@ -533,7 +536,7 @@ struct EngineHostCard: View {
 
     // MARK: - Text
 
-    private func byteText(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
+    private func byteText(_ n: Int64) -> String { fileByteText(n) }
 
     private func dateText(_ epoch: UInt64) -> String {
         guard epoch > 0 else { return "—" }
@@ -718,7 +721,7 @@ private struct RemoteHostPacksSheet: View {
                                 HStack(spacing: 12) {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(pack.name).font(Theme.body(14, .semibold)).foregroundStyle(Theme.text)
-                                        Text(verbatim: "\(pack.sourceName) · \(ByteCountFormatter.string(fromByteCount: pack.size, countStyle: .file))")
+                                        Text(verbatim: "\(pack.sourceName) · \(fileByteText(pack.size))")
                                             .font(Theme.body(12)).foregroundStyle(Theme.muted)
                                     }
                                     Spacer()

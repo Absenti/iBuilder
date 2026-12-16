@@ -30,8 +30,9 @@ enum QualityAdvisor {
                 title: String(localized: "Le GPU peine"), logTitle: "Le GPU peine",
                 detail: String(localized: "La dernière partie a dépassé \(String(format: "%.0f", p95)) ms de GPU sur 5 % des images. Limiter ce jeu à 30 images par seconde."),
                 rows: [("fps", "30")])
-        } else if UIScreen.main.maximumFramesPerSecond >= 120, GameSettingsFile.supports40(gameID) {
-            // only where the engine build honours 40 (GameSettingsFile.fps40Games): elsewhere the row does nothing
+        } else if GameSettingsFile.screenIs120Hz, GameSettingsFile.autoTuneAllows40(gameID) {
+            // advised where 40 applies: the build's own 40 (GameSettingsFile.fps40Games), or the engine's generic 40 on a game that presents
+            // at the display's rate (`present_interval display`); other games keep their own rate, so it is not advised to them
             candidate = Advice(
                 title: String(localized: "40 images par seconde"), logTitle: "40 images par seconde",
                 detail: String(localized: "Cet écran va à 120 Hz : 40 images par seconde y sont régulières (une image sur trois) et chauffent moins que 60."),
@@ -53,14 +54,7 @@ enum QualityAdvisor {
            let p95 = PerfMeter.shared.p95, PerfMeter.shared.count >= 120 {
             return p95
         }
-        guard let rec = SessionTelemetryStore.load(titleID: gameID, documentsDir: Engine.documents),
-              rec.durationSec >= 60 else { return nil }
-        let samples = rec.points.compactMap(\.gpuMs).filter { $0.isFinite && $0 > 0 }.sorted()
-        if samples.count >= 10 {
-            let idx = min(samples.count - 1, Int((Double(samples.count - 1) * 0.95).rounded()))
-            return samples[idx]
-        }
-        return rec.avgGpuMs
+        return SessionTelemetryStore.load(titleID: gameID, documentsDir: Engine.documents)?.gpuP95ForAdvice
     }
 
     /// Writes exactly the advice's rows.  Returns the line to show.

@@ -1,0 +1,137 @@
+diff --git a/dm/gfx/nvn/nvn_fg.inc b/dm/gfx/nvn/nvn_fg.inc
+index a5a7fe8..aa126a7 100644
+--- a/dm/gfx/nvn/nvn_fg.inc
++++ b/dm/gfx/nvn/nvn_fg.inc
+@@ -8,6 +8,58 @@
+ //
+ // Included by nvn_mtl.m right after g_snap[] declarations and before snap_take.
+ 
++// ---------- MetalFX frame interpolation probe (DM_MFX_INTERP, engine-patches-next 0621, #37: a probe, nothing is interpolated) ----------
++// MetalFX's MTLFXFrameInterpolator (macOS / iOS 26) synthesizes a frame between two from their colour, depth and motion vectors (with the camera's near / far planes, field of view and the
++// frame's delta time). Switch games give the host no motion vectors (NVN2's DLSS is the exception) nor their camera, so it cannot stand in for DM_FRAMEGEN's own block matching
++// (fgwarp.metal) as it is: fed zero motion it could only blend. It is also heavy: about 18 ms per generated frame measured by a developer, more than a frame's budget on a GPU the game already
++// saturates. With DM_MFX_INTERP=1 the host only says whether it could: at the first fg_on (next to DM_FRAMEGEN's own choice) it checks the OS (@available), the class and its
++// selectors (respondsToSelector), the device (supportsDevice / supportsMetal4FX), makes one interpolator for 1280x720 and lets it go (0.43-0.49 s on an M1 Pro, macOS 27.3: a
++// one-time stall of the thread that first asks fg_on), and logs all that and the time it took. Unset or 0: nothing is
++// looked at or made. Frames shown are the same either way
++typedef struct { int probed, os, cls, dev, m4, made; double ms; } mfxi_caps;
++static mfxi_caps g_mfxi;   // the probe's result (probed: 1 once it ran)
++// DM_MFX_INTERP: 1 or on, else 0; *bad (when given) set for a value that is neither
++static int mfxi_parse(const char *e, int *bad) {
++    int v = e && (!strcmp(e, "1") || !strcmp(e, "on")), off = !e || !*e || !strcmp(e, "0") || !strcmp(e, "off");
++    if (bad) *bad = !v && !off;
++    return v;
++}
++// What this OS and device offer; with create, one interpolator made for w x h and released (a capability check, never used to draw)
++static mfxi_caps mfxi_probe(id<MTLDevice> dev, NSUInteger w, NSUInteger h, int create) {
++    mfxi_caps c = {.probed = 1};
++    if (@available(macOS 26.0, iOS 26.0, *)) {
++        c.os = 1;
++        Class k = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
++        c.cls = k != nil;
++        if (k && dev && [k respondsToSelector:@selector(supportsDevice:)]) c.dev = [MTLFXFrameInterpolatorDescriptor supportsDevice:dev];
++        if (k && dev && [k respondsToSelector:@selector(supportsMetal4FX:)]) c.m4 = [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:dev];
++        if (create && c.dev && [k instancesRespondToSelector:@selector(newFrameInterpolatorWithDevice:)]) {
++            MTLFXFrameInterpolatorDescriptor *d = [MTLFXFrameInterpolatorDescriptor new];
++            d.colorTextureFormat = MTLPixelFormatBGRA8Unorm; d.outputTextureFormat = MTLPixelFormatBGRA8Unorm; d.depthTextureFormat = MTLPixelFormatDepth32Float; d.motionTextureFormat = MTLPixelFormatRG16Float;
++            d.inputWidth = w; d.inputHeight = h; d.outputWidth = w; d.outputHeight = h;
++            uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            @autoreleasepool {
++                id<MTLFXFrameInterpolator> fi = nil;
++                @try { fi = [d newFrameInterpolatorWithDevice:dev]; } @catch (NSException *x) { (void)x; fi = nil; }
++                c.made = fi != nil;
++            }
++            c.ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6;
++        }
++    }
++    return c;
++}
++// At the first fg_on: with DM_MFX_INTERP=1, the probe and its log (once)
++static void mfxi_probe_once(void) {
++    static int done; if (__atomic_exchange_n(&done, 1, __ATOMIC_RELAXED)) return;
++    const char *e = getenv("DM_MFX_INTERP"); int bad = 0;
++    if (!mfxi_parse(e, &bad)) { if (bad) MLOG("[RED] DM_MFX_INTERP=%s: 0 or 1; keeping 0", e); return; }
++    g_mfxi = mfxi_probe(g_dev, 1280, 720, 1);
++    MLOG("MetalFX frame interpolation (DM_MFX_INTERP=1, probe only): OS %s, MTLFXFrameInterpolatorDescriptor %s, device %s, Metal 4 %s, a 1280x720 interpolator %s (%.1f ms). Not used: it needs the game's motion vectors "
++         "and camera, which Switch games do not give the host, and about 18 ms per generated frame (measured by a developer); frame generation stays DM_FRAMEGEN's own",
++         g_mfxi.os ? "26 or later" : "older than 26", g_mfxi.cls ? "present" : "missing", g_mfxi.dev ? "supported" : "not supported", g_mfxi.m4 ? "supported" : "not supported",
++         g_mfxi.made ? "made and released" : "not made", g_mfxi.ms);
++}
++
+ static int g_fg_mode = -1;
+ static int fg_on(void) {
+     if (g_fg_mode >= 0) return g_fg_mode;
+@@ -20,6 +72,7 @@ static int fg_on(void) {
+     } else if (v) {
+         MLOG("frame generation (DM_FRAMEGEN=1): synthesizes a halfway frame between each two 30 fps presents on the display link");
+     }
++    mfxi_probe_once();   // DM_MFX_INTERP (0621): MetalFX frame interpolation, probed and logged only
+     return g_fg_mode = v;
+ }
+ 
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index b3d7394..4de34fe 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1054,6 +1054,14 @@ check_t_mfx_temporal: t_mfx_temporal
+ 	DM_MFX_TEMPORAL=1 DM_NVN_ENC_THREAD=0 ./t_mfx_temporal
+ 	DM_MFX_TEMPORAL=1 DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert ./t_mfx_temporal
+ 	DM_NVN_ENC_THREAD=0 ./t_mfx_temporal
++# engine-patches-next 0621: DM_MFX_INTERP, the MetalFX frame interpolation probe beside DM_FRAMEGEN (probe and log only; on, with frame generation, and unset)
++t_mfx_interp: t_mfx_interp.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_mfx_interp.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_mfx_interp
++check_t_mfx_interp: t_mfx_interp
++	DM_MFX_INTERP=1 ./t_mfx_interp
++	DM_MFX_INTERP=1 DM_FRAMEGEN=1 MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert ./t_mfx_interp
++	./t_mfx_interp
+ .PHONY: check_t_copy_alias
+ check_t_copy_alias: t_copy_alias
+ 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_copy_alias
+diff --git a/dm/gfx/tests/t_mfx_interp.m b/dm/gfx/tests/t_mfx_interp.m
+new file mode 100644
+index 0000000..41f408a
+--- /dev/null
++++ b/dm/gfx/tests/t_mfx_interp.m
+@@ -0,0 +1,41 @@
++// DM_MFX_INTERP (engine-patches-next 0621, #37): the MetalFX frame interpolation probe, next to DM_FRAMEGEN's fg_on. Nothing is interpolated: the probe says whether this OS and device have
++// MTLFXFrameInterpolator and makes one 1280x720 interpolator (released at once). Checks: mfxi_parse; unset, fg_on probes nothing; DM_MFX_INTERP=1, fg_on probes once, and on this Mac
++// (macOS 26 or later, its SDK has MTLFXFrameInterpolator.h) the class is there and, where the device is supported, the interpolator is made; DM_FRAMEGEN's own choice is unchanged.
++// make GAME=<id> check_t_mfx_interp
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
++int main(void) { @autoreleasepool {
++    setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1); setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_PSO_HYBRID", "0", 1); setenv("DM_NVN_PREDICT", "0", 1);
++    const char *ie = getenv("DM_MFX_INTERP"); int want = ie && !strcmp(ie, "1");
++    struct { const char *s; int v, bad; } pc[] = {{NULL, 0, 0}, {"", 0, 0}, {"0", 0, 0}, {"off", 0, 0}, {"1", 1, 0}, {"on", 1, 0}, {"2", 0, 1}, {"yes", 0, 1}};
++    for (size_t i = 0; i < sizeof pc / sizeof pc[0]; i++) { int bad = -1, v = mfxi_parse(pc[i].s, &bad); CHECK(v == pc[i].v && bad == pc[i].bad, "mfxi_parse"); }
++    mtl_init();
++    int fg_want = getenv("DM_FRAMEGEN") && atoi(getenv("DM_FRAMEGEN")) > 0;
++    CHECK(fg_on() == (fg_want && g_q4 != nil), "DM_FRAMEGEN's own choice is unchanged");
++    fg_on();
++    if (!want) {
++        CHECK(!g_mfxi.probed && !g_mfxi.made, "unset: nothing probed, no interpolator made");
++        printf("mfx interp (DM_MFX_INTERP unset): %d checks, %d failed\n", checks, failed);
++        return failed != 0;
++    }
++    CHECK(g_mfxi.probed, "DM_MFX_INTERP=1: fg_on probed");
++    int os26 = 0; if (@available(macOS 26.0, *)) os26 = 1;
++    CHECK(g_mfxi.os == os26, "the OS check");
++    if (os26) {
++        CHECK(g_mfxi.cls, "macOS 26+: MTLFXFrameInterpolatorDescriptor is there");
++        CHECK(g_mfxi.dev == [MTLFXFrameInterpolatorDescriptor supportsDevice:g_dev], "the device check");
++        CHECK(!g_mfxi.dev || g_mfxi.made, "a supported device: the interpolator is made");
++        mfxi_caps c = mfxi_probe(g_dev, 64, 64, 0);
++        CHECK(c.probed && !c.made && c.dev == g_mfxi.dev, "without create: capabilities only, nothing made");
++        CHECK(mfxi_probe(nil, 64, 64, 1).dev == 0, "no device: not supported, nothing made");
++    }
++    printf("MetalFX frame interpolator on %s: OS %d class %d device %d Metal4FX %d made %d (%.1f ms for 1280x720)\n", g_dev.name.UTF8String, g_mfxi.os, g_mfxi.cls, g_mfxi.dev, g_mfxi.m4, g_mfxi.made, g_mfxi.ms);
++    printf("mfx interp (DM_MFX_INTERP=1): %d checks, %d failed\n", checks, failed);
++    return failed != 0;
++} }

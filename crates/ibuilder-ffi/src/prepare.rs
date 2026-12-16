@@ -149,7 +149,9 @@ fn install_live_prep_hook() {
                 .name("live-metal-prep".into())
                 .spawn(move || {
                     ibuilder_pipeline::sys::qos::set_worker_class(WorkerClass::Background);
-                    let mut last_poll = Instant::now() - Duration::from_secs(5);
+                    let mut last_poll = Instant::now()
+                        .checked_sub(Duration::from_secs(5))
+                        .unwrap_or_else(Instant::now);
                     let mut cached_thermal: (u8, bool) = (0, false);
                     while let Ok((_gid, name, msl)) = rx.recv() {
                         if last_poll.elapsed() >= Duration::from_secs(1) {

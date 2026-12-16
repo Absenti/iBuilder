@@ -37,6 +37,7 @@ final class BootProgress: ObservableObject {
 
     private var timer: Timer?
     private var presented = false
+    private var scanInFlight = false
     private let started = Date()
     private var offset: UInt64 = 0
     private let logURL: URL
@@ -75,9 +76,31 @@ final class BootProgress: ObservableObject {
             prepared = min(lines, seconds * 41)
             return
         }
-        let first = scan()
-        if first { presented = true }
-        if first || seconds > 1800 { hide() }
+        if seconds > 1800 { hide(); return }
+        guard !scanInFlight else { return }
+        scanInFlight = true
+        let url = logURL
+        let curOffset = offset
+        Task.detached(priority: .utility) { [weak self] in
+            let delta = Self.scanChunk(logURL: url, offset: curOffset)
+            await MainActor.run {
+                guard let self else { return }
+                self.scanInFlight = false
+                guard !self.presented, self.failure == nil else { return }
+                self.offset = delta.nextOffset
+                if delta.sawPreparation && !self.sawPreparation { self.sawPreparation = true }
+                if delta.maxCompiled > self.compiled { self.compiled = delta.maxCompiled }
+                if let p = delta.progress {
+                    if p.total != self.lines { self.prepared = 0; self.lines = p.total }
+                    let nextPrep = max(self.prepared, min(p.done, p.total))
+                    if nextPrep != self.prepared { self.prepared = nextPrep }
+                }
+                if delta.firstPresent {
+                    self.presented = true
+                    self.hide()
+                }
+            }
+        }
     }
 
     private func hide() {
@@ -85,52 +108,63 @@ final class BootProgress: ObservableObject {
         withAnimation(.easeOut(duration: 0.3)) { visible = false }
     }
 
-    /// The new guest-log lines since the last tick; true once the first picture was presented.
-    private func scan() -> Bool {
-        guard let h = try? FileHandle(forReadingFrom: logURL) else { return false }
+    private struct ScanDelta: Sendable {
+        var nextOffset: UInt64
+        var sawPreparation = false
+        var maxCompiled = 0
+        var progress: (done: Int, total: Int)?
+        var firstPresent = false
+    }
+
+    /// Reads and parses new guest-log lines off the main thread; returns only the counters.
+    nonisolated private static func scanChunk(logURL: URL, offset initialOffset: UInt64) -> ScanDelta {
+        var delta = ScanDelta(nextOffset: initialOffset)
+        guard let h = try? FileHandle(forReadingFrom: logURL) else { return delta }
         defer { try? h.close() }
         let size = (try? h.seekToEnd()) ?? 0
-        if size < offset { offset = 0 }                                    // the log was started again
-        if size - offset > 2 << 20 { offset = size - (2 << 20) }          // never read more than 2 MB at once
-        try? h.seek(toOffset: offset)
+        var off = initialOffset
+        if size < off { off = 0 }                                    // the log was started again
+        if size - off > 2 << 20 { off = size - (2 << 20) }           // never read more than 2 MB at once
+        try? h.seek(toOffset: off)
         let data = (try? h.readToEnd()) ?? Data()
-        guard !data.isEmpty else { return false }
+        delta.nextOffset = off
+        guard !data.isEmpty else { return delta }
         // Only advance `offset` through the last complete line (`\n`) so a line split across ticks
         // (including `present #1:` or `pipeline prepare:`) is never missed.
         let chunk: Data
         if let lastNewline = data.lastIndex(of: 0x0A) {
             let end = data.index(after: lastNewline)
-            offset += UInt64(data.distance(from: data.startIndex, to: end))
+            delta.nextOffset = off + UInt64(data.distance(from: data.startIndex, to: end))
             chunk = data[..<end]
         } else if data.count >= (2 << 20) {
-            offset += UInt64(data.count)
+            delta.nextOffset = off + UInt64(data.count)
             chunk = data
         } else {
-            return false
+            return delta
         }
         let text = String(decoding: chunk, as: UTF8.self)
-        if text.contains("pipeline prepare") || text.contains("shader libraries") { sawPreparation = true }
-        if let r = Self.compiledRegex {
+        if text.contains("pipeline prepare") || text.contains("shader libraries") {
+            delta.sawPreparation = true
+        }
+        if let r = compiledRegex {
             for m in r.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
-                if let g = Range(m.range(at: 1), in: text), let n = Int(text[g]) { compiled = max(compiled, n) }
+                if let g = Range(m.range(at: 1), in: text), let n = Int(text[g]) {
+                    delta.maxCompiled = max(delta.maxCompiled, n)
+                }
             }
         }
-        if let p = Self.pipelineProgress(in: text) {
-            // the list does not shrink: a line from an earlier pass (the log was started again) cannot take the bar back
-            if p.total != lines { prepared = 0 }
-            lines = p.total
-            prepared = max(prepared, min(p.done, p.total))
-        }
-        return text.contains("present #1:") || text.contains("present #1 ")
+        delta.progress = pipelineProgress(in: text)
+        delta.firstPresent = text.contains("present #1:") || text.contains("present #1 ")
+        return delta
     }
 
-    private static let compiledRegex = try? NSRegularExpression(pattern: #"shader libraries from source: (\d+) compiled"#)
-    private static let progressRegex = try? NSRegularExpression(pattern: #"pipeline prepare: (\d+) of (\d+) lines"#)
-    private static let finishedRegex = try? NSRegularExpression(pattern: #"pipeline prepare: (\d+) lines \("#)
+    nonisolated private static let compiledRegex = try? NSRegularExpression(pattern: #"shader libraries from source: (\d+) compiled"#)
+    nonisolated private static let progressRegex = try? NSRegularExpression(pattern: #"pipeline prepare: (\d+) of (\d+) lines"#)
+    nonisolated private static let finishedRegex = try? NSRegularExpression(pattern: #"pipeline prepare: (\d+) lines \("#)
 
     /// The last pipeline progress in `text`: `pipeline prepare: X of N lines done after …` gives (X, N), the closing `pipeline prepare: N lines (…) in … s` gives (N, N). `head X of Y lines done` has
     /// no `pipeline prepare: <digit>` and is not matched. nil when the text has neither.
-    static func pipelineProgress(in text: String) -> (done: Int, total: Int)? {
+    nonisolated static func pipelineProgress(in text: String) -> (done: Int, total: Int)? {
         var best: (at: Int, done: Int, total: Int)?
         let whole = NSRange(text.startIndex..., in: text)
         func int(_ m: NSTextCheckingResult, _ i: Int) -> Int? { Range(m.range(at: i), in: text).flatMap { Int(text[$0]) } }

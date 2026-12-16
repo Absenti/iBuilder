@@ -88,3 +88,139 @@ enum ShaderPrepPolicy {
             && (isComplete(plan, sourceCapMiB: sourceCapMiB) || isStartReady(plan, sourceCapMiB: sourceCapMiB))
     }
 }
+
+/// Snapshot of a game's local temporary GPU pipeline archive (`MTLBinaryArchive`: `pipelines-*.mtlarchive` / `layer-pipelines-*.mtlarchive`).
+struct GpuArchiveStatus: Equatable {
+    var archivedPipelines = 0
+    var archiveBytes: Int64 = 0
+    var archiveFiles = 0
+    var staleOS = false
+    var userPipelines = 0
+    var hasSeedManifest = false
+    var armed = false
+
+    var canPrecompile: Bool { userPipelines > 0 || hasSeedManifest }
+}
+
+/// Inspects a game's temporary GPU binary archive and manages the one-shot full pre-compile arming
+/// (`DM_PSO_PREPARE_PERCENT=100`, `DM_PSO_USER_FIRST=1`, `DM_PSO_BINARY_ARCHIVE=1`) consumed on the next launch.
+enum GpuArchivePrepLogic {
+    static let markerFileName = "gpu_archive_precompile.flag"
+
+    private static func isArchivePayload(_ name: String) -> Bool {
+        (name.hasPrefix("pipelines-") || name.hasPrefix("layer-pipelines-")) && name.hasSuffix(".mtlarchive")
+    }
+
+    private static func isArchiveArtifact(_ name: String) -> Bool {
+        if name == "pso_tail.tsv" { return true }
+        guard name.hasPrefix("pipelines-") || name.hasPrefix("layer-pipelines-") else { return false }
+        return name.hasSuffix(".mtlarchive")
+            || name.hasSuffix(".mtlarchive.hdr")
+            || name.hasSuffix(".mtlarchive.tmp")
+            || name.hasSuffix(".mtlarchive.fail")
+    }
+
+    /// Counts pipeline rows (`R\t`, `C\t`, `M\t`) in `pso_user.tsv`.
+    static func countUserPipelines(at url: URL) -> Int {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return 0 }
+        var count = 0
+        text.enumerateLines { line, _ in
+            guard line.count >= 2 else { return }
+            let first = line.first
+            let second = line[line.index(after: line.startIndex)]
+            if second == "\t" && (first == "R" || first == "C" || first == "M") {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    /// Reads the game's archive status from `gameDir` and optional `manifestDirs` (`pso_manifest.tsv[.gz]`).
+    static func inspect(
+        gameDir: URL,
+        manifestDirs: [URL] = [],
+        currentOS: String = ProcessInfo.processInfo.operatingSystemVersionString
+    ) -> GpuArchiveStatus {
+        let fm = FileManager.default
+        var status = GpuArchiveStatus()
+        status.armed = fm.fileExists(atPath: gameDir.appendingPathComponent(markerFileName).path)
+        status.userPipelines = countUserPipelines(at: gameDir.appendingPathComponent("pso_user.tsv"))
+
+        let searchDirs = [gameDir] + manifestDirs
+        for dir in searchDirs {
+            if fm.fileExists(atPath: dir.appendingPathComponent("pso_manifest.tsv").path)
+                || fm.fileExists(atPath: dir.appendingPathComponent("pso_manifest.tsv.gz").path) {
+                status.hasSeedManifest = true
+                break
+            }
+        }
+
+        let entries = (try? fm.contentsOfDirectory(atPath: gameDir.path)) ?? []
+        for name in entries where isArchivePayload(name) {
+            let fileURL = gameDir.appendingPathComponent(name)
+            let size = ((try? fm.attributesOfItem(atPath: fileURL.path)[.size]) as? NSNumber)?.int64Value ?? 0
+            status.archiveFiles += 1
+            status.archiveBytes += size
+
+            let hdrURL = gameDir.appendingPathComponent(name + ".hdr")
+            if let hdr = try? String(contentsOf: hdrURL, encoding: .utf8) {
+                for line in hdr.split(separator: "\n") {
+                    if line.hasPrefix("pipelines="), let n = Int(line.dropFirst(10)) {
+                        status.archivedPipelines += max(0, n)
+                    } else if line.hasPrefix("os=") {
+                        let osVal = String(line.dropFirst(3))
+                        if !currentOS.isEmpty && !osVal.hasPrefix(currentOS) {
+                            status.staleOS = true
+                        }
+                    }
+                }
+            }
+        }
+        return status
+    }
+
+    /// Removes all `.mtlarchive`, `.hdr`, `.tmp`, `.fail`, and `pso_tail.tsv` files in `gameDir`.
+    @discardableResult
+    static func clearArchives(gameDir: URL) -> Int {
+        let fm = FileManager.default
+        let entries = (try? fm.contentsOfDirectory(atPath: gameDir.path)) ?? []
+        var removed = 0
+        for name in entries where isArchiveArtifact(name) {
+            if (try? fm.removeItem(at: gameDir.appendingPathComponent(name))) != nil {
+                removed += 1
+            }
+        }
+        return removed
+    }
+
+    /// Arms a one-shot full GPU archive pre-compile for the next launch of this game.
+    @discardableResult
+    static func armPrecompile(gameDir: URL, clearExisting: Bool = false) -> Bool {
+        if clearExisting { clearArchives(gameDir: gameDir) }
+        let marker = gameDir.appendingPathComponent(markerFileName)
+        do {
+            try FileManager.default.createDirectory(at: gameDir, withIntermediateDirectories: true)
+            try "1\n".write(to: marker, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Cancels a previously armed one-shot GPU archive pre-compile.
+    static func cancelPrecompile(gameDir: URL) {
+        try? FileManager.default.removeItem(at: gameDir.appendingPathComponent(markerFileName))
+    }
+
+    /// Consumes the one-shot marker on game boot and returns the engine environment overrides, or empty when not armed.
+    static func consumeArmedPrecompile(gameDir: URL) -> [(String, String)] {
+        let marker = gameDir.appendingPathComponent(markerFileName)
+        guard FileManager.default.fileExists(atPath: marker.path) else { return [] }
+        try? FileManager.default.removeItem(at: marker)
+        return [
+            ("DM_PSO_PREPARE_PERCENT", "100"),
+            ("DM_PSO_USER_FIRST", "1"),
+            ("DM_PSO_BINARY_ARCHIVE", "1"),
+        ]
+    }
+}

@@ -263,15 +263,20 @@ pub fn capture_input(src: &str) -> Result<String, String> {
 }
 
 // ------------------------------------------------------------------------------------------ the chain's steps over a geometry kernel
-/// `sparse_storage_inline(dmsh_metalwa.apply(uniform_tests(select_guards(bit0_mask(precise(check_msl(text))))))[0], 'gs')` (nxnative 34a7b06, fed17fe7) and `pool_arrays`
-/// (the chain's own functions)
+/// `sparse_storage_inline(dmsh_metalwa.apply(uniform_tests(select_guards(const_subgroup_shuffle(bit0_mask(precise(storage_subword_msl(check_msl(text))))))))[0], 'gs')` (nxnative fdbc3d0d)
 fn selected(text: &str) -> Result<String, PostError> {
-    let e = selected_reader(text)?;
+    let a = crate::steps::check_msl(text)?;
+    let a2 = crate::steps::storage_subword_msl(&a);
+    let b = crate::steps::precise(&a2);
+    let c = crate::bit0::bit0_mask(&b);
+    let c2 = crate::steps::const_subgroup_shuffle(&c);
+    let d = crate::guards::select_guards(&c2)?;
+    let e = crate::utest::uniform_tests(&d)?;
     let f = crate::post::metalwa_step(&e)?;
     Ok(crate::steps::sparse_storage_inline(&f, "gs").into_owned())
 }
 
-/// the same without the Metal compiler workarounds: the geometry reader's (`_bgv`) chain
+/// the geometry reader's (`_bgv`) chain (dmsh_build.py:898: no `storage_subword_msl`, no `metalwa_step`)
 fn selected_reader(text: &str) -> Result<String, PostError> {
     let a = crate::steps::check_msl(text)?;
     let b = crate::steps::precise(&a);

@@ -35,7 +35,7 @@ LOC = os.path.join(APP, 'Localization')
 KEYS = os.path.join(LOC, 'keys.tsv')
 INFO_PLIST = os.path.join(APP, 'Support', 'Info.plist')
 SOURCE_LANG = 'fr'
-LANGS = ['en', 'es', 'zh-Hans']
+LANGS = ['en', 'es', 'de', 'it', 'pt-BR', 'ja', 'ko', 'zh-Hans']
 TABLES = ['Localizable', 'AppShortcuts', 'InfoPlist']
 
 # printf-style specifiers: %@ %lld %d %u %f %.1f %02d %1$@ %%  (flags / width / precision are layout, not type)

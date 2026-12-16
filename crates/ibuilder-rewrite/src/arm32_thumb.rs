@@ -1,0 +1,1422 @@
+//! Pure-Rust port of `dm/tools/arm32_thumb.py` for iOS and macOS (no Python Capstone, no `clang`).
+//!
+//! Follows ARM `BLX <imm>` calls into Thumb functions that save `LR`, decodes reachable Thumb-1
+//! (16-bit) and Thumb-2 (32-bit) instructions (including `IT` blocks, `CBZ`/`CBNZ`, `TBB`/`TBH`,
+//! `LDRD`/`STRD`, `ORN`, and VFP/NEON), and emits the exact 16-byte `(pc, kind, arg, word)` records
+//! consumed by `arm32_xlate.c`'s `translate_thumb()`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A single 16-byte record consumed by `arm32_xlate.c`'s `translate_thumb`.
+pub type ThumbRecord = [u32; 4];
+
+const ARM_NOP: u32 = 0xE320_F000;
+
+/// Find ARM `BLX <imm>` targets that land on a Thumb function prologue saving `LR`
+/// (`PUSH {..., lr}` = `xx B5`, or `PUSH.W {..., lr}` = `2D E9 xx [40..7F|C0..FF]`).
+pub fn find_roots(text: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at + 4 <= text.len() {
+        let b3 = text[at + 3];
+        if b3 == 0xFA || b3 == 0xFB {
+            let w = u32::from_le_bytes([text[at], text[at + 1], text[at + 2], b3]);
+            let imm24 = (w & 0x00FF_FFFF) as i64;
+            let sign = ((w & 0x0080_0000) as i64) << 3;
+            let h = ((w >> 23) & 2) as i64;
+            let target = (at as i64) + 8 + (imm24 << 2) + h - sign;
+            if target >= 0 && (target as usize) + 4 <= text.len() {
+                let t = target as usize;
+                let is_push16_lr = text[t + 1] == 0xB5;
+                let is_push32_lr =
+                    text[t] == 0x2D && text[t + 1] == 0xE9 && (text[t + 3] & 0x40) != 0;
+                if is_push16_lr || is_push32_lr {
+                    out.push(t);
+                }
+            }
+        }
+        at += 4;
+    }
+    out
+}
+
+/// Encode an ARM32 modified 12-bit immediate `(rot4 << 8) | imm8`, or `None` if unencodable.
+fn encode_arm_imm(val: u32) -> Option<u32> {
+    for rot in 0..16u32 {
+        let v = val.rotate_left(rot * 2);
+        if v <= 0xFF {
+            return Some((rot << 8) | v);
+        }
+    }
+    None
+}
+
+/// The ARM `(opcode, modified immediate)` of a data-processing instruction with immediate `val`. Thumb-2 encodes replicated patterns
+/// (`0xffffffff`, `0x00ff00ff`) that ARM has no immediate for: as the assembler of `arm32_thumb.py` does, the complementary opcode then
+/// takes the inverted or negated value (`mov r3, #-1` = `mvn r3, #0`).
+fn encode_dp_imm(op: u32, val: u32) -> Option<(u32, u32)> {
+    if let Some(imm) = encode_arm_imm(val) {
+        return Some((op, imm));
+    }
+    let (alt, v) = match op {
+        0b1101 => (0b1111, !val), // MOV <-> MVN
+        0b1111 => (0b1101, !val),
+        0b0000 => (0b1110, !val), // AND <-> BIC
+        0b1110 => (0b0000, !val),
+        0b0101 => (0b0110, !val), // ADC <-> SBC
+        0b0110 => (0b0101, !val),
+        0b0100 => (0b0010, val.wrapping_neg()), // ADD <-> SUB
+        0b0010 => (0b0100, val.wrapping_neg()),
+        0b1010 => (0b1011, val.wrapping_neg()), // CMP <-> CMN
+        0b1011 => (0b1010, val.wrapping_neg()),
+        _ => return None,
+    };
+    encode_arm_imm(v).map(|imm| (alt, imm))
+}
+
+/// `imm << 2` (an 8-bit `imm`) as the ARM modified immediate the assembler picks: the smallest rotation.
+fn scaled_arm_imm(imm: u32) -> u32 {
+    encode_arm_imm(imm << 2).unwrap_or((15 << 8) | imm)
+}
+
+/// Thumb-2 modified immediate expansion (`ThumbExpandImm`).
+fn thumb_expand_imm(i: u32, imm3: u32, imm8: u32) -> u32 {
+    let imm12 = (i << 11) | (imm3 << 8) | imm8;
+    if (imm12 >> 10) == 0 {
+        match (imm12 >> 8) & 3 {
+            0 => imm8,
+            1 => (imm8 << 16) | imm8,
+            2 => (imm8 << 24) | (imm8 << 8),
+            _ => (imm8 << 24) | (imm8 << 16) | (imm8 << 8) | imm8,
+        }
+    } else {
+        let unrot = 0x80 | (imm8 & 0x7F);
+        unrot.rotate_right((imm12 >> 7) & 0x1F)
+    }
+}
+
+fn sign_extend(val: u32, bits: u32) -> i32 {
+    let shift = 32 - bits;
+    ((val << shift) as i32) >> shift
+}
+
+fn arm_dp_imm(cond: u32, op: u32, s: u32, rn: u32, rd: u32, imm12: u32) -> u32 {
+    (cond << 28) | (1 << 25) | (op << 21) | (s << 20) | (rn << 16) | (rd << 12) | (imm12 & 0xFFF)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arm_dp_reg(cond: u32, op: u32, s: u32, rn: u32, rd: u32, rm: u32, stype: u32, simm: u32) -> u32 {
+    (cond << 28)
+        | (op << 21)
+        | (s << 20)
+        | (rn << 16)
+        | (rd << 12)
+        | ((simm & 0x1F) << 7)
+        | ((stype & 3) << 5)
+        | (rm & 0xF)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arm_dp_reg_shift(
+    cond: u32,
+    op: u32,
+    s: u32,
+    rn: u32,
+    rd: u32,
+    rm: u32,
+    stype: u32,
+    rs: u32,
+) -> u32 {
+    (cond << 28)
+        | (op << 21)
+        | (s << 20)
+        | (rn << 16)
+        | (rd << 12)
+        | ((rs & 0xF) << 8)
+        | ((stype & 3) << 5)
+        | (1 << 4)
+        | (rm & 0xF)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arm_ldr_str_imm(
+    cond: u32,
+    p: u32,
+    u: u32,
+    b: u32,
+    w: u32,
+    l: u32,
+    rn: u32,
+    rt: u32,
+    imm12: u32,
+) -> u32 {
+    (cond << 28)
+        | (1 << 26)
+        | (p << 24)
+        | (u << 23)
+        | (b << 22)
+        | (w << 21)
+        | (l << 20)
+        | (rn << 16)
+        | (rt << 12)
+        | (imm12 & 0xFFF)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arm_ldr_str_reg(
+    cond: u32,
+    p: u32,
+    u: u32,
+    b: u32,
+    w: u32,
+    l: u32,
+    rn: u32,
+    rt: u32,
+    rm: u32,
+    stype: u32,
+    simm: u32,
+) -> u32 {
+    (cond << 28)
+        | (0b011 << 25)
+        | (p << 24)
+        | (u << 23)
+        | (b << 22)
+        | (w << 21)
+        | (l << 20)
+        | (rn << 16)
+        | (rt << 12)
+        | ((simm & 0x1F) << 7)
+        | ((stype & 3) << 5)
+        | (rm & 0xF)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arm_extra_ls_imm(
+    cond: u32,
+    p: u32,
+    u: u32,
+    w: u32,
+    l: u32,
+    rn: u32,
+    rt: u32,
+    imm8: u32,
+    s_bit: u32,
+    h_bit: u32,
+) -> u32 {
+    (cond << 28)
+        | (p << 24)
+        | (u << 23)
+        | (1 << 22)
+        | (w << 21)
+        | (l << 20)
+        | (rn << 16)
+        | (rt << 12)
+        | (((imm8 >> 4) & 0xF) << 8)
+        | (1 << 7)
+        | (s_bit << 6)
+        | (h_bit << 5)
+        | (1 << 4)
+        | (imm8 & 0xF)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arm_extra_ls_reg(
+    cond: u32,
+    p: u32,
+    u: u32,
+    w: u32,
+    l: u32,
+    rn: u32,
+    rt: u32,
+    rm: u32,
+    s_bit: u32,
+    h_bit: u32,
+) -> u32 {
+    (cond << 28)
+        | (p << 24)
+        | (u << 23)
+        | (w << 21)
+        | (l << 20)
+        | (rn << 16)
+        | (rt << 12)
+        | (1 << 7)
+        | (s_bit << 6)
+        | (h_bit << 5)
+        | (1 << 4)
+        | (rm & 0xF)
+}
+
+fn arm_movw(cond: u32, rd: u32, imm16: u32) -> u32 {
+    (cond << 28)
+        | 0x0300_0000
+        | (((imm16 >> 12) & 0xF) << 16)
+        | ((rd & 0xF) << 12)
+        | (imm16 & 0xFFF)
+}
+
+fn arm_movt(cond: u32, rd: u32, imm16: u32) -> u32 {
+    (cond << 28)
+        | 0x0340_0000
+        | (((imm16 >> 12) & 0xF) << 16)
+        | ((rd & 0xF) << 12)
+        | (imm16 & 0xFFF)
+}
+
+struct Decoded {
+    width: u8,
+    records: Vec<ThumbRecord>,
+    targets: Vec<usize>,
+    is_uncond_term: bool,
+    is_tbb_tbh: Option<(u8, u8, bool)>, // (base, idx, is_tbh)
+    addw_pc: Option<(u8, u32)>,
+    cmp_imm: Option<(u8, u32)>,
+    sets_it: Option<(u8, u8)>, // (cond, mask)
+}
+
+impl Decoded {
+    fn single(width: u8, rec: ThumbRecord) -> Self {
+        Self {
+            width,
+            records: vec![rec],
+            targets: Vec::new(),
+            is_uncond_term: false,
+            is_tbb_tbh: None,
+            addw_pc: None,
+            cmp_imm: None,
+            sets_it: None,
+        }
+    }
+}
+
+fn decode_thumb16(pc: usize, hw: u16, cond: u32, in_it: bool) -> Result<Decoded, String> {
+    let u = hw as u32;
+    let s = u32::from(!in_it);
+    let top5 = u >> 11;
+    let top6 = u >> 10;
+
+    // 000xx: Shift (imm), add, sub, mov, cmp
+    if top5 <= 0b00010 {
+        // LSL/LSR/ASR imm
+        let stype = (u >> 11) & 3;
+        let imm5 = (u >> 6) & 0x1F;
+        let rm = (u >> 3) & 7;
+        let rd = u & 7;
+        let w = if stype == 0 && imm5 == 0 {
+            arm_dp_reg(cond, 0b1101, s, 0, rd, rm, 0, 0)
+        } else {
+            arm_dp_reg(cond, 0b1101, s, 0, rd, rm, stype, imm5)
+        };
+        return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
+    }
+    if top5 == 0b00011 {
+        let op = (u >> 9) & 3;
+        let rm_imm3 = (u >> 6) & 7;
+        let rn = (u >> 3) & 7;
+        let rd = u & 7;
+        let w = match op {
+            0 => arm_dp_reg(cond, 0b0100, s, rn, rd, rm_imm3, 0, 0), // ADD reg
+            1 => arm_dp_reg(cond, 0b0010, s, rn, rd, rm_imm3, 0, 0), // SUB reg
+            2 => arm_dp_imm(cond, 0b0100, s, rn, rd, rm_imm3),       // ADD imm3
+            _ => arm_dp_imm(cond, 0b0010, s, rn, rd, rm_imm3),       // SUB imm3
+        };
+        return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
+    }
+    if top5 <= 0b00111 {
+        let op = (u >> 11) & 3;
+        let rd = (u >> 8) & 7;
+        let imm8 = u & 0xFF;
+        let mut d = match op {
+            0 => Decoded::single(
+                2,
+                [pc as u32, 0, 0, arm_dp_imm(cond, 0b1101, s, 0, rd, imm8)],
+            ), // MOV
+            1 => Decoded::single(
+                2,
+                [pc as u32, 0, 0, arm_dp_imm(cond, 0b1010, 1, rd, 0, imm8)],
+            ), // CMP
+            2 => Decoded::single(
+                2,
+                [pc as u32, 0, 0, arm_dp_imm(cond, 0b0100, s, rd, rd, imm8)],
+            ), // ADD
+            _ => Decoded::single(
+                2,
+                [pc as u32, 0, 0, arm_dp_imm(cond, 0b0010, s, rd, rd, imm8)],
+            ), // SUB
+        };
+        if op == 1 {
+            d.cmp_imm = Some((rd as u8, imm8));
+        }
+        return Ok(d);
+    }
+
+    // 010000: Data-processing (register)
+    if top6 == 0b010000 {
+        let op = (u >> 6) & 0xF;
+        let rm = (u >> 3) & 7;
+        let rd = u & 7;
+        let w = match op {
+            0x0 => arm_dp_reg(cond, 0b0000, s, rd, rd, rm, 0, 0), // AND
+            0x1 => arm_dp_reg(cond, 0b0001, s, rd, rd, rm, 0, 0), // EOR
+            0x2 => arm_dp_reg_shift(cond, 0b1101, s, 0, rd, rd, 0, rm), // LSL
+            0x3 => arm_dp_reg_shift(cond, 0b1101, s, 0, rd, rd, 1, rm), // LSR
+            0x4 => arm_dp_reg_shift(cond, 0b1101, s, 0, rd, rd, 2, rm), // ASR
+            0x5 => arm_dp_reg(cond, 0b0101, s, rd, rd, rm, 0, 0), // ADC
+            0x6 => arm_dp_reg(cond, 0b0110, s, rd, rd, rm, 0, 0), // SBC
+            0x7 => arm_dp_reg_shift(cond, 0b1101, s, 0, rd, rd, 3, rm), // ROR
+            0x8 => arm_dp_reg(cond, 0b1000, 1, rd, 0, rm, 0, 0),  // TST
+            0x9 => arm_dp_imm(cond, 0b0011, s, rm, rd, 0),        // RSB #0 (NEG)
+            0xA => arm_dp_reg(cond, 0b1010, 1, rd, 0, rm, 0, 0),  // CMP
+            0xB => arm_dp_reg(cond, 0b1011, 1, rd, 0, rm, 0, 0),  // CMN
+            0xC => arm_dp_reg(cond, 0b1100, s, rd, rd, rm, 0, 0), // ORR
+            0xD => (cond << 28) | (s << 20) | (rd << 16) | (rd << 8) | 0x90 | rm, // MUL
+            0xE => arm_dp_reg(cond, 0b1110, s, rd, rd, rm, 0, 0), // BIC
+            _ => arm_dp_reg(cond, 0b1111, s, 0, rd, rm, 0, 0),    // MVN
+        };
+        return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
+    }
+
+    // 010001: Special data instructions and branch/exchange
+    if top6 == 0b010001 {
+        let op = (u >> 8) & 3;
+        let dn = (u >> 7) & 1;
+        let rm = (u >> 3) & 0xF;
+        let rdn = (dn << 3) | (u & 7);
+        match op {
+            0 => {
+                // ADD high regs
+                // PC read as a register is PC+4 as it is: only literal accesses (LDR, ADR) align it down
+                let w = arm_dp_reg(cond, 0b0100, 0, rdn, rdn, rm, 0, 0);
+                return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
+            }
+            1 => {
+                // CMP high regs
+                let w = arm_dp_reg(cond, 0b1010, 1, rdn, 0, rm, 0, 0);
+                return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
+            }
+            2 => {
+                // MOV high regs
+                let w = arm_dp_reg(cond, 0b1101, 0, 0, rdn, rm, 0, 0);
+                let mut d = Decoded::single(2, [pc as u32, 0, 0, w]);
+                if rdn == 15 && !in_it {
+                    d.is_uncond_term = true;
+                }
+                return Ok(d);
+            }
+            _ => {
+                if dn == 0 {
+                    // BX Rm
+                    let w = (cond << 28) | 0x012F_FF10 | rm;
+                    let mut d = Decoded::single(2, [pc as u32, 0, 0, w]);
+                    if !in_it {
+                        d.is_uncond_term = true;
+                    }
+                    return Ok(d);
+                } else {
+                    // BLX Rm -> kind 3
+                    return Ok(Decoded::single(2, [pc as u32, 3, 2, rm]));
+                }
+            }
+        }
+    }
+
+    // 01001: LDR (literal)
+    if top5 == 0b01001 {
+        let rt = (u >> 8) & 7;
+        let imm8 = (u & 0xFF) << 2;
+        let w = arm_ldr_str_imm(cond, 1, 1, 0, 0, 1, 15, rt, imm8);
+        return Ok(Decoded::single(2, [pc as u32, 0, 1, w]));
+    }
+
+    // 0101: Load/store register offset
+    if (u >> 12) == 0b0101 {
+        let op = (u >> 9) & 7;
+        let rm = (u >> 6) & 7;
+        let rn = (u >> 3) & 7;
+        let rt = u & 7;
+        let w = match op {
+            0 => arm_ldr_str_reg(cond, 1, 1, 0, 0, 0, rn, rt, rm, 0, 0), // STR
+            1 => arm_extra_ls_reg(cond, 1, 1, 0, 0, rn, rt, rm, 0, 1),   // STRH
+            2 => arm_ldr_str_reg(cond, 1, 1, 1, 0, 0, rn, rt, rm, 0, 0), // STRB
+            3 => arm_extra_ls_reg(cond, 1, 1, 0, 1, rn, rt, rm, 1, 0),   // LDRSB
+            4 => arm_ldr_str_reg(cond, 1, 1, 0, 0, 1, rn, rt, rm, 0, 0), // LDR
+            5 => arm_extra_ls_reg(cond, 1, 1, 0, 1, rn, rt, rm, 0, 1),   // LDRH
+            6 => arm_ldr_str_reg(cond, 1, 1, 1, 0, 1, rn, rt, rm, 0, 0), // LDRB
+            _ => arm_extra_ls_reg(cond, 1, 1, 0, 1, rn, rt, rm, 1, 1),   // LDRSH
+        };
+        return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
+    }
+
+    // 0110/0111/1000: Load/store word/byte/halfword imm
+    if (u >> 13) == 0b011 {
+        let b = (u >> 12) & 1;
+        let l = (u >> 11) & 1;
+        let imm5 = (u >> 6) & 0x1F;
+        let rn = (u >> 3) & 7;
+        let rt = u & 7;
+        let off = if b == 1 { imm5 } else { imm5 << 2 };
+        let w = arm_ldr_str_imm(cond, 1, 1, b, 0, l, rn, rt, off);
+        return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
+    }
+    if (u >> 12) == 0b1000 {
+        let l = (u >> 11) & 1;
+        let imm5 = ((u >> 6) & 0x1F) << 1;
+        let rn = (u >> 3) & 7;
+        let rt = u & 7;
+        let w = arm_extra_ls_imm(cond, 1, 1, 0, l, rn, rt, imm5, 0, 1);
+        return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
+    }
+
+    // 1001: Load/store SP-relative
+    if (u >> 12) == 0b1001 {
+        let l = (u >> 11) & 1;
+        let rt = (u >> 8) & 7;
+        let imm8 = (u & 0xFF) << 2;
+        let w = arm_ldr_str_imm(cond, 1, 1, 0, 0, l, 13, rt, imm8);
+        return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
+    }
+
+    // 1010: ADR (PC-relative) / ADD SP+imm
+    if (u >> 12) == 0b1010 {
+        let sp_bit = (u >> 11) & 1;
+        let rd = (u >> 8) & 7;
+        let imm8 = u & 0xFF;
+        let arm_imm = scaled_arm_imm(imm8);
+        let rn = if sp_bit == 1 { 13 } else { 15 };
+        let pc_rel = u32::from(sp_bit == 0);
+        let w = arm_dp_imm(cond, 0b0100, 0, rn, rd, arm_imm);
+        return Ok(Decoded::single(2, [pc as u32, 0, pc_rel, w]));
+    }
+
+    // 1011: Miscellaneous 16-bit instructions
+    if (u >> 12) == 0b1011 {
+        // ADD/SUB SP, #imm7
+        if (u & 0xFF00) == 0xB000 {
+            let sub = (u >> 7) & 1;
+            let imm7 = u & 0x7F;
+            let arm_imm = scaled_arm_imm(imm7);
+            let op = if sub == 1 { 0b0010 } else { 0b0100 };
+            let w = arm_dp_imm(cond, op, 0, 13, 13, arm_imm);
+            return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
+        }
+        // CBZ / CBNZ
+        if (u & 0xF500) == 0xB100 {
+            let nz = (u >> 11) & 1;
+            let i = (u >> 9) & 1;
+            let imm5 = (u >> 3) & 0x1F;
+            let rn = u & 7;
+            let target = pc + 4 + (((i << 6) | (imm5 << 1)) as usize);
+            let mut d = Decoded::single(2, [pc as u32, 4, rn | (nz << 4), (target as u32) | 1]);
+            d.targets.push(target);
+            return Ok(d);
+        }
+        // SXTH/SXTB/UXTH/UXTB
+        if (u & 0xFF00) == 0xB200 {
+            let op = (u >> 6) & 3;
+            let rm = (u >> 3) & 7;
+            let rd = u & 7;
+            let base = match op {
+                0 => 0x06BF_0070, // SXTH
+                1 => 0x06AF_0070, // SXTB
+                2 => 0x06FF_0070, // UXTH
+                _ => 0x06EF_0070, // UXTB
+            };
+            let w = (cond << 28) | base | (rd << 12) | rm;
+            return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
+        }
+        // PUSH / POP
+        if (u & 0xFE00) == 0xB400 {
+            let lr = (u >> 8) & 1;
+            let rlist = (u & 0xFF) | (lr << 14);
+            let w = (cond << 28) | 0x092D_0000 | rlist; // STMDB sp!, rlist
+            return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
+        }
+        if (u & 0xFE00) == 0xBC00 {
+            let p_bit = (u >> 8) & 1;
+            let rlist = (u & 0xFF) | (p_bit << 15);
+            let w = (cond << 28) | 0x08BD_0000 | rlist; // LDMIA sp!, rlist
+            let mut d = Decoded::single(2, [pc as u32, 0, 0, w]);
+            if p_bit == 1 && !in_it {
+                d.is_uncond_term = true;
+            }
+            return Ok(d);
+        }
+        // REV / REV16 / REVSH
+        if (u & 0xFF00) == 0xBA00 {
+            let op = (u >> 6) & 3;
+            let rm = (u >> 3) & 7;
+            let rd = u & 7;
+            let base = match op {
+                0 => 0x06BF_0F30, // REV
+                1 => 0x06BF_0FB0, // REV16
+                3 => 0x06FF_0FB0, // REVSH
+                _ => return Err(format!("unsupported Thumb16 misc {u:#06x} at {pc:#x}")),
+            };
+            let w = (cond << 28) | base | (rd << 12) | rm;
+            return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
+        }
+        // IT / Hints (NOP, YIELD, WFE, WFI, SEV)
+        if (u & 0xFF00) == 0xBF00 {
+            let mask = (u & 0xF) as u8;
+            let firstcond = ((u >> 4) & 0xF) as u8;
+            let mut d = Decoded::single(2, [pc as u32, 0, 0, ARM_NOP]);
+            if mask != 0 {
+                d.sets_it = Some((firstcond, mask));
+            }
+            return Ok(d);
+        }
+        return Err(format!("unsupported Thumb16 misc {u:#06x} at {pc:#x}"));
+    }
+
+    // 1100: STMIA / LDMIA
+    if (u >> 12) == 0b1100 {
+        let l = (u >> 11) & 1;
+        let rn = (u >> 8) & 7;
+        let rlist = u & 0xFF;
+        // LDMIA writes back iff Rn not in rlist; STMIA always writes back
+        let wb = if l == 0 || (rlist & (1 << rn)) == 0 {
+            1
+        } else {
+            0
+        };
+        let w =
+            (cond << 28) | (0b100 << 25) | (1 << 23) | (wb << 21) | (l << 20) | (rn << 16) | rlist;
+        return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
+    }
+
+    // 1101: Conditional branch (except 1110 UDF, 1111 SVC)
+    if (u >> 12) == 0b1101 {
+        let bcond = (u >> 8) & 0xF;
+        if bcond < 14 {
+            let imm = sign_extend((u & 0xFF) << 1, 9);
+            let target = (pc as i64 + 4 + imm as i64) as usize;
+            let mut d = Decoded::single(2, [pc as u32, 1, bcond, (target as u32) | 1]);
+            d.targets.push(target);
+            return Ok(d);
+        }
+        if bcond == 15 {
+            let w = (cond << 28) | 0x0F00_0000 | (u & 0xFF);
+            return Ok(Decoded::single(2, [pc as u32, 0, 0, w]));
+        }
+        return Err(format!("unsupported Thumb16 UDF {u:#06x} at {pc:#x}"));
+    }
+
+    // 11100: Unconditional branch B
+    if top5 == 0b11100 {
+        let imm = sign_extend((u & 0x7FF) << 1, 12);
+        let target = (pc as i64 + 4 + imm as i64) as usize;
+        let mut d = Decoded::single(2, [pc as u32, 1, cond, (target as u32) | 1]);
+        d.targets.push(target);
+        if !in_it {
+            d.is_uncond_term = true;
+        }
+        return Ok(d);
+    }
+
+    Err(format!("unsupported Thumb16 {u:#06x} at {pc:#x}"))
+}
+
+fn decode_thumb32(
+    pc: usize,
+    hw1: u16,
+    hw2: u16,
+    cond: u32,
+    in_it: bool,
+) -> Result<Decoded, String> {
+    let h1 = hw1 as u32;
+    let h2 = hw2 as u32;
+    let op1 = (h1 >> 11) & 3;
+    let op2 = (h1 >> 4) & 0x7F;
+    let op = (h2 >> 15) & 1;
+
+    // VFP / NEON / Coprocessor (op1 == 0b11 or op1 == 0b01 with op2 >= 0x40, i.e. hw1 in 0xEC00..0xEFFF or 0xFC00..0xFFFF)
+    if (h1 & 0xEC00) == 0xEC00 {
+        let full = (h1 << 16) | h2;
+        // Unconditional NEON keeps top nibble 0xF; conditional VFP stamps `cond`.
+        let w = if (full >> 28) == 0xF {
+            full
+        } else {
+            (cond << 28) | (full & 0x0FFF_FFFF)
+        };
+        let pc_rel = u32::from(((full >> 16) & 0xF) == 15 && (full & 0x0E00_0000) == 0x0C00_0000);
+        return Ok(Decoded::single(4, [pc as u32, 0, pc_rel, w]));
+    }
+
+    // op1 == 0b01: Load/store multiple, load/store dual/exclusive/table branch, data-processing (shifted reg)
+    if op1 == 0b01 {
+        // Load/store multiple (STM/LDM/PUSH.W/POP.W)
+        if (op2 & 0x64) == 0x00 {
+            let opc = (h1 >> 7) & 3;
+            let w_bit = (h1 >> 5) & 1;
+            let l_bit = (h1 >> 4) & 1;
+            let rn = h1 & 0xF;
+            let rlist = h2;
+            let (p, u) = match opc {
+                1 => (0, 1), // IA
+                2 => (1, 0), // DB
+                _ => {
+                    return Err(format!(
+                        "unsupported Thumb32 LDM/STM {h1:#06x} {h2:#06x} at {pc:#x}"
+                    ));
+                }
+            };
+            let w = (cond << 28)
+                | (0b100 << 25)
+                | (p << 24)
+                | (u << 23)
+                | (w_bit << 21)
+                | (l_bit << 20)
+                | (rn << 16)
+                | rlist;
+            let mut d = Decoded::single(4, [pc as u32, 0, 0, w]);
+            if l_bit == 1 && (rlist & (1 << 15)) != 0 && !in_it {
+                d.is_uncond_term = true;
+            }
+            return Ok(d);
+        }
+
+        // TBB / TBH: 1110 1000 1101 Rn | 1111 0000 000 H Rm
+        if (h1 & 0xFFF0) == 0xE8D0 && (h2 & 0xFFE0) == 0xF000 {
+            let rn = (h1 & 0xF) as u8;
+            let is_tbh = ((h2 >> 4) & 1) != 0;
+            let rm = (h2 & 0xF) as u8;
+            let mut d = Decoded::single(
+                4,
+                [
+                    pc as u32,
+                    5,
+                    rn as u32,
+                    (rm as u32) | (u32::from(is_tbh) << 4),
+                ],
+            );
+            d.is_uncond_term = true;
+            d.is_tbb_tbh = Some((rn, rm, is_tbh));
+            return Ok(d);
+        }
+
+        // LDRD / STRD (immediate)
+        if (op2 & 0x64) == 0x04 && ((op2 & 0x12) != 0) {
+            let p = (h1 >> 8) & 1;
+            let u = (h1 >> 7) & 1;
+            let wb = (h1 >> 5) & 1;
+            let l = (h1 >> 4) & 1;
+            let rn = h1 & 0xF;
+            let rt = (h2 >> 12) & 0xF;
+            let rt2 = (h2 >> 8) & 0xF;
+            let imm = (h2 & 0xFF) << 2;
+            // Match arm32_thumb.py:87-93: split non-writeback pre-indexed LDRD/STRD into 2x LDR/STR when strd or rt != rn.
+            if p == 1 && wb == 0 && (l == 0 || rt != rn) {
+                let off0 = if u == 1 { imm as i32 } else { -(imm as i32) };
+                let off1 = off0 + 4;
+                let mk = |reg: u32, off: i32| {
+                    let (ub, mag) = if off >= 0 {
+                        (1, off as u32)
+                    } else {
+                        (0, (-off) as u32)
+                    };
+                    arm_ldr_str_imm(cond, 1, ub, 0, 0, l, rn, reg, mag)
+                };
+                let pc_rel = u32::from(rn == 15);
+                return Ok(Decoded {
+                    width: 4,
+                    records: vec![
+                        [pc as u32, 0, pc_rel, mk(rt, off0)],
+                        [pc as u32, 0, pc_rel, mk(rt2, off1)],
+                    ],
+                    targets: Vec::new(),
+                    is_uncond_term: false,
+                    is_tbb_tbh: None,
+                    addw_pc: None,
+                    cmp_imm: None,
+                    sets_it: None,
+                });
+            }
+            // Fallback to ARM LDRD/STRD encoding
+            let op_bits = if l == 1 { 0b1101 } else { 0b1111 }; // D0/F0 -> s=1, h=0/1
+            let w = (cond << 28)
+                | (p << 24)
+                | (u << 23)
+                | (1 << 22)
+                | (wb << 21)
+                | (rn << 16)
+                | (rt << 12)
+                | (((imm >> 4) & 0xF) << 8)
+                | (op_bits << 4)
+                | (imm & 0xF);
+            return Ok(Decoded::single(4, [pc as u32, 0, u32::from(rn == 15), w]));
+        }
+
+        // Data-processing (shifted register): op2 in 0x20..0x3F
+        if (op2 & 0x60) == 0x20 {
+            let dp_op = (h1 >> 5) & 0xF;
+            let s = (h1 >> 4) & 1;
+            let rn = h1 & 0xF;
+            let imm3 = (h2 >> 12) & 7;
+            let rd = (h2 >> 8) & 0xF;
+            let imm2 = (h2 >> 6) & 3;
+            let stype = (h2 >> 4) & 3;
+            let rm = h2 & 0xF;
+            let simm = (imm3 << 2) | imm2;
+
+            // ORN (dp_op == 0b0011, rn != 15) -> kind 6 when unshifted & !s & AL
+            if dp_op == 0b0011 && rn != 15 && simm == 0 && stype == 0 && s == 0 && cond == 14 {
+                return Ok(Decoded::single(4, [pc as u32, 6, rd, rn | (rm << 4)]));
+            }
+
+            let (arm_op, eff_rn, eff_rd, eff_s) = match dp_op {
+                0b0000 => {
+                    if rd == 15 && s == 1 {
+                        (0b1000, rn, 0, 1) // TST
+                    } else {
+                        (0b0000, rn, rd, s) // AND
+                    }
+                }
+                0b0001 => (0b1110, rn, rd, s), // BIC
+                0b0010 => {
+                    if rn == 15 {
+                        (0b1101, 0, rd, s) // MOV / shift
+                    } else {
+                        (0b1100, rn, rd, s) // ORR
+                    }
+                }
+                0b0011 => {
+                    if rn == 15 {
+                        (0b1111, 0, rd, s) // MVN
+                    } else {
+                        return Err(format!(
+                            "unsupported shifted/flag ORN {h1:#06x} {h2:#06x} at {pc:#x}"
+                        ));
+                    }
+                }
+                0b0100 => {
+                    if rd == 15 && s == 1 {
+                        (0b1001, rn, 0, 1) // TEQ
+                    } else {
+                        (0b0001, rn, rd, s) // EOR
+                    }
+                }
+                0b1000 => {
+                    if rd == 15 && s == 1 {
+                        (0b1011, rn, 0, 1) // CMN
+                    } else {
+                        (0b0100, rn, rd, s) // ADD
+                    }
+                }
+                0b1010 => (0b0101, rn, rd, s), // ADC
+                0b1011 => (0b0110, rn, rd, s), // SBC
+                0b1101 => {
+                    if rd == 15 && s == 1 {
+                        (0b1010, rn, 0, 1) // CMP
+                    } else {
+                        (0b0010, rn, rd, s) // SUB
+                    }
+                }
+                0b1110 => (0b0011, rn, rd, s), // RSB
+                _ => {
+                    return Err(format!(
+                        "unsupported Thumb32 DP reg {h1:#06x} {h2:#06x} at {pc:#x}"
+                    ));
+                }
+            };
+            let w = arm_dp_reg(cond, arm_op, eff_s, eff_rn, eff_rd, rm, stype, simm);
+            return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+        }
+    }
+
+    // op1 == 0b10: Branches, misc control, data-processing (modified imm / plain binary imm)
+    if op1 == 0b10 {
+        if op == 1 {
+            // Branches and miscellaneous control
+            let b_op2 = (h2 >> 12) & 7;
+            // B<cond>.W: (b_op2 & 5) == 0 and (op2 & 0x38) != 0x38
+            if (b_op2 & 5) == 0 && (op2 & 0x38) != 0x38 {
+                let s_bit = (h1 >> 10) & 1;
+                let bcond = (h1 >> 6) & 0xF;
+                let imm6 = h1 & 0x3F;
+                let j1 = (h2 >> 13) & 1;
+                let j2 = (h2 >> 11) & 1;
+                let imm11 = h2 & 0x7FF;
+                let raw = (s_bit << 20) | (j2 << 19) | (j1 << 18) | (imm6 << 12) | (imm11 << 1);
+                let target = (pc as i64 + 4 + sign_extend(raw, 21) as i64) as usize;
+                let mut d = Decoded::single(4, [pc as u32, 1, bcond, (target as u32) | 1]);
+                d.targets.push(target);
+                return Ok(d);
+            }
+            // B.W: (b_op2 & 5) == 1
+            if (b_op2 & 5) == 1 {
+                let s_bit = (h1 >> 10) & 1;
+                let imm10 = h1 & 0x3FF;
+                let j1 = (h2 >> 13) & 1;
+                let j2 = (h2 >> 11) & 1;
+                let imm11 = h2 & 0x7FF;
+                let i1 = !(j1 ^ s_bit) & 1;
+                let i2 = !(j2 ^ s_bit) & 1;
+                let raw = (s_bit << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1);
+                let target = (pc as i64 + 4 + sign_extend(raw, 25) as i64) as usize;
+                let mut d = Decoded::single(4, [pc as u32, 1, cond, (target as u32) | 1]);
+                d.targets.push(target);
+                if !in_it {
+                    d.is_uncond_term = true;
+                }
+                return Ok(d);
+            }
+            // BL (b_op2 & 5) == 5, BLX (b_op2 & 5) == 4
+            if (b_op2 & 5) == 5 || (b_op2 & 5) == 4 {
+                let is_bl = (b_op2 & 1) == 1;
+                let s_bit = (h1 >> 10) & 1;
+                let imm10 = h1 & 0x3FF;
+                let j1 = (h2 >> 13) & 1;
+                let j2 = (h2 >> 11) & 1;
+                let imm11 = h2 & 0x7FF;
+                let i1 = !(j1 ^ s_bit) & 1;
+                let i2 = !(j2 ^ s_bit) & 1;
+                let raw = if is_bl {
+                    (s_bit << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1)
+                } else {
+                    (s_bit << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | ((imm11 & !1) << 1)
+                };
+                let base_pc = if is_bl { pc + 4 } else { (pc + 4) & !3 };
+                let target = (base_pc as i64 + sign_extend(raw, 25) as i64) as usize;
+                let mut d =
+                    Decoded::single(4, [pc as u32, 2, 4, (target as u32) | u32::from(is_bl)]);
+                if is_bl {
+                    d.targets.push(target);
+                }
+                return Ok(d);
+            }
+            // Hints (NOP.W etc.)
+            if h1 == 0xF3AF && (h2 & 0xFF00) == 0x8000 {
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, ARM_NOP]));
+            }
+            // DMB / DSB / ISB
+            if h1 == 0xF3BF && (h2 & 0xFF00) == 0x8F00 {
+                let opc = (h2 >> 4) & 0xF;
+                let opt = h2 & 0xF;
+                let w = match opc {
+                    4 => 0xF57F_F040 | opt, // DSB
+                    5 => 0xF57F_F050 | opt, // DMB
+                    6 => 0xF57F_F060 | opt, // ISB
+                    _ => ARM_NOP,
+                };
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+            }
+        } else {
+            // op == 0: Data-processing (modified immediate) or (plain binary immediate)
+            let i_bit = (h1 >> 10) & 1;
+            let imm3 = (h2 >> 12) & 7;
+            let rd = (h2 >> 8) & 0xF;
+            let imm8 = h2 & 0xFF;
+            let rn = h1 & 0xF;
+
+            if (op2 & 0x20) == 0 {
+                // Modified immediate
+                let dp_op = (h1 >> 5) & 0xF;
+                let s = (h1 >> 4) & 1;
+                let val = thumb_expand_imm(i_bit, imm3, imm8);
+                let (arm_op, eff_rn, eff_rd, eff_s) = match dp_op {
+                    0b0000 => {
+                        if rd == 15 && s == 1 {
+                            (0b1000, rn, 0, 1) // TST
+                        } else {
+                            (0b0000, rn, rd, s) // AND
+                        }
+                    }
+                    0b0001 => (0b1110, rn, rd, s), // BIC
+                    0b0010 => {
+                        if rn == 15 {
+                            (0b1101, 0, rd, s) // MOV
+                        } else {
+                            (0b1100, rn, rd, s) // ORR
+                        }
+                    }
+                    0b0011 => {
+                        if rn == 15 {
+                            (0b1111, 0, rd, s) // MVN
+                        } else {
+                            return Err(format!("unsupported Thumb32 ORN imm at {pc:#x}"));
+                        }
+                    }
+                    0b0100 => {
+                        if rd == 15 && s == 1 {
+                            (0b1001, rn, 0, 1) // TEQ
+                        } else {
+                            (0b0001, rn, rd, s) // EOR
+                        }
+                    }
+                    0b1000 => {
+                        if rd == 15 && s == 1 {
+                            (0b1011, rn, 0, 1) // CMN
+                        } else {
+                            (0b0100, rn, rd, s) // ADD
+                        }
+                    }
+                    0b1010 => (0b0101, rn, rd, s), // ADC
+                    0b1011 => (0b0110, rn, rd, s), // SBC
+                    0b1101 => {
+                        if rd == 15 && s == 1 {
+                            (0b1010, rn, 0, 1) // CMP
+                        } else {
+                            (0b0010, rn, rd, s) // SUB
+                        }
+                    }
+                    0b1110 => (0b0011, rn, rd, s), // RSB
+                    _ => {
+                        return Err(format!(
+                            "unsupported Thumb32 DP imm {h1:#06x} {h2:#06x} at {pc:#x}"
+                        ));
+                    }
+                };
+                let (arm_op, arm_imm) = encode_dp_imm(arm_op, val).ok_or_else(|| {
+                    format!(
+                        "unencodable ARM imm {val:#x} from Thumb32 {h1:#06x} {h2:#06x} at {pc:#x}"
+                    )
+                })?;
+                let mut d = Decoded::single(
+                    4,
+                    [
+                        pc as u32,
+                        0,
+                        0,
+                        arm_dp_imm(cond, arm_op, eff_s, eff_rn, eff_rd, arm_imm),
+                    ],
+                );
+                if dp_op == 0b1101 && rd == 15 && s == 1 {
+                    d.cmp_imm = Some((rn as u8, val));
+                }
+                return Ok(d);
+            } else {
+                // Plain binary immediate: ADDW / SUBW / MOVW / MOVT / UBFX / SBFX / BFI / BFC
+                let subop = (h1 >> 4) & 0x1F;
+                match subop {
+                    0b00000 | 0b01010 => {
+                        // ADDW (0b00000) / SUBW (0b01010)
+                        let imm12 = (i_bit << 11) | (imm3 << 8) | imm8;
+                        let is_sub = subop == 0b01010;
+                        let arm_imm = encode_arm_imm(imm12).ok_or_else(|| {
+                            format!("unencodable ADDW/SUBW imm {imm12:#x} at {pc:#x}")
+                        })?;
+                        let arm_op = if is_sub { 0b0010 } else { 0b0100 };
+                        let pc_rel = u32::from(rn == 15);
+                        let mut d = Decoded::single(
+                            4,
+                            [
+                                pc as u32,
+                                0,
+                                pc_rel,
+                                arm_dp_imm(cond, arm_op, 0, rn, rd, arm_imm),
+                            ],
+                        );
+                        if !is_sub && rn == 15 {
+                            d.addw_pc = Some((rd as u8, imm12));
+                        }
+                        return Ok(d);
+                    }
+                    0b00100 => {
+                        // MOVW
+                        let imm16 = (rn << 12) | (i_bit << 11) | (imm3 << 8) | imm8;
+                        return Ok(Decoded::single(
+                            4,
+                            [pc as u32, 0, 0, arm_movw(cond, rd, imm16)],
+                        ));
+                    }
+                    0b01100 => {
+                        // MOVT
+                        let imm16 = (rn << 12) | (i_bit << 11) | (imm3 << 8) | imm8;
+                        return Ok(Decoded::single(
+                            4,
+                            [pc as u32, 0, 0, arm_movt(cond, rd, imm16)],
+                        ));
+                    }
+                    0b10100 | 0b11100 => {
+                        // SBFX (0b10100) / UBFX (0b11100)
+                        let lsb = (imm3 << 2) | ((h2 >> 6) & 3);
+                        let widthm1 = h2 & 0x1F;
+                        let base = if subop == 0b10100 {
+                            0x07A0_0050
+                        } else {
+                            0x07E0_0050
+                        };
+                        let w =
+                            (cond << 28) | base | (widthm1 << 16) | (rd << 12) | (lsb << 7) | rn;
+                        return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+                    }
+                    0b10110 => {
+                        // BFI / BFC
+                        let lsb = (imm3 << 2) | ((h2 >> 6) & 3);
+                        let msb = h2 & 0x1F;
+                        let w =
+                            (cond << 28) | 0x07C0_0010 | (msb << 16) | (rd << 12) | (lsb << 7) | rn;
+                        return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // op1 == 0b11: Load/store single, Data-processing (register), Multiply, Long multiply / divide
+    if op1 == 0b11 {
+        // Load/store single data item: (op2 & 0x60) == 0x00
+        if (op2 & 0x60) == 0x00 {
+            let size = (h1 >> 5) & 3; // 0=byte, 1=half, 2=word
+            let l = (h1 >> 4) & 1;
+            let sign_ext = (h1 >> 8) & 1;
+            let u_imm12 = (h1 >> 7) & 1;
+            let rn = h1 & 0xF;
+            let rt = (h2 >> 12) & 0xF;
+
+            // Literal load (rn == 15, l == 1)
+            if rn == 15 && l == 1 {
+                let u = (h1 >> 7) & 1;
+                let imm12 = h2 & 0xFFF;
+                let w = match (size, sign_ext) {
+                    (2, 0) => arm_ldr_str_imm(cond, 1, u, 0, 0, 1, 15, rt, imm12),
+                    (0, 0) => arm_ldr_str_imm(cond, 1, u, 1, 0, 1, 15, rt, imm12),
+                    (0, 1) => arm_extra_ls_imm(cond, 1, u, 0, 1, 15, rt, imm12 & 0xFF, 1, 0),
+                    (1, 0) => arm_extra_ls_imm(cond, 1, u, 0, 1, 15, rt, imm12 & 0xFF, 0, 1),
+                    (1, 1) => arm_extra_ls_imm(cond, 1, u, 0, 1, 15, rt, imm12 & 0xFF, 1, 1),
+                    _ => return Err(format!("unsupported Thumb32 literal load at {pc:#x}")),
+                };
+                return Ok(Decoded::single(4, [pc as u32, 0, 1, w]));
+            }
+
+            if u_imm12 == 1 {
+                // Positive 12-bit immediate
+                let imm12 = h2 & 0xFFF;
+                let w = match (size, sign_ext) {
+                    (2, 0) => arm_ldr_str_imm(cond, 1, 1, 0, 0, l, rn, rt, imm12),
+                    (0, 0) => arm_ldr_str_imm(cond, 1, 1, 1, 0, l, rn, rt, imm12),
+                    (0, 1) if imm12 <= 0xFF => {
+                        arm_extra_ls_imm(cond, 1, 1, 0, 1, rn, rt, imm12, 1, 0)
+                    }
+                    (1, 0) if imm12 <= 0xFF => {
+                        arm_extra_ls_imm(cond, 1, 1, 0, l, rn, rt, imm12, 0, 1)
+                    }
+                    (1, 1) if imm12 <= 0xFF => {
+                        arm_extra_ls_imm(cond, 1, 1, 0, 1, rn, rt, imm12, 1, 1)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "unsupported Thumb32 LS imm12 {h1:#06x} {h2:#06x} at {pc:#x}"
+                        ));
+                    }
+                };
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+            } else if (h2 & 0x0800) != 0 {
+                // 8-bit imm with P/U/W
+                let p = (h2 >> 10) & 1;
+                let u = (h2 >> 9) & 1;
+                // Thumb writes a post-indexed access as P=0 W=1; in ARM P=0 always writes back and W=1 is the unprivileged LDRT/STRT
+                let wb = if p == 1 { (h2 >> 8) & 1 } else { 0 };
+                let imm8 = h2 & 0xFF;
+                let w = match (size, sign_ext) {
+                    (2, 0) => arm_ldr_str_imm(cond, p, u, 0, wb, l, rn, rt, imm8),
+                    (0, 0) => arm_ldr_str_imm(cond, p, u, 1, wb, l, rn, rt, imm8),
+                    (0, 1) => arm_extra_ls_imm(cond, p, u, wb, 1, rn, rt, imm8, 1, 0),
+                    (1, 0) => arm_extra_ls_imm(cond, p, u, wb, l, rn, rt, imm8, 0, 1),
+                    (1, 1) => arm_extra_ls_imm(cond, p, u, wb, 1, rn, rt, imm8, 1, 1),
+                    _ => {
+                        return Err(format!(
+                            "unsupported Thumb32 LS imm8 {h1:#06x} {h2:#06x} at {pc:#x}"
+                        ));
+                    }
+                };
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+            } else if (h2 & 0x0FC0) == 0x0000 {
+                // Register offset (shifted by imm2)
+                let imm2 = (h2 >> 4) & 3;
+                let rm = h2 & 0xF;
+                let w = match (size, sign_ext) {
+                    (2, 0) => arm_ldr_str_reg(cond, 1, 1, 0, 0, l, rn, rt, rm, 0, imm2),
+                    (0, 0) => arm_ldr_str_reg(cond, 1, 1, 1, 0, l, rn, rt, rm, 0, imm2),
+                    (0, 1) if imm2 == 0 => arm_extra_ls_reg(cond, 1, 1, 0, 1, rn, rt, rm, 1, 0),
+                    (1, 0) if imm2 == 0 => arm_extra_ls_reg(cond, 1, 1, 0, l, rn, rt, rm, 0, 1),
+                    (1, 1) if imm2 == 0 => arm_extra_ls_reg(cond, 1, 1, 0, 1, rn, rt, rm, 1, 1),
+                    _ => {
+                        return Err(format!(
+                            "unsupported Thumb32 LS reg {h1:#06x} {h2:#06x} at {pc:#x}"
+                        ));
+                    }
+                };
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+            }
+        }
+
+        // Data-processing (register): op2 in 0x20..0x2F (shifts, SXTH/UXTH/SXTB/UXTB, REV/CLZ/RBIT)
+        if (op2 & 0x70) == 0x20 {
+            let dp_op1 = (h1 >> 4) & 0xF;
+            let rn = h1 & 0xF;
+            let rd = (h2 >> 8) & 0xF;
+            let dp_op2 = (h2 >> 4) & 0xF;
+            let rm = h2 & 0xF;
+
+            // Register-controlled shifts: dp_op1 in 0..7, dp_op2 == 0
+            if dp_op1 <= 7 && dp_op2 == 0 {
+                let stype = dp_op1 >> 1;
+                let s = dp_op1 & 1;
+                let w = arm_dp_reg_shift(cond, 0b1101, s, 0, rd, rn, stype, rm);
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+            }
+            // SXTH/UXTH/SXTB/UXTB (.W), and with a register other than PC in Rn their adding forms SXTAH/UXTAH/SXTAB/UXTAB
+            if (dp_op2 & 0xC) == 0x8 && dp_op1 <= 7 {
+                let rot = (dp_op2 & 3) << 10;
+                let base = match dp_op1 {
+                    0 => 0x06BF_0070, // SXTH
+                    1 => 0x06FF_0070, // UXTH
+                    4 => 0x06AF_0070, // SXTB
+                    5 => 0x06EF_0070, // UXTB
+                    _ => {
+                        return Err(format!(
+                            "unsupported Thumb32 ext {h1:#06x} {h2:#06x} at {pc:#x}"
+                        ));
+                    }
+                };
+                let w = (cond << 28) | (base & !0x000F_0000) | (rn << 16) | (rd << 12) | rot | rm;
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+            }
+            // REV / REV16 / RBIT / REVSH / CLZ
+            if dp_op1 == 0b1001 && (dp_op2 & 0xC) == 0x8 {
+                let base = match dp_op2 & 3 {
+                    0 => 0x06BF_0F30, // REV
+                    1 => 0x06BF_0FB0, // REV16
+                    2 => 0x06FF_0F30, // RBIT
+                    _ => 0x06FF_0FB0, // REVSH
+                };
+                let w = (cond << 28) | base | (rd << 12) | rm;
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+            }
+            if dp_op1 == 0b1011 && dp_op2 == 0b1000 {
+                let w = (cond << 28) | 0x016F_0F10 | (rd << 12) | rm; // CLZ
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+            }
+        }
+
+        // Multiply / MLA / MLS: op2 in 0x30..0x37
+        if (op2 & 0x78) == 0x30 {
+            let mop1 = (h1 >> 4) & 7;
+            let rn = h1 & 0xF;
+            let ra = (h2 >> 12) & 0xF;
+            let rd = (h2 >> 8) & 0xF;
+            let mop2 = (h2 >> 4) & 3;
+            let rm = h2 & 0xF;
+            if mop1 == 0 && mop2 == 0 {
+                let w = if ra == 15 {
+                    (cond << 28) | (rd << 16) | (rm << 8) | 0x90 | rn // MUL
+                } else {
+                    (cond << 28) | 0x0020_0090 | (rd << 16) | (ra << 12) | (rm << 8) | rn // MLA
+                };
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+            }
+            if mop1 == 0 && mop2 == 1 {
+                let w = (cond << 28) | 0x0060_0090 | (rd << 16) | (ra << 12) | (rm << 8) | rn; // MLS
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+            }
+        }
+
+        // Long multiply / SDIV / UDIV: op2 in 0x38..0x3F
+        if (op2 & 0x78) == 0x38 {
+            let mop1 = (h1 >> 4) & 7;
+            let rn = h1 & 0xF;
+            let rdlo = (h2 >> 12) & 0xF;
+            let rdhi = (h2 >> 8) & 0xF;
+            let mop2 = (h2 >> 4) & 0xF;
+            let rm = h2 & 0xF;
+            if mop1 == 0b000 && mop2 == 0 {
+                let w = (cond << 28) | 0x00C0_0090 | (rdhi << 16) | (rdlo << 12) | (rm << 8) | rn; // SMULL
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+            }
+            if mop1 == 0b010 && mop2 == 0 {
+                let w = (cond << 28) | 0x0080_0090 | (rdhi << 16) | (rdlo << 12) | (rm << 8) | rn; // UMULL
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+            }
+            if mop1 == 0b100 && mop2 == 0 {
+                let w = (cond << 28) | 0x00E0_0090 | (rdhi << 16) | (rdlo << 12) | (rm << 8) | rn; // SMLAL
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+            }
+            if mop1 == 0b110 && mop2 == 0 {
+                let w = (cond << 28) | 0x00A0_0090 | (rdhi << 16) | (rdlo << 12) | (rm << 8) | rn; // UMLAL
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+            }
+            if mop1 == 0b001 && mop2 == 0xF {
+                let w = (cond << 28) | 0x0710_F010 | (rdhi << 16) | (rm << 8) | rn; // SDIV
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+            }
+            if mop1 == 0b011 && mop2 == 0xF {
+                let w = (cond << 28) | 0x0730_F010 | (rdhi << 16) | (rm << 8) | rn; // UDIV
+                return Ok(Decoded::single(4, [pc as u32, 0, 0, w]));
+            }
+        }
+    }
+
+    Err(format!(
+        "unsupported Thumb32 {h1:#06x} {h2:#06x} at {pc:#x}"
+    ))
+}
+
+/// Discover reachable Thumb blocks from ARM `BLX <imm>` roots in `text` and lower them to
+/// sorted 16-byte `(pc, kind, arg, word)` records for `arm32_xlate`.
+pub fn lower_thumb_records(text: &[u8]) -> Result<Vec<u8>, String> {
+    let mut todo: BTreeSet<usize> = find_roots(text).into_iter().collect();
+    if todo.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen: BTreeMap<usize, Decoded> = BTreeMap::new();
+    while let Some(start) = todo.pop_first() {
+        if seen.contains_key(&start) || start >= text.len() {
+            continue;
+        }
+        let limit = (start + 65536).min(text.len());
+        let mut pc = start;
+        let mut it_cond: u8 = 0;
+        let mut it_mask: u8 = 0;
+
+        while pc + 2 <= limit {
+            if seen.contains_key(&pc) {
+                break;
+            }
+            let in_it = it_mask != 0;
+            let cond = if in_it {
+                let c = it_cond as u32;
+                if (it_mask & 0x7) == 0 {
+                    it_mask = 0;
+                } else {
+                    it_cond = (it_cond & 0xE) | ((it_mask >> 3) & 1);
+                    it_mask = (it_mask << 1) & 0xF;
+                }
+                c
+            } else {
+                14
+            };
+
+            let hw1 = u16::from_le_bytes([text[pc], text[pc + 1]]);
+            let is32 = matches!(hw1 >> 11, 0b11101..=0b11111);
+            let dec = if is32 {
+                if pc + 4 > text.len() {
+                    break;
+                }
+                let hw2 = u16::from_le_bytes([text[pc + 2], text[pc + 3]]);
+                decode_thumb32(pc, hw1, hw2, cond, in_it)?
+            } else {
+                decode_thumb16(pc, hw1, cond, in_it)?
+            };
+
+            if let Some((c, m)) = dec.sets_it {
+                it_cond = c;
+                it_mask = m;
+            }
+            for &t in &dec.targets {
+                if !seen.contains_key(&t) && t < text.len() {
+                    todo.insert(t);
+                }
+            }
+
+            if let Some((base, idx, is_tbh)) = dec.is_tbb_tbh {
+                // Match arm32_thumb.py:45-61: discover jump table base & bound from preceding ADDW + CMP.
+                let mut table: Option<usize> = if base == 15 { Some(pc + 4) } else { None };
+                let lo = pc.saturating_sub(128);
+                let mut p = pc;
+                while p >= lo + 2 {
+                    p -= 2;
+                    let Some(prev) = seen.get(&p) else { continue };
+                    if let Some((rd, imm)) = prev.addw_pc
+                        && rd == base
+                    {
+                        table = Some(((p + 4) & !3) + imm as usize);
+                    }
+                    if let Some((rn, imm)) = prev.cmp_imm
+                        && rn == idx
+                    {
+                        let n = imm as usize + 1;
+                        let esz = if is_tbh { 2 } else { 1 };
+                        if let Some(tbl) = table
+                            && n > 0
+                            && n <= 65536
+                            && tbl + n * esz <= text.len()
+                        {
+                            for i in 0..n {
+                                let v = if is_tbh {
+                                    u16::from_le_bytes([text[tbl + i * 2], text[tbl + i * 2 + 1]])
+                                        as usize
+                                } else {
+                                    text[tbl + i] as usize
+                                };
+                                let tgt = pc + 4 + 2 * v;
+                                if !seen.contains_key(&tgt) && tgt < text.len() {
+                                    todo.insert(tgt);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+                seen.insert(pc, dec);
+                break;
+            }
+
+            let width = dec.width as usize;
+            let stop = dec.is_uncond_term;
+            seen.insert(pc, dec);
+            if stop {
+                break;
+            }
+            pc += width;
+        }
+    }
+
+    // Completeness check matching arm32_thumb.py:65-67.
+    for (&pc, dec) in &seen {
+        if !seen.contains_key(&(pc + dec.width as usize)) && !dec.is_uncond_term {
+            return Err(format!("incomplete Thumb block after {pc:#x}"));
+        }
+    }
+
+    let mut out = Vec::with_capacity(seen.len() * 16);
+    for dec in seen.values() {
+        for rec in &dec.records {
+            for word in rec {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Forms Ni no Kuni 1.0.0 has in its Thumb code and 1.0.2 does not all reach; the words are the ones `arm32_thumb.py` gets from clang.
+    #[test]
+    fn inverted_immediates_extend_and_add_post_index_and_unaligned_pc() {
+        let mut text = 0xFA00_0002u32.to_le_bytes().to_vec(); // BLX 0x10
+        text.resize(0x10, 0);
+        for h in [
+            0xB500u16, // push {lr}
+            0x4479,    // add r1, pc (at 0x12: PC must not be aligned down)
+            0xF04F, 0x33FF, // mov.w r3, #-1
+            0xFA50, 0xF381, // uxtab r3, r0, r1
+            0xF811, 0x5B01, // ldrb r5, [r1], #1
+            0xA903, // add r1, sp, #12
+            0xBD00, // pop {pc}
+        ] {
+            text.extend_from_slice(&h.to_le_bytes());
+        }
+        let out = lower_thumb_records(&text).unwrap();
+        let recs: Vec<u32> = out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let want: [ThumbRecord; 7] = [
+            [0x10, 0, 0, 0xE92D_4000],
+            [0x12, 0, 0, 0xE081_100F],
+            [0x14, 0, 0, 0xE3E0_3000], // mvn r3, #0
+            [0x18, 0, 0, 0xE6E0_3071],
+            [0x1C, 0, 0, 0xE4D1_5001],
+            [0x20, 0, 0, 0xE28D_100C],
+            [0x22, 0, 0, 0xE8BD_8000],
+        ];
+        assert_eq!(recs, want.concat());
+    }
+}

@@ -14,22 +14,31 @@ mod aoc;
 mod astral;
 mod botw;
 mod cyberpunk;
+mod cybersleuth;
 mod darksouls;
 mod engine;
+mod f0e0;
+mod ff7;
+mod ffcc;
 mod fft;
 mod grime2;
 mod hades;
-mod kirby;
+mod j5;
 mod luigi3;
+mod mcd2;
 mod mkworld;
 mod ocarina;
 mod ori;
+mod origami;
 mod peacewalker;
 mod pikmin4;
 mod pokopia;
 mod rsaga3;
+mod rtk14;
+mod ruina;
 mod skyrim;
 mod sports;
+mod starfield;
 mod storm4;
 mod stormconn;
 mod tetris;
@@ -37,6 +46,8 @@ mod tomodachi;
 mod torna;
 mod totk;
 mod ttyd;
+mod vc4;
+mod xc3;
 mod xenox;
 
 #[cfg(test)]
@@ -62,31 +73,43 @@ pub struct GamePort {
 pub static PORTS: &[&GamePort] = &[
     &grime2::PORT,
     &skyrim::PORT,
+    &cybersleuth::PORT,
+    &j5::PORT,
     &aoc::PORT,
     &fft::PORT,
     &storm4::PORT,
+    &storm4::PORT_EU,
     &xenox::PORT,
     &darksouls::PORT,
-    &storm4::PORT_EU,
+    &vc4::PORT,
     &tomodachi::PORT,
     &acnh::PORT,
+    &xc3::PORT,
     &astral::PORT,
     &botw::PORT,
     &ori::PORT,
     &peacewalker::PORT,
     &hades::PORT,
-    &kirby::PORT,
+    &origami::PORT,
+    &ff7::PORT,
+    &mcd2::PORT,
     &pikmin4::PORT,
     &peacewalker::PORT_JP,
     &torna::PORT,
+    &ffcc::PORT,
     &rsaga3::PORT,
     &stormconn::PORT,
     &sports::PORT,
     &luigi3::PORT,
     &tetris::PORT,
+    &ruina::PORT,
+    &torna::PORT_XC2,
     &ttyd::PORT,
+    &rtk14::PORT,
+    &f0e0::PORT,
     &totk::PORT,
     &ocarina::PORT,
+    &starfield::PORT,
     &pokopia::PORT,
     &mkworld::PORT,
     &cyberpunk::PORT,

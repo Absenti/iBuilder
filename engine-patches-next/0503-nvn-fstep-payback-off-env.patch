@@ -1,31 +1,5 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
-# Re-cut note: RECUT: DM_FPS_PAYBACK is not upstream: kept, next to upstream's settle / sgrace
-#
-# --- header of the shipped patch (engine-patches/0503-nvn-fstep-payback-off-env.patch), unchanged ---
-# nvn/frame-step: DM_FPS_PAYBACK=off, a late frame's lost time is let go instead of paid back with a longer step
-#
-# Source:    https://github.com/cheemu21/kid-with-sword-remake  branch L, commit d5cca2772f7960122d776008fbbc5cc01d0acfed ("V17: a steady 30 fps on the iPhone", 2026-11-09,
-#            cherry picked from 48b9ecbebf4f5cbfd36ca129ca37f8b7f5c5a12c)
-# Author:    cheemu21 (the commit; Co-Authored-By: Claude Opus 5.5 in the original)
-# Licence:   MIT, Copyright (c) 2026 seedds and contributors (nxnative LICENSE; the fork is MIT too); the attribution above is kept as the licence asks.
-#
-# WHAT IT CHANGES (dm/gfx/nvn/hle_nvn.c, nvn_fstep.h)
-#   Only the first part of V17 (the frame step's payback). The other two parts need no code here: the display-link latency is DM_PRESENT_LATENCY=2 (already in the engine) and frame
-#   buffering is DM_PRESENT_SNAP=1 (already in the engine). The fork made them profile keys (link_latency30, present_snap) which need game.py headers; this patch is env only.
-#   fstep_payback(): DM_FPS_PAYBACK (on by default). nvn_fstep: with nopay set, the debt of a late frame is added to "dropped" and zeroed before the step is chosen, so the step stays
-#   the hold's k. With payback (the engine's default) a late frame is followed by a step of k + 1 vsyncs: at a 30 fps cap the game's time advances by 3 vsyncs for 2 shown, a half-frame
-#   jump in motion; the fork counted 109 of them in 40 s on an iPhone 18 Pro whose GPU clock iOS had lowered (log 60, render scale 0.25).
-# DEFAULT: on = today's behaviour, byte for byte (nopay is 0). DM_FPS_PAYBACK=off (or 0) turns the payback off.
-# Cost: the game runs slower than real time by the time late frames lost (as on the console), instead of jumping.
-# Shader chain: not touched. Test: the fork's t_fstep cases were not ported. Checked: patch -p1 --forward --dry-run, no fuzz, on the tree + 0401..0415. NOT run on a device.
-# Use: DM_FPS_PAYBACK=off in app/profiles/0400486024DEC000.env.txt (with DM_FPS_TARGET=30, which it already sets).
-
-# REVISION 2 (2026-11-21, review L7): DM_FPS_PAYBACK is read by dm/host/dm_envflag.h (engine-patches/0415, needed before this patch): off / 0 / false / no turn the payback off
-#   (were "off" and "0" only), on / 1 / true / yes and unset keep it; anything else is logged and keeps it. The reading itself is t_env_flag's (102 checks).
-
 diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
-index 537add9..c52f79b 100644
+index 0a1d061..31e0bda 100644
 --- a/dm/gfx/nvn/hle_nvn.c
 +++ b/dm/gfx/nvn/hle_nvn.c
 @@ -9,6 +9,7 @@
@@ -36,7 +10,7 @@ index 537add9..c52f79b 100644
  #include "nvn_protos.h"
  #include "nvn_count.h"
  #include "nvn_tex.h"
-@@ -3583,6 +3584,18 @@ static int fstep_kmax(int c, const char **why) {
+@@ -3600,6 +3601,18 @@ static int fstep_kmax(int c, const char **why) {
      if (kmin >= 2 * kv) { *why = "the 30 fps cap's display link runs at 30 Hz, where a hold of 3 would take 66.7 ms; late frames are shown at the next vsync of a 60 Hz link instead"; return 2 * kv; }
      *why = "the games' own interval logic uses 1-3"; return FSTEP_MAX * kv;
  }
@@ -55,7 +29,7 @@ index 537add9..c52f79b 100644
  // Once per present, before this frame's period is taken. Integer steps use max(CPU work, GPU work) to decide the hold.
  // An elapsed-time step uses the interval between frame starts, including pacing and GPU waits.
  static void fstep_tick(const win_t *o, int c) {
-@@ -3677,6 +3690,7 @@ static void fstep_tick(const win_t *o, int c) {
+@@ -3694,6 +3707,7 @@ static void fstep_tick(const win_t *o, int c) {
      // A probe's grace lasts while its frames keep getting cheaper (nvn_fstep.h FSTEP_RAMP): macOS raises the GPU clock for the shorter deadline over seconds, not the iPhone's 30 frames
      // (Breath of the Wild on an M5 Pro: the probe's 33 frames took the clock 338 → 432 MHz and its GPU time 24.8 → 18.5 ms, then it failed at 22 ms frames; hold 1 needed about 560 MHz)
      g_fs.ramp = mtl_probe_ramp_on();

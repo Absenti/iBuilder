@@ -20,7 +20,7 @@ const PARTS: u64 = 64;
 #[derive(Clone)]
 pub enum Special {
     /// `(file, member names)`
-    Zip(FileRef, Vec<String>),
+    Zip(FileRef, Vec<ZipEntry>),
     /// `(pak, entries)`: `(path hash, offset, stored length, length, attributes)`
     Kpka(FileRef, Vec<KEntry>),
     /// `(bdt, entries)`: `(path hash, offset, size)`
@@ -53,6 +53,8 @@ pub enum Special {
     Lspk(crate::lspk::LspkJob),
     /// a range of a Ubisoft Anvil / Scimitar forge's entries (`forge_jobs`, forge.rs)
     Forge(crate::forge::ForgeJob),
+    /// a chunk of a Koei Tecmo RDB (IDRK / PDRK) archive's entries, streamed so giant RDBs (e.g. Pokopia, 130k+ shaders) merge straight to Spill in bounded RAM
+    Idrk(FileRef, Vec<(u64, u64, u32)>),
 }
 
 impl Special {
@@ -75,6 +77,7 @@ impl Special {
             Special::Rpf(j) => &j.file,
             Special::Lspk(j) => &j.file,
             Special::Forge(j) => &j.file,
+            Special::Idrk(f, _) => f,
         }
     }
 
@@ -83,7 +86,7 @@ impl Special {
         match self {
             Special::Zip(f, n) => {
                 std::iter::once(format!("zip:{}:{}:{}", f.root, f.rel, f.loc.len()))
-                    .chain(n.iter().cloned())
+                    .chain(n.iter().map(|e| e.name.clone()))
                     .collect()
             }
             Special::Kpka(f, e) => {
@@ -125,6 +128,17 @@ impl Special {
             Special::Rpf(j) => j.identity(),
             Special::Lspk(j) => j.identity(),
             Special::Forge(j) => j.identity(),
+            Special::Idrk(f, e) => {
+                let first = e.first().map_or(0, |x| x.0);
+                let last = e.last().map_or(0, |x| x.1);
+                vec![format!(
+                    "idrk:{}:{}:{}:{}:{first:#x}:{last:#x}",
+                    f.root,
+                    f.rel,
+                    f.loc.len(),
+                    e.len()
+                )]
+            }
         }
     }
 }
@@ -383,7 +397,7 @@ pub fn zip_member_viper(
     } else {
         lname.iter().map(|&b| b as char).collect()
     };
-    if lname != e.name {
+    if lname != e.name && lname.replace('\\', "/") != e.name.replace('\\', "/") {
         red!(
             "BadZipFile: File name in directory '{}' and header '{lname}' differ.",
             e.name
@@ -396,12 +410,19 @@ pub fn zip_member_viper(
     let data = match e.method {
         0 => raw,
         8 => {
-            let z = crate::inflate::run(&raw, crate::inflate::Wrap::Raw, None)
-                .map_err(|x| Failure::Red(format!("zlib.error: {x}")))?;
-            if !z.eof {
-                red!("EOFError: Compressed file ended before the end-of-stream marker was reached");
+            if e.csize == 0 && e.size == 0 {
+                // CryEngine marks empty placeholders in .pak ZIPs as Deflate without storing a stream.
+                Vec::new()
+            } else {
+                let z = crate::inflate::run(&raw, crate::inflate::Wrap::Raw, None)
+                    .map_err(|x| Failure::Red(format!("zlib.error: {x}")))?;
+                if !z.eof {
+                    red!(
+                        "EOFError: Compressed file ended before the end-of-stream marker was reached"
+                    );
+                }
+                z.out
             }
-            z.out
         }
         12 => {
             crate::bzip2::decompress(&raw).map_err(|x| Failure::Red(format!("BZip2Error: {x}")))?
@@ -1460,7 +1481,7 @@ pub fn plan_env(
     }
 
     // zip_jobs
-    let mut zs: Vec<(&FileRef, Vec<(String, u64)>)> = Vec::new();
+    let mut zs: Vec<(&FileRef, Vec<ZipEntry>)> = Vec::new();
     for f in files {
         let h = head(f, 4);
         if h != b"PK\x03\x04" && h != b"VZIP" {
@@ -1468,13 +1489,22 @@ pub fn plan_env(
         }
         let src = f.loc.open().map_err(io)?;
         match zip_entries(&src) {
-            Ok(es) => zs.push((
-                f,
-                es.iter()
+            Ok(es) => {
+                // Preserve exact last-entry-wins semantics for duplicate names, in original order.
+                let mut last_idx: std::collections::HashMap<&str, usize> =
+                    std::collections::HashMap::with_capacity(es.len());
+                for (i, e) in es.iter().enumerate() {
+                    if !e.name.ends_with('/') {
+                        last_idx.insert(e.name.as_str(), i);
+                    }
+                }
+                let resolved: Vec<ZipEntry> = es
+                    .iter()
                     .filter(|e| !e.name.ends_with('/'))
-                    .map(|e| (e.name.clone(), e.size))
-                    .collect(),
-            )),
+                    .map(|e| es[last_idx[e.name.as_str()]].clone())
+                    .collect();
+                zs.push((f, resolved));
+            }
             Err(e) => log(&format!(
                 "[RED] /{}: the zip cannot be read ({e}); scanned as one file",
                 f.rel
@@ -1482,13 +1512,13 @@ pub fn plan_env(
         }
     }
     if !zs.is_empty() {
-        let total: u64 = zs.iter().flat_map(|z| z.1.iter().map(|e| e.1)).sum();
+        let total: u64 = zs.iter().flat_map(|z| z.1.iter().map(|e| e.size)).sum();
         let step = total as f64 / PARTS as f64;
         for (f, es) in &zs {
             let (mut cur, mut size) = (Vec::new(), 0u64);
-            for (nm, n) in es {
-                cur.push(nm.clone());
-                size += n;
+            for e in es {
+                cur.push(e.clone());
+                size += e.size;
                 if size as f64 >= step {
                     jobs.push(Special::Zip((*f).clone(), std::mem::take(&mut cur)));
                     size = 0;
@@ -1552,6 +1582,43 @@ pub fn plan_env(
         let (lj, lt) = crate::lspk::plan(files, path_of);
         jobs.extend(lj.into_iter().map(Special::Lspk));
         taken.extend(lt);
+    }
+    // Koei Tecmo RDB (IDRK / PDRK): chunk large archives so each job stays in bounded RAM and streams straight into Spill
+    const IDRK_CHUNK_BYTES: u64 = 8 << 20;
+    const IDRK_CHUNK_ENTRIES: usize = 64;
+    for f in files {
+        if taken.contains(&key(f)) || f.loc.len() < (1 << 20) {
+            continue;
+        }
+        let Ok(src) = f.loc.open() else { continue };
+        let Ok(head) = src.read(0, 8) else { continue };
+        if head.as_slice() != IDRK && head.as_slice() != PDRK {
+            continue;
+        }
+        let Ok(entries) = idrk_entries(&src) else {
+            continue;
+        };
+        if entries.len() <= 1 {
+            continue;
+        }
+        let mut cur: Vec<(u64, u64, u32)> = Vec::new();
+        let mut cur_bytes: u64 = 0;
+        for e in entries {
+            let sz = e.1.saturating_sub(e.0);
+            if !cur.is_empty()
+                && (cur.len() >= IDRK_CHUNK_ENTRIES
+                    || cur_bytes.saturating_add(sz) > IDRK_CHUNK_BYTES)
+            {
+                jobs.push(Special::Idrk(f.clone(), std::mem::take(&mut cur)));
+                cur_bytes = 0;
+            }
+            cur.push(e);
+            cur_bytes = cur_bytes.saturating_add(sz);
+        }
+        if !cur.is_empty() {
+            jobs.push(Special::Idrk(f.clone(), cur));
+        }
+        taken.insert(key(f));
     }
     Ok(Plan {
         jobs,
@@ -1617,18 +1684,27 @@ pub fn run(cx: &Ctx<'_>, job: &Special) -> Result<FileResult, Failure> {
         let out = crate::cpk::d3cpk_shaders(cx, j)?;
         return finish(cx, &j.file.rel, out, std::iter::empty(), Trees::new());
     }
+    if let Special::Idrk(f, entries) = job {
+        let src = f
+            .loc
+            .open()
+            .map_err(|e| Failure::Red(format!("OSError: {e}")))?;
+        let label = format!("/{}", f.rel);
+        let mut out = Vec::new();
+        idrk_entries_shaders(&src, entries, &label, &mut out)?;
+        return finish(cx, &f.rel, out, std::iter::empty(), Trees::new());
+    }
     let (f, found) = match job {
-        Special::Zip(f, names) => {
+        Special::Zip(f, ents) => {
             let src = f
                 .loc
                 .open()
                 .map_err(|e| Failure::Red(format!("OSError: {e}")))?;
             let viper = src.read(0, 4).ok().as_deref() == Some(b"VZIP");
-            let entries =
-                zip_entries(&src).map_err(|e| Failure::Red(format!("BadZipFile: {e}")))?;
             let mut out = Vec::new();
-            for nm in names {
-                let d = zip_member_viper(&src, &entries, nm, viper)?;
+            for e in ents {
+                let nm = &e.name;
+                let d = zip_member_viper(&src, std::slice::from_ref(e), nm, viper)?;
                 let label = format!("/{}/{nm}", f.rel);
                 let base = nm
                     .replace('\\', "/")
@@ -1788,7 +1864,7 @@ pub fn run(cx: &Ctx<'_>, job: &Special) -> Result<FileResult, Failure> {
         Special::Rpf(j) => (&j.file, crate::rpf6::shaders(cx, j)?),
         Special::Lspk(j) => (&j.file, crate::lspk::shaders(cx, j)?),
         Special::Forge(j) => (&j.file, crate::forge::shaders(cx, j)?),
-        Special::Ue(_) | Special::Cpk(_) | Special::D3(_) => {
+        Special::Ue(_) | Special::Cpk(_) | Special::D3(_) | Special::Idrk(_, _) => {
             red!("an Unreal pak or CPK job reached the archive readers") // handled above
         }
     };
@@ -1951,5 +2027,104 @@ mod tests {
         let inner_m = bnd4_members(&outer_m[0].1, "/inner").unwrap();
         assert_eq!(inner_m[0].0, "sub/v.cgsb");
         assert_eq!(cgsb_shader(&inner_m[0].1, "/sub").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn zip_empty_deflate_placeholder_succeeds() {
+        let name = b"empty.fxcb";
+        let mut zip = Vec::new();
+        // Local file header: method=8 (Deflate), csize=0, size=0, crc=0
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&8u16.to_le_bytes()); // Deflate
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes()); // crc
+        zip.extend_from_slice(&0u32.to_le_bytes()); // csize
+        zip.extend_from_slice(&0u32.to_le_bytes()); // size
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name);
+        let cd_off = zip.len() as u32;
+        // Central directory header
+        let mut cd = Vec::new();
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&8u16.to_le_bytes()); // Deflate
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes()); // crc
+        cd.extend_from_slice(&0u32.to_le_bytes()); // csize
+        cd.extend_from_slice(&0u32.to_le_bytes()); // size
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        cd.extend_from_slice(name);
+        let cd_sz = cd.len() as u32;
+        zip.extend_from_slice(&cd);
+        // EOCD
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_sz.to_le_bytes());
+        zip.extend_from_slice(&cd_off.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let src = crate::source::MemSource(&zip);
+        let entries = zip_entries(&src).unwrap();
+        assert_eq!(
+            zip_member(&src, &entries, "empty.fxcb").unwrap(),
+            Vec::<u8>::new()
+        );
+    }
+
+    #[test]
+    fn an_rdb_is_cut_into_small_jobs_that_miss_and_repeat_no_entry() {
+        // entries stored as they are: a 0x30-byte header, then the data; one is bigger than a whole job may be
+        let mut d = Vec::new();
+        let mut entry = |n: usize| {
+            let at = d.len();
+            d.extend_from_slice(crate::archive::IDRK);
+            d.extend_from_slice(&((0x30 + n) as u64).to_le_bytes());
+            d.extend_from_slice(&(n as u64).to_le_bytes());
+            d.resize(at + 0x30 + n, 0);
+        };
+        (0..150).for_each(|_| entry(0x2000));
+        entry(9 << 20);
+        (0..5).for_each(|_| entry(3 << 20));
+        let path =
+            std::env::temp_dir().join(format!("ibuilder-rdb-jobs-{}.rdb", std::process::id()));
+        std::fs::write(&path, &d).unwrap();
+        let f = FileRef {
+            root: 0,
+            rel: "a.rdb".into(),
+            loc: crate::image::Loc::Path(path.clone(), d.len() as u64),
+        };
+        let plan = plan(std::slice::from_ref(&f), &|_: &str| {});
+        let whole = idrk_entries(&f.loc.open().unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let plan = plan.map_err(|_| "plan").unwrap();
+        assert!(plan.taken.contains(&(0, "a.rdb".to_string())));
+        let mut got = Vec::new();
+        let mut sizes = Vec::new();
+        let mut ids = HashSet::new();
+        for j in &plan.jobs {
+            assert!(ids.insert(j.identity()), "two jobs share one identity");
+            let Special::Idrk(_, e) = j else {
+                panic!("another reader took the RDB")
+            };
+            sizes.push(e.len());
+            got.extend_from_slice(e);
+        }
+        assert_eq!(whole.len(), 156);
+        assert_eq!(got, whole);
+        assert_eq!(sizes, [64, 64, 22, 1, 2, 2, 1]);
     }
 }

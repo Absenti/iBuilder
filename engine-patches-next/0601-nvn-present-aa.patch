@@ -1,0 +1,245 @@
+diff --git a/dm/gfx/msl/present.metal b/dm/gfx/msl/present.metal
+index 27e7ff2..3a153c5 100644
+--- a/dm/gfx/msl/present.metal
++++ b/dm/gfx/msl/present.metal
+@@ -10,7 +10,7 @@ using namespace metal;
+ struct V { float4 p [[position]]; float2 uv; };
+ vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = uv; return o; }
+ // 16 floats (nvn_mtl.m present_uniforms): the crop's rectangle and its clamped edges in texture coordinates; BT.2446's terms for the peak L_HDR in nits (mtld3d hdr_uniforms:
+-// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); pq.x: paper white W in nits, pq.y: RCAS sharpening strength 0..1 (DM_PRESENT_SHARP), pq.zw spare
++// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); pq.x: paper white W in nits, pq.y: RCAS sharpening strength 0..1 (DM_PRESENT_SHARP), pq.z: 1 = FXAA (DM_PRESENT_AA), pq.w spare
+ struct Crop { float4 rect; float4 edge; float4 itm; float4 pq; };
+ // Minification: texels per pixel the filter widens to at most (smaller pictures alias a little again). A radius-1 tent
+ // spans at most 2 * 3 = 6 texels an axis (3 bilinear fetches, 9 in 2D; at most 4 in 2D up to 2:1).
+@@ -57,8 +57,7 @@ static float4 sample_row(texture2d<float> t, sampler s, float3 px, float3 wx, fl
+ // Every route samples through it, so the HDR routes filter the window's stored values (sRGB or PQ codes) as fs does
+ // 5-tap Robust Contrast-Adaptive Sharpening (MIT, FSR1 RCAS formulation) when DM_PRESENT_SHARP > 0
+ static float rcas_luma(float3 c) { return 0.5f * c.g + 0.25f * (c.r + c.b); }
+-static float3 rcas_sample(texture2d<float> t, sampler s, float2 uv, float2 inv_size, float4 edge, float sharp) {
+-    float3 e = t.sample(s, clamp(uv, edge.xy, edge.zw)).rgb;
++static float3 rcas_sample(texture2d<float> t, sampler s, float2 uv, float2 inv_size, float4 edge, float sharp, float3 e) {   // e: the centre (sampled, or FXAA's)
+     float3 b = t.sample(s, clamp(uv + float2(0.0f, -inv_size.y), edge.xy, edge.zw)).rgb;
+     float3 d = t.sample(s, clamp(uv + float2(-inv_size.x, 0.0f), edge.xy, edge.zw)).rgb;
+     float3 f = t.sample(s, clamp(uv + float2(inv_size.x, 0.0f), edge.xy, edge.zw)).rgb;
+@@ -72,13 +71,37 @@ static float3 rcas_sample(texture2d<float> t, sampler s, float2 uv, float2 inv_s
+     float3 out = (e + w * (b + d + f + h)) / (1.0f + 4.0f * w);
+     return max(out, 0.0f);
+ }
++// DM_PRESENT_AA=1: FXAA 3.11's console path (Lottes; FXAA_PC_CONSOLE, public domain): 4 bilinear corner taps and the centre for the luma range, then 2 taps along the
++// edge and 2 more 2 texels out, the 4-tap result kept unless its luma leaves the corners' range. Not FXAA's PC quality path (no end-of-edge search) and not SMAA (no
++// pattern tables): one pass, 5 to 9 fetches, in the picture's own texels. Only on a picture shown at its size or larger (a smaller one is already filtered by the tent)
++constant float FXAA_EDGE_SHARPNESS = 8.0f, FXAA_EDGE_THRESHOLD = 0.125f, FXAA_EDGE_THRESHOLD_MIN = 0.05f;
++static float fxaa_luma(float3 c) { return dot(c, float3(0.299f, 0.587f, 0.114f)); }
++static float3 fxaa_tap(texture2d<float> t, sampler s, float2 uv, float4 edge) { return t.sample(s, clamp(uv, edge.xy, edge.zw)).rgb; }
++static float3 fxaa_sample(texture2d<float> t, sampler s, float2 uv, float2 inv, float4 edge) {
++    float3 m = fxaa_tap(t, s, uv, edge);
++    float lNw = fxaa_luma(fxaa_tap(t, s, uv + float2(-0.5f, -0.5f) * inv, edge)), lNe = fxaa_luma(fxaa_tap(t, s, uv + float2(0.5f, -0.5f) * inv, edge)) + 1.0f / 384.0f;
++    float lSw = fxaa_luma(fxaa_tap(t, s, uv + float2(-0.5f, 0.5f) * inv, edge)), lSe = fxaa_luma(fxaa_tap(t, s, uv + float2(0.5f, 0.5f) * inv, edge)), lM = fxaa_luma(m);
++    float lMax = max(max(lNw, lSw), max(lNe, lSe)), lMin = min(min(lNw, lSw), min(lNe, lSe));
++    if (max(lMax, lM) - min(lMin, lM) < max(FXAA_EDGE_THRESHOLD_MIN, lMax * FXAA_EDGE_THRESHOLD)) return m;
++    float2 dir = float2((lSw - lNe) + (lSe - lNw), (lSw - lNe) - (lSe - lNw));   // along the edge (y down, as FXAA's D3D convention)
++    if (dot(dir, dir) < 1e-12f) return m;
++    float2 d1 = normalize(dir), d2 = clamp(d1 / max(min(abs(d1.x), abs(d1.y)) * FXAA_EDGE_SHARPNESS, 1e-6f), -2.0f, 2.0f);
++    float3 a = fxaa_tap(t, s, uv - d1 * 0.5f * inv, edge) + fxaa_tap(t, s, uv + d1 * 0.5f * inv, edge);
++    float3 b = (fxaa_tap(t, s, uv - d2 * 2.0f * inv, edge) + fxaa_tap(t, s, uv + d2 * 2.0f * inv, edge)) * 0.25f + a * 0.25f;
++    float lb = fxaa_luma(b);
++    return lb < lMin || lb > lMax ? a * 0.5f : b;
++}
+ 
+ static float4 src_sample(V in, texture2d<float> t, sampler s, constant Crop& c) {
+     float2 uv = in.uv * c.rect.zw + c.rect.xy;
+     float2 size = float2(t.get_width(), t.get_height());
+     float2 step = abs(float2(dfdx(uv.x), dfdy(uv.y))) * size;   // texels per pixel: uv is linear over the triangle, so the derivatives are exact
+     if (step.x < 1.001 && step.y < 1.001) {
+-        if (c.pq.y > 1e-4f) return float4(rcas_sample(t, s, uv, 1.0f / size, c.edge, c.pq.y), 1.0f);
++        if (c.pq.z > 0.5f) {   // FXAA first, then RCAS (if on) sharpens the anti-aliased centre against the raw cross taps: at full strength it gives back part of the edge contrast
++            float3 a = fxaa_sample(t, s, uv, 1.0f / size, c.edge);
++            return float4(c.pq.y > 1e-4f ? rcas_sample(t, s, uv, 1.0f / size, c.edge, c.pq.y, a) : a, 1.0f);
++        }
++        if (c.pq.y > 1e-4f) return float4(rcas_sample(t, s, uv, 1.0f / size, c.edge, c.pq.y, t.sample(s, clamp(uv, c.edge.xy, c.edge.zw)).rgb), 1.0f);
+         return float4(t.sample(s, clamp(uv, c.edge.xy, c.edge.zw)).rgb, 1.0);
+     }
+     float2 inv_size = 1.0 / size, p = uv * size;
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 6cb2cad..6d5b4ae 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -36246,8 +36246,31 @@ void mtl_present_sharp_milli_set(int milli) {
+ int mtl_present_sharp_milli_get(void) { return present_sharp_milli_val(); }
+ void mtl_present_sharp_set(float v) { present_sharp_set_test(v); }
+ float mtl_present_sharp_get(void) { return present_sharp_val(); }
++// A present option from the launch environment until a front end or a test sets it: names[i] or the digit i selects i, anything else is 0 (off, logged). -1 in *slot = not read yet
++static int present_env_opt(_Atomic int *slot, const char *env, const char *const *names, int n) {
++    int v = atomic_load_explicit(slot, memory_order_acquire);
++    if (v >= 0) return v;
++    const char *e = getenv(env); v = 0;
++    if (e && *e) { v = -1; for (int i = 0; i < n && v < 0; i++) if (!strcasecmp(e, names[i]) || (e[0] == '0' + i && !e[1])) v = i;
++        if (v < 0) { MLOG("[RED] %s=%s: not one of %s..%s; off", env, e, names[0], names[n - 1]); v = 0; } }
++    int expected = -1;
++    if (atomic_compare_exchange_strong_explicit(slot, &expected, v, memory_order_acq_rel, memory_order_acquire)) { if (v) MLOG("present: %s=%s", env, names[v]); }
++    else v = expected;
++    return v;
++}
++// DM_PRESENT_AA=0|1 (off|on, default 0): FXAA 3.11 console in the present pass (present.metal fxaa_sample), before DM_PRESENT_SHARP's RCAS
++static _Atomic int g_present_aa = -1;
++static int present_aa_val(void) { static const char *const k[] = {"off", "on"}; return present_env_opt(&g_present_aa, "DM_PRESENT_AA", k, 2); }
++void mtl_present_aa_set(int on) { atomic_store_explicit(&g_present_aa, on ? 1 : 0, memory_order_release); }
++int mtl_present_aa_get(void) { return present_aa_val(); }
++// Why the present pass must draw the picture itself (it changes its pixels), NULL when it would only copy it: then MetalFX may write the drawable directly (present_encode_m4)
++static const char *present_pass_why(void) {
++    if (present_sharp_val() > 1e-4f) return "DM_PRESENT_SHARP sharpens it";
++    if (present_aa_val()) return "DM_PRESENT_AA anti-aliases it";
++    return NULL;
++}
+ // The present pass's 16 constants (present.metal Crop): the crop rectangle of tex and its edges clamped to texel centres (r: x, y, w, h), flipped for the lower-left origin; for
+-// ROUTE_ITM the BT.2446 terms of L_HDR (mtld3d hdr_uniforms: L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); the paper white; pq.y = RCAS sharp (0..1)
++// ROUTE_ITM the BT.2446 terms of L_HDR (mtld3d hdr_uniforms: L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); the paper white; pq.y = RCAS sharp (0..1); pq.z = FXAA on (1)
+ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, const NSUInteger r[4], int flipped, int route) {
+     NSUInteger tw = tex.width, th = tex.height, cx = r[0], cy = r[1], cw = r[2], ch = r[3];
+     memset(u, 0, sizeof(float) * PRESENT_UNIFORMS);
+@@ -36265,6 +36288,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
+     }
+     u[12] = MTL_HDR_PAPER_WHITE;
+     u[13] = present_sharp_val();
++    u[14] = (float)present_aa_val();
+ }
+ // The layer the present wants (front_layer_hdr): HDR with DM_HDR=1 or 2 on a screen with EDR headroom, one layer for both HDR routes
+ static int hdr_layer_want(void) { return !hdr_mode() || !hdr_capable() ? HDR_LAYER_SDR : HDR_LAYER_HDR; }
+@@ -36836,11 +36860,11 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
+     // The picture fills dst unflipped: MetalFX may write dst itself, as the pass would only copy its output 1:1 (fx_encode). Not on another route: MetalFX scales the window's
+     // own (perceptual) values, which the route's pass then decodes, from a scaler output of half floats (an 8-bit one would band the PQ values)
+     MTLPixelFormat fx_pf = route == ROUTE_COPY ? dst.pixelFormat : MTLPixelFormatRGBA16Float;
+-    id<MTLTexture> tex = present_raw_src(src), up = fx ? fx_encode(fx, cb, tex, r, vp, fx_pf, fx == &g_fx_present, direct_ok && full && !flipped && route == ROUTE_COPY && present_sharp_val() <= 1e-4f ? dst : nil, &wrote) : nil;
++    id<MTLTexture> tex = present_raw_src(src), up = fx ? fx_encode(fx, cb, tex, r, vp, fx_pf, fx == &g_fx_present, direct_ok && full && !flipped && route == ROUTE_COPY && !present_pass_why() ? dst : nil, &wrote) : nil;
+     if (wrote) return PRESENT_METALFX;
+     if (up && fx == &g_fx_present) { static int once; if (!once++)
+         MLOG("present upscaling: the present pass draws MetalFX's output into the drawable: %s (drawable %lux%lu format %lu usage %#lx, picture %lux%lu)",
+-             !direct_ok ? "DM_FX_DIRECT=0" : present_sharp_val() > 1e-4f ? "DM_PRESENT_SHARP sharpens it" : route != ROUTE_COPY ? "the HDR route converts it" : !full ? "the picture does not fill it" : flipped ? "the lower-left origin flips it" : "the scaler cannot write it",
++             !direct_ok ? "DM_FX_DIRECT=0" : present_pass_why() ? present_pass_why() : route != ROUTE_COPY ? "the HDR route converts it" : !full ? "the picture does not fill it" : flipped ? "the lower-left origin flips it" : "the scaler cannot write it",
+              (unsigned long)dst.width, (unsigned long)dst.height, (unsigned long)dst.pixelFormat, (unsigned long)dst.usage, (unsigned long)up.width, (unsigned long)up.height); }
+     if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
+     MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index 28af6aa..89457db 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -691,6 +691,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     pthread_mutex_lock(&g_nw_mu); [g_nw removeAllObjects]; pthread_mutex_unlock(&g_nw_mu);   // DM_PSO_NOWAIT's unclaimed builds (keys hold this game's NvShader pointers); its builds ran on bg_group, waited for above
+     atomic_store_explicit(&g_nw_budget_milli, -1, memory_order_release);
+     atomic_store_explicit(&g_present_sharp_milli, -1, memory_order_release);
++    atomic_store_explicit(&g_present_aa, -1, memory_order_release);
+     g_present_link_env = 0;
+     atomic_store(&g_fstep_fine, 0);
+     g_link_applied = 0; g_link_vrr_was = 0; g_link_gvrr_was = 0; g_link_hz_was = 0; g_link_waited = 0;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 7ee4e23..2eedda3 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -216,6 +216,12 @@ t_present_rcas: t_present_rcas.m $(MTL_T_DEP)
+ .PHONY: check_t_present_rcas
+ check_t_present_rcas: t_present_rcas
+ 	MTL_DEBUG_LAYER=1 ./t_present_rcas
++# engine-patches-next/0601..0603: the present pass's opt-in effects (DM_PRESENT_AA, DM_PRESENT_COLOR, DM_PRESENT_FILTER); run with none of them set, so off is checked as the default
++t_present_filters: t_present_filters.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_present_filters.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_present_filters
++check_t_present_filters: t_present_filters
++	env -u DM_PRESENT_AA -u DM_PRESENT_COLOR -u DM_PRESENT_FILTER -u DM_PRESENT_SHARP MTL_DEBUG_LAYER=1 ./t_present_filters
+ .PHONY: check_t_mtl_init
+ check_t_mtl_init: t_mtl_init
+ 	./t_mtl_init
+diff --git a/dm/gfx/tests/t_present_filters.m b/dm/gfx/tests/t_present_filters.m
+new file mode 100644
+index 0000000..68335f9
+--- /dev/null
++++ b/dm/gfx/tests/t_present_filters.m
+@@ -0,0 +1,89 @@
++// engine-patches-next/0601..0603: the present pass's opt-in effects, rendered through present.metal (present_offscreen_wait): DM_PRESENT_AA (FXAA), DM_PRESENT_COLOR
++// (SDR colour profiles), DM_PRESENT_FILTER (integer / lcd / crt). Each is off by default, and off draws exactly what the present drew before.
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, ...) do { checks++; if (!(c)) { failed++; printf("  FAIL (line %d): ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
++
++enum { TW = 32, TH = 18 };   // exact 16:9, as the default layer shape (1920x1080): a canvas of the same size draws it 1:1
++static id<MTLTexture> make_src(const uint8_t *px) {
++    MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:TW height:TH mipmapped:NO];
++    sd.storageMode = MTLStorageModeShared; sd.usage = MTLTextureUsageShaderRead;
++    id<MTLTexture> src = [g_dev newTextureWithDescriptor:sd];
++    [src replaceRegion:MTLRegionMake2D(0, 0, TW, TH) mipmapLevel:0 withBytes:px bytesPerRow:TW * 4];
++    res_add(src); res_commit();
++    return src;
++}
++// The present of src into a w x h BGRA8 canvas (the SDR route, fs), read back as BGRA bytes
++static void render(id<MTLTexture> src, int w, int h, uint8_t *out_bgra) {
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
++    d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++    id<MTLTexture> out = [g_dev newTextureWithDescriptor:d];
++    int kind = present_offscreen_wait(src, NULL, out);
++    CHECK(kind != PRESENT_FAILED && kind, "present_offscreen_wait %dx%d", w, h);
++    id<MTLBuffer> rb = [g_dev newBufferWithLength:(NSUInteger)w * h * 4 options:MTLResourceStorageModeShared];
++    id<MTLCommandBuffer> cb = [g_q commandBuffer];
++    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++    [bl copyFromTexture:out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:w * h * 4];
++    [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
++    memcpy(out_bgra, rb.contents, (size_t)w * h * 4);
++}
++static const uint8_t *at(const uint8_t *img, int w, int x, int y) { return img + ((size_t)y * w + x) * 4; }   // B, G, R, A
++// The 1:1 present of an RGBA8 source is its bytes (BGRA order in the canvas)
++static int same_as_src(const uint8_t *src_rgba, const uint8_t *out_bgra) {
++    for (int i = 0; i < TW * TH; i++)
++        if (out_bgra[i * 4] != src_rgba[i * 4 + 2] || out_bgra[i * 4 + 1] != src_rgba[i * 4 + 1] || out_bgra[i * 4 + 2] != src_rgba[i * 4] || out_bgra[i * 4 + 3] != 255) return 0;
++    return 1;
++}
++static uint8_t g_stair[TW * TH * 4];   // a hard 1:2 diagonal edge (64 | 192): stair-steps FXAA should soften; 1:1 = the source
++
++// DM_PRESENT_AA (0601)
++static void test_aa(void) {
++    static uint8_t off[TW * TH * 4], on[TW * TH * 4], both[TW * TH * 4], up_off[64 * 36 * 4], up_on[64 * 36 * 4];
++    id<MTLTexture> src = make_src(g_stair);
++    CHECK(present_aa_val() == 0, "DM_PRESENT_AA unset: off");
++    CHECK(present_pass_why() == NULL, "nothing on: MetalFX may write the drawable directly");
++    render(src, TW, TH, off);
++    CHECK(same_as_src(g_stair, off), "AA off: the 1:1 present is the source, byte for byte");
++    mtl_present_aa_set(1);
++    CHECK(present_pass_why() && strstr(present_pass_why(), "DM_PRESENT_AA"), "AA on: the present pass draws the picture (no direct MetalFX write)");
++    render(src, TW, TH, on);
++    int mid = 0, flat_kept = 1;
++    for (int y = 0; y < TH; y++) for (int x = 0; x < TW; x++) {
++        uint8_t v = at(on, TW, x, y)[1];
++        int d = 2 * x - (y * 4 + 4);   // signed distance (in half texels a row) from the stair edge x = 2y + 2
++        if (v != 64 && v != 192) mid++;
++        if ((d < -6 || d > 6) && v != at(off, TW, x, y)[1]) flat_kept = 0;
++    }
++    CHECK(mid >= 8, "AA on: stair-step edge pixels take in-between values (%d)", mid);
++    CHECK(flat_kept, "AA on: pixels away from the edge are unchanged");
++    CHECK(memcmp(on, off, sizeof on) != 0, "AA on differs from off");
++    mtl_present_sharp_milli_set(1000);
++    CHECK(present_pass_why() != NULL, "AA and RCAS on: the pass draws");
++    render(src, TW, TH, both);
++    CHECK(memcmp(both, on, sizeof on) != 0, "AA + RCAS differs from AA alone (RCAS runs after it)");
++    CHECK(at(both, TW, 30, 2)[1] == 192 && at(both, TW, 1, 16)[1] == 64, "AA + RCAS: flat areas unchanged (%u, %u)", at(both, TW, 30, 2)[1], at(both, TW, 1, 16)[1]);
++    mtl_present_sharp_milli_set(0);
++    render(src, 64, 36, up_on);
++    mtl_present_aa_set(0);
++    render(src, 64, 36, up_off);
++    CHECK(memcmp(up_on, up_off, sizeof up_on) != 0, "AA on changes a 2x magnified present too");
++    render(src, TW, TH, on);
++    CHECK(!memcmp(on, off, sizeof on), "AA set back off: the present is as before");
++    CHECK(present_pass_why() == NULL, "AA off again: direct MetalFX write allowed again");
++}
++
++int main(void) { @autoreleasepool {
++    mtl_init();
++    for (int y = 0; y < TH; y++) for (int x = 0; x < TW; x++) {
++        uint8_t v = x > 2 * y + 2 ? 192 : 64; uint8_t *p = g_stair + ((size_t)y * TW + x) * 4;
++        p[0] = p[1] = p[2] = v; p[3] = 255;
++    }
++    test_aa();
++    printf("t_present_filters: %d checks, %d failed\n", checks, failed);
++    return failed ? 1 : 0;
++} }

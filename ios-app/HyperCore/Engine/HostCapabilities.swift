@@ -113,19 +113,72 @@ enum HostCapabilities {
         let n = rows.filter(\.exported).count
         let liveRows = rows.filter(\.live)
         let liveOk = liveRows.filter(\.exported).count
-        var out = "iBuilderNX — Labo moteur\n"
-        out += "app \(appVersion) · \(device) · moteur \(engine)\n"
-        out += "\(n)/\(rows.count) fonctions du contrat exportées ; réglages en jeu : \(liveOk)/\(liveRows.count)\n"
-        out += "(« exportée » ne prouve pas que la fonction agit : seulement qu'elle existe dans ce moteur)\n\n"
+        let inGame = String(localized: "[en jeu]")
+        var out = "iBuilderNX — \(String(localized: "Labo moteur"))\n"
+        out += String(localized: "app \(appVersion) · \(device) · moteur \(engine)") + "\n"
+        out += String(localized: "\(n)/\(rows.count) fonctions du contrat exportées ; réglages en jeu : \(liveOk)/\(liveRows.count)") + "\n"
+        out += String(localized: "(« exportée » ne prouve pas que la fonction agit : seulement qu'elle existe dans ce moteur)") + "\n\n"
         for r in rows.sorted(by: { ($0.exported ? 1 : 0, $0.symbol) < ($1.exported ? 1 : 0, $1.symbol) }) {
-            out += "\(r.exported ? "✓" : "✗") \(r.symbol)\(r.live ? " [en jeu]" : "") — \(r.note)\n"
+            out += "\(r.exported ? "✓" : "✗") \(r.symbol)\(r.live ? " \(inGame)" : "") — \(noteText(r.symbol) ?? r.note)\n"
         }
-        out += "\nRéglages :\n"
+        out += "\n" + String(localized: "Réglages :") + "\n"
         let set = exportedSet(rows)
         for s in Setting.allCases {
-            out += "· \(s.title) : \(availability(s, exported: set).label)\n"
+            out += "· \(s.title) — \(availability(s, exported: set).label)\n"
         }
         return out
+    }
+
+    /// What a contract symbol is for, in the app's language.  The contract's own note (plain ASCII French) stands in for a symbol this list does
+    /// not know yet; `testHostCapabilities` checks the list against `contracts/host-surface.tsv`.
+    static func noteText(_ symbol: String) -> String? {
+        switch symbol {
+        case "dm_amiibo_name": return String(localized: "lit le nom d'un amiibo")
+        case "dm_amiibo_remove": return String(localized: "retire un amiibo")
+        case "dm_amiibo_scan": return String(localized: "lit un amiibo (appel ponctuel)")
+        case "dm_audio_suspend": return String(localized: "suspend ou reprend l'audio en arrière-plan")
+        case "dm_focus_set": return String(localized: "informe le jeu de la perte ou de la reprise du focus")
+        case "dm_front_pad_create": return String(localized: "crée l'écran tactile au démarrage")
+        case "dm_front_pad_layout": return String(localized: "place l'écran tactile au démarrage")
+        case "dm_front_pad_layout_tv": return String(localized: "place l'écran tactile, variante TV")
+        case "dm_front_set_layer": return String(localized: "la CAMetalLayer, une fois au démarrage")
+        case "dm_front_set_picture_fit": return String(localized: "cadrage remplir/ajuster, en jeu")
+        case "dm_front_tv_attached": return String(localized: "un écran externe est branché")
+        case "dm_game_menu": return String(localized: "ouvre le menu du jeu")
+        case "dm_gamepad_active": return String(localized: "réactive les manettes au retour au premier plan")
+        case "dm_gamepad_inactive": return String(localized: "relâche les entrées manette à la perte du focus")
+        case "dm_gamepad_opmode_changed": return String(localized: "replace l'écran tactile après un changement de mode")
+        case "dm_gamepad_teardown": return String(localized: "arrête manettes, mouvement et écran tactile avant l'arrêt dans l'app")
+        case "dm_gamepad_touch_feedback": return String(localized: "retour tactile de l'écran, en jeu")
+        case "dm_gfx_memtrim": return String(localized: "rend la mémoire GPU (gouverneur d'échelle)")
+        case "dm_gfx_suspend": return String(localized: "suspend ou reprend le rendu Metal en arrière-plan")
+        case "dm_haptics_enabled": return String(localized: "lit l'état des vibrations")
+        case "dm_haptics_set_enabled": return String(localized: "vibrations, en jeu")
+        case "dm_host_probe_boot": return String(localized: "sonde du moteur au démarrage")
+        case "dm_host_teardown_for_shell": return String(localized: "arrête le moteur dans l'app quand le joueur quitte (sinon l'app se ferme)")
+        case "dm_lan_apply_saved_peers", "dm_lan_discovery_start": return String(localized: "multijoueur local, au démarrage")
+        case "dm_lan_discovery_stop": return String(localized: "multijoueur local : arrête la découverte quand le joueur quitte")
+        case "dm_movie_active": return String(localized: "signale l'état actif au décodeur vidéo iOS")
+        case "dm_nvn_frame_count": return String(localized: "compteur d'images du HUD")
+        case "dm_oodle_close", "dm_oodle_decode", "dm_oodle_open": return String(localized: "décompression Oodle, par appel (moteur next)")
+        case "dm_opmode": return String(localized: "lit le mode courant (docké/portable)")
+        case "dm_pad_layout": return String(localized: "lit la disposition courante")
+        case "dm_pad_layout_offered": return String(localized: "lit la disposition proposée par le jeu")
+        case "dm_pad_layout_set": return String(localized: "disposition des boutons, en jeu")
+        case "dm_romfs_set_fs_ops": return String(localized: "point d'entrée RomFS, une fois")
+        case "dm_set_opmode": return String(localized: "mode docké/portable, appliqué en jeu")
+        case "guest_clock_freeze_for": return String(localized: "gèle l'horloge du jeu en arrière-plan")
+        case "mtl_gpu_ms": return String(localized: "mesure GPU du HUD")
+        case "mtl_link_mode_set": return String(localized: "mode de liaison de l'écran, une fois")
+        case "mtl_low_latency_on": return String(localized: "lit l'état de la faible latence")
+        case "mtl_low_latency_set": return String(localized: "active ou désactive la faible latence en jeu")
+        case "mtl_present_sharp_milli_get": return String(localized: "lit la netteté courante")
+        case "mtl_present_sharp_milli_set": return String(localized: "netteté (RCAS) en jeu, en millièmes")
+        case "mtl_warm_pause": return String(localized: "met en pause ou reprend le préchauffage des pipelines")
+        case "nvn_live_ready", "nvn_live_set": return String(localized: "couche NVN live, une fois")
+        case "save_sync_flush": return String(localized: "écrit la sauvegarde avant la suspension")
+        default: return nil
+        }
     }
 }
 

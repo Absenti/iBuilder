@@ -1,161 +1,9 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
-# Re-cut note: RECUT: msf_* block kept after the (re-closed) dm_gfx_teardown; tex_mip_skipped replaced by upstream's tex_mip_skip_for
-#
-# --- header of the shipped patch (engine-patches/0542-nvn-msaa-resolve-fusion.patch), unchanged ---
-# 0542 — nvn: DM_NVN_MS_FUSE, multisample resolves fused into the store of the pass that drew the samples, across its draws (off by default)
-#
-# STATUS (2026-11-28, the wide scan, then an external review's rules): COMPILED in the real host build and TESTED on this Mac (M1 Pro, macOS 27.3, Xcode 27.2); NOT run with a
-# game, NOT run on a device, no frame comparison on hardware, the gain not measured.
-#   * scripts/build-host.sh device with the full series 0401..0544 + 0550: every patch applies with 0 fuzz / offset lines (0543 recut on this one, 0544 untouched: this patch's
-#     new lines that precede 0544's hunks replace old ones line for line, and the scan itself sits at the end of nvn_mtl.m, past every later hunk); 78/78 host sources compiled;
-#     exports 3331 -> 3364, none lost (as with the previous series); nvn_mtl.m's 65 warnings, text for text those of the previous series' device build (none in its lines; the
-#     macOS -Wall build of the tests below: the same 65 warnings as the previous 0542).
-#   * HOOKS unchanged from the previous version, so DM_NVN_MS_FUSE unset is the rendering path without this patch (rp_begin_ex_ tests g_msf_mode, 0 after the first pass;
-#     sd_finish and copy_t2t_enc test g_msf_n, which stays 0). HOST_TESTS=1 scripts/build-host.sh device: the engine's 68 self-tests pass with the switches unset and again
-#     with DM_NVN_MS_FUSE=1 DM_NVN_MEMLESS=1 in their environment.
-#   * dm/gfx/tests/t_ms_fuse (rewritten here; make GAME=<id> check_t_ms_fuse): 314 checks on the full series (270 on a tree without 0543, whose case 5 needs it), 0 failed, each
-#     of DM_PSO_MTL4 0/1 x DM_NVN_ENC_THREAD 0/1 x DM_NVN_BARRIER full/game under MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert MTL_SHADER_VALIDATION=1; every case off
-#     then on, the same records, the resolved bytes compared (NSData isEqual), the render encoders the records open counted:
-#       1  1 draw + an empty barrier + a scissor, 2, 16 and 200 draws, then the Downsample: fused, 1 encoder (off 2), bytes == off; 16 mixed draws (indexed, indirect, an
-#          ORDER_FRAGMENTS barrier, scissors, a program bind): fused; an indirect-count draw among them: that pass refused (its record copy, mdx_run, would split it; the
-#          engine splits it, the pass it opens again fuses), then fused once mdx_prescan copies the record before the pass (off 3 encoders, on 2)
-#       2  draw 9 of 16 samples the destination through its texture binding, and through a handle in a uniform buffer (TEXU): refused (read by a draw), bytes == off; the same
-#          draw sampling another texture, either way: fused
-#       3  an inline uniform update, a clear in the pass, an ORDER_INDIRECT_DATA barrier between the draws: refused; 300 draws: refused (DM_NVN_PASS_SPLIT's 256), the engine
-#          splits the pass and the pass it opens again fuses; bytes == off in each
-#       4  two colour attachments, two Downsamples: both fused in one pass, 1 encoder (off 3), both destinations == off; both into one texture, or the second into a texture not
-#          made yet: neither fused (both or neither); a destination over the storage of an attachment of the pass: refused
-#       5  (0543 in the tree) a 4x colour target + 4x depth, 16 draws a frame, frames 0-7: depth memoryless at frame 3, colour at frame 4 (MultisampleResolve), every frame ==
-#          off, 7 resolves taken, no demotion; frame 8, whose pass an indirect quad draw would cut (ixc_run): 0543 asks msf_cut, both ranges go private before the encoder
-#          opens (2 demotions, 0 lossy), == off
-#       6  2 draws and 4100 scissors before the resolve: refused (scan cap)
-#       7  the review's rules below: the destination sampled by the pass before and by the pass after a fused one, a barrier crossed: fused, the three passes' bytes == off, and
-#          with DM_NVN_BARRIER=game the pass after the first one skips the consumer barrier off and takes it on (3 draw passes with it, 0 without); a TEXU handle's word
-#          updated inline mid-pass to the destination: refused (WORK); the same word updated before the pass, the update deferred: refused (HANDLE); an indirect quad draw
-#          (ixc_run) or 8-bit indices a copy of the submission wrote (wide_run) among the draws: that pass refused (PREP), the one it opens again fused, nothing early or
-#          late; a pass opened by an indirect quad draw whose conversion covers a later one: fused; a CPU-written texture first sampled inside the pass: fused, uploaded
-#     and msf_draw_ok's rules on crafted draws (a binding of the destination, of an attachment, of an unregistered ID, a format view not made, dynamic and TEXD tables, an image
-#     write, a TEXU handle, a wide line, indirect quads, an unaligned stream, a geometry stage bound from another program, a program not loaded). late 0, early 0 in every run.
-#     0541's counters: 16 draws off then on: resolve +2, resolve_later +1, resolve_same +1; two attachments off then on: resolve +4, resolve_later +2, resolve_same +1 (0541
-#     counts resolve_same per pass, resolve per resolve).
-#   * dm/gfx/tests/t_memless (0543) 819 x 4 + 820 and t_memless_ab (0544) 58 x 4 pass again on the tree with this version.
-#   * tools/metal-oracle F / F4 (6, 24 and 48 draws in the pass) and F_mrt / F4_mrt (added in this round: two 4x attachments, both resolved by the drawing pass's deferred store
-#     vs Store + two resolve passes, 24 and 48 draws): byte-identical, no error, no log, under the validation layer with assert; F_cancel / F4_cancel: a resolve target on the
-#     descriptor whose deferred store ends Store is refused ("Store action for color attachment index 0 must be one of MTLStoreActionMultisampleResolve or
-#     MTLStoreActionStoreAndMultisampleResolve"); F_srgb: the sRGB / linear pair differs (2486 of 16384 bytes, by up to 73); F_srgb_mix: refused by Metal.
-#   * The scan's cost on this Mac (the [msf] line's g_msf_scan_ns / g_msf_scan_ops; t_ms_fuse, no validation layer, best of six, the machine idle): 3.5-4.4 us for a pass of
-#     2-16 draws that ends with a resolve (the proof), 11-12 us for 200 draws (about 35 ns a draw), 15 us for the 4096 ops of the cap; 0.1-0.4 us for a pass refused by op code
-#     (most passes: they stop at their first op that is no draw or state); under the validation layer 1.5-2x that. With the machine loaded (load average 38 on 10 cores) the
-#     best of six was 8-23 us for 2-200 draws, 15 us at the cap, 0.2-0.5 us refused by op code.
-#   * docs/env_switches.tsv's DM_NVN_MS_FUSE row is the previous version's text, kept byte for byte: 0543 and 0544 carry it as context of their own rows (changing it would
-#     put fuzz into 0544, which this round does not touch). What it says about "only state in between" is this header's previous scope; the rules below are the switch's.
-#
-# BASE: the tree scripts/build-host.sh builds — $IOSBUILDER_WORKTREE/out-stage/out-engine/engine (nvn_mtl.m 20 792 lines) + engine-patches/0401..0539 + 0541, in name order:
-#   nvn_mtl.m 23 025 lines, blob d43f4ea7391d; docs/env_switches.tsv blob d267113d6409; dm/gfx/tests/Makefile blob 0ac26b8e5176 (the index lines below).
-#
-# WHAT IT DOES
-#   nvnCommandBufferDownsample (and its Tiled / TextureView forms) is recorded as OP_COPY_T2T with DM_COPY_RESOLVE (hle_nvn.c rec_downsample) and copy_t2t_enc resolves it in a
-#   pass of its own: the drawing pass stores the samples (Store), that pass Loads them back and StoreAndMultisampleResolve's them. With DM_NVN_MS_FUSE=1, when a draw opens a
-#   pass, msf_scan reads the ops after it (op_next; nothing written, every read through memcpy) across any number of draws and their state up to the first op that is neither.
-#   When that op is the Downsample of one of this pass's colour attachments — or a run of Downsamples of several of them, state only between — and every one validates, and
-#   every draw crossed provably keeps the pass open and reads nothing a resolve writes, the destinations go on the descriptor (resolveTexture / resolveLevel / resolveSlice),
-#   the slots' deferred stores resolve (sd_finish: Store -> StoreAndMultisampleResolve, DontCare -> MultisampleResolve: the samples stored or not as decided before), and the
-#   run's first Downsample op only ends the pass (msf_take, then copy_t2t's own tail: gsb_store, bcp_after); the later ones of the run take their destination, already made.
-#   The pass ends where it ended without the fusion, so each destination is written at the same point of the stream (nothing between that end and a later op of the run can
-#   read it: state only). The fused pass begins with the full consumer barrier and the next draw pass after it takes it too, as around copy_t2t_enc's resolve pass.
-#
-# THE SWITCH: unset or 0 = off (the default): the rendering path is the one without this patch. 1 = on; ab alternates it with the DM_AB phases (decided per pass at its opening).
-#   [msf] lines (at 1, 10, 100, 1000 and every 10 000 fused passes; while none is fused, at the 1000th and every 100 000th pass scanned) count what was fused, taken, resolved
-#   again, the passes that ended early, why the rest was not fused, and the scan's cost (passes scanned, us and ops each, the most ops once, proofs, draws proven).
-#
-# THE SCAN (msf_scan, at the end of nvn_mtl.m): a fusion cannot be called off once its pass is open (Metal requires the resolve at whatever end the pass gets, F_cancel), so
-#   it is decided at rp_begin_ex_ with nothing guessed. Pass 1, by op code, up to MSF_SCAN_MAX = 4096 ops (and multi-draw draws): draws (OP_DRAW, OP_DRAW_IDX, OP_MULTI_DRAW:
-#   direct, indexed, indirect, indirect-count), the state ops state_op takes (msf_crosses; mtl_exec does nothing else for them, so none ends a pass) and barriers, up to the
-#   first other op. Pass 2, the proof, only for a pass that ends with a resolve run: S, R's scissor and the pipeline / argument-table generations are saved, the crossed state
-#   ops replayed (state_op; a program bind into S.bst alone, so bind_stages makes no combined program the restore could not take back), each draw checked with S as it will be
-#   there (msf_draw_ok, the opening draw too), and everything put back exactly (only the 64-byte blocks of S the replay changed are written back: no argument table marked
-#   dirty, no pipeline looked up again). A draw passes when, on its vertex and fragment stages:
-#     read     no texture, image or texel-buffer binding resolves to a texture ID whose storage overlaps a destination (READ), or an attachment of the pass (FEEDBACK: fb_prepare
-#              would end the pass for a snapshot); a TEXU handle (a word in a uniform buffer) is resolved as encode_args and 0543's read-back observer resolve it — ubo_bind_handle
-#              (or element 8k of an array) -> ubo_tex_id -> the registration tex_fast_rid binds — from memory, refused when an inline update deferred in this pass or a GPU
-#              write queued in this submission covers the word; dynamic, pool and handle tables, TEXD / TEXA / IMGU / TBUFU, an unregistered ID, a program not made yet: HANDLE
-#     path     no geometry, tessellation or mesh stage, primitive 14, mesh tasks, layer output, wide line, rasterizer discard or transform feedback, and (but the opening draw) no
-#              shader write or image atomic: PATH
-#     prep     nothing draw_ would run inside the open pass that ends it: an indirect conversion not made (ixc_run), 8-bit indices to widen (wide_run), an indirect-count draw
-#              whose record copy is not made (mdx_run) or whose count is read on the CPU (mdi_count may wait), an unaligned or padded vertex stream (vbuf_prepare), a texture-ID
-#              view not made whose texture lacks the format-view usage (tex_by_id's upgrade copies through blit()): PREP
-#     updates  with inline updates deferred (g_nubd): none overlaps a buffer it reads but uniform bindings they cover whole (ubd_conflict would end the pass): UBD; a multi-draw
-#              lands them first: UBD
-#   and the pass: no ORDER_INDIRECT_DATA barrier, no ordering barrier after an opening draw that writes from shaders (mtl_exec ends the pass there): BARRIER; the engine's own
-#   split cannot be reached before the resolve (pass_split_try: DM_NVN_PASS_SPLIT draws since the last cut, unless a memoryless attachment holds the pass; a visibility slot
-#   exhausted): SPLIT. Anything else stops the scan with no fusion: a target change, a clear, a copy, a dispatch, a counter, an event, a fence, an inline update, a render-enable
-#   change, DrawTexture, transform-feedback state (WORK), the submission's end or a call stack deeper than 8 (END), the cap (CAP). A pass that ends before its resolve op all the
-#   same (a split the scan did not foresee) resolves at that end, as Metal requires: counted (g_msf_early), its resolve ops take the copy path again (g_msf_late), the bytes
-#   those of the separate resolve; the pass it opens again is scanned anew.
-#
-# AN EXTERNAL REVIEW'S RULES (each checked against the code; t_ms_fuse case 7 for each that applies):
-#   1 barriers (Metal 4 tracks no hazards): APPLIED. The resolve pass of its own began with the full consumer barrier (enc_r_begin) and ended with full barriers (m4_end), so
-#     every earlier read or write of a destination was ordered before its resolve, and the resolve before every later access. The fused pass gets the same on both sides:
-#     msf_scan sets g_last_end_relaxed = 0 once it fuses, so enc_r_begin_pass gives the fused pass the full consumer barrier (DM_NVN_BARRIER=game skips it for a draw pass
-#     right after a relaxed-ended one), and msf_take sets it 0 again when the pass ends, so the next draw pass takes it. With DM_NVN_BARRIER unset every draw pass has it
-#     already. The guest's barriers crossed inside the pass order the pass's draws among themselves (none of them reads a destination); the two that end the pass are refused.
-#   2 inline uniform updates mid-pass: APPLIED, as refusals. An OP_UPDATE_UB between the opening draw and the resolve stops the scan (WORK: not simulated); a handle word that
-#     an update deferred before the pass (g_nubd, not landed) or a GPU write queued in this submission covers: HANDLE. The uniform binds crossed are replayed, so each draw's
-#     handles are read from the buffer it will have bound, at the point of the stream where encode_args reads them.
-#   3 implicit pass cuts between the draws: APPLIED (the prep, read, updates, path, barrier and split rules above are each a place draw_ or mtl_exec ends an open pass:
-#     fb_prepare's snapshot, ixc_run, wide_run, mdx_run / mdi_count, vbuf_prepare, tex_by_id's view upgrade, ubd_conflict, an ordering barrier after shader writes,
-#     pass_split_try, the visibility slots); a CPU-written texture's upload (tex_sync) goes to the upload command buffer (g_up_cb, committed before the main one) and ends no
-#     pass, so it is crossed. The opening draw's own preparation ran before the pass opened. For 0543's memoryless attachments, which need the same (a cut stores nothing of
-#     them): msf_cut (the same proof, no destination, up to an op that ends the pass or the submission's end) is what 0543's mlz_take now asks before a range is attached
-#     memoryless; it had relied on pass_split_try alone (g_mlz_att).
-#
-# THE VALIDATION OF EACH RESOLVE (msf_plan; every refusal keeps the copy path, and one refusal in a run refuses the run):
-#   pass   plain draw pass only (msf_attach): no clear-only pass, no layered / slice-merged / face-split pass, no render area (g_rp_aw), no mirror, no geometry, tessellation,
-#          wide-line, mesh or transform-feedback path, no rasterizer discard, no waiting lazy clears or mesh runs; the pass covers the whole level (pass_dims == the level,
-#          renderTargetArrayLength <= 1)
-#   op     flags == DM_COPY_RESOLVE exactly, whole-level regions (as rec_downsample records them), src.samples > 1, dst.samples == 1, no 3D
-#   source one colour slot of this pass, attached as its own host texture (no view, no shadow), the one tex_mtl_all would give (msf_have: read-only, serial table only); 2D
-#          multisample; not depth, stencil, integer or block-compressed; its level / layer = the copy's
-#   dest   a plain GPU texture already made (msf_have: nothing made or refreshed by the scan); 2D or 2D array, 1 sample, RenderTarget usage, the copy's level and layer exist,
-#          its mip skip 0; not a side of a compressed-alias pair; no storage overlap with any attachment of the pass, nor with another destination of the run
-#   both   pixel formats exactly equal (the sRGB / linear pair refused: F_srgb, F_srgb_mix); the same size at the two levels
-#
-# HOOKS (line numbers in nvn_mtl.m after 0401..0539 + 0541 + this patch, 23 482 lines), each one int test when off:
-#   2557-2561 declarations (g_msf_mode, g_msf_n, msf_attach, msf_store)      2565 mtl_sub_begin: g_msf_n = 0 (a plan names one submission's ops)
-#   7898 rp_begin_ex_, before 0541's mla_pass and the store bookkeeping: if (g_msf_mode) msf_attach(pd)
-#   15986 sd_finish, after 0541's mla_att: if (g_msf_n && !t->depth && msf_store(t->idx)) sa = dead ? MultisampleResolve : StoreAndMultisampleResolve
-#   19613 copy_t2t_enc, first line: if (g_msf_n && (c->flags & DM_COPY_RESOLVE)) { fd = msf_take(c); if (fd) return fd; }
-#   17981-18129 the msf_* block, before csh_dispatch_ahead: the plan g_msf (up to MSF_MAX resolves: op, serials, destination, slot; the pass; done: ended at its first
-#   resolve op or before), the counters, msf_on, msf_log, msf_have, msf_slot, msf_plan, msf_drop, msf_attach, msf_store, msf_fused (0543's mlz_pass), msf_take (the pass's
-#   end, then g_last_end_relaxed = 0); the prototypes of msf_scan and msf_cut
-#   23185-23481 the scan: msf_crosses, msf_prog, msf_bind_program, msf_shaders, msf_ubo_word, msf_tid, msf_ubd_clear, msf_draw_ok, msf_multi_ok, msf_put_back, msf_memless,
-#   msf_prove, msf_open_ok, msf_scan (g_last_end_relaxed = 0 when it fuses), and 0543's cut test: msf_ends, msf_cut. Placed after the last line 0543 and 0544 are cut
-#   against, so they apply where they were cut; every other line of this patch replaces one of the previous version.
-#   Plus: docs/env_switches.tsv one row; dm/gfx/tests/t_ms_fuse.m and its Makefile rule (MTL_SHADER_VALIDATION=1, both DM_NVN_BARRIER modes; -DMSF_MEMLESS when nvn_mtl.m
-#   has 0543's mlz_pass).
-#
-# FOR THE MEMORYLESS PROMOTION THAT BUILDS ON THIS (0543): a fused slot is the only place a multisample target is resolved by the pass that wrote it; msf_fused(slot) says so
-#   at the pass's opening, sd_finish's line 15986 is where its store becomes MultisampleResolve (no store) when the target is memoryless, and msf_plan is where a memoryless
-#   source is taken as its twin. A memoryless target is legal only where that store is MultisampleResolve AND the pass ends at the resolve (C_d2/C_d3, F_cancel): the scan's
-#   proof that no crossed draw ends the pass gives that, 0543 keeps pass_split_try from splitting a pass with a memoryless attachment, and msf_cut gives 0543 the same proof
-#   for a pass with no fusion (a memoryless depth target, a colour twin whose resolve is not fused).
-#
-# NOT VERIFIED (and what does not transfer from this Mac): a game; a device (iPhone16,1, A17 Pro, Apple9: the validation layer's verdicts are the same code, the GPU is not);
-#   the gain (bandwidth, GPU time) and the scan's cost on the iPhone's submit thread (and msf_cut's, once per watched range per pass with DM_NVN_MEMLESS=1); which passes of a
-#   real game end with a resolve the scan can prove (passes with inline uniform updates, compute, clears or copies before their Downsample stay unfused by construction, and
-#   with DM_NVN_MEMLESS such a pass now keeps its ranges private). Residual risk the scan cannot remove: a handle word or a deferred bind's handles the CPU rewrites between
-#   the pass's opening and the draw that reads them (the engine reads both at encode time; NVN forbids changing memory the GPU is to read).
-#
-# Apply with: `patch -p1` at the root of the engine tree, after 0541 (scripts/build-host.sh does, in name order). Regenerate it if that tree moves: the index lines below are the
-# blobs it was cut against.
-
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index a35c7fa..88650e6 100644
+index a54c087..9384843 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -3066,8 +3066,14 @@ void mtl_prepare(void) {
- static void movie_trim(int all);
+@@ -3594,8 +3594,14 @@ void mtl_prepare(void) {
+ static _Atomic int g_wt_pending;
  static unsigned g_evict_why[5];   // the last trim's packages (pkg_evict_idle): considered, used within PKG_IDLE_DS, of a kind not freed (sparse, placed, a view), GPU-written, held (pin, sharing table, takeover)
  static int g_fb_tiled_bar;   // the last fragment-ordering barrier in this pass's target sequence had ORDER_FRAGMENTS_TILED without ORDER_FRAGMENTS or ORDER_PRIMITIVES (fb_tile_plan 'tiled' calls)
 +// 0542, DM_NVN_MS_FUSE (the msf_* block before csh_dispatch_ahead, its scan msf_scan at the end of this file): multisample resolves fused into the store of the pass that drew the
@@ -164,12 +12,12 @@ index a35c7fa..88650e6 100644
 +static void msf_attach(MTL4RenderPassDescriptor *pd);   // rp_begin_ex_: put the resolves this pass ends with on its descriptor
 +static int msf_store(int slot);                          // sd_finish: 1 when that colour slot's store must resolve
  void mtl_sub_begin(void) {
-     mtl_init(); g_sub_serial++; g_seg = 0; g_vis_need = 1; g_fb_tiled_bar = 0;   // until its first samples-passed reset or report (vis_need_scan)
+     mtl_init(); g_sub_serial++; g_seg = 0; g_seg_work = 0; g_vis_need = 1; g_fb_tiled_bar = 0;   // until its first samples-passed reset or report (vis_need_scan)
 +    g_msf_n = 0;   // 0542: a plan names an op of one submission's command memory (freed after it; a new one can reuse the address)
      treg_sparse_notes();   // the mappings made before this submission
      big_retired_chunks_flush();   // buffer-backed textures over chunks retired by lengthening or fallback promotion
      { void nvn_shadow_sync(void); nvn_shadow_sync(); }   // CPU writes behind per-run shadowed sparse mappings, before any texture or shader read of this submission
-@@ -11090,6 +11096,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -12574,6 +12580,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
              return NULL;
          }
      }
@@ -177,7 +25,7 @@ index a35c7fa..88650e6 100644
      // Bandwidth ledger: attachments with Load count as load, all attachments count as store (currently always Store)
      mla_pass(pd);   // DM_MEMORYLESS_AUDIT: does this pass resolve its own multisample attachments?
      int nload = 0, natt = 0;
-@@ -23625,6 +23632,9 @@ static void sd_finish(void) {
+@@ -25349,6 +25356,9 @@ static void sd_finish(void) {
          int dead = (udc_dead || img_dead) && !(ds_store && t->depth && t->fam_tex == ds_tex);
          MTLStoreAction sa = dead ? MTLStoreActionDontCare : MTLStoreActionStore;
          mla_att(t->ser, t->samples, t->load, t->wrote, sa != MTLStoreActionDontCare, t->depth);   // DM_MEMORYLESS_AUDIT: what a memoryless target would need here
@@ -187,7 +35,7 @@ index a35c7fa..88650e6 100644
          if (t->depth == 1) [g_enc setDepthStoreAction:sa]; else if (t->depth == 2) [g_enc setStencilStoreAction:sa]; else [g_enc setColorStoreAction:sa atIndex:(NSUInteger)t->idx];
          if (!dead && t->fam_tex) {
              fam_mark_valid((__bridge id<MTLTexture>)t->fam_tex);
-@@ -27577,6 +27587,155 @@ static int csh_cs(NvShader *cs, const p_dispatch *dp, csh_rng *w, int *nw, int *
+@@ -29327,6 +29337,155 @@ static int csh_cs(NvShader *cs, const p_dispatch *dp, csh_rng *w, int *nw, int *
              default: break; } }
      return 1;
  }
@@ -343,7 +191,7 @@ index a35c7fa..88650e6 100644
  // Whether a dispatch comes before the first op that would stop cs_hoist_try's scan, looking at op codes only. Most passes have none: the scan then saved and restored the
  // whole replay state (S, R) and marked every argument table dirty at each pass's first draw for nothing (BotW: 2.5% of the submit thread in those copies alone).
  // Ops it cannot rule out (draws whose reads may stop the full scan) count as passable, so a 1 here only means the full scan may move something
-@@ -30200,6 +30359,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+@@ -32061,6 +32220,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
  static id<MTLBuffer> g_t2t_depth_plane; static id<MTLBuffer> g_t2t_trace_tb; static int g_t2t_trace_tn; static id<MTLTexture> g_msaa_stage[4]; static int g_msaa_stage_n;
  static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
      if (!c->src || !c->dst) return nil;
@@ -351,7 +199,7 @@ index a35c7fa..88650e6 100644
      if (lc_sel_on()) {
          if (g_enc) rp_end();
          else {
-@@ -35248,4 +35408,301 @@ static void mtl_bump_teardown(void) {
+@@ -37232,4 +37392,301 @@ static void mtl_bump_teardown(void) {
  #include "nvn_msl_trailer.inc"
  #include "nvn_rt_recycle.inc"
  #include "nvn_teardown.inc"
@@ -654,10 +502,10 @@ index a35c7fa..88650e6 100644
 +}
  #pragma clang attribute pop
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 0b6b818..a890e5b 100644
+index 5f19e51..d03cbe8 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -948,6 +948,14 @@ check_t_compressed_copy: t_compressed_copy
+@@ -955,6 +955,14 @@ check_t_compressed_copy: t_compressed_copy
  
  t_copy_alias: $(OBJ_DIR)/t/t_copy_alias.m.o $(MTL_T_NOHLE_OBJ)
  	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
@@ -1100,10 +948,10 @@ index 0000000..3eb3f3f
 +    return failed != 0;
 +} }
 diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
-index 7fb58c0..46d9549 100644
+index 10543cb..8491f07 100644
 --- a/docs/env_switches.tsv
 +++ b/docs/env_switches.tsv
-@@ -272,6 +272,7 @@ DM_NVN_MEM_PRESSURE	switch	Level at which OS memory pressure events (`DISPATCH_S
+@@ -273,6 +273,7 @@ DM_NVN_MEM_PRESSURE	switch	Level at which OS memory pressure events (`DISPATCH_S
  DM_NVN_METALWA	switch	`0` / `1`: turns KosmicKrisp's KK3 ballot rewrite (`dm_mwa3_fc`, `DMSH_MWA_FC`) off / on at runtime; off by default (`issue #3405`: enabling KK3 on macOS 26.7.3 / M2 Max corrupted Ocarina of Time), `1` opts in for testing or affected titles
  DM_NVN_MFX_DIRECT	switch	`0` copies the game's colour into MetalFX's RGBA16F input (DM_UPSCALER=metalfx) unless it is RGBA16F; by default an input that is the whole rectangle MetalFX reads is taken in its own format (ab with DM_AB)
  DM_NVN_MISSING_KEYS	path	`=<file>`: appends the key of each shader the library lacks to that file, once per key, for the next `--seen-shaders` build. The Mac launcher sets it to `shader_missing.txt` in the Application Support folder, the partial run command to `run/shader_missing.txt`; unset, nothing is written

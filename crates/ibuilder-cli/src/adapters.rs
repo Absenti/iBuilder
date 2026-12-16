@@ -273,6 +273,12 @@ impl Rewriter for RustRewriter {
         }
         let data = ModuleBytes::open(req.src)
             .map_err(|e| PipelineError::io(format!("read {}", req.src.display()), e))?;
+        if req.arm32 {
+            let r = ibuilder_rewrite::arm32::translate_nso(&data, req.out_dir, req.module)
+                .map_err(|e| PipelineError::failed(e.msg))?;
+            v.log.line(&format!("  {}", r.log_line(req.module)));
+            return Ok(());
+        }
         let tid = v
             .cfg
             .get_nonempty("profile")
@@ -1772,6 +1778,72 @@ pub mod shaders {
         }
     }
 
+    /// The Vulkan layer's AIR libraries (`ibuilder_glvk::air`, `<out>/vk/air/<key>.metallib`) beside the `.metal` source `Layer::write` wrote: the same compiler and
+    /// target as stage 3's NVN libraries (iOS 18), each function under its MSL name (`vk_<key>`) with the MSL path's slots (`BindingMode::Direct`). A function the compiler
+    /// refuses keeps its source only (the host's loader falls back to it); a write error loses the AIR libraries, never the layer. Returns the libraries written.
+    #[cfg(feature = "glvk")]
+    pub fn layer_air(
+        layer: &ibuilder_glvk::Layer,
+        out: &std::path::Path,
+        lines: &mut Vec<String>,
+    ) -> usize {
+        if layer.air.is_empty() {
+            return 0;
+        }
+        let translate = |job: &ibuilder_glvk::air::AirJob,
+                         name: &str|
+         -> std::result::Result<Vec<u8>, String> {
+            let argbuf0_layout = job.argbuf0_layout.as_ref().map(|v| {
+                v.iter()
+                    .map(|s| ibuilder_air::ArgSlot {
+                        name: s.name.clone(),
+                        arg_id: s.arg_id,
+                        n: s.n,
+                    })
+                    .collect()
+            });
+            let opts = ibuilder_air::TranslateOptions {
+                platform: ibuilder_air::TargetPlatform::IOS,
+                min_major: 18,
+                min_minor: 0,
+                entry_name: name.into(),
+                binding_mode: if job.argument_buffer {
+                    ibuilder_air::BindingMode::ArgumentBuffer
+                } else {
+                    ibuilder_air::BindingMode::Direct
+                },
+                expected_argbuf0_slots: job.expected_argbuf0_slots,
+                argbuf0_layout,
+                flip_vert_y: job.flip_vert_y,
+                fixup_clipspace: job.fixup_clipspace,
+                use_opname_for_user_attr: job.use_opname_for_user_attr,
+                ..Default::default()
+            };
+            ibuilder_air::translate_spirv(&job.spv, &opts)
+        };
+        match layer.write_air(out, &translate) {
+            Ok((n, refused)) => {
+                lines.push(format!(
+                    "{}: AIR for {n} of {} eligible shader(s) ({}/air/*.metallib); the rest keep their Metal source",
+                    layer.api.dir(),
+                    layer.air.len(),
+                    layer.api.dir()
+                ));
+                for (k, why) in refused.iter().take(8) {
+                    lines.push(format!("{}: AIR refused {k}: {why}", layer.api.dir()));
+                }
+                n
+            }
+            Err(e) => {
+                lines.push(format!(
+                    "[RED] {}: the AIR libraries could not be written ({e}): Metal source only",
+                    layer.api.dir()
+                ));
+                0
+            }
+        }
+    }
+
     /// GL / Vulkan games (ibuilder-glvk): SPIRV-Cross and glslang from the pipeline's tools (program name first, as `fn_tools` passes it). glslang is the app's
     /// `gameapp_glslang` (`app/c/glslang_cli.cpp`, the `glslang` callback of `ibuilder_options`); a pipeline without one takes the Mac's `glslangValidator`
     /// (`$GLSLANG` or on PATH) with feature `shader-host-tools`, else none: an OpenGL game's shaders each fail with `ibuilder_glvk::tools::NO_GLSLANG`.
@@ -1918,24 +1990,100 @@ pub mod shaders {
                 // which readers the game needed, for a targeted re-split (the pipeline keeps it in pack.txt)
                 let record = ibuilder_pipeline::adapters::split_record_path(req.tables_dir);
                 o.record = Some(&record);
-                struct FnOodle(ibuilder_pipeline::adapters::OodleDecodeFn);
-                impl ibuilder_shadersplit::OodleDecoder for FnOodle {
+                // Oodle / LZ5: the built-in decoder (oozextract + LZ5, no game binary, no certificate) first, then the
+                // game's own when the pipeline opened it (`req.oodle`) for a block the built-in one could not read.
+                // IBUILDER_BUILTIN_OODLE=0 turns the built-in one off (the game's decoder alone, as before).
+                struct Layered<'a> {
+                    builtin: Option<&'a ibuilder_shadersplit::BuiltinOodle>,
+                    game: Option<ibuilder_pipeline::adapters::OodleDecodeFn>,
+                }
+                impl ibuilder_shadersplit::OodleDecoder for Layered<'_> {
                     fn decode(
                         &self,
                         comp: &[u8],
                         raw_len: usize,
                         legacy_lzna: bool,
                     ) -> std::result::Result<Vec<u8>, String> {
-                        (self.0)(comp, raw_len, legacy_lzna)
+                        let first = match self.builtin {
+                            Some(b) => match b.decode(comp, raw_len, legacy_lzna) {
+                                Ok(v) => return Ok(v),
+                                Err(e) => Some(e),
+                            },
+                            None => None,
+                        };
+                        match (&self.game, first) {
+                            (Some(g), _) => g(comp, raw_len, legacy_lzna),
+                            (None, Some(e)) => Err(e),
+                            (None, None) => Err("no Oodle decoder".into()),
+                        }
+                    }
+                    fn try_decode(
+                        &self,
+                        comp: &[u8],
+                        raw_len: usize,
+                        legacy_lzna: bool,
+                    ) -> Option<Vec<u8>> {
+                        self.builtin
+                            .and_then(|b| b.try_decode(comp, raw_len, legacy_lzna))
+                            .or_else(|| {
+                                self.game
+                                    .as_ref()
+                                    .and_then(|g| g(comp, raw_len, legacy_lzna).ok())
+                            })
+                    }
+                    fn memo_tag(&self) -> &'static str {
+                        match (self.builtin.is_some(), self.game.is_some()) {
+                            (true, true) => "builtin+game",
+                            (true, false) => "builtin",
+                            (false, true) => "game",
+                            (false, false) => "none",
+                        }
+                    }
+                    fn misses(&self) -> usize {
+                        if self.game.is_some() {
+                            0
+                        } else {
+                            self.builtin.map_or(0, |b| b.misses())
+                        }
                     }
                 }
-                let oodle_wrap = req.oodle.clone().map(FnOodle);
-                o.oodle = oodle_wrap
-                    .as_ref()
-                    .map(|w| w as &dyn ibuilder_shadersplit::OodleDecoder);
+                let builtin_on = !matches!(
+                    ibuilder_pipeline::env::rust_option("IBUILDER_BUILTIN_OODLE")
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref(),
+                    Some("0" | "off" | "no" | "false")
+                );
+                let builtin = ibuilder_shadersplit::BuiltinOodle::new();
+                let layered = Layered {
+                    builtin: builtin_on.then_some(&builtin),
+                    game: req.oodle.clone(),
+                };
+                if layered.builtin.is_some() || layered.game.is_some() {
+                    o.oodle = Some(&layered as &dyn ibuilder_shadersplit::OodleDecoder);
+                }
                 let l = |s: &str| log.line(s);
                 let st = split(&o, &Ruzstd, &Gate(req.gate), &l)
                     .map_err(|e| PipelineError::failed(e.to_string()))?;
+                // a reader that went on past a block the built-in decoder could not read: let the pipeline retry with
+                // the game's decoder (its Oodle fallback) rather than ship fewer shaders
+                if req.oodle.is_none() && builtin.misses() > 0 {
+                    return Err(PipelineError::failed(format!(
+                        "built-in Oodle decoder could not read {} block(s); the game's own Oodle decoder is needed",
+                        builtin.misses()
+                    )));
+                }
+                if builtin.hits() > 0 {
+                    log.line(&format!(
+                        "Oodle/LZ5: {} block(s) decoded by the built-in decoder{}",
+                        builtin.hits(),
+                        if builtin.misses() > 0 {
+                            format!(", {} by the game's own", builtin.misses())
+                        } else {
+                            String::new()
+                        }
+                    ));
+                }
                 Ok(SplitResult {
                     shaders: st.shaders,
                     jobs_reused: st.jobs_reused,
@@ -2068,10 +2216,17 @@ pub mod shaders {
                         layer.write(req.out_dir).map_err(|e| {
                             PipelineError::failed(format!("{}: {e}", req.out_dir.display()))
                         })?;
+                        let mut lines = layer.log.clone();
+                        let air = if req.air {
+                            layer_air(&layer, req.out_dir, &mut lines)
+                        } else {
+                            0
+                        };
                         Ok(Some(LayerResult {
                             api: layer.api.dir().to_string(),
                             shaders: layer.shaders,
-                            lines: layer.log,
+                            lines,
+                            air,
                         }))
                     }
                     Err(e) => {
@@ -2104,10 +2259,17 @@ pub mod shaders {
                         layer.write(req.out_dir).map_err(|e| {
                             PipelineError::failed(format!("{}: {e}", req.out_dir.display()))
                         })?;
+                        let mut lines = layer.log.clone();
+                        let air = if req.air {
+                            layer_air(&layer, req.out_dir, &mut lines)
+                        } else {
+                            0
+                        };
                         Ok(Some(LayerResult {
                             api: layer.api.dir().to_string(),
                             shaders: layer.shaders,
-                            lines: layer.log,
+                            lines,
+                            air,
                         }))
                     }
                     Err(e) => {

@@ -1,14 +1,8 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# engine-patches-next only: host/net: reset native/peer to -1 on teardown and guard against eventfd peer leak (G-2.10).
-#
-# WHY: Upstream 2863bbd9 (in v1.5.4) already closes g_net[i].peer for NET_EVENT in dm_net_backend_teardown, but still zero-initializes slots with .native = 0, .peer = 0 instead of -1.
-# WHAT IT CHANGES: dm/host/hle_net_backend.c, dm/host/tests/t_net.c: reset native and peer to -1 on teardown, and keep the no-fd-leak regression check in t_net. Chain identity unchanged.
-#
 diff --git a/dm/host/hle_net_backend.c b/dm/host/hle_net_backend.c
-index ee1b516..ba63b47 100644
+index 6f4e13f..c09832f 100644
 --- a/dm/host/hle_net_backend.c
 +++ b/dm/host/hle_net_backend.c
-@@ -1155,7 +1155,7 @@ void dm_net_backend_teardown(void) {
+@@ -1156,7 +1156,7 @@ void dm_net_backend_teardown(void) {
                  close(fd);
              }
          }
@@ -18,10 +12,10 @@ index ee1b516..ba63b47 100644
      g_net_mode = DM_NET_OFF;
      atomic_store_explicit(&g_net_known, 0, memory_order_release);
 diff --git a/dm/host/tests/t_net.c b/dm/host/tests/t_net.c
-index c8c1219..87082f1 100644
+index bf0cd8f..09b515d 100644
 --- a/dm/host/tests/t_net.c
 +++ b/dm/host/tests/t_net.c
-@@ -357,6 +357,14 @@ int main(int argc, char **argv) {
+@@ -367,6 +367,14 @@ int main(int argc, char **argv) {
      h_nifm_Cancel();
  
      h_sk_Close(u); h_sk_Close(v); h_sk_Close(event);

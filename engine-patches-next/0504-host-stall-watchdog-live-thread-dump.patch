@@ -1,56 +1,5 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): hle_thread.c: comment beside upstream's
-# RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
-# Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
-#
-# --- header of the shipped patch (engine-patches/0504-host-stall-watchdog-live-thread-dump.patch), unchanged ---
-# host/threads: a stall watchdog and a live thread dump (DM_STALL_DUMP, DM_THREAD_DUMP_AT), host frames of stuck threads, SDK 22 lock owners named and given priority lending
-#
-# Source:    https://github.com/cheemu21/kid-with-sword-remake  branch L, three commits put together here:
-#            6f8e49b3c ("L2 ...": svc_thread_dump_live, DM_THREAD_DUMP_AT; 2026-11-15, cheemu21),
-#            3282bd6a9 ("L4-L6 ...": the stall watchdog, DM_STALL_DUMP, in hle_nvn.c; 2026-11-16, cheemu21),
-#            304f10b2a ("L7.5: freeze reports show where a stuck thread sits; SDK 22 lock owners get priority lending"; 2026-11-19, patpat)
-# Authors:   cheemu21, patpat (the commits' names)
-# Licence:   MIT, Copyright (c) 2026 seedds and contributors (nxnative LICENSE; the fork is MIT too); the attribution above is kept as the licence asks.
-#
-# WHAT IT CHANGES
-#   dm/host/hle_thread.c:
-#     * svc_thread_dump_live(): the existing state dump (svc_thread_dump) run under G (tried for 200 ms) with NO thread suspended (g_dump_live): each guest thread's wait, the object it waits
-#       on, the guest stack of a thread in an SVC; a guest thread in NO guest wait also gets its scheduler flags and its host frames (host_frames: suspended only while its registers and
-#       frame-pointer chain are copied, resumed before anything is printed); the host's own threads are listed the same way. (The old dump suspends threads for their backtraces; a thread
-#       stopped while it holds the log's or the allocator's lock would stop the dump itself, which is why a live one is needed while the game is stuck.)
-#     * a lock wait names its owner: by handle, or (SDK 22, Ocarina of Time's 22.2.8) by kernel ID, with its name.
-#     * DM_THREAD_DUMP_AT=<seconds> (diagnostic, default unset): the live dump that many seconds after start.
-#     * DM_QOS_MAP priority lending (the lock wait in svc_thread_impl): the owner is also looked up by kernel ID; before only by handle, which found none on SDK 22 games, so a user-
-#       interactive main thread waiting for a lock whose owner ran at a lower QoS lent it nothing. THIS ONE IS A BEHAVIOUR CHANGE (only with g_qos_map, i.e. DM_QOS_MAP; the app's
-#       default for it was not checked).
-#   dm/gfx/nvn/hle_nvn.c:
-#     * stall_watch(): a thread started at load. Once the game has presented 300 frames, a frame count unchanged for 5 s while graphics are not suspended logs
-#       "[RED] stall: no frame for 5 s at frame N ..." and the live dump, once per stall, at most 4 times. DM_STALL_DUMP=0 turns it off. Default ON (reads one counter a second).
-# What the fork's "5 s picture stop" report is: exactly this. It does not fix a freeze; it says which thread holds what (their L7.4 log: a game lock whose owner sat in host code with no CPU
-#   for 28 s).
-# Left out: the fork's front_ios.m part (the dump when the app goes to the background, and the 25 s background task for the pipeline archive's writes): front_ios.m is not in our host build
-#   (load/front_*.m); the archive's writes at the end are engine-patches/0414's. The fork's t_dump_live test was not ported (it includes ../hle_thread.c with its own stubs).
-# Shader chain: not touched. Checked: patch -p1 --forward --dry-run, no fuzz, on the tree + 0401..0415 + 0500, 0503; hle_thread.c and hle_nvn.c pass clang -fsyntax-only (the host's
-#   include paths, profile 010015100B514000, Super Mario Bros. Wonder). NOT run, NOT run on a device.
-# Use: nothing to set (watchdog on). DM_STALL_DUMP=0 to turn it off; DM_THREAD_DUMP_AT=120 for a dump 2 minutes in.
-
-# REVISION 2 (2026-11-21, review L7): DM_STALL_DUMP is read by dm/host/dm_envflag.h (engine-patches/0415, needed before this patch): off / 0 / false / no turn the watchdog off
-#   (was "0" only); anything else not on / off is logged and keeps it on. The review's L6 (long compiles on the submit thread, the focus, the counter's reset, a handle taken for an ID) is dealt with in revision 3 below.
-
-# REVISION 3 (2026-11-21, review L6 and the frame counter of L8; DM_STALL_DUMP's default is unchanged: on):
-#   * the watchdog's decision is dm/gfx/nvn/nvn_stall_watch.h (pure C, nvn_stall_step): seconds with a pipeline / library compile on the SUBMIT path (a thread inside a graphics API call, i.e.
-#     dm_host_work > 0, or the encode thread: nvn_mtl.m counts them in ser_compile_enter / leave, mtl_submit_compiling()) are not counted, so a 161 s compile (an iPhone log, frame 4342) no
-#     longer uses up the 4 captures; seconds with the app not in front (dm_focus_now() != 1, as the display-link watchdog already does) are not counted either; the wait starts over when the
-#     compile ends; a stall already reported stays reported until frames come back;
-#   * nvn_hle_teardown() sets the frame counter back to 0, and a counter that goes back starts the count of dumps again (a second game in the same process);
-#   * the dump names a lock word's owner both ways (dm/host/dm_lockowner.h): a handle of one thread and the kernel ID of another are both printed, not one of them guessed (the review's "a handle
-#     taken for an ID"). The DM_QOS_MAP lending (svc_thread_impl) is unchanged: handle first, then the ID.
-#   Still as it was: the dump holds G (tried for 200 ms, never waited for longer) while it walks the guest threads; nothing runs in a signal handler.
-#   Tests (no GPU, no game): t_stall_watch (26 checks: the 5 s rule, a 400 s compile, focus, suspend, start-up, 4 per game, a second game, the counter's reset, the owner table) and
-#   t_submit_compile (11 checks: the counter over nested compiles, a host thread's compile, a real library build).
-
 diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
-index c52f79b..06545ab 100644
+index 31e0bda..b78b91f 100644
 --- a/dm/gfx/nvn/hle_nvn.c
 +++ b/dm/gfx/nvn/hle_nvn.c
 @@ -10,6 +10,7 @@
@@ -61,7 +10,7 @@ index c52f79b..06545ab 100644
  #include "nvn_protos.h"
  #include "nvn_count.h"
  #include "nvn_tex.h"
-@@ -2292,6 +2293,37 @@ void dm_gfx_suspend(int on) {
+@@ -2305,6 +2306,37 @@ void dm_gfx_suspend(int on) {
      pthread_mutex_unlock(&g_susp_mu);
      if (timed_out) dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), (void *)timed_out, gfx_suspend_timeout);
  }
@@ -100,7 +49,7 @@ index c52f79b..06545ab 100644
  void dm_gfx_quit_begin(void) { mtl_warm_stop(); mtl_arch_save(0, 0); }   // the end's first step: no more prewarm compiles, and what the archive holds starts writing beside the drain (which can wait on a draw that compiles)
  _Static_assert(DM_QUIT_ARCH_MS == MTL_QUIT_ARCH_MS, "a graceful exit gives the pipeline archive the time a quit does");
 diff --git a/dm/gfx/nvn/hle_nvn_teardown.inc b/dm/gfx/nvn/hle_nvn_teardown.inc
-index 3b6734b..029d868 100644
+index 7b20ff9..db55484 100644
 --- a/dm/gfx/nvn/hle_nvn_teardown.inc
 +++ b/dm/gfx/nvn/hle_nvn_teardown.inc
 @@ -30,6 +30,7 @@ static void pk_free_cb(const void *key, const void *value, void *context) {
@@ -112,10 +61,10 @@ index 3b6734b..029d868 100644
      pthread_mutex_lock(&g_vp_mu);
      for (int i = 0; i < g_nvp; i++) {
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 1dd3ae8..7fbebae 100644
+index 09f551e..23382f6 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -16484,7 +16484,16 @@ static int arch_recent_present(void) {
+@@ -17989,7 +17989,16 @@ static int arch_recent_present(void) {
  static pthread_cond_t g_ser_cv = PTHREAD_COND_INITIALIZER;
  static int g_ser_compiles, g_ser_plain, g_ser_want;   // compiles under way, those without a capture period, serializations waiting or under way
  static _Atomic uint64_t g_ser_held_ns, g_ser_holds;   // compiles held back by a serialization: time in all, how many
@@ -132,7 +81,7 @@ index 1dd3ae8..7fbebae 100644
      pthread_mutex_lock(&g_ser_mu);
      if (g_ser_want) {
          uint64_t t0 = bp_now(); while (g_ser_want) pthread_cond_wait(&g_ser_cv, &g_ser_mu);
-@@ -16494,7 +16503,7 @@ static void ser_compile_enter(int plain) {
+@@ -17999,7 +18008,7 @@ static void ser_compile_enter(int plain) {
  }
  static void ser_compile_begin(void) { ser_compile_enter(0); }
  static void plain_compile_begin(void) { ser_compile_enter(1); }
@@ -168,10 +117,10 @@ index 0000000..4c36d59
 +}
 +#endif
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index f192d7e..142034c 100644
+index dc22ec6..ea1723c 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1474,3 +1474,8 @@ check_t_bc_cpu: RUN_ENV = MTL_DEBUG_LAYER=1
+@@ -1500,3 +1500,8 @@ check_t_bc_cpu: RUN_ENV = MTL_DEBUG_LAYER=1
  # engine-patches/0415 revision 3 (review L8): the learned list's state is set back at graphics teardown
  t_session_reset: t_session_reset.m $(MTL_T_DEP)
  	clang $(CFLAGS) -fobjc-arc -o $@ t_session_reset.m $(MTL_T_SRC) $(FW)
@@ -304,7 +253,7 @@ index 0000000..3e46c54
 +}
 +#endif
 diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
-index 3511458..0fa169c 100644
+index 76e5c08..d690bd7 100644
 --- a/dm/host/hle_thread.c
 +++ b/dm/host/hle_thread.c
 @@ -11,6 +11,7 @@
@@ -315,7 +264,7 @@ index 3511458..0fa169c 100644
  #include <errno.h>
  #include <ctype.h>
  #include <sched.h>
-@@ -789,6 +790,39 @@ int thr_find_by_name(const char *name, pthread_t *out) {
+@@ -798,6 +799,39 @@ int thr_find_by_name(const char *name, pthread_t *out) {
      return ok;
  }
  // State dump (called from crash.c on watchdog / crash; read-only, takes no lock): what each guest thread is waiting on and where its most recent SVC was issued from
@@ -355,7 +304,7 @@ index 3511458..0fa169c 100644
  // During a state dump, take the backtrace of other guest threads: suspend → read registers and raw stack/frame words → resume → format and log (never call fprintf or dladdr while a thread is suspended)
  static void thr_bt(thr_t *t) {
      if (!t->mport || t->exited || t->mport == mach_thread_self()) return;
-@@ -859,8 +893,14 @@ void svc_thread_dump(void) {
+@@ -868,8 +902,14 @@ void svc_thread_dump(void) {
          if (t->mport && !t->exited) { thread_basic_info_data_t bi; mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
              if (thread_info(t->mport, THREAD_BASIC_INFO, (thread_info_t)&bi, &n) == KERN_SUCCESS)
                  cpu = bi.user_time.seconds + bi.user_time.microseconds / 1e6 + bi.system_time.seconds + bi.system_time.microseconds / 1e6; }
@@ -372,7 +321,7 @@ index 3511458..0fa169c 100644
          if (t->wkind == 2 && t->waddr) { uint32_t w = 0, k = 0; vm_size_t g2 = 0;              // Condition wait: current values of the associated lock word and the condition key (the deadlock dump lacked this item)
              vm_read_overwrite(mach_task_self(), t->waddr, 4, (vm_address_t)&w, &g2); vm_read_overwrite(mach_task_self(), t->wkey, 4, (vm_address_t)&k, &g2);
              snprintf(own, sizeof own, " lock word %#x condvar key %#llx=%#x wait #%llu", w, t->wkey, k, (unsigned long long)t->wseq); }   // wait #: the order the waiters arrived in, which SignalProcessWideKey wakes them in at equal priority
-@@ -888,11 +928,28 @@ void svc_thread_dump(void) {
+@@ -897,11 +937,28 @@ void svc_thread_dump(void) {
                      if (m2 && stk[i] - (uint64_t)m2->base < m2->text_end) { q += snprintf(sl + q, sizeof sl - q, " [%d]%s+%#llx", i * 8, m2->name, stk[i] - (uint64_t)m2->base); nfr++; } }
                  q += snprintf(sl + q, sizeof sl - q, " | x19=%#llx x20=%#llx x21=%#llx x22=%#llx x23=%#llx x24=%#llx x25=%#llx x26=%#llx x27=%#llx x28=%#llx", sr[19], sr[20], sr[21], sr[22], sr[23], sr[24], sr[25], sr[26], sr[27], sr[28]);
                  fprintf(stderr, "%s\n", sl); } }
@@ -403,7 +352,7 @@ index 3511458..0fa169c 100644
          for (mach_msg_type_number_t i = 0; i < nth; i++) {
              int guest = 0; for (thr_t *t = g_all; t; t = t->all) if (t->mport == ths[i]) { guest = 1; break; }
              if (!guest && ths[i] != mach_thread_self() && thread_suspend(ths[i]) == KERN_SUCCESS) {
-@@ -928,6 +985,22 @@ void svc_thread_dump(void) {
+@@ -937,6 +994,22 @@ void svc_thread_dump(void) {
      }
  }
  
@@ -426,7 +375,7 @@ index 3511458..0fa169c 100644
  // Same-core wake handoffs apply to every game. core_preempt additionally checks
  // already-runnable peers after every thread SVC; DM_PREEMPT overrides that option.
  // These are cooperative boundaries, not an asynchronous guest-core scheduler.
-@@ -1396,7 +1469,9 @@ static int svc_thread_impl(int num, uint64_t *regs) {
+@@ -1414,7 +1487,9 @@ static int svc_thread_impl(int num, uint64_t *regs) {
              // Horizon (KConditionVariable::WaitForAddress) waits only behind the thread the owner handle names, looked up without the current-thread pseudo handle: a handle that names
              // no thread (0, a closed handle, another object's) answers InvalidHandle at once, with no wait; what the caller does next is its own code's choice. The host used to block
              // on the tag match alone, so a lock word whose owner handle named no thread held its caller until some thread released that address

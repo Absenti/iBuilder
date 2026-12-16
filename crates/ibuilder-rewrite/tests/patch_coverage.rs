@@ -96,7 +96,32 @@ fn every_check_of_the_match_cuts_is_ported() {
                         .iter()
                         .any(|(n, d, _)| *n == name && *d == digest)
                 {
-                    missing.push(format!("{who}: {:?}: {name} ({digest})", r.name));
+                    missing.push(format!("{who}: {:?}: check {name} ({digest})", r.name));
+                }
+            }
+            if let Some(dyn_rule) = r.dynamic {
+                match dyn_rule {
+                    ibuilder_rewrite::patches::DynamicRule::Anchored {
+                        find: (name, digest),
+                        ..
+                    } => {
+                        if !ibuilder_rewrite::matching::CUT_FINDERS
+                            .iter()
+                            .any(|(n, d, _)| *n == name && *d == digest)
+                        {
+                            missing.push(format!("{who}: {:?}: find {name} ({digest})", r.name));
+                        }
+                    }
+                    ibuilder_rewrite::patches::DynamicRule::Located {
+                        locate: (name, digest),
+                    } => {
+                        if !ibuilder_rewrite::matching::CUT_LOCATORS
+                            .iter()
+                            .any(|(n, d, _)| *n == name && *d == digest)
+                        {
+                            missing.push(format!("{who}: {:?}: locate {name} ({digest})", r.name));
+                        }
+                    }
                 }
             }
         }
@@ -108,12 +133,20 @@ fn every_check_of_the_match_cuts_is_ported() {
     );
 }
 
-/// The engine tree to compare with: IBUILDER_ENGINE_DM, else the tree `src/tables.rs` is generated from
-/// (`<repo>/target/engine-sync/base-next/dm`)
+/// The engine tree to compare with: IBUILDER_ENGINE_DM, else the shipped engine `src/tables.rs` is generated from:
+/// the patched next tree (`<repo>/target/host-work-next/engine/dm`: base-next plus engine-patches-next, which adds
+/// patch files such as 0600's Storm 4 EU profile), else the unpatched `<repo>/target/engine-sync/base-next/dm`
 fn engine_dm() -> Option<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dm = match ibuilder_testkit::local_env("IBUILDER_ENGINE_DM") {
         Some(d) => PathBuf::from(d),
-        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/engine-sync/base-next/dm"),
+        None => [
+            root.join("target/host-work-next/engine/dm"),
+            root.join("target/engine-sync/base-next/dm"),
+        ]
+        .into_iter()
+        .find(|d| d.join("tools/patch_nso.py").is_file())
+        .unwrap_or_else(|| root.join("target/engine-sync/base-next/dm")),
     };
     (dm.join("tools/patch_nso.py").is_file() && dm.join("games").is_dir()).then_some(dm)
 }

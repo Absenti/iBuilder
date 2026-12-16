@@ -71,7 +71,9 @@ fetch_pinned() { # <filename> <url> <expected-sha256>
 # ---- 1. zsign v1.1.3 + MIT in-memory / dylib-entitlements patch
 ZSIGN_TAG="v1.1.3"
 ZSIGN_SHA="a18493f399208dde3293efd753642cdda05e0506c3b05270ad6eb893d0a061af"
-if [ ! -f "$DEPS/zsign/.patched" ]; then
+# .patched holds the sha256 of the patch it was built with: a changed app/patches/zsign-inapp.patch re-extracts and re-patches
+ZSIGN_PATCH_SHA="$(shasum -a 256 "$ROOT/app/patches/zsign-inapp.patch" | cut -d' ' -f1)"
+if [ "$(cat "$DEPS/zsign/.patched" 2>/dev/null)" != "$ZSIGN_PATCH_SHA" ]; then
   say "1. zsign $ZSIGN_TAG"
   fetch_pinned "zsign-$ZSIGN_TAG.tar.gz" "https://github.com/zhlynn/zsign/archive/refs/tags/$ZSIGN_TAG.tar.gz" "$ZSIGN_SHA"
   rm -rf "$DEPS/zsign.tmp"; mkdir -p "$DEPS/zsign.tmp"
@@ -79,7 +81,7 @@ if [ ! -f "$DEPS/zsign/.patched" ]; then
   mv "$DEPS/zsign.tmp/zsign-${ZSIGN_TAG#v}" "$DEPS/zsign.tmp/src-root"
   ( cd "$DEPS/zsign.tmp/src-root" && patch -p1 --forward --no-backup-if-mismatch < "$ROOT/app/patches/zsign-inapp.patch" ) \
     || die "failed to apply app/patches/zsign-inapp.patch"
-  touch "$DEPS/zsign.tmp/src-root/.patched"
+  printf '%s\n' "$ZSIGN_PATCH_SHA" > "$DEPS/zsign.tmp/src-root/.patched"
   rm -rf "$DEPS/zsign"; mv "$DEPS/zsign.tmp/src-root" "$DEPS/zsign"; rm -rf "$DEPS/zsign.tmp"
 else
   say "1. zsign $ZSIGN_TAG (already present)"

@@ -1,15 +1,5 @@
-# engine-patches-next only (2026-12-11): quitting Mario Kart World from the app crashed (SIGSEGV in Foundation, sp inside an unmapped region, empty backtrace) during dm_host_teardown_for_shell.
-# Cause: a guest thread parked by the teardown inside an NVN / GL / Vulkan take-over calls pthread_exit on its 512 KB host stack (hle_bigstack.c). bs_free saw that and retired the stack, but any
-# later drain (dm_bigstack_teardown from the shell's thread, or another thread's bs_free) unmapped it as soon as the *draining* thread's sp was outside it, while the exiting thread was still running
-# its other TSD destructors there (Foundation's NSThread one; dm_threads_park_all waits only 50 ms for the exited threads to end).
-# Fix: a retired stack keeps a send right to its thread (mach_thread_self) and is unmapped only once thread_info says that thread is dead; dm_bigstack_teardown waits up to 200 ms for them, then
-# leaves the stacks of threads still running mapped (512 KB each, drained later).
-#
-# WHAT IT CHANGES: dm/host/hle_bigstack.c (bs_retired_t.th, bs_thread_dead, bs_drain_retired, bs_free, dm_bigstack_teardown), dm/host/tests/t_bigstack.c (a thread exiting on its host stack with a
-# slow destructor across dm_bigstack_teardown: SIGSEGV before, passes after; the stack is unmapped after the join). Chain identity unchanged.
-#
 diff --git a/dm/host/hle_bigstack.c b/dm/host/hle_bigstack.c
-index 7c7ec77..4c8b1e3 100644
+index 22e4e4a..6db471d 100644
 --- a/dm/host/hle_bigstack.c
 +++ b/dm/host/hle_bigstack.c
 @@ -15,6 +15,8 @@

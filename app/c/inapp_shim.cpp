@@ -439,7 +439,7 @@ int nxpocket_zsign_sign_memory_cancellable(const unsigned char *p12, int p12Leng
                                            nxpocket_cancel_fn isCancelled, void *cancelUser,
                                            char *error, int errorLength) {
     try {
-    if (!p12 || p12Length <= 0 || !provision || provisionLength <= 0
+    if (!p12 || p12Length <= 0 || (provisionLength > 0 && !provision)
         || !present(frameworkPath) || !present(executableName) || !present(identifier)) {
         fail(error, errorLength, "the signing request is incomplete");
         return 1;
@@ -451,7 +451,9 @@ int nxpocket_zsign_sign_memory_cancellable(const unsigned char *p12, int p12Leng
 
     // Everything the signer needs is here, in memory. Nothing below writes the .p12 or the password anywhere.
     const std::string p12Data(reinterpret_cast<const char *>(p12), static_cast<size_t>(p12Length));
-    const std::string provData(reinterpret_cast<const char *>(provision), static_cast<size_t>(provisionLength));
+    const std::string provData = (provision && provisionLength > 0)
+        ? std::string(reinterpret_cast<const char *>(provision), static_cast<size_t>(provisionLength))
+        : std::string();
     const std::string entitleData = (entitlements && entitlementsLength > 0)
         ? std::string(reinterpret_cast<const char *>(entitlements), static_cast<size_t>(entitlementsLength))
         : std::string();
@@ -463,9 +465,9 @@ int nxpocket_zsign_sign_memory_cancellable(const unsigned char *p12, int p12Leng
         fail(error, errorLength, "zsign refused the certificate or the provisioning profile");
         return 1;
     }
-    // No entitlements buffer means the profile's own go into the framework (probe 5C, DeviceSigner's .appProfile).
-    // Stock zsign still writes an empty dict into a dylib, so the request needs patches/zsign/0001's flag.
-    asset.m_bDylibEntitlements = (entitlements == NULL || entitlementsLength <= 0);
+    // No entitlements buffer with a profile means the profile's own go into the framework (probe 5C, DeviceSigner's .appProfile).
+    // Without a profile (e.g. LiveContainer), a framework carries no profile entitlements: leave m_bDylibEntitlements false.
+    asset.m_bDylibEntitlements = (entitlements == NULL || entitlementsLength <= 0) && !provData.empty() && !asset.m_strEntitleData.empty();
 
     const std::string framework(frameworkPath);
     const std::string binary = framework + "/" + executableName;

@@ -37,6 +37,8 @@ final class RemoteCovers: ObservableObject {
     /// library (8 MB held three or four NAS covers of 1 to 3 MB, and each render read the others from disk on the main thread).
     private var memory = BoundedDataCache(costLimit: 64 << 20, countLimit: 600)
     private var missingCache = Set<String>()
+    private var archCache: [String: (size: Int64, arch: String, build: String)] = [:]
+    private var archLoaded = false
 
     nonisolated static var dir: URL { Engine.documents.appendingPathComponent(".covers", isDirectory: true) }
     nonisolated private static var outcomesURL: URL { dir.appendingPathComponent("outcomes.tsv") }
@@ -232,23 +234,135 @@ final class RemoteCovers: ObservableObject {
 
     // MARK: outcomes
 
-    private struct Outcome { var status: String; var size: Int64; var why: String }
+    /// `probed` is false for a row written before the arch column existed (4 columns): its game was never probed for the CPU architecture,
+    /// so a base game with such a row is read once more (see `scan`) instead of downloading a 32-bit game without the confirmation.
+    private struct Outcome { var status: String; var size: Int64; var why: String; var arch: String = ""; var probed = true; var build = "" }
 
     nonisolated private static func loadOutcomes() -> [String: Outcome] {
         guard let text = try? String(contentsOf: outcomesURL, encoding: .utf8) else { return [:] }
         var out: [String: Outcome] = [:]
         for line in text.split(separator: "\n") where !line.hasPrefix("#") {
             let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-            if f.count >= 4, let size = Int64(f[2]) { out[f[0]] = Outcome(status: f[1], size: size, why: f.count > 3 ? f[3] : "") }
+            if f.count >= 4, let size = Int64(f[2]) {
+                out[f[0]] = Outcome(status: f[1], size: size, why: f[3], arch: f.count > 4 ? f[4] : "", probed: f.count > 4, build: f.count > 5 ? f[5] : "")
+            }
         }
         return out
     }
 
     nonisolated private static func saveOutcomes(_ o: [String: Outcome]) {
-        var text = "# covers read before the download: key, outcome, size, why\n"
-        for (k, v) in o.sorted(by: { $0.key < $1.key }) { text += "\(k)\t\(v.status)\t\(v.size)\t\(v.why.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " "))\n" }
+        var text = "# covers read before the download: key, outcome, size, why, arch, main build id (32-bit games)\n"
+        for (k, v) in o.sorted(by: { $0.key < $1.key }) {
+            let cleanWhy = v.why.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ")
+            // a legacy row keeps its 4 columns so it is still known as never probed after another pass rewrites the list
+            text += v.probed ? "\(k)\t\(v.status)\t\(v.size)\t\(cleanWhy)\t\(v.arch)\t\(v.build)\n" : "\(k)\t\(v.status)\t\(v.size)\t\(cleanWhy)\n"
+        }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try? text.write(to: outcomesURL, atomically: true, encoding: .utf8)
+    }
+
+    /// Cached CPU architecture (`"arm32"` / `"arm64"`) read from the remote file's `main.npdm`, if known for its current size.
+    func remoteArch(for r: RemoteFile) -> String? {
+        if !archLoaded {
+            archLoaded = true
+            for (ok, ov) in Self.loadOutcomes() where !ov.arch.isEmpty {
+                archCache[ok] = (ov.size, ov.arch, ov.build)
+            }
+        }
+        guard let entry = archCache[Self.key(r)], entry.size == r.size, !entry.arch.isEmpty else { return nil }
+        return entry.arch
+    }
+
+    /// Cached build id of the remote 32-bit game's `main` NSO (read with its architecture), if known for its current size.
+    func remoteMainBuild(for r: RemoteFile) -> String? {
+        _ = remoteArch(for: r)   // loads the cache
+        guard let entry = archCache[Self.key(r)], entry.size == r.size, !entry.build.isEmpty else { return nil }
+        return entry.build
+    }
+
+    /// Whether the `game.tsv` the build's preflight will read for `titleId` declares `arch\t32`: the pipeline's `game_table_dir` order (tsv.rs),
+    /// derived, bundle, profiles cache, the first table found being the only one read (a derived table without `arch 32` hides the bundle's).
+    nonisolated static func hasArm32Profile(titleId: String) -> Bool { arm32ProfileText(titleId: titleId) != nil }
+
+    /// The text of the `game.tsv` the build will read for `titleId` when it declares `arch\t32`, else nil.
+    nonisolated static func arm32ProfileText(titleId: String) -> String? {
+        let id = titleId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard id.count == 16 else { return nil }
+        let candidates = [
+            Engine.documents.appendingPathComponent("profile-derived/\(id)/game.tsv"),
+            Bundle.main.bundleURL.appendingPathComponent("dm/games/\(id)/game.tsv"),
+            Engine.documents.appendingPathComponent("profiles-cache/\(id)/game.tsv"),
+        ]
+        // a derived table the app guessed is no known profile: the build makes it again, and its `arch 32` only says the program is 32-bit
+        guard let text = candidates.lazy.compactMap({ try? String(contentsOf: $0, encoding: .utf8) })
+            .first(where: { !$0.hasPrefix(provisionalTableHead) }) else { return nil }
+        for line in text.split(separator: "\n") {
+            let clean = line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            let cols = clean.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
+            if cols.count >= 2, cols[0] == "arch", cols[1] == "32" { return text }
+        }
+        return nil
+    }
+
+    /// First line of a `game.tsv` the app guessed itself (ibuilder_profile::derive).
+    nonisolated static let provisionalTableHead = "# Provisional game profile"
+
+    /// Whether the game was last built as a 32-bit program with a guessed profile: « Jeu 32 bits : expérimental ».
+    nonisolated static func isExperimentalArm32(titleId: String) -> Bool {
+        let id = titleId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard id.count == 16, let text = try? String(contentsOf: Engine.documents.appendingPathComponent("profile-derived/\(id)/game.tsv"), encoding: .utf8),
+              text.hasPrefix(provisionalTableHead) else { return false }
+        return text.split(separator: "\n").contains { line in
+            let clean = line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            let cols = clean.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
+            return cols.count >= 2 && cols[0] == "arch" && cols[1] == "32"
+        }
+    }
+
+    /// The table the app knows `titleId` by, for « Mise à jour recommandée »: the bundle's, else the profiles cache's. Not the derived one: it is
+    /// written from the build at hand and knows no other version.
+    nonisolated static func knownGameTable(titleId: String) -> String? {
+        let id = titleId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard id.count == 16 else { return nil }
+        return [
+            Bundle.main.bundleURL.appendingPathComponent("dm/games/\(id)/game.tsv"),
+            Engine.documents.appendingPathComponent("profiles-cache/\(id)/game.tsv"),
+        ].lazy.compactMap { try? String(contentsOf: $0, encoding: .utf8) }.first
+    }
+
+    /// Evaluates whether downloading `r` should ask confirmation because the base game is 32-bit ARM without an `arch 32` profile.
+    func arm32DownloadDecision(
+        for r: RemoteFile,
+        selectedUpdates: [RemoteFile],
+        hasLocalOrActiveUpdate: Bool,
+        hasUpdateOnOtherSource: Bool
+    ) -> CompanionChoiceLogic.Arm32Decision {
+        let tid = (r.titleId ?? FolderScan.titleId(in: r.name))?.uppercased()
+        let profile = tid.flatMap { Self.arm32ProfileText(titleId: $0) }
+        let updateArches = selectedUpdates.map { remoteArch(for: $0) }
+        return CompanionChoiceLogic.arm32Decision(
+            fileTitleId: tid,
+            fileArch: remoteArch(for: r),
+            hasArm32Profile: profile != nil,
+            selectedUpdateArches: updateArches,
+            hasLocalOrActiveUpdate: hasLocalOrActiveUpdate,
+            hasUpdateOnOtherSource: hasUpdateOnOtherSource,
+            profileSupportsBuild: profile.flatMap { CompanionChoiceLogic.profileSupportsMainBuild(gameTsv: $0, mainBuild: remoteMainBuild(for: r)) }
+        )
+    }
+
+    /// Localized explanation shown in the confirmation alert before downloading a 32-bit base game without a known 64-bit update.
+    nonisolated static func arm32WarningMessage(for reason: CompanionChoiceLogic.Arm32Decision.Reason) -> String {
+        switch reason {
+        case .selectedUpdatesAlsoArm32:
+            return String(localized: "Ce jeu et la mise à jour choisie sont en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Préfère une mise à jour 64 bits si elle existe.")
+        case .updateOnOtherSource:
+            return String(localized: "Ce jeu est en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Une mise à jour est disponible sur une autre source : il vaut mieux l'ajouter.")
+        case .baseOnlyNoUpdate:
+            return String(localized: "Ce jeu est en 32 bits, sans profil connu. Le build sera tenté en mode expérimental : le jeu peut ne pas démarrer ou s'arrêter en cours de partie. Si le jeu a une mise à jour, ajoute-la depuis Fichiers ou le NAS.")
+        case .unsupportedBuild:
+            return String(localized: "Mise à jour recommandée : cette version du jeu (32 bits) n'est pas celle que son profil connaît. Elle peut se lancer, mais avec des bugs. Ajoute la mise à jour du jeu si tu l'as (avec ce téléchargement, ou ensuite depuis Fichiers ou le NAS).")
+        }
     }
 
     // MARK: the pass
@@ -273,8 +387,10 @@ final class RemoteCovers: ObservableObject {
             let ext = Self.extOf(r, src)
             guard Self.exts.contains(ext), !r.placeholder, !localNames.contains(r.name.lowercased()) else { continue }
             let k = Self.key(r)
-            if fm.fileExists(atPath: Self.dir.appendingPathComponent(k + ".jpg").path), outcomes[k]?.size == r.size { continue }
-            if let o = outcomes[k], o.size == r.size {
+            // read before the arch probe existed: a base game (or an unknown title) is read once more for its CPU architecture
+            let reprobe = outcomes[k].map { !$0.probed && $0.size == r.size } == true && ext != "nup" && Self.mayBeBaseGame(r)
+            if !reprobe, fm.fileExists(atPath: Self.dir.appendingPathComponent(k + ".jpg").path), outcomes[k]?.size == r.size { continue }
+            if !reprobe, let o = outcomes[k], o.size == r.size {
                 switch o.status {
                 case "none", "budget": continue
                 case "keys" where !haveKeys: continue
@@ -301,12 +417,19 @@ final class RemoteCovers: ObservableObject {
         }
     }
 
+    /// Whether `r` is a base game or has no readable title ID: updates and DLCs never raise the 32-bit confirmation.
+    nonisolated static func mayBeBaseGame(_ r: RemoteFile) -> Bool {
+        guard let tid = (r.titleId ?? FolderScan.titleId(in: r.name)), !tid.isEmpty else { return true }
+        if case .base = ContentKind.of(titleId: tid.uppercased()) { return true }
+        return false
+    }
+
     nonisolated private static func extOf(_ r: RemoteFile, _ src: GameSource) -> String {
         let name = src.kind == .lan ? (r.payload ?? r.name) : r.name
         return (name as NSString).pathExtension.lowercased()
     }
 
-    private struct Line { var key: String; var status: String; var bytes: Int64; var requests: Int; var title: String; var message: String }
+    private struct Line { var key: String; var status: String; var bytes: Int64; var requests: Int; var title: String; var message: String; var arch: String; var build: String }
 
     /// The batch, in one session.  Returns the result lines, or a failure for the session itself.
     nonisolated private static func read(_ src: GameSource, todo: [(RemoteFile, String)], keysPath: String, secret: String?, passphrase: String?,
@@ -373,7 +496,9 @@ final class RemoteCovers: ObservableObject {
             for l in String(cString: buf).split(separator: "\n") {
                 let f = l.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
                 guard f.count >= 6 else { continue }
-                lines.append(Line(key: f[0], status: f[1], bytes: Int64(f[2]) ?? 0, requests: Int(f[3]) ?? 0, title: f[4], message: f[5]))
+                let arch = f.count >= 7 ? f[6] : ""
+                let build = f.count >= 8 ? f[7] : ""
+                lines.append(Line(key: f[0], status: f[1], bytes: Int64(f[2]) ?? 0, requests: Int(f[3]) ?? 0, title: f[4], message: f[5], arch: arch, build: build))
             }
             return .success(lines)
         }
@@ -402,15 +527,16 @@ final class RemoteCovers: ObservableObject {
             for (r, _) in todo {
                 let k = Self.key(r)
                 guard let l = byKey[k] else { continue }   // cancelled before this game
-                outcomes[k] = Outcome(status: l.status, size: r.size, why: l.message)
+                outcomes[k] = Outcome(status: l.status, size: r.size, why: l.message, arch: l.arch, build: l.build)
+                if !l.arch.isEmpty { archCache[k] = (r.size, l.arch, l.build) }
                 memory[k] = nil
                 missingCache.remove(k)
-                let cost = "lu en \(l.requests) requête\(l.requests > 1 ? "s" : ""), \(ByteCountFormatter.string(fromByteCount: l.bytes, countStyle: .file))"
+                let cost = "lu en \(l.requests) requête\(l.requests > 1 ? "s" : ""), \(fileByteText(l.bytes))"
                 switch l.status {
-                case "icon": landed += 1; RunJournal.app("couverture : \(r.display) (\(whereText(src))) : lue avant le téléchargement, \(cost)")
-                case "none": RunJournal.app("couverture : \(r.display) (\(whereText(src))) : aucune : \(l.message)")
+                case "icon": landed += 1; RunJournal.app("couverture : \(r.display) (\(whereText(src))) : lue avant le téléchargement, \(cost)\(l.arch.isEmpty ? "" : ", \(l.arch)")")
+                case "none": RunJournal.app("couverture : \(r.display) (\(whereText(src))) : aucune : \(l.message)\(l.arch.isEmpty ? "" : " (\(l.arch))")")
                 case "keys": RunJournal.app("couverture : \(r.display) (\(whereText(src))) : prod.keys requis")
-                case "budget": RunJournal.app("couverture : \(r.display) (\(whereText(src))) : plus de \(ByteCountFormatter.string(fromByteCount: Self.budget, countStyle: .file)) à lire, couverture générée")
+                case "budget": RunJournal.app("couverture : \(r.display) (\(whereText(src))) : plus de \(fileByteText(Self.budget)) à lire, couverture générée")
                 default: RunJournal.app("couverture : \(r.display) (\(whereText(src))) : lecture impossible : \(l.message) (réessayé au prochain lancement)")
                 }
             }

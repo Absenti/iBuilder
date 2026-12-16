@@ -1,0 +1,576 @@
+From 58abd3293f05d6160cde3527fa1901b92b11a275 Mon Sep 17 00:00:00 2001
+From: Momo <47861319+Absenti@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 20:27:23 +0100
+Subject: [PATCH] 0648: split NVN pipeline binary archive by pipeline kind
+
+A reloaded MTLBinaryArchive that mixes pipelines without a fragment stage
+(compute or vertex-only/rasterization-off render) with normal render pipelines
+fails serializeToURL once a new render pipeline is added ("Failed to generate
+machO ... expecting 'fragment' stage in pipeline no. N").
+
+Split the NVN MTLDevice pipeline binary archive (0414, dva_* in dm/gfx/nvn/nvn_mtl.m)
+into per-kind files in the same folder:
+  - pipelines-<chain>-<gpu>.mtlarchive          (render with fragment)
+  - pipelines-<chain>-<gpu>-compute.mtlarchive  (compute)
+  - pipelines-<chain>-<gpu>-mesh.mtlarchive     (mesh)
+  - pipelines-<chain>-<gpu>-nofrag.mtlarchive   (render without fragment)
+
+Each file has its own .hdr (iBuilderPSO3 + kind=<kind> + pipelines=N). Existing
+switches and combined caps (DM_PSO_BINARY_ARCHIVE, DM_PSO_BINARY_DIR,
+DM_PSO_ARCHIVE_MB/COUNT/GUARD_MB/RESERVE/SECS/NOFRAG) apply across all files.
+Older mixed iBuilderPSO2 archives are dropped unopened on startup to migrate
+cleanly without crashing.
+
+Extends dm/gfx/tests/t_pso_binary_archive.m with multi-process mixed reload +
+add render + verify hits and legacy iBuilderPSO2 migration cases.
+---
+ dm/gfx/nvn/nvn_mtl.m                | 271 +++++++++++++++++++---------
+ dm/gfx/tests/t_pso_binary_archive.m |  99 ++++++++--
+ 2 files changed, 275 insertions(+), 95 deletions(-)
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 7c53da6..8eab4ac 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -201,8 +201,31 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+ #define DVA_ST_SET(v) atomic_store_explicit(&g_dva_state, (v), memory_order_release)
+ static os_unfair_lock g_dva_init_lk = OS_UNFAIR_LOCK_INIT, g_dva_lk = OS_UNFAIR_LOCK_INIT;   // g_dva_lk: the waiting list and its flags
+ static pthread_rwlock_t g_dva_rw = PTHREAD_RWLOCK_INITIALIZER;   // lookups try-read (a miss while an add or the write holds it: the compile that follows is today's); adds, the write and a reopen take it
+-static id<MTLBinaryArchive> g_dva_ar; static NSString *g_dva_path, *g_dva_hdr_path, *g_dva_hdr; static dispatch_queue_t g_dva_q; static dispatch_group_t g_dva_saves;   // g_dva_saves: dva_save's blocks
+-static NSMutableArray<NSArray *> *g_dva_pend; static int g_dva_tick_set, g_dva_dirty, g_dva_capped, g_dva_fails; static uint64_t g_dva_cap, g_dva_last_ser_ns, g_dva_secs;
++//  * engine-patches-next/0648: split into four files by pipeline kind (render: pipelines-<chain>-<gpu>.mtlarchive, compute: ...-compute.mtlarchive, mesh: ...-mesh.mtlarchive,
++//    vertex-only/no-fragment render: ...-nofrag.mtlarchive), each with its own .hdr (iBuilderPSO3 + kind=<render|compute|mesh|nofrag> + pipelines=N). Metal fails serializeToURL on a
++//    reloaded MTLBinaryArchive that mixes pipelines without a fragment stage (compute or rasterization-off render) with render pipelines once a render pipeline is added ("Failed to
++//    generate machO ... expecting 'fragment' stage in pipeline no. N"). Caps (DM_PSO_ARCHIVE_MB/COUNT/GUARD_MB/RESERVE) apply to the combined set; an older mixed iBuilderPSO2 archive
++//    is dropped unopened on migration.
++enum { DVA_KINDS = 4 };   // 0 render (with fragment), 1 compute, 2 mesh, 3 render without fragment (rasterization off)
++typedef struct {
++    id<MTLBinaryArchive> ar;
++    NSString *path, *hdr_path, *hdr;
++    _Atomic uint64_t count, size, since_write;
++    int dirty;
++    NSMutableArray<NSArray *> *since;   // M3: descriptors added to this kind since its last good write (g_dva_lk)
++} dva_file_t;
++static dva_file_t g_dva_f[DVA_KINDS];
++static const char *const k_dva_kind_name[DVA_KINDS] = {"render", "compute", "mesh", "nofrag"};
++static int dva_slot(int kind, id d) {
++    if (kind == 0) {
++        MTLRenderPipelineDescriptor *rd = d;
++        return (rd.fragmentFunction && rd.rasterizationEnabled) ? 0 : 3;
++    }
++    return kind;
++}
++static NSString *g_dva_path, *g_dva_hdr_path, *g_dva_hdr;   // aliases to g_dva_f[0] (render)
++static dispatch_queue_t g_dva_q; static dispatch_group_t g_dva_saves;   // g_dva_saves: dva_save's blocks
++static NSMutableArray<NSArray *> *g_dva_pend; static int g_dva_tick_set, g_dva_capped, g_dva_fails; static uint64_t g_dva_cap, g_dva_last_ser_ns, g_dva_secs;
+ static _Atomic uint64_t g_dva_hits, g_dva_miss, g_dva_added, g_dva_dropped, g_dva_wr, g_dva_size, g_dva_held, g_dva_deferred;
+ static int (*g_dva_thermal)(void);   // the thermal state (NSProcessInfoThermalState's values); tests set it, NULL: the system's
+ static uint64_t (*g_dva_avail)(void);   // available memory in bytes; tests set it, NULL: os_proc_available_memory on iOS, unlimited on the Mac
+@@ -228,7 +251,6 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+ static _Atomic int g_dva_ending, g_dva_saving;
+ static _Atomic uint64_t g_dva_nofrag; static int dva_storable(int kind, id d);   // draft 0509: pipelines without a fragment stage left out of the archive
+ static _Atomic uint64_t g_dva_waited, g_dva_busy;   // lookups that waited for an add and then looked; lookups that missed because the archive was being written or the wait ran out
+-static NSMutableArray<NSArray *> *g_dva_since;   // the descriptors added since the last good write (g_dva_lk): back to the waiting list when a write fails (M3)
+ static int g_dva_fail_runs, g_dva_fail_noted;   // runs that ended on a failed write before this one (<archive>.fail); this run's failure is counted there
+ static NSUInteger (*g_dva_bg_begin)(void); static void (*g_dva_bg_end)(NSUInteger);   // tests: stand-ins for the background task (NULL: UIApplication's, on iOS)
+ static uint64_t dva_env_u(const char *name, uint64_t dflt, uint64_t lo, uint64_t hi) {   // a whole number in [lo, hi], else the default (one line says so)
+@@ -285,22 +307,32 @@ static uint64_t dva_avail(void) {
+ #endif
+ }
+ static void dva_off(const char *why) { if (DVA_ST() != 2) { DVA_ST_SET(2); MLOG("[RED] pipeline binary archive: off for this run (%s); pipelines are built as without it", why); } }
+-static NSString *dva_header(NSString *gpu) {   // what the binaries are valid for: another host build, chain, OS build or GPU makes Metal refuse or ignore them
++static NSString *dva_header(NSString *gpu, int k) {   // what the binaries are valid for: another host build, chain, OS build, GPU or kind makes Metal refuse or ignore them
+     char b[64] = ""; size_t n = sizeof b; sysctlbyname("kern.osversion", b, &n, NULL, 0);
+-    return [NSString stringWithFormat:@"iBuilderPSO2\nhost=%s %s\nchain=%s\nos=%@ (%s)\ngpu=%@\n", __DATE__, __TIME__, DMSH_CHAIN, NSProcessInfo.processInfo.operatingSystemVersionString, b, gpu];
++    return [NSString stringWithFormat:@"iBuilderPSO3\nhost=%s %s\nchain=%s\nos=%@ (%s)\ngpu=%@\nkind=%s\n",
++            __DATE__, __TIME__, DMSH_CHAIN, NSProcessInfo.processInfo.operatingSystemVersionString, b, gpu, k_dva_kind_name[k]];
+ }
+ static uint64_t dva_file_size(NSString *p) { struct stat st; return p && !stat(p.fileSystemRepresentation, &st) ? (uint64_t)st.st_size : 0; }
+-static NSString *dva_hdr_text(void) { return [g_dva_hdr stringByAppendingFormat:@"pipelines=%llu\n", (unsigned long long)atomic_load(&g_dva_count)]; }   // the identity, then the pipeline count
+-static int dva_hdr_read(NSString *have, uint64_t *count) {   // 1 when the .hdr's identity is this run's; *count: its pipelines= line (0 without one)
++static uint64_t dva_total_count(void) { uint64_t s = 0; for (int k = 0; k < DVA_KINDS; k++) s += atomic_load(&g_dva_f[k].count); return s; }
++static uint64_t dva_total_size(void) { uint64_t s = 0; for (int k = 0; k < DVA_KINDS; k++) s += atomic_load(&g_dva_f[k].size); return s; }
++static uint64_t dva_total_since(void) { uint64_t s = 0; for (int k = 0; k < DVA_KINDS; k++) s += atomic_load(&g_dva_f[k].since_write); return s; }
++static void dva_sync_totals(void) {
++    atomic_store(&g_dva_count, dva_total_count());
++    atomic_store(&g_dva_size, dva_total_size());
++    atomic_store(&g_dva_since_write, dva_total_since());
++}
++static NSString *dva_hdr_text(int k) { return [g_dva_f[k].hdr stringByAppendingFormat:@"pipelines=%llu\n", (unsigned long long)atomic_load(&g_dva_f[k].count)]; }   // the identity, then the pipeline count
++static int dva_hdr_read(NSString *have, int k, uint64_t *count) {   // 1 when the .hdr's identity is this run's for kind k; *count: its pipelines= line (0 without one)
+     if (!have) return 0; NSMutableString *id_ = [NSMutableString string]; *count = 0;
+     for (NSString *l in [have componentsSeparatedByString:@"\n"]) { if (!l.length) continue; if ([l hasPrefix:@"pipelines="]) *count = strtoull([l substringFromIndex:10].UTF8String, NULL, 10); else [id_ appendFormat:@"%@\n", l]; }
+-    return [id_ isEqualToString:g_dva_hdr];
++    return [id_ isEqualToString:g_dva_f[k].hdr];
+ }
+ static NSString *dva_fail_path(void) { return [g_dva_path stringByAppendingString:@".fail"]; }
+ static NSString *warm_tail_state_path(void);
+ // 0415: the prewarm tail's progress (pso_tail.tsv) goes with the archive: the pipelines it built are no longer kept, so the next start walks the seed list again
+ static void dva_drop_tail_state(void) { NSString *t = warm_tail_state_path(); if (t) [NSFileManager.defaultManager removeItemAtPath:t error:nil]; }
+-static void dva_drop_files(void) { NSFileManager *fm = NSFileManager.defaultManager; [fm removeItemAtPath:g_dva_path error:nil]; [fm removeItemAtPath:g_dva_hdr_path error:nil]; [fm removeItemAtPath:dva_fail_path() error:nil]; dva_drop_tail_state(); }
++static void dva_drop_file(int k) { NSFileManager *fm = NSFileManager.defaultManager; [fm removeItemAtPath:g_dva_f[k].path error:nil]; [fm removeItemAtPath:g_dva_f[k].hdr_path error:nil]; }
++static void dva_drop_files(void) { for (int k = 0; k < DVA_KINDS; k++) dva_drop_file(k); [NSFileManager.defaultManager removeItemAtPath:dva_fail_path() error:nil]; dva_drop_tail_state(); }
+ static void dva_tick(void); static void dva_write(int now);
+ static void dva_schedule(uint64_t ms) {   // g_dva_lk held
+     if (g_dva_tick_set || g_dva_manual) return; g_dva_tick_set = 1;
+@@ -333,53 +365,101 @@ static int dva_on(void) {
+                 NSMutableString *gpu = [NSMutableString string];
+                 NSString *an = nil; if (@available(iOS 14.0, macOS 11.0, *)) an = g_dev.architecture.name;
+                 NSString *w = an ?: g_dev.name; for (NSUInteger i = 0; i < w.length && gpu.length < 24; i++) { unichar c = [w characterAtIndex:i]; if (isalnum(c)) [gpu appendFormat:@"%C", c]; }
+-                NSString *name = [NSString stringWithFormat:@"pipelines-%s-%@.mtlarchive", DMSH_CHAIN, gpu];
+-                g_dva_path = [dir stringByAppendingPathComponent:name]; g_dva_hdr_path = [g_dva_path stringByAppendingString:@".hdr"]; g_dva_hdr = dva_header(gpu);
++                NSString *names[DVA_KINDS] = {
++                    [NSString stringWithFormat:@"pipelines-%s-%@.mtlarchive", DMSH_CHAIN, gpu],
++                    [NSString stringWithFormat:@"pipelines-%s-%@-compute.mtlarchive", DMSH_CHAIN, gpu],
++                    [NSString stringWithFormat:@"pipelines-%s-%@-mesh.mtlarchive", DMSH_CHAIN, gpu],
++                    [NSString stringWithFormat:@"pipelines-%s-%@-nofrag.mtlarchive", DMSH_CHAIN, gpu],
++                };
++                for (int k = 0; k < DVA_KINDS; k++) {
++                    g_dva_f[k].path = [dir stringByAppendingPathComponent:names[k]];
++                    g_dva_f[k].hdr_path = [g_dva_f[k].path stringByAppendingString:@".hdr"];
++                    g_dva_f[k].hdr = dva_header(gpu, k);
++                }
++                g_dva_path = g_dva_f[0].path; g_dva_hdr_path = g_dva_f[0].hdr_path; g_dva_hdr = g_dva_f[0].hdr;
+                 NSFileManager *fm = NSFileManager.defaultManager;
+-                for (NSString *f in [fm contentsOfDirectoryAtPath:dir error:nil] ?: @[])   // another chain's or GPU's archive in the game's folder is dead weight
+-                    if ([f hasPrefix:@"pipelines-"] && ([f hasSuffix:@".mtlarchive"] || [f hasSuffix:@".mtlarchive.hdr"] || [f hasSuffix:@".mtlarchive.tmp"]) && ![f hasPrefix:name])
+-                        [fm removeItemAtPath:[dir stringByAppendingPathComponent:f] error:nil];
+-                [fm removeItemAtPath:[g_dva_path stringByAppendingString:@".tmp"] error:nil];
+-                NSString *have = [NSString stringWithContentsOfFile:g_dva_hdr_path encoding:NSUTF8StringEncoding error:nil]; uint64_t had = 0;
++                for (NSString *f in [fm contentsOfDirectoryAtPath:dir error:nil] ?: @[]) {   // another chain's or GPU's archive in the game's folder is dead weight, a .tmp a write that never ended
++                    if (![f hasPrefix:@"pipelines-"]) continue;
++                    if ([f hasSuffix:@".tmp"]) { [fm removeItemAtPath:[dir stringByAppendingPathComponent:f] error:nil]; continue; }
++                    if (!([f hasSuffix:@".mtlarchive"] || [f hasSuffix:@".mtlarchive.hdr"] || [f hasSuffix:@".mtlarchive.fail"])) continue;
++                    int keep = 0;
++                    for (int k = 0; k < DVA_KINDS; k++) if ([f hasPrefix:names[k]]) { keep = 1; break; }
++                    if (!keep) [fm removeItemAtPath:[dir stringByAppendingPathComponent:f] error:nil];
++                }
++                uint64_t had[DVA_KINDS] = {0};
+                 g_dva_fail_runs = [[NSString stringWithContentsOfFile:dva_fail_path() encoding:NSUTF8StringEncoding error:nil] intValue];
+-                if ([fm fileExistsAtPath:g_dva_path] && !dva_hdr_read(have, &had)) {
+-                    MLOG("pipeline binary archive: %s was made for another host build, shader chain, OS build or GPU: dropped", name.UTF8String);
+-                    dva_drop_files(); had = 0; g_dva_fail_runs = 0;
+-                } else if ([fm fileExistsAtPath:g_dva_path] && g_dva_fail_runs >= DVA_FAIL_SESSIONS) {   // M3: it keeps failing to be written
+-                    MLOG("[RED] pipeline binary archive: the last %d runs ended on a failed write of %s: it starts again empty", g_dva_fail_runs, name.UTF8String);
+-                    dva_drop_files(); had = 0; g_dva_fail_runs = 0;
+-                } else if ([fm fileExistsAtPath:g_dva_path] && (dva_file_size(g_dva_path) > g_dva_cap || had > g_dva_count_cap || !had)) {   // H1: never open one past the caps
++                int any_file = 0;
++                for (int k = 0; k < DVA_KINDS; k++) {
++                    if ([fm fileExistsAtPath:g_dva_f[k].path]) {
++                        NSString *have = [NSString stringWithContentsOfFile:g_dva_f[k].hdr_path encoding:NSUTF8StringEncoding error:nil];
++                        if (!dva_hdr_read(have, k, &had[k])) {
++                            if (have && [have hasPrefix:@"iBuilderPSO2\n"])
++                                MLOG("pipeline binary archive: %s is an older mixed-kind archive (iBuilderPSO2): dropped to migrate to per-kind archives", names[k].UTF8String);
++                            else
++                                MLOG("pipeline binary archive: %s was made for another host build, shader chain, OS build or GPU: dropped", names[k].UTF8String);
++                            dva_drop_file(k); dva_drop_tail_state(); [fm removeItemAtPath:dva_fail_path() error:nil]; had[k] = 0; g_dva_fail_runs = 0;
++                        } else if (!had[k]) {
++                            MLOG("pipeline binary archive: %s is of unknown count: deleted unopened", names[k].UTF8String);
++                            dva_drop_file(k); dva_drop_tail_state(); had[k] = 0;
++                        } else {
++                            any_file = 1;
++                        }
++                    } else {
++                        [fm removeItemAtPath:g_dva_f[k].hdr_path error:nil]; had[k] = 0;
++                    }
++                }
++                uint64_t total_had = 0, total_bytes = 0;
++                for (int k = 0; k < DVA_KINDS; k++) { total_had += had[k]; total_bytes += dva_file_size(g_dva_f[k].path); }
++                if (any_file && g_dva_fail_runs >= DVA_FAIL_SESSIONS) {   // M3: it keeps failing to be written
++                    MLOG("[RED] pipeline binary archive: the last %d runs ended on a failed write of %s: it starts again empty", g_dva_fail_runs, names[0].UTF8String);
++                    dva_drop_files(); for (int k = 0; k < DVA_KINDS; k++) had[k] = 0; g_dva_fail_runs = 0; any_file = 0;
++                } else if (any_file && (total_bytes > g_dva_cap || total_had > g_dva_count_cap)) {   // H1: never open one past the caps
+                     MLOG("pipeline binary archive: %s holds %llu pipelines in %.1f MB, past the caps (%llu pipelines, %.0f MB) or of unknown count: deleted unopened (opening it would cost memory "
+-                         "that grows with the square of its size)", name.UTF8String, (unsigned long long)had, dva_file_size(g_dva_path) / 1048576.0, (unsigned long long)g_dva_count_cap, g_dva_cap / 1048576.0);
+-                    dva_drop_files(); had = 0; g_dva_fail_runs = 0;
++                         "that grows with the square of its size)", names[0].UTF8String, (unsigned long long)total_had, total_bytes / 1048576.0, (unsigned long long)g_dva_count_cap, g_dva_cap / 1048576.0);
++                    dva_drop_files(); for (int k = 0; k < DVA_KINDS; k++) had[k] = 0; g_dva_fail_runs = 0; any_file = 0;
+                 }
+-                int existed = [fm fileExistsAtPath:g_dva_path]; NSError *err = nil;
++                int existed[DVA_KINDS] = {0}, any_existed = 0, ok = 1; NSError *err = nil;
++                for (int k = 0; k < DVA_KINDS; k++) { existed[k] = [fm fileExistsAtPath:g_dva_f[k].path]; if (existed[k]) any_existed = 1; }
+                 uint64_t av0 = dva_avail(), ot0 = bp_now();
+-                g_dva_ar = dva_open_file(g_dva_path, &err);
++                for (int k = 0; k < DVA_KINDS && ok; k++) {
++                    g_dva_f[k].ar = dva_open_file(g_dva_f[k].path, &err);
++                    if (!g_dva_f[k].ar && existed[k]) {   // unreadable: started again
++                        MLOG("pipeline binary archive: %s cannot be opened (%s): started again", names[k].UTF8String, err.localizedDescription.UTF8String);
++                        dva_drop_file(k); dva_drop_tail_state(); existed[k] = 0; had[k] = 0; err = nil;
++                        g_dva_f[k].ar = dva_open_file(nil, &err);
++                    }
++                    ok = g_dva_f[k].ar != nil;
++                }
+                 uint64_t av1 = dva_avail(), cost = av0 != UINT64_MAX && av1 < av0 ? av0 - av1 : 0;
+-                if (existed && av0 != UINT64_MAX) MLOG("pipeline binary archive: opened %s (%llu pipelines, %.1f MB) in %.0f ms: available memory %.0f MB before, %.0f MB after", name.UTF8String,
+-                                                       (unsigned long long)had, dva_file_size(g_dva_path) / 1048576.0, (bp_now() - ot0) / 1e6, av0 / 1048576.0, av1 / 1048576.0);
+-                if (g_dva_ar && existed && g_dva_guard && cost > g_dva_guard) {   // H1's guard: a cache must not cost the game
+-                    g_dva_ar = nil; dva_drop_files();
++                any_existed = 0; total_had = 0; total_bytes = 0;
++                for (int k = 0; k < DVA_KINDS; k++) { if (existed[k]) { any_existed = 1; total_had += had[k]; } total_bytes += dva_file_size(g_dva_f[k].path); }
++                if (any_existed && av0 != UINT64_MAX) MLOG("pipeline binary archive: opened %s (%llu pipelines, %.1f MB) in %.0f ms: available memory %.0f MB before, %.0f MB after", names[0].UTF8String,
++                                                           (unsigned long long)total_had, total_bytes / 1048576.0, (bp_now() - ot0) / 1e6, av0 / 1048576.0, av1 / 1048576.0);
++                if (ok && any_existed && g_dva_guard && cost > g_dva_guard) {   // H1's guard: a cache must not cost the game
++                    for (int k = 0; k < DVA_KINDS; k++) g_dva_f[k].ar = nil;
++                    dva_drop_files();
+                     char why[200]; snprintf(why, sizeof why, "opening it took %.0f MB of available memory, over DM_PSO_ARCHIVE_GUARD_MB %.0f: the file is deleted", cost / 1048576.0, g_dva_guard / 1048576.0);
+                     dva_off(why); os_unfair_lock_unlock(&g_dva_init_lk); return 0;
+                 }
+-                atomic_store(&g_dva_count, existed ? had : 0);
+-                if (!g_dva_ar && existed) {   // unreadable: started again
+-                    MLOG("pipeline binary archive: %s cannot be opened (%s): started again", name.UTF8String, err.localizedDescription.UTF8String);
+-                    [fm removeItemAtPath:g_dva_path error:nil]; [fm removeItemAtPath:g_dva_hdr_path error:nil]; dva_drop_tail_state(); existed = 0; err = nil;
+-                    g_dva_ar = dva_open_file(nil, &err);
+-                }
+-                if (!g_dva_ar) dva_off(err ? err.localizedDescription.UTF8String : "no archive made");
++                if (!ok) { for (int k = 0; k < DVA_KINDS; k++) g_dva_f[k].ar = nil; dva_off(err ? err.localizedDescription.UTF8String : "no archive made"); }
+                 else {
+-                    g_dva_pend = [NSMutableArray array]; g_dva_since = [NSMutableArray array]; g_dva_saves = dispatch_group_create();
++                    g_dva_pend = [NSMutableArray array]; g_dva_saves = dispatch_group_create();
+                     g_dva_q = dispatch_queue_create("dm.nvn.pso-binary-archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+-                    g_dva_size = dva_file_size(g_dva_path); g_dva_capped = g_dva_size >= g_dva_cap || atomic_load(&g_dva_count) >= g_dva_count_cap; g_dva_last_ser_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++                    for (int k = 0; k < DVA_KINDS; k++) {
++                        g_dva_f[k].since = [NSMutableArray array]; g_dva_f[k].dirty = 0;
++                        atomic_store(&g_dva_f[k].count, existed[k] ? had[k] : 0);
++                        atomic_store(&g_dva_f[k].size, dva_file_size(g_dva_f[k].path));
++                        atomic_store(&g_dva_f[k].since_write, 0);
++                    }
++                    dva_sync_totals();
++                    g_dva_capped = atomic_load(&g_dva_size) >= g_dva_cap || atomic_load(&g_dva_count) >= g_dva_count_cap;
++                    g_dva_last_ser_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                     atomic_store(&g_dva_ending, 0); atomic_store(&g_dva_saving, 0);
+                     DVA_ST_SET(1);
+-                    MLOG("pipeline binary archive (engine-patches/0414): %s, %.1f MB of the %.0f MB cap, %llu of the %llu pipelines cap%s; written %llu s after the first pipeline added, then at most "
+-                         "every size / 512 KB/s, and at every background or end; render, compute and mesh pipelines, none dropped for heat", name.UTF8String, g_dva_size / 1048576.0, g_dva_cap / 1048576.0,
+-                         (unsigned long long)atomic_load(&g_dva_count), (unsigned long long)g_dva_count_cap, g_dva_capped ? " (full: nothing more is added)" : existed ? "" : " (new)", (unsigned long long)g_dva_secs);
++                    MLOG("pipeline binary archive (engine-patches/0414) [split 0648]: %s, %.1f MB of the %.0f MB cap, %llu (%llu render, %llu compute, %llu mesh, %llu nofrag) of the %llu pipelines cap%s; written %llu s after the first pipeline added, then at most "
++                         "every size / 512 KB/s, and at every background or end; render, compute, mesh and nofrag pipelines in separate files, none dropped for heat", names[0].UTF8String, atomic_load(&g_dva_size) / 1048576.0, g_dva_cap / 1048576.0,
++                         (unsigned long long)atomic_load(&g_dva_count), (unsigned long long)atomic_load(&g_dva_f[0].count), (unsigned long long)atomic_load(&g_dva_f[1].count), (unsigned long long)atomic_load(&g_dva_f[2].count), (unsigned long long)atomic_load(&g_dva_f[3].count),
++                         (unsigned long long)g_dva_count_cap, g_dva_capped ? " (full: nothing more is added)" : any_existed ? "" : " (new)", (unsigned long long)g_dva_secs);
+ #if TARGET_OS_IPHONE
+                     [[NSNotificationCenter defaultCenter] addObserverForName:@"UIApplicationDidEnterBackgroundNotification" object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; dva_save(0, 0); }];
+ #endif
+@@ -399,7 +479,7 @@ static uint64_t dva_interval_ns(void) {   // DM_PSO_ARCHIVE_SECS, or the file's
+ static _Atomic int g_warm_detached_inflight;
+ static void dva_write(int now) {
+     if (DVA_ST() != 1) return;
+-    os_unfair_lock_lock(&g_dva_lk); int dirty = g_dva_dirty; os_unfair_lock_unlock(&g_dva_lk);
++    os_unfair_lock_lock(&g_dva_lk); int dirty = 0; for (int k = 0; k < DVA_KINDS; k++) dirty |= g_dva_f[k].dirty; os_unfair_lock_unlock(&g_dva_lk);
+     if (!dirty) return;
+     if (!now && atomic_load_explicit(&g_warm_detached_inflight, memory_order_acquire) > 0) {
+         os_unfair_lock_lock(&g_dva_lk); dva_schedule(DVA_RETRY_S * 1000ull); os_unfair_lock_unlock(&g_dva_lk);
+@@ -419,7 +499,6 @@ static void dva_write(int now) {
+         const int late = t - g_dva_last_ser_ns >= DVA_DEFER_MAX_S * 1000000000ull;
+         if (presenting && !late) { atomic_fetch_add(&g_dva_deferred, 1); os_unfair_lock_lock(&g_dva_lk); dva_schedule(DVA_RETRY_S * 1000ull); os_unfair_lock_unlock(&g_dva_lk); return; }
+     }
+-    NSString *tmp = [g_dva_path stringByAppendingString:@".tmp"]; NSError *err = nil; BOOL ok;
+     uint64_t t0 = bp_now();
+     atomic_store(&g_dva_writing, 1);   // lookups miss at once from here (0414's M1)
+     pthread_rwlock_wrlock(&g_dva_rw);
+@@ -427,42 +506,63 @@ static void dva_write(int now) {
+         pthread_rwlock_unlock(&g_dva_rw); atomic_store(&g_dva_writing, 0); atomic_fetch_add(&g_dva_deferred, 1); os_unfair_lock_lock(&g_dva_lk); dva_schedule(DVA_RETRY_S * 1000ull); os_unfair_lock_unlock(&g_dva_lk); return;
+     }
+     if (!gate_held) ser_begin();   // not beside a compile: the host's serialization gate (Metal frees entries a compile reads while an archive is written)
+-    @autoreleasepool { ok = !g_dva_fail_next && [g_dva_ar serializeToURL:[NSURL fileURLWithPath:tmp] error:&err]; }
+-    if (g_dva_fail_next) { g_dva_fail_next = 0; err = [NSError errorWithDomain:@"dm" code:1 userInfo:@{NSLocalizedDescriptionKey: @"a test's failed write"}]; }
++    int failed_mask = 0, fatal = 0;
++    char why_buf[256] = "the write failed";
++    NSUInteger total_back = 0;
++    for (int k = 0; k < DVA_KINDS; k++) {
++        os_unfair_lock_lock(&g_dva_lk); int kd = g_dva_f[k].dirty; os_unfair_lock_unlock(&g_dva_lk);
++        if (!kd) continue;
++        NSString *tmp = [g_dva_f[k].path stringByAppendingString:@".tmp"]; NSError *err = nil; BOOL ok;
++        @autoreleasepool { ok = !g_dva_fail_next && [g_dva_f[k].ar serializeToURL:[NSURL fileURLWithPath:tmp] error:&err]; }
++        if (g_dva_fail_next) { g_dva_fail_next = 0; err = [NSError errorWithDomain:@"dm" code:1 userInfo:@{NSLocalizedDescriptionKey: @"a test's failed write"}]; }
++        // The header first: a process ended between the two must not leave the new archive beside the last write's count (it says how many pipelines the file holds, the caps read it)
++        if (ok) { NSError *he = nil; if (![dva_hdr_text(k) writeToFile:g_dva_f[k].hdr_path atomically:YES encoding:NSUTF8StringEncoding error:&he]) { ok = NO; err = he; } }
++        if (ok && !rename(tmp.fileSystemRepresentation, g_dva_f[k].path.fileSystemRepresentation)) {
++            atomic_store(&g_dva_f[k].size, dva_file_size(g_dva_f[k].path));
++            atomic_store(&g_dva_f[k].since_write, 0);
++            os_unfair_lock_lock(&g_dva_lk); g_dva_f[k].dirty = 0; [g_dva_f[k].since removeAllObjects]; os_unfair_lock_unlock(&g_dva_lk);
++            continue;
++        }
++        remove(tmp.fileSystemRepresentation);
++        if (!failed_mask && err) snprintf(why_buf, sizeof why_buf, "%s", err.localizedDescription.UTF8String);
++        failed_mask |= (1 << k);
++        NSError *oe = nil; id<MTLBinaryArchive> a = dva_open_file(g_dva_f[k].path, &oe);
++        if (!a) { if (oe) snprintf(why_buf, sizeof why_buf, "%s", oe.localizedDescription.UTF8String); fatal = 1; break; }
++        g_dva_f[k].ar = a;
++        // M3: what was added since the last good write goes back to the front of the waiting list (it is no longer in the archive)
++        os_unfair_lock_lock(&g_dva_lk);
++        g_dva_f[k].dirty = 0;
++        NSUInteger back = g_dva_f[k].since.count;
++        total_back += back;
++        atomic_fetch_sub(&g_dva_f[k].count, MIN((uint64_t)back, atomic_load(&g_dva_f[k].count)));
++        atomic_store(&g_dva_f[k].since_write, 0);
++        NSRange keep = NSMakeRange(0, MIN(back, (NSUInteger)DVA_PENDING_MAX));
++        if (keep.length) [g_dva_pend insertObjects:[g_dva_f[k].since subarrayWithRange:keep] atIndexes:[NSIndexSet indexSetWithIndexesInRange:keep]];
++        while (g_dva_pend.count > DVA_PENDING_MAX) { [g_dva_pend removeLastObject]; atomic_fetch_add(&g_dva_dropped, 1); }
++        [g_dva_f[k].since removeAllObjects];
++        os_unfair_lock_unlock(&g_dva_lk);
++    }
+     ser_end();
+-    // The header first: a process ended between the two must not leave the new archive beside the last write's count (it says how many pipelines the file holds, the caps read it)
+-    if (ok) { NSError *he = nil; if (![dva_hdr_text() writeToFile:g_dva_hdr_path atomically:YES encoding:NSUTF8StringEncoding error:&he]) { ok = NO; err = he; } }
+-    if (ok && !rename(tmp.fileSystemRepresentation, g_dva_path.fileSystemRepresentation)) {
+-        pthread_rwlock_unlock(&g_dva_rw); atomic_store(&g_dva_writing, 0);
+-        os_unfair_lock_lock(&g_dva_lk); [g_dva_since removeAllObjects]; atomic_store(&g_dva_since_write, 0); os_unfair_lock_unlock(&g_dva_lk);
++    dva_sync_totals();
++    pthread_rwlock_unlock(&g_dva_rw); atomic_store(&g_dva_writing, 0);
++    if (!failed_mask) {
+         if (g_dva_fail_noted) { [NSFileManager.defaultManager removeItemAtPath:dva_fail_path() error:nil]; g_dva_fail_noted = 0; }   // this run does not end on a failed write
+         else if (g_dva_fail_runs) { [NSFileManager.defaultManager removeItemAtPath:dva_fail_path() error:nil]; g_dva_fail_runs = 0; }
+-        uint64_t sz = dva_file_size(g_dva_path); g_dva_size = sz; g_dva_last_ser_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); atomic_fetch_add(&g_dva_wr, 1);
+-        os_unfair_lock_lock(&g_dva_lk); g_dva_dirty = 0; unsigned waiting = (unsigned)g_dva_pend.count;
++        uint64_t sz = atomic_load(&g_dva_size); g_dva_last_ser_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); atomic_fetch_add(&g_dva_wr, 1);
++        os_unfair_lock_lock(&g_dva_lk); unsigned waiting = (unsigned)g_dva_pend.count;
+         if (sz >= g_dva_cap && !g_dva_capped) { g_dva_capped = 1; atomic_fetch_add(&g_dva_dropped, g_dva_pend.count); [g_dva_pend removeAllObjects]; MLOG("pipeline binary archive: %.1f MB reached the %.0f MB cap: nothing more is added, the archive stays in use", sz / 1048576.0, g_dva_cap / 1048576.0); }
+         os_unfair_lock_unlock(&g_dva_lk);
+-        MLOG("pipeline binary archive: written, %.1f MB in %.0f ms: %llu pipelines taken from it, %llu built, %llu added, %u waiting, %llu dropped (queue full), %llu adds held back for heat or memory, %llu timed writes deferred (frames presented or compiles under way); pipeline archive: %llu pipelines without a fragment stage left out",
+-             sz / 1048576.0, (bp_now() - t0) / 1e6, (unsigned long long)g_dva_hits, (unsigned long long)g_dva_miss, (unsigned long long)g_dva_added, waiting, (unsigned long long)g_dva_dropped, (unsigned long long)g_dva_held, (unsigned long long)g_dva_deferred,
++        MLOG("pipeline binary archive: written, %.1f MB (%llu render, %llu compute, %llu mesh, %llu nofrag) in %.0f ms: %llu pipelines taken from it, %llu built, %llu added, %u waiting, %llu dropped (queue full), %llu adds held back for heat or memory, %llu timed writes deferred (frames presented or compiles under way); pipeline archive: %llu pipelines without a fragment stage left out",
++             sz / 1048576.0, (unsigned long long)atomic_load(&g_dva_f[0].count), (unsigned long long)atomic_load(&g_dva_f[1].count), (unsigned long long)atomic_load(&g_dva_f[2].count), (unsigned long long)atomic_load(&g_dva_f[3].count),
++             (bp_now() - t0) / 1e6, (unsigned long long)g_dva_hits, (unsigned long long)g_dva_miss, (unsigned long long)g_dva_added, waiting, (unsigned long long)g_dva_dropped, (unsigned long long)g_dva_held, (unsigned long long)g_dva_deferred,
+              (unsigned long long)atomic_load(&g_dva_nofrag));
+         return;
+     }
+-    remove(tmp.fileSystemRepresentation); atomic_store(&g_dva_writing, 0);
+-    // The write failed (on an iPhone 15 Pro: "Failed to generate machO ... missing 'vertex' stage in pipeline no. '32'", a file of 40 pipelines written fine 60 s before): the archive goes
+-    // on from its last written file; what was added since is lost (built again when drawn, offered again at the next start)
+-    const char *why = err ? err.localizedDescription.UTF8String : "the write failed";
+-    if (++g_dva_fails >= DVA_FAIL_MAX) { pthread_rwlock_unlock(&g_dva_rw); dva_off(why); return; }
+-    NSError *oe = nil; id<MTLBinaryArchive> a = dva_open_file(g_dva_path, &oe);
+-    if (!a) { pthread_rwlock_unlock(&g_dva_rw); dva_off(oe ? oe.localizedDescription.UTF8String : why); return; }
+-    g_dva_ar = a; pthread_rwlock_unlock(&g_dva_rw);
+-    // M3: what was added since the last good write goes back to the front of the waiting list (it is no longer in the archive); the run is counted as one ending on a failed write
+-    os_unfair_lock_lock(&g_dva_lk); g_dva_dirty = 0; NSUInteger back = g_dva_since.count;
+-    atomic_fetch_sub(&g_dva_count, MIN((uint64_t)back, atomic_load(&g_dva_count))); atomic_store(&g_dva_since_write, 0);
+-    NSRange keep = NSMakeRange(0, MIN(back, (NSUInteger)DVA_PENDING_MAX)); [g_dva_pend insertObjects:[g_dva_since subarrayWithRange:keep] atIndexes:[NSIndexSet indexSetWithIndexesInRange:keep]];
+-    while (g_dva_pend.count > DVA_PENDING_MAX) { [g_dva_pend removeLastObject]; atomic_fetch_add(&g_dva_dropped, 1); }
+-    [g_dva_since removeAllObjects]; if (g_dva_pend.count) dva_schedule(DVA_TICK_MS); os_unfair_lock_unlock(&g_dva_lk);
++    if (fatal || ++g_dva_fails >= DVA_FAIL_MAX) { dva_off(why_buf); return; }
++    os_unfair_lock_lock(&g_dva_lk); if (g_dva_pend.count) dva_schedule(DVA_TICK_MS); os_unfair_lock_unlock(&g_dva_lk);
+     if (!g_dva_fail_noted) { g_dva_fail_noted = 1; [[NSString stringWithFormat:@"%d\n", g_dva_fail_runs + 1] writeToFile:dva_fail_path() atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+     MLOG("[RED] pipeline binary archive: the write failed (%s); it goes on from its last written file (%.1f MB), the %lu pipelines added since are queued to be added again (%d of %d failures "
+-         "allowed in a run; %d earlier runs ended on a failed write, %d start again empty)", why, dva_file_size(g_dva_path) / 1048576.0, (unsigned long)back, g_dva_fails, DVA_FAIL_MAX, g_dva_fail_runs, DVA_FAIL_SESSIONS);
++         "allowed in a run; %d earlier runs ended on a failed write, %d start again empty)", why_buf, atomic_load(&g_dva_size) / 1048576.0, (unsigned long)total_back, g_dva_fails, DVA_FAIL_MAX, g_dva_fail_runs, DVA_FAIL_SESSIONS);
+ }
+ // Whether one more pipeline fits under the caps (H1): the count cap, and the size cap at the file's bytes a pipeline so far (an empty file: 64 KB a pipeline). g_dva_lk held
+ static int dva_fits(void) {
+@@ -476,7 +576,9 @@ static void dva_cap_reached(void) {   // g_dva_lk held: nothing more is added, t
+ }
+ static int dva_add(NSArray *it) {   // one descriptor into the archive, under the write lock; 1 when added
+     int kind = [it[0] intValue];
++    if (kind < 0 || kind > 2) return 0;
+     if (!dva_storable(kind, it[1])) return 0;   // draft 0509: queued before the offer checked it
++    int slot = dva_slot(kind, it[1]);
+     os_unfair_lock_lock(&g_dva_lk);
+     int total_fits = !g_dva_capped && dva_fits();
+     if (!total_fits) dva_cap_reached();
+@@ -484,16 +586,16 @@ static void dva_cap_reached(void) {   // g_dva_lk held: nothing more is added, t
+     os_unfair_lock_unlock(&g_dva_lk);
+     if (!kind_fits) return 0;
+     pthread_rwlock_wrlock(&g_dva_rw);
+-    if (DVA_ST() != 1) { pthread_rwlock_unlock(&g_dva_rw); return 0; }
++    if (DVA_ST() != 1 || !g_dva_f[slot].ar) { pthread_rwlock_unlock(&g_dva_rw); return 0; }
+     ser_compile_begin(); NSError *err = nil; BOOL ok = NO;
+     @autoreleasepool {
+-        if (kind == 0) ok = [g_dva_ar addRenderPipelineFunctionsWithDescriptor:it[1] error:&err];
+-        else if (kind == 1) ok = [g_dva_ar addComputePipelineFunctionsWithDescriptor:it[1] error:&err];
+-        else if (@available(iOS 18.0, macOS 15.0, *)) ok = [g_dva_ar addMeshRenderPipelineFunctionsWithDescriptor:it[1] error:&err];
++        if (kind == 0) ok = [g_dva_f[slot].ar addRenderPipelineFunctionsWithDescriptor:it[1] error:&err];
++        else if (kind == 1) ok = [g_dva_f[slot].ar addComputePipelineFunctionsWithDescriptor:it[1] error:&err];
++        else if (@available(iOS 18.0, macOS 15.0, *)) ok = [g_dva_f[slot].ar addMeshRenderPipelineFunctionsWithDescriptor:it[1] error:&err];
+     }
+     ser_compile_end(); pthread_rwlock_unlock(&g_dva_rw);
+-    if (ok) { atomic_fetch_add(&g_dva_added, 1); atomic_fetch_add(&g_dva_count, 1); atomic_fetch_add(&g_dva_since_write, 1);
+-              os_unfair_lock_lock(&g_dva_lk); g_dva_dirty = 1; [g_dva_since addObject:it]; os_unfair_lock_unlock(&g_dva_lk); }
++    if (ok) { atomic_fetch_add(&g_dva_added, 1); atomic_fetch_add(&g_dva_f[slot].count, 1); atomic_fetch_add(&g_dva_f[slot].since_write, 1); dva_sync_totals();
++              os_unfair_lock_lock(&g_dva_lk); g_dva_f[slot].dirty = 1; [g_dva_f[slot].since addObject:it]; os_unfair_lock_unlock(&g_dva_lk); }
+     else { static _Atomic int told; if (!atomic_exchange(&told, 1)) MLOG("pipeline binary archive: a pipeline was not added (%s); the others go on", err.localizedDescription.UTF8String); }
+     return ok;
+ }
+@@ -529,8 +631,10 @@ static void dva_tick(void) {
+ }
+ // A pipeline from the archive, or nil (the caller then builds it as before and offers it with dva_offer). kind 0 render, 1 compute, 2 mesh (d: its descriptor)
+ static id dva_lookup(int kind, id d) {
+-    if (!dva_on()) return nil;
+-    if (atomic_load_explicit(&g_dva_count, memory_order_relaxed) == 0) { atomic_fetch_add(&g_dva_miss, 1); return nil; }
++    if (kind < 0 || kind > 2 || !dva_on()) return nil;
++    int slot = dva_slot(kind, d);
++    if (atomic_load_explicit(&g_dva_count, memory_order_relaxed) == 0 ||
++        atomic_load_explicit(&g_dva_f[slot].count, memory_order_relaxed) == 0) { atomic_fetch_add(&g_dva_miss, 1); return nil; }
+     int got = !atomic_load(&g_dva_writing) && !pthread_rwlock_tryrdlock(&g_dva_rw);
+     if (!got && !atomic_load(&g_dva_writing)) {   // M1: an add holds the lock: wait for it (up to DVA_LOOKUP_WAIT_US), a compile costs far more; a write: miss at once
+         uint64_t w0 = bp_now();
+@@ -541,9 +645,12 @@ static id dva_lookup(int kind, id d) {
+     id ps = nil;
+     @autoreleasepool {
+         NSError *err = nil; id dd = [d copy];
+-        if (kind == 0) { [(MTLRenderPipelineDescriptor *)dd setBinaryArchives:@[g_dva_ar]]; ps = [g_dev newRenderPipelineStateWithDescriptor:dd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&err]; }
+-        else if (kind == 1) { [(MTLComputePipelineDescriptor *)dd setBinaryArchives:@[g_dva_ar]]; ps = [g_dev newComputePipelineStateWithDescriptor:dd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&err]; }
+-        else if (@available(iOS 18.0, macOS 15.0, *)) { [(MTLMeshRenderPipelineDescriptor *)dd setBinaryArchives:@[g_dva_ar]]; ps = [g_dev newRenderPipelineStateWithMeshDescriptor:dd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&err]; }
++        id<MTLBinaryArchive> ar = g_dva_f[slot].ar;
++        if (ar) {
++            if (kind == 0) { [(MTLRenderPipelineDescriptor *)dd setBinaryArchives:@[ar]]; ps = [g_dev newRenderPipelineStateWithDescriptor:dd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&err]; }
++            else if (kind == 1) { [(MTLComputePipelineDescriptor *)dd setBinaryArchives:@[ar]]; ps = [g_dev newComputePipelineStateWithDescriptor:dd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&err]; }
++            else if (@available(iOS 18.0, macOS 15.0, *)) { [(MTLMeshRenderPipelineDescriptor *)dd setBinaryArchives:@[ar]]; ps = [g_dev newRenderPipelineStateWithMeshDescriptor:dd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&err]; }
++        }
+     }
+     pthread_rwlock_unlock(&g_dva_rw);
+     atomic_fetch_add(ps ? &g_dva_hits : &g_dva_miss, 1);
+diff --git a/dm/gfx/tests/t_pso_binary_archive.m b/dm/gfx/tests/t_pso_binary_archive.m
+index 4b7469a..8c069e3 100644
+--- a/dm/gfx/tests/t_pso_binary_archive.m
++++ b/dm/gfx/tests/t_pso_binary_archive.m
+@@ -106,8 +106,14 @@ static int s_write(const char *dir, const char *end) {   // a first session: bui
+         EXPECT("quit: five added", 5, atomic_load(&g_dva_added)); EXPECT("quit: written once", 1, atomic_load(&g_dva_wr));
+         EXPECT_LOG("quit: the write's line", log, "pipeline binary archive: written, ");
+         EXPECT_LOG("quit: the end's line", log, "pipeline binary archive at exit: written in ");
+-        EXPECT("quit: the file is there", 1, [NSFileManager.defaultManager fileExistsAtPath:apath(dir)]);
+-        EXPECT("quit: its header is there", 1, [NSFileManager.defaultManager fileExistsAtPath:[apath(dir) stringByAppendingString:@".hdr"]]);
++        EXPECT("quit: the render file is there", 1, [NSFileManager.defaultManager fileExistsAtPath:g_dva_f[0].path]);
++        EXPECT("quit: its render header is there", 1, [NSFileManager.defaultManager fileExistsAtPath:g_dva_f[0].hdr_path]);
++        EXPECT("quit: the compute file is there", 1, [NSFileManager.defaultManager fileExistsAtPath:g_dva_f[1].path]);
++        EXPECT("quit: its compute header is there", 1, [NSFileManager.defaultManager fileExistsAtPath:g_dva_f[1].hdr_path]);
++        EXPECT("quit: the mesh file is there", 1, [NSFileManager.defaultManager fileExistsAtPath:g_dva_f[2].path]);
++        EXPECT("quit: its mesh header is there", 1, [NSFileManager.defaultManager fileExistsAtPath:g_dva_f[2].hdr_path]);
++        EXPECT("quit: the nofrag file is there", 1, [NSFileManager.defaultManager fileExistsAtPath:g_dva_f[3].path]);
++        EXPECT("quit: its nofrag header is there", 1, [NSFileManager.defaultManager fileExistsAtPath:g_dva_f[3].hdr_path]);
+         // in the same run the archive serves them at once
+         NSError *e = nil; uint64_t h0 = atomic_load(&g_dva_hits);
+         EXPECT("quit: a render pipeline again", 1, dev_rps(rdesc(0), &e) != nil); EXPECT("quit: from the archive", h0 + 1, atomic_load(&g_dva_hits));
+@@ -223,8 +229,13 @@ static int s_policy(const char *dir) {   // heat, memory, the waiting list's cap
+     EXPECT("caps: hits", expect_open ? 3 : 0, atomic_load(&g_dva_hits));
+     mtl_arch_save(MTL_QUIT_ARCH_MS, 1); log = log_since(); show(log);
+     EXPECT("caps: never more than the cap in the archive", count, atomic_load(&g_dva_count));
+-    NSString *h = [NSString stringWithContentsOfFile:g_dva_hdr_path encoding:NSUTF8StringEncoding error:nil];
+-    NSString *want = [NSString stringWithFormat:@"pipelines=%d\n", count]; EXPECT("caps: the .hdr keeps the count", 1, [h containsString:want]);
++    uint64_t hdr_sum = 0;
++    for (int k = 0; k < DVA_KINDS; k++) {
++        NSString *h = [NSString stringWithContentsOfFile:g_dva_f[k].hdr_path encoding:NSUTF8StringEncoding error:nil];
++        uint64_t hc = 0;
++        if (h) { dva_hdr_read(h, k, &hc); hdr_sum += hc; }
++    }
++    EXPECT("caps: the .hdr files keep the total count", count, hdr_sum);
+     if (!expect_open) EXPECT("caps: the two past the cap were not offered", 2, atomic_load(&g_dva_dropped));
+     // the size cap: a written file at its cap leaves no room (dva_fits)
+     os_unfair_lock_lock(&g_dva_lk); uint64_t cap0 = g_dva_cap; g_dva_cap = atomic_load(&g_dva_size); g_dva_count_cap = 100000; int fits = dva_fits(); g_dva_cap = cap0; os_unfair_lock_unlock(&g_dva_lk);
+@@ -298,7 +309,10 @@ static int s_off(const char *dir) {
+     (void)p; atomic_fetch_add(&g_race_ready, 1); while (!atomic_load(&g_race_go)) {}   // macOS has no pthread_barrier: a spin start
+     if (dva_on()) {
+         atomic_fetch_add(&g_race_on, 1);
+-        if (!g_dva_q || !g_dva_pend || !g_dva_since || !g_dva_saves || !g_dva_ar || !g_dva_path || !g_dva_hdr_path || !g_dva_hdr || !g_dva_cap) atomic_fetch_add(&g_race_torn, 1);
++        int torn = !g_dva_q || !g_dva_pend || !g_dva_saves || !g_dva_path || !g_dva_hdr_path || !g_dva_hdr || !g_dva_cap;
++        for (int k = 0; k < DVA_KINDS; k++)
++            if (!g_dva_f[k].ar || !g_dva_f[k].path || !g_dva_f[k].hdr_path || !g_dva_f[k].hdr || !g_dva_f[k].since) torn = 1;
++        if (torn) atomic_fetch_add(&g_race_torn, 1);
+     }
+     return NULL;
+ }
+@@ -313,6 +327,52 @@ static int s_race(const char *dir) {
+     EXPECT("race: state 1", 1, DVA_ST()); EXPECT("race: opened once", 1, (int)[log_since() componentsSeparatedByString:@"pipeline binary archive (engine-patches/0414)"].count - 1);
+     return finish("the init race (L2)");
+ }
++static int s_mixed_add(const char *dir) {   // session 2 after render+compute+mesh write: reload, hit all 5, add new render pipelines, save must succeed
++    if (!setup(dir, 0)) return 1;
++    EXPECT("mixed-add: on", 1, dva_on());
++    (void)log_since();
++    EXPECT("mixed-add: five built", 5, build_five());
++    EXPECT("mixed-add: all five hits", 5, atomic_load(&g_dva_hits));
++    NSError *e = nil;
++    EXPECT("mixed-add: new render 2 built", 1, dev_rps(rdesc(2), &e) != nil);
++    EXPECT("mixed-add: new render 3 built", 1, dev_rps(rdesc(3), &e) != nil);
++    mtl_arch_save(MTL_QUIT_ARCH_MS, 1);
++    NSString *log = log_since(); show(log);
++    EXPECT("mixed-add: written once", 1, atomic_load(&g_dva_wr));
++    EXPECT("mixed-add: zero write failures", 0, g_dva_fails);
++    EXPECT_NOLOG("mixed-add: no failed write", log, "the write failed");
++    return finish("mixed reload + add render");
++}
++static int s_mixed_verify(const char *dir) {   // session 3: reload after mixed-add and verify all 7 pipelines hit
++    if (!setup(dir, 0)) return 1;
++    EXPECT("mixed-verify: on", 1, dva_on());
++    NSString *log = log_since(); show(log);
++    EXPECT_NOLOG("mixed-verify: not new", log, "(new)");
++    EXPECT("mixed-verify: five built", 5, build_five());
++    NSError *e = nil;
++    EXPECT("mixed-verify: render 2 built", 1, dev_rps(rdesc(2), &e) != nil);
++    EXPECT("mixed-verify: render 3 built", 1, dev_rps(rdesc(3), &e) != nil);
++    EXPECT("mixed-verify: all 7 taken from archive", 7, atomic_load(&g_dva_hits));
++    EXPECT("mixed-verify: zero misses", 0, atomic_load(&g_dva_miss));
++    return finish("mixed reload + verify hits");
++}
++static int s_migrate(const char *dir) {   // legacy mixed iBuilderPSO2 archive on disk: dropped cleanly on startup, then rebuilt into split iBuilderPSO3 files
++    if (!setup(dir, 0)) return 1;
++    NSString *legacy_path = apath(dir);
++    NSString *legacy_hdr = [legacy_path stringByAppendingString:@".hdr"];
++    [[NSData dataWithBytes:"legacy mixed archive payload" length:28] writeToFile:legacy_path atomically:YES];
++    [@"iBuilderPSO2\nhost=old\nchain=old\nos=old\ngpu=old\npipelines=5\n" writeToFile:legacy_hdr atomically:YES encoding:NSUTF8StringEncoding error:nil];
++    EXPECT("migrate: on", 1, dva_on());
++    NSString *log = log_since(); show(log);
++    EXPECT_LOG("migrate: legacy archive dropped", log, "older mixed-kind archive (iBuilderPSO2): dropped");
++    EXPECT_LOG("migrate: started new", log, "(new)");
++    EXPECT("migrate: five built", 5, build_five());
++    EXPECT("migrate: zero hits from dropped legacy", 0, atomic_load(&g_dva_hits));
++    mtl_arch_save(MTL_QUIT_ARCH_MS, 1);
++    EXPECT("migrate: written once", 1, atomic_load(&g_dva_wr));
++    EXPECT("migrate: render header is iBuilderPSO3", 1, [[NSString stringWithContentsOfFile:g_dva_f[0].hdr_path encoding:NSUTF8StringEncoding error:nil] hasPrefix:@"iBuilderPSO3\n"]);
++    return finish("legacy mixed archive migration");
++}
+ static int s_dropped(const char *dir, const char *needle) {   // a file the start must not use
+     if (!setup(dir, 0)) return 1;
+     EXPECT("drop: on", 1, dva_on()); NSString *log = log_since(); show(log);
+@@ -340,6 +400,9 @@ int main(int argc, char **argv) { @autoreleasepool {
+     if (argc == 3 && !strcmp(argv[1], "--mtl4")) return s_mtl4(argv[2]);
+     if (argc == 3 && !strcmp(argv[1], "--off")) return s_off(argv[2]);
+     if (argc == 3 && !strcmp(argv[1], "--race")) return s_race(argv[2]);
++    if (argc == 3 && !strcmp(argv[1], "--mixed-add")) return s_mixed_add(argv[2]);
++    if (argc == 3 && !strcmp(argv[1], "--mixed-verify")) return s_mixed_verify(argv[2]);
++    if (argc == 3 && !strcmp(argv[1], "--migrate")) return s_migrate(argv[2]);
+     if (argc == 4 && !strcmp(argv[1], "--dropped")) return s_dropped(argv[2], argv[3]);
+     char tmpl[1024]; snprintf(tmpl, sizeof tmpl, "%s/t_pso_binary_archive.XXXXXX", NSTemporaryDirectory().fileSystemRepresentation);
+     if (!mkdtemp(tmpl)) { perror("mkdtemp"); return 1; }
+@@ -353,15 +416,22 @@ int main(int argc, char **argv) { @autoreleasepool {
+     RUN(1, "--write", d2.UTF8String, "term"); RUN(1, "--read", d2.UTF8String);                 // SIGTERM's graceful exit (_exit), then the next start
+     RUN(0, "--write", d3.UTF8String, "suspend-kill"); RUN(1, "--read", d3.UTF8String);         // background, then killed: the next start
+     // a header that names another host build: dropped, and the start makes a new one; an unreadable file with the right header: started again
+-    NSString *hdr = nil; for (NSString *f in [fm contentsOfDirectoryAtPath:d1 error:nil]) if ([f hasSuffix:@".mtlarchive.hdr"]) hdr = [d1 stringByAppendingPathComponent:f];
+-    EXPECT("orchestrator: the quit session left a header", 1, hdr != nil);
+-    if (hdr) {
+-        NSString *h = [NSString stringWithContentsOfFile:hdr encoding:NSUTF8StringEncoding error:nil];
+-        [[h stringByReplacingOccurrencesOfString:@"host=" withString:@"host=another "] writeToFile:hdr atomically:YES encoding:NSUTF8StringEncoding error:nil];
++    NSMutableArray<NSString *> *hdrs = [NSMutableArray array];
++    for (NSString *f in [fm contentsOfDirectoryAtPath:d1 error:nil]) if ([f hasSuffix:@".mtlarchive.hdr"]) [hdrs addObject:[d1 stringByAppendingPathComponent:f]];
++    EXPECT("orchestrator: the quit session left four headers", 4, (int)hdrs.count);
++    if (hdrs.count) {
++        NSMutableArray<NSString *> *orig = [NSMutableArray array];
++        for (NSString *hdr in hdrs) {
++            NSString *h = [NSString stringWithContentsOfFile:hdr encoding:NSUTF8StringEncoding error:nil];
++            [orig addObject:h ?: @""];
++            [[h stringByReplacingOccurrencesOfString:@"host=" withString:@"host=another "] writeToFile:hdr atomically:YES encoding:NSUTF8StringEncoding error:nil];
++        }
+         RUN(1, "--dropped", d1.UTF8String, "was made for another host build, shader chain, OS build or GPU: dropped");
+-        NSString *arch = [hdr substringToIndex:hdr.length - 4];
+-        [[NSData dataWithBytes:"not an archive, not an archive, not an archive" length:46] writeToFile:arch atomically:YES];
+-        [h writeToFile:hdr atomically:YES encoding:NSUTF8StringEncoding error:nil];
++        for (NSUInteger i = 0; i < hdrs.count; i++) {
++            NSString *hdr = hdrs[i], *arch = [hdr substringToIndex:hdr.length - 4];
++            [[NSData dataWithBytes:"not an archive, not an archive, not an archive" length:46] writeToFile:arch atomically:YES];
++            [orig[i] writeToFile:hdr atomically:YES encoding:NSUTF8StringEncoding error:nil];
++        }
+         RUN(1, "--dropped", d1.UTF8String, "cannot be opened");
+     }
+     RUN(1, "--policy", d4.UTF8String);
+@@ -374,6 +444,9 @@ int main(int argc, char **argv) { @autoreleasepool {
+     RUN(1, "--mtl4", d5.UTF8String);
+     RUN(1, "--off", d6.UTF8String);
+     RUN(1, "--race", dir(@"race").UTF8String);   // L2: the init race
++    NSString *d11 = dir(@"mixed"), *d12 = dir(@"migrate");
++    RUN(1, "--write", d11.UTF8String, "quit"); RUN(1, "--mixed-add", d11.UTF8String); RUN(1, "--mixed-verify", d11.UTF8String);
++    RUN(1, "--migrate", d12.UTF8String); RUN(1, "--read", d12.UTF8String);
+     [fm removeItemAtPath:root error:nil];
+     printf("t_pso_binary_archive: %d sessions, %d failed; orchestrator %d checks, %d failed\n", runs, bad, checks, failed);
+     return bad || failed;
+-- 
+2.54.0 (Apple Git-157)
+

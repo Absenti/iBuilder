@@ -116,6 +116,14 @@ pub fn find_cut(img: &[u8], text_end: i64, ro_off: i64, data_off: i64) -> (Optio
             format!("ALLOC_BUCKET: {blocks} blocks of {} MB, no cut", size >> 20),
         );
     }
+    if !(1..=0xFFFF).contains(&want) {
+        return (
+            None,
+            format!(
+                "[RED] ALLOC_BUCKET at {j:#x}: block size {size:#x} gives out-of-range block cap {want}"
+            ),
+        );
+    }
     let (old, new) = (word(img, at), 0x52800005u32 | (want as u32) << 5);
     let hex = |w: u32| {
         w.to_le_bytes()

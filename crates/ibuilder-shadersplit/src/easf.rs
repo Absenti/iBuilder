@@ -7,9 +7,9 @@
 //!   the game's own `main`, as a record `{char id[8]; u8 key[16]}`: every occurrence of the ID is a candidate, and only one that decrypts the first two blocks to the header's digest is
 //!   used (no address, build ID or key file). Keys are never logged or kept in a result: the log names a key by [`fingerprint`] (the first 16 hex digits of its SHA-256).
 //! * chunk containers (`chunkzip`, `chunzstd`, `chunlzma`, `chunkref`): magic, u32 BE version 2, total size, chunk size, chunk count, alignment, 12 zero bytes; per block {u32 BE stored size,
-//!   u32 BE type} placed so that the block's data starts on the alignment. Types 1 raw deflate, 6 zstd (2 RefPack, 5 LZMA are not decoded here); a block whose stored size is its output
-//!   size is stored as is. A chunk container is decoded only when its first block's first bytes are an EA container (a BIG4 of `.fxo` files); one whose first block is LZMA or RefPack
-//!   cannot be looked into and is counted (the split's log names how many), never decoded. In the RomFS itself only `chunkzip` containers are looked into, as upstream (`walk`).
+//!   u32 BE type} placed so that the block's data starts on the alignment. Types 1 raw deflate, 2 RefPack, 5 LZMA, 6 zstd; a block whose stored size is its output
+//!   size is stored as is. A chunk container is decoded only when its first block's first bytes are an EA container (a BIG4 of `.fxo` files); one whose first block
+//!   does not decode cannot be looked into and is counted (the split's log names how many). In the RomFS itself only `chunkzip` containers are looked into, as upstream (`walk`).
 //! * NXSHADER: `NXSHADER`, 8 version bytes, `GLSL` + u32 LE size of the one standard GLSLC output (magic 0x19866891) that follows at +0x18 (upstream reads it as a block from +0x10; FIFA 18's
 //!   sizes end exactly at the output's end), then `REFL` (reflection, not read). The GLSLC
 //!   output is read by [`glslc_shaders`]: its stages, compiled as one program, carry `#var` labels and pair as the program they are (see below).
@@ -499,7 +499,7 @@ pub enum Peek {
     Archive,
     /// anything else (a texture, a model): not decoded
     Other,
-    /// its first block is LZMA or RefPack (not decoded here), or its header is not one this reader knows: not looked into
+    /// its first block does not decode, or its header is not one this reader knows: not looked into
     Unread(String),
 }
 
@@ -527,12 +527,6 @@ pub fn chunk_peek(src: &dyn Source, zstd: &dyn crate::zstd::Zstd) -> Result<Peek
     if (o + 8 + sz) as u64 > src.len() {
         return Ok(Peek::Unread(format!(
             "{m} container(s) not looked into: the first block is outside the container ({sz} bytes)"
-        )));
-    }
-    if sz != want && matches!(typ, 2 | 5) {
-        return Ok(Peek::Unread(format!(
-            "{m} container(s) not looked into: the first block is {} (type {typ}), which this port does not decode",
-            block_kind(typ)
         )));
     }
     let data = src
@@ -765,11 +759,7 @@ fn walk(
             Peek::Other => return Ok(()),
             Peek::Unread(why) => {
                 // the kind is the magic and what stopped the peek, without the numbers of this one container
-                let kind = if why.contains("(type ") {
-                    why.as_str()
-                } else {
-                    why.split(" (").next().unwrap_or(&why)
-                };
+                let kind = why.split(" (").next().unwrap_or(&why);
                 sh.unread(kind, label);
                 return Ok(());
             }

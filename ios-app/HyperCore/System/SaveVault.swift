@@ -552,6 +552,7 @@ enum SaveVault {
     /// Every blob of `entries` is there with its size (`full`: and its bytes hash to its name).
     static func verifyBlobs(_ entries: [FileEntry], in store: Store, full: Bool) throws {
         for e in entries {
+            guard isBlobName(e.hash) else { throw VaultError.unsafePath(e.hash) }
             let b = store.blob(e.hash)
             guard let size = fileSize(b) else { throw VaultError.missingBlob(e.path) }
             guard size == e.size else { throw VaultError.corruptBlob(e.path) }
@@ -575,6 +576,7 @@ enum SaveVault {
             }
             for e in entries {
                 guard isSafeRelativePath(e.path) else { throw VaultError.unsafePath(e.path) }
+                guard isBlobName(e.hash) else { throw VaultError.unsafePath(e.hash) }
                 let target = dest.appendingPathComponent(e.path)
                 try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                 let blob = store.blob(e.hash)

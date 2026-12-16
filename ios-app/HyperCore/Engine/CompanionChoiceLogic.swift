@@ -140,4 +140,98 @@ enum CompanionChoiceLogic {
     static func counts(_ entries: [Entry]) -> (updates: Int, dlcs: Int) {
         (entries.filter { $0.kind == .update }.count, entries.filter { $0.kind == .dlc }.count)
     }
+
+    // MARK: 32-bit ARM pre-download decision
+
+    /// Result of evaluating whether a remote download should start immediately or ask confirmation because the base game is 32-bit ARM
+    /// without an `arch 32` engine profile. Never a hard refusal: the user may add a 64-bit update later (Files, AirDrop, another NAS, etc.).
+    enum Arm32Decision: Equatable {
+        case proceed
+        case confirm(Reason)
+
+        enum Reason: Equatable {
+            /// Base is 32-bit, no `arch 32` profile, no local/active/selected update.
+            case baseOnlyNoUpdate
+            /// Base is 32-bit, no `arch 32` profile, no local/active/selected update, but an update exists on another source.
+            case updateOnOtherSource
+            /// Base is 32-bit, no `arch 32` profile, and every selected update is also known to be 32-bit.
+            case selectedUpdatesAlsoArm32
+            /// Base is 32-bit with an `arch 32` profile, but its `main` build is not one the profile lists (it is built all the
+            /// same, with a warning: its update is recommended), and no update is selected, local or active.
+            case unsupportedBuild
+        }
+    }
+
+    /// Evaluates whether downloading a remote file needs a 32-bit ARM confirmation before transferring gigabytes.
+    static func arm32Decision(
+        fileTitleId: String?,
+        fileArch: String?,
+        hasArm32Profile: Bool,
+        selectedUpdateArches: [String?],
+        hasLocalOrActiveUpdate: Bool,
+        hasUpdateOnOtherSource: Bool,
+        profileSupportsBuild: Bool? = nil
+    ) -> Arm32Decision {
+        // Only base games trigger the 32-bit warning; standalone updates / DLCs download directly.
+        if let tid = fileTitleId, !tid.isEmpty {
+            switch ContentKind.of(titleId: tid) {
+            case .update, .dlc: return .proceed
+            case .base: break
+            }
+        }
+        guard fileArch == "arm32" else { return .proceed }
+        if hasArm32Profile {
+            // the profile was made for the builds it lists: a base of another version may run, its update is recommended (any selected / local / active one may be it)
+            guard profileSupportsBuild == false, selectedUpdateArches.isEmpty, !hasLocalOrActiveUpdate else { return .proceed }
+            return .confirm(.unsupportedBuild)
+        }
+        if !selectedUpdateArches.isEmpty {
+            // If at least one selected update is 64-bit or unknown, proceed (it may upgrade the game to 64-bit).
+            if selectedUpdateArches.contains(where: { $0 != "arm32" }) {
+                return .proceed
+            }
+            return .confirm(.selectedUpdatesAlsoArm32)
+        }
+        if hasLocalOrActiveUpdate {
+            return .proceed
+        }
+        return .confirm(hasUpdateOnOtherSource ? .updateOnOtherSource : .baseOnlyNoUpdate)
+    }
+
+    /// Whether a game table (`game.tsv` text) lists `mainBuild` (hex build id of the `main` NSO) among its `build` rows, matched the way the
+    /// build's preflight does (`preflight.rs` `known_builds`: either id a prefix of the other, case-insensitive). nil when unknown: no build
+    /// id, or a table without any `main=` build row (the preflight then compares nothing).
+    static func profileSupportsMainBuild(gameTsv: String, mainBuild: String?) -> Bool? {
+        let id = (mainBuild ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        guard !id.isEmpty else { return nil }
+        var mains: [String] = []
+        for line in gameTsv.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard line.hasPrefix("build\t") else { continue }
+            let rest = line.dropFirst(6).split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            let cols = rest.split(separator: "\t", omittingEmptySubsequences: false)
+            guard cols.count >= 2 else { continue }
+            for kv in cols.dropFirst(2).flatMap({ $0.split(whereSeparator: { $0 == " " || $0 == "\t" }) }) {
+                let pair = kv.split(separator: "=", maxSplits: 1)
+                if pair.count == 2, pair[0] == "main" { mains.append(pair[1].lowercased()) }
+            }
+        }
+        guard !mains.isEmpty else { return nil }
+        return mains.contains { $0.hasPrefix(id) || (!$0.isEmpty && id.hasPrefix($0)) }
+    }
+
+    /// Whether any filename in `localNames` or any title ID in `activeTitleIds` is an update belonging to `baseTitleId`.
+    static func hasLocalOrActiveUpdate(baseTitleId: String?, localNames: Set<String>, activeTitleIds: [String?]) -> Bool {
+        guard let raw = baseTitleId?.uppercased(), !raw.isEmpty, case .base = ContentKind.of(titleId: raw) else { return false }
+        for name in localNames {
+            if let tid = GameTitleFormatter.titleId(in: name), case .update(let of) = ContentKind.of(titleId: tid), of == raw {
+                return true
+            }
+        }
+        for tid in activeTitleIds {
+            if let tid, case .update(let of) = ContentKind.of(titleId: tid), of == raw {
+                return true
+            }
+        }
+        return false
+    }
 }

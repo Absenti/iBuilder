@@ -1,46 +1,8 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
-# Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
-#
-# --- header of the shipped patch (engine-patches/0507-nvn-present-keep-and-present-census.patch), unchanged ---
-# (after 0506) nvn/present: a texture the game presents keeps its stores; every present classified (drawn / not written / never
-# written / Metal texture replaced) and counted
-#
-# Why: South Park: The Fractured But Whole (01008F2005154000) on an iPhone 15 Pro (A17 Pro): during loading the previous picture stays, then the screen alternates image /
-#   black for about 2 s (owner, 2026-11-21). The device log has loading frames presented with @draws=0 in which 4 loaded 1280x720 RGBA8 attachments (the window textures'
-#   size and format) were stored DontCare (@unwritten_dc_mb=14.06). On the console a texture is its memory, so presenting without drawing shows the old picture. Here a pass
-#   that loads an attachment and writes nothing stores DontCare (udc_on, DM_NVN_UNWRITTEN_DC), which Metal defines as undefined contents; the engine checked that rule on
-#   an A19 Pro and Macs, not on an A17 Pro.
-# WHAT IT CHANGES (dm/gfx/nvn/nvn_mtl.m, hle_nvn.c; a test):
-#   * sd_finish: a colour attachment whose texture the game has presented (the last 4 presented textures, by serial) keeps MTLStoreActionStore when it was loaded and not
-#     written. Every other attachment follows the DontCare rule as before, and the mandatory image-only rule is untouched. Cost: one window-texture store per such pass.
-#     DM_NVN_PRESENT_KEEP=0 restores the old behaviour.
-#   * ps_note_present (present_enqueue, submit thread). Each present is classified:
-#     - drawn, cleared or copied into since its previous present;
-#     - not written since (the console shows its old bytes);
-#     - never written since the host made it (the host shows zeros, the console its storage);
-#     - shown through another Metal texture than last time (content lost: "[RED] ... what was drawn into it before is gone").
-#     First cases and powers of two are logged, with a "presented textures up to present N" summary per window texture every 300 presents. That summary gives presents,
-#     drawn, not written, never written, replaced, in frames with no draw, and stores kept.
-#     mtl_present_unwritten() feeds the slow-frame row @pres_unwritten (weak reference in hle_nvn.c).
-#   * Writes counted: draws and clears into a colour attachment, OP_COPY_B2T / OP_COPY_T2T / OP_CLEAR_TEX into it. NOT counted: compute image stores, so a window texture
-#     written by a compute shader shows as "not written".
-# DEFAULT: keep on, census always on (a 4-entry table per pass end and per present).
-# What a device log then tells:
-#   - "not written" presents in frames with no draw and no more black: the DontCare loss was it (the keep is the fix);
-#   - "replaced" / "never written" lines at the flashes: the host lost the texture, not the store (a sharing-table / texture lifetime problem; DM_NVN_PRESENT_KEEP does not cure that);
-#   - every present "drawn" while black frames are seen: the game's own draws come out black (draws skipped: draft 0506's counts; or inputs read as dummies).
-# Shader chain: not touched (b24b25240cad).
-# Test: dm/gfx/tests/t_present_keep (10 checks with the keep on and 10 with DM_NVN_PRESENT_KEEP=0; make check_t_present_keep). Rebuilt with 0506 + 0507 on an M1 Pro:
-#   t_dead_targets 197/0, t_nvn 506/0, t_addr_known 14/0, t_pool_chunks 178/0, t_vbuf_clamp 15/0 + 13/0. NOT run on a device; no host dylib built.
-
-# Rebased 2026-11-22 onto the new 0506 (upstream c96c45e9 + 79555b67 + the pool-end fallback): context only, same behaviour.
-
 diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
-index 777beef..771b798 100644
+index f13fc25..7dba6ea 100644
 --- a/dm/gfx/nvn/hle_nvn.c
 +++ b/dm/gfx/nvn/hle_nvn.c
-@@ -3900,7 +3900,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+@@ -3917,7 +3917,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
              trow(f, "@call_ms", (t0 - g_t0_ns) / 1e6);
          }
          trow(f, "@passes", (double)(ps - prev_pass)); trow(f, "@draws", (double)(dr - prev_draw));
@@ -51,10 +13,10 @@ index 777beef..771b798 100644
          trow(f, "@rt_load_mb", (l - pl) / 1048576.0); trow(f, "@rt_store_mb", (st - pst) / 1048576.0); trow(f, "@pass_full_rw", (double)(fu - pf));
          uint64_t udc = mtl_udc_saved_bytes(); trow(f, "@unwritten_dc_mb", (udc - pudc) / 1048576.0);
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index c1b0ed1..bf2509d 100644
+index 38f39be..03468eb 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -10005,6 +10005,49 @@ void mtl_ab_gpu(uint64_t f, double gpu_ms, double frame_ms) {
+@@ -11483,6 +11483,49 @@ void mtl_ab_gpu(uint64_t f, double gpu_ms, double frame_ms) {
  }
  
  static uint64_t g_sd_dead_bytes, g_sd_n_dead, g_sd_n_all;
@@ -104,7 +66,7 @@ index c1b0ed1..bf2509d 100644
  static void sd_finish(void);
  static int pf_is_float(MTLPixelFormat f) {   // Float color formats that can store NaN (sentinel choice for the load-elision probe; RGB9E5 cannot store NaN and does not count)
      switch (f) { case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float: case MTLPixelFormatR32Float:
-@@ -23361,6 +23404,9 @@ static void sd_finish(void) {
+@@ -25085,6 +25128,9 @@ static void sd_finish(void) {
      if (ds_tex) for (int i = 0; i < g_nsd; i++) { sd_att *t = &g_sd[i]; if (t->depth && t->fam_tex == ds_tex && !(udc_on() && t->load && !t->wrote)) ds_store = 1; }
      for (int i = 0; i < g_nsd; i++) {
          sd_att *t = &g_sd[i]; int udc_dead = udc_on() && t->load && !t->wrote;
@@ -114,7 +76,7 @@ index c1b0ed1..bf2509d 100644
          // A loaded color tile with no raster output or clear holds only the old memory contents. Storing it can overwrite image writes to the same texture
          // (Dark Souls' image-only AO pass). This is required for correctness even when store optimizations are disabled; mixed tile/image writers retain their store.
          int img_dead = t->depth == 0 && t->load && t->img && !t->rast;
-@@ -31598,15 +31644,15 @@ void mtl_exec(const uint8_t *p) {
+@@ -33552,15 +33598,15 @@ void mtl_exec(const uint8_t *p) {
                  state_op(h.op, a); tf_state_gpu(b); break; }
              case OP_PRIM_RESTART: state_op(h.op, a); break;
              case OP_RAST_DISCARD: PD("Y rasterizer discard %d", ((const p_rast_discard *)a)->on); state_op(h.op, a); break;
@@ -133,7 +95,7 @@ index c1b0ed1..bf2509d 100644
                  break; }
              case OP_DLSS: g_fb_tiled_bar = 0; dlss_eval(a); break;
              case OP_AS_BUILD: as_exec_build(a); break;
-@@ -34322,6 +34368,9 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
+@@ -36305,6 +36351,9 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
          src = tex_made(t);
      }
      if (!src) { pres_seen_frame(atomic_load(&g_cur_frame)); return 0; }
@@ -144,10 +106,10 @@ index c1b0ed1..bf2509d 100644
      link_sync();
      {   // Test switch DM_TEST_LINK_STALL=start seconds,duration seconds: counting from the first present, pause the display link at that point (imitating the display link not calling back while in the foreground) and release it when the duration is up. For verifying the fallback; not set in the product
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index abbd88c..8c53e84 100644
+index e60fc5b..a8f2d40 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -449,6 +449,11 @@ t_pool_retire: $(OBJ_DIR)/t/t_pool_retire.m.o $(MTL_T_OBJ)
+@@ -450,6 +450,11 @@ t_pool_retire: $(OBJ_DIR)/t/t_pool_retire.m.o $(MTL_T_OBJ)
  	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
  t_vbuf_clamp: t_vbuf_clamp.m $(MTL_T_DEP)
  	clang $(CFLAGS) -fobjc-arc -o $@ t_vbuf_clamp.m $(MTL_T_SRC) $(FW)

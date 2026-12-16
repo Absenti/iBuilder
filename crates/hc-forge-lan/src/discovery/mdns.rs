@@ -85,7 +85,9 @@ fn bind_responder_socket() -> io::Result<UdpSocket> {
 }
 
 fn responder_loop(socket: UdpSocket, records: Records, stop: Arc<AtomicBool>) {
-    let mut last_announce = Instant::now() - Duration::from_secs(60);
+    let mut last_announce = Instant::now()
+        .checked_sub(Duration::from_secs(60))
+        .unwrap_or_else(Instant::now);
     let mut buf = [0u8; 9000];
     loop {
         if stop.load(Ordering::SeqCst) {

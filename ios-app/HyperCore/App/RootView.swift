@@ -163,6 +163,7 @@ struct RootView: View {
             Text(router.lastResult ?? "")
         }
         .onChange(of: shelf.playing) { _, game in
+            GamesFolder.shared.pollingPaused = (game != nil)
             // Set before the fullScreenCover constructs GameView/GameMetalView so framebufferOnly starts aligned.
             if let game { GameLayerRegistry.requestedMode = Engine.metalFXRequestedMode(word: game.flags, gameID: game.id) }
         }
@@ -855,6 +856,25 @@ private struct TransferFailureAlert: ViewModifier {
             Button("OK") { sources.showFailureAlert = false }
         } message: {
             Text(sources.lastFailure ?? "")
+        }
+        .alert("Jeu 32 bits : expérimental", isPresented: Binding(
+            get: { sources.pendingArm32Confirmation != nil && !sources.deferCompanionChoice && sources.companionChoice == nil && !sources.companionSheetUp },
+            // the setter can run before the tapped button's action: clearing here made « Télécharger quand même » find nothing to confirm.  Closed some
+            // other way (no button), the same confirmation is dropped once the tap is over
+            set: { shown in
+                guard !shown, let id = sources.pendingArm32Confirmation?.id else { return }
+                DispatchQueue.main.async {
+                    // hidden because a sheet came up (`get` false): kept, asked again once it is gone
+                    guard sources.pendingArm32Confirmation?.id == id, !sources.deferCompanionChoice, sources.companionChoice == nil,
+                          !sources.companionSheetUp else { return }
+                    sources.cancelPendingArm32Download()
+                }
+            }
+        )) {
+            Button("Télécharger quand même") { sources.confirmPendingArm32Download() }
+            Button("Annuler", role: .cancel) { sources.cancelPendingArm32Download() }
+        } message: {
+            Text(sources.pendingArm32Confirmation?.message ?? "")
         }
     }
 }

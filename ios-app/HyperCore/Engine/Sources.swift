@@ -108,7 +108,7 @@ struct SourceError: LocalizedError {
 /// one is whole; free space is checked before a copy, never before a clone.
 enum GameImport {
     static let margin: Int64 = 256 << 20
-    static let kinds: Set<String> = ["nsp", "xci", "nsz", "nup"]
+    static let kinds: Set<String> = ["nsp", "xci", "nsz", "xcz", "ncz", "nup"]   // .xcz / .ncz in games/ are turned .nsz there (GamesFolder)
 
     static func isGameFile(_ name: String) -> Bool {
         kinds.contains((name as NSString).pathExtension.lowercased())
@@ -127,10 +127,10 @@ enum GameImport {
     /// Returns "cloné" or "copié".  `src` is readable (security scope held by the caller).
     static func place(src: URL, dest: URL, expected: Int64, cancel: CancelFlag,
                       progress: @escaping (Int64, Int64) -> Void) throws -> String {
-        if src.standardizedFileURL.path == dest.standardizedFileURL.path { return "déjà là" }
+        if src.resolvingSymlinksInPath().standardizedFileURL.path == dest.resolvingSymlinksInPath().standardizedFileURL.path { return "déjà là" }
         let fm = FileManager.default
         try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let part = dest.appendingPathExtension("part")
+        let part = dest.appendingPathExtension("\(UUID().uuidString.prefix(8)).part")
         try? fm.removeItem(at: part)
 
         var how = "cloné"
@@ -348,15 +348,27 @@ final class SourceStore: ObservableObject {
     /// True while `GameSheet` is presented modally on iPhone, so `CompanionChoicePresenter` (and the update / cover pickers asked from that sheet)
     /// waits for `onDismiss` instead of colliding with UIKit's dismissal.
     @Published var deferCompanionChoice = false
+    /// True from the appearance of « Mises à jour et DLC » until its `onDismiss`: the 32-bit confirmation its « Télécharger » / « Jeu seul » raises
+    /// waits for the sheet to be gone, else the alert is lost in the dismissal and the pending download is stuck without a prompt.
+    @Published var companionSheetUp = false
     /// The update / DLC whose download failed and the ones chosen with it that were waiting behind it: the failure alert's « Réessayer ».
     @Published private(set) var retryCompanions: [RemoteFile]?
     @Published private(set) var refreshing = false {
         didSet { if oldValue, !refreshing { runPendingRefresh() } }
     }
+    struct Arm32Confirmation: Identifiable {
+        let id = UUID()
+        let file: RemoteFile
+        let companions: [RemoteFile]?
+        let message: String
+    }
+
     @Published var lastNotice: String?
     @Published var lastFailure: String?
     @Published var lastFailedFile: RemoteFile?
     @Published var showFailureAlert = false
+    /// Confirmation prompt before transferring a 32-bit ARM base game without an `arch 32` profile or a known 64-bit update.
+    @Published var pendingArm32Confirmation: Arm32Confirmation?
 
     private var cancels: [String: CancelFlag] = [:]
     private var speedTrackers: [String: DownloadSpeedTracker] = [:]
@@ -467,7 +479,8 @@ final class SourceStore: ObservableObject {
 
     /// A NAS over SFTP.  The secret (password, or private key text) and its passphrase go to the Keychain, never to the sources file.
     @discardableResult
-    func addSFTP(_ cfg: SFTPConfig, secret: String, passphrase: String, name: String) -> String {
+    /// `listNow` false: no listing of its games (the exported app keeps a NAS only to send its saves to).
+    func addSFTP(_ cfg: SFTPConfig, secret: String, passphrase: String, name: String, listNow: Bool = true) -> String {
         let id = "sftp" + String(Int(Date().timeIntervalSince1970))
         let stored = SFTPSecrets.set(secret, source: id, field: "secret")
         SFTPSecrets.set(passphrase, source: id, field: "passphrase")
@@ -479,13 +492,13 @@ final class SourceStore: ObservableObject {
         }
         sources.append(GameSource(id: id, kind: .sftp, name: name.isEmpty ? cfg.host : name, location: cfg.label, sftp: cfg))
         save()
-        refresh(id)
+        if listNow { refresh(id) }
         return id
     }
 
     /// Edits a NAS: an empty `secret` keeps the one in the Keychain (a passphrase typed alone still replaces the stored key's); an empty `name`
     /// shows the host, as `addSFTP` does.
-    func updateSFTP(_ id: String, _ cfg: SFTPConfig, secret: String, passphrase: String, name: String) {
+    func updateSFTP(_ id: String, _ cfg: SFTPConfig, secret: String, passphrase: String, name: String, listNow: Bool = true) {
         guard let i = sources.firstIndex(where: { $0.id == id }) else { return }
         if secret.isEmpty, cfg.auth == "key", !passphrase.isEmpty {
             SFTPSecrets.set(passphrase, source: id, field: "passphrase")
@@ -505,7 +518,7 @@ final class SourceStore: ObservableObject {
         sources[i].location = cfg.label
         sources[i].error = nil
         save()
-        refresh(id)
+        if listNow { refresh(id) }
     }
 
     /// « Oublier la clé du serveur » : the pin goes; nothing is sent to that server until the user trusts a key again.
@@ -530,9 +543,13 @@ final class SourceStore: ObservableObject {
         }
         queuedCompanions.removeAll { $0.file.sourceId == id }
         if let c = companionChoice, c.base?.sourceId == id || c.companions.contains(where: { $0.sourceId == id }) { companionChoice = nil }
+        if pendingArm32Confirmation?.file.sourceId == id { pendingArm32Confirmation = nil }
         retryCompanions?.removeAll { $0.sourceId == id }
         pendingRefresh.removeAll { $0 == id }
         if source(id)?.kind == .sftp { SFTPSecrets.delete(source: id) }
+        // Remove any abandoned resumable `.part` downloads for this source so gigabytes are not left orphaned.
+        let sftpTmp = Engine.documents.appendingPathComponent("tmp/sftp/\(id)", isDirectory: true)
+        try? FileManager.default.removeItem(at: sftpTmp)
         sources.removeAll { $0.id == id }
         files.removeAll { $0.sourceId == id }
         save()
@@ -678,11 +695,20 @@ final class SourceStore: ObservableObject {
         for line in text.split(separator: "\n") {
             let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
             guard f.count >= 5, let size = Int64(f[4]) else { continue }
-            let ext = (f[3] as NSString).pathExtension.lowercased()
+            let remoteID = f[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !remoteID.isEmpty, !remoteID.contains("/"), !remoteID.contains("\\"),
+                  !remoteID.contains(".."), remoteID != "." else { ignored += 1; continue }
+            let payloadName = (f[3] as NSString).lastPathComponent
+            guard !payloadName.isEmpty, payloadName != ".", payloadName != ".." else { ignored += 1; continue }
+            let ext = (payloadName as NSString).pathExtension.lowercased()
             guard GameImport.kinds.contains(ext) else { ignored += 1; continue }
-            let safe = f[1].replacingOccurrences(of: "/", with: "-")
-            out.append(RemoteFile(sourceId: src.id, name: "\(safe) [\(f[0].uppercased())].\(ext)", display: f[1], size: size,
-                                  remote: f[0], titleId: f[0].uppercased(), payload: f[3]))
+            let safeRaw = f[1]
+                .replacingOccurrences(of: "/", with: "-")
+                .replacingOccurrences(of: "\\", with: "-")
+                .replacingOccurrences(of: "..", with: "-")
+            let safe = safeRaw.hasPrefix(".") ? "_" + safeRaw.dropFirst() : safeRaw
+            out.append(RemoteFile(sourceId: src.id, name: "\(safe) [\(remoteID.uppercased())].\(ext)", display: f[1], size: size,
+                                  remote: remoteID, titleId: remoteID.uppercased(), payload: payloadName))
         }
         let note: String? = ignored == 0 ? nil
             : ignored == 1 ? String(localized: "1 jeu du serveur ignoré : sa charge utile n'est pas un .nsp, .xci, .nsz ou .nup.")
@@ -768,6 +794,10 @@ final class SourceStore: ObservableObject {
     /// nothing to choose, an update or a DLC asked for by itself.
     func download(_ file: RemoteFile, includeCompanions: Bool = true) {
         guard includeCompanions else {
+            if let confirm = arm32Confirmation(for: file, companions: nil, selectedUpdates: []) {
+                pendingArm32Confirmation = confirm
+                return
+            }
             _ = startDownload(file, companions: nil, parentBaseId: nil)
             return
         }
@@ -776,6 +806,10 @@ final class SourceStore: ObservableObject {
             RunJournal.app("download waits for the choice of updates / DLCs: \(file.name) (\(choice.companions.count) offered)")
             companionChoice = choice
         } else {
+            if let confirm = arm32Confirmation(for: file, companions: [], selectedUpdates: []) {
+                pendingArm32Confirmation = confirm
+                return
+            }
             _ = startDownload(file, companions: [], parentBaseId: nil)
         }
     }
@@ -784,10 +818,76 @@ final class SourceStore: ObservableObject {
     /// still offered by « Ajouter mise à jour ou DLC… › Depuis le NAS ».
     func download(_ file: RemoteFile, companions chosen: [RemoteFile]) {
         if companionChoice?.base?.id == file.id { companionChoice = nil }
+        let selectedUpdates = chosen.filter { f in
+            let tid = (f.titleId ?? FolderScan.titleId(in: f.name)) ?? ""
+            if case .update = ContentKind.of(titleId: tid) { return true }
+            return false
+        }
+        if let confirm = arm32Confirmation(for: file, companions: chosen, selectedUpdates: selectedUpdates) {
+            pendingArm32Confirmation = confirm
+            return
+        }
+        startChosenDownload(file, companions: chosen)
+    }
+
+    /// Proceeds with a 32-bit ARM download after the user confirmed « Télécharger quand même ».
+    func confirmPendingArm32Download() {
+        guard let confirm = pendingArm32Confirmation else { return }
+        pendingArm32Confirmation = nil
+        RunJournal.app("32-bit ARM download confirmed by user: \(confirm.file.name)")
+        if let chosen = confirm.companions {
+            startChosenDownload(confirm.file, companions: chosen)
+        } else {
+            _ = startDownload(confirm.file, companions: nil, parentBaseId: nil)
+        }
+    }
+
+    /// Cancels a pending 32-bit ARM confirmation without transferring anything.
+    func cancelPendingArm32Download() {
+        if let confirm = pendingArm32Confirmation {
+            RunJournal.app("32-bit ARM download cancelled by user before transfer: \(confirm.file.name)")
+        }
+        pendingArm32Confirmation = nil
+    }
+
+    private func startChosenDownload(_ file: RemoteFile, companions chosen: [RemoteFile]) {
         let skipped = pendingChoice(for: file)?.companions.filter { c in !chosen.contains(where: { $0.id == c.id }) } ?? []
         RunJournal.app("companions chosen for \(file.name): \(chosen.isEmpty ? "none" : chosen.map(\.name).joined(separator: ", "))"
             + (skipped.isEmpty ? "" : "; left on the source: \(skipped.map(\.name).joined(separator: ", "))"))
         _ = startDownload(file, companions: chosen, parentBaseId: nil)
+    }
+
+    /// Returns a confirmation prompt when `file` is a 32-bit ARM base game without an `arch 32` profile and without a known 64-bit update
+    /// (selected, local on the iPhone, downloading, or queued). Never blocks unconditionally.
+    private func arm32Confirmation(for file: RemoteFile, companions: [RemoteFile]?, selectedUpdates: [RemoteFile]) -> Arm32Confirmation? {
+        let baseTid = (file.titleId ?? FolderScan.titleId(in: file.name))?.uppercased()
+        let local = Set(Self.localFileDirs.flatMap { (try? FileManager.default.contentsOfDirectory(atPath: $0.path)) ?? [] })
+        let activeIds = Set(downloads.keys)
+        var activeTitleIds: [String?] = files.filter { activeIds.contains($0.id) }.map { $0.titleId ?? FolderScan.titleId(in: $0.name) }
+        activeTitleIds.append(contentsOf: queuedCompanions.map { $0.file.titleId ?? FolderScan.titleId(in: $0.file.name) })
+        let hasLocalOrActive = CompanionChoiceLogic.hasLocalOrActiveUpdate(baseTitleId: baseTid, localNames: local, activeTitleIds: activeTitleIds)
+        let hasOtherSourceUpdate: Bool = {
+            guard let baseTid, !baseTid.isEmpty, case .base = ContentKind.of(titleId: baseTid) else { return false }
+            return files.contains { f in
+                guard f.sourceId != file.sourceId else { return false }
+                let tid = (f.titleId ?? FolderScan.titleId(in: f.name))?.uppercased()
+                if case .update(let of) = ContentKind.of(titleId: tid), of == baseTid { return true }
+                return false
+            }
+        }()
+        let decision = RemoteCovers.shared.arm32DownloadDecision(
+            for: file,
+            selectedUpdates: selectedUpdates,
+            hasLocalOrActiveUpdate: hasLocalOrActive,
+            hasUpdateOnOtherSource: hasOtherSourceUpdate
+        )
+        guard case .confirm(let reason) = decision else { return nil }
+        RunJournal.app("32-bit ARM download asks confirmation (\(reason)): \(file.name)")
+        return Arm32Confirmation(
+            file: file,
+            companions: companions,
+            message: "\(file.display) : \(RemoteCovers.arm32WarningMessage(for: reason))"
+        )
     }
 
     /// « Depuis le NAS » (a game already here) and « Réessayer »: the checked updates / DLCs, one after the other, the free space counted for all.

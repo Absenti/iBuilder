@@ -1,5 +1,6 @@
-//! `extract <nsp|xci> <prod.keys> <out_dir>`: a container into the `extract/` layout the chain
+//! `extract <nsp|xci> <prod.keys> <out_dir> [update]`: a container into the `extract/` layout the chain
 //! reads — `ExeFS/`, `RomFS.img`, `control.nacp`, `icon.jpg` — by extents, with every step logged.
+//! With an update, both are merged (pass the same file twice when it holds the base and its update).
 //!
 //! ```text
 //! cargo run -p hc-vfs --release --bin extract -- game.nsp prod.keys /tmp/ex_game
@@ -17,25 +18,34 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let (Some(container), Some(keys_path), Some(out)) = (args.next(), args.next(), args.next())
     else {
-        eprintln!("usage: extract <nsp|xci> <prod.keys> <out_dir>");
+        eprintln!("usage: extract <nsp|xci> <prod.keys> <out_dir> [update]");
         std::process::exit(2);
     };
     if let Err(e) = run(
         Path::new(&container),
         Path::new(&keys_path),
         PathBuf::from(out),
+        args.next().map(PathBuf::from),
     ) {
         eprintln!("extract: {e}");
         std::process::exit(1);
     }
 }
 
-fn run(container: &Path, keys_path: &Path, out: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+fn run(
+    container: &Path,
+    keys_path: &Path,
+    out: PathBuf,
+    update: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let keys = hc_keys::Keys::parse(&std::fs::read_to_string(keys_path)?)?;
     let say = |line: &str| println!("{line}");
     let opts = Options::with_say(&say).with_exefs_verification();
     let started = std::time::Instant::now();
-    let report = extract::extract_to_with(container, &keys, &out, &opts)?;
+    let report = match &update {
+        Some(update) => extract::extract_with_update_with(container, update, &keys, &out, &opts)?,
+        None => extract::extract_to_with(container, &keys, &out, &opts)?,
+    };
 
     println!(
         "\nextract: {} en {:.3} s — titre {:016X} (version {}), programme {}",

@@ -2,11 +2,11 @@
 # scripts/lib-engine-next.sh -- the ONE switch between the shipped engine and the next one. Sourced (never run) by build-host.sh, bundle-data.sh and package-ipa.sh,
 # after scripts/local.env and with $ROOT set.
 #
-#   IBUILDER_ENGINE_NEXT=1     the next base (nxnative 12809b7 + LNPANDY/NX2Apple main 3eaf86bc + engine-patches-next/base, `scripts/make-next-base.sh`),
-#                              engine-patches-next/ instead of engine-patches/, the host-level patches of engine-patches-next/host, shader chain 1c374d88f11f,
+#   unset / 1 / true           (default: IBUILDER_ENGINE_NEXT:-1) the next base (nxnative c0c465fa + LNPANDY/NX2Apple main 65e00769 + engine-patches-next/base, `scripts/make-next-base.sh`),
+#                              engine-patches-next/ instead of engine-patches/, the host-level patches of engine-patches-next/host, shader chain 802d58183c87,
 #                              its own work folder (target/host-work-next), its own output folder (dist/host-next: dist/host is never touched),
 #                              and the data of the IPA (game tables, host sources, chain id) from the patched tree that build left in the work folder.
-#   unset / 0 / false          the shipped engine, exactly as before (none of this file's exports is made).
+#   0 / false / no / off / ""  the shipped engine, exactly as before (none of this file's exports is made).
 #
 # Defaults only (`${X:-...}`): a variable already in the environment wins, so a single piece can still be pointed elsewhere. docs/BUILDING.md has the commands, docs/ENGINE-UPSTREAM-SYNC.md
 # the decisions behind each value.
@@ -15,7 +15,7 @@
 #   NXPOCKET_ENGINE_BASE        the next base tree (target/engine-sync/base-next)
 #   ENGINE_PATCH_DIR            engine-patches-next/ (04NN / 05NN, name order)
 #   HOST_PACHES_DIR             engine-patches-next/host (paches/0006 .. 0013 re-cut; 0014 and up: iBuilderNX, nvn_mtl.m after 0009, engine-patches-next/load/0210)
-#   EXPECT_CHAIN                1c374d88f11f, the pin's shader chain (e35f77e5041d on v1.5.4)
+#   EXPECT_CHAIN                802d58183c87, the pin's shader chain (1c374d88f11f on 3eaf86bc)
 #   HOST_WORK / HOST_OUT        target/host-work-next / dist/host-next
 #   DM_DATA_CONST_ADDR          0x7ffc0000: the host's __DATA_CONST, 0x14000 bytes, with 0x2c000 of room below __DATA (0x80000000); build-host.sh checks the layout
 #   HOST_DC_MARGIN              the room that must stay free between __DATA_CONST's end and __DATA (0x10000)
@@ -38,7 +38,7 @@ if [ "$ENGINE_NEXT" = 1 ]; then
   export NXPOCKET_ENGINE_BASE="${NXPOCKET_ENGINE_BASE:-$ROOT/target/engine-sync/base-next}"
   export ENGINE_PATCH_DIR="${ENGINE_PATCH_DIR:-$ROOT/engine-patches-next}"
   export HOST_PACHES_DIR="${HOST_PACHES_DIR:-$ROOT/engine-patches-next/host}"
-  export EXPECT_CHAIN="${EXPECT_CHAIN:-1c374d88f11f}"
+  export EXPECT_CHAIN="${EXPECT_CHAIN:-802d58183c87}"
   export HOST_WORK="${HOST_WORK:-$ROOT/target/host-work-next}"
   export HOST_OUT="${HOST_OUT:-$ROOT/dist/host-next}"
   export DM_DATA_CONST_ADDR="${DM_DATA_CONST_ADDR:-0x7ffc0000}"
@@ -51,15 +51,28 @@ if [ "$ENGINE_NEXT" = 1 ]; then
   # mtl_mem_pressure_request / _tick were engine-patches/0512's exports: the next series keeps the watermark (0549) but not the app-callable request, which nothing calls (docs/ENGINE-UPSTREAM-SYNC.md)
   # v1.5.3 (nxnative 2b67b381): _dm_fs_clone_committed, _guest_thread_set_id, _own_notes_take are internal symbols removed/renamed upstream (none consumed by app, load/ or contracts/).
   # v1.5.4 (nxnative 100a5f2f): _mtl_set_present_fill, _own_alias_takeover_gen are internal symbols removed/made static upstream (none consumed by app, load/ or contracts/).
-  export HOST_EXPORTS_ALLOW_LOST="${HOST_EXPORTS_ALLOW_LOST:-_OBJC_IVAR_\$_NvShader.fn_d _dm_guest_clock_advanced _dm_haptics_apple_controller_locality _dm_haptics_has_output _dm_vi_override_layer _mtl_mem_pressure_request _mtl_mem_pressure_tick _pg_commit_ext _pg_sub_begin_ext _mtl_drain _mtl_present_screen_wait _mtl_snap_acquire_wait _dm_fs_clone_committed _guest_thread_set_id _own_notes_take _mtl_set_present_fill _own_alias_takeover_gen}"
+  # fdbc3d0d (NX2Apple ee669d76): _mtl_pool_add (SIMULATOR host only: stand-in no longer referenced by simulator sources; real export on device host).
+  export HOST_EXPORTS_ALLOW_LOST="${HOST_EXPORTS_ALLOW_LOST:-_OBJC_IVAR_\$_NvShader.fn_d _dm_guest_clock_advanced _dm_haptics_apple_controller_locality _dm_haptics_has_output _dm_vi_override_layer _mtl_mem_pressure_request _mtl_mem_pressure_tick _pg_commit_ext _pg_sub_begin_ext _mtl_drain _mtl_present_screen_wait _mtl_snap_acquire_wait _mtl_pool_add _dm_fs_clone_committed _guest_thread_set_id _own_notes_take _mtl_set_present_fill _own_alias_takeover_gen}"
   # switches the app sets that the next host does not carry a string for, each looked at (docs/ENGINE-UPSTREAM-SYNC.md, section 4):
   # DM_NVN_MFX_DIRECT: the app sets it with HYPER_EXP_METALFX_UPSCALER (crates/hc-flags engine_env, ios-app MetalFXPlan), but it only feeds the game's-own-upscaler-through-MetalFX path
   # (up_mfx_encode), which is compiled behind DM_GAME_UPSCALER_N, and the generic host is built against a synthetic profile where that is 0 (host-gen/inc/game_profile.h, shipped host and next
   # host alike): the path is unreachable in both, the shipped host only kept the string. The live path of the flag, DM_PRESENT_UPSCALE=metalfx (the present pass), is read by the next host.
   export HOST_ENV_ALLOW_LOST="${HOST_ENV_ALLOW_LOST:-DM_NVN_MFX_DIRECT}"
-  # the shipped hosts (dist/host's, the owner's current ones), only to compare with
-  [ -f "$ROOT/dist/host/host-prebuilt-loadable-ios.dylib" ] && export HOST_OLD_IOS="${HOST_OLD_IOS:-$ROOT/dist/host/host-prebuilt-loadable-ios.dylib}"
-  [ -f "$ROOT/dist/host/host-prebuilt-loadable-sim.dylib" ] && export HOST_OLD_SIM="${HOST_OLD_SIM:-$ROOT/dist/host/host-prebuilt-loadable-sim.dylib}"
+  # the reference hosts to compare exports/switches against: prefer dist/host, else $HOST_OUT/previous (build-host.sh fails if none exists unless IBUILDER_NO_OLD_HOST_OK=1)
+  if [ -z "${HOST_OLD_IOS:-}" ]; then
+    if [ -f "$ROOT/dist/host/host-prebuilt-loadable-ios.dylib" ]; then
+      export HOST_OLD_IOS="$ROOT/dist/host/host-prebuilt-loadable-ios.dylib"
+    elif [ -f "$HOST_OUT/previous/host-prebuilt-loadable-ios.dylib" ]; then
+      export HOST_OLD_IOS="$HOST_OUT/previous/host-prebuilt-loadable-ios.dylib"
+    fi
+  fi
+  if [ -z "${HOST_OLD_SIM:-}" ]; then
+    if [ -f "$ROOT/dist/host/host-prebuilt-loadable-sim.dylib" ]; then
+      export HOST_OLD_SIM="$ROOT/dist/host/host-prebuilt-loadable-sim.dylib"
+    elif [ -f "$HOST_OUT/previous/host-prebuilt-loadable-sim.dylib" ]; then
+      export HOST_OLD_SIM="$HOST_OUT/previous/host-prebuilt-loadable-sim.dylib"
+    fi
+  fi
   if [ "${HOST_TESTS:-0}" = 1 ] && [ -z "${HOST_TESTS_SKIP:-}" ]; then
     # the shipped list's graphics tests whose source is not in the next tree: the patches that carried them are replaced by upstream's (0501 -> t_mip_skip, 0510 / 0511 -> t_bc_cpu, t_astc_hw,
     # t_bc2astc_gpu) or reduced (0512 -> 0549's t_mem_headroom)
@@ -68,7 +81,7 @@ if [ "$ENGINE_NEXT" = 1 ]; then
     export HOST_TESTS_EXTRA="${HOST_TESTS_EXTRA:-ms_fuse memless memless_ab mem_headroom chain_refuse prep_libs oom_relief pso_skip_safe present_rcas pso_warm_stall pso_seed_gz perf_tuning vk_spirv}"
   fi
   export NEXT_HOST_DIR="$HOST_OUT"
-  export NEXT_ENGINE_DESC="${NEXT_ENGINE_DESC:-nxnative 12809b7d0fa1 + NX2Apple 3eaf86bc}"
+  export NEXT_ENGINE_DESC="${NEXT_ENGINE_DESC:-nxnative c0c465fae981 + NX2Apple 65e00769}"
   # the patched tree build-host.sh leaves in its work folder: base + engine-patches-next + paches/0006. IBUILDER_ENGINE_NEXT_DM points the data of the bundle at another one (IBUILDER_ENGINE_DM, which
   # names the SHIPPED engine's tree, is not read with the switch on)
   export NEXT_ENGINE_TREE="${IBUILDER_ENGINE_NEXT_DM:-$HOST_WORK/engine}"

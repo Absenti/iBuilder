@@ -1,18 +1,11 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# RE-CUT 2026-12-06 for engine-patches-next/host/: iOSBuilder paches/0006 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
-# Re-cut note: RECUT: the else branch takes upstream's iOS entitlement message
-#
-# --- header of the shipped patch (iOSBuilder paches/0006-guest-as-at.patch), unchanged ---
-
 diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
-index f3199ca..fb6bfa9 100644
 --- a/dm/host/hle_svc.c
 +++ b/dm/host/hle_svc.c
-@@ -535,24 +535,42 @@ static void mem_init_once(void) {
- #else
-     int expand_stack = 0, expand_alias = 0;
+@@ -587,24 +587,42 @@
+         else below_39 = 1, LOG("[mem] mem_39bit: the heap, stacks and a %.2f GB alias region (of %.2f GB) stay below 2^39, which the game's pointers need", alias / 1073741824.0, base_alias / 1073741824.0);
+     }
  #endif
--    g_as = reserve_guest_as(stack_offset, base_stack, base_alias, padding, expand_stack, expand_alias, &stack, &alias);
+-    if (g_as == MAP_FAILED) g_as = reserve_guest_as(stack_offset, base_stack, base_alias, padding, expand_stack, expand_alias, &stack, &alias);
 -    size_t alias_offset = stack_offset + stack;
 -    g_reserve = alias_offset + alias;
 -    if (g_as == MAP_FAILED) {
@@ -33,7 +26,7 @@ index f3199ca..fb6bfa9 100644
 +        if (g_as == MAP_FAILED) die("reserve guest AS at %s (DM_AS_AT, %#llx bytes, errno %d)", as_at, (unsigned long long)g_reserve, errno);
 +        if (g_as != want) die("DM_AS_AT %s: mmap gave %p, not the address reserved at launch", as_at, g_as);
 +    } else {
-+        g_as = reserve_guest_as(stack_offset, base_stack, base_alias, padding, expand_stack, expand_alias, &stack, &alias);
++        if (g_as == MAP_FAILED) g_as = reserve_guest_as(stack_offset, base_stack, base_alias, padding, expand_stack, expand_alias, &stack, &alias);
 +        alias_offset = stack_offset + stack;
 +        g_reserve = alias_offset + alias;
 +        if (g_as == MAP_FAILED) {

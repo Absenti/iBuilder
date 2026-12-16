@@ -579,5 +579,14 @@ func byteText(_ n: Int64) -> String {
     let f = ByteCountFormatter()
     f.allowedUnits = [.useMB, .useGB, .useTB]
     f.countStyle = .file
+    f.allowsNonnumericFormatting = false
+    return f.string(fromByteCount: n)
+}
+
+/// File size formatter that includes bytes/KB and never spells out zero ("0 ko", not "Zéro ko").
+func fileByteText(_ n: Int64) -> String {
+    let f = ByteCountFormatter()
+    f.countStyle = .file
+    f.allowsNonnumericFormatting = false
     return f.string(fromByteCount: n)
 }

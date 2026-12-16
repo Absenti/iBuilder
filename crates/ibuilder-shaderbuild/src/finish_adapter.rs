@@ -113,8 +113,9 @@ impl Finisher for RustFinisher {
         c1: &[u8],
         mem: MemShaderInput<'_>,
         need_tables: bool,
+        partner_locs: Option<&BTreeSet<u32>>,
     ) -> Option<ibuilder_shader::finish::spv_direct::DirectAirPlan> {
-        ibuilder_shader::finish::spv_direct::try_direct_air_plan(
+        ibuilder_shader::finish::spv_direct::try_direct_air_plan_with_partners(
             &self.ctx,
             key,
             job,
@@ -123,6 +124,7 @@ impl Finisher for RustFinisher {
             mem.res_json,
             mem.code,
             need_tables,
+            partner_locs,
         )
     }
 }

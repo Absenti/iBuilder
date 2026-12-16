@@ -1,90 +1,8 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
-# Re-cut note: RECUT: mla_* hooks re-applied to sd_att with upstream's fam_san / fam_tex
-#
-# --- header of the shipped patch (engine-patches/0541-nvn-memoryless-audit.patch), unchanged ---
-# 0541 — nvn: DM_MEMORYLESS_AUDIT, the audit trap for the memoryless design (counters and [RED] lines; NO storageMode change)
-#
-# STATUS (2026-11-28): COMPILED in the real host build, its counters TESTED on this Mac; NOT run with a game, NOT run on a device.
-#   * scripts/build-host.sh device with 0541 + 0542 in the glob: patch -p1 applies with 0 fuzz / offset lines; 78/78 host sources compiled
-#     (nvn_mtl.m among them); exports 3331 -> 3361, none lost (the same 3361 as the build without 0541/0542, same 781 imports); nvn_mtl.m's
-#     compile has the same 65 warnings, text for text, as without 0541/0542 (none in this patch's lines).
-#   * scripts/build-host.sh simulator: applies and builds, 73/78 compiled as before — the same 5 failures, nvn_mtl.m among them: the
-#     simulator SDK has no MetalFX/MetalFX.h and it stops at its line 5, before any line of this patch. The device build (and the macOS build
-#     of dm/gfx/tests/t_ms_fuse, -Wall, which compiles nvn_mtl.m too) are the compile proof.
-#   * HOST_TESTS=1 scripts/build-host.sh: the engine's 68 self-tests PASS on the tree with 0541 + 0542 (switches unset); seven pass/resolve
-#     tests pass again with DM_MEMORYLESS_AUDIT=2 DM_NVN_MS_FUSE=1 and print their [mla] lines (see 0542's header).
-#   * dm/gfx/tests/t_ms_fuse (added by 0542) drives these counters through the replay (mtl_exec) on an M1 Pro under MTL_DEBUG_LAYER=1, four
-#     ways (DM_PSO_MTL4 0/1 x DM_NVN_ENC_THREAD 0/1): a Downsample in a pass of its own counts resolve +1, resolve_later +1, store_msaa +1; the
-#     same Downsample fused by 0542 counts resolve +1, resolve_same +1 (mla_pass sees the resolve target), store_msaa +1.
-#   * The engine's own manifest check (dm/tools/env_switches.py --check, run on a scratch copy with its file list from a walk instead of
-#     git ls-files) reports the same problems with this patch as without it: DM_MEMORYLESS_AUDIT's row is there, with a class and a meaning.
-#
-# BASE (what scripts/build-host.sh actually builds, measured 2026-11-28): $IOSBUILDER_WORKTREE/out-stage/out-engine/engine — the shipped
-#   patched tree, nxnative a3663659 + the NX2Apple patches (stamp 75c73361) + iOSBuilder paches/engine — whose dm/gfx/nvn/nvn_mtl.m has 20 792
-#   lines (blob 81ed2a5961a9), then engine-patches/0401..0539 in name order: nvn_mtl.m 22 946 lines, blob 35d43858ab76 (the index line below),
-#   docs/env_switches.tsv blob b9f57a0d4129. The 18 050-line nvn_mtl.m of iOSBuilder/engine -> NX2Apple/engine (e9f2af6, blob 636fe79c1aae) is a
-#   different, older tree that nothing in this repository builds from (docs/ENGINE-LOOKAHEAD.md section 5). The STALE banner this file carried
-#   was wrong and is gone: this patch was right all along; 0542 was the one cut against the wrong tree.
-#
-# WHAT IT ADDS, and nothing else:
-#   * `DM_MEMORYLESS_AUDIT` (0 = off, the default; 1 = counters; 2 = counters and one [RED] line per faulty case, 64 at most), read
-#     once through sw_mode(), so `DM_MEMORYLESS_AUDIT=ab` alternates it with the DM_AB phases like every other switch.
-#   * A counters block in dm/gfx/nvn/nvn_mtl.m, placed before mtl_set_frame, and five one-line hooks: mtl_set_frame (mla_frame),
-#     rp_begin_ex_ (mla_pass), the sd_att registration in rp_begin_ex_ (mla_own, color and depth), sd_finish (mla_att), and
-#     copy_t2t_enc's DM_COPY_RESOLVE branch (mla_resolve). Each hook is a static function that returns after one cached int test
-#     (mla_mode) when the switch is off.
-#   * One field, `samples`, added to sd_att and set at its three registration sites (it carries the Metal sample count to sd_finish). It is
-#     read only by mla_att, so it is filled only while the audit is on (`mla_mode() ? ...sampleCount : 0`): off, no message is sent.
-#   * One line in docs/env_switches.tsv, the manifest dm/tools/env_switches.py checks, where every switch the tree reads is documented.
-# WHAT IT DELIBERATELY DOES NOT DO: no MTLStorageModeMemoryless, no change to any loadAction, storeAction or allocation, no promotion
-# state in the renderer, no edit to hle_nvn.c. Every texture stays MTLStorageModePrivate, and with the switch unset every added call
-# returns after one cached int test: the rendering path is unchanged.
-#
-# WHERE THINGS ARE (line numbers in nvn_mtl.m after 0401..0539 + this patch, 23 025 lines; after 0542 too, 23 185 lines, in brackets):
-#   counters block (g_mla, mla_mode, mla_red, mla_att, mla_resolve, mla_pass, mla_own, mla_frame): 3546-3619 [3552-3625; mla_mode 3564 [3570]]
-#   mtl_set_frame -> mla_frame: 3620 [3626]      rp_begin_ex_ -> mla_pass: 7893 [7900]      sd_att typedef (samples): 7201 [7207]
-#   registration sites (samples, mla_own): 7921-7930 [7928-7937]      sd_finish -> mla_att: 15976 [15983]      copy_t2t_enc -> mla_resolve: 19469 [19629]
-#
-# WHY THESE FIVE COUNTERS (docs/ENGINE-ACCEL.md, "memoryless — conception exécutable"): a memoryless texture has no memory of its own —
-# its content exists only in the tiles of the pass that writes it, and Apple's contract says so and forbids blits on it
-# (Metal.framework/Headers/MTLResource.h, MTLStorageModeMemoryless: "contents ... undefined and does not persist ... Blit operations are
-# disallowed"). A target may be memoryless only if (a) no pass loads it — `load_undef`; (b) no pass stores it — `store_msaa`;
-# (c) the pass that writes it also resolves it — `resolve_same`; (d) no other NVNtexture starts at its (pool, offset) with another size
-# — `alias`. `resolve_later` is (c) violated: a resolve of a surface that an earlier pass wrote, i.e. a content that had to live in
-# memory between two passes. The line is printed at frame 2 and every 300 frames:
-#   [mla] frame 300: 4212 attachments, 96 multisample; 96 multisample stores, 32 resolves (32 in a pass of their own, 0 in the pass
-#         that wrote them); 7 loads of unwritten content, 0 aliases (different size), 0 aliases (same size); clean frames in a row 0
-# and with `=2` each case is named:
-#   [RED] memoryless audit: nvnCommandBufferDownsample (resolve in a pass of its own), serial 1234: the multisample source was written
-#         by an earlier pass, and the resolve loads it back (a memoryless target would read undefined content here)
-# Without 0542 (or with DM_NVN_MS_FUSE unset) `0 in the pass that wrote them` is the expected finding on every game:
-# nvnCommandBufferDownsample is recorded as a separate texture copy (hle_nvn.c rec_downsample → OP_COPY_T2T with DM_COPY_RESOLVE) and
-# replayed as a pass of its own that Loads the multisample surface and StoreAndMultisampleResolve's it (nvn_mtl.m copy_t2t_enc). With
-# DM_NVN_MS_FUSE=1 the resolves 0542 fuses move from the first count to the second (0542 adds them to `resolves` itself, since they never
-# reach mla_resolve). Still stored either way: 0542 keeps StoreAndMultisampleResolve, so `store_msaa` does not fall — making it fall
-# (MultisampleResolve, no store) is the memoryless promotion's job, not the fusion's.
-#
-# WHAT IT CANNOT SEE, and the design's OBS_* mask needs: a target read later as a sampled texture (OBS_SAMPLE), read by the CPU
-# (WriteTexels, OBS_CPU) or the source of another copy (OBS_COPY_SRC). Catching those needs the caller's context at tex_mtl_() and in
-# the bind path, which this patch does not touch. The resolve case — the one that decides the multisample question — is covered. Two
-# fixed tables bound the counters: 32 (pool, offset) entries and 32 multisample serials per frame; past them the alias and resolve-later
-# checks stop for that frame, so the counts can under-report a pathological frame but never over-report one. A pass that 0542 re-plans
-# after a split inside its opening draw is counted twice by mla_pass (resolve_same): rare, and it over-reports by that one pass.
-#
-# WHERE THIS SITS IN THE DESIGN (docs/ENGINE-ACCEL.md §3.1.4): the audit measures the inputs of the six fusion conditions without applying
-# any of them; 0542 applies the narrowest one. store_msaa is C2/C3 violated (the multisample content goes back to memory); load_undef is C2
-# failed; alias is the identity rule of C1. C4 (same width, height, level, slice, format) is not counted here: copy_t2t_enc already refuses
-# every other geometry, so a resolve that reaches mla_resolve satisfies it by construction.
-#
-# Apply with: `patch -p1` at the root of the engine tree, after 0401..0539 (scripts/build-host.sh does, in name order). Regenerate it if
-# that tree moves: the index lines below are the blobs it was cut against.
-
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index e6418f4..a35c7fa 100644
+index d76ee60..a54c087 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -4921,7 +4921,81 @@ static void gpu_capture_frame(uint64_t f) {
+@@ -5785,7 +5785,81 @@ static void gpu_capture_frame(uint64_t f) {
          else MLOG("[RED] DM_GPU_CAPTURE: the capture did not start: %s", err.localizedDescription.UTF8String);
      } else if (g_cap_on && f >= (uint64_t)g_cap_f0 + (uint64_t)g_cap_n) { [m stopCapture]; g_cap_on = 0; g_cap_f0 = -1; gpu_thr = 0; MLOG("DM_GPU_CAPTURE: capture stopped at frame %llu (the trace is written in the background)", (unsigned long long)f); }
  }
@@ -167,7 +85,7 @@ index e6418f4..a35c7fa 100644
  // GPU timing registration: gpu_tag_begin(frame) before commit, gpu_tag_done(frame, GPU start, GPU end) on completion (seconds on the CACurrentMediaTime base).
  // g_gpu[k].frame stores frame + 1 (0 = empty slot, distinct from frame 0). When a new frame claims slot k, frame is cleared to 0 while fields reset and published with pending = 1
  // last (release), so readers never observe a newly claimed slot with pending = 0.
-@@ -9998,7 +10072,7 @@ static void pass_dims(MTL4RenderPassDescriptor *pd, NSUInteger nc, NSUInteger *w
+@@ -11476,7 +11550,7 @@ static void pass_dims(MTL4RenderPassDescriptor *pd, NSUInteger nc, NSUInteger *w
  void ms_after(void);
  // ---------- Attachment stores: at pass end, an attachment this pass did not change is not written back ----------
  // On TBDR every attachment is written back to memory in full when the pass ends; Switch (Maxwell immediate-mode rendering) has no such cost.
@@ -176,7 +94,7 @@ index e6418f4..a35c7fa 100644
  // Depth and stencil have independent store decisions, even in one combined texture.
  // Eight color targets therefore need ten records (XC2 uses the full set).
  enum { SD_ATT_MAX = 8 + 2 };
-@@ -11017,6 +11091,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -12501,6 +12575,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
          }
      }
      // Bandwidth ledger: attachments with Load count as load, all attachments count as store (currently always Store)
@@ -184,7 +102,7 @@ index e6418f4..a35c7fa 100644
      int nload = 0, natt = 0;
      for (int i = 0; i < R.rt.n; i++) {
          MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i];
-@@ -11044,20 +11119,22 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -12528,20 +12603,22 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
      {
          // A standalone clear has already stored before this pass; only a clear load action here writes this pass's tiles.
          for (int i = 0; i < R.rt.n && i < 8; i++) { MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i]; if (!c.texture || bcrt_is(c.texture)) continue;
@@ -211,7 +129,7 @@ index e6418f4..a35c7fa 100644
                     if (!g_sd[g_nsd].wrote) g_sd_pend |= 1u << 9;
                     g_sd_pend |= 1u << 10;
                     g_nsd++;
-@@ -23547,6 +23624,7 @@ static void sd_finish(void) {
+@@ -25271,6 +25348,7 @@ static void sd_finish(void) {
          int img_dead = t->depth == 0 && t->load && t->img && !t->rast;
          int dead = (udc_dead || img_dead) && !(ds_store && t->depth && t->fam_tex == ds_tex);
          MTLStoreAction sa = dead ? MTLStoreActionDontCare : MTLStoreActionStore;
@@ -219,7 +137,7 @@ index e6418f4..a35c7fa 100644
          if (t->depth == 1) [g_enc setDepthStoreAction:sa]; else if (t->depth == 2) [g_enc setStencilStoreAction:sa]; else [g_enc setColorStoreAction:sa atIndex:(NSUInteger)t->idx];
          if (!dead && t->fam_tex) {
              fam_mark_valid((__bridge id<MTLTexture>)t->fam_tex);
-@@ -30202,6 +30280,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+@@ -32063,6 +32141,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
      }
      if (!fam_full_d && fam_owner(s, NULL) != fam_owner(d, NULL)) fam_prepare_write(d, 0);
      if (c->flags & DM_COPY_RESOLVE) {   // Downsample: multisample resolve into the single-sample destination (depth takes sample 0); with equal sample counts it is a plain whole copy
@@ -228,10 +146,10 @@ index e6418f4..a35c7fa 100644
          if (s.sampleCount == d.sampleCount && s.pixelFormat == d.pixelFormat && sw == dw && sh == dh) {
              enc_b_copy_texture(blit(), s, sz0, sl, MTLOriginMake(0, 0, 0), MTLSizeMake(sw, sh, 1), d, dz0, dl, MTLOriginMake(0, 0, 0));
 diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
-index f335e50..7fb58c0 100644
+index 18104fa..10543cb 100644
 --- a/docs/env_switches.tsv
 +++ b/docs/env_switches.tsv
-@@ -162,6 +162,7 @@ DM_MAC_MENU_LANG	player	`=<lang>` selects the language code (`en`, `zh`, `ja`, `
+@@ -163,6 +163,7 @@ DM_MAC_MENU_LANG	player	`=<lang>` selects the language code (`en`, `zh`, `ja`, `
  DM_MAC_MENU_TEXT	switch	JSON object of localized `macMenu.*` strings (stripped of the `macMenu.` prefix) passed by the NX2Apple Mac launcher to the game process, with missing keys falling back to `mac_menu_l10n.json` and English
  DM_LOW_MEMORY	player	`=1` keeps less GPU memory in reserve, for a game the phone stops for its footprint, at some cost in smoothness and loading time (GameApp, paches/engine/0202): upload staging blocks of 8 MiB and batches of 16 MiB (32 and 128 by default), render-target heaps not recycled (the default of `DM_NVN_RT_RECYCLE` becomes `0`; an explicit value wins), shared render targets drawn over released after 1 s unused, looked for every 100 ms (`DM_NVN_RT_DEAD`: 3 s, every `DM_NVN_RT_DEAD_EVERY`; a `DM_NVN_RT_DEAD_EVERY` set wins), at most 2 command allocators for the main submissions (8), and scratch arenas over 8 MiB released after 120 idle submissions (over 32 MiB after 600); `0` or unset: all as before
  DM_MEASURE_LOCK	path	`=<file>`: `scripts/regress.py`'s default `--lock`, the measuring lock `scripts/bench.py --lock` shares: held only while a game runs, and the harness's shader builds pause while another process holds it

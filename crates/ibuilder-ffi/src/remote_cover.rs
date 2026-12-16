@@ -177,9 +177,33 @@ pub fn is_nup(ext: &str) -> bool {
 
 /// Reads the cover of the game behind `src` (`ext`: `nup`, `nsp`, `xci`, `nsz`, `xcz`). `stats` is the one [`cached`] returned with `src`.
 pub fn read_cover(src: Box<dyn ReadAt>, stats: &Stats, ext: &str, keys: Option<&Keys>) -> Outcome {
+    read_cover_and_arch(src, stats, ext, keys).0
+}
+
+/// Reads both the cover and (when a Program NCA ExeFS `main.npdm` is readable within budget) the CPU architecture
+/// (`Some("arm32")` or `Some("arm64")`) in one pass over the container.
+pub fn read_cover_and_arch(
+    src: Box<dyn ReadAt>,
+    stats: &Stats,
+    ext: &str,
+    keys: Option<&Keys>,
+) -> (Outcome, Option<&'static str>) {
+    let (outcome, arch, _) = read_cover_arch_and_build(src, stats, ext, keys);
+    (outcome, arch)
+}
+
+/// [`read_cover_and_arch`], plus, for a 32-bit program only, the build id of its `main` NSO (32 lowercase hex digits, the form
+/// `preflight::nso_build_id` gives and a game table's `build` rows hold): the app compares it with the `arch 32` profile's builds before the
+/// download, to recommend the update of a version that profile does not list.
+pub fn read_cover_arch_and_build(
+    src: Box<dyn ReadAt>,
+    stats: &Stats,
+    ext: &str,
+    keys: Option<&Keys>,
+) -> (Outcome, Option<&'static str>, Option<String>) {
     let over = |stats: &Stats| stats.over_budget.load(Ordering::Relaxed);
     if is_nup(ext) {
-        return match ibuilder_nup::application_icon_from(src, Path::new("(remote .nup)")) {
+        let out = match ibuilder_nup::application_icon_from(src, Path::new("(remote .nup)")) {
             Ok(c) => match c.icon {
                 Some(jpeg) => Outcome::Icon {
                     jpeg,
@@ -190,14 +214,15 @@ pub fn read_cover(src: Box<dyn ReadAt>, stats: &Stats, ext: &str, keys: Option<&
             Err(_) if over(stats) => Outcome::OverBudget,
             Err(e) => Outcome::Failed(e.to_string()),
         };
+        return (out, None, None);
     }
     let Some(keys) = keys else {
-        return Outcome::NeedsKeys;
+        return (Outcome::NeedsKeys, None, None);
     };
-    match nx_cover(&*src, keys) {
-        Ok(r) => r,
-        Err(_) if over(stats) => Outcome::OverBudget,
-        Err(e) => Outcome::Failed(e),
+    match nx_cover_and_arch(&*src, keys) {
+        Ok(triple) => triple,
+        Err(_) if over(stats) => (Outcome::OverBudget, None, None),
+        Err(e) => (Outcome::Failed(e), None, None),
     }
 }
 
@@ -352,13 +377,137 @@ fn decrypt_title_key(
     Ok(hc_keys::aes_kek(&kek, &block))
 }
 
-fn nx_cover(src: &dyn ReadAt, keys: &Keys) -> Result<Outcome, String> {
+fn nx_cover_and_arch(
+    src: &dyn ReadAt,
+    keys: &Keys,
+) -> Result<(Outcome, Option<&'static str>, Option<String>), String> {
     let header_key = keys
         .get(nca::HEADER_KEY)
         .and_then(|k| k.as32())
         .ok_or("prod.keys sans header_key")?;
     let xts = Xts::new(header_key);
     let all = parts(src)?;
+    let outcome = nx_cover_parts(src, &all, &xts, keys)?;
+    let (arch, main_build) = probe_program_arch_parts(src, &all, &xts, keys).unzip();
+    Ok((outcome, arch, main_build.flatten()))
+}
+
+/// Inspects the Program NCA's ExeFS `main.npdm` (16 bytes) to tell `"arm32"` from `"arm64"` before downloading the full file, and for a
+/// 32-bit program the build id of `main` (its NSO header's 16 first module id bytes, one more small read).
+/// Best-effort: returns `None` on any error or budget limit without affecting the cover result.
+fn probe_program_arch_parts(
+    src: &dyn ReadAt,
+    all: &[Part],
+    xts: &Xts,
+    keys: &Keys,
+) -> Option<(&'static str, Option<String>)> {
+    type Best<'p> = ((bool, u8, u8, u64, u64), &'p Part, Header, nca::Section);
+    let mut best: Option<Best> = None;
+    for p in all
+        .iter()
+        .filter(|p| p.name.to_ascii_lowercase().ends_with(".nca"))
+    {
+        if let Ok(Some(h)) = nca_header(src, p.offset, xts)
+            && h.content == Content::Program
+        {
+            let Some(exefs) = h
+                .sections()
+                .into_iter()
+                .find(|s| s.start_block != 0 && s.is_partition_fs() && s.size() > 0)
+            else {
+                continue;
+            };
+            let key_ok = exefs.encryption == 1
+                || !h.has_rights_id()
+                || find_ticket(all, &h.rights_id()).is_some();
+            let is_patch = u8::from(
+                h.romfs_section().is_some_and(|s| s.encryption == 4)
+                    || (h.title_id & 0xFFF) == 0x800,
+            );
+            let rank = (
+                key_ok,
+                is_patch,
+                h.proper_generation(),
+                exefs.size(),
+                p.size,
+            );
+            if best.as_ref().is_none_or(|(r, _, _, _)| rank > *r) {
+                best = Some((rank, p, h, exefs));
+            }
+        }
+    }
+    let (_, part, h, exefs) = best?;
+    let upper = exefs.upper_counter(&h);
+    let sec_key = match exefs.encryption {
+        1 => None,
+        3 => if h.has_rights_id() {
+            let tik = find_ticket(all, &h.rights_id())?;
+            decrypt_title_key(src, tik, keys, h.master_revision()).ok()?
+        } else {
+            h.content_key(keys, 2)?
+        }
+        .into(),
+        _ => return None,
+    };
+    let read_sec = |rel: u64, len: usize| -> Option<Vec<u8>> {
+        let base = rel - (rel % 0x10);
+        let skip = (rel - base) as usize;
+        let span = skip.checked_add(len)?.div_ceil(16) * 16;
+        let off = part.offset.checked_add(exefs.offset())?.checked_add(base)?;
+        let mut raw = read_exact(src, off, span).ok()?;
+        if let Some(k) = &sec_key {
+            Ctr::decrypt(k, upper, exefs.offset() + base, &mut raw);
+        }
+        Some(raw[skip..skip + len].to_vec())
+    };
+    let sniff_len = exefs.size().min(64 * 1024) as usize;
+    let window = read_sec(0, sniff_len)?;
+    let at = window.windows(4).position(|w| w == b"PFS0")?;
+    let pfs = Pfs0::parse(&window[at..], exefs.size() - at as u64).ok()?;
+    let entry = pfs
+        .entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case("main.npdm"))?;
+    if entry.size < 0x10 {
+        return None;
+    }
+    let rel_npdm = (at as u64).checked_add(entry.offset)?;
+    let npdm = if rel_npdm + 0x10 <= window.len() as u64 {
+        window[rel_npdm as usize..rel_npdm as usize + 0x10].to_vec()
+    } else {
+        read_sec(rel_npdm, 0x10)?
+    };
+    if &npdm[0..4] != b"META" {
+        return None;
+    }
+    let is_64 = (npdm[0x0C] & 1) != 0;
+    if !is_64
+        && all
+            .iter()
+            .any(|p| p.name.to_ascii_lowercase().ends_with(".ncz"))
+    {
+        // A combined container with a compressed `.ncz` entry may carry a 64-bit update patch we did not inspect here.
+        return None;
+    }
+    if is_64 {
+        return Some(("arm64", None));
+    }
+    let main_build = pfs
+        .entries
+        .iter()
+        .find(|e| e.name == "main" && e.size >= 0x50)
+        .and_then(|e| read_sec((at as u64).checked_add(e.offset)?, 0x50))
+        .filter(|nso| &nso[..4] == b"NSO0")
+        .map(|nso| nso[0x40..0x50].iter().map(|b| format!("{b:02x}")).collect());
+    Some(("arm32", main_build))
+}
+
+fn nx_cover_parts(
+    src: &dyn ReadAt,
+    all: &[Part],
+    xts: &Xts,
+    keys: &Keys,
+) -> Result<Outcome, String> {
     // the small NCAs, smallest first: the control one is among them, and the program one (gigabytes) is never touched
     let mut cands: Vec<&Part> = all
         .iter()
@@ -370,7 +519,7 @@ fn nx_cover(src: &dyn ReadAt, keys: &Keys) -> Result<Outcome, String> {
     let mut readable = 0;
     let mut found: Option<(&Part, Header)> = None;
     for p in cands {
-        match nca_header(src, p.offset, &xts) {
+        match nca_header(src, p.offset, xts) {
             Ok(Some(h)) => {
                 readable += 1;
                 if h.content == Content::Control {
@@ -426,7 +575,7 @@ fn nx_cover(src: &dyn ReadAt, keys: &Keys) -> Result<Outcome, String> {
     } else if let Some(k) = h.content_key(keys, 2) {
         Some(k)
     } else {
-        let Some(tik) = find_ticket(&all, &h.rights_id()) else {
+        let Some(tik) = find_ticket(all, &h.rights_id()) else {
             return Ok(Outcome::NoIcon(
                 "NCA du control à rights id, sans ticket correspondant dans le fichier".into(),
             ));
@@ -691,7 +840,12 @@ pub fn run_batch(
         if cancelled() {
             break;
         }
-        let line = |status: &str, stats: Option<&Stats>, title: u64, msg: &str| {
+        let line = |status: &str,
+                    stats: Option<&Stats>,
+                    title: u64,
+                    msg: &str,
+                    arch: Option<&str>,
+                    build: Option<&str>| {
             let (b, r) = stats
                 .map(|s| {
                     (
@@ -701,9 +855,11 @@ pub fn run_batch(
                 })
                 .unwrap_or((0, 0));
             format!(
-                "{}\t{status}\t{b}\t{r}\t{title:016X}\t{}\n",
+                "{}\t{status}\t{b}\t{r}\t{title:016X}\t{}\t{}\t{}\n",
                 clean(&it.key),
-                clean(msg)
+                clean(msg),
+                arch.unwrap_or(""),
+                build.unwrap_or("")
             )
         };
         if !is_nup(&it.ext) && keys.is_none() {
@@ -712,18 +868,22 @@ pub fn run_batch(
                 None,
                 0,
                 "prod.keys absent : la couverture d'un .nsp, .xci ou .nsz se lit avec",
+                None,
+                None,
             ));
             continue;
         }
         let (fetch, size) = match open(it) {
             Ok(f) => f,
             Err(e) => {
-                text.push_str(&line("failed", None, 0, &e));
+                text.push_str(&line("failed", None, 0, &e, None, None));
                 continue;
             }
         };
         let (reader, stats) = cached(size, budget, fetch);
-        let outcome = read_cover(Box::new(reader), &stats, &it.ext, keys);
+        let (outcome, arch, build) =
+            read_cover_arch_and_build(Box::new(reader), &stats, &it.ext, keys);
+        let build = build.as_deref();
         if matches!(outcome, Outcome::Failed(_)) && cancelled() {
             break;
         }
@@ -732,7 +892,7 @@ pub fn run_batch(
                 let tmp = out.join(format!("{}.jpg.tmp", it.key));
                 let dest = out.join(format!("{}.jpg", it.key));
                 match std::fs::write(&tmp, &jpeg).and_then(|_| std::fs::rename(&tmp, &dest)) {
-                    Ok(()) => line("icon", Some(&stats), title_id, ""),
+                    Ok(()) => line("icon", Some(&stats), title_id, "", arch, build),
                     Err(e) => {
                         let _ = std::fs::remove_file(&tmp);
                         line(
@@ -740,19 +900,23 @@ pub fn run_batch(
                             Some(&stats),
                             title_id,
                             &format!("couverture non écrite : {e}"),
+                            arch,
+                            build,
                         )
                     }
                 }
             }
-            Outcome::NoIcon(why) => line("none", Some(&stats), 0, &why),
-            Outcome::NeedsKeys => line("keys", Some(&stats), 0, "prod.keys requis"),
+            Outcome::NoIcon(why) => line("none", Some(&stats), 0, &why, arch, build),
+            Outcome::NeedsKeys => line("keys", Some(&stats), 0, "prod.keys requis", None, None),
             Outcome::OverBudget => line(
                 "budget",
                 Some(&stats),
                 0,
                 &format!("plus de {budget} octets à lire : couverture générée à la place"),
+                None,
+                None,
             ),
-            Outcome::Failed(why) => line("failed", Some(&stats), 0, &why),
+            Outcome::Failed(why) => line("failed", Some(&stats), 0, &why, None, None),
         };
         text.push_str(&l);
     }

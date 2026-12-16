@@ -28,7 +28,7 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$ROOT/scripts/local.env" ] && . "$ROOT/scripts/local.env"
-. "$ROOT/scripts/lib-engine-next.sh"   # IBUILDER_ENGINE_NEXT=1: the next engine base and every variable that goes with it (unset: nothing is exported, this script is what it was)
+. "$ROOT/scripts/lib-engine-next.sh"   # IBUILDER_ENGINE_NEXT=1 (default): the next engine base and every variable that goes with it (0: shipped engine, nothing is exported)
 W="${IBUILDER_HOST_WORKTREE:-${IOSBUILDER_WORKTREE:-${IOSBUILDER:-}}}"
 [ -n "$W" ] || { echo "FAIL: IBUILDER_HOST_WORKTREE is not set: point it at the host build tree that holds out-stage/, tools/, load/ and paches/ (environment or scripts/local.env; see scripts/local.env.example)" >&2; exit 2; }
 BASE_ENGINE="${NXPOCKET_ENGINE_BASE:-$W/out-stage/out-engine/engine}"
@@ -117,6 +117,7 @@ T0=$SECONDS
 # ---------------------------------------------------------------- 1. the engine tree: a clone of the shipped patched tree + engine-patches
 say "1. the engine tree: clone of $BASE_ENGINE, engine-patches/04*, paches/0006"
 BASE_BEFORE="$(tree_fingerprint "$BASE_ENGINE")"
+rm -f "${HOST_WORK:?}/.complete"   # written last: package-ipa.sh packages the tree and the host only from a finished run
 rm -rf "${HOST_WORK:?}/engine" "${HOST_WORK:?}/repo" "${HOST_WORK:?}/logs"
 rm -f "$HOST_WORK"/exports-*.txt "$HOST_WORK"/imports-*.txt "$HOST_WORK"/strings-*.txt "$HOST_WORK"/build-summary.tsv "$HOST_WORK"/applied-patches.tsv
 mkdir -p "$HOST_WORK/logs"
@@ -185,7 +186,6 @@ REQ_COMMON="dm_host_probe_boot dm_front_set_layer dm_front_pad_create dm_front_p
 [ "$ENGINE_NEXT" = 1 ] && REQ_COMMON="$REQ_COMMON dm_oodle_open dm_oodle_decode dm_oodle_close"
 REQ_ios="$REQ_COMMON nvn_live_set nvn_live_ready"
 REQ_sim="$REQ_COMMON"
-mkdir -p "$HOST_OUT"
 SUMMARY="$HOST_WORK/build-summary.tsv"; : > "$SUMMARY"
 for KIND in "${KINDS[@]}"; do
   case "$KIND" in device) PLAT=ios; WANT_PLATFORM=2; WANT_MINOS=26.0 ;; simulator) PLAT=sim; WANT_PLATFORM=7; WANT_MINOS=27.2 ;; *) die "usage: $0 [device] [simulator]" ;; esac
@@ -225,6 +225,10 @@ for KIND in "${KINDS[@]}"; do
     fi
     [ ! -s "$HOST_WORK/exports-$PLAT.missing.txt" ] || { head -20 "$HOST_WORK/exports-$PLAT.missing.txt" >&2; die "$KIND: exports the old prebuilt had and this one lacks (above)"; }
     say "   exports: old $(wc -l < "$HOST_WORK/exports-$PLAT.old.txt" | tr -d ' ') -> new $(wc -l < "$HOST_WORK/exports-$PLAT.new.txt" | tr -d ' ') (none lost, $(wc -l < "$HOST_WORK/exports-$PLAT.added.txt" | tr -d ' ') added)"
+  elif [ "${IBUILDER_NO_OLD_HOST_OK:-0}" = 1 ]; then
+    say "   WARNING (IBUILDER_NO_OLD_HOST_OK=1): no old host at $OLD -- export and import comparison skipped"
+  else
+    die "$KIND: no old host at $OLD to check exports against (set HOST_OLD_IOS/HOST_OLD_SIM, or IBUILDER_NO_OLD_HOST_OK=1 to skip)"
   fi
   if [ -f "$OLD" ]; then   # what the dylib asks of the system: a new import that is not in the system's libraries would stop the dlopen
     nm -u "$OLD" | sort -u > "$HOST_WORK/imports-$PLAT.old.txt"; nm -u "$DYL" | sort -u > "$HOST_WORK/imports-$PLAT.new.txt"
@@ -247,19 +251,25 @@ for KIND in "${KINDS[@]}"; do
   fi
   # HOST_ENV_CHECK=1 (the switch sets it): every DM_* switch the app sets (a quoted "DM_..." in crates/, ios-app/, app/) that the old host reads must still be read by this one: a switch the app sets
   # and a new engine dropped would be a silent loss. DM_PROF_<KEY> is the profile key <KEY> (hle_profile.c read_env). HOST_ENV_ALLOW_LOST names switches given up on purpose.
-  if [ "$PLAT" = ios ] && [ "${HOST_ENV_CHECK:-0}" = 1 ] && [ -f "$OLD" ]; then
-    OSTR="$HOST_WORK/strings-$PLAT.old.txt"; strings -a "$OLD" > "$OSTR"
-    ( cd "$ROOT" && grep -rhoE --exclude-dir=tests --exclude-dir=target --exclude-dir=.build --exclude-dir=node_modules --include='*.rs' --include='*.swift' --include='*.c' --include='*.h' --include='*.m' '"DM_[A-Z0-9_]{3,}"' crates ios-app app contracts 2>/dev/null | tr -d '"' | sort -u ) > "$HOST_WORK/env-keys-app.txt"
-    : > "$HOST_WORK/env-keys-lost.txt"; nk=0; nboth=0
-    while read -r k; do
-      nk=$((nk + 1))
-      case "$k" in DM_PROF_*) pat="${k#DM_PROF_}"; mode=-qx ;; *) pat="$k"; mode=-qF ;; esac
-      if grep $mode -e "$pat" "$OSTR"; then
-        if grep $mode -e "$pat" "$STR"; then nboth=$((nboth + 1)); else case " ${HOST_ENV_ALLOW_LOST:-} " in *" $k "*) say "   switch no longer read (allowed by HOST_ENV_ALLOW_LOST): $k" ;; *) echo "$k" >> "$HOST_WORK/env-keys-lost.txt" ;; esac; fi
-      fi
-    done < "$HOST_WORK/env-keys-app.txt"
-    [ ! -s "$HOST_WORK/env-keys-lost.txt" ] || { cat "$HOST_WORK/env-keys-lost.txt" >&2; die "$KIND: the app sets these switches, the old host read them and this one does not (above): re-add the code in engine-patches-next/ or map the app's setting (docs/ENGINE-UPSTREAM-SYNC.md, section 4)"; }
-    say "   app switches: $nk DM_* names set by the app, $nboth read by both hosts, none lost"
+  if [ "$PLAT" = ios ] && [ "${HOST_ENV_CHECK:-0}" = 1 ]; then
+    if [ -f "$OLD" ]; then
+      OSTR="$HOST_WORK/strings-$PLAT.old.txt"; strings -a "$OLD" > "$OSTR"
+      ( cd "$ROOT" && grep -rhoE --exclude-dir=tests --exclude-dir=target --exclude-dir=.build --exclude-dir=node_modules --include='*.rs' --include='*.swift' --include='*.c' --include='*.h' --include='*.m' '"DM_[A-Z0-9_]{3,}"' crates ios-app app contracts 2>/dev/null | tr -d '"' | sort -u ) > "$HOST_WORK/env-keys-app.txt"
+      : > "$HOST_WORK/env-keys-lost.txt"; nk=0; nboth=0
+      while read -r k; do
+        nk=$((nk + 1))
+        case "$k" in DM_PROF_*) pat="${k#DM_PROF_}"; mode=-qx ;; *) pat="$k"; mode=-qF ;; esac
+        if grep $mode -e "$pat" "$OSTR"; then
+          if grep $mode -e "$pat" "$STR"; then nboth=$((nboth + 1)); else case " ${HOST_ENV_ALLOW_LOST:-} " in *" $k "*) say "   switch no longer read (allowed by HOST_ENV_ALLOW_LOST): $k" ;; *) echo "$k" >> "$HOST_WORK/env-keys-lost.txt" ;; esac; fi
+        fi
+      done < "$HOST_WORK/env-keys-app.txt"
+      [ ! -s "$HOST_WORK/env-keys-lost.txt" ] || { cat "$HOST_WORK/env-keys-lost.txt" >&2; die "$KIND: the app sets these switches, the old host read them and this one does not (above): re-add the code in engine-patches-next/ or map the app's setting (docs/ENGINE-UPSTREAM-SYNC.md, section 4)"; }
+      say "   app switches: $nk DM_* names set by the app, $nboth read by both hosts, none lost"
+    elif [ "${IBUILDER_NO_OLD_HOST_OK:-0}" = 1 ]; then
+      say "   WARNING (IBUILDER_NO_OLD_HOST_OK=1): no old host at $OLD -- app DM_* switch check skipped"
+    else
+      die "$KIND: HOST_ENV_CHECK=1 but no old host at $OLD (set HOST_OLD_IOS, or IBUILDER_NO_OLD_HOST_OK=1 to skip)"
+    fi
   fi
   # engine-patches/0538: the GL and Vulkan layers' source mode (dm/gfx/layer_msl.h), on the device host (the simulator host has no GL or Vulkan layer): sh_load's log line of each layer
   if [ "$PLAT" = ios ]; then
@@ -295,10 +305,9 @@ for KIND in "${KINDS[@]}"; do
     fi
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%ss\n' "$KIND" "$(basename "$DYL")" "$(stat -f %z "$DYL")" "$(sha "$DYL")" "platform $GOT_PLATFORM minos $GOT_MINOS" "chain id $CHAIN x$CHAIN_HITS in strings" "$ELAPSED" >> "$SUMMARY"
-  cp "$DYL" "$HOST_OUT/host-prebuilt-loadable-$PLAT.dylib.new" && mv "$HOST_OUT/host-prebuilt-loadable-$PLAT.dylib.new" "$HOST_OUT/host-prebuilt-loadable-$PLAT.dylib"
 done
 # ---------------------------------------------------------------- 5b. optional: the engine's own self-tests that need no game, on this Mac (HOST_TESTS=1; a few minutes)
-TESTS_TXT="$HOST_OUT/HOST-TESTS.txt"; rm -f "$TESTS_TXT"
+TESTS_TXT="$HOST_WORK/HOST-TESTS.txt"; rm -f "$TESTS_TXT"
 if [ "${HOST_TESTS:-0}" = 1 ]; then
   say "5b. engine self-tests on this Mac (no game files), logs in $HOST_WORK/logs/test-*.log"
   TG=010015100B514000   # the self-tests' game profile: 010015100B514000 = Super Mario Bros. Wonder (no game file is read)
@@ -319,14 +328,15 @@ fi
 BASE_AFTER="$(tree_fingerprint "$BASE_ENGINE")"
 [ "$BASE_BEFORE" = "$BASE_AFTER" ] || die "the read-only base engine tree changed during the build"
 
-# ---------------------------------------------------------------- 6. the old hosts are kept beside the new ones (copied once, never overwritten), then the manifest
+# ---------------------------------------------------------------- 6. stage manifest, then publish dylibs + manifest to $HOST_OUT only after every kind and check passed (C-8.2.13)
 mkdir -p "$HOST_OUT/previous"
 for k in ios sim; do o="$(eval echo "\$OLDHOST_$k")"
   [ -f "$o" ] && [ ! -f "$HOST_OUT/previous/host-prebuilt-loadable-$k.dylib" ] && cp -p "$o" "$HOST_OUT/previous/host-prebuilt-loadable-$k.dylib"
 done
-# ---------------------------------------------------------------- 6b. the manifest
+# ---------------------------------------------------------------- 6b. the manifest (built in $HOST_WORK first)
 say "6. $HOST_OUT/HOST-MANIFEST.txt"
 M="$HOST_OUT/HOST-MANIFEST.txt"
+M_TMP="$HOST_WORK/HOST-MANIFEST.txt.new"
 STAMP="$(dirname "$BASE_ENGINE")/stamp.txt"
 {
   echo "HOST-MANIFEST: the engine host dylibs, built $(date '+%Y-%m-%d %H:%M:%S %z') by scripts/build-host.sh"
@@ -382,8 +392,12 @@ STAMP="$(dirname "$BASE_ENGINE")/stamp.txt"
   echo "== exports and imports against the old prebuilt (nm -gU / nm -u)"
   for k in ios sim; do
     [ -f "$HOST_WORK/exports-$k.new.txt" ] || continue
-    echo "  $k: exports $(wc -l < "$HOST_WORK/exports-$k.old.txt" | tr -d ' ') -> $(wc -l < "$HOST_WORK/exports-$k.new.txt" | tr -d ' '); lost: $(wc -l < "$HOST_WORK/exports-$k.missing.txt" | tr -d ' '); added: $(awk '{printf "%s ", $2}' "$HOST_WORK/exports-$k.added.txt")"
-    echo "  $k: imports $(wc -l < "$HOST_WORK/imports-$k.old.txt" | tr -d ' ') -> $(wc -l < "$HOST_WORK/imports-$k.new.txt" | tr -d ' '); new: $(awk '{printf "%s ", $NF}' "$HOST_WORK/imports-$k.added.txt")| gone: $(awk '{printf "%s ", $NF}' "$HOST_WORK/imports-$k.removed.txt")"
+    if [ -f "$HOST_WORK/exports-$k.old.txt" ]; then
+      echo "  $k: exports $(wc -l < "$HOST_WORK/exports-$k.old.txt" | tr -d ' ') -> $(wc -l < "$HOST_WORK/exports-$k.new.txt" | tr -d ' '); lost: $(wc -l < "$HOST_WORK/exports-$k.missing.txt" | tr -d ' '); added: $(awk '{printf "%s ", $2}' "$HOST_WORK/exports-$k.added.txt")"
+      echo "  $k: imports $(wc -l < "$HOST_WORK/imports-$k.old.txt" | tr -d ' ') -> $(wc -l < "$HOST_WORK/imports-$k.new.txt" | tr -d ' '); new: $(awk '{printf "%s ", $NF}' "$HOST_WORK/imports-$k.added.txt")| gone: $(awk '{printf "%s ", $NF}' "$HOST_WORK/imports-$k.removed.txt")"
+    else
+      echo "  $k: exports $(wc -l < "$HOST_WORK/exports-$k.new.txt" | tr -d ' ') (no old host comparison: IBUILDER_NO_OLD_HOST_OK=1)"
+    fi
   done
   echo "  every symbol the app resolves from the loaded host is exported: device: $REQ_ios"
   echo "                                                                   simulator: $REQ_sim (the simulator host has no nvn_live_set / nvn_live_ready, as before: no nvn_mtl.m there)"
@@ -394,5 +408,21 @@ STAMP="$(dirname "$BASE_ENGINE")/stamp.txt"
     [ -f "$HOST_OUT/previous/host-prebuilt-loadable-$k.dylib" ] && echo "  previous/host-prebuilt-loadable-$k.dylib  $(stat -f %z "$HOST_OUT/previous/host-prebuilt-loadable-$k.dylib") bytes  $(sha "$HOST_OUT/previous/host-prebuilt-loadable-$k.dylib")"; done
   echo
   echo "Use:  scripts/package-ipa.sh device   (simulator: scripts/package-ipa.sh simulator) takes the host from $HOST_OUT.  Roll back: copy $HOST_OUT/previous/host-prebuilt-loadable-{ios,sim}.dylib back over it."
-} > "$M"
+} > "$M_TMP" || die "failed to write $M_TMP"
+for KIND in "${KINDS[@]}"; do
+  case "$KIND" in device) PLAT=ios ;; simulator) PLAT=sim ;; esac
+  DYL="$HOST_WORK/out-$PLAT/host-prebuilt-loadable-$PLAT.dylib"
+  cp "$DYL" "$HOST_OUT/host-prebuilt-loadable-$PLAT.dylib.new" \
+    && mv "$HOST_OUT/host-prebuilt-loadable-$PLAT.dylib.new" "$HOST_OUT/host-prebuilt-loadable-$PLAT.dylib" \
+    || die "failed to publish $HOST_OUT/host-prebuilt-loadable-$PLAT.dylib"
+done
+if [ -f "$TESTS_TXT" ]; then
+  cp "$TESTS_TXT" "$HOST_OUT/HOST-TESTS.txt.new" \
+    && mv "$HOST_OUT/HOST-TESTS.txt.new" "$HOST_OUT/HOST-TESTS.txt" \
+    || die "failed to publish $HOST_OUT/HOST-TESTS.txt"
+else
+  rm -f "$HOST_OUT/HOST-TESTS.txt"
+fi
+cp "$M_TMP" "$M.new" && mv "$M.new" "$M" || die "failed to publish $M"
+date '+%Y-%m-%d %H:%M:%S %z' > "$HOST_WORK/.complete" || die "failed to write $HOST_WORK/.complete"
 say "done in $((SECONDS - T0))s: $(ls "$HOST_OUT" | tr '\n' ' ')"

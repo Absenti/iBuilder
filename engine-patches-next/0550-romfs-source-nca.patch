@@ -1,34 +1,5 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
-# Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
-#
-# --- header of the shipped patch (engine-patches/0550-romfs-source-nca.patch), unchanged ---
-engine-patches/0550-romfs-source-nca.patch -- DirectArchive for .nsp / .xci: a DMROMFS2 image whose
-sidecar is DMSRC002 is read through the app's file-system seam (iBuilderNX contracts/hyper_abi.h,
-seam 1, hyper_fs_ops_t), on top of 0539 (DMSRC001: raw extents of a .nup, read with pread).
-
-An NCA's RomFS is AES-CTR, often LZ4-stored, may be sparse or superposed on its base by an update:
-only the app can decode it (it holds the keys; the host never sees one).  So for DMSRC002 the host
-reads nothing of the sidecar but its magic: it asks the registered seam to open it
-(romfs_open(NULL, "<image>.src", &mapped_end)), checks every file of the index lies inside the
-mapped range, and serves each guest read of the image with romfs_read_safe_bounce(handle, image
-offset, guest buffer, len) -- the app fills the guest buffer by memcpy from its own bounce buffer,
-never by a system call.  hle_fs.c exports int dm_romfs_set_fs_ops(const hyper_fs_ops_t *), which the
-app calls on the loaded framework before the boot.
-
-Refusals, each named in the log: no seam registered (ENOSYS), the sidecar missing (ENOENT), the
-seam refused it (EIO: the app logs why -- no keys, another container than the one described,
-tables that changed...), a file past the mapped range (EINVAL).  A DMSRC001 image reads as before.
-
-  dm/host/hyper_fs_seam.h  new: a verbatim copy of the contract's hyper_fs_ops_t and HYPER_* codes
-  dm/host/romfs_image.h    the process-wide seam slot (weak, so stand-alone validators link alone),
-                           romfs_image_src_load_ops, the seam branch of romfs_image_src_pread,
-                           romfs_image_has_src, the seam's close in romfs_image_close
-  dm/host/hle_fs.c         dm_romfs_set_fs_ops, ReadFile through romfs_image_has_src, img_open's log lines
-
-# FIX 2026-12-11 (C-2.10): vf_build_pair and the AR base segment read through the source seam (romfs_image_src_pread) when the image has one, not the fd.
 diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
-index c9a0bbf..0e5f266 100644
+index 3f0062c..8f2a406 100644
 --- a/dm/host/hle_fs.c
 +++ b/dm/host/hle_fs.c
 @@ -170,11 +170,23 @@ static int rm_tree(const char *p);
@@ -57,7 +28,7 @@ index c9a0bbf..0e5f266 100644
  // The entry a path names in an image: each component is a binary search of its directory's children, which the packer sorted by name (bytes, a shorter prefix first)
  static int64_t img_find(const romfs_img *m, const char *rest) {
      uint64_t k = 0;
-@@ -1413,6 +1425,7 @@ HLE_FORCE("_ZN2nn2fs7UnmountEPKc", "fsp-srv; releases save, add-on content and c
+@@ -1416,6 +1428,7 @@ HLE_FORCE("_ZN2nn2fs7UnmountEPKc", "fsp-srv; releases save, add-on content and c
  typedef struct {
      uint64_t at, n, src;
      int fd;               // base ARD fd (borrowed if base_is_img, owned by pair->base_fd if !base_is_img), or -1 for mod segments
@@ -65,7 +36,7 @@ index c9a0bbf..0e5f266 100644
      char *path;           // mod file host path (owned; NULL for base segment)
  } vf_seg;
  
-@@ -1750,6 +1763,11 @@ static void vf_members_free(vf_member *mem, int nmem) {
+@@ -1753,6 +1766,11 @@ static void vf_members_free(vf_member *mem, int nmem) {
      for (int i = 0; i < nmem; i++) free(mem[i].path);
      free(mem);
  }
@@ -77,7 +48,7 @@ index c9a0bbf..0e5f266 100644
  // Build a refcounted virtual archive pair off g_path_lock and g_vf_lock. Returns NULL when the archive is not ARH1, has no matching mod files, or fails validation.
  static vf_pair_t *vf_build_pair(int mi, uint64_t mount_gen, const char *mnt_name, const char *mnt_dir, const romfs_img *img,
                                  const char *stem, const char *arh_rest, const char *ard_rest,
-@@ -1766,7 +1784,7 @@ static vf_pair_t *vf_build_pair(int mi, uint64_t mount_gen, const char *mnt_name
+@@ -1769,7 +1787,7 @@ static vf_pair_t *vf_build_pair(int mi, uint64_t mount_gen, const char *mnt_name
      }
      // Check magic before allocating the full index buffer: non-ARH1 .arh files exit quietly without a large read
      uint8_t hdr[4];
@@ -86,7 +57,7 @@ index c9a0bbf..0e5f266 100644
          if (!img) close(afd);
          return NULL;
      }
-@@ -1776,7 +1794,7 @@ static vf_pair_t *vf_build_pair(int mi, uint64_t mount_gen, const char *mnt_name
+@@ -1779,7 +1797,7 @@ static vf_pair_t *vf_build_pair(int mi, uint64_t mount_gen, const char *mnt_name
          if (!img) close(afd);
          return NULL;
      }
@@ -95,7 +66,7 @@ index c9a0bbf..0e5f266 100644
          LOG("[RED] fs archive %s:%s: not an ARH1 index the host can read; its mod folders' files are not packed in", mnt_name, arh_rest);
          free(idx); if (!img) close(afd);
          return NULL;
-@@ -1872,7 +1890,7 @@ static vf_pair_t *vf_build_pair(int mi, uint64_t mount_gen, const char *mnt_name
+@@ -1875,7 +1893,7 @@ static vf_pair_t *vf_build_pair(int mi, uint64_t mount_gen, const char *mnt_name
      p->idx = idx; p->idx_size = an;
      p->ard_seg = segs; p->nard_seg = nmem + 1;
      p->base_fd = base_fd; p->base_is_img = img != NULL;
@@ -104,7 +75,7 @@ index c9a0bbf..0e5f266 100644
      uint64_t at = (dn + 15) & ~15ull, added = 0;
      p->ard_size = dn;
      for (int i = 0; i < nmem; i++) {
-@@ -2077,7 +2095,7 @@ static Result vf_read_ard(const vf_pair_t *p, int64_t off, void *buf, size_t sz,
+@@ -2080,7 +2098,7 @@ static Result vf_read_ard(const vf_pair_t *p, int64_t off, void *buf, size_t sz,
              vf_mod_fd_put(mfd, fd_slot);
              if (e != RES_OK) return e;
          } else {
@@ -113,7 +84,7 @@ index c9a0bbf..0e5f266 100644
              if (e != RES_OK) return e;
          }
          got += r;
-@@ -2096,7 +2114,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
+@@ -2099,7 +2117,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)",
          const img_ent *x = &g_mnt[IMG_M(h)].img->e[IMG_K(h)];
          fd = g_mnt[IMG_M(h)].img->fd; base = (int64_t)x->a;
          // DirectArchive: the data region is a hole, the bytes are in the container.

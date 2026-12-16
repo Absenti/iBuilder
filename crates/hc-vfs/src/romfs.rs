@@ -213,38 +213,76 @@ pub fn verify_ivfc(ivfc: &Ivfc, read: IvfcRead<'_>) -> Result<IvfcReport, String
             ivfc.master_hash.len()
         ));
     }
+    const MAX_IVFC_BLOCK: u64 = 64 << 20;
+    const TABLE_CHUNK_HASHES: usize = 2048; // 64 KiB of 32-byte SHA-256 digests
     let mut used = vec![0u64; n];
     used[n - 1] = levels[n - 1].hash_data_size;
+    if levels[0].block_size() == 0 || levels[0].block_size() > MAX_IVFC_BLOCK {
+        return Err(format!(
+            "IVFC: niveau 0 de taille de bloc invalide (0x{:x})",
+            levels[0].block_size()
+        ));
+    }
     for i in (0..n - 1).rev() {
         let block = levels[i + 1].block_size();
-        if block == 0 {
-            return Err(format!("IVFC: niveau {} de taille de bloc nulle", i + 1));
+        if block == 0 || block > MAX_IVFC_BLOCK {
+            return Err(format!(
+                "IVFC: niveau {} de taille de bloc invalide (0x{:x})",
+                i + 1,
+                block
+            ));
         }
-        used[i] = used[i + 1].div_ceil(block) * 32;
+        used[i] = used[i + 1]
+            .div_ceil(block)
+            .checked_mul(32)
+            .ok_or_else(|| format!("IVFC: débordement de taille sur la table du niveau {i}"))?;
         if used[i] > levels[i].hash_data_size {
             return Err(format!(
                 "IVFC: table du niveau {i} de 0x{:x} octets, région de 0x{:x}",
                 used[i], levels[i].hash_data_size
             ));
         }
+        if levels[i].logical_offset.checked_add(used[i]).is_none()
+            || levels[i + 1]
+                .logical_offset
+                .checked_add(used[i + 1])
+                .is_none()
+        {
+            return Err(format!("IVFC: débordement d'offset au niveau {i}"));
+        }
     }
 
     let mut blocks = 0u64;
+    let mut table_buf = vec![0u8; TABLE_CHUNK_HASHES * 32];
     for i in (0..n - 1).rev() {
         let block = levels[i + 1].block_size() as usize;
         let mut chunk = vec![0u8; block];
-        let mut table = vec![0u8; used[i] as usize];
-        read(levels[i].logical_offset, &mut table)?;
         let mut at = 0u64;
-        let mut index = 0usize;
+        let mut index = 0u64;
+        let mut table_pos = 0u64;
+        let mut buf_start = 0u64;
+        let mut buf_len = 0usize;
         while at < used[i + 1] {
+            let need_off = index * 32;
+            if need_off < buf_start || (need_off - buf_start) as usize + 32 > buf_len {
+                let rem = (used[i] - need_off) as usize;
+                let take_tbl = rem.min(table_buf.len());
+                read(
+                    levels[i].logical_offset + need_off,
+                    &mut table_buf[..take_tbl],
+                )?;
+                buf_start = need_off;
+                buf_len = take_tbl;
+                table_pos = need_off + take_tbl as u64;
+            }
             let take = ((used[i + 1] - at) as usize).min(block);
             chunk.fill(0);
             read(levels[i + 1].logical_offset + at, &mut chunk[..take])?;
             let mut hash = Sha256::new();
             hash.update(&chunk);
             let digest = hash.finalize();
-            let want = &table[index * 32..index * 32 + 32];
+            let off_in_buf = (need_off - buf_start) as usize;
+            let want = &table_buf[off_in_buf..off_in_buf + 32];
             if digest[..] != *want {
                 return Err(format!(
                     "IVFC: niveau {} bloc {index} (offset 0x{:x}) : sha256 {} != table du niveau {i} {}",
@@ -258,23 +296,53 @@ pub fn verify_ivfc(ivfc: &Ivfc, read: IvfcRead<'_>) -> Result<IvfcReport, String
             at += take as u64;
             blocks += 1;
         }
-        if table[index * 32..].iter().any(|b| *b != 0) {
-            return Err(format!(
-                "IVFC: table du niveau {i} plus longue que ses {index} hachages"
-            ));
+        let mut tail_off = index * 32;
+        if tail_off < table_pos {
+            let start_in_buf = (tail_off - buf_start) as usize;
+            if table_buf[start_in_buf..buf_len].iter().any(|b| *b != 0) {
+                return Err(format!(
+                    "IVFC: table du niveau {i} plus longue que ses {index} hachages"
+                ));
+            }
+            tail_off = table_pos;
+        }
+        while tail_off < used[i] {
+            let take_tbl = ((used[i] - tail_off) as usize).min(table_buf.len());
+            read(
+                levels[i].logical_offset + tail_off,
+                &mut table_buf[..take_tbl],
+            )?;
+            if table_buf[..take_tbl].iter().any(|b| *b != 0) {
+                return Err(format!(
+                    "IVFC: table du niveau {i} plus longue que ses {index} hachages"
+                ));
+            }
+            tail_off += take_tbl as u64;
         }
     }
 
-    let mut top = vec![0u8; used[0] as usize];
-    read(levels[0].logical_offset, &mut top)?;
     // The master hash covers level 0's **block**, zero-padded: the table uses 32 bytes
     // (`used[0]`) but the level's region is a full block, and Nintendo hashes the block.
     // Measured on Jack Move's update: hashing the 0x4000 region reproduces the fs-header's
     // master hash exactly, hashing only the 32 used bytes does not.
-    let mut padded = vec![0u8; (levels[0].block_size() as usize).max(top.len())];
-    padded[..top.len()].copy_from_slice(&top);
+    let top_total = levels[0].block_size().max(used[0]);
     let mut hash = Sha256::new();
-    hash.update(&padded);
+    let mut top_at = 0u64;
+    while top_at < used[0] {
+        let take = ((used[0] - top_at) as usize).min(table_buf.len());
+        read(levels[0].logical_offset + top_at, &mut table_buf[..take])?;
+        hash.update(&table_buf[..take]);
+        top_at += take as u64;
+    }
+    if top_total > used[0] {
+        table_buf.fill(0);
+        let mut pad = top_total - used[0];
+        while pad > 0 {
+            let take = (pad as usize).min(table_buf.len());
+            hash.update(&table_buf[..take]);
+            pad -= take as u64;
+        }
+    }
     let digest = hash.finalize();
     let mut master = [0u8; 32];
     master.copy_from_slice(&digest);
@@ -283,7 +351,7 @@ pub fn verify_ivfc(ivfc: &Ivfc, read: IvfcRead<'_>) -> Result<IvfcReport, String
         return Err(format!(
             "IVFC: master recalculé {} (table 0 sur 0x{:x} octets) != stocké {}",
             hex(&master),
-            padded.len(),
+            top_total,
             hex(&ivfc.master_hash[..32])
         ));
     }
@@ -455,7 +523,9 @@ impl RomFs {
     }
 
     pub fn total_size(&self) -> u64 {
-        self.entries.iter().map(|e| e.size).sum()
+        self.entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.size))
     }
 }
 

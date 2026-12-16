@@ -1,75 +1,8 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
-# Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
-#
-# --- header of the shipped patch (engine-patches/0545-nvn-prewarm-tail-workers-qos-seen-first.patch), unchanged ---
-# 0545 — nvn/pso: the prewarm tail on N workers at a chosen QoS (DM_PSO_TAIL_THREADS, DM_PSO_TAIL_QOS), a resume position that unfinished tasks hold back, per-kind task times in the tail's log, and the seed list with shader_seen.tsv first (DM_PSO_SEEN_FIRST)
-#
-# STATUS (2026-11-29): COMPILED in the real host build and TESTED on this Mac (M1 Pro, macOS 27.3, Xcode 27.2); NOT run on an iPhone, NOT run with a game.
-#   * scripts/build-host.sh device with 0401..0545 + 0550 (HOST_TESTS=1): 0 fuzz and 0 offset lines for every patch (0545 touches 7 files, 0550 applies after it with 0 fuzz); 78/78 host objects compiled; exports 3331 -> 3377, none lost; HOST_TESTS=1: 69 PASS, 0 FAIL (the 68 of 0544's tree plus pso_tail_workers). The PSO tests (warm_head, pso_head, pso_user_first, pso_binary_archive, pso_tail_resume, pso_tail_workers, pso_warm, pso_admission, pso_pending, shmap_warm, session_reset, gfx_suspend) were run again on the built tree with DM_PSO_TAIL_THREADS=2 DM_PSO_TAIL_QOS=background DM_PSO_SEEN_FIRST=1 exported, and with DM_PSO_TAIL_THREADS=1 DM_PSO_TAIL_QOS=utility DM_PSO_SEEN_FIRST=0 exported (all 24 runs pass; one run of pso_binary_archive failed once while the Mac was busy with a cargo test run and passed in 3 later runs, with and without the variables).
-#   * dm/gfx/tests/t_pso_tail_workers (added here; make GAME=<id> check_t_pso_tail_workers): 73 checks, 0 failed, each of DM_PSO_MTL4 0/1 under MTL_DEBUG_LAYER=1: 3 workers at background
-#     QoS build every task of the tail once (each library loaded once, each pipeline once), at most 3 loads side by side, every tail load at background QoS; a stop with one worker
-#     held inside a task while the others went past it keeps that task's line as the position and loses nothing over two starts; invalid values are said and the default used;
-#     shader_seen.tsv first (the head, the named shader no list holds, the seed's order kept, DM_PSO_SEEN_FIRST=0 the seed's own order, a position kept in one order not used in the
-#     other); at thermal state serious every worker leaves the seed's rows waiting and builds this device's rows. th_value (the thermal hook's variable) is an _Atomic int.
-#   * the tests this patch changes (they pin DM_PSO_TAIL_THREADS=1 and DM_PSO_TAIL_QOS=utility, what they test): t_pso_head 348, t_pso_tail_resume 55, t_pso_user_first 44 checks;
-#     unchanged and passing: t_warm_head 455 404, t_pso_warm 123, t_session_reset 9, t_shmap_warm 16, t_gfx_suspend 22 (all run by HOST_TESTS=1 too).
-#   * ThreadSanitizer on t_pso_tail_workers (before th_value became atomic): one report per run, in the test's own thermal-hook variable, none in the engine.
-#   NOT verified: that Metal's compiler service on iOS follows the requester's QoS as it does on macOS (measured there: the compiling thread of MTLCompilerService runs at priority 37
-#   for a user-initiated client, 20 for utility, 4 for background); how much slower a background tail is on an A17 Pro under the draws' load (on the Mac: 0.73-1.50 compilations/s with 2
-#   workers at load 6-9, 0/s at load 20-41); the value of maximumConcurrentCompilationTaskCount on iOS (the log line of this patch prints it; API_AVAILABLE(ios(26.0)));
-#   that shader_seen.tsv reaches the phone (crates/ibuilder-pipeline PACK_INPUT_TABLES and scripts/bundle-data.sh of iBuilderNX carry it; the engine side reads it BESIDE the shader map).
-#
-# Origin:  written in this repository (docs/SHADERS-OCARINA.md: measurements on Ocarina of Time, Switch 2, 0400486024DEC000). No upstream commit. Applies after 0544 (patch -p1 --forward,
-#          0 fuzz, 0 offset) to the tree out-stage/out-engine/engine + engine-patches/0401..0544; 0550 applies after it with 0 fuzz. It builds on 0412 (head and tail), 0413 (this
-#          device's rows first) and 0415 (the resume position, the heat wait): their switches and log lines are unchanged.
-# Licence: the licence of the tree it patches (the engine's MIT licence, Copyright (c) 2026 seedds and contributors).
-#
-# BASE: the tree after 0544 (nvn_mtl.m 24 036 lines, sha256 3245c9cfd017...; 24 158 after this patch).
-#
-# WHAT IT ADDS
-#   DM_PSO_TAIL_THREADS=<1..8>        default 2 (unset, empty, or anything that is not a whole number from 1 to 8: one log line, the default). The tail's workers: they take the next
-#       task of the same list (warm_claim_index), as the head's workers do; the first is the tail's own block, the others run on a concurrent queue beside it and are joined by it, so
-#       the end of the tail (the archive sweep, the dictionary released, the position's last write) runs once, after the last worker's last task. A stop, the background pause
-#       (graphics suspended) and the heat wait of 0415 apply to each worker.
-#   DM_PSO_TAIL_QOS=utility|background   default background (anything else: one log line, the default). The QoS of the tail's queues. Metal's compiler service runs a request at the QoS of
-#       its client (measured on macOS), so a background tail takes no CPU from the draws' own compiles (user-initiated) nor from the game, and runs on the efficiency cores.
-#   DM_PSO_TAIL_QOS=utility DM_PSO_TAIL_THREADS=1 gives the tail of 0412 / 0415 again: one serial worker at utility QoS, the same position rule, the same first log line ("started in the
-#       background, N tasks (L lines), one worker at utility QoS ..."); only the new lines below are added. DM_PSO_SEEN_FIRST is a separate switch: set it to 0 as well for the seed's own order.
-#   The resume position (pso_tail.tsv, 0415) is the LINE of the first seed task not done: with several workers a task taken and not finished (a worker held inside a compile when the
-#       process ends) holds the position back, so a stop never leaves a task out that was not built; a task left out by an earlier position counts as done. With one worker it is 0415's
-#       "the line after the last seed task built whole". It is written every 60 s, at the end (the seed's end) and at a stop.
-#   Log lines: "pipeline prewarm tail: N worker(s) at <QoS> QoS (DM_PSO_TAIL_THREADS, DM_PSO_TAIL_QOS: engine-patches/0545); Metal compiles side by side: M (maximumConcurrentCompilationTaskCount)"
-#       (M is 0 where the device does not answer), the progress line every 60 s with the time per kind of task ("... after 120 s; S 310 (4 ms each) R 52 (390 ms each) C 8 (80 ms each)",
-#       kinds S library, R render pipeline, C compute pipeline, M mesh pipeline; milliseconds are summed over the workers), and at the end "pipeline prewarm tail: time per task, summed over its
-#       N workers: ..." (also after a stop). The "device is hot" / "cool again" lines are said once for all the workers.
-#   DM_PSO_SEEN_FIRST=0|1             default 1. The profile's shader_seen.tsv, BESIDE the shader map (one 16-hex key per line, first column; # lines ignored: the shaders the playtests
-#       asked for, i.e. what a new player meets first), reorders the seed list: its tasks whose every shader (a library S, the vertex / fragment / task shaders of a pipeline R or M, a compute
-#       shader C) the file names go first, in the seed's order; then the shaders the file names that no list holds (a library load, or the compute pipeline for a compute shader; a key not in
-#       the shader map is left out and counted); then the seed's other tasks, in its order. This device's list (pso_user.tsv, 0413) stays before all of them, nothing is dropped, and nothing
-#       is built twice. The seed's tasks then carry their RANK in that order as their line (0415's position is a rank), and the order (shader_seen.tsv's size and time) is part of
-#       the position's identity (warm_seed_identity): a position kept for the other order, or for another shader_seen.tsv, starts the walk again. No shader_seen.tsv, an empty one,
-#       =0, or no seed list: the order of the lists, byte for byte as before. The head of DM_PSO_PREPARE_PERCENT is taken from the reordered list, so the first frame's prepare step builds
-#       what the shader_seen.tsv names first. One log line says the counts ("pipeline prewarm: shader_seen.tsv first (engine-patches/0545): N of the seed's M tasks have every shader among
-#       its K ..."). The non-prepare path (warm_start without a prepare step) uses the same order.
-#   Why these defaults (docs/SHADERS-OCARINA.md): on the Mac, Metal compiles at most ~2 libraries at a time whatever the workers (5.15/s with 2 user-initiated workers, 4.55/s with 6); a
-#       background tail beside a user-initiated draws' worker left the draws' rate unchanged (2.45-2.61/s alone or beside it) and ran at 0-0.26/s; the order's own gain is modest (75 % of the
-#       seen shaders after 5 506 tasks instead of 66 %). The risk is the tail's speed under load, which is why the old tail is one pair of switches away.
-#
-# HOOKS (line numbers in nvn_mtl.m after this patch, 24 158 lines)
-#   13887-13889 g_warm_seed_order, 13890-13893 warm_seed_identity (the order in the identity)   13894-13943 warm_seen_first   13944-13964 the defaults and the two parsers (warm_tail_threads,
-#   warm_tail_qos)   13965-13980 WarmTailRun and warm_tail_position   13994-14080 warm_tail_start: the workers, the walk block, the join, the end   14095 and 14118 warm_start and its background
-#   form call warm_seen_first
-#   docs/env_switches.tsv three rows (DM_PSO_SEEN_FIRST, DM_PSO_TAIL_QOS, DM_PSO_TAIL_THREADS); dm/gfx/tests/t_pso_tail_workers.m and its rule (check_t_pso_tail_workers, both compilers);
-#   t_pso_head.m, t_pso_tail_resume.m and t_pso_user_first.m pin DM_PSO_TAIL_THREADS=1 and DM_PSO_TAIL_QOS=utility (setenv): the tail of 0412 / 0415 that they test.
-#
-# Apply with: `patch -p1` at the root of the engine tree, after 0544 (scripts/build-host.sh does, in name order); scripts/build-host.sh's HOST_TESTS list runs t_pso_tail_workers.
-
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 78d24b8..db1be09 100644
+index 19803fe..7441a58 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -20033,9 +20033,101 @@ void mtl_warm_pause(int on) {
+@@ -21698,9 +21698,101 @@ void mtl_warm_pause(int on) {
          MLOG("pipeline prewarm tail: %s", on ? "paused (graphics suspended: the app is in the background)" : "goes on (graphics resumed)");
  }
  static NSString *warm_tail_state_path(void) { NSString *u = pso_user_path(); return u ? [u.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_tail.tsv"] : nil; }
@@ -172,7 +105,7 @@ index 78d24b8..db1be09 100644
  }
  static long warm_tail_resume_line(void) {   // the seed line the last start's tail got to (0: none, or another seed list)
      NSString *p = warm_tail_state_path(), *id_ = warm_seed_identity(); if (!p || !id_) return 0;
-@@ -20053,7 +20145,12 @@ static void warm_tail_save(long next) {   // crash-safe: a .tmp renamed over the
+@@ -21718,7 +21810,12 @@ static void warm_tail_save(long next) {   // crash-safe: a .tmp renamed over the
  static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent, long head_lines, long total_lines) {
      long n = (long)tasks.count, tail_lines = total_lines - head_lines;
      if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) return;   // the process or the graphics are ending: the tail is built at the next start
@@ -186,7 +119,7 @@ index 78d24b8..db1be09 100644
      atomic_store(&g_warm_bg, 1); atomic_store(&g_warm_running, 1);
      uint64_t t0 = bp_now();
      int bad_r = 0, bad_h = 0, resume = dm_env_flag("DM_PSO_TAIL_RESUME", 1, &bad_r), hot_ok = dm_env_flag("DM_PSO_TAIL_HOT", 0, &bad_h), seed = g_warm_seed_src;   // dm_envflag.h: on / off / 1 / 0 ...
-@@ -20063,46 +20160,73 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+@@ -21728,46 +21825,73 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
      if (user_only) { resume = 1; skip_line = LONG_MAX; }
      for (long i = from; i < n; i++) { WarmTask *t = tasks[(NSUInteger)i]; if (t->src != seed) continue; seed_tasks++; if (t->line >= seed_end) seed_end = t->line + 1; if (resume && t->line < skip_line) skipping++; }
      g_warm_tail_skipped = skipping > 0;
@@ -274,8 +207,8 @@ index 78d24b8..db1be09 100644
      } });
  }
  static void warm_start(void) {
-@@ -20132,7 +20256,7 @@ static void warm_start(void) {
-     warm_budget_begin(!g_pre_tool);
+@@ -21803,7 +21927,7 @@ static void warm_start(void) {
+     warm_budget_begin(!g_pre_tool && !compile_only);
      atomic_store(&g_warm_running, 1);
      if (prepare_on()) {
 -        long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_parse_cap(paths, cap, &lines, &skipped);
@@ -283,7 +216,7 @@ index 78d24b8..db1be09 100644
          if (skipped_community) atomic_store(&g_warm_capped, 1);
          if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
              MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
-@@ -20158,7 +20282,7 @@ static void warm_start(void) {
+@@ -21829,7 +21953,7 @@ static void warm_start(void) {
      dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-warm", attr);
      atomic_store(&g_warm_bg, 1);
      bg_async(q, ^{ @autoreleasepool {
@@ -293,10 +226,10 @@ index 78d24b8..db1be09 100644
          if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
              MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 7702c4f..5ace11b 100644
+index e7b7481..a589f2c 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -874,6 +874,13 @@ t_pso_tail_resume: t_pso_tail_resume.m $(MTL_T_DEP)
+@@ -881,6 +881,13 @@ t_pso_tail_resume: t_pso_tail_resume.m $(MTL_T_DEP)
  check_t_pso_tail_resume: t_pso_tail_resume
  	DM_PSO_MTL4=0 MTL_DEBUG_LAYER=1 ./t_pso_tail_resume
  	DM_PSO_MTL4=1 MTL_DEBUG_LAYER=1 ./t_pso_tail_resume
@@ -660,10 +593,10 @@ index e8f0340..cd70fc6 100644
      unsetenv("DM_PSO_PREPARE_PERCENT"); unsetenv("DM_PSO_PREPARE_TAIL");
      setenv("DM_PSO_TAIL_RESUME", "0", 1); setenv("DM_PSO_TAIL_HOT", "1", 1);   // engine-patches/0415: this test is 0413's; the tail's position file and heat wait are t_pso_tail_resume's
 diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
-index 2ce7bf8..1fe96fe 100644
+index b0fc980..5f63a14 100644
 --- a/docs/env_switches.tsv
 +++ b/docs/env_switches.tsv
-@@ -451,6 +451,9 @@ DM_PSO_PREPARE	switch	`0` runs the prewarm in the background while the game star
+@@ -454,6 +454,9 @@ DM_PSO_PREPARE	switch	`0` runs the prewarm in the background while the game star
  DM_PSO_PREPARE_THREADS	switch	`=<n>`: the workers of the prepare step that builds the prewarm lists before the first frame (default: the device's active cores)
  DM_PSO_PULL_ALL	diagnostic	`=1`: every draw that has a pulling pipeline draws with it, never with the pipeline for its vertex layout
  DM_PSO_RECORD	path	`=<file>`: appends the shaders and pipelines used in the run to that file, for re-recording the prewarm manifest

@@ -33,6 +33,10 @@ pub fn game_setting(key: &str, value: &str) -> Option<(&'static str, String)> {
             "render_scale",
             s @ ("1.0" | "0.75" | "0.67" | "0.65" | "0.59" | "0.5" | "0.4" | "0.33"),
         ) => hit("DM_RENDER_SCALE", s),
+        // above 100 % (supersampling, experimental): with `DM_RENDER_SCALE_MAX_SUPER=1` (`game_setting_extras`) the host lifts its ceiling to 2.0 for the builds whose render-scale stub
+        // takes it (engine 0606-0608: Tears of the Kingdom, Breath of the Wild 1.9.0; Hades II already up to 3.0); elsewhere the host logs `[RED]` and keeps the game's size.
+        // The sheet offers these values only for those games ([`SUPERSAMPLE_GAMES`])
+        ("render_scale", s @ ("1.25" | "1.5" | "2.0")) => hit("DM_RENDER_SCALE", s),
         // `DM_NVN_TEX_MIP_SKIP` is a NUMBER OF MIP LEVELS to skip, 0, 1 or 2 (`dm/gfx/nvn/nvn_mip_skip.h`, NX2Apple 0055); any larger number reads as 2. The sheet's older values were pixel
         // thresholds (`512`, `256`: the previous form of the switch, with `DM_NVN_TEX_MIP_LEVELS`, which the engine no longer reads): they are kept as the stored rows of games set up before
         // and mean what they were meant to, one level and two
@@ -104,6 +108,9 @@ pub fn game_setting(key: &str, value: &str) -> Option<(&'static str, String)> {
             hit("DM_PRESENT_SHARP", s)
         }
         ("pso_nowait_ms", m @ ("0" | "16" | "33" | "50" | "100")) => hit("DM_PSO_NOWAIT_MS", m),
+        ("pso_warm_max", m @ ("0" | "3000" | "6000" | "12000" | "20000" | "30000")) => {
+            hit("DM_PSO_WARM_MAX", m)
+        }
         ("phone_haptics", "1") => hit("DM_PHONE_HAPTICS", "1"),
         ("phone_haptics", "0") => hit("DM_PHONE_HAPTICS", "0"),
         // local multiplayer (engine-patches-next/0566-0567): the game's sockets on the Wi-Fi, other players found by Bonjour, LDN rooms over the same network. Off writes
@@ -111,9 +118,19 @@ pub fn game_setting(key: &str, value: &str) -> Option<(&'static str, String)> {
         ("lan_play", "1") => hit("DM_NETWORK", "lan"),
         ("lan_play", "0") => hit("DM_NETWORK", "off"),
         ("res_trickle", r @ ("0" | "1" | "2" | "4")) => hit("DM_NVN_RES_TRICKLE_MB", r),
-        // the touch controls of the iPhone front end (DmGamepad.m reads both when the game starts): the game sheet's « Commandes » screen writes them
+        // the touch controls of the iPhone front end (DmGamepad.m reads these when the game starts): the game sheet's « Commandes » screen writes them
         ("touch_size", s @ ("small" | "medium" | "large")) => hit("DM_TOUCH_SIZE", s),
         ("touch_stick", s @ ("corner" | "higher" | "inward")) => hit("DM_TOUCH_STICK", s),
+        ("touch_size_portrait", s @ ("small" | "medium" | "large")) => {
+            hit("DM_TOUCH_SIZE_PORTRAIT", s)
+        }
+        ("touch_stick_portrait", s @ ("corner" | "higher" | "inward")) => {
+            hit("DM_TOUCH_STICK_PORTRAIT", s)
+        }
+        // NX2Apple engine switches already present in base-next: mute audio, virtual Switch 2 mouse, GPU BC1-3 -> ASTC 4x4 on pre-A17 Pro GPUs
+        ("audio_mute", m @ ("0" | "1")) => hit("DM_AUDIO_MUTE", m),
+        ("virtual_nmouse", m @ ("0" | "1")) => hit("DM_VIRTUAL_NMOUSE", m),
+        ("no_bc_astc", m @ ("all" | "bc1" | "0")) => hit("DM_NO_BC_ASTC", m),
         // no `pad_layout_portrait` any more: nxnative 12809b7's DmGamepad.m has one touch layout (+ Tap, the in-game menu's) and reads no DM_PAD_LAYOUT_PORTRAIT
         // the Switch 2 controllers' GL / GR back buttons (nxnative 12809b7: DM_PAD_MAP's source-only names, unassigned by default; DmGamepad.m reads it at the start)
         ("pad_back", "zlzr") => hit("DM_PAD_MAP", "GL=ZL,GR=ZR"),
@@ -121,6 +138,20 @@ pub fn game_setting(key: &str, value: &str) -> Option<(&'static str, String)> {
         ("pad_back", "l3r3") => hit("DM_PAD_MAP", "GL=LS,GR=RS"),
         // shaders missing from the library, translated while the game runs (paches/0008): the settings sheet and the in-game menu both write DM_LIVE_SHADERS
         ("DM_LIVE_SHADERS", m @ ("pause" | "skip" | "off")) => hit("DM_LIVE_SHADERS", m),
+        // end-of-render present filters (engine patches 0601-0603, all off by default): edge smoothing on the final image, a colour profile, a 2D filter
+        ("present_aa", a @ ("0" | "1")) => hit("DM_PRESENT_AA", a),
+        ("present_color", c @ ("off" | "neutral" | "vivid" | "cinema")) => {
+            hit("DM_PRESENT_COLOR", c)
+        }
+        ("present_filter", f @ ("off" | "integer" | "lcd" | "crt")) => hit("DM_PRESENT_FILTER", f),
+        // experimental, all off by default (engine 0611-0613 GPU memory, 0620-0621 MetalFX): the sheet's « Expérimental » group
+        ("mfx_temporal", t @ ("0" | "1")) => hit("DM_MFX_TEMPORAL", t),
+        ("mfx_interp", t @ ("0" | "1")) => hit("DM_MFX_INTERP", t),
+        ("pass_trim", t @ ("0" | "1" | "audit")) => hit("DM_NVN_PASS_TRIM", t),
+        ("tex_lossy", t @ ("0" | "1")) => hit("DM_TEX_LOSSY", t),
+        ("lod_bias_auto", t @ ("0" | "1")) => hit("DM_LOD_BIAS_AUTO", t),
+        ("present_dither", t @ ("0" | "1")) => hit("DM_PRESENT_DITHER", t),
+        ("tex_adaptive", t @ ("0" | "1")) => hit("DM_TEX_ADAPTIVE", t),
         _ => None,
     }
 }
@@ -250,7 +281,13 @@ pub fn game_setting_extras(key: &str, value: &str) -> &'static [EnvPair] {
         ("pso_mtl4", "bases") => &[("DM_PSO_HYBRID", "0"), ("DM_PSO_PREBUILD", "0")],
         ("pso_mtl4", "full") => &[("DM_PSO_HYBRID", "1"), ("DM_PSO_PREBUILD", "1")],
         ("low_latency", "on") => &[("DM_PRESENT_LATCH", "1")],
-        ("low_latency", "min") => &[("DM_PRESENT_LATCH", "1"), ("DM_PRESENT_LATENCY", "1")],
+        // « Min »: one frame of latency AND two drawables (engine 0606-0608 `DM_PRESENT_DRAWABLES=2`, unset = the system's 3). Never two drawables with DM_PRESENT_LATENCY=2
+        ("low_latency", "min") => &[
+            ("DM_PRESENT_LATCH", "1"),
+            ("DM_PRESENT_LATENCY", "1"),
+            ("DM_PRESENT_DRAWABLES", "2"),
+        ],
+        ("render_scale", "1.25" | "1.5" | "2.0") => &[("DM_RENDER_SCALE_MAX_SUPER", "1")],
         ("low_latency", "off") => &[("DM_PRESENT_LATCH", "0")],
         ("ue_view_distance", "0.4") => &[
             ("DM_UE_FOLIAGE_DISTANCE", "0.4"),
@@ -291,7 +328,7 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
             "DM_DYNAMIC_RESOLUTION",
             "DM_RENDER_SCALE",
         ],
-        "render_scale" => &["DM_RENDER_SCALE"],
+        "render_scale" => &["DM_RENDER_SCALE", "DM_RENDER_SCALE_MAX_SUPER"],
         "mip_skip" => &["DM_NVN_TEX_MIP_SKIP"],
         "lod_bias" => &["DM_NVN_LOD_BIAS"],
         "memless" => &["DM_NVN_MEMLESS", "DM_NVN_MS_FUSE"],
@@ -340,7 +377,12 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
         "fps_hold" => &["DM_FPS_HOLD"],
         "fps_payback" => &["DM_FPS_PAYBACK"],
         "present_snap" => &["DM_PRESENT_SNAP"],
-        "low_latency" => &["DM_PRESENT_DRAIN", "DM_PRESENT_LATCH", "DM_PRESENT_LATENCY"],
+        "low_latency" => &[
+            "DM_PRESENT_DRAIN",
+            "DM_PRESENT_LATCH",
+            "DM_PRESENT_LATENCY",
+            "DM_PRESENT_DRAWABLES",
+        ],
         "aniso" => &["DM_NVN_ANISO"],
         "shader_prefetch" => &["DM_NVN_PREFETCH"],
         "ue_tex_pool" => &["DM_UE_TEXTURE_POOL"],
@@ -354,12 +396,28 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
         "thermal_cap" => &["DM_THERMAL_CAP"],
         "present_sharp" => &["DM_PRESENT_SHARP"],
         "pso_nowait_ms" => &["DM_PSO_NOWAIT_MS"],
+        "pso_warm_max" => &["DM_PSO_WARM_MAX"],
         "phone_haptics" => &["DM_PHONE_HAPTICS"],
         "lan_play" => &["DM_NETWORK"],
         "res_trickle" => &["DM_NVN_RES_TRICKLE_MB"],
         "touch_size" => &["DM_TOUCH_SIZE"],
         "touch_stick" => &["DM_TOUCH_STICK"],
+        "touch_size_portrait" => &["DM_TOUCH_SIZE_PORTRAIT"],
+        "touch_stick_portrait" => &["DM_TOUCH_STICK_PORTRAIT"],
+        "audio_mute" => &["DM_AUDIO_MUTE"],
+        "virtual_nmouse" => &["DM_VIRTUAL_NMOUSE"],
+        "no_bc_astc" => &["DM_NO_BC_ASTC"],
         "pad_back" => &["DM_PAD_MAP"],
+        "present_aa" => &["DM_PRESENT_AA"],
+        "present_color" => &["DM_PRESENT_COLOR"],
+        "present_filter" => &["DM_PRESENT_FILTER"],
+        "mfx_temporal" => &["DM_MFX_TEMPORAL"],
+        "mfx_interp" => &["DM_MFX_INTERP"],
+        "pass_trim" => &["DM_NVN_PASS_TRIM"],
+        "tex_lossy" => &["DM_TEX_LOSSY"],
+        "lod_bias_auto" => &["DM_LOD_BIAS_AUTO"],
+        "present_dither" => &["DM_PRESENT_DITHER"],
+        "tex_adaptive" => &["DM_TEX_ADAPTIVE"],
         _ => &[],
     }
 }
@@ -368,13 +426,13 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
 /// Add a row here with every new arm of those two functions.
 // table rows are kept one per line as written
 #[rustfmt::skip]
-pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 48] = [
+pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 64] = [
     ("mode", &["handheld", "docked"]),
     ("fps", &["30", "40", "60"]),
     ("picture", &["fill", "fit"]),
     ("show_fps", &["1", "0"]),
     ("upscaler", &["off", "metalfx_quality", "metalfx_balanced", "metalfx_performance", "metalfx_auto", "metalfx_game", "metalfx_temporal"]),
-    ("render_scale", &["1.0", "0.75", "0.67", "0.65", "0.59", "0.5", "0.4", "0.33"]),
+    ("render_scale", &["1.0", "0.75", "0.67", "0.65", "0.59", "0.5", "0.4", "0.33", "1.25", "1.5", "2.0"]),
     ("mip_skip", &["off", "0", "512", "1", "256", "2", "3"]),
     ("lod_bias", &["0", "0.5", "1.0", "1.5", "2.0"]),
     ("memless", &["1", "0"]),
@@ -411,12 +469,28 @@ pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 48] = [
     ("thermal_cap", &["1", "0"]),
     ("present_sharp", &["0", "0.25", "0.5", "0.75", "1.0"]),
     ("pso_nowait_ms", &["0", "16", "33", "50", "100"]),
+    ("pso_warm_max", &["0", "3000", "6000", "12000", "20000", "30000"]),
     ("phone_haptics", &["1", "0"]),
     ("lan_play", &["1", "0"]),
     ("res_trickle", &["0", "1", "2", "4"]),
     ("touch_size", &["small", "medium", "large"]),
     ("touch_stick", &["corner", "higher", "inward"]),
+    ("touch_size_portrait", &["small", "medium", "large"]),
+    ("touch_stick_portrait", &["corner", "higher", "inward"]),
+    ("audio_mute", &["0", "1"]),
+    ("virtual_nmouse", &["1", "0"]),
+    ("no_bc_astc", &["all", "bc1", "0"]),
     ("pad_back", &["zlzr", "lr", "l3r3"]),
+    ("present_aa", &["0", "1"]),
+    ("present_color", &["off", "neutral", "vivid", "cinema"]),
+    ("present_filter", &["off", "integer", "lcd", "crt"]),
+    ("mfx_temporal", &["0", "1"]),
+    ("mfx_interp", &["0", "1"]),
+    ("pass_trim", &["0", "audit", "1"]),
+    ("tex_lossy", &["0", "1"]),
+    ("lod_bias_auto", &["0", "1"]),
+    ("present_dither", &["0", "1"]),
+    ("tex_adaptive", &["0", "1"]),
 ];
 
 /// The names of [`gameapp_rows`] that are read by the app itself and not by the engine (`DM_METALFX` is expanded into engine switches, `DM_EXTERNAL_DISPLAY` is GameAppExternal's)
@@ -458,6 +532,8 @@ pub fn settable_switches() -> BTreeSet<&'static str> {
         out.extend(set.iter().map(|(e, _)| *e));
     }
     out.extend(PRESET_GAME_EXTRAS.iter().map(|(_, _, e, _)| *e));
+    out.insert(FPS40_GENERIC_ENV);
+    out.insert("DM_RENDER_SCALE_MAX_SUPER");
     out.retain(|e| e.starts_with("DM_"));
     out
 }
@@ -498,6 +574,38 @@ pub const LINKED_SWITCHES: [(EnvPair, &[EnvPair]); 1] =
 /// `DM_RENDER_SCALE` (the host holds it to the stub's range and ignores it without one).
 pub const METALFX_LEVELS: [(&str, &str); 2] = [("quality", "0.67"), ("performance", "0.5")];
 
+/// The builds whose render-scale stub takes a size above 100 % once `DM_RENDER_SCALE_MAX_SUPER=1` lifts the host's ceiling (engine 0606-0608): Tears of the Kingdom, Breath of the Wild
+/// (1.9.0 only: another version keeps the game's size and the host says so in its log), Hades II (already up to 3.0). The sheet offers 125 / 150 / 200 % for these games only.
+pub const SUPERSAMPLE_GAMES: [&str; 3] =
+    ["0100F2C0115B6000", "01007EF00011E000", "0100A00019DE0000"];
+
+/// The builds whose frame step stub takes ticks of 1/120 s (`FRAME_STEP_120`: Ocarina of Time): their `DM_FPS_TARGET=40` is the stub's own 40.
+pub const FPS40_STEP_GAMES: [&str; 1] = ["0400486024DEC000"];
+/// The engine's generic 40 fps (engine 0606-0608): with `DM_FPS_TARGET=40` AND this switch at exactly `1`, an NVN game whose profile declares `present_interval display` and that has no
+/// engine frame limiter shows a frame every 3 refreshes of a 120 Hz screen. Any other game: the engine logs it and keeps the game's own rate.
+pub const FPS40_GENERIC_ENV: &str = "DM_FPS40_GENERIC";
+
+/// Whether a boot whose final `DM_FPS_TARGET` is `fps_target` asks the engine for the generic 40: a 40 on a game that has no `FRAME_STEP_120` stub.
+pub fn fps40_generic_wanted(tid: &str, fps_target: Option<&str>) -> bool {
+    fps_target.map(str::trim) == Some("40")
+        && !FPS40_STEP_GAMES
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case(tid.trim()))
+}
+
+/// After the settings, env.txt and the profile: `DM_FPS40_GENERIC=1` beside a final `DM_FPS_TARGET=40` on a game without the 1/120 s stub (unless the environment already names it).
+fn apply_fps40_generic(ctx: &Ctx, tid: &str) {
+    if ctx.env.get(FPS40_GENERIC_ENV).is_some() {
+        return;
+    }
+    if fps40_generic_wanted(tid, ctx.env.get("DM_FPS_TARGET").as_deref()) {
+        ctx.env.set(FPS40_GENERIC_ENV, "1");
+        ctx.log(&format!(
+            "40 fps: {tid} has no 1/120 s frame step: {FPS40_GENERIC_ENV}=1 asks the engine for its generic 40 (only games presenting at the display's rate without an engine limiter; elsewhere the engine keeps the game's rate)"
+        ));
+    }
+}
+
 /// The builds whose frame step stub declares the DYNAMIC_RESOLUTION capability (NieR:Automata 1.0.3, Ocarina of Time): the only games where `DM_DYNAMIC_RESOLUTION=1` (the « Auto » MetalFX mode) does anything.
 pub const DYNAMIC_RESOLUTION_GAMES: [&str; 2] = ["0100B8E016F76000", "0400486024DEC000"];
 
@@ -537,8 +645,9 @@ pub const PRESET_PERF_8GB_VALUES: [(&str, &str); 14] = [
 
 #[rustfmt::skip]
 /// `DM_FPS_TARGET=40` is read by the engine's frame step only for a build whose stub takes ticks of 1/120 s (`FRAME_STEP_120`: Ocarina of Time; `dm/host/loader.c`, docs/env_switches.tsv): on any
-/// other build the host logs a `[RED]` line and steps at 30 (`loader.c`) or leaves the game's own limit (`hle_fpslock.c`). The profile is offered to every game; it is a 40 fps profile for the games
-/// that have the stub and a 30 fps one (or none) elsewhere, which the engine says in its log.
+/// other build the engine's generic 40 (0606-0608) takes over when [`apply_preset`] adds `DM_FPS40_GENERIC=1` ([`fps40_generic_wanted`]): honoured only by an NVN game whose profile declares
+/// `present_interval display` and that has no engine frame limiter (a frame every 3 refreshes of a 120 Hz screen); any other game keeps its own rate and the engine says so in its log.
+/// The sheet offers 40 on a 120 Hz screen and says it works on some games only.
 pub const PRESET_QUALITY_40_VALUES: [(&str, &str); 7] = [
     ("DM_OPMODE", "0"),
     ("DM_FPS_TARGET", "40"),
@@ -931,6 +1040,11 @@ pub fn preset_rows(name: &str, tid: &str) -> Vec<(&'static str, String)> {
     if let Some(m @ ("0" | "16" | "33" | "50" | "100")) = env.get("DM_PSO_NOWAIT_MS").copied() {
         rows.push(("pso_nowait_ms", m.into()));
     }
+    if let Some(m @ ("0" | "3000" | "6000" | "12000" | "20000" | "30000")) =
+        env.get("DM_PSO_WARM_MAX").copied()
+    {
+        rows.push(("pso_warm_max", m.into()));
+    }
     match env.get("DM_PHONE_HAPTICS").copied() {
         Some("1") => rows.push(("phone_haptics", "1".into())),
         Some("0") => rows.push(("phone_haptics", "0".into())),
@@ -1013,10 +1127,17 @@ pub fn add_preset_row(rows: &mut Vec<Value>, tid: &str) {
 /// `apply_preset`: the profile's values for the switches that nothing chose yet (the environment, a row of settings.tsv, env.txt: each wins over it), after the settings and env.txt.
 /// The profile is settings.tsv's `DM_PRESET` row, else the game's default ([`preset_default`]). Returns {env: value} set.
 pub fn apply_preset(ctx: &Ctx) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
     let Some(tid) = ctx.title_id() else {
-        return out;
+        return BTreeMap::new();
     };
+    let out = apply_preset_values(ctx, &tid);
+    apply_fps40_generic(ctx, &tid);
+    out
+}
+
+fn apply_preset_values(ctx: &Ctx, tid: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let tid = tid.to_string();
     let text = read_text(&ctx.docs.game_dir(&tid).join("settings.tsv")).unwrap_or_default();
     let mut chosen: Option<String> = None;
     let mut explicit = BTreeSet::new();
@@ -2207,6 +2328,114 @@ mod generic_settings_tests {
     }
 
     #[test]
+    fn present_filters_and_experimental_rows_map_to_their_switches() {
+        for (k, env, vals) in [
+            ("present_aa", "DM_PRESENT_AA", &["0", "1"][..]),
+            (
+                "present_color",
+                "DM_PRESENT_COLOR",
+                &["off", "neutral", "vivid", "cinema"][..],
+            ),
+            (
+                "present_filter",
+                "DM_PRESENT_FILTER",
+                &["off", "integer", "lcd", "crt"][..],
+            ),
+            ("mfx_temporal", "DM_MFX_TEMPORAL", &["0", "1"][..]),
+            ("mfx_interp", "DM_MFX_INTERP", &["0", "1"][..]),
+            ("pass_trim", "DM_NVN_PASS_TRIM", &["0", "audit", "1"][..]),
+            ("tex_lossy", "DM_TEX_LOSSY", &["0", "1"][..]),
+            ("tex_adaptive", "DM_TEX_ADAPTIVE", &["0", "1"][..]),
+            ("lod_bias_auto", "DM_LOD_BIAS_AUTO", &["0", "1"][..]),
+            ("present_dither", "DM_PRESENT_DITHER", &["0", "1"][..]),
+        ] {
+            assert_eq!(game_setting(k, "auto"), None, "{k}=auto stays unset");
+            assert_eq!(game_setting(k, "bogus"), None, "{k} rejects unknown values");
+            for v in vals {
+                assert_eq!(game_setting(k, v), Some((env, v.to_string())), "{k}={v}");
+            }
+            assert_eq!(setting_owned_envs(k), &[env], "{k} owns {env}");
+            let row = GAME_SETTING_CHOICES
+                .iter()
+                .find(|(n, _)| *n == k)
+                .expect("row listed");
+            for v in vals {
+                assert!(row.1.contains(v), "{k} lists {v}");
+            }
+            assert!(settable_switches().contains(env), "{env} settable");
+        }
+        // the drawables are folded into « Min », not a row of their own
+        assert_eq!(game_setting("present_drawables", "2"), None);
+        assert!(
+            setting_owned_envs("low_latency").contains(&"DM_PRESENT_DRAWABLES"),
+            "auto/off on low_latency must hold back a preset's drawables"
+        );
+        // never two drawables with a latency of 2
+        for v in ["on", "off", "auto"] {
+            assert!(
+                game_setting_extras("low_latency", v)
+                    .iter()
+                    .all(|(e, _)| *e != "DM_PRESENT_DRAWABLES")
+            );
+        }
+    }
+
+    #[test]
+    fn render_scale_above_100_lifts_the_hosts_ceiling() {
+        for v in ["1.25", "1.5", "2.0"] {
+            assert_eq!(
+                game_setting("render_scale", v),
+                Some(("DM_RENDER_SCALE", v.into()))
+            );
+            assert_eq!(
+                game_setting_extras("render_scale", v),
+                &[("DM_RENDER_SCALE_MAX_SUPER", "1")]
+            );
+        }
+        assert_eq!(game_setting("render_scale", "3.0"), None);
+        assert!(game_setting_extras("render_scale", "0.75").is_empty());
+        assert!(setting_owned_envs("render_scale").contains(&"DM_RENDER_SCALE_MAX_SUPER"));
+        assert!(settable_switches().contains("DM_RENDER_SCALE_MAX_SUPER"));
+        assert!(SUPERSAMPLE_GAMES.contains(&"0100F2C0115B6000"));
+        assert!(SUPERSAMPLE_GAMES.contains(&"01007EF00011E000"));
+        assert!(SUPERSAMPLE_GAMES.contains(&"0100A00019DE0000"));
+    }
+
+    #[test]
+    fn fps40_generic_rides_beside_a_40_target_except_on_the_120_step_stub() {
+        assert!(fps40_generic_wanted("0100F2C0115B6000", Some("40")));
+        assert!(fps40_generic_wanted("01003F800CF5C000", Some(" 40 ")));
+        assert!(!fps40_generic_wanted("0400486024DEC000", Some("40")));
+        assert!(!fps40_generic_wanted("0400486024dec000", Some("40")));
+        assert!(!fps40_generic_wanted("0100F2C0115B6000", Some("30")));
+        assert!(!fps40_generic_wanted("0100F2C0115B6000", None));
+        assert!(settable_switches().contains(FPS40_GENERIC_ENV));
+
+        let run = |tid: &str, settings: &str| {
+            let d =
+                std::env::temp_dir().join(format!("ib_fps40_generic_{}_{tid}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            let gdir = d.join("games").join(tid);
+            std::fs::create_dir_all(&gdir).unwrap();
+            let prof = d.join("profile.tsv");
+            std::fs::write(&prof, format!("title_id\t{tid}\n")).unwrap();
+            std::fs::write(gdir.join("settings.tsv"), settings).unwrap();
+            let mut ctx = crate::ctx::Ctx::builder(&d).build();
+            ctx.cfg = crate::config::Config::parse(&format!("profile={}\n", prof.display()));
+            ctx.env.set("DM_FPS_TARGET", "40");
+            let out = apply_preset(&ctx);
+            let got = ctx.env.get(FPS40_GENERIC_ENV);
+            let _ = std::fs::remove_dir_all(&d);
+            (out.contains_key(FPS40_GENERIC_ENV), got)
+        };
+        assert_eq!(
+            run("0100F2C0115B6000", "fps\t40\n"),
+            (false, Some("1".into()))
+        );
+        assert_eq!(run("0400486024DEC000", "fps\t40\n"), (false, None));
+    }
+
+    #[test]
     fn new_display_and_texture_switches_are_wired() {
         assert_eq!(game_setting("low_latency", "auto"), None);
         assert_eq!(
@@ -2223,7 +2452,11 @@ mod generic_settings_tests {
         );
         assert_eq!(
             game_setting_extras("low_latency", "min"),
-            &[("DM_PRESENT_LATCH", "1"), ("DM_PRESENT_LATENCY", "1")]
+            &[
+                ("DM_PRESENT_LATCH", "1"),
+                ("DM_PRESENT_LATENCY", "1"),
+                ("DM_PRESENT_DRAWABLES", "2")
+            ]
         );
         assert_eq!(
             game_setting("low_latency", "off"),
@@ -2264,6 +2497,16 @@ mod generic_settings_tests {
         assert_eq!(
             game_setting("low_memory", "0"),
             Some(("DM_LOW_MEMORY", "0".into()))
+        );
+
+        assert_eq!(game_setting("pso_warm_max", "auto"), None);
+        assert_eq!(
+            game_setting("pso_warm_max", "6000"),
+            Some(("DM_PSO_WARM_MAX", "6000".into()))
+        );
+        assert_eq!(
+            game_setting("pso_warm_max", "0"),
+            Some(("DM_PSO_WARM_MAX", "0".into()))
         );
 
         assert_eq!(game_setting("thermal_cap", "auto"), None);

@@ -1,24 +1,5 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# engine-patches-next only: an add-on content (DLC) image the host cannot read is a DLC the player does not have, not the end of the process (docs/DLC.md).
-#
-# WHY: a DLC the app builds from a .nsp / .xci is a DirectArchive image (aoc/<index>.img, a DMROMFS2 whose aoc/<index>.img.src names the container, 0550): its data stays in the
-# player's file. MountAddOnContent mounted it with mount_releasable -> mount_impl, whose read-only branch ends the process (die: "the game files ... are not a complete RomFS
-# image") when img_open fails. For the game's own RomFS that is right (there is no game without it). For a DLC it is a crash at the moment the game mounts it, which many games do
-# at boot, caused by a file the player may delete at any time (the DLC .nsp), or by prod.keys removed, or a truncated copy. Found by scripts/test-aoc-direct.sh (contracts/tests/
-# aoc_direct_test.c, which drives the host's own aoc and fs services over a DirectArchive DLC): with the seam unregistered, and with the sidecar moved away, the process aborted.
-#
-# WHAT IT CHANGES (dm/host/hle_fs.c; test t_fs): mount_impl takes a soft_img argument. Set (only by the new mount_aoc, which h_fs_MountAoc now calls), an image file that cannot be
-# opened logs a [RED] line and answers RES_TARGET_NOT_FOUND (fs 2-1002, what MountAddOnContent already answers for an index the host has no image of): nothing is mounted, the table
-# entry being filled is not counted, the game goes on without that add-on. Every other mount keeps the stop. RES_TARGET_NOT_FOUND moves to the top of the file (mount_impl uses it).
-# The list (nn::aoc::ListAddOnContent) is unchanged: it still reports an index by the name of its image (t_pctl checks that, with 1250 stand-in images), so the game may list a
-# DLC it then cannot mount; the answer to that mount is the one a console without the DLC gives.
-# t_fs (new checks): a junk <index>.img and a DMROMFS2 image with no sidecar answer target not found and mount nothing, QueryMountAddOnContentCacheSize says 0x1000, and the
-# readable add-ons still mount.
-# Default: on (there is no switch: the old behaviour is a crash).
-#
-
 diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
-index 0e5f266..0a8843b 100644
+index 8f2a406..ff2c86c 100644
 --- a/dm/host/hle_fs.c
 +++ b/dm/host/hle_fs.c
 @@ -29,6 +29,7 @@
@@ -88,7 +69,7 @@ index 0e5f266..0a8843b 100644
 +    return mount_aoc(name, dir, aoc_overlay_env(index));
  }
  // System data archives are firmware content, which the host does not ship. A player can supply their own console's: <DM_SYSTEM_DIR>/sysdata/<id as 16 hex digits>/ holds an archive's
- // RomFS files, mounted read-only. Without it, the two Mii model archives are the host's stand-in, one directory of files in their shared layout with every part blank (hle_mii.c
+ // RomFS files, mounted read-only. Without it, the Mii model archives are the host's stand-in, one directory of files in their shared layout with every part blank (hle_mii.c
 diff --git a/dm/host/tests/t_fs.c b/dm/host/tests/t_fs.c
 index 6a2fa34..922b2f5 100644
 --- a/dm/host/tests/t_fs.c

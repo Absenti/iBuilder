@@ -187,9 +187,10 @@ fn refusal_error(entry: &PlanEntry) -> Error {
 
 /// Installe (ou, si `dry_run`, décrit) les profils d'un manifeste **vérifié** sous `games_dir`.
 ///
-/// `dry_run` ne crée ni dossier ni fichier. Hors dry-run, un refus annule tout le pack avant la
-/// première écriture et rend l'erreur correspondante ([`Error::VersionConflict`],
-/// [`Error::SameVersionConflict`]).
+/// `dry_run` ne crée ni dossier ni fichier. Hors dry-run, un refus de version annule tout le pack
+/// avant la première écriture et rend l'erreur correspondante ([`Error::VersionConflict`],
+/// [`Error::SameVersionConflict`]). Chaque profil est ensuite écrit atomiquement (une erreur E/S en
+/// cours de boucle peut laisser les profils précédents déjà posés ; une nouvelle tentative converge).
 pub fn install(manifest: &Manifest, games_dir: &Path, dry_run: bool) -> Result<Report> {
     manifest.validate()?;
     manifest.check_loaded_bytes()?;

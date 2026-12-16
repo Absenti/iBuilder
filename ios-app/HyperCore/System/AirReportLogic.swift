@@ -388,7 +388,7 @@ enum AirReportLogic {
         let shareText: String
         if measured > 0 {
             let pct = (Double(totals.totalAirEmitted) * 100.0) / Double(measured)
-            shareText = String(format: "%.1f%% (%d/%d)", pct, totals.totalAirEmitted, measured)
+            shareText = String(format: "%.1f%% (%ld/%ld)", pct, totals.totalAirEmitted, measured)
         } else {
             shareText = "n/a"
         }

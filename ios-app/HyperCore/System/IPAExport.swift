@@ -375,7 +375,9 @@ final class IPAExport: ObservableObject {
     /// `withoutShaders`: « Sans les shaders »: the IPA does not carry the shader library (`IBUILDER_EXPORT_NO_SHADERS`).
     /// `withoutRomfs`: « Sans RomFS.img » (`IBUILDER_EXPORT_NO_ROMFS`): the IPA carries no game image; a DirectArchive game's full
     /// image is written beside it (`companionDir`) so that the exported app needs only that RomFS.img, never the container nor the keys.
-    func start(game: GameEntry, signing: ExportSettings.Signing, embed: Bool, withoutShaders: Bool = false, withoutRomfs: Bool = false, entitlements: ExportEntitlements = ExportEntitlements()) {
+    /// `nasLink`: « Sauvegarde NAS », the NAS the exported app sends its saves to: written into the game's folder only while the IPA is
+    /// written (`NASLink.url`), removed whatever the outcome.
+    func start(game: GameEntry, signing: ExportSettings.Signing, embed: Bool, withoutShaders: Bool = false, withoutRomfs: Bool = false, entitlements: ExportEntitlements = ExportEntitlements(), nasLink: NASLink? = nil) {
         guard !running, !preparing else { return }
         running = true
         failure = nil
@@ -448,11 +450,20 @@ final class IPAExport: ObservableObject {
                 return
             }
             let o = await self.options(game: game, signing: signing, fullImage: full, icons: icons, sink: sink, withoutShaders: withoutShaders, withoutRomfs: withoutRomfs, entitlements: entitlements)
+            // the NAS link travels in the game's folder (`documents/games/<id>/`) and is removed as soon as the IPA is written
+            let linkFile = NASLink.url(titleID: game.id)
+            try? FileManager.default.removeItem(at: linkFile)
+            if let nasLink, !nasLink.write(to: linkFile) {
+                await MainActor.run { self.append(String(localized: "NAS des sauvegardes : écriture impossible, l'IPA part sans elle")) }
+            }
             // the add-ons of a .nsp/.xci game are written whole with these keys, so the exported app needs neither their container nor prod.keys
             _ = Engine.loadDirectKeys(reason: "export")
-            var buf = [CChar](repeating: 0, count: 32768)
-            rc = ibuilder_export_ipa(&o.raw, &buf, 32768)
-            text = String(cString: buf)
+            do {
+                defer { try? FileManager.default.removeItem(at: linkFile) }
+                var buf = [CChar](repeating: 0, count: 32768)
+                rc = ibuilder_export_ipa(&o.raw, &buf, 32768)
+                text = String(cString: buf)
+            }
             let (code, report) = (rc, text)
             // an incomplete report has no IPA to go with the image written beside it
             let wroteIPA = code == 0 && report.split(separator: "\n").contains { $0.hasPrefix("ipa=") }

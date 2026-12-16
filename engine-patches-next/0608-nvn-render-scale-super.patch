@@ -1,0 +1,135 @@
+diff --git a/dm/host/loader.c b/dm/host/loader.c
+index 0f3c4fa..26fe177 100644
+--- a/dm/host/loader.c
++++ b/dm/host/loader.c
+@@ -12,6 +12,7 @@
+ #include <libkern/OSCacheControl.h>
+ #include "hle.h"
+ #include "../gfx/nvn/nvn_fstep.h"   // the state page's target and tick unit (FSTEP_UNIT_OFF, nvn_fstep_target_put)
++#include "render_scale.h"   // engine-patches-next 0608: DM_RENDER_SCALE's range, DM_RENDER_SCALE_MAX_SUPER
+ #if TARGET_OS_IPHONE
+ #include <mach/mach.h>
+ #endif
+@@ -721,8 +722,10 @@ void dm_fps_state_apply(void) {
+     // Render scale of the 3D views (the stubs at Tears of the Kingdom's main+0xd5cc0, Breath of the Wild's main+0x1266880, Hades II's render size, Ocarina of Time's view-size
+     // update): 1.0 keeps the game's own size and dynamic resolution; another factor fixes the size at that fraction (DM_RENDER_SCALE, 0.33 to the stub's largest scale: 1.0, or
+     // above for a stub that also raises it, Hades II's 3.0). Independent of the frame step: written at target 0 too
+-    const char *rs = getenv("DM_RENDER_SCALE"); float sc = 1.0f, hi = g_render_scale_max;
+-    if (rs) { char *end; sc = strtof(rs, &end); if (end == rs || *end || !(sc >= 0.33f && sc <= hi)) { LOG("[RED] DM_RENDER_SCALE=%s: must be 0.33 to %.1f; keeping the game's size", rs, hi); sc = 1.0f; } else LOG("%s: 3D views rendered at %.2f of the game's size (DM_RENDER_SCALE)", g_fps_mod, sc); }
++    // 0608: DM_RENDER_SCALE_MAX_SUPER=1 lets a stub held to 1.0 take up to 2.0 (render_scale.h: experimental, only the stubs that multiply the size follow it)
++    const char *rs = getenv("DM_RENDER_SCALE"); float sc = 1.0f, hi = dm_render_scale_top(g_render_scale_max, dm_render_scale_super_env(getenv("DM_RENDER_SCALE_MAX_SUPER")));
++    if (rs) { if (!dm_render_scale_parse(rs, hi, &sc)) { LOG("[RED] DM_RENDER_SCALE=%s: must be 0.33 to %.1f; keeping the game's size", rs, hi); sc = 1.0f; } else LOG("%s: 3D views rendered at %.2f of the game's size (DM_RENDER_SCALE)", g_fps_mod, sc); }
++    if (sc > g_render_scale_max) LOG("[RED] %s: DM_RENDER_SCALE=%.2f above the stub's tried %.1f (DM_RENDER_SCALE_MAX_SUPER=1): experimental; a stub that only lowers the size ignores it, one that multiplies it may outgrow the game's memory", g_fps_mod, sc, g_render_scale_max);
+     memcpy(g_state_page + 0x10, &sc, sizeof sc);
+     // The game's own dynamic resolution, for builds whose stubs read it (the DYNAMIC_RESOLUTION capability of a frame step stub: Ocarina of Time's level function): 1 lets it
+     // run, 0 (the default) holds full resolution. Builds without such a stub ignore the field
+diff --git a/dm/host/render_scale.h b/dm/host/render_scale.h
+new file mode 100644
+index 0000000..20da9e5
+--- /dev/null
++++ b/dm/host/render_scale.h
+@@ -0,0 +1,37 @@
++// engine-patches-next only (0608): DM_RENDER_SCALE's accepted range, and DM_RENDER_SCALE_MAX_SUPER=1 (pure C; dm/host/tests/t_render_scale.c, used by loader.c).
++//
++// DM_RENDER_SCALE reaches a game only through a render-scale stub of its own build (the fixups table's RENDER_SCALE, patch_nso.py), and the loader holds it to that stub's
++// largest scale: 1.0 for the stubs that were only tried lower (Breath of the Wild 1.9.0, Tears of the Kingdom, Ocarina of Time, Pokopia), 3.0 for Hades II's render size.
++// DM_RENDER_SCALE_MAX_SUPER=1 (opt-in) lets a stub held to 1.0 take up to DM_RENDER_SCALE_SUPER_MAX: the stubs that multiply the game's size by the factor (Breath of the Wild,
++// Tears of the Kingdom) then render above the game's own size; the ones that only lower it (Ocarina of Time's below 1.0, Pokopia's index held to the game's own) ignore
++// it and keep the game's size. Experimental: the game sizes its targets from its own memory, and nobody has measured whether a frame at 2.0 still fits there (Breath of the
++// Wild's patches.py: "the per-frame texture pool's size is unknown"). The top keeps the largest side within DM_RENDER_SCALE_SIDE_MAX: the Switch's largest output is 1920
++// wide, so 4096 / 1920 = 2.13, held to 2.0. A stub with a top of its own above 1.0 keeps it.
++#ifndef DM_RENDER_SCALE_H
++#define DM_RENDER_SCALE_H
++#include <stdlib.h>
++
++#define DM_RENDER_SCALE_MIN 0.33f
++#define DM_RENDER_SCALE_SUPER_MAX 2.0f
++#define DM_RENDER_SCALE_SIDE_MAX 4096.0f   // pixels on the longer side at the top scale
++#define DM_RENDER_SCALE_BASE_SIDE 1920.0f  // the Switch's largest output side, the size a stub multiplies at most
++
++static inline int dm_render_scale_super_env(const char *v) { return v && v[0] == '1' && !v[1]; }   // DM_RENDER_SCALE_MAX_SUPER: exactly "1"
++
++// The largest scale DM_RENDER_SCALE may take: the stub's own (1.0 if it has none above), or with the switch 2.0 held to the side cap
++static inline float dm_render_scale_top(float stub_max, int super) {
++    if (!(stub_max >= 1.0f)) stub_max = 1.0f;
++    if (!super || stub_max > 1.0f) return stub_max;
++    float cap = DM_RENDER_SCALE_SIDE_MAX / DM_RENDER_SCALE_BASE_SIDE;
++    return cap < DM_RENDER_SCALE_SUPER_MAX ? cap : DM_RENDER_SCALE_SUPER_MAX;
++}
++
++// DM_RENDER_SCALE's value: 1 and *out set when the whole string is a number from DM_RENDER_SCALE_MIN to top, else 0 (*out untouched: the caller keeps 1.0)
++static inline int dm_render_scale_parse(const char *s, float top, float *out) {
++    if (!s) return 0;
++    char *end; float v = strtof(s, &end);
++    if (end == s || *end || !(v >= DM_RENDER_SCALE_MIN && v <= top)) return 0;
++    *out = v; return 1;
++}
++
++#endif
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+index e7b819c..67b07e8 100644
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -294,6 +294,13 @@ $(B)/t_dualsense_mic: t_dualsense_mic.c ../dualsense_mic_mac.c ../dualsense_mic.
+ dualsense-mic: $(B)/t_dualsense_mic
+ 	$(B)/t_dualsense_mic
+ run: dualsense-mic
++# engine-patches-next/0608: DM_RENDER_SCALE's range and DM_RENDER_SCALE_MAX_SUPER (render_scale.h; pure C, no game profile)
++$(B)/t_render_scale: t_render_scale.c ../render_scale.h | $(B)
++	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_render_scale.c
++.PHONY: render-scale
++render-scale: $(B)/t_render_scale
++	$(B)/t_render_scale
++run: render-scale
+ run: $(B)/t_fpslock
+ $(B)/t_fpslock: t_fpslock.c ../hle_fpslock.c ../hle.h ../dm.h $(GAME_H) | $(B)
+ 	$(CLANG) -O1 -g -Wno-unused-function $(GINC) -o $@ t_fpslock.c ../hle_profile.c
+diff --git a/dm/host/tests/t_render_scale.c b/dm/host/tests/t_render_scale.c
+new file mode 100644
+index 0000000..be7f3d8
+--- /dev/null
++++ b/dm/host/tests/t_render_scale.c
+@@ -0,0 +1,43 @@
++// engine-patches-next 0608: DM_RENDER_SCALE's accepted range and DM_RENDER_SCALE_MAX_SUPER (render_scale.h, as loader.c dm_fps_state_apply uses it)
++#include "render_scale.h"
++#include <math.h>
++#include <stdio.h>
++
++static int fails, checks;
++#define CHECK(what, cond) do { checks++; if (!(cond)) { fails++; printf("FAIL: %s\n", what); } } while (0)
++static int near(float a, float b) { return fabsf(a - b) < 1e-4f; }
++
++int main(void) {
++    CHECK("switch unset", !dm_render_scale_super_env(NULL));
++    CHECK("switch 1", dm_render_scale_super_env("1"));
++    CHECK("switch 0", !dm_render_scale_super_env("0"));
++    CHECK("switch true", !dm_render_scale_super_env("true"));
++
++    CHECK("a stub held to 1.0, no switch: top 1.0 (as before)", near(dm_render_scale_top(1.0f, 0), 1.0f));
++    CHECK("no stub (loader's default 1.0), no switch: 1.0", near(dm_render_scale_top(1.0f, 0), 1.0f));
++    CHECK("Hades II's 3.0, no switch: 3.0 (as before)", near(dm_render_scale_top(3.0f, 0), 3.0f));
++    CHECK("a stub held to 1.0 with the switch: 2.0", near(dm_render_scale_top(1.0f, 1), 2.0f));
++    CHECK("Hades II's 3.0 with the switch: its own 3.0", near(dm_render_scale_top(3.0f, 1), 3.0f));
++    CHECK("a bogus stub top (0) is 1.0", near(dm_render_scale_top(0.0f, 0), 1.0f));
++    CHECK("side cap: 1920 x top stays within 4096", DM_RENDER_SCALE_BASE_SIDE * dm_render_scale_top(1.0f, 1) <= DM_RENDER_SCALE_SIDE_MAX);
++
++    float v, top1 = dm_render_scale_top(1.0f, 0), top2 = dm_render_scale_top(1.0f, 1);
++    v = 1.0f; CHECK("unset: kept", !dm_render_scale_parse(NULL, top1, &v) && v == 1.0f);
++    v = 1.0f; CHECK("0.75 without the switch", dm_render_scale_parse("0.75", top1, &v) && near(v, 0.75f));
++    v = 1.0f; CHECK("1.0 without the switch", dm_render_scale_parse("1.0", top1, &v) && near(v, 1.0f));
++    v = 1.0f; CHECK("1.25 refused without the switch (as before)", !dm_render_scale_parse("1.25", top1, &v) && v == 1.0f);
++    v = 1.0f; CHECK("1.25 with the switch", dm_render_scale_parse("1.25", top2, &v) && near(v, 1.25f));
++    v = 1.0f; CHECK("1.5 with the switch", dm_render_scale_parse("1.5", top2, &v) && near(v, 1.5f));
++    v = 1.0f; CHECK("2.0 with the switch", dm_render_scale_parse("2.0", top2, &v) && near(v, 2.0f));
++    v = 1.0f; CHECK("2.01 refused with the switch", !dm_render_scale_parse("2.01", top2, &v) && v == 1.0f);
++    v = 1.0f; CHECK("3 refused with the switch on a 1.0 stub", !dm_render_scale_parse("3", top2, &v));
++    v = 1.0f; CHECK("3 on Hades II's stub (as before)", dm_render_scale_parse("3", dm_render_scale_top(3.0f, 0), &v) && near(v, 3.0f));
++    v = 1.0f; CHECK("0.33 is the bottom", dm_render_scale_parse("0.33", top2, &v) && near(v, 0.33f));
++    v = 1.0f; CHECK("0.3 refused", !dm_render_scale_parse("0.3", top2, &v));
++    v = 1.0f; CHECK("trailing text refused", !dm_render_scale_parse("1.5x", top2, &v) && v == 1.0f);
++    v = 1.0f; CHECK("empty refused", !dm_render_scale_parse("", top2, &v));
++    v = 1.0f; CHECK("nan refused", !dm_render_scale_parse("nan", top2, &v));
++    v = 1.0f; CHECK("inf refused", !dm_render_scale_parse("inf", top2, &v));
++    printf("t_render_scale: %d/%d checks passed\n", checks - fails, checks);
++    return fails != 0;
++}

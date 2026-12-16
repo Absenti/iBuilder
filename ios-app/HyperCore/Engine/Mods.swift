@@ -5,6 +5,25 @@ import Foundation
 /// switches, deletes and imports.  Applying is the chain's job (stage 2 for code patches, each boot for RomFS
 /// files and cheats).
 enum Mods {
+    /// The graphics mods catalogue shipped with the app (`GraphicsModsCatalogue`): EMPTY on purpose until entries with a source and a licence are reviewed.
+    /// A `mods-catalogue.json` in the app's bundle replaces it.
+    static let catalogueJSON = "[]"
+
+    static var graphicsCatalogue: [GraphicsModEntry] {
+        if let url = Bundle.main.url(forResource: "mods-catalogue", withExtension: "json"), let data = try? Data(contentsOf: url) {
+            return GraphicsModsCatalogue.parse(data)
+        }
+        return GraphicsModsCatalogue.parse(Data(catalogueJSON.utf8))
+    }
+
+    /// The catalogue's entries for this game and the version its build ran with.
+    static func suggestedGraphicsMods(_ titleID: String) -> [GraphicsModEntry] {
+        guard !titleID.isEmpty else { return [] }
+        let all = graphicsCatalogue
+        guard !all.isEmpty else { return [] }
+        return GraphicsModsCatalogue.matches(all, titleID: titleID, gameVersion: String(CompatRecordStore.gameVersion(titleID)))
+    }
+
     struct Switch: Identifiable, Hashable {
         var id: String { name }
         let name: String
@@ -31,6 +50,7 @@ enum Mods {
             let f = ByteCountFormatter()
             f.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
             f.countStyle = .file
+            f.allowsNonnumericFormatting = false
             parts.append(f.string(fromByteCount: bytes))
             return parts.joined(separator: " · ")
         }

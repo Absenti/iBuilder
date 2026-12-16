@@ -1,14 +1,8 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): hle_ldn.c / t_ldn.c: on upstream's control.nacp LocalCommunicationId
-# engine-patches-next only: host/ldn: resolve default LCID from runtime profile (G-1.30a).
-#
-# WHY: In the generic iOS host, DM_GAME_PROGRAM_ID is 0, so ldn_resolve_lcid returned 0 for every game when lcid == UINT64_MAX, breaking room isolation and Switch interoperability.
-# WHAT IT CHANGES: dm/host/hle_ldn.c, dm/host/tests/Makefile, dm/host/tests/t_ldn.c: prefer dm_profile()->program_id when non-zero before falling back to DM_GAME_PROGRAM_ID. Chain identity unchanged.
-#
 diff --git a/dm/host/hle_ldn.c b/dm/host/hle_ldn.c
-index 55ecb19..91437cd 100644
+index bb5b6c3..ced5c32 100644
 --- a/dm/host/hle_ldn.c
 +++ b/dm/host/hle_ldn.c
-@@ -250,7 +250,8 @@ static uint64_t ldn_resolve_lcid(const ldn_ctx *ctx, uint64_t lcid) {
+@@ -251,7 +251,8 @@ static uint64_t ldn_resolve_lcid(const ldn_ctx *ctx, uint64_t lcid) {
      uint64_t nacp_lcid = 0;
      if (dm_control_read(NACP_LOCAL_COMM_ID, &nacp_lcid, sizeof nacp_lcid, NULL, 0) == 0 && nacp_lcid)
          return nacp_lcid;
@@ -19,10 +13,10 @@ index 55ecb19..91437cd 100644
  
  static const char *ldn_ip_str(uint32_t ip_n, char buf[INET_ADDRSTRLEN]) {
 diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
-index c6b571c..dc62ed9 100644
+index 441087c..2a730b8 100644
 --- a/dm/host/tests/Makefile
 +++ b/dm/host/tests/Makefile
-@@ -369,8 +369,8 @@ run: $(B)/t_lan_discovery
+@@ -375,8 +375,8 @@ run: $(B)/t_lan_discovery
  $(B)/t_lan_discovery: t_lan_discovery.m ../lan_discovery.m ../dm_lan_peers.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
  	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_lan_discovery.m -framework Foundation -framework Network
  run: $(B)/t_ldn
@@ -34,10 +28,10 @@ index c6b571c..dc62ed9 100644
  $(B)/t_pctl: t_pctl.c ../hle_misc.c ../hle.h ../dm.h $(GAME_H) | $(B)
  	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pctl.c
 diff --git a/dm/host/tests/t_ldn.c b/dm/host/tests/t_ldn.c
-index ddde116..16ace5d 100644
+index a3d8613..31001e8 100644
 --- a/dm/host/tests/t_ldn.c
 +++ b/dm/host/tests/t_ldn.c
-@@ -442,21 +442,29 @@ static void check_nacp_lcid(void) {
+@@ -495,21 +495,29 @@ static void check_nacp_lcid(void) {
      memcpy(nacp + NACP_LOCAL_COMM_ID + 8, &shared_lcid, sizeof shared_lcid);
      f = fopen(nacp_path, "wb");
      if (f) { fwrite(nacp, 1, sizeof nacp, f); fclose(f); }

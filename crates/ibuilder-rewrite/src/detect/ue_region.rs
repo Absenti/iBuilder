@@ -133,7 +133,7 @@ fn size_store(
 }
 
 /// Offsets of the PLT stubs of the import `name`
-fn plt_stubs(img: &[u8], text_end: i64, name: &str) -> BTreeSet<i64> {
+pub(crate) fn plt_stubs(img: &[u8], text_end: i64, name: &str) -> BTreeSet<i64> {
     fn inner(img: &[u8], text_end: i64, name: &str) -> Option<BTreeSet<i64>> {
         let g32 = |o: usize| {
             img.get(o..o + 4)

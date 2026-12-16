@@ -3,6 +3,8 @@ import UIKit
 import Security
 
 struct SettingsView: View {
+    /// the card to open on (its `.id`), from the search of the Réglages tab
+    var openAt: String?
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var chain: ChainRunner
     @State private var addressSpace: String = "—"
@@ -14,6 +16,7 @@ struct SettingsView: View {
     @State private var passphrase = ""
     @State private var askingPassphrase = false
     @State private var identityStatus = ""
+    @State private var identityTint: Color = Theme.dim
     @State private var identityNote = ""
     @ObservedObject private var pickerLog = PickerLog.shared
     @ObservedObject private var sideStoreCert = SideStoreCertImport.shared
@@ -21,6 +24,7 @@ struct SettingsView: View {
     @State private var copiedDiagnostic = false
     @State private var storage: [Storage.Item] = []
     @State private var saves: [Saves.Entry] = []
+    @State private var savesGeneration = 0
     @State private var exports: [URL] = []
     /// What the last storage or save action did (`ok` false: it failed or was refused), said under « Optimiser le stockage ».
     @State private var freed: (text: String, ok: Bool)?
@@ -92,23 +96,23 @@ struct SettingsView: View {
                             InfoRow(label: "Drapeaux", value: "\(Engine.flagsCatalogue.count) connus")
                         })
 
-                    UpstreamProfilesCard().id("profils")
+                    UpstreamProfilesCard().settingsAnchor("profils")
 
-                    ProfilePacksCard().id("packs")
+                    ProfilePacksCard().settingsAnchor("packs")
 
-                    EngineHostCard().id("moteur")
+                    EngineHostCard().settingsAnchor("moteur")
 
-                    ExportSigningCard().id("export")
+                    ExportSigningCard().settingsAnchor("export")
 
-                    AccessibilityCard().id("accessibilite")
+                    AccessibilityCard().settingsAnchor("accessibilite")
 
-                    accelCard.id("accel")
+                    accelCard.settingsAnchor("accel")
 
-                    metalFXCard.id("metalfx")
+                    metalFXCard.settingsAnchor("metalfx")
 
-                    MemorylessEvidenceCard().id("preuves")
+                    MemorylessEvidenceCard().settingsAnchor("preuves")
 
-                    HCValidateCard().id("hcv")
+                    HCValidateCard().settingsAnchor("hcv")
 
                     // The one button to press when something is wrong: it copies everything.
                     Theme.card(
@@ -128,6 +132,7 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.plain)
                         })
+                    .settingsAnchor("diagnostic")
 
                     VStack(alignment: .leading, spacing: 10) {
                         SectionHeader(title: "Stockage", caption: "par jeu")
@@ -144,7 +149,7 @@ struct SettingsView: View {
                                 .accessibilityIdentifier("settings-storage-feedback")
                         }
                     }
-                    .id("stockage")
+                    .settingsAnchor("stockage")
 
                     Theme.card(
                         VStack(alignment: .leading, spacing: 10) {
@@ -166,6 +171,7 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.plain)
                         })
+                    .settingsAnchor("sauvegardes")
 
                     Theme.card(
                         VStack(alignment: .leading, spacing: 10) {
@@ -203,6 +209,7 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.plain)
                         })
+                    .settingsAnchor("signature")
 
                     Theme.card(
                         VStack(alignment: .leading, spacing: 10) {
@@ -222,6 +229,7 @@ struct SettingsView: View {
                                 .font(.hyper(11)).foregroundStyle(Theme.dim)
                                 .fixedSize(horizontal: false, vertical: true)
                         })
+                    .settingsAnchor("games")
 
                     Theme.card(
                         VStack(alignment: .leading, spacing: 10) {
@@ -232,7 +240,7 @@ struct SettingsView: View {
                     Theme.card(
                         VStack(alignment: .leading, spacing: 10) {
                             SectionHeader(title: "Certificat", caption: "pour jouer dans l'app")
-                            InfoRow(label: "Identité", value: identityStatus, mono: true, tint: Theme.dim)
+                            InfoRow(label: "Identité", value: identityStatus, mono: true, tint: identityTint)
                             HStack(spacing: 8) {
                                 Button {
                                     pickingP12 = true
@@ -245,10 +253,28 @@ struct SettingsView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(readingP12)
+                            }
+                            HStack(spacing: 8) {
+                                ForEach(CertStore.offered) { store in
+                                    Button {
+                                        sideStoreCert.openStore(store)
+                                    } label: {
+                                        Label("\(store.name) (1 tap)", systemImage: "arrow.down.app")
+                                            .font(.hyper(12, .semibold))
+                                            .lineLimit(1).minimumScaleFactor(0.7).padding(.horizontal, 6)
+                                            .frame(maxWidth: .infinity).padding(.vertical, 9)
+                                            .background(RoundedRectangle(cornerRadius: 12).fill(Theme.tint.opacity(0.22)))
+                                            .foregroundStyle(Theme.tint)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            if SideStoreCertImport.runsInLiveContainer {
                                 Button {
-                                    sideStoreCert.openSideStore()
+                                    sideStoreCert.importFromLiveContainer(automatic: false)
+                                    readFacts()
                                 } label: {
-                                    Label("SideStore (1 tap)", systemImage: "arrow.down.app")
+                                    Label("LiveContainer (1 tap)", systemImage: "shippingbox")
                                         .font(.hyper(12, .semibold))
                                         .frame(maxWidth: .infinity).padding(.vertical, 9)
                                         .background(RoundedRectangle(cornerRadius: 12).fill(Theme.tint.opacity(0.22)))
@@ -269,6 +295,7 @@ struct SettingsView: View {
                                 .font(.hyper(11)).foregroundStyle(Theme.dim)
                                 .fixedSize(horizontal: false, vertical: true)
                         })
+                    .settingsAnchor("certificat")
                     .safeFileImporter(isPresented: $pickingP12, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
                         // « Annuler » in the copy picker (ImportMode.copyOnly) comes back as userCancelled: not a failure
                         if case .failure(let error) = result, (error as? CocoaError)?.code != .userCancelled {
@@ -278,25 +305,21 @@ struct SettingsView: View {
                             // read off the main thread through a file coordinator (as ProfilePacksCard does): an iCloud .p12 not on the device is downloaded first
                             readingP12 = true
                             Task {
-                                let (data, reason): (Data?, String?) = await Task.detached { () -> (Data?, String?) in
-                                    let scoped = url.startAccessingSecurityScopedResource()
-                                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                                    var err: NSError?
-                                    var read: Data?
-                                    var readError: Error?
-                                    NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &err) { u in
-                                        do { read = try Data(contentsOf: u) } catch { readError = error }
-                                    }
-                                    return (read, (err ?? readError)?.localizedDescription)
-                                }.value
+                                let (data, reason) = await SideStoreCertImport.readPickedP12(at: url)
                                 readingP12 = false
                                 pendingP12 = data
                                 passphrase = ""
-                                if data == nil {
+                                if let data {
+                                    if CertTeamCheck.opensWithEmptyPassphrase(data) {
+                                        storeP12()
+                                    } else {
+                                        askingPassphrase = true
+                                    }
+                                } else {
                                     identityNote = reason.map { String(localized: "Le fichier .p12 n'a pas pu être lu : \($0)") }
                                         ?? String(localized: "Le fichier .p12 n'a pas pu être lu.")
+                                    askingPassphrase = false
                                 }
-                                askingPassphrase = data != nil
                             }
                         }
                     }
@@ -382,7 +405,7 @@ struct SettingsView: View {
                     // off the main thread, the size the alert announced (not walked again)
                     Task {
                         let n = await Storage.clearExports(bytes: bytes)
-                        freed = (String(localized: "Exports supprimés : \(ByteCountFormatter.string(fromByteCount: n, countStyle: .file))"), true)
+                        freed = (String(localized: "Exports supprimés : \(fileByteText(n))"), true)
                         reloadSaves()
                     }
                 }
@@ -402,8 +425,17 @@ struct SettingsView: View {
             // a library with no game: its list does not change when it finishes loading, the load itself must trigger the measure
             .onChange(of: library.hasLoaded) { _, loaded in if loaded { measureUsage() } }
             .task {
+                guard let openAt else { return }
+                // the sheet is still coming up: its cards have no position before; then again, once the cards above have their final height
+                for delay: UInt64 in [400_000_000, 700_000_000] {
+                    try? await Task.sleep(nanoseconds: delay)
+                    guard !Task.isCancelled else { return }
+                    withAnimation { proxy.scrollTo(openAt, anchor: .top) }
+                }
+            }
+            .task {
                 readFacts()
-                reloadSaves()
+                await reloadSavesAsync()
                 // `-jksvImport <zip or folder>`: the picker's answer for the first game with a save (simulators whose file picker cannot be driven)
                 if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "-jksvImport"), i + 1 < ProcessInfo.processInfo.arguments.count, let first = saves.first {
                     importJKSV(URL(fileURLWithPath: ProcessInfo.processInfo.arguments[i + 1]), into: first)
@@ -484,7 +516,7 @@ struct SettingsView: View {
 
                 // The one accelerator that is not a flag: the switches the engine reads from
                 // Documents/env.txt, and the honest state of DM_NVN_MEMLESS_AB (no motor patch yet).
-                MemorylessModeBlock().id("memless")
+                MemorylessModeBlock().settingsAnchor("memless")
             })
     }
 
@@ -524,13 +556,13 @@ struct SettingsView: View {
                 InfoRow(label: "Mode actif (cet écran)",
                         value: (requested == .a2Direct ? a2 : a1).mode.label, mono: true)
                 InfoRow(label: "Écran (pixels)", value: screenText, mono: true)
-                Text(a1.summary).font(.system(size: 10, design: .monospaced))
+                Text(a1.displaySummary).font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(Theme.text).fixedSize(horizontal: false, vertical: true)
-                Text("A2 demandé : \(a2.mode.label) · \(a2.reason)")
+                Text("A2 demandé : \(a2.mode.label) · \(a2.displayReason)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
                 InfoRow(label: "Gamma (entrée → sortie)", value: gammaText, mono: true, tint: Theme.dim)
-                InfoRow(label: Text(verbatim: "framebufferOnly"), value: "A1 OUI · A2 NON", mono: true, tint: Theme.dim)
+                InfoRow(label: Text(verbatim: "framebufferOnly"), value: "A1 YES · A2 NO", mono: true, tint: Theme.dim)
                 Text("A1 est la voie recommandée : `framebufferOnly` reste YES (la couche n'est qu'une cible de rendu). A2 (`-mfxMode a2`) écrit le drawable et exige une image qui le remplit ; sinon la surface replie en A1.")
                     .font(.hyper(10)).foregroundStyle(Theme.dim)
                     .fixedSize(horizontal: false, vertical: true)
@@ -560,9 +592,9 @@ struct SettingsView: View {
         let buildID = (NSDictionary(contentsOf: Bundle.main.url(forResource: "HyperBuild", withExtension: "plist") ?? URL(fileURLWithPath: "/dev/null")) as? [String: String])?["app_build"] ?? "?"
         let ios = UIDevice.current.systemVersion
         let model = UIDevice.current.model
-        return """
+        let raw = """
         --- iBuilderNX diagnostic ---
-        app        \(build) build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")
+        app        \(build) build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?") (\(buildID))
         device     \(model) · iOS \(ios)
         bundle id  \(s.infoPlistBundleID)
         entitled   \(s.entitledBundleID ?? "illisible")
@@ -578,6 +610,7 @@ struct SettingsView: View {
         --- dernier run ---
         \(RunJournal.tail(RunJournal.chainLog))
         """
+        return LogRedactor.redact(raw)
     }
 
     // MARK: - Sauvegardes
@@ -691,8 +724,7 @@ struct SettingsView: View {
         let r = Saves.exportArchive(save)
         if let url = r.url {
             freed = (String(localized: "Sauvegarde exportée : \(url.lastPathComponent)"), true)
-            exports = Saves.exports()
-            storage = Storage.breakdown()
+            reloadSaves()   // exports and the storage totals, off the main thread
             shareURL = url
         } else {
             freed = (r.message, false)
@@ -704,8 +736,7 @@ struct SettingsView: View {
         let r = Saves.exportArchive(snap, gameName: gameName)
         if let url = r.url {
             freed = (String(localized: "Snapshot exporté : \(url.lastPathComponent)"), true)
-            exports = Saves.exports()
-            storage = Storage.breakdown()
+            reloadSaves()   // exports and the storage totals, off the main thread
             shareURL = url
         } else {
             freed = (r.message, false)
@@ -736,20 +767,25 @@ struct SettingsView: View {
 
     private func showJKSVExport(_ r: JKSV.Outcome) {
         freed = (r.message, r.ok)
-        exports = Saves.exports()
-        storage = Storage.breakdown()
+        reloadSaves()
         if r.ok, let url = r.url { shareURL = url }
     }
 
     private func importJKSV(_ url: URL, into save: Saves.Entry) {
         guard !chain.running else { freed = (String(localized: "Un build ou un jeu tourne : importe quand il est fini."), false); return }
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let r = JKSV.importBackup(from: url, titleID: save.id, gameName: save.name)
-        freed = (r.message, r.ok)
-        if r.ok { SaveSyncCheck.shared.clear(titleID: save.id) }
+        let saveID = save.id
+        let saveName = save.name
         jksvTarget = nil
-        reloadSaves()
+        Task.detached(priority: .userInitiated) {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let r = JKSV.importBackup(from: url, titleID: saveID, gameName: saveName)
+            await MainActor.run {
+                freed = (r.message, r.ok)
+                if r.ok { SaveSyncCheck.shared.clear(titleID: saveID) }
+                reloadSaves()
+            }
+        }
     }
 
     // MARK: - Optimiser le stockage
@@ -862,19 +898,32 @@ struct SettingsView: View {
         confirmOptimize = true
     }
 
-    /// The one reload the card needs: saves, their snapshots, exports and the storage totals.
+    /// The one reload the card needs: saves, their snapshots, exports and the storage totals (computed off main thread).
     private func reloadSaves() {
-        saves = Saves.all(includeWithoutSave: true)
-        exports = Saves.exports()
-        var map: [String: [Saves.Snapshot]] = [:]
-        for save in saves { map[save.id] = Saves.snapshots(for: save.id) }
-        snapshots = map
-        storage = Storage.breakdown()
+        Task { await reloadSavesAsync() }
+    }
+
+    private func reloadSavesAsync() async {
+        savesGeneration += 1
+        let generation = savesGeneration
+        let loaded = await Task.detached(priority: .userInitiated) {
+            let s = Saves.all(includeWithoutSave: true)
+            let ex = Saves.exports()
+            var map: [String: [Saves.Snapshot]] = [:]
+            for save in s { map[save.id] = Saves.snapshots(for: save.id) }
+            let st = Storage.breakdown()
+            return (s, ex, map, st)
+        }.value
+        guard generation == savesGeneration else { return }   // a newer reload started meanwhile: its result is the one shown
+        saves = loaded.0
+        exports = loaded.1
+        snapshots = loaded.2
+        storage = loaded.3
         measureUsage()
     }
 
     private func sizeText(_ n: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: n, countStyle: .file)
+        fileByteText(n)
     }
 
     private func smallPill(_ text: LocalizedStringKey, tint: Color = Theme.text) -> some View {
@@ -918,38 +967,30 @@ struct SettingsView: View {
         var len: Int = 0
         let st = gameapp_identity_status(&len)
         // 0 = no identity, 1 = holding one (its size in len), < 0 = error.
-        identityStatus = st == 1 ? String(localized: "présente (\(len) octets)") : st == 0 ? String(localized: "aucune") : String(localized: "illisible")
+        if st < 0 {
+            identityStatus = String(localized: "illisible")
+            identityTint = Theme.warn
+        } else {
+            let eval = CertTeamCheck.evaluate(identityPresent: st == 1, metadata: CertTeamCheck.loadMetadata())
+            identityStatus = eval.label
+            identityTint = eval.health.isHealthy ? Theme.ok : (eval.health.isProblem ? Theme.warn : Theme.dim)
+        }
     }
 
     /// The .p12 goes straight into the Keychain through the shim; the app never writes it to disk.
     private func storeP12() {
         defer { pendingP12 = nil; passphrase = "" }
         guard let data = pendingP12 else { return }
-        // A passphrase iOS says is wrong never replaces a working certificate. Only that answer refuses: iOS cannot
-        // read a .p12 without a MAC (SideStore's export) or some legacy RC2 ones (errSecDecode), which zsign
-        // (OpenSSL with its legacy provider) signs with, so those are stored as before.
-        var items: CFArray?
-        let options: NSDictionary = [kSecImportExportPassphrase as String: passphrase]
-        if SecPKCS12Import(data as CFData, options, &items) == errSecAuthFailed {
-            identityNote = String(localized: "Mauvaise phrase pour ce .p12 : rien n'a été importé, ton certificat actuel est conservé.")
-            return
-        }
-        let rc = data.withUnsafeBytes { raw -> Int32 in
-            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-            return passphrase.withCString { gameapp_identity_store_bytes(base, data.count, $0) }
-        }
-        if rc == 0 || rc == 1 {
-            identityNote = rc == 0
-                ? String(localized: "certificat importé")
-                : String(localized: "certificat enregistré (stockage protégé)")
-            SideStoreCertImport.shared.lastMessage = ""
-            NotificationCenter.default.post(name: .identityDidChange, object: nil)
-        } else {
-            identityNote = String(localized: "import refusé (code \(Int(rc)))")
-        }
+        let res = SideStoreCertImport.storeManualP12(data, passphrase: passphrase)
+        identityNote = res.message
         readFacts()
-        storage = Storage.breakdown()
-        saves = Saves.all(includeWithoutSave: true)
-        exports = Saves.exports()
+        reloadSaves()
+    }
+}
+
+private extension View {
+    /// The place `scrollTo(id)` brings to the top: it starts above the card, because the sheet's « Fermer » bar covers the first points of the list.
+    func settingsAnchor(_ id: String) -> some View {
+        background { Color.clear.id(id).padding(.top, -56).accessibilityHidden(true) }
     }
 }

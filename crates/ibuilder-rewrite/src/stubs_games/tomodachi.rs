@@ -16,6 +16,7 @@ pub static PORT: GamePort = GamePort {
         &[RulePort {
             stub: frame_step,
             find: None,
+            locate: None,
         }],
     )],
     match_stubs: &[],

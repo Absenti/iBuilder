@@ -19,6 +19,7 @@ pub static PORT: GamePort = GamePort {
         &[RulePort {
             stub: fxr_emitter_rate,
             find: None,
+            locate: None,
         }],
     )],
 };

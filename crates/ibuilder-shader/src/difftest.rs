@@ -126,6 +126,7 @@ fn rewrites(msl: &str, args: &Value) -> Option<Outcome> {
         step!(steps::precise(&cur));
         step!(bit0::bit0_mask(&cur));
         step!(steps::const_subgroup_shuffle(&cur));
+        step!(steps::storage_subword_msl(&cur));
         step!(guards::select_guards(&cur)?);
         step!(ampere::mul_extended(&cur));
         step!(ampere::float_add_msl(&cur)?);

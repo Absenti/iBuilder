@@ -1,0 +1,5 @@
+/* Info.plist strings (docs/LOCALIZATION.md). The brand name is the same in every language. */
+"CFBundleDisplayName" = "iBuilderNX";
+"CFBundleName" = "iBuilderNX";
+"NSLocalNetworkUsageDescription" = "iBuilderNX nutzt das lokale Netzwerk für den lokalen Mehrspielermodus (andere Spieler im selben WLAN finden) und um den HyperForge-Spielserver zu erreichen, dessen Adresse du eingibst.";
+"NSPhotoLibraryAddUsageDescription" = "iBuilderNX sichert die Bildschirmfotos und Videos, die du im Spielmenü aufnimmst, in Fotos. Deine Mediathek wird nicht gelesen.";

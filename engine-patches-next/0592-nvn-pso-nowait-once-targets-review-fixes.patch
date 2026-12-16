@@ -1,25 +1,8 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# engine-patches-next only: gfx/nvn: review fixes of 0590: a block-compressed cube / array / 3D target drawn through its shadow, and the multisample-array and 1D-array types, are once targets too.
-#
-# WHY (iBuilderNX, review of 0590 by Gemini, validated by the lead): 0590 (Mario Kart 8 Deluxe: black race in the app's "Auto" = DM_PSO_NOWAIT) refuses to skip a draw while its pipeline compiles when
-# the pass draws into a cube, cube array, 2D array or 3D colour target (tex_once_target on the attachment's root texture). Two gaps: (1) a block-compressed or depth texture drawn into (a BC6H / BC7
-# environment cube map, a compressed lookup table or volume) is attached through a shadow (bcrt_attach): a MTLTextureType2D texture with no parentTexture, the real texture kept in g_bcrt[k].base.
-# tex_once_target saw a plain 2D target and the draws there were skipped again, and never redrawn; (2) MTLTextureType2DMultisampleArray (NVN 2D_MULTISAMPLE_ARRAY, mtl_tex_init) and
-# MTLTextureType1DArray (dummy textures) were not in the list.
-# WHAT IT CHANGES: dm/gfx/nvn/nvn_mtl.m: tex_once_target also takes the 2D multisample array and the 1D array; nvn_once_target (new) says the same from the game's NVN texture target (3D, 1D array,
-# 2D array, 2D multisample array, cube, cube array); rt_once_target (new, beside bcrt_is) judges a bcrt shadow by its base texture and also by the game texture's NVN target, and the pass setup
-# (rp_begin_ex_, g_pass.once_target) uses it. nvn_once_target is also what engine-patches-next/host/0014 (prog_pend_skip, decided before the pass opens) reads. DM_PSO_SKIP_SAFE=0 still turns the
-# guard off (pso_skip_safe, unchanged). dm/gfx/tests/t_pso_skip_safe.m: tex_once_target on a 2D multisample array and a 1D array (and not a 2D multisample texture), nvn_once_target's table, and the
-# real pass setup (rp_begin) into a BC7 and a BC6H cube face through RGBA32UI views: the attachment is a 2D shadow (bcrt_attach), which 0590's test alone calls a plain 2D texture, and
-# g_pass.once_target is 1; a BC7 2D array through its shadow likewise; a plain 2D BC7 texture through its shadow is not a once target; an RGBA8 cube face is. 31 -> 47 checks (on), 9 (off). With
-# 0590's code (call site and type list reverted) 5 of them fail. The Makefile defines PSS_PEND when the nvn_mtl.m it compiles carries host/0014 (a tree with the host-level patches applied): the test then
-# also runs host/0014's prog_pend_skip cases (that code is not in this tree; see host/0014). Chain identity unchanged. Not verified on the iPhone.
-#
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 8fc354a..7b226eb 100644
+index 771de98..d1a55fa 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -10289,7 +10289,14 @@ static int tex_once_target(id<MTLTexture> t) {
+@@ -11767,7 +11767,14 @@ static int tex_once_target(id<MTLTexture> t) {
      if (!t) return 0;
      id<MTLTexture> root = t; while (root.parentTexture) root = root.parentTexture;
      MTLTextureType tt = root.textureType;
@@ -35,7 +18,7 @@ index 8fc354a..7b226eb 100644
  }
  static struct { uint32_t cfmt[8], dfmt, sfmt, samples; int hd, hs; NSUInteger tw, th; uint64_t serial; int layered; uint8_t bare, has_color, once_target;
      const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
-@@ -11022,6 +11029,14 @@ static int bcrt_view(id<MTLTexture> base, const view_t *v, MTLPixelFormat *pf_ou
+@@ -12500,6 +12507,14 @@ static int bcrt_view(id<MTLTexture> base, const view_t *v, MTLPixelFormat *pf_ou
  static bcrt_t g_bcrt[8];
  static __strong id<MTLTexture> g_bcrt_sh[8]; static __strong id<MTLBuffer> g_bcrt_buf[8];
  static int bcrt_is(id<MTLTexture> t) { for (int i = 0; i < g_nbcrt; i++) if (t && g_bcrt[i].shadow == t) return 1; return 0; }
@@ -50,7 +33,7 @@ index 8fc354a..7b226eb 100644
  static void bcrt_flush(void) {
      int n = g_nbcrt; g_nbcrt = 0;
      for (int i = 0; i < n; i++) { bcrt_t e = g_bcrt[i]; g_bcrt[i] = (bcrt_t){0};
-@@ -11502,7 +11517,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+@@ -12986,7 +13001,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
          g_pass.bare = (uint8_t)bare;
          for (int i = 0; i < R.rt.n && i < 8; i++) { id<MTLTexture> t = R.rt.color[i] ? pd.colorAttachments[i].texture : nil;
              if (t) { g_pass.cfmt[i] = (uint32_t)t.pixelFormat; g_pass.samples = (uint32_t)t.sampleCount; g_pass.has_color = 1;
@@ -60,7 +43,7 @@ index 8fc354a..7b226eb 100644
          g_pass.hd = dt != nil; g_pass.hs = stt != nil;
          g_pass.dfmt = dt ? (uint32_t)dt.pixelFormat : 0; g_pass.sfmt = stt ? (uint32_t)stt.pixelFormat : 0;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 067f1c8..eb919f5 100644
+index ea0ad57..7ee4e23 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
 @@ -203,8 +203,10 @@ t_oom_relief: t_oom_relief.m $(MTL_T_DEP)

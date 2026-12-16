@@ -18,6 +18,7 @@ pub static PORT: GamePort = GamePort {
         &[RulePort {
             stub: job_pool_wake,
             find: None,
+            locate: None,
         }],
     )],
 };

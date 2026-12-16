@@ -1,54 +1,8 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
-# Re-cut note: RECUT: bind_vbufs / pull_layout_fill: upstream's per-draw proof kept; our pool-end fallback (vbuf_fallback_bytes, vbuf_skip_note, vbuf_path_note) re-added on the new g_bind_vbuf_cache / want code
-#
-# --- header of the shipped patch (engine-patches/0506-nvn-vbuf-mapped-bytes-upstream-plus-pool-end-fallback.patch), unchanged ---
-# nvn/vertex: upstream's "bind the mapped bytes a draw reads" (nxnative c96c45e9 + 79555b67), plus iBuilder's safety net: a stream whose read range cannot be proven is bound up
-# to its pool's end instead of having its draw skipped
-#
-# Replaces the first engine-patches/0506 (nvn-vbuf-clamp-to-pool-end). That one ran South Park on the owner's iPhone 15 Pro, and was the base of 0507-0509.
-# Upstream:  https://github.com/seedds/nxnative commits c96c45e9b010d90675903001068a43365ada51ab "nvn/vertex: bind the mapped bytes a draw reads" and
-#            79555b67629b285bb2aecfc00b9938d28662dd78 "nvn/vertex: bind the mapped bytes of indexed draws" (2026-11-21, seedds; MIT, Copyright (c) 2026 seedds and
-#            contributors, the attribution kept as the licence asks). Taken: their dm/gfx/nvn and dm/gfx/tests parts, which apply to our tree unchanged.
-#            Not taken: the README / docs lines of 79555b67, and the commit between them (e74c3fa7, PR #843: the South Park game table, Snowdrop cache decoding, allocator
-#            patches) — it changes the shader chain and is not about vertex streams.
-# WHY: Snowdrop (South Park: The Fractured But Whole, 01008F2005154000) binds vertex buffers from offsets inside a buffer with the whole buffer's size. The declared range runs past
-#   the pool's end, the host's full-range lookup failed, and the draws were skipped: blank character preview, missing loading indicator, the title flickering, frames with no draw.
-# WHAT IT CHANGES (dm/gfx/nvn/nvn_mtl.m, nvn_feedback.inc, nvn_geometry.inc, nvn_tess.inc, hle_nvn.c; tests):
-#   * Upstream:
-#     - bind_vbufs and pull_layout_fill take the draw (dw / di). When the full lookup fails, vbuf_draw_bytes proves the bytes this draw reads: its vertex and instance ranges, or
-#       the min / max of a direct indexed draw's CPU-readable indices plus base vertex (vbuf_index_last). Not when the indices have pending writes or the pools are sparse.
-#     - Those bytes are bound (not cached) and also bound format conversion (g_vbuf_prefix_mask / g_vbuf_prefix_bytes).
-#     - The cache key includes the size.
-#     - Unknown or out-of-pool ranges are rejected.
-#   * Ours (the fallback): vbuf_fallback_bytes. When the proof gives no range (indirect or multi-draws, pending index writes, a negative effective index, sparse pools, a format of
-#     unknown size, an unaligned stream) and the stream's START lies in a pool, the stream is bound up to that pool's end; format conversion is bounded the same way.
-#     A range PROVEN to reach past the pool stays skipped, as upstream: a fetch past the buffer would fault.
-#   * DM_NVN_VBUF_CLAMP:
-#     - 1 (default): the fallback;
-#     - 0: no fallback, upstream exactly;
-#     - 2: also bind up to the pool's end when the proof says the draw reads past it (the first 0506's behaviour).
-#   * Logged, counted, at 1, 2, 4, 8, ...:
-#     - "vertex stream S at A: bound the bytes the draw reads (upstream): N of M declared bytes (K so far)";
-#     - "... bound up to the pool's end (fallback): ...".
-#     Skipped draws: vbuf_skip_note replaces RED_ONCE 158 at its three call sites. It keeps the "is in no memory pool; draw skipped" wording, and adds the size, whether the start
-#     is in a pool, the nearest pools and a running count. mtl_vbuf_skips feeds the slow-frame row @vbuf_skips (hle_nvn.c, weak reference).
-# DEFAULT: the fallback on.
-# Shader chain: not touched (b24b25240cad; dmsh_chain.h unchanged).
-# Tests (M1 Pro):
-#   - t_vbuf: upstream's, 143 checks, 0 failed in both runs. check_t_vbuf now runs it with DM_NVN_VBUF_CLAMP=0: its expectations are upstream's. With the fallback, its 4 unproven
-#     cases (indirect draw, negative index, pending index copy, twice) are bound instead of skipped, as intended.
-#   - t_pull: upstream's call-site change, 434/0.
-#   - t_vbuf_clamp: rewritten for the fallback, 11/0 in modes 1, 0 and 2 (make check_t_vbuf_clamp).
-#   NOT run on a device in this form; no host dylib built.
-# 0507, 0508 and 0509 do not apply to this patch without fuzz: rebased copies (context only, same behaviour) are target/agent-work/southpark/rebased-050[789]-*.patch.
-# Checked: base + this + the three rebased, --fuzz=0, gives the tested tree byte for byte; paches/0007 -> 0008 still apply on top; dmsh_chain.py prints b24b25240cad.
-
 diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
-index 06545ab..777beef 100644
+index b78b91f..f13fc25 100644
 --- a/dm/gfx/nvn/hle_nvn.c
 +++ b/dm/gfx/nvn/hle_nvn.c
-@@ -3900,6 +3900,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+@@ -3917,6 +3917,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
              trow(f, "@call_ms", (t0 - g_t0_ns) / 1e6);
          }
          trow(f, "@passes", (double)(ps - prev_pass)); trow(f, "@draws", (double)(dr - prev_draw));
@@ -70,7 +24,7 @@ index 7d86613..194e8f3 100644
      args_dirty_all();encode_args(en,vs,0,1);enc_r_vbuf(en,14,job);
      for(int b=0;b<4;b++)if(vs->tf_stride[b])enc_r_vbuf(en,TF_SLOT+b,dst[b]);
 diff --git a/dm/gfx/nvn/nvn_geometry.inc b/dm/gfx/nvn/nvn_geometry.inc
-index cfef668..d25976e 100644
+index e4f55c8..70220c4 100644
 --- a/dm/gfx/nvn/nvn_geometry.inc
 +++ b/dm/gfx/nvn/nvn_geometry.inc
 @@ -142,7 +142,7 @@ static __attribute__((noinline, cold)) void vertex_dump(__unsafe_unretained NvSh
@@ -83,10 +37,10 @@ index cfef668..d25976e 100644
      enc_r_draw_instanced(en, MTLPrimitiveTypePoint, lo, span, 1, (uint32_t)info[3]); enc_r_end(en);
      mdi_wait();
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 3d33baa..c1b0ed1 100644
+index cc2d95c..38f39be 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -2473,6 +2473,54 @@ static int mtl_gpu_addr_len_why(uint64_t addr, uint64_t len, void **buf, uint64_
+@@ -2972,6 +2972,54 @@ static int mtl_gpu_addr_len_why(uint64_t addr, uint64_t len, void **buf, uint64_
      return mtl_lookup_why(addr, len, why, buf, off, gpu, blen);
  }
  
@@ -141,7 +95,7 @@ index 3d33baa..c1b0ed1 100644
  // ---------- Submission ----------
  // For visibility (kind 3), vis holds the slot list, or v = 1 marks a single buffer in vis and slot index in type. seg records the segment at encoding (sub_cut).
  typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; void *vis; uint32_t seg; uint64_t copy_end; } post_op;
-@@ -14329,9 +14377,18 @@ static int bind_vbufs_(__unsafe_unretained id<MTL4RenderCommandEncoder> en, cons
+@@ -15834,9 +15882,18 @@ static int bind_vbufs_(__unsafe_unretained id<MTL4RenderCommandEncoder> en, cons
                      g_vbuf_prefix_bytes[s] = bytes;
                      PD("v %llu stream %d at %#llx: mapped %llu of %llu declared bytes for this draw", g_stat_pass, s,
                         (unsigned long long)addr, (unsigned long long)bytes, (unsigned long long)size);
@@ -160,7 +114,7 @@ index 3d33baa..c1b0ed1 100644
                  if (bad < 0 && used >> s & 1) bad = s;   // a stale stream no input reads is no matter
                  continue;
              }
-@@ -14379,7 +14436,11 @@ static void pull_layout_fill(pull_layout *Lp, const nvn_refl *rf, const p_draw *
+@@ -15884,7 +15941,11 @@ static void pull_layout_fill(pull_layout *Lp, const nvn_refl *rf, const p_draw *
                      const pc_ent *c = pc_get(addr, size); if (c && c->buf == (__bridge id<MTLBuffer>)mb) { m->pc = *c; vbp_insert(gen, c); } else m->pc.hi = 0; }
              } else {
                  uint64_t bytes = !(addr & 3) ? vbuf_draw_bytes(st, rf, dw, di) : 0;
@@ -173,7 +127,7 @@ index 3d33baa..c1b0ed1 100644
              }
          }
          uint32_t l = (uint32_t)(gpu & 3);
-@@ -28001,7 +28062,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -29751,7 +29812,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
      else if (!g_mtk.on) {
          int bad = bind_vbufs_(en, vertex, g_geo_vrange ? g_geo_vrange : dw, g_geo_vrange ? NULL : di, vbuf_bias);
          if (bad >= 0) {
@@ -183,10 +137,10 @@ index 3d33baa..c1b0ed1 100644
                 (unsigned long long)S.vbuf[bad].address, (unsigned long long)S.vbuf[bad].size);
              return;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 8318a91..abbd88c 100644
+index 6fba354..e60fc5b 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -447,6 +447,11 @@ t_pool_chunks: $(OBJ_DIR)/t/t_pool_chunks.m.o $(MTL_T_OBJ)
+@@ -448,6 +448,11 @@ t_pool_chunks: $(OBJ_DIR)/t/t_pool_chunks.m.o $(MTL_T_OBJ)
  	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
  t_pool_retire: $(OBJ_DIR)/t/t_pool_retire.m.o $(MTL_T_OBJ)
  	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
@@ -198,7 +152,7 @@ index 8318a91..abbd88c 100644
  check_t_pool_retire: RUN_ENV = MTL_DEBUG_LAYER=1
  t_gmem_words: $(OBJ_DIR)/t/t_gmem_words.m.o $(MTL_T_OBJ)
  	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
-@@ -617,6 +622,9 @@ check_t_vbuf: t_vbuf
+@@ -618,6 +623,9 @@ check_t_vbuf: t_vbuf
  	DM_NVN_VBUF_CACHE=0 MTL_DEBUG_LAYER=1 ./t_vbuf
  t_geometry: $(OBJ_DIR)/t/t_geometry.m.o $(MTL_T_OBJ)
  	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)

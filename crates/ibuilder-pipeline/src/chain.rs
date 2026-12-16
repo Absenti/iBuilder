@@ -15,7 +15,7 @@ use crate::error::{PipelineError, Result};
 use crate::markers::{note_killed_run, restart_for_shaders, take_continue, write_pipeline_boot};
 use crate::memory::mem_line;
 use crate::profile::{
-    drop_exefs, invalidate_previous_build, profile_modules, save_game_icon, save_game_identity,
+    drop_exefs, invalidate_previous_build, profile_modules_in, save_game_icon, save_game_identity,
 };
 use crate::rewrite::{do_rewrite, patched_dir};
 use crate::settings::write_launcher_settings;
@@ -641,7 +641,8 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
     if ctx.cancelled() {
         return stopped(ctx, "the end of stage 0 (the profile)");
     }
-    if let Some(mods) = profile_modules(ctx)
+    let exe_dir = PathBuf::from(ctx.cfg.get_or("exe_dir", ""));
+    if let Some(mods) = profile_modules_in(ctx, &exe_dir)
         && Some(mods.as_str()) != ctx.cfg.get("modules")
     {
         ctx.log(&format!(
@@ -839,7 +840,7 @@ pub fn reassemble_only(ctx: &mut Ctx) -> Result<ChainReport> {
     }
     let _ = crate::settings::apply_game_settings(ctx);
     let _ = crate::settings::apply_env_files(ctx);
-    let modules: Vec<String> = match profile_modules(ctx) {
+    let modules: Vec<String> = match profile_modules_in(ctx, &flat) {
         Some(m) => m.split_whitespace().map(String::from).collect(),
         None => crate::assemble::flat_modules(&flat, &ctx.cfg.modules()),
     };

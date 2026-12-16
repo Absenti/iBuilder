@@ -12,7 +12,7 @@ use ibuilder_a64::asm::{self, b};
 
 pub static PORT: GamePort = GamePort {
     profile: "0400A3A01EE4C000",
-    digest: "76a28983a6a7109b",
+    digest: "acdb884974c84dd1",
     frame_step: &[("76a489f3bd3642fa5e18bd83d32c98ba", render_scale)], // v655360 (2.0.1) main
     stubs: &[],
     match_frame_step: &[],
@@ -22,15 +22,15 @@ pub static PORT: GamePort = GamePort {
 const INDEX_STORE: i64 = 0x22cf68; // strb w0, [x19, #0x2a]
 
 /// the stub's words; None is `adrp x16, state page`
-const WORDS: [Option<u32>; 24] = [
+const WORDS: [Option<u32>; 26] = [
     Some(0xa9bd47f0), // stp x16, x17, [sp, #-0x30]!
     Some(0xad00c7f0), // stp q16, q17, [sp, #0x10]
     None,             // adrp x16, state page
     Some(0xb9401211), // ldr w17, [x16, #0x10]     the host scale's bits
-    Some(0x34000231), // cbz w17, keep            unset
+    Some(0x34000271), // cbz w17, keep            unset (engine-patches-next/0577: +0x4c, keep)
     Some(0x52a7f010), // mov w16, #0x3f800000     1.0
     Some(0x6b10023f), // cmp w17, w16
-    Some(0x540001c2), // b.hs keep               1.0 or over: the game's own index
+    Some(0x54000202), // b.hs keep               1.0 or over: the game's own index
     Some(0x1e270230), // fmov s16, w17
     Some(0x1e302a10), // fadd s16, s16, s16        2 x scale
     Some(0x1e2e1011), // fmov s17, #1.0
@@ -38,6 +38,8 @@ const WORDS: [Option<u32>; 24] = [
     Some(0x1e27d011), // fmov s17, #30.0
     Some(0x1e310a10), // fmul s16, s16, s17        x 30
     Some(0x1e200211), // fcvtns w17, s16          to the nearest step
+    Some(0x7100023f), // cmp w17, #0
+    Some(0x1a91b3f1), // csel w17, wzr, w17, lt     clamp < 0.5 scales (0.33 / 0.4) to 0 instead of wrapping unsigned lo to 30 (0565)
     Some(0x528003d0), // mov w16, #30
     Some(0x6b10023f), // cmp w17, w16
     Some(0x1a903231), // csel w17, w17, w16, lo     at most 30 (1920x1080)

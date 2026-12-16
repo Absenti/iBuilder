@@ -466,7 +466,7 @@ final class ChainRunner: ObservableObject {
         buildOpts.build_gentle = gentleBg ? 1 : 0
         buildOpts.build_gentle_live = 1
         buildOpts.adaptive_thermal = (gentleBg || AppSettings.bool("adaptive_thermal", default: false)) ? 1 : 0
-        switch AppSettings.string("fast_boot_shaders") ?? "off" {
+        switch AppSettings.resolveFastBootShaders() {
         case "seen": buildOpts.fast_boot = UInt8(IBUILDER_FAST_BOOT_SEEN)
         case "no_effects": buildOpts.fast_boot = UInt8(IBUILDER_FAST_BOOT_NO_EFFECTS)
         default: buildOpts.fast_boot = UInt8(IBUILDER_FAST_BOOT_OFF)
@@ -602,6 +602,8 @@ final class ChainRunner: ObservableObject {
                 return
             }
 
+            // Refresh Rust's certificate-presence flag so dlopen failure diagnostics distinguish no .p12 vs wrong .p12.
+            _ = gameapp_identity_status(nil)
             // stage 3 compacts and appends the CAS translation cache: no NAS delta export or import meanwhile (G-2.8)
             await ShaderDeltaSyncLogic.CasAccess.shared.acquire()
             let rc = config.path.withCString { ibuilder_run_chain(handle, $0) }
@@ -811,10 +813,156 @@ final class ChainRunner: ObservableObject {
         callback?(rc)
     }
 
+    /// Re-signs only the already-built framework binary with the current Keychain `.p12` (`gameapp_sign_framework_again`),
+    /// without reassembling the engine host or touching modules/shaders. Signs a staged copy first and swaps atomically so
+    /// a failure leaves the previous framework intact.
+    func resignFramework(for titleID: String, onComplete: ((Int32) -> Void)? = nil) {
+        guard !running, !ExportedGame.isPlayer else {
+            onComplete?(1)
+            return
+        }
+        onReassembleFinished = onComplete
+        let tid = titleID.uppercased()
+        running = true
+        lastRunWasReassembly = true
+        lastRunWasPlay = false
+        stopping = false
+        stopRequest = 0
+        resetStopWanted()
+        clearPendingLines()
+        lines = []
+        stageText = String(localized: "re-signature du jeu…")
+        stageFraction = 0.2
+        lastResult = ""
+        lastRC = nil
+        lastRunGameID = tid
+        lastRunContainer = nil
+        let docsURL = Engine.documents
+        Task { @MainActor in
+            guard await ShaderPrep.shared.quiesceForEnvironmentChange() else {
+                self.finishReassemble(rc: 1, text: String(localized: "échec re-signature"),
+                                      result: String(localized: "la préparation des shaders ne s'est pas arrêtée à temps"),
+                                      extra: nil, ranJournal: false)
+                return
+            }
+            RunJournal.begin(game: nil)
+            self.session.hold("re-signature")
+            Task.detached(priority: .userInitiated) {
+                if case .failed(let why) = BuildSlots.activate(titleID: tid) {
+                    await MainActor.run {
+                        self.finishReassemble(rc: 1, text: String(localized: "échec re-signature"), result: why, extra: nil, ranJournal: true)
+                    }
+                    return
+                }
+                let fm = FileManager.default
+                let fwDir = docsURL.appendingPathComponent("DmGameProbe.framework", isDirectory: true)
+                let exeURL = fwDir.appendingPathComponent("DmGameProbe")
+                let stagingRoot = docsURL.appendingPathComponent(".resign", isDirectory: true)
+                let stagedDir = stagingRoot.appendingPathComponent("DmGameProbe.framework", isDirectory: true)
+                let oldDir = stagingRoot.appendingPathComponent("DmGameProbe.framework.old", isDirectory: true)
+                // If an earlier swap failed twice (move + rollback), recover the original before wiping .resign.
+                if !fm.fileExists(atPath: fwDir.path), fm.fileExists(atPath: oldDir.path) {
+                    try? fm.moveItem(at: oldDir, to: fwDir)
+                }
+                guard fm.fileExists(atPath: exeURL.path) else {
+                    await MainActor.run {
+                        self.finishReassemble(rc: 11, text: String(localized: "échec re-signature"),
+                                              result: String(localized: "framework du jeu introuvable"),
+                                              extra: nil, ranJournal: true)
+                    }
+                    return
+                }
+                try? fm.removeItem(at: stagingRoot)
+                do {
+                    try fm.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
+                    try fm.copyItem(at: fwDir, to: stagedDir)
+                } catch {
+                    if fm.fileExists(atPath: oldDir.path) {
+                        try? fm.removeItem(at: stagedDir)
+                    } else {
+                        try? fm.removeItem(at: stagingRoot)
+                    }
+                    let msg = error.localizedDescription
+                    await MainActor.run {
+                        self.finishReassemble(rc: 11, text: String(localized: "échec re-signature"), result: msg, extra: msg, ranJournal: true)
+                    }
+                    return
+                }
+                let rc: Int32 = stagedDir.path.withCString { dirCStr in
+                    "DmGameProbe".withCString { exeCStr in
+                        gameapp_sign_framework_again(dirCStr, exeCStr)
+                    }
+                }
+                guard rc == 0 else {
+                    try? fm.removeItem(at: stagingRoot)
+                    let why = Self.resignFailureReason(rc)
+                    await MainActor.run {
+                        self.finishReassemble(rc: rc, text: String(localized: "échec re-signature"), result: why, extra: why, ranJournal: true)
+                    }
+                    return
+                }
+                do {
+                    try fm.moveItem(at: fwDir, to: oldDir)
+                    do {
+                        try fm.moveItem(at: stagedDir, to: fwDir)
+                    } catch {
+                        try? fm.moveItem(at: oldDir, to: fwDir)
+                        throw error
+                    }
+                } catch {
+                    if fm.fileExists(atPath: oldDir.path) {
+                        try? fm.removeItem(at: stagedDir)
+                    } else {
+                        try? fm.removeItem(at: stagingRoot)
+                    }
+                    let msg = error.localizedDescription
+                    await MainActor.run {
+                        self.finishReassemble(rc: 11, text: String(localized: "échec re-signature"), result: msg, extra: msg, ranJournal: true)
+                    }
+                    return
+                }
+                try? fm.removeItem(at: stagingRoot)
+                let stampURL = docsURL.appendingPathComponent("gameapp.framework")
+                if let stamp = try? String(contentsOf: stampURL, encoding: .utf8),
+                   FrameworkCheck.isExportOnly(stamp) {
+                    let updated = FrameworkCheck.removingExportOnlySignature(stamp)
+                    try? updated.write(to: stampURL, atomically: true, encoding: .utf8)
+                }
+                BuildSlots.captureActive()
+                await MainActor.run {
+                    self.finishReassemble(rc: 0, text: String(localized: "jeu re-signé"),
+                                          result: String(localized: "re-signature réussie"),
+                                          extra: nil, ranJournal: true)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func resignFailureReason(_ rc: Int32) -> String {
+        switch rc {
+        case 11: return String(localized: "framework ou profil illisible")
+        case 12, 13: return String(localized: "aucun certificat .p12 importé dans l'app")
+        case 14: return String(localized: "la phrase du .p12 est trop longue")
+        case 20: return String(localized: "zsign a refusé la signature (certificat invalide ou expiré)")
+        case 21: return String(localized: "re-signature annulée")
+        default: return String(localized: "code \(rc)")
+        }
+    }
+
     /// Sets exactly the switches the flags name — and says, in the run log, which flags wait for an
     /// engine switch and which were decided against (with the reason).  No "bientôt" anywhere.
     private func setAccelerators(word: UInt32, gameID: String?) {
-        let (env, skipped) = Engine.acceleratorEnvForRun(word: word, gameID: gameID)
+        var (env, skipped) = Engine.acceleratorEnvForRun(word: word, gameID: gameID)
+        if let gid = gameID, !gid.isEmpty {
+            let gpuPre = GpuArchivePrepLogic.consumeArmedPrecompile(gameDir: Engine.gameDir(gid))
+            if !gpuPre.isEmpty {
+                let preKeys = Set(gpuPre.map(\.0))
+                env.removeAll { preKeys.contains($0.0) }
+                env.append(contentsOf: gpuPre)
+                lines.append("archive GPU : pré-compilation complète demandée pour ce lancement (DM_PSO_PREPARE_PERCENT=100)")
+                RunJournal.app("archive GPU (\(gid)) : pré-compilation complète activée pour ce lancement")
+            }
+        }
         let nextKeys = Set(env.map(\.0))
         for stale in activeAcceleratorKeys where !nextKeys.contains(stale) {
             unsetenv(stale)
@@ -866,6 +1014,19 @@ final class ChainRunner: ObservableObject {
         lines = []
         // After the reset above: the run log must open on the switches, never on a stale list.
         setAccelerators(word: playWord, gameID: lastRunGameID)
+        for (name, value) in InGameMenuLocalization.environmentPairs() {
+            setenv(name, value, 1)
+        }
+        #if os(iOS)
+        let pendingPurgeCapMB: Int = {
+            guard let gid = lastRunGameID,
+                  let rawPurge = GameSettingsFile.effective(gid, "mem_purge_mb")?.value,
+                  let capMB = Int(rawPurge), capMB > 0 else { return 0 }
+            return capMB
+        }()
+        #else
+        let pendingPurgeCapMB = 0
+        #endif
         DynamicScaleGovernor.shared.prepareBootEnvironment(gameID: lastRunGameID)
         stageText = String(localized: "démarrage du jeu…")
         stageFraction = 0
@@ -914,6 +1075,12 @@ final class ChainRunner: ObservableObject {
         // without it that launch saw no run at all, and the flag doctor's test boot and the engine host on trial had no verdict.
         RunJournal.begin(game: lastRunGameID, bootOnly: true)
         Task.detached(priority: .userInitiated) {
+            #if os(iOS)
+            if pendingPurgeCapMB > 0 {
+                let purged = PreLaunchMemoryPurge.run(capMB: pendingPurgeCapMB)
+                RunJournal.app("purge mémoire pré-lancement : \(purged) Mo libérés (plafond \(pendingPurgeCapMB) Mo)")
+            }
+            #endif
             let rc = gameapp_run_chain()
             await MainActor.run {
                 // the chain came back, so this process was not killed: the marker goes even on a path of the chain that left it
@@ -1058,6 +1225,9 @@ final class ChainRunner: ObservableObject {
     nonisolated static let provisionalUpstreamOffLine = "profil : provisoire (déduit du jeu) — Réglages › Profils en ligne pourrait en trouver un"
 
     nonisolated static func profileSourceLine(_ text: String) -> String? {
+        if text.hasPrefix("preflight warning: EXPERIMENTAL: this game's code is a 32-bit") {
+            return "jeu 32 bits : mode expérimental (profil deviné), il peut ne pas démarrer ou s'arrêter en cours de partie"
+        }
         guard text.hasPrefix("profile source: ") else { return nil }
         let rest = text.dropFirst("profile source: ".count)
         if rest.hasPrefix("registered") { return "profil : table embarquée dans l'app (jeu connu)" }

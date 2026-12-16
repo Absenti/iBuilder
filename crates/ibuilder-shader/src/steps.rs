@@ -551,3 +551,160 @@ pub fn mesh_subgroup_noinline(src: &str) -> Cow<'_, str> {
         },
     }
 }
+
+/// dmsh_rewrite.storage_subword_msl (nxnative fdbc3d0d): preserve byte and half-word alignment
+/// in bounded storage stores lowered to read/modify/CAS loops on 32-bit words.
+pub fn storage_subword_msl(src: &str) -> Cow<'_, str> {
+    if !contains(src, "dmsh_sparse_storage_load") || !contains(src, "insert_bits") {
+        return Cow::Borrowed(src);
+    }
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?m)^(?P<i> *)uint (?P<word>_\d+) = uint\(int\(uint\((?P<offset>\w+)\) >> uint\(2\)\)\);\n",
+            r"(?P<i2> *)int (?P<lane>_\d+) = (?P<offset2>\w+) & 3;\n",
+            r"(?P<i3> *)int (?P<shift>_\d+) = (?P<lane2>_\d+) << 3;\n",
+            r"(?P<i4> *)bool (?P<again>_\d+);\n",
+            r"(?P<i5> *)do\n",
+            r"(?P<i6> *)\{\n",
+            r"(?P<i7> *)    int (?P<index>_\d+) = int\((?P<word2>_\d+)\);\n",
+            r"(?P<i8> *)    bool (?P<valid>_\d+) = \(uint\((?P<index2>_\d+)\) (?P<lower>\+ [^;\n]+)\) < (?P<upper>[^;\n]+);\n",
+            r"(?P<i9> *)    float (?P<old>_\d+) = as_type<float>\(dmsh_sparse_storage_load\((?P<valid2>_\d+), uint\((?P<index3>_\d+)\), ",
+            r"(?P<meta>[^,\n]+), (?P<valid3>_\d+) \? (?P<buf>[^?\n]+?)\[(?P<valid4>_\d+) \? (?P<index4>_\d+) : 0\] : 0u\)\);\n",
+            r"(?P<i10> *)    int (?P<new>_\d+) = int\(insert_bits\(as_type<uint>\((?P<old2>_\d+)\), uint\((?P<value>\w+)\), uint\((?P<shift2>_\d+)\), (?P<bits>8|16)u\)\);\n",
+            r"(?P<i11> *)    int (?P<swapindex>_\d+) = int\((?P<word3>_\d+)\);\n",
+            r"(?P<i12> *)    bool (?P<swapvalid>_\d+) = \(uint\((?P<swapindex2>_\d+)\) (?P<lower2>\+ [^;\n]+)\) < (?P<upper2>[^;\n]+);\n",
+            r"(?P<i13> *)    uint (?P<want>_\d+) = as_type<uint>\((?P<old3>_\d+)\);\n",
+            r"(?P<i14> *)    uint (?P<replacement>_\d+) = uint\((?P<new2>_\d+)\);\n",
+            r"(?P<i15> *)    uint (?P<result>_\d+);\n",
+            r"(?P<i16> *)    if \((?P<swapvalid2>_\d+)\)\s*\{\s*",
+            r"uint (?P<seen>_\d+);\s*do\s*\{\s*(?P<seen2>_\d+) = (?P<want2>_\d+);\s*\} while \(",
+            r"!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)&(?P<buf2>[^?\n]+?)\[(?P<swapvalid3>_\d+) \? (?P<swapindex3>_\d+) : 0\], ",
+            r"&(?P<seen3>_\d+), (?P<replacement2>_\d+), memory_order_relaxed, memory_order_relaxed\) && (?P<seen4>_\d+) == (?P<want3>_\d+)\);\s*",
+            r"(?P<result2>_\d+) = (?P<seen5>_\d+);\s*\}\s*else\s*\{\s*",
+            r"ulong (?P<address>_\d+) = dmsh_sparse_storage_address\(uint\((?P<swapindex4>_\d+)\), (?P<meta2>[^,\n]+)\);\s*",
+            r"uint (?P<fallback>_\d+);\s*if \((?P<address2>_\d+) != 0ul\)\s*\{\s*",
+            r"uint (?P<sparse_seen>_\d+);\s*do\s*\{\s*(?P<sparse_seen2>_\d+) = (?P<want4>_\d+);\s*\} while \(",
+            r"!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)\(reinterpret_cast<device uint\*>\((?P<address3>_\d+)\)\), ",
+            r"&(?P<sparse_seen3>_\d+), (?P<replacement3>_\d+), memory_order_relaxed, memory_order_relaxed\) && (?P<sparse_seen4>_\d+) == (?P<want5>_\d+)\);\s*",
+            r"(?P<fallback2>_\d+) = (?P<sparse_seen5>_\d+);\s*\}\s*else\s*\{\s*(?P<fallback3>_\d+) = 0u;\s*\}\s*(?P<result3>_\d+) = (?P<fallback4>_\d+);\s*\}\n",
+            r"(?P<i17> *)    uint (?P<found>_\d+) = (?P<result4>_\d+);\n",
+            r"(?P<i18> *)    (?P<again2>_\d+) = int\((?P<found2>_\d+)\) != as_type<int>\((?P<old4>_\d+)\);\n",
+            r"(?P<i19> *)\} while \((?P<again3>_\d+)\);",
+        ))
+        .expect("static regex")
+    });
+    let mut out = String::new();
+    let mut pos = 0usize;
+    let mut changed = false;
+    let mut need_ushort_typedef = false;
+    for cap in RE.captures_iter(src) {
+        let m = cap.get(0).unwrap();
+        // Check Python's lookahead `(?=\n\})`
+        if !src[m.end()..].starts_with("\n}") {
+            continue;
+        }
+        let i = &cap["i"];
+        let indent_ok = [
+            "i2", "i3", "i4", "i5", "i6", "i7", "i8", "i9", "i10", "i11", "i12", "i13", "i14",
+            "i15", "i16", "i17", "i18", "i19",
+        ]
+        .iter()
+        .all(|k| &cap[*k] == i);
+        let same = |a: &str, b: &str| cap[a] == cap[b];
+        if !indent_ok
+            || !same("offset", "offset2")
+            || !same("lane", "lane2")
+            || !same("word", "word2")
+            || !same("word", "word3")
+            || !same("index", "index2")
+            || !same("index", "index3")
+            || !same("index", "index4")
+            || !same("valid", "valid2")
+            || !same("valid", "valid3")
+            || !same("valid", "valid4")
+            || !same("old", "old2")
+            || !same("old", "old3")
+            || !same("old", "old4")
+            || !same("shift", "shift2")
+            || !same("new", "new2")
+            || !same("swapindex", "swapindex2")
+            || !same("swapindex", "swapindex3")
+            || !same("swapindex", "swapindex4")
+            || !same("swapvalid", "swapvalid2")
+            || !same("swapvalid", "swapvalid3")
+            || !same("lower", "lower2")
+            || !same("upper", "upper2")
+            || !same("buf", "buf2")
+            || !same("meta", "meta2")
+            || !same("want", "want2")
+            || !same("want", "want3")
+            || !same("want", "want4")
+            || !same("want", "want5")
+            || !same("replacement", "replacement2")
+            || !same("replacement", "replacement3")
+            || !same("result", "result2")
+            || !same("result", "result3")
+            || !same("result", "result4")
+            || !same("seen", "seen2")
+            || !same("seen", "seen3")
+            || !same("seen", "seen4")
+            || !same("seen", "seen5")
+            || !same("address", "address2")
+            || !same("address", "address3")
+            || !same("fallback", "fallback2")
+            || !same("fallback", "fallback3")
+            || !same("fallback", "fallback4")
+            || !same("sparse_seen", "sparse_seen2")
+            || !same("sparse_seen", "sparse_seen3")
+            || !same("sparse_seen", "sparse_seen4")
+            || !same("sparse_seen", "sparse_seen5")
+            || !same("found", "found2")
+            || !same("again", "again2")
+            || !same("again", "again3")
+        {
+            continue;
+        }
+        let typ = if &cap["bits"] == "8" {
+            "uchar"
+        } else {
+            need_ushort_typedef = true;
+            "dm_storage_ushort"
+        };
+        let offset = &cap["offset"];
+        let word = &cap["word"];
+        let address = &cap["address"];
+        let lower = &cap["lower"];
+        let upper = &cap["upper"];
+        let buf = &cap["buf"];
+        let meta = &cap["meta"];
+        let value = &cap["value"];
+        out.push_str(&src[pos..m.start()]);
+        out.push_str(&format!(
+            "{i}{{\n\
+{i}    uint {word} = uint({offset}) >> 2u;\n\
+{i}    ulong {address};\n\
+{i}    if ({word} {lower} < {upper})\n\
+{i}        {address} = reinterpret_cast<ulong>(&{buf}[0]) + uint({offset});\n\
+{i}    else {{\n\
+{i}        {address} = dmsh_sparse_storage_address({word}, {meta});\n\
+{i}        if ({address}) {address} += uint({offset}) & 3u;\n\
+{i}    }}\n\
+{i}    if ({address}) *reinterpret_cast<device {typ}*>({address}) = {typ}({value});\n\
+{i}}}"
+        ));
+        pos = m.end();
+        changed = true;
+    }
+    if !changed {
+        return Cow::Borrowed(src);
+    }
+    out.push_str(&src[pos..]);
+    if need_ushort_typedef && let Some(idx) = out.find("using namespace metal;\n") {
+        let ins = idx + "using namespace metal;\n".len();
+        out.insert_str(
+            ins,
+            "typedef ushort __attribute__((may_alias)) dm_storage_ushort;\n",
+        );
+    }
+    Cow::Owned(out)
+}

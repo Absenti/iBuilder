@@ -55,7 +55,7 @@ pub const READERS: &[Reader] = &[
     // agl BAHS files (5df3dbe8: a validated binary array drops stray descriptors); they ship in SARC / Yaz0 / zstd packs, whose kinds it claims
     Reader {
         name: "bahs",
-        rev: 2, // 2: agl's .sharcfb (no control section) left out, big-endian SARC archives (2b67b381)
+        rev: 3, // 2: agl's .sharcfb (no control section) left out, big-endian SARC archives (2b67b381); 3: SARC archives whose empty member sits past the end
         claims: &["#42414853", "#53415243", "#59617a30", "#28b52ffd"],
         tags: &["#BAHS@"],
     },
@@ -86,6 +86,29 @@ pub const READERS: &[Reader] = &[
         claims: &["#42534100"],
         tags: &["#FXP@"],
     },
+    // the compression wrappers of codecs.rs: only a library that has files of these kinds is split again
+    Reader {
+        name: "codecs",
+        rev: 1,
+        claims: &[
+            "#59617930",
+            "#4d494f30",
+            "#fd377a58",
+            "#ff060000",
+            "#4c5a324b",
+            ".br",
+            ".brotli",
+            ".prs",
+        ],
+        tags: &[],
+    },
+    // CryEngine CPCK v10 shader caches (.fxcb inside .pak ZIPs or loose, c0c465fa)
+    Reader {
+        name: "cpck",
+        rev: 1,
+        claims: &["#4350434b", ".fxcb"],
+        tags: &["#CPCK"],
+    },
     // CRI CPK archives (cpk.py), new in this port's nxnative sync
     Reader {
         name: "cpk",
@@ -95,7 +118,7 @@ pub const READERS: &[Reader] = &[
     },
     Reader {
         name: "cra",
-        rev: 2, // 2: member sizes and bounds checked before decoding (715a9403)
+        rev: 3, // 2: member sizes and bounds checked before decoding (715a9403); 3: NARC BOM \xfe\xff guard (c0c465fa)
         claims: &["#4352412e", "#4e415243"],
         tags: &[],
     },
@@ -127,17 +150,17 @@ pub const READERS: &[Reader] = &[
         claims: &[".blb"],
         tags: &[],
     },
-    // Bandai Namco DRP v4 archives (100a5f2)
+    // Bandai Namco DRP v4 archives (100a5f2) and YS\x0e\x7f Oodle pack variant (c0c465fa)
     Reader {
         name: "drp",
-        rev: 1,
-        claims: &[".drp"],
+        rev: 2, // 2: YS\x0e\x7f pack variant with Oodle (c0c465fa)
+        claims: &[".drp", "#59530e7f"],
         tags: &[],
     },
     // EA's BIG4 / EASF / chunk containers / NXSHADER (easf.rs, nxnative cb6eb28b): BIG4, EASF, NXSH(ADER), chun(kzip/zstd/lzma/kref)
     Reader {
         name: "ea",
-        rev: 2, // 2: RefPack (2) and LZMA (5) blocks
+        rev: 3, // 2: RefPack (2) and LZMA (5) blocks; 3: the peek reads them too
         claims: &["#42494734", "#45415346", "#4e585348", "#6368756e"],
         tags: &["#NXSHADER"],
     },
@@ -182,6 +205,13 @@ pub const READERS: &[Reader] = &[
         claims: &[".glslcobj"],
         tags: &[],
     },
+    // W4 Games Godot 4 Switch PCK v3 archives (.nvn.cache zstd shaders, c0c465fa)
+    Reader {
+        name: "godot-pck",
+        rev: 1,
+        claims: &["#47445043", ".pck"],
+        tags: &[],
+    },
     // Halley asset packs (Wargroove, 100a5f2)
     Reader {
         name: "halley",
@@ -210,6 +240,13 @@ pub const READERS: &[Reader] = &[
         claims: &["#4944434c"],
         tags: &[],
     },
+    // id Tech 6 RES v5 (.index/.pindex + .resources/.patch, DOOM 2016, c0c465fa)
+    Reader {
+        name: "idtech-res",
+        rev: 1,
+        claims: &["#05534552", ".index", ".pindex"],
+        tags: &[],
+    },
     // Alchemy IGA v13 archives (100a5f2)
     Reader {
         name: "iga",
@@ -222,6 +259,13 @@ pub const READERS: &[Reader] = &[
         rev: 2,
         claims: &["#50ec12ba"],
         tags: &[],
+    },
+    // Kha / Kinc Haxe base64 shaders embedded in main (CrossCode, c0c465fa)
+    Reader {
+        name: "kha",
+        rev: 1,
+        claims: &[],
+        tags: &["#KHA@"],
     },
     Reader {
         name: "kit",
@@ -268,12 +312,19 @@ pub const READERS: &[Reader] = &[
         claims: &["#4d444231", ".mvgl", ".shad"],
         tags: &["#NXSH@"],
     },
-    // Next Level Games .dict + .data / .patch archives (Luigi's Mansion 3, Mario Strikers: Battle League)
+    // Next Level Games .dict + .data / .patch archives (Luigi's Mansion 3, Mario Strikers: Battle League) and NLG1/HSOG (Luigi's Mansion 2 HD, c0c465fa)
     Reader {
         name: "nlg",
-        rev: 1,
+        rev: 2, // 2: NLG1 / HSOG shaders (c0c465fa)
         claims: &["#5824f3a9", ".dict"],
         tags: &["#NLG"],
+    },
+    // Level-5 NNDXDHSC single-stage NVN/NVN2 shaders (.vsb/.fsb/.gsb/.esb/.csb, c0c465fa)
+    Reader {
+        name: "nndxdhsc",
+        rev: 1,
+        claims: &["#4e4e4458"],
+        tags: &["#NNDXDHSC"],
     },
     // Sega Fenrir's HSPK packages and NSGZ records (f90ba1de); the records are found in main too
     Reader {
@@ -421,7 +472,7 @@ pub const READERS: &[Reader] = &[
     // every library with any unknown .dat again)
     Reader {
         name: "ttdat",
-        rev: 4, // 2: OODL chunks; 3: layout -11 and RFPK compression (100a5f2); 4: layout -12 (12809b7d)
+        rev: 5, // 2: OODL chunks; 3: layout -11 and RFPK compression (100a5f2); 4: layout -12 (12809b7d); 5: LZ2K, ZIPX, ZLIB and LZMA chunks
         claims: &[],
         tags: &[],
     },
@@ -439,7 +490,7 @@ pub const READERS: &[Reader] = &[
     },
     Reader {
         name: "unreal-pak",
-        rev: 7, // 5: Oodle / LZ5; 6: v5/v6 + compact v6, deleted entries, encrypted IoStore key_guid, Oodle {u64,u32} framing (100a5f2); 7: LSLG RT modules, LZ4 sage_record, .ini skip (12809b7d)
+        rev: 8, // 5: Oodle / LZ5; 6: v5/v6 + compact v6, deleted entries, encrypted IoStore key_guid, Oodle {u64,u32} framing (100a5f2); 7: LSLG RT modules, LZ4 sage_record, .ini skip (12809b7d); 8: Gzip and Zstd IoStore blocks
         claims: &[".pak", ".ushaderbytecode", ".utoc", ".ucas"],
         tags: &["#UE"],
     },
@@ -471,9 +522,16 @@ pub const READERS: &[Reader] = &[
         claims: &["#56465333"],
         tags: &[],
     },
+    // Their early form (Ni no Kuni: Wrath of the White Witch), no shader found before
+    Reader {
+        name: "vfs3-early",
+        rev: 1,
+        claims: &["#56465333"],
+        tags: &[],
+    },
     Reader {
         name: "zip",
-        rev: 4, // 3: ZIP64, BZip2 (12), LZMA (14); 4: Saber padded stored members & .sdc caches (100a5f2)
+        rev: 5, // 3: ZIP64, BZip2 (12), LZMA (14); 4: Saber padded stored members & .sdc caches (100a5f2); 5: CryEngine empty Deflate placeholders & backslash names (c0c465fa)
         claims: &["#504b0304", "#565a4950"],
         tags: &[],
     },
@@ -641,8 +699,18 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
         out.push("smash-arc");
     } else if h(0, 8) == crate::trinity::MAGIC.as_slice() || lower.ends_with(".trpfd") {
         out.push("trinity");
-    } else if lower.ends_with(".drp") {
+    } else if lower.ends_with(".drp") || h4 == b"YS\x0e\x7f" {
         out.push("drp");
+    } else if h4 == b"CPCK" || lower.ends_with(".fxcb") {
+        out.push("cpck");
+    } else if h4 == b"GDPC" && lower.ends_with(".pck") {
+        out.push("godot-pck");
+    } else if h4 == crate::idtech_res::MAGIC
+        && (lower.ends_with(".index") || lower.ends_with(".pindex"))
+    {
+        out.push("idtech-res");
+    } else if h(0, 8) == crate::nvn::NNDXDHSC {
+        out.push("nndxdhsc");
     } else if lower.ends_with(".glslcobj") {
         out.push("glslcobj");
     } else if lower.ends_with(".tiger") {
@@ -663,6 +731,8 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
         out.push("hvp");
     } else if h(0, 12) == crate::vfs3::HEADER {
         out.push("vfs3");
+    } else if crate::vfs3_early::is_early(h(0, 12)) {
+        out.push("vfs3-early");
     } else if h4 == crate::nvn::HBH1 {
         out.push("hbh1");
     } else if h(0, 16) == crate::ktgl::KTGL_DATABIN
@@ -762,7 +832,7 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
         out.push("pdat");
     } else if h4 == crate::rpf6::MAGIC && len >= 16 {
         out.push("rpf6");
-    } else if h4 == crate::cra::MAGIC || h4 == b"NARC" {
+    } else if h4 == crate::cra::MAGIC || h(0, 6) == b"NARC\xfe\xff" {
         out.push("cra");
     } else if casc_name(&lower) {
         out.push("casc");
@@ -902,8 +972,15 @@ mod tests {
         r.add_unknown("", "00000000");
         assert_eq!(r.unknown_text(), "#00000000 .bin#*");
         assert!(r.text().starts_with(
-            "revs\tapf=2 bahs=2 bethesda=2 bl=1 bpak=1 casc=1 cpk=2 cra=2 d3cpk=1 datnx=2 dbx=1 diesel=1 drp=1 ea=2 falcom=1 forge=2 fromsoft=1 frostbite=2 generic=1 glslcobj=1 halley=1 hbh1=1 hvp=1 idcl=1 iga=1 ipk=2 kit=1 kpka=2 ktgl-databin=1 liquid=1 lspk=1 mtarc=1 mvgl=2 nlg=1 nsgz=1 nxcx=1 nxsd=1 pak2=2 parc=1 pdat=1 phyre=3 ppkg=1 rage-wad=1 redengine=3 renderdragon=1 rpf6=2 saber=1 shadercache-nx=1 sharc=1 smash-arc=1 snowdrop=3 spelunky=1 telltale=1 tiger=1 trinity=2 ttdat=4 ue3=6 unity=4 unreal-pak=7 vbf=1 vc=2 vfs2=1 vfs3=1 zip=4 zxnb=2"
+            "revs\tapf=2 bahs=3 bethesda=2 bl=1 bpak=1 casc=1 codecs=1 cpck=1 cpk=2 cra=3 d3cpk=1 datnx=2 dbx=1 diesel=1 drp=2 ea=3 falcom=1 forge=2 fromsoft=1 frostbite=2 generic=1 glslcobj=1 godot-pck=1 halley=1 hbh1=1 hvp=1 idcl=1 idtech-res=1 iga=1 ipk=2 kha=1 kit=1 kpka=2 ktgl-databin=1 liquid=1 lspk=1 mtarc=1 mvgl=2 nlg=2 nndxdhsc=1 nsgz=1 nxcx=1 nxsd=1 pak2=2 parc=1 pdat=1 phyre=3 ppkg=1 rage-wad=1 redengine=3 renderdragon=1 rpf6=2 saber=1 shadercache-nx=1 sharc=1 smash-arc=1 snowdrop=3 spelunky=1 telltale=1 tiger=1 trinity=2 ttdat=5 ue3=6 unity=4 unreal-pak=8 vbf=1 vc=2 vfs2=1 vfs3=1 vfs3-early=1 zip=5 zxnb=2"
         ));
+        let mut r2 = Record::default();
+        r2.add_label("/c.fxcb#CPCKdeadbeef");
+        r2.add_label("main#KHA@0x100");
+        r2.add_label("/a.vsb#NNDXDHSC");
+        assert!(
+            r2.uses.contains("cpck") && r2.uses.contains("kha") && r2.uses.contains("nndxdhsc")
+        );
         assert_eq!(ext_of("Data/x.Fx.PHYRE"), ".phyre");
         assert_eq!(ext_of("Data/.hidden"), "");
     }

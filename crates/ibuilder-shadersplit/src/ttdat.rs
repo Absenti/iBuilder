@@ -384,6 +384,34 @@ fn inflate_rfpk(data: &[u8], size: usize, name: &str) -> Res<Vec<u8>> {
     Ok(out)
 }
 
+/// A TT Games `LZMA` chunk: either an XZ stream (`\xfd7zXZ\0`), or raw LZMA1 (5 property bytes + stream, or a 13-byte `.lzma` header).
+fn decode_lzma_chunk(data: &[u8], cap: usize) -> Option<Vec<u8>> {
+    if data.starts_with(crate::codecs::XZ) {
+        return crate::codecs::xz(data, cap).ok().map(|o| o.out);
+    }
+    if data.len() < 5 {
+        return None;
+    }
+    let try_lzma1 = |props: &[u8], body: &[u8]| -> Option<Vec<u8>> {
+        let mut hdr = Vec::with_capacity(13 + body.len());
+        hdr.extend_from_slice(props);
+        hdr.extend_from_slice(&(cap as u64).to_le_bytes());
+        hdr.extend_from_slice(body);
+        let mut out = Vec::with_capacity(cap.min(4 << 20));
+        lzma_rs::lzma_decompress(&mut std::io::Cursor::new(hdr), &mut out).ok()?;
+        (out.len() == cap).then_some(out)
+    };
+    if data.len() >= 13 {
+        let hdr_len = u64::from_le_bytes(data[5..13].try_into().ok()?);
+        if (hdr_len == cap as u64 || hdr_len == u64::MAX)
+            && let Some(out) = try_lzma1(&data[..5], &data[13..])
+        {
+            return Some(out);
+        }
+    }
+    try_lzma1(&data[..5], &data[5..])
+}
+
 /// `ttdat.read(f, entry, decode)`: a member's bytes. An Oodle chunk (`OODL`, packed shorter than raw) needs the game's decoder: unsupported here
 pub fn read(
     src: &dyn Source,
@@ -393,7 +421,12 @@ pub fn read(
     let (name, offset, stored, size) = (e.0.as_str(), e.1, e.2, e.3);
     let io = |x: std::io::Error| Failure::Red(format!("OSError: {x}"));
     let tag = src.read(offset, 4).map_err(io)?;
-    if tag != b"OODL" && tag != b"DFLT" && tag != b"RFPK" {
+    // LZ2K, ZIPX, ZLIB and LZMA: the chunks of the older games, read only where the index says the member is packed
+    let older = stored != size
+        && [b"LZ2K", b"ZIPX", b"ZLIB", b"LZMA"]
+            .iter()
+            .any(|t| tag == *t);
+    if tag != b"OODL" && tag != b"DFLT" && tag != b"RFPK" && !older {
         if stored != size {
             return Err(value(format!(
                 "{name}: unsupported TT Games compression {}",
@@ -418,7 +451,10 @@ pub fn read(
             return Err(value(format!("{name}: truncated {codec} header")));
         }
         pos += 12;
-        let (packed, raw) = (u32le(&h, 4)? as u64, u32le(&h, 8)? as u64);
+        let (mut packed, mut raw) = (u32le(&h, 4)? as u64, u32le(&h, 8)? as u64);
+        if tag == b"LZ2K" {
+            (packed, raw) = (raw, packed); // its header names the decoded size first
+        }
         if h[..4] != tag[..]
             || packed == 0
             || raw == 0
@@ -432,8 +468,24 @@ pub fn read(
             return Err(value(format!("{name}: truncated {codec} chunk")));
         }
         pos += packed;
-        let chunk = if packed == raw {
+        let chunk = if older && tag == b"ZIPX" {
+            // encrypted even when it is not packed
+            crate::codecs::zipx(&data, raw as usize, crate::inflate::MAX_DECODED)
+                .map_err(|_| value(format!("{name}: invalid ZIPX chunk")))?
+        } else if packed == raw {
             data
+        } else if older {
+            let cap = raw as usize;
+            match &tag[..] {
+                b"LZ2K" => crate::codecs::lz2k(&data, cap, crate::inflate::MAX_DECODED).ok(),
+                b"LZMA" => decode_lzma_chunk(&data, cap),
+                _ => crate::inflate::run(&data, crate::inflate::Wrap::Zlib, Some(cap + 1))
+                    .ok()
+                    .filter(|z| z.eof)
+                    .map(|z| z.out),
+            }
+            .filter(|c| c.len() == cap)
+            .ok_or_else(|| value(format!("{name}: invalid {codec} chunk")))?
         } else if tag == b"DFLT" {
             inflate_dflt(&data, raw as usize, name)?
         } else if tag == b"RFPK" {

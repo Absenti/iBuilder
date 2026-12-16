@@ -1995,10 +1995,94 @@ pub fn hbh1_shader(d: &[u8], label: &str) -> Res<Shader> {
     Ok(sh(format!("{label}#HBH1@{start:#x}"), stage, ctl, code))
 }
 
+pub const NNDXDHSC: &[u8; 8] = b"NNDXDHSC";
+
+/// `nndxdhsc_shader(d, label)`: a Level-5 stage in an `NNDXDHSC` file (`.vsb`/`.fsb`/`.gsb`/`.esb`/`.csb`).
+/// 0x80-byte header with version 1 at +0x08, stage ID at +0x0c, code `{offset, size}` at +0x48 and
+/// control `{offset, size}` at +0x50. Holds Switch 1 NVN or Switch 2 NVN2 sections.
+pub fn nndxdhsc_shader(d: &[u8], label: &str) -> Res<Shader> {
+    let wh = format!("{label} NNDXDHSC");
+    if d.len() < 0x80 {
+        red!("{wh}: truncated header");
+    }
+    let version = u32le(d, 8)?;
+    let stage_id = u32le(d, 12)?;
+    if version != 1 {
+        red!("{wh}: expected version 1, got {version}");
+    }
+    let code_at = u32le(d, 0x48)? as usize;
+    let code_size = u32le(d, 0x4c)? as usize;
+    let ctl_at = u32le(d, 0x50)? as usize;
+    let ctl_size = u32le(d, 0x54)? as usize;
+    let code_end = code_at.checked_add(code_size);
+    let ctl_end = ctl_at.checked_add(ctl_size);
+    if !(code_size > 0
+        && ctl_size > 0
+        && code_at >= 0x80
+        && ctl_at >= 0x80
+        && code_end.is_some_and(|e| e <= d.len())
+        && ctl_end.is_some_and(|e| e <= d.len())
+        && (code_end.unwrap() <= ctl_at || ctl_end.unwrap() <= code_at))
+    {
+        red!("{wh}: invalid code or control range");
+    }
+    let code = &d[code_at..code_end.unwrap()];
+    let ctl = &d[ctl_at..ctl_end.unwrap()];
+    let Some(stage) = glslc_stage(ctl, code)? else {
+        red!("{wh}: unknown shader stage");
+    };
+    let expected = match stage_id {
+        1 => Some(St::Vs),
+        2 => Some(St::Ps),
+        3 => Some(St::Gs),
+        6 => Some(St::Cs),
+        _ => None,
+    };
+    if let Some(exp) = expected
+        && exp != stage
+    {
+        red!(
+            "{wh}: header stage {stage_id} ({}) disagrees with {}",
+            exp.name(),
+            stage.name()
+        );
+    }
+    if stage != St::Cs && code_size < 0x80 {
+        red!("{wh}: truncated graphics code header");
+    }
+    if let Some(why) = check(stage, ctl, code)? {
+        red!("{wh}: {why}");
+    }
+    Ok(sh(format!("{label}#NNDXDHSC"), stage, ctl, code))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bethesda::testkit::{nvn2, shader};
+
+    #[test]
+    fn nndxdhsc_reads_single_stage() {
+        let (ctl, code) = shader(42, St::Ps, 0x100);
+        let mut buf = vec![0u8; 0x80];
+        buf[..8].copy_from_slice(NNDXDHSC);
+        buf[8..12].copy_from_slice(&1u32.to_le_bytes()); // version 1
+        buf[12..16].copy_from_slice(&2u32.to_le_bytes()); // stage_id 2 = ps
+        let code_at = buf.len() as u32;
+        buf.extend_from_slice(&code);
+        let ctl_at = buf.len() as u32;
+        buf.extend_from_slice(&ctl);
+        buf[0x48..0x4c].copy_from_slice(&code_at.to_le_bytes());
+        buf[0x4c..0x50].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        buf[0x50..0x54].copy_from_slice(&ctl_at.to_le_bytes());
+        buf[0x54..0x58].copy_from_slice(&(ctl.len() as u32).to_le_bytes());
+
+        let s = nndxdhsc_shader(&buf, "/test.fsb").unwrap();
+        assert_eq!(s.label, "/test.fsb#NNDXDHSC");
+        assert_eq!(s.st, St::Ps);
+        assert_eq!(s.code, code);
+        assert_eq!(s.ctl, ctl);
+    }
 
     #[test]
     fn roulibr_bare_table_and_networks() {
