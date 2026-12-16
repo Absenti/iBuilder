@@ -43,9 +43,9 @@ Nothing is contacted until the user adds a source, and nothing is added automati
 
 | Source | What it reads | Notes |
 |---|---|---|
-| Dossier (Files app) | a security-scoped bookmark: iCloud Drive, Google Drive, OneDrive, Dropbox, SMB shares the Files app connected to | one level of subfolders (200 max), iCloud placeholders listed under their real name; a game is copied on request (coordinated read, APFS clone else copy, `.part` then rename, free-space check) |
+| Dossier (Files app) | a security-scoped bookmark: iCloud Drive, Google Drive, OneDrive, Dropbox, SMB shares the Files app connected to | two levels of subfolders (400 max), iCloud placeholders listed under their real name; a game is copied on request (coordinated read, APFS clone else copy, `.part` then rename, free-space check) |
 | Réseau local (HyperForge) | one `host:port` the user typed; `ibuilder_lan_list` / `ibuilder_lan_download` over `hc-forge-lan` | resumable, SHA-256 checked; no encryption, no authentication, no discovery; not cancellable (the part is kept) |
-| NAS (SFTP) | one `host:port`, `ibuilder_sftp_*` over `crates/ibuilder-sftp` (russh, pure Rust) | the server's key is read without logging in, the user trusts and pins it, another key is refused before any credential is sent; a password or a private key lives in the Keychain; one level of subfolders; resumable (`tmp/sftp/<source>/<name>.part`), cancellable |
+| NAS (SFTP) | one `host:port`, `ibuilder_sftp_*` over `crates/ibuilder-sftp` (russh, pure Rust) | the server's key is read without logging in, the user trusts and pins it, another key is refused before any credential is sent; a password or a private key lives in the Keychain; two levels of subfolders; resumable (`tmp/sftp/<source>/<name>.part`), cancellable |
 
 The list of what a source holds is cached in `Application Support/ibuildernx.sources.json` and shown at once at the next
 launch; sources are listed again at launch and after 15 minutes in the foreground, never while a build runs.
@@ -84,7 +84,7 @@ No flag has a Swift-side default of its own: the contract is `contracts/hyper_ab
 
 ## Two artifacts
 
-`scripts/package-ipa.sh device` builds the full app (shader translation included, 17/17 checks).
+`scripts/package-ipa.sh device` builds the full app (shader translation included, 21/21 checks).
 `scripts/package-ipa.sh device light` builds the same app **without** `RyujinxShaderBridge.framework`:
 it plays games already built, it cannot build one.  17.4 MB vs 14.0 MB, and `verify-ipa.sh <ipa>
 device light` states the four bridge claims as skipped instead of hiding them.

@@ -9,7 +9,7 @@ French (marked FR); they are the working notes of the part they describe.
 * [APP.md](APP.md): the SwiftUI app: layers, tabs, sources, mods, the build queue.
 * [BUILDING.md](BUILDING.md): what the build needs, gates and tests, the IPA, fonts, the framework id, the shipped and next engine hosts, CI, releases and the SideStore / AltStore source.
 * [RELEASE-PIPELINE.md](RELEASE-PIPELINE.md) (FR): the SideStore source, `scripts/release-local.sh` and the engine-bump workflow.
-* [LOCALIZATION.md](LOCALIZATION.md): the app's four languages and the localization scripts.
+* [LOCALIZATION.md](LOCALIZATION.md): the app's nine languages and the localization scripts.
 * [DIAGNOSTICS.md](DIAGNOSTICS.md): the app's hidden diagnostics folder and how to fetch it.
 * Contributor rules: [../CONTRIBUTING.md](../CONTRIBUTING.md). Security: [../SECURITY.md](../SECURITY.md). Licenses: [../NOTICE.md](../NOTICE.md).
 

@@ -24,7 +24,7 @@ zstd = { version = "0.14", default-features = false, features = ["legacy"] }
 # raw LZMA1 for Unity bundles
 lzma-rs = "0.3"
 # Brotli files (src/codecs.rs): pure Rust, BSD-3-Clause / MIT
-brotli-decompressor = "5"
+brotli-decompressor = "6"
 # CRC-32 of zip members (the crate flate2 already uses)
 crc32fast = "1"
 # the built-in Oodle decoder (src/builtin_oodle.rs), tried before the game's own: pure Rust, MIT (a port of powzix/ooz, GPL-3.0-or-later)

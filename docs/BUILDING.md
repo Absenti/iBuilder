@@ -12,7 +12,8 @@ A Mac with:
 * A .NET SDK, for the NativeAOT shader bridge (`shader-bridge/`, `net9.0`; the runtime pack is downloaded on first
   publish). No iOS workload is needed.
 * `cmake`, `ldid` and `xcodegen` (`brew install cmake ldid xcodegen`), plus Python 3.
-* **Standalone build (default)**: run `./scripts/fetch-deps.sh` once to download and verify every third-party dependency (`zsign` + `app/patches/zsign-inapp.patch`, `OpenSSL.xcframework`, `zstd`, `SPIRV-Cross`, `glslang`, the pinned `NX2Apple`/`nxnative` engine tree, and the prebuilt engine host + freely licensed shared fonts from the latest release IPA) into gitignored `target/` and `dist/` folders. No private checkout or `scripts/local.env` is required.
+* **Standalone build (default)**: `scripts/fetch-deps.sh device --app-only` downloads and verifies the third-party sources (`zsign` + `app/patches/zsign-inapp.patch`, `OpenSSL.xcframework`, `zstd`, `SPIRV-Cross`, `glslang`) and `scripts/fetch-engine-inputs.sh` the prebuilt engine half (host dylib, shader bridge, game tables and host sources, freely licensed shared fonts: the archive pinned by `sidestore/engine-inputs.env`), into gitignored `target/` and `dist/` folders. No private checkout or `scripts/local.env` is required.
+* Xcode 27: the app does not compile with Xcode 26.6, the newest on GitHub's macOS runners today (see [IPA on GitHub](#ipa-on-github-releases)).
 * **Maintainer / host-rebuild setup (optional)**: if you also rebuild the engine host dylibs from scratch (`scripts/build-host.sh`), point `IBUILDER_HOST_WORKTREE` in `scripts/local.env` at a host build worktree (read-only). Nothing in this repository writes there.
 
 Your dumps, keys and certificates are never needed by the build and must never be committed.
@@ -22,12 +23,22 @@ Your dumps, keys and certificates are never needed by the build and must never b
 For a standalone build from a fresh clone, no configuration file is needed:
 
 ```bash
-./scripts/fetch-deps.sh          # prepares target/deps/, target/spvc/, target/glslang/, dist/host/ and dist/font/
+scripts/fetch-deps.sh device --app-only                                   # target/deps/, target/spvc/, target/glslang/
+scripts/fetch-engine-inputs.sh                                            # dist/host-next/, dist/frameworks/device/, dist/font/, target/engine-inputs/engine
+export IBUILDER_ENGINE_NEXT_DM=$PWD/target/engine-inputs/engine            # the engine tree the bundle's game tables come from
+scripts/package-ipa.sh device
 ```
+
+`fetch-engine-inputs.sh` downloads the archive from the pre-release `ENGINE_INPUTS_TAG` of `sidestore/engine-inputs.env`. When that pre-release is not on the Releases page (they are not all kept), pass it an archive you have
+(`scripts/fetch-engine-inputs.sh <archive>`), or build the engine half: `scripts/make-next-base.sh`, then `scripts/build-host.sh device` ([below](#the-engine-host-shipped-or-next-ibuilder_engine_next)); `IBUILDER_ENGINE_NEXT_DM` is then not needed.
+
+Without `--app-only`, `fetch-deps.sh` also prepares the previous engine (`IBUILDER_ENGINE_NEXT=0`, [below](#the-engine-host-shipped-or-next-ibuilder_engine_next)).
 
 ### IPA on GitHub (releases)
 
 `.github/workflows/build-ipa.yml` builds the release IPA on a macOS runner: `gh workflow run build-ipa.yml -f tag=v<version>` (or push the tag). It builds the app half from source (`scripts/fetch-deps.sh device --app-only`, then `scripts/package-ipa.sh device`), takes the prebuilt engine half (host dylib, shader bridge, engine tables and host sources, fonts) from the archive pinned in `sidestore/engine-inputs.env` (`scripts/fetch-engine-inputs.sh`), names the result `iBuilder-<version>.ipa` + `.sha256`, attaches both to the release (a draft's notes are kept), publishes it and starts `release.yml`. `MARKETING_VERSION` in `ios-app/project.yml` must equal the tag's version.
+
+Today the runner's newest Xcode (26.6) does not compile the app, so this workflow fails at `package-ipa.sh`. 0.2.2 and 0.2.3 were built on the maintainer's Mac with Xcode 27 and attached by hand: see [Releasing](#releasing-and-the-sidestore--altstore-source), "By hand".
 
 When the engine host is rebuilt: `scripts/make-engine-inputs.sh`, upload the archive to a new `engine-inputs-*` pre-release, and update the three lines of `sidestore/engine-inputs.env` in a pull request.
 
@@ -68,7 +79,7 @@ The device IPA is ad hoc signed; SideStore or AltStore re-sign it with the user'
    checked against the functions `ios-app/HyperCore/Support/gameapp_shim.h` declares;
 3. builds the shader bridge when `dist/frameworks/` has none (`scripts/build-shader-bridge.sh`);
 4. generates the Xcode project with XcodeGen and builds the app;
-5. copies the host (`dist/host/host-prebuilt-loadable-{ios,sim}.dylib`) and the bundle data (`scripts/bundle-data.sh`:
+5. copies the host (`dist/host-next/host-prebuilt-loadable-{ios,sim}.dylib`; `dist/host/` with `IBUILDER_ENGINE_NEXT=0`) and the bundle data (`scripts/bundle-data.sh`:
    game tables, host sources, the shared-font stand-ins, `HyperBuild.plist`);
 6. signs every Mach-O (the increased-memory-limit entitlement must be in the signature) and runs
    `scripts/verify-ipa.sh` on the result.
@@ -140,42 +151,41 @@ bundle with them.
 
 The app grafts each game onto a prebuilt engine host (`host-prebuilt-loadable-{ios,sim}.dylib`). Two engines can make it, chosen by **one variable**:
 
-| | default (unset / `0`) | `IBUILDER_ENGINE_NEXT=1` |
+| | default (unset / `1`) | `IBUILDER_ENGINE_NEXT=0` |
 | --- | --- | --- |
-| engine | nxnative a3663659 + the 54 NX2Apple patches + base engine patches | nxnative 34a7b06 + the 41 patches of NX2Apple v1.5.2 (`scripts/make-next-base.sh`) |
-| patches | `engine-patches/` and host patches `0006..0013` | `engine-patches-next/` and `engine-patches-next/host/` (a re-cut of the same series, `engine-patches-next/PORTING.tsv` says patch by patch what became of each) |
-| shader chain | `6c53446391cc` | `ce42b3f44d72` |
-| host written to | `dist/host/` | `dist/host-next/` (`dist/host` is never touched) |
-| work folder | `target/host-work` | `target/host-work-next` |
-| data of the IPA (game tables, host sources, chain id) | `$IBUILDER_ENGINE_DM`, else `target/deps/engine` | the patched tree the host build left in `target/host-work-next/engine` (`IBUILDER_ENGINE_NEXT_DM` names another) |
+| engine | nxnative `c0c465fa` + the patches of NX2Apple `main` `65e00769` (`scripts/make-next-base.sh`) | the previous engine: nxnative a3663659 + the 54 NX2Apple patches + base engine patches |
+| patches | `engine-patches-next/` with its `base/`, `host/` and `load/` (`PORTING.tsv` says patch by patch what became of the previous series) | `engine-patches/` and host patches `0006..0013` |
+| shader chain | `802d58183c87` | `6c53446391cc` |
+| host written to | `dist/host-next/` (`dist/host` is never touched) | `dist/host/` |
+| work folder | `target/host-work-next` | `target/host-work` |
+| data of the IPA (game tables, host sources, chain id) | the patched tree the host build left in `target/host-work-next/engine` (`IBUILDER_ENGINE_NEXT_DM` names another) | `$IBUILDER_ENGINE_DM`, else `target/deps/engine` |
 
-Nothing else changes with the variable unset: `scripts/build-host.sh`, `scripts/bundle-data.sh` and `scripts/package-ipa.sh` make what they made. The variable is read by `scripts/lib-engine-next.sh`, which every one of them
+The published app ships the default; `0` is kept to rebuild the previous engine. The stage 3 code in this repository builds libraries for the default's chain only. The variable is read by `scripts/lib-engine-next.sh`, which every one of them
 sources; it lists, with the reason of each, what the switch sets (`NXPOCKET_ENGINE_BASE`, `ENGINE_PATCH_DIR`, `HOST_PACHES_DIR`, `EXPECT_CHAIN`, `HOST_WORK`, `HOST_OUT`, `DM_DATA_CONST_ADDR`, ...); a variable already in the environment wins.
 
 ```bash
 scripts/make-next-base.sh                                   # once, with the network (about 1.2 GB): target/engine-sync/base-next
-IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh device         # dist/host-next/host-prebuilt-loadable-ios.dylib, HOST-MANIFEST.txt (about a minute)
-IBUILDER_ENGINE_NEXT=1 HOST_TESTS=1 scripts/build-host.sh device   # + the engine's own self-tests on this Mac (about 45 minutes)
-IBUILDER_ENGINE_NEXT=1 scripts/package-ipa.sh device        # the IPA with the next host and the next tree's data
-scripts/build-host-next.sh device                           # the same as the second line, kept for the commands written before the variable
+scripts/build-host.sh device                                # dist/host-next/host-prebuilt-loadable-ios.dylib, HOST-MANIFEST.txt (about a minute)
+HOST_TESTS=1 scripts/build-host.sh device                   # + the engine's own self-tests on this Mac (about 45 minutes)
+scripts/package-ipa.sh device                               # the IPA with that host and the patched tree's data
+scripts/build-host-next.sh device                           # the same as the second line, kept for the commands written before the default moved
 ```
 
-What stops a next build, by name:
+What stops a build, by name:
 
 * **the series is not the shipped one's twin**: `scripts/check-next-series.sh` compares `engine-patches/` with `engine-patches-next/SHIPPED.sha256` (the sha256 of every shipped patch when the next series was cut). A patch that changed, or one
-  added since (a 0547), has to be re-cut into `engine-patches-next/` (or marked dropped in `PORTING.tsv`), and then `scripts/check-next-series.sh --record`. `IBUILDER_NEXT_DRIFT_OK=1` builds anyway and says what drifted;
+  added since, has to be re-cut into `engine-patches-next/` (or marked dropped in `PORTING.tsv`), and then `scripts/check-next-series.sh --record`. `IBUILDER_NEXT_DRIFT_OK=1` builds anyway and says what drifted;
 * **the host's segment layout** (`check_layout` in `build-host.sh`, both modes): `__DATA_CONST` and `__DATA` high on a 16 KiB page, no two segments overlapping, a gap of at least 1 GiB for the game below them, and (`HOST_DC_MARGIN`,
   `0x10000` with the switch) room between `__DATA_CONST` and `__DATA`. The next host's `__DATA_CONST` is `0x14000` bytes, linked at `0x7ffc0000` (`DM_DATA_CONST_ADDR`), which leaves `0x2c000` below `__DATA` at `0x80000000`.
   The assembler (`ibuilder-macho`) reads the gap from the host and refuses overlaps, a game that reaches the high segments, and a host that overlaps itself; its tests cover the next host's layout;
 * **a switch the app sets that the new host no longer reads** (`HOST_ENV_CHECK=1`, the switch sets it): every `DM_*` name in `crates/`, `ios-app/`, `app/` that the old host read must be in the new one; `HOST_ENV_ALLOW_LOST` names the ones given up on purpose;
 * **an export lost** (`HOST_EXPORTS_ALLOW_LOST` names the nine internal ones that went), a symbol the app resolves (`host_symbol`, the shim) not exported, a missing marker of a patch of the series;
-* **package-ipa.sh**: the Rust stage 3 builds libraries for the chain in `scripts/rust-shader-chain.txt` (today `6c53446391cc`). It names and stamps them with the chain it is given, the host's, so with a host of another chain it would
-  make libraries the host accepts and reads wrong. `package-ipa.sh` therefore refuses a next host whose chain is not that file's, until the port of the chain to `ce42b3f44d72` is merged and the file changed.
-  `IBUILDER_NEXT_OLD_RUST_CHAIN_OK=1` packages anyway, for verification only (the artifact says so: `HyperBuild.plist` `rust_shader_chain`). The host itself refuses a library of another chain by name and does not crash
-  (`t_chain_refuse`, and the two texts `build-host.sh` checks in the dylib).
+* **package-ipa.sh**: the Rust stage 3 builds libraries for the chain in `scripts/rust-shader-chain.txt` (today `802d58183c87`). It names and stamps them with the chain it is given, the host's, so with a host of another chain it would
+  make libraries the host accepts and reads wrong: `package-ipa.sh` refuses such a host. When the engine's chain moves, port it to the Rust crates first ([SHADER-CHAIN-PORT.md](SHADER-CHAIN-PORT.md)), then change that file and `EXPECT_CHAIN` in
+  `scripts/lib-engine-next.sh`. `IBUILDER_NEXT_OLD_RUST_CHAIN_OK=1` packages anyway, for verification only (the artifact says so: `HyperBuild.plist` `rust_shader_chain`). The host itself refuses a library of another chain by name and does
+  not crash (`t_chain_refuse`, and the two texts `build-host.sh` checks in the dylib).
 
-The default flips when the shader port is merged and checked on an iPhone: `scripts/rust-shader-chain.txt` to `ce42b3f44d72`, the default of `IBUILDER_ENGINE_NEXT` in `scripts/lib-engine-next.sh` to `1`, `dist/host-next` becoming `dist/host`.
-`docs/ENGINE-UPSTREAM-SYNC.md` has what is left before that.
+A new chain means every built game is rebuilt once after the app update; saves stay. `docs/ENGINE-UPSTREAM-SYNC.md` has the history of each base.
 
 ## Other checks
 
@@ -224,7 +234,14 @@ To release:
    release) and opens a pull request `release/apps-json-<tag>` that changes `apps.json` only.
 4. Review and merge it. Merging publishes the update: the clients read `main`.
 
-By hand, from the IPA on disk:
+By hand, the way 0.2.2 and 0.2.3 were released:
+
+1. Set `MARKETING_VERSION`. When the engine host was rebuilt: `scripts/make-engine-inputs.sh`, upload the archive to a new pre-release `engine-inputs-<chain>`, update `sidestore/engine-inputs.env`.
+2. `scripts/package-ipa.sh device` on a Mac with Xcode 27; copy the result as `iBuilder-<version>.ipa` and write `iBuilder-<version>.ipa.sha256` beside it (`shasum -a 256`).
+3. Create the release `v<version>` as a draft on the commit the IPA was built from, attach the two files, publish it as the latest. The new tag also starts `build-ipa.yml`: cancel that run (it never overwrites a published IPA).
+4. `release.yml` then checks the IPA and opens the `apps.json` pull request, as in steps 3 and 4 above.
+
+`apps.json` can also be updated from the IPA on disk:
 
 ```bash
 python3 -I scripts/update-source.py --repo <owner>/<repo> --tag v0.1.0 --ipa dist/iBuilderNX-<date>.ipa

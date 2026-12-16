@@ -350,14 +350,14 @@ pub fn reverse_portable(input: &[u64; 258]) -> [u8; 2048] {
             })
             .next()
             .unwrap_or_default();
-        output[0] = t[0].as_array_ref()[0];
-        output[128] = t[0].as_array_ref()[1];
-        output[32] = t[1].as_array_ref()[0];
-        output[160] = t[1].as_array_ref()[1];
-        output[64] = t[2].as_array_ref()[0];
-        output[192] = t[2].as_array_ref()[1];
-        output[96] = t[3].as_array_ref()[0];
-        output[224] = t[3].as_array_ref()[1];
+        output[0] = t[0].as_array()[0];
+        output[128] = t[0].as_array()[1];
+        output[32] = t[1].as_array()[0];
+        output[160] = t[1].as_array()[1];
+        output[64] = t[2].as_array()[0];
+        output[192] = t[2].as_array()[1];
+        output[96] = t[3].as_array()[0];
+        output[224] = t[3].as_array()[1];
         output = &mut output[1..];
     }
     bytemuck::cast(result)

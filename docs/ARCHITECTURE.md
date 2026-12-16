@@ -8,8 +8,8 @@ follows the chain from the input file to the running game. Details of each part 
 ```
  input (.nsp .xci .nsz, or .nup for a Switch 2 game)
    |
-   0  extract       hc-vfs reads a .nsp / .xci in process -- ExeFS, RomFS.img, control data, icon, by extents (a
-                    .nsz/.xcz is refused with its reason); ibuilder-nup reads a .nup for a Switch 2 game
+   0  extract       hc-vfs reads a .nsp / .xci / .nsz in process -- ExeFS, RomFS.img, control data, icon, by extents
+                    (a .ncz inside is read as a virtual NCA); ibuilder-nup reads a .nup for a Switch 2 game
    1  profile       ibuilder-profile derives the per-game profile (profile.tsv, game.tsv)
    2  rewrite       ibuilder-rewrite (+ ibuilder-a64, ibuilder-nso) patches the ARM64 NSO modules
    3  shaders       ibuilder-shadersplit -> translate (Ryujinx translator, SPIRV-Cross) -> ibuilder-shaderbuild
@@ -31,7 +31,7 @@ on the phone use no `fork`, `exec` or embedded interpreter.
 
 ## The crates
 
-29 crates under `crates/`, all in one Cargo workspace.
+31 crates under `crates/`, all in one Cargo workspace.
 
 | crate | what |
 |---|---|
@@ -40,6 +40,7 @@ on the phone use no `fork`, `exec` or embedded interpreter.
 | `hc-vfs`, `hc-keys` | `.nsp` / `.xci` container reading: PFS0/HFS0, NCA headers and AES-XTS, RomFS by extents; `prod.keys` and the key derivation |
 | `ibuilder-nso`, `ibuilder-a64`, `ibuilder-rewrite` | NSO modules, AArch64 encoding and decoding, the module rewriter ([reference/rewrite.md](reference/rewrite.md)) |
 | `ibuilder-shadersplit`, `ibuilder-shader`, `ibuilder-shaderbuild`, `ibuilder-lzham` | stage 3 for NVN games ([reference/shaders.md](reference/shaders.md), [reference/shader-split.md](reference/shader-split.md)); LZHAM decompression for `.DATNX` shader archives |
+| `ibuilder-ooz`, `ibuilder-lz5` | the built-in Oodle (Kraken, Mermaid, Selkie, Leviathan) and LZ5 decoders of the shader split, tried before the game's own |
 | `ibuilder-glvk` | stage 3 for OpenGL / Vulkan games (GLSL and SPIR-V to MSL) |
 | `ibuilder-air` | on-device Apple AIR / `.metallib` emitter, in progress ([PLAN-ONDEVICE-AIR-COMPILER.md](PLAN-ONDEVICE-AIR-COMPILER.md)) |
 | `ibuilder-macho`, `ibuilder-sign`, `ibuilder-pack` | assembler, ad hoc signer, `.nxgame` packager ([reference/assemble-sign-pack.md](reference/assemble-sign-pack.md)) |
