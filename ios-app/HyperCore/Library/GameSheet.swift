@@ -145,13 +145,14 @@ struct GameSheet: View {
         ZStack(alignment: .bottom) {
             ScrollView {
                 VStack(spacing: 0) {
-                    header(palette: palette)
+                    // sections erased for the iPhone's 1 MB main stack (see SettingsHome.body)
+                    AnyView(header(palette: palette))
                     VStack(spacing: 14) {
-                        engineRebuildBanner(palette: palette)
-                        tabPicker(palette: palette)
-                        feedbackBanner
-                        nasSaveBanner
-                        glCaptureBanner
+                        AnyView(engineRebuildBanner(palette: palette))
+                        AnyView(tabPicker(palette: palette))
+                        AnyView(feedbackBanner)
+                        AnyView(nasSaveBanner)
+                        AnyView(glCaptureBanner)
                         // « Médecin automatique » (System/FlagDoctor.swift): after a failed play run, on every tab (a search runs over several launches)
                         if !id.isEmpty && !ExportedGame.isPlayer {
                             FlagDoctorCard(
@@ -169,17 +170,17 @@ struct GameSheet: View {
                         }
                         switch sheetTab {
                         case .perf:
-                            perfTab(palette: palette)
+                            AnyView(perfTab(palette: palette))
                         case .settings:
                             GameSettingsCard(id: id, refresh: $tick)
                         case .files:
-                            tiles
+                            AnyView(tiles)
                             PreFlightCard(item: item)
                             if let game, isBuilt { ShaderPrepSection(game: game) }
-                            savesCard(palette: palette)
-                            actionsCard
-                            diagnosisCard
-                            storageCard
+                            AnyView(savesCard(palette: palette))
+                            AnyView(actionsCard)
+                            AnyView(diagnosisCard)
+                            AnyView(storageCard)
                         }
                     }
                     .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 96)
@@ -189,7 +190,7 @@ struct GameSheet: View {
             // stays behind the keyboard: above it, it would cover the results of the settings search
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                floatingCTA(palette: palette)
+                AnyView(floatingCTA(palette: palette))
             }
             .ignoresSafeArea(.keyboard, edges: .bottom)
         }
