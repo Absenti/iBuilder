@@ -38,7 +38,7 @@ Without `--app-only`, `fetch-deps.sh` also prepares the previous engine (`IBUILD
 
 `.github/workflows/build-ipa.yml` builds the release IPA on a macOS runner: `gh workflow run build-ipa.yml -f tag=v<version>` (or push the tag). It builds the app half from source (`scripts/fetch-deps.sh device --app-only`, then `scripts/package-ipa.sh device`), takes the prebuilt engine half (host dylib, shader bridge, engine tables and host sources, fonts) from the archive pinned in `sidestore/engine-inputs.env` (`scripts/fetch-engine-inputs.sh`), names the result `iBuilder-<version>.ipa` + `.sha256`, attaches both to the release (a draft's notes are kept), publishes it and starts `release.yml`. `MARKETING_VERSION` in `ios-app/project.yml` must equal the tag's version.
 
-Today the runner's newest Xcode (26.6) does not compile the app, so this workflow fails at `package-ipa.sh`. 0.2.2 and 0.2.3 were built on the maintainer's Mac with Xcode 27 and attached by hand: see [Releasing](#releasing-and-the-sidestore--altstore-source), "By hand".
+Today the runner's newest Xcode (26.6) does not compile the app, so this workflow fails at `package-ipa.sh`. 0.2.2 to 0.2.4 were built on the maintainer's Mac with Xcode 27 and attached by hand: see [Releasing](#releasing-and-the-sidestore--altstore-source), "By hand".
 
 When the engine host is rebuilt: `scripts/make-engine-inputs.sh`, upload the archive to a new `engine-inputs-*` pre-release, and update the three lines of `sidestore/engine-inputs.env` in a pull request.
 
@@ -234,7 +234,7 @@ To release:
    release) and opens a pull request `release/apps-json-<tag>` that changes `apps.json` only.
 4. Review and merge it. Merging publishes the update: the clients read `main`.
 
-By hand, the way 0.2.2 and 0.2.3 were released:
+By hand, the way 0.2.2 to 0.2.4 were released:
 
 1. Set `MARKETING_VERSION`. When the engine host was rebuilt: `scripts/make-engine-inputs.sh`, upload the archive to a new pre-release `engine-inputs-<chain>`, update `sidestore/engine-inputs.env`.
 2. `scripts/package-ipa.sh device` on a Mac with Xcode 27; copy the result as `iBuilder-<version>.ipa` and write `iBuilder-<version>.ipa.sha256` beside it (`shasum -a 256`).

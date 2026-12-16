@@ -76,14 +76,16 @@ struct SettingsHome: View {
                         }
                     }
                     SettingsSearchField(query: $query)
+                    // `AnyView`, here and in `found`: the nested type of the whole screen took more than the 1 MB stack an iPhone gives the main
+                    // thread (the simulator gives 8 MB), so the app crashed at launch in the Swift runtime. Keep each section erased.
                     if searching {
-                        searchResults
+                        AnyView(searchResults)
                     } else {
-                        tiles
-                        storageCard
-                        buildGroup
-                        sourcesCard
-                        diagnostics
+                        AnyView(tiles)
+                        AnyView(storageCard)
+                        AnyView(buildGroup)
+                        AnyView(sourcesCard)
+                        AnyView(diagnostics)
                     }
                     Text("Tes propres jeux et clés uniquement. Rien n'est inclus ni envoyé, sauf les sources NAS/iCloud que tu actives.")
                         .font(Theme.body(12)).foregroundStyle(Theme.dim)
@@ -542,17 +544,19 @@ struct SettingsHome: View {
 
     /// A setting of the screen: always there without a search, else only when one of its texts matches.
     /// `names`: proper names it is also looked up by and that are not on its row, the same in every language.
-    @ViewBuilder private func found<V: View>(_ title: LocalizedStringKey, _ caption: LocalizedStringKey? = nil, _ more: LocalizedStringKey? = nil,
-                                             names: [String] = [], @ViewBuilder _ content: () -> V) -> some View {
+    /// Type-erased, so a list of rows stays a shallow type (see `body`).
+    private func found<V: View>(_ title: LocalizedStringKey, _ caption: LocalizedStringKey? = nil, _ more: LocalizedStringKey? = nil,
+                                names: [String] = [], @ViewBuilder _ content: () -> V) -> AnyView {
         if !searching {
-            content()
+            return AnyView(content())
         } else if SettingsSearchLogic.matches(query, texts: title.searchTexts + (caption?.searchTexts ?? []) + (more?.searchTexts ?? []) + names) {
-            VStack(spacing: 0) {
+            return AnyView(VStack(spacing: 0) {
                 content()
                 Hairline()
             }
-            .preference(key: SettingsMatchCount.self, value: 1)
+            .preference(key: SettingsMatchCount.self, value: 1))
         }
+        return AnyView(EmptyView())
     }
 
     /// A page or a card found by the search: one row that opens it.

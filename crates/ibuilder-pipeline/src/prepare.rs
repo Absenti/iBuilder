@@ -1207,10 +1207,46 @@ struct Shared {
     retry_queue: Mutex<std::collections::VecDeque<usize>>,
     retried_xpc: Mutex<std::collections::HashSet<usize>>,
     in_flight: AtomicUsize,
+    /// the texts being compiled now (boot tail or not, digest) and the plan indexes of the libraries with the same text that wait for the result (see [`Shared::claim`])
+    compiling: Mutex<HashMap<(bool, String), Vec<usize>>>,
     pack_unchanged: AtomicBool,
 }
 
+/// One text being compiled. Dropping it hands the libraries that waited for it back to the workers: the result is recorded by then, so they find it and do not compile the text again.
+struct Claim<'a> {
+    sh: &'a Shared,
+    key: (bool, String),
+}
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let waiting = self.sh.compiling.lock().unwrap().remove(&self.key);
+        if let Some(w) = waiting
+            && !w.is_empty()
+        {
+            self.sh.retry_queue.lock().unwrap().extend(w);
+        }
+    }
+}
+
 impl Shared {
+    /// Takes the text `digest` for the library `i`. None: another worker compiles the same text now; `i` is handed back to the workers when that one ends, and the caller goes on with another
+    /// library. Claim before looking in `digests`: a text two workers took at the same moment was compiled twice.
+    fn claim(&self, boot: bool, digest: &str, i: usize) -> Option<Claim<'_>> {
+        let key = (boot, digest.to_string());
+        let mut c = self.compiling.lock().unwrap();
+        if let Some(waiting) = c.get_mut(&key) {
+            waiting.push(i);
+            return None;
+        }
+        c.insert(key.clone(), Vec::new());
+        Some(Claim { sh: self, key })
+    }
+    /// Every library was taken, none is being worked on and none waits to be taken again. One lock for both questions: a library leaves the queue and becomes in flight under it, and is queued again
+    /// only while the worker that held it is still in flight.
+    fn drained(&self) -> bool {
+        let q = self.retry_queue.lock().unwrap();
+        self.in_flight.load(Ordering::Acquire) == 0 && q.is_empty()
+    }
     fn say(&self, line: String) {
         let mut l = self.log.lock().unwrap();
         l.push(line);
@@ -1408,6 +1444,7 @@ pub fn start(cfg: Config, mut plan: Plan, compiler: Arc<dyn Compiler>) -> Arc<Jo
         retry_queue: Mutex::new(std::collections::VecDeque::new()),
         retried_xpc: Mutex::new(std::collections::HashSet::new()),
         in_flight: AtomicUsize::new(0),
+        compiling: Mutex::new(HashMap::new()),
         pack_unchanged: AtomicBool::new(false),
         cfg,
     });
@@ -1756,12 +1793,14 @@ fn worker(sh: Arc<Shared>, id: usize) {
         }
         // Nothing left to take: every worker leaves, whatever the pause or the heat say and whether it is idle or not. A worker kept idle by the heat (`id >= allowed`) used to wait for a list the
         // others had already finished, and the run never ended; a pause after the last library was taken held the run the same way. (The cap is not looked at here: `start` cut the list to it.)
-        if sh.next.load(Ordering::Relaxed) >= total && sh.retry_queue.lock().unwrap().is_empty() {
-            if sh.in_flight.load(Ordering::Acquire) > 0 {
+        if sh.next.load(Ordering::Acquire) >= total {
+            if sh.drained() {
+                return;
+            }
+            if sh.retry_queue.lock().unwrap().is_empty() {
                 nap(&sh, 20);
                 continue;
             }
-            return;
         }
         // the compiler service died a moment ago: every worker waits for it to start again
         let now_ms = sh.started.elapsed().as_millis() as u64;
@@ -1825,15 +1864,10 @@ fn worker(sh: Arc<Shared>, id: usize) {
             idx
         } else {
             sh.in_flight.fetch_add(1, Ordering::AcqRel);
-            let idx = sh.next.fetch_add(1, Ordering::Relaxed);
+            let idx = sh.next.fetch_add(1, Ordering::AcqRel);
             if idx >= total {
                 sh.in_flight.fetch_sub(1, Ordering::AcqRel);
-                if sh.retry_queue.lock().unwrap().is_empty()
-                    && sh.in_flight.load(Ordering::Acquire) == 0
-                {
-                    return;
-                }
-                nap(&sh, 20);
+                // the top of the loop decides whether the run is over or another library may still come back
                 continue;
             }
             idx
@@ -1878,6 +1912,10 @@ fn worker(sh: Arc<Shared>, id: usize) {
             sh.count_done(i);
             continue;
         }
+        // held until this library is done; dropped before `_in_flight_guard`, so the libraries it hands back are queued while this worker still counts as in flight
+        let Some(_claim) = sh.claim(it.boot, &dg, i) else {
+            continue;
+        };
         let prior_ok = prior.as_ref().is_some_and(|(d, ms)| *d == dg && *ms >= 0);
         let prev_ok = {
             let map = if it.boot {
@@ -2571,6 +2609,82 @@ mod tests {
             "{:?}",
             s2.log
         );
+    }
+
+    /// The twins (same text, three names) are last in the plan, which is compiled backwards, so two workers take them at the same moment. The first compile of the shared text ends only when every other text was compiled: the
+    /// worker that met the twin must have gone on with the others instead of compiling the text again or waiting for it.
+    #[test]
+    fn the_same_text_met_by_two_workers_at_once_is_compiled_once() {
+        struct Twins {
+            others: usize,
+            shared_calls: AtomicUsize,
+            other_calls: AtomicUsize,
+            held: AtomicBool,
+            bad: bool,
+        }
+        impl Compiler for Twins {
+            fn compile(&self, _name: &str, text: &[u8], _flags: u32) -> Result<f64, String> {
+                if text != b"twin" {
+                    self.other_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(40.0);
+                }
+                self.shared_calls.fetch_add(1, Ordering::SeqCst);
+                let t = Instant::now();
+                while self.other_calls.load(Ordering::SeqCst) < self.others {
+                    if t.elapsed() > Duration::from_secs(20) {
+                        self.held.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if self.bad {
+                    return Err("erreur de test".into());
+                }
+                Ok(40.0)
+            }
+            fn label(&self) -> String {
+                "le test".into()
+            }
+        }
+        for bad in [false, true] {
+            let d = tmp(if bad { "twins-bad" } else { "twins" });
+            let mut l = libs(8);
+            for twin in &mut l[5..] {
+                twin.1 = "twin".into();
+            }
+            let l2: Vec<(&str, String)> = l.iter().map(|(n, t)| (n.as_str(), t.clone())).collect();
+            let (docs, shaders) = game(&d, &l2, &[]);
+            let c = Arc::new(Twins {
+                others: 5,
+                shared_calls: AtomicUsize::new(0),
+                other_calls: AtomicUsize::new(0),
+                held: AtomicBool::new(false),
+                bad,
+            });
+            let job = start(
+                cfg(&docs, &shaders, 3, 1000),
+                plan(&docs, &shaders, "0100AAAA00000000", "cc"),
+                c.clone(),
+            );
+            assert_eq!(job.wait(Duration::from_secs(60)), Some(RunState::Done));
+            job.join();
+            let s = job.snapshot();
+            assert_eq!(c.shared_calls.load(Ordering::SeqCst), 1, "bad {bad}");
+            assert!(
+                !c.held.load(Ordering::SeqCst),
+                "a worker waited for the twin instead of going on"
+            );
+            assert_eq!((s.total, s.done), (8, 8));
+            let want = if bad { (5, 2, 1) } else { (6, 2, 0) };
+            assert_eq!((s.compiled, s.skipped, s.failed), want, "bad {bad}");
+            // one row each, with the result of the one compile
+            let text = fs::read_to_string(docs.join("games/0100AAAA00000000/prepare.tsv")).unwrap();
+            assert_eq!(text.lines().count(), 9, "{text}");
+            assert_eq!(
+                text.lines().filter(|l| l.ends_with("\t-1")).count(),
+                if bad { 3 } else { 0 }
+            );
+        }
     }
 
     #[test]
