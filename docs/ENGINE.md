@@ -7,6 +7,9 @@ grafts the game onto. This repository does not contain the engine; it contains p
 
 ## Rebuilding the host
 
+The commands below are for the previous host (`export IBUILDER_ENGINE_NEXT=0`); the host the app ships today is in
+[BUILDING.md](BUILDING.md#the-engine-host-shipped-or-next-ibuilder_engine_next).
+
 ```bash
 scripts/build-host.sh                    # both dylibs   -> dist/host/
 scripts/build-host.sh device             # or only one (device | simulator)
@@ -29,9 +32,10 @@ The script needs `IBUILDER_HOST_WORKTREE`, see [BUILDING.md](BUILDING.md). It:
 `dist/host/previous/` back, or remove a patch from `engine-patches/` (or point `ENGINE_PATCH_DIR` at another folder)
 and rebuild. Patches that edit the same file may need a re-diff after one is removed.
 
-`engine-patches/` is the frozen series of the host the app ships. The next engine base (a newer nxnative and NX2Apple)
-uses its re-cut in `engine-patches-next/` (with `base/`, `host/`, `load/`, and `PORTING.tsv`, which says what became of
-each patch), built with `IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh` into `dist/host-next/`; new fixes go there. See
+**The app ships the newer engine**: nxnative and NX2Apple `main` with the re-cut series of `engine-patches-next/` (`base/`,
+`host/`, `load/`, and `PORTING.tsv`, which says what became of each patch). It is what `scripts/build-host.sh` builds by
+default, into `dist/host-next/` with the work folder `target/host-work-next`; new fixes go there. `engine-patches/` and the
+rest of this page describe the previous host, frozen and built with `IBUILDER_ENGINE_NEXT=0` into `dist/host/`. See
 [BUILDING.md](BUILDING.md#the-engine-host-shipped-or-next-ibuilder_engine_next) and
 [ENGINE-UPSTREAM-SYNC.md](ENGINE-UPSTREAM-SYNC.md).
 

@@ -275,3 +275,14 @@ Base : `LNPANDY/NX2Apple` `ee669d76d012880d39549927ffc80b41fd2d5406` (`main`), m
 
 **Contrôles** : `build-host-next.sh device` **97/97** objets, exports 3 331 -> 4 020 (aucun perdu hors liste permise), 21/21 symboles app, 155 `DM_*` vérifiés ; `build-host-next.sh simulator` 92/97 objets (5 sources appareil), exports 2 932 -> 3 365 (aucun perdu hors liste permise, `_mtl_pool_add` ajouté à `HOST_EXPORTS_ALLOW_LOST`), 19/19 symboles app. `cargo test` vert sur `ibuilder-shader`, `ibuilder-profile`, `hc-flags`, `ibuilder-shaderbuild`, `ibuilder-pipeline`.
 
+## 12. Rebase sur NX2Apple `main` `65e00769` / `nxnative` `c0c465fa` (2026-12-13 au 15, livré en 0.2.3)
+
+Base : `LNPANDY/NX2Apple` `65e0076938f5d1f239f344e92358006cf0cad0b7` (`main`), moteur `seedds/nxnative` `c0c465fae981cc9b35f61e4042525d8ab8767568`, chaîne de shaders **`802d58183c87`** (avant : `297be8ad2fb8`, jamais publiée ; la 0.2.2 livrait `1c374d88f11f`).
+
+**Nouveaux patchs** (`engine-patches-next/PORTING.tsv` a le détail) : `0644` (netteté des textures et tramage, sur option), `0645` (corrections de relecture), `0646` et `0647` (couches OpenGL et Vulkan : archives de pipelines gardées d'un lancement à l'autre, bibliothèques AIR précompilées), `0648` (archive de pipelines NVN découpée par type), `0649` (jeux 32 bits : chargements NEON par structures), `0650` et `0651` (tables de jeux ; SDK antérieur à 1.0, Mario Kart 8 Deluxe 1.0.0), `load/0214` (textes de l'overlay dans la langue de l'app).
+
+**Chaîne Rust (étape 3)** : portée à `802d58183c87` (`scripts/rust-shader-chain.txt`) ; `SPLIT_REV` 9, avec les nouveaux formats d'archives de shaders de l'amont.
+
+**Contrôles** : l'hôte iOS et celui du simulateur ne perdent aucun export (4 047 et 3 376). Les tests du dépôt passent ; pas d'essai sur un iPhone avec l'IPA publiée.
+
+**Pour l'utilisateur** : nouvelle chaîne, donc **chaque jeu construit avec la 0.2.2 est à reconstruire** (les sauvegardes restent).

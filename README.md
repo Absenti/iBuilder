@@ -29,24 +29,28 @@ Or download the latest `.ipa` directly from [Releases](https://github.com/Absent
 * **Flexible sources**: import from Files / iCloud Drive, a NAS over SFTP (Keychain-backed), or your local network.
 * **Standalone IPA export**: export any built game as its own `.ipa` for SideStore, AltStore or LiveContainer ([guide](docs/EXPORT-LIVECONTAINER.md)).
 * **Full play experience**: controllers and customizable touch overlay, per-game presets, Atmosphere mods, `.pchtxt` patches and cheats.
-* **Multilingual**: English, French, Spanish and Simplified Chinese.
+* **Experimental 32-bit games**: the app tries them and tells you so; they may not start, or may stop while you play.
+* **Built-in shader archive decoders** (Oodle, LZ5): the shaders of games that use these formats are read without your signing certificate.
+* **Nine languages**: English, French, German, Italian, Spanish, Brazilian Portuguese, Japanese, Korean and Simplified Chinese.
 
 ## Requirements
 
 * **iPhone or iPad on iOS 26+** with an **A14 chip or newer** (Metal 4). Devices with 6 GB+ RAM and A17+ GPUs (native BC textures) give the best results.
 * **SideStore / AltStore** (or any signer preserving the `increased-memory-limit` entitlement).
-* **Experimental (v0.2.2)**: compatibility varies from game to game.
+* **Experimental (v0.2.3)**: compatibility varies from game to game.
 
 ## Build from source
 
-Requires macOS with Xcode, Rust (`aarch64-apple-ios`), .NET 9 SDK, `cmake`, `xcodegen`, `ldid` and Python 3 (`brew install cmake ldid xcodegen`).
+Requires macOS with Xcode 27 (Xcode 26.6 does not compile the app), Rust (`aarch64-apple-ios`), .NET 9 SDK, `cmake`, `xcodegen`, `ldid` and Python 3 (`brew install cmake ldid xcodegen`).
 
 ```bash
-./scripts/fetch-deps.sh          # fetches pinned third-party deps (zsign, OpenSSL, zstd, SPIRV-Cross, glslang, engine & fonts)
-./scripts/package-ipa.sh device  # builds, signs ad hoc and verifies the .ipa in dist/
+./scripts/fetch-deps.sh device --app-only   # pinned third-party deps (zsign, OpenSSL, zstd, SPIRV-Cross, glslang)
+./scripts/fetch-engine-inputs.sh            # the prebuilt engine half of the app (host, shader bridge, game tables, fonts), checked by sha256
+export IBUILDER_ENGINE_NEXT_DM=$PWD/target/engine-inputs/engine
+./scripts/package-ipa.sh device             # builds, signs ad hoc and verifies the .ipa in dist/
 ```
 
-See [docs/BUILDING.md](docs/BUILDING.md) for simulator builds, tests and advanced options, or [docs/README.md](docs/README.md) for the full documentation.
+If the engine archive is not published for this version, build that half yourself: see [docs/BUILDING.md](docs/BUILDING.md), also for simulator builds, tests and advanced options, or [docs/README.md](docs/README.md) for the full documentation.
 
 ## Credits & License
 

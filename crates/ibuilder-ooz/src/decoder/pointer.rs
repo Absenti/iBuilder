@@ -375,14 +375,14 @@ impl Core<'_> {
                 let r: u8x16 =
                     bytemuck::cast(u64x2::splat(u64::from_ne_bytes(self.get_arr(rhs + i * 8)?)));
                 let sum: u64x2 = bytemuck::cast(l + r);
-                self.set_arr(dest + i * 8, sum.as_array_ref()[0].to_ne_bytes())?
+                self.set_arr(dest + i * 8, sum.as_array()[0].to_ne_bytes())?
             }
         } else {
             for i in 0..=(n - 1) / 16 {
                 let l = u8x16::from(self.get_arr(lhs + i * 16)?);
                 let r = u8x16::from(self.get_arr(rhs + i * 16)?);
                 let sum = l + r;
-                self.set_arr(dest + i * 16, *sum.as_array_ref())?
+                self.set_arr(dest + i * 16, *sum.as_array())?
             }
         }
         Ok(())

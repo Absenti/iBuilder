@@ -15,6 +15,7 @@ oozextract is a Rust port of [powzix/ooz](https://github.com/powzix/ooz), which 
 - **Fewer decoder types.** Only Kraken (0x6), Mermaid/Selkie (0xA) and Leviathan (0xC) are accepted. LZB16, LZNA and BitKnit are refused with an error and are left to the game's own decoder. Their code still compiles but cannot be reached.
 - **Upstream tests removed.** They need `testdata`, which is not vendored. In their place, `lib.rs` has a deterministic fuzz test (`cargo test -p ibuilder-ooz`): 20,000 generated streams that must never panic, including dev-profile overflow checks.
 - `src/main.rs` (the `unoodle` CLI) is not included.
+- **`wide` 1.x** (upstream uses 0.7): `as_array`, `simd_gt` and `to_bitmask` replace the renamed calls. The decoded output is the same: Pokémon Legends: Arceus's shader split (12,851 shaders) is byte-identical before and after.
 
 ## Checks
 

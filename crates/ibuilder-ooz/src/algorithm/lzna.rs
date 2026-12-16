@@ -1,7 +1,7 @@
 use crate::ooz::error::{ErrorContext, Res, WithContext};
 use bytes::Buf;
 use std::array;
-use wide::{i16x16, i16x8, CmpGt};
+use wide::{i16x16, i16x8};
 
 type LznaBitModel = u16;
 
@@ -269,10 +269,10 @@ impl<'a> Lzna<'a> {
     fn read_nibble(&mut self, model: &mut LznaNibbleModel) -> Res<usize> {
         let x = self.bits_a;
 
-        let arr = model.prob.as_array_ref();
-        let cmp = model.prob.cmp_gt(i16x16::splat(x as i16 & 0x7FFF));
+        let arr = model.prob.as_array();
+        let cmp = model.prob.simd_gt(i16x16::splat(x as i16 & 0x7FFF));
 
-        let bitindex = cmp.move_mask().trailing_zeros().min(16) as usize;
+        let bitindex = cmp.to_bitmask().trailing_zeros().min(16) as usize;
         let start = *arr.get(bitindex - 1).unwrap_or(&0) as u64;
         let end = arr.get(bitindex).map(|&v| v as u64).unwrap_or(0x8000);
 
@@ -291,10 +291,10 @@ impl<'a> Lzna<'a> {
     fn read_3_bits(&mut self, model: &mut Lzna3bitModel) -> Res<usize> {
         let x = self.bits_a;
 
-        let arr = model.prob.as_array_ref();
-        let cmp = model.prob.cmp_gt(i16x8::splat(x as i16 & 0x7FFF));
+        let arr = model.prob.as_array();
+        let cmp = model.prob.simd_gt(i16x8::splat(x as i16 & 0x7FFF));
 
-        let bitindex = cmp.move_mask().trailing_zeros().min(8) as usize;
+        let bitindex = cmp.to_bitmask().trailing_zeros().min(8) as usize;
         let start = *arr.get(bitindex - 1).unwrap_or(&0) as u64;
         let end = arr.get(bitindex).map(|&v| v as u64).unwrap_or(0x8000);
 
