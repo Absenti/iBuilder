@@ -25,6 +25,12 @@ enum DiagnosticLogs {
             let dest = stage.appendingPathComponent("previous-run.txt")
             if (try? LogRedactor.redact(prev).write(to: dest, atomically: true, encoding: .utf8)) != nil { files.append(dest) }
         }
+        // the local compatibility records (CompatRecordStore): local data only, sent with the logs when the player shares them
+        let compat = CompatRecordStore.allText()
+        if !compat.isEmpty {
+            let dest = stage.appendingPathComponent("compat-records.txt")
+            if (try? LogRedactor.redact(compat).write(to: dest, atomically: true, encoding: .utf8)) != nil { files.append(dest) }
+        }
         let airReport = AirReportStore.buildReport()
         if !airReport.games.isEmpty || !files.isEmpty {
             let dest = stage.appendingPathComponent("air-report.txt")
@@ -218,5 +224,51 @@ enum AirReportStore {
             if !trimmed.isEmpty { return trimmed }
         }
         return titleID
+    }
+}
+
+/// The local compatibility records (`games/<id>/compat-record.tsv`, `CompatRecord`): written after a session (PerfLog) and after a failed run (the game page's
+/// diagnosis). No network: they leave the device only inside the logs the player shares.
+enum CompatRecordStore {
+    static let fileName = "compat-record.tsv"
+
+    static func url(_ titleID: String) -> URL { Engine.gameDir(titleID).appendingPathComponent(fileName) }
+
+    static func read(_ titleID: String) -> CompatRecord? {
+        (try? String(contentsOf: url(titleID), encoding: .utf8)).flatMap(CompatRecord.decode)
+    }
+
+    /// The game's version the build ran with: the raw version of `update.used` (0 for the base game).
+    static func gameVersion(_ titleID: String) -> UInt32 {
+        let stamp = UpdateSelectionLogic.BuiltUpdateStamp.stampURL(gameDir: Engine.gameDir(titleID))
+        return (try? String(contentsOf: stamp, encoding: .utf8)).flatMap(UpdateSelectionLogic.BuiltUpdateStamp.parse)?.version ?? 0
+    }
+
+    static var appVersion: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        return "\(short) (\(build))"
+    }
+
+    /// Records the state with the settings the game runs with now (the effective rows: the player's and the profile's).
+    static func record(_ titleID: String, state: CompatRecord.State, settings: [String: String]) {
+        guard !titleID.isEmpty else { return }
+        let next = CompatRecord(titleID: titleID.uppercased(), state: state, appVersion: appVersion, gameVersion: gameVersion(titleID),
+                                recordedAt: Date(), settings: settings)
+        let rec = CompatRecord.merged(previous: read(titleID), next: next)
+        try? FileManager.default.createDirectory(at: Engine.gameDir(titleID), withIntermediateDirectories: true)
+        try? rec.encode().write(to: url(titleID), atomically: true, encoding: .utf8)
+    }
+
+    /// Every game's record, one after the other (for the shared logs).
+    static func allText() -> String {
+        let fm = FileManager.default
+        guard let ids = try? fm.contentsOfDirectory(atPath: Engine.gamesDir.path) else { return "" }
+        var out = ""
+        for id in ids.sorted() {
+            guard let text = try? String(contentsOf: url(id), encoding: .utf8), CompatRecord.decode(text) != nil else { continue }
+            out += "# \(id)\n" + text + "\n"
+        }
+        return out
     }
 }

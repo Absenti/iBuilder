@@ -159,6 +159,18 @@ struct ControlsSheet: View {
                         options: [("auto", "Auto"), ("corner", "Coin"), ("higher", "Plus haut"), ("inward", "Vers le centre")],
                         id: titleId, key: L.touchStickKey, fallback: "auto"
                     )
+                    Segmented(
+                        label: "Taille (portrait)",
+                        caption: "Taille des boutons tactiles en mode portrait seulement. « Auto » reprend le réglage général.",
+                        options: [("auto", "Auto"), ("small", "Petite"), ("medium", "Moyenne"), ("large", "Grande")],
+                        id: titleId, key: L.touchSizePortraitKey, fallback: "auto"
+                    )
+                    Segmented(
+                        label: "Stick gauche (portrait)",
+                        caption: "Position du stick gauche en mode portrait seulement. « Auto » reprend le réglage général.",
+                        options: [("auto", "Auto"), ("corner", "Coin"), ("higher", "Plus haut"), ("inward", "Vers le centre")],
+                        id: titleId, key: L.touchStickPortraitKey, fallback: "auto"
+                    )
                 }
                 .padding(16)
                 Hairline()

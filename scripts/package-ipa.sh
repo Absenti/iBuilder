@@ -26,7 +26,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [ -f "$ROOT/scripts/local.env" ] && . "$ROOT/scripts/local.env"
-. "$ROOT/scripts/lib-engine-next.sh"   # IBUILDER_ENGINE_NEXT=1: the next host, the next tree's data (unset: nothing is exported, nothing below changes)
+. "$ROOT/scripts/lib-engine-next.sh"   # IBUILDER_ENGINE_NEXT=1 (default): the next host, the next tree's data (0: shipped engine, nothing is exported)
 KIND="${1:-device}"
 if [ $# -gt 0 ]; then shift; fi
 # `device light`: the same app without the shader-translation framework (~35 MB less).  A build needs
@@ -67,6 +67,25 @@ HOSTSRC="$HOSTDIR/host-prebuilt-loadable-$([ "$KIND" = device ] && echo ios || e
 if [ "$ENGINE_NEXT" = 1 ]; then
   [ -f "$HOSTSRC" ] || { echo "package-ipa.sh: IBUILDER_ENGINE_NEXT=1 and no next host at $HOSTSRC: run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh $KIND first" >&2; exit 2; }
   [ -d "$NEXT_ENGINE_TREE/dm/games" ] || { echo "package-ipa.sh: IBUILDER_ENGINE_NEXT=1 and no patched next tree at $NEXT_ENGINE_TREE (bundle-data.sh needs it): run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh $KIND first" >&2; exit 2; }
+  # the host and the tree must be one finished build-host.sh run (it removes $HOST_WORK/.complete first and writes it last: an interrupted run wiped the tree under a published host)
+  if [ -z "${IBUILDER_ENGINE_NEXT_DM:-}" ] && [ ! -f "$(dirname "$NEXT_ENGINE_TREE")/.complete" ]; then
+    echo "package-ipa.sh: $NEXT_ENGINE_TREE is not from a finished scripts/build-host.sh run (no $(dirname "$NEXT_ENGINE_TREE")/.complete): run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh $KIND first" >&2; exit 2
+  fi
+  # ... and built from the patches in this checkout: every engine-patches-next/0[456]* and host/* patch, with its sha256, is in the host's HOST-MANIFEST.txt
+  NEXT_MANIFEST="$HOSTDIR/HOST-MANIFEST.txt"
+  [ -f "$NEXT_MANIFEST" ] || { echo "package-ipa.sh: no $NEXT_MANIFEST: run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh $KIND first" >&2; exit 2; }
+  STALE=""
+  for p in "${ENGINE_PATCH_DIR:-$ROOT/engine-patches-next}"/0[456]*.patch; do
+    [ -f "$p" ] || continue
+    grep -qF "  engine-patches/$(basename "$p")  $(shasum -a 256 "$p" | cut -d' ' -f1)" "$NEXT_MANIFEST" || STALE="$STALE $(basename "$p")"
+  done
+  for p in "${HOST_PACHES_DIR:-$ROOT/engine-patches-next/host}"/00[0-9][0-9]-*.patch; do
+    [ -f "$p" ] || continue
+    grep -qF "  paches/$(basename "$p")  $(shasum -a 256 "$p" | cut -d' ' -f1)" "$NEXT_MANIFEST" || STALE="$STALE $(basename "$p")"
+  done
+  if [ -n "$STALE" ]; then
+    echo "package-ipa.sh: the next host was not built from this checkout's patches (new or changed since:$STALE): run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh $KIND first" >&2; exit 2
+  fi
   # The Rust stage 3 names its libraries and stamps their json with the chain it is GIVEN (the host's, from HyperBuild.plist): if it implements another chain than this host's, every library it
   # builds would carry the host's id with the other chain's contents, and the host would accept it and read it wrong, instead of refusing it by name. So the next host goes in an IPA only
   # when scripts/rust-shader-chain.txt (what crates/ibuilder-shader* implement) is the host's chain. IBUILDER_NEXT_OLD_RUST_CHAIN_OK=1: package anyway, to verify the artifact; do not install it
@@ -148,8 +167,21 @@ say "2b. shader bridge ($RID)"
 FW="$ROOT/dist/frameworks/$PLATFORM/RyujinxShaderBridge.framework"
 FW_STAMP="$ROOT/dist/frameworks/$PLATFORM/.bridge-stamp"
 FW_CHAIN="$( { grep -o 'DMSH_CHAIN "[0-9a-f]*"' "$ENGINE_DIR/dm/gfx/nvn/dmsh_chain.h" 2>/dev/null || true; } | cut -d'"' -f2)"
-FW_WANT="engine_next=${ENGINE_NEXT} chain=${FW_CHAIN:-unknown}"
-if [ ! -d "$FW" ] || { [ -f "$FW_STAMP" ] && [ "$(cat "$FW_STAMP" 2>/dev/null)" != "$FW_WANT" ]; }; then
+bridge_sources_hash() {
+  {
+    if [ -f "$ROOT/shader-bridge/RyujinxShaderBridge.csproj" ]; then
+      shasum -a 256 "$ROOT/shader-bridge/RyujinxShaderBridge.csproj"
+    fi
+    if [ -d "$ROOT/shader-bridge/src" ]; then
+      find "$ROOT/shader-bridge/src" -type f ! -name '.*' | LC_ALL=C sort | while IFS= read -r f; do
+        shasum -a 256 "$f"
+      done
+    fi
+  } | shasum -a 256 | cut -d' ' -f1
+}
+FW_HASH="$(bridge_sources_hash)"
+FW_WANT="engine_next=${ENGINE_NEXT} chain=${FW_CHAIN:-unknown} src=${FW_HASH}"
+if [ ! -d "$FW" ] || [ ! -f "$FW_STAMP" ] || [ "$(cat "$FW_STAMP" 2>/dev/null)" != "$FW_WANT" ]; then
   IBUILDER_ENGINE_DM="$ENGINE_DIR" "$ROOT/scripts/build-shader-bridge.sh" "$KIND"
   printf '%s\n' "$FW_WANT" > "$FW_STAMP"
 fi

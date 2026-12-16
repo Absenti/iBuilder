@@ -410,3 +410,21 @@ fn will_build_shaders_predicts_completion_for_partial_pack_when_inputs_exist() {
         "completed pack will not rebuild"
     );
 }
+
+#[test]
+fn ios_seen_shaders_profile_flag_enables_fast_boot_unless_explicitly_off() {
+    let mut fx = fixture();
+    assert_eq!(ibuilder_pipeline::shaderpack::fast_boot_wanted(&fx.ctx), 0);
+    fx.set_cfg("ios_seen_shaders", "1");
+    assert_eq!(
+        ibuilder_pipeline::shaderpack::fast_boot_wanted(&fx.ctx),
+        1,
+        "profile ios_seen_shaders=1 enables seen-shaders fast boot by default"
+    );
+    write(fx.ctx.docs.app_settings(), "fast_boot_shaders\toff\n");
+    assert_eq!(
+        ibuilder_pipeline::shaderpack::fast_boot_wanted(&fx.ctx),
+        0,
+        "explicit app setting fast_boot_shaders=off overrides profile default"
+    );
+}

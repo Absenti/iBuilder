@@ -6,17 +6,22 @@ enum GameTitleFormatter {
     private static let archiveExtensions: Set<String> = ["nsp", "xci", "nsz", "xcz", "nup", "ibz"]
     private static let preservedDotPrefixes: Set<String> = ["dr", "mr", "mrs", "ms", "st", "jr", "sr", "vs"]
 
+    private static let titleIdRegexes: [NSRegularExpression] = [
+        #"\[(0[14]00[0-9A-Fa-f]{12})\]"#,
+        #"\((0[14]00[0-9A-Fa-f]{12})\)"#,
+        #"(?<![A-Za-z0-9])(0[14]00[0-9A-Fa-f]{12})(?![A-Za-z0-9])"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: []) }
+
+    private static let versionRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9])v(\d+\.\d+(?:\.\d+)*)"#,
+        options: [.caseInsensitive]
+    )
+
     /// Extracts a 16-hex-digit Switch title ID (`0100...` / `0400...`) from brackets, parentheses,
     /// or bare alphanumeric-bounded positions.
     static func titleId(in name: String) -> String? {
-        let patterns = [
-            #"\[(0[14]00[0-9A-Fa-f]{12})\]"#,
-            #"\((0[14]00[0-9A-Fa-f]{12})\)"#,
-            #"(?<![A-Za-z0-9])(0[14]00[0-9A-Fa-f]{12})(?![A-Za-z0-9])"#,
-        ]
-        for pat in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pat, options: []) else { continue }
-            let range = NSRange(name.startIndex..<name.endIndex, in: name)
+        let range = NSRange(name.startIndex..<name.endIndex, in: name)
+        for regex in titleIdRegexes {
             if let match = regex.firstMatch(in: name, options: [], range: range),
                match.numberOfRanges >= 2,
                let idRange = Range(match.range(at: 1), in: name) {
@@ -29,10 +34,7 @@ enum GameTitleFormatter {
     /// Extracts a dotted version tag such as `"v4.0.0"` or `"v1.2"` from a raw filename/title.
     /// Raw integer build numbers like `[v0]` or `[v65536]` are ignored.
     static func extractVersion(_ raw: String) -> String? {
-        let pattern = #"(?<![A-Za-z0-9])v(\d+\.\d+(?:\.\d+)*)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return nil
-        }
+        guard let regex = versionRegex else { return nil }
         let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
         guard let match = regex.firstMatch(in: raw, options: [], range: range),
               let fullRange = Range(match.range, in: raw) else {

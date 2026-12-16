@@ -34,6 +34,12 @@ struct HyperCoreApp: App {
         _ = TemporaryImportCleanup.purgeStaleImports()
         // A storage « Vider » renames what it deletes to `.trash-*` first, then deletes that off the main thread: a kill mid-delete leaves it.
         Storage.purgeTrashAtLaunch()
+        // « Sauvegarde NAS » of an export: its link (which can hold the NAS password) never stays in Documents after the IPA is written
+        NASLink.purgeLeftovers()
+        // Wire SideStore / LiveContainer certificate import journal early so even a cold-start callback logs.
+        if !ExportedGame.isPlayer {
+            SideStoreCertImport.onAutoImportLog = { RunJournal.app($0) }
+        }
         // Can this device run the games (iOS 26, Metal 4), and what to say about it: the log, Documents/.diag/device.txt, the Library's banner.
         DeviceCompat.logOnce()
         // The decisions journal (« Pourquoi ? »): one line naming this app's version and this device, so a shared journal says where it comes from.
@@ -65,6 +71,11 @@ struct HyperCoreApp: App {
                 .tint(Theme.tint)
                 .task {
                     library.refresh()
+                    // installed through LiveContainer: reuse the certificate it signs with when none is imported yet (not in exported players)
+                    if !ExportedGame.isPlayer {
+                        SideStoreCertImport.onAutoImportLog = { RunJournal.app($0) }
+                        SideStoreCertImport.shared.importFromLiveContainer(automatic: true)
+                    }
                     // `-geometrySelftest`: the A1 arithmetic on three drawables and the final 1:1
                     // pass on the GPU, logged with `[mfxgeom]` and written to
                     // Documents/.diag/mfx-geometry.txt.  No game, no layer, no boot needed.

@@ -372,6 +372,177 @@ fn derive_writes_the_provisional_profile_and_reuses_it() {
 }
 
 #[test]
+fn the_opengl_capture_evidence() {
+    use ibuilder_profile::guess::GlEvidence;
+    let nvn_egl = GlEvidence {
+        nvn: true,
+        egl: true,
+        gl_names: 1,
+        ..Default::default()
+    };
+    assert!(
+        nvn_egl
+            .gl_capture()
+            .unwrap()
+            .contains("names glShaderSource")
+    );
+    let calls = GlEvidence {
+        nvn: true,
+        gl_calls: true,
+        gl_src: 3,
+        ..Default::default()
+    };
+    assert!(
+        calls
+            .gl_capture()
+            .unwrap()
+            .contains("(3 GLSL strings in main)")
+    );
+    // NVN alone, EGL without a GL shader call named, a game with no NVN, a game that compiles its own GLSL with GLSLC: no capture
+    for e in [
+        GlEvidence {
+            nvn: true,
+            ..Default::default()
+        },
+        GlEvidence {
+            nvn: true,
+            egl: true,
+            ..Default::default()
+        },
+        GlEvidence {
+            egl: true,
+            gl_calls: true,
+            gl_names: 4,
+            ..Default::default()
+        },
+        GlEvidence {
+            glslc: true,
+            glsl_src: 2,
+            ..nvn_egl.clone()
+        },
+    ] {
+        assert_eq!(e.gl_capture(), None, "{e:?}");
+    }
+    // GLSLC imported but no GLSL source in main: the capture stays on
+    assert!(
+        GlEvidence {
+            glslc: true,
+            ..nvn_egl
+        }
+        .gl_capture()
+        .is_some()
+    );
+}
+
+#[test]
+fn a_guessed_profile_turns_the_opengl_capture_on_but_never_over_an_explicit_choice() {
+    let d = tmp("glcapture");
+    let ex = d.join("extract");
+    let main = |syms: &[(&str, bool, u8)], extra: &[u8]| nso(&spec(syms, extra));
+    let gl_main = main(
+        &[
+            ("nnMain", true, 1),
+            ("nvnBootstrapLoader", false, 1),
+            ("eglCreateWindowSurface", false, 1),
+        ],
+        b"NintendoSDK_nnSdk-12_0_0\0glShaderSource\0",
+    );
+    let write_exefs = |m: Vec<u8>| {
+        exefs(
+            &ex.join("ExeFS"),
+            &[
+                ("main", m),
+                ("sdk", nso(&spec(&[("f", true, 1)], b""))),
+                ("main.npdm", npdm(0, 0x0100CCCC00000000)),
+            ],
+        )
+    };
+    write_exefs(gl_main.clone());
+    let rom = manifest(&ex, &["/Data/a.dat\t9000000\t00"]);
+    let bundle = d.join("bundle");
+    for s in ["dm/games", "dm/host", "dm/gfx"] {
+        fs::create_dir_all(bundle.join(s)).unwrap();
+    }
+    let pdir = d.join("derived").join("0100CCCC00000000");
+    let mut cfg = DeriveConfig::new(&ex, &bundle);
+    cfg.romfs = Some(rom);
+    cfg.profile = Some(d.join("out").join("profile.tsv"));
+    cfg.profile_out = Some(pdir.clone());
+    let run = |cfg: &DeriveConfig| {
+        let mut log = Vec::new();
+        derive(cfg, &mut |m| log.push(m.to_string())).unwrap();
+        log
+    };
+    let table = pdir.join("gl_capture.tsv");
+    let decided = pdir.join(".gl_capture_guess");
+
+    // an NVN game whose main also links EGL and names glShaderSource: the guessed profile turns the capture on
+    let log = run(&cfg);
+    assert!(
+        log.iter()
+            .any(|l| l.contains("OpenGL capture on (guessed)")),
+        "{log:?}"
+    );
+    let text = fs::read_to_string(&table).unwrap();
+    assert!(text.lines().all(|l| l.starts_with('#')), "{text}");
+    assert!(fs::read_to_string(&decided).unwrap().starts_with("on: "));
+    // the profile itself carries no new key (the capture is the table's presence, as for a registered game)
+    assert!(
+        !fs::read_to_string(d.join("out/profile.tsv"))
+            .unwrap()
+            .contains("gl_capture")
+    );
+
+    // deleted by hand: the next boot (the table reused) leaves it off
+    fs::remove_file(&table).unwrap();
+    let log = run(&cfg);
+    assert!(
+        log[0].starts_with("profile: reusing the provisional table"),
+        "{log:?}"
+    );
+    assert!(!table.exists());
+
+    // a provisional table derived before this rule (no decision beside it): main alone is read, once
+    fs::remove_file(&decided).unwrap();
+    run(&cfg);
+    assert!(table.is_file() && decided.is_file());
+
+    // a gl_capture.tsv already there (written by hand) is kept as it is
+    fs::write(&table, "# mine\nkey\tdeadbeef\n").unwrap();
+    fs::remove_file(&decided).unwrap();
+    run(&cfg);
+    assert_eq!(
+        fs::read_to_string(&table).unwrap(),
+        "# mine\nkey\tdeadbeef\n"
+    );
+    assert!(fs::read_to_string(&decided).unwrap().starts_with("kept"));
+
+    // an NVN game with no OpenGL: off, and so said
+    fs::remove_dir_all(&pdir).unwrap();
+    write_exefs(main(
+        &[("nnMain", true, 1), ("nvnBootstrapLoader", false, 1)],
+        b"NintendoSDK_nnSdk-12_0_0\0",
+    ));
+    let log = run(&cfg);
+    assert!(!log.iter().any(|l| l.contains("OpenGL capture")), "{log:?}");
+    assert!(!table.exists());
+    assert!(fs::read_to_string(&decided).unwrap().starts_with("off: "));
+
+    // a registered table: nothing is guessed, in its folder or in a derived one
+    fs::remove_dir_all(&pdir).unwrap();
+    write_exefs(gl_main);
+    let reg = bundle.join("dm/games/0100CCCC00000000");
+    fs::create_dir_all(&reg).unwrap();
+    fs::write(reg.join("game.tsv"), "title_id\t0100CCCC00000000\nprogram_id\t0100CCCC00000000\nname\tReg\nromfs_marker\tx\nmodules\tmain\nmem_reserve\t0x40000000\nmem_alias\t0x10000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nbuild\tv1\t9.9\tmain=beef\n").unwrap();
+    let log = run(&cfg);
+    assert!(
+        log.iter().any(|l| l.contains("(registered, not derived)")),
+        "{log:?}"
+    );
+    assert!(!reg.join("gl_capture.tsv").exists() && !table.exists());
+}
+
+#[test]
 fn nacp_name_and_version() {
     use ibuilder_profile::nacp;
     let d = tmp("nacp");
@@ -933,9 +1104,8 @@ mod upstream_profiles {
             Ok(Found::Fetched(..))
         ));
         assert!(
-            log.iter().any(|l| l.contains(
-                "which its host does not read: ios_seen_shaders, jit_boot_route, nro_optional"
-            )),
+            log.iter()
+                .any(|l| l.contains("which its host does not read: jit_boot_route, nro_optional")),
             "{log:#?}"
         );
         // the keys the v1.5.3 game.py reads are schema keys now: taken without a note, and checked like the rest
@@ -1157,6 +1327,75 @@ mod upstream_profiles {
         );
     }
 
+    /// The order a profile is taken in (src/bundled.rs): an upstream profile bundled with the app (`app/game-tables`, carrying `upstream.txt`;
+    /// bundled as `dm/games/<id>/`) is a registered table: it is used before upstream is asked and before a guessed (provisional) table,
+    /// which it sets aside; this device's own heap check corrections are laid over it.
+    #[test]
+    fn a_bundled_upstream_profile_comes_after_this_devices_corrections_and_before_a_guess() {
+        let d = tmp("bundled-order");
+        let mut cfg = game(&d);
+        let (_, log) = run(&cfg);
+        assert!(
+            log.last()
+                .unwrap()
+                .starts_with("profile source: provisional"),
+            "{log:#?}"
+        );
+        let pdir = d.join("profile-derived").join(ID);
+        assert!(pdir.join("game.tsv").is_file());
+        // the next app version bundles upstream's table; upstream would answer too, and is not asked
+        let reg = cfg.bundle.join("dm/games").join(ID);
+        fs::create_dir_all(&reg).unwrap();
+        fs::write(
+            reg.join("game.tsv"),
+            GAME.replace("Upstream Game", "Bundled Game"),
+        )
+        .unwrap();
+        fs::write(
+            reg.join(ibuilder_profile::bundled::MARKER),
+            "source\tseedds/nxnative@x\n",
+        )
+        .unwrap();
+        let gh = Arc::new(FakeGitHub::with(&[("game.tsv", GAME.as_bytes())]));
+        cfg.upstream = Some(upstream(&d, Some(gh.clone())));
+        let (out, log) = run(&cfg);
+        assert!(
+            log.last()
+                .unwrap()
+                .starts_with("profile source: registered"),
+            "{log:#?}"
+        );
+        assert!(
+            fs::read_to_string(&out)
+                .unwrap()
+                .contains("\nname\tBundled Game\n")
+        );
+        assert!(gh.asked().is_empty(), "{:?}", gh.asked());
+        assert!(!pdir.exists(), "the guessed table is set aside");
+        // this device's heap check: its copy of the bundled table wins over the bundled one
+        fs::create_dir_all(&pdir).unwrap();
+        fs::write(
+            pdir.join("game.tsv"),
+            GAME.replace("Upstream Game", "Bundled Game")
+                .replace("mem_alias\t0x10000000", "mem_alias\t0x40000000")
+                + "# heap check (this device): mem_alias 0x40000000: the game asked for a 3.00 GB heap\n",
+        )
+        .unwrap();
+        let (out, log) = run(&cfg);
+        assert!(
+            log.last()
+                .unwrap()
+                .starts_with("profile source: registered+device"),
+            "{log:#?}"
+        );
+        let prof = fs::read_to_string(&out).unwrap();
+        assert!(
+            prof.contains("\nname\tBundled Game\n") && prof.contains("\nmem_alias\t0x40000000\n"),
+            "{prof}"
+        );
+        assert!(gh.asked().is_empty());
+    }
+
     /// A provisional table is derived from one build of the game: a build of another version (its `main` has another build ID, here a `main` that
     /// now takes `movie_open` from a new `subsdk0`) derives it again, so its modules are the new version's, and this device's heap check is carried
     /// over; the same build reuses it.
@@ -1298,10 +1537,183 @@ mod upstream_profiles {
             "{log2:#?}"
         );
     }
+
+    fn gz(text: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(text.as_bytes()).unwrap();
+        e.finish().unwrap()
+    }
+
+    /// 784 of upstream's 1,429 folders hold only `pso_manifest.tsv.gz` (a game recorded on upstream's Mac, never profiled): the guessed profile
+    /// is derived as before, and the pipeline list is checked and cached where the shader pack's top-up looks (`profiles-cache/<id>/`).
+    #[test]
+    fn a_folder_with_only_a_pipeline_list_keeps_the_guessed_profile_and_caches_the_list() {
+        let d = tmp("upstream-seed-only");
+        let seed = format!("S\tk_b\t0\n{}{}", pso_row(1024), pso_row(10));
+        let seed_gz = gz(&seed);
+        let gh = Arc::new(FakeGitHub::with(&[
+            ("README.md", b"# recorded on the Mac"),
+            ("pso_manifest.tsv.gz", &seed_gz),
+        ]));
+        let mut cfg = game(&d);
+        cfg.upstream = Some(upstream(&d, Some(gh.clone())));
+        let (_, log) = run(&cfg);
+        let last = log.last().unwrap();
+        assert!(
+            last.starts_with("profile source: provisional (")
+                && last.contains("pipeline list only: ")
+                && last.contains("has no game.tsv"),
+            "{log:#?}"
+        );
+        // the row whose key layout this host does not read is counted, not a refusal
+        assert!(
+            log.iter()
+                .any(|l| l
+                    .contains("1 of 2 pipeline rows have a key layout this host does not read")),
+            "{log:#?}"
+        );
+        // the guessed profile is the one rendered
+        let pdir = d.join("profile-derived").join(ID);
+        assert!(
+            fs::read_to_string(pdir.join("game.tsv"))
+                .unwrap()
+                .starts_with("# Provisional game profile")
+        );
+        // the list is cached as it arrived, with its record; README.md is not taken
+        let cache = d.join("profiles-cache").join(ID);
+        let mut names: Vec<String> = fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["provenance.txt", "pso_manifest.tsv.gz"]);
+        assert_eq!(
+            fs::read(cache.join("pso_manifest.tsv.gz")).unwrap(),
+            seed_gz
+        );
+        // the prewarm finds it: the cache is game_table_sources' third folder, after the derived one (which has no .gz)
+        assert_eq!(
+            ibuilder_pipeline::seedlist::read_list_text(&ibuilder_pipeline::seedlist::seed_in(
+                &cache
+            )),
+            seed
+        );
+        assert!(
+            ibuilder_pipeline::tsv::game_table_sources(&d.join("profile-derived"), &cfg.bundle, ID)
+                .contains(&cache)
+        );
+        assert_eq!(gh.asked().len(), 3, "{:?}", gh.asked());
+        // the next build is served from the cache with no request, the guessed profile again
+        cfg.upstream = Some(upstream(&d, Some(Arc::new(Offline))));
+        let (_, log2) = run(&cfg);
+        assert!(
+            log2.last()
+                .unwrap()
+                .contains("pipeline list only: the cached seedds/nxnative@"),
+            "{log2:#?}"
+        );
+        assert!(cache.join("pso_manifest.tsv.gz").is_file());
+    }
+
+    #[test]
+    fn a_pipeline_list_only_folder_is_checked_and_refused_whole_when_damaged() {
+        let known = known_keys(Path::new("/nonexistent"));
+        let d = tmp("upstream-seed-only-bad");
+        let mut bad = gz("S\tk_b\t0\n");
+        bad.truncate(8);
+        let up = upstream(
+            &d,
+            Some(Arc::new(FakeGitHub::with(&[("pso_manifest.tsv.gz", &bad)]))),
+        );
+        match lookup(&up, ID, &known, &mut |_| {}) {
+            Err(Miss::Refused(m)) => assert!(m.contains("pso_manifest.tsv.gz"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(leftovers(&d).is_empty(), "{:?}", leftovers(&d));
+        // a folder with neither game.tsv nor a list is still not upstream
+        let d = tmp("upstream-seed-none");
+        let up = upstream(&d, Some(Arc::new(FakeGitHub::with(&[("README.md", b"x")]))));
+        match lookup(&up, ID, &known, &mut |_| {}) {
+            Err(Miss::NotUpstream(m)) => assert!(m.contains("has no game.tsv"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(leftovers(&d).is_empty(), "{:?}", leftovers(&d));
+    }
+
+    /// A cached list-only folder older than a day is asked again (upstream may have profiled the game since); a request that fails leaves the list in use.
+    #[test]
+    fn a_stale_pipeline_list_only_folder_is_asked_again_and_kept_when_asking_fails() {
+        let known = known_keys(Path::new("/nonexistent"));
+        let d = tmp("upstream-seed-only-stale");
+        let seed_gz = gz("S\tk_b\t0\n");
+        let up = upstream(
+            &d,
+            Some(Arc::new(FakeGitHub::with(&[(
+                "pso_manifest.tsv.gz",
+                &seed_gz,
+            )]))),
+        );
+        assert!(matches!(
+            lookup(&up, ID, &known, &mut |_| {}),
+            Err(Miss::PipelinesOnly(_))
+        ));
+        let cache = d.join("profiles-cache").join(ID);
+        let age_out = || {
+            let p = cache.join("provenance.txt");
+            let t = fs::read_to_string(&p).unwrap();
+            let t: String = t
+                .lines()
+                .map(|l| {
+                    if l.starts_with("fetched_unix\t") {
+                        "fetched_unix\t1".to_string()
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            fs::write(&p, t).unwrap();
+        };
+        // fresh: no request even with a fetcher that would answer
+        let up_off = upstream(&d, Some(Arc::new(Offline)));
+        assert!(matches!(
+            lookup(&up_off, ID, &known, &mut |_| {}),
+            Err(Miss::PipelinesOnly(_))
+        ));
+        // stale, and the request times out: the cached list stays in use
+        age_out();
+        let failing = upstream(
+            &d,
+            Some(Arc::new(FakeGitHub {
+                no_answer: Some("commits".into()),
+                ..FakeGitHub::default()
+            })),
+        );
+        match lookup(&failing, ID, &known, &mut |_| {}) {
+            Err(Miss::PipelinesOnly(m)) => assert!(m.contains("asking again: failed"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(cache.join("pso_manifest.tsv.gz").is_file());
+        // stale, and upstream has the game's profile now: it replaces the list-only folder whole
+        let gh = Arc::new(FakeGitHub::with(&[
+            ("game.tsv", GAME.as_bytes()),
+            ("pso_manifest.tsv.gz", &seed_gz),
+        ]));
+        let up2 = upstream(&d, Some(gh));
+        assert!(matches!(
+            lookup(&up2, ID, &known, &mut |_| {}),
+            Ok(Found::Fetched(..))
+        ));
+        assert!(cache.join("game.tsv").is_file());
+        assert!(leftovers(&d) == [ID.to_string()], "{:?}", leftovers(&d));
+    }
 }
 
 #[test]
-fn derive_refuses_a_32_bit_program_by_name_not_with_a_dynamic_table_keyerror() {
+fn a_32_bit_program_without_a_profile_gets_an_experimental_arch_32_one() {
     // Ni no Kuni (0100E5600D446000): main.npdm's Is64BitInstruction is clear, the modules' dynamic tables have 8-byte entries
     let d = tmp("arm32");
     let ex = d.join("extract");
@@ -1330,9 +1742,135 @@ fn derive_refuses_a_32_bit_program_by_name_not_with_a_dynamic_table_keyerror() {
     cfg.romfs = Some(manifest(&ex, &["/Data/a.dat\t1\t00"]));
     cfg.profile = Some(d.join("profile.tsv"));
     cfg.hooks = Some(HookSet::default());
-    let r = derive(&cfg, &mut |_| {});
-    let e = r.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(e.contains("32-bit ARM program"), "{e}");
-    assert!(!e.contains("KeyError"), "{e}");
-    assert!(!d.join("profile.tsv").exists());
+    let gtsv = d.join("profile-derived/0100E5600D446000/game.tsv");
+    let mut said = String::new();
+    derive(&cfg, &mut |l| said += &format!("{l}\n")).expect("a guessed profile");
+    assert!(said.contains("EXPERIMENTAL"), "{said}");
+    assert!(said.contains("profile source: provisional"), "{said}");
+    let rows = |text: &str, k: &str| -> Vec<String> {
+        let head = format!("{k}\t");
+        text.lines()
+            .filter_map(|l| l.strip_prefix(&head).map(str::to_string))
+            .collect()
+    };
+    let text = fs::read_to_string(&gtsv).unwrap();
+    for (k, v) in [
+        ("arch", "32"),
+        ("modules", "main"),
+        ("pad_layout", "full"),
+        ("mem_reserve", "0x100000000"),
+        ("mem_alias", "0x10000000"),
+        ("mem_stack", "0x10000000"),
+        ("app_pool", "0xCD500000"),
+        ("sys_resource", "0x0"),
+    ] {
+        assert_eq!(rows(&text, k), [v], "{k}\n{text}");
+    }
+    assert!(d.join("profile.tsv").is_file());
+
+    // an update makes the game 64-bit: the guessed table is derived again, without `arch 32`
+    let mut npdm = fs::read(ex.join("ExeFS/main.npdm")).unwrap();
+    npdm[0x0C] |= 1;
+    fs::write(ex.join("ExeFS/main.npdm"), npdm).unwrap();
+    derive(&cfg, &mut |_| {}).unwrap();
+    let text = fs::read_to_string(&gtsv).unwrap();
+    assert!(rows(&text, "arch").is_empty(), "{text}");
+}
+
+/// The dynamic table and symbols of a 32-bit ARM module are ELF32's: 8-byte rows, 16-byte symbols with the value before st_info.
+#[test]
+fn dynsyms_reads_a_32_bit_module() {
+    let mut img = vec![0u8; 0x300];
+    let put =
+        |img: &mut Vec<u8>, at: usize, v: u32| img[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    put(&mut img, 4, 0x10);
+    img[0x10..0x14].copy_from_slice(b"MOD0");
+    put(&mut img, 0x14, 0x30); // the dynamic table, from MOD0: 0x40
+    for (i, (t, v)) in [(4, 0x2C0), (5, 0x200), (6, 0x100), (11, 16), (0, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        put(&mut img, 0x40 + i * 8, t);
+        put(&mut img, 0x44 + i * 8, v);
+    }
+    put(&mut img, 0x2C4, 3); // DT_HASH nchain
+    img[0x201..0x206].copy_from_slice(b"taken");
+    img[0x207..0x20C].copy_from_slice(b"given");
+    put(&mut img, 0x110, 1);
+    img[0x11C] = 0x12;
+    put(&mut img, 0x120, 7);
+    put(&mut img, 0x124, 0x1234);
+    img[0x12C] = 0x12;
+    img[0x12E] = 1;
+    let got = dynsyms(&img).unwrap();
+    let got: Vec<_> = got
+        .iter()
+        .map(|s| (s.name.as_str(), s.defined, s.bind))
+        .collect();
+    assert_eq!(got, [("taken", false, 1), ("given", true, 1)]);
+}
+
+#[test]
+fn a_32_bit_program_with_arch_32_profile_passes_derive() {
+    let d = tmp("arm32_allowed");
+    let ex = d.join("extract");
+    fs::create_dir_all(ex.join("ExeFS")).unwrap();
+    let mut npdm = vec![0u8; 0x80];
+    npdm[..4].copy_from_slice(b"META");
+    npdm[0x0C] = 0x04;
+    fs::write(ex.join("ExeFS/main.npdm"), npdm).unwrap();
+    fs::write(
+        ex.join("ExeFS/main"),
+        nso(&NsoSpec {
+            syms: &[],
+            extra_ro: b"",
+            bss: 0,
+            compress: true,
+            check_hash: true,
+            bid: [1; 0x20],
+        }),
+    )
+    .unwrap();
+    fs::write(ex.join("RomFS.img.id"), r#"{"title": "0100E5600D446000"}"#).unwrap();
+    let gdir = d.join("bundle/dm/games/0100E5600D446000");
+    fs::create_dir_all(&gdir).unwrap();
+    fs::create_dir_all(d.join("bundle/dm/host")).unwrap();
+    fs::create_dir_all(d.join("bundle/dm/gfx")).unwrap();
+    fs::write(
+        gdir.join("game.tsv"),
+        "title_id\t0100E5600D446000\nprogram_id\t0100E5600D446000\narch\t32\nname\tNi no Kuni\nmodules\tmain\nromfs_marker\tdata.vfs\nmem_reserve\t0x100000000\nmem_alias\t0x10000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nsys_resource\t0x0\n",
+    )
+    .unwrap();
+    let mut cfg = DeriveConfig::new(&ex, d.join("bundle"));
+    cfg.romfs = Some(manifest(&ex, &["/Data/a.dat\t1\t00"]));
+    cfg.profile = Some(d.join("profile.tsv"));
+    cfg.hooks = Some(HookSet::default());
+    let out = derive(&cfg, &mut |_| {}).expect("arch 32 profile must be accepted");
+    assert_eq!(out, d.join("profile.tsv"));
+    assert!(out.is_file());
+
+    // A profile for the same title WITHOUT `arch 32` is another build's: a guessed one is used instead, not its rows.
+    fs::write(
+        gdir.join("game.tsv"),
+        "title_id\t0100E5600D446000\nprogram_id\t0100E5600D446000\nname\tNi no Kuni\nmodules\tmain\nromfs_marker\tdata.vfs\nmem_reserve\t0x140000000\nmem_alias\t0x118000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nsys_resource\t0x0\n",
+    )
+    .unwrap();
+    derive(&cfg, &mut |_| {}).unwrap();
+    let text = fs::read_to_string(d.join("profile-derived/0100E5600D446000/game.tsv")).unwrap();
+    assert!(text.contains("\narch\t32\n"), "{text}");
+    assert!(text.contains("\nmem_reserve\t0x100000000\n"), "{text}");
+
+    // And the symmetric case: a 64-bit program must NOT pick up an `arch 32` bundled table.
+    let mut npdm64 = vec![0u8; 0x80];
+    npdm64[..4].copy_from_slice(b"META");
+    npdm64[0x0C] = 0x05; // Is64BitInstruction = 1
+    fs::write(ex.join("ExeFS/main.npdm"), npdm64).unwrap();
+    fs::write(
+        gdir.join("game.tsv"),
+        "title_id\t0100E5600D446000\nprogram_id\t0100E5600D446000\narch\t32\nname\tNi no Kuni\nmodules\tmain\nromfs_marker\tdata.vfs\nmem_reserve\t0x100000000\nmem_alias\t0x10000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nsys_resource\t0x0\n",
+    )
+    .unwrap();
+    derive(&cfg, &mut |_| {}).unwrap();
+    let text64 = fs::read_to_string(d.join("profile-derived/0100E5600D446000/game.tsv")).unwrap();
+    assert!(!text64.contains("\narch\t32\n"), "{text64}");
 }

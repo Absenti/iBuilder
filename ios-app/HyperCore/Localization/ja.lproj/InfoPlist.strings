@@ -1,0 +1,5 @@
+/* Info.plist strings (docs/LOCALIZATION.md). The brand name is the same in every language. */
+"CFBundleDisplayName" = "iBuilderNX";
+"CFBundleName" = "iBuilderNX";
+"NSLocalNetworkUsageDescription" = "iBuilderNXは、ローカルマルチプレイ（同じWi-Fi上のほかのプレイヤーを探す）と、入力したアドレスのHyperForgeゲームサーバへの接続にローカルネットワークを使用します。";
+"NSPhotoLibraryAddUsageDescription" = "iBuilderNXは、ゲームメニューから撮影したスクリーンショットとビデオを“写真”に保存します。フォトライブラリを読み取ることはありません。";

@@ -5,11 +5,11 @@
 //! function boundaries; every locator finds exactly one place with its assumptions checked, or none.
 
 use crate::fde::fde_ranges;
-use crate::patches::{CalledBy, FnRule, Rule};
+use crate::patches::{CalledBy, DynamicRule, FnRule, Rule};
 use ibuilder_a64::bits::{rd32, rd64};
 use ibuilder_a64::cs;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchError(pub String);
@@ -60,6 +60,81 @@ fn relative(w: u32) -> Option<(u32, i64)> {
         return Some((0x0007ffe0, signed(((w >> 5) & 0x3fff) as i64, 14) * 4));
     }
     None
+}
+
+fn pc_relative(w: u32) -> bool {
+    relative(w).is_some() || w & 0x1f00_0000 == 0x1000_0000 || w & 0x3b00_0000 == 0x1800_0000
+}
+
+fn unhex_checked(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for i in 0..s.len() / 2 {
+        out.push(u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?);
+    }
+    Some(out)
+}
+
+/// `nso_match._validate_cuts`: validate function-relative cuts against `size` and PC-relative replacement rules.
+fn validate_cuts(raw_cuts: &[RawCut], size: i64, position_independent: bool) -> Res<()> {
+    if raw_cuts.is_empty() {
+        return Err(MatchError("function patch has no cuts".into()));
+    }
+    let mut used: HashSet<i64> = HashSet::new();
+    for (delta, old, new, reason) in raw_cuts {
+        let Some(ob) = unhex_checked(old) else {
+            return Err(MatchError("invalid function-relative cut".into()));
+        };
+        let Some(nb) = unhex_checked(new) else {
+            return Err(MatchError("invalid function-relative cut".into()));
+        };
+        let ob_len = ob.len() as i64;
+        if reason.is_empty()
+            || ob.is_empty()
+            || nb.is_empty()
+            || !ob.len().is_multiple_of(4)
+            || !nb.len().is_multiple_of(4)
+            || delta % 4 != 0
+            || (!position_independent && ob.len() != nb.len())
+            || *delta < 0
+            || *delta > size - ob_len
+        {
+            return Err(MatchError("invalid function-relative cut".into()));
+        }
+        for pos in *delta..(*delta + ob_len) {
+            if !used.insert(pos) {
+                return Err(MatchError("overlapping cuts".into()));
+            }
+        }
+        if position_independent {
+            for (side, raw) in [("original", &ob), ("replacement", &nb)] {
+                for chunk in raw.as_chunks::<4>().0 {
+                    if pc_relative(u32::from_le_bytes(*chunk)) {
+                        return Err(MatchError(format!(
+                            "fps_60 {side} must not contain PC-relative instructions"
+                        )));
+                    }
+                }
+            }
+        } else {
+            for (i, chunk) in nb.as_chunks::<4>().0.iter().enumerate() {
+                let w = u32::from_le_bytes(*chunk);
+                let in_fn = relative(w).is_some_and(|(_, disp)| {
+                    let target = *delta + i as i64 * 4 + disp;
+                    0 <= target && target < size
+                });
+                if pc_relative(w) && !in_fn {
+                    return Err(MatchError(
+                        "replacement must not contain PC-relative instructions, except branches inside the matched function"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -564,9 +639,136 @@ impl<'a> Image<'a> {
         Ok(cuts)
     }
 
-    /// The cuts of a rule of one or several functions: every function must match exactly once, at distinct places, or
-    /// there are none. A miss names every function that did not match.
+    /// `nso_match._locate_callers`: unique unwind function calling every imported symbol in `calls`; returns
+    /// `(start, call offsets of calls[0])`.
+    fn locate_callers(&mut self, calls: &[&str]) -> Res<(i64, Vec<i64>)> {
+        if calls.is_empty() || calls.iter().any(|s| s.is_empty()) {
+            return Err(MatchError("invalid calls anchor".into()));
+        }
+        let mut found = self.callers(calls[0]);
+        for &sym in &calls[1..] {
+            let other: HashSet<i64> = self.callers(sym).into_iter().map(|(s, _)| s).collect();
+            found.retain(|(s, _)| other.contains(s));
+        }
+        if found.len() != 1 {
+            let label = if calls.len() == 1 {
+                calls[0].to_string()
+            } else {
+                calls.join(" and ")
+            };
+            return Err(MatchError(format!(
+                "{} functions call {label} (need exactly one)",
+                found.len()
+            )));
+        }
+        Ok(found.pop().unwrap())
+    }
+
+    /// `nso_match.Image._apply_cuts`: verify original bytes (and interior branch targets for multi-word `fps_60` cuts)
+    /// and convert function-relative cuts into image-relative cuts with `" [function match]"`.
+    fn apply_cuts(
+        &self,
+        start: i64,
+        raw_cuts: &[RawCut],
+        fps_60: bool,
+    ) -> Res<Vec<(i64, String, String, String)>> {
+        let targets = if fps_60 && raw_cuts.iter().any(|(_, old, _, _)| old.len() / 2 > 4) {
+            self.function(start, Vec::new()).branch_targets()
+        } else {
+            BTreeSet::new()
+        };
+        let mut cuts = Vec::with_capacity(raw_cuts.len());
+        for (delta, old, new, reason) in raw_cuts {
+            let off = start + *delta;
+            let ob = unhex(old);
+            if !targets.is_empty() {
+                let mut inner = off + 4;
+                while inner < off + ob.len() as i64 {
+                    if targets.contains(&inner) {
+                        return Err(MatchError(format!(
+                            "branch targets interior of fps_60 cut at {off:#x}"
+                        )));
+                    }
+                    inner += 4;
+                }
+            }
+            let cur = usize::try_from(off)
+                .ok()
+                .and_then(|o| self.image.get(o..o.checked_add(ob.len())?));
+            if cur != Some(&ob[..]) {
+                return Err(MatchError(format!("original bytes differ at {off:#x}")));
+            }
+            cuts.push((
+                off,
+                old.clone(),
+                new.clone(),
+                format!("{reason} [function match]"),
+            ));
+        }
+        Ok(cuts)
+    }
+
+    /// The cuts of a rule of one or several functions (or a dynamic `calls`/`find` or `locate` rule): every function
+    /// must match exactly once, at distinct places, or there are none. A miss names every function that did not match.
     pub fn match_patch(&mut self, rule: &Rule) -> Res<Vec<(i64, String, String, String)>> {
+        if let Some(dyn_rule) = rule.dynamic {
+            return match dyn_rule {
+                DynamicRule::Located {
+                    locate: (name, digest),
+                } => {
+                    let Some((_, _, locator)) = CUT_LOCATORS
+                        .iter()
+                        .find(|(n, d, _)| *n == name && *d == digest)
+                    else {
+                        return Err(MatchError(format!(
+                            "its locator {name} ({digest}) is not ported to this version of the rewriter"
+                        )));
+                    };
+                    let entries = locator(self)?;
+                    if entries.is_empty() {
+                        return Err(MatchError(
+                            "image-anchored cut rule must return (start, cuts) or [(start, cuts), ...]"
+                                .into(),
+                        ));
+                    }
+                    let mut cuts = Vec::new();
+                    let mut starts = HashSet::new();
+                    for (start, raw_cuts) in entries {
+                        let Some(&end) = self.functions.get(&start) else {
+                            return Err(MatchError(format!(
+                                "located start {start:#x} is not a verified unwind function"
+                            )));
+                        };
+                        if !starts.insert(start) {
+                            return Err(MatchError(format!(
+                                "located function {start:#x} matched more than once"
+                            )));
+                        }
+                        validate_cuts(&raw_cuts, end - start, rule.fps_60)?;
+                        cuts.extend(self.apply_cuts(start, &raw_cuts, rule.fps_60)?);
+                    }
+                    Ok(cuts)
+                }
+                DynamicRule::Anchored {
+                    calls,
+                    find: (name, digest),
+                } => {
+                    let Some((_, _, finder)) = CUT_FINDERS
+                        .iter()
+                        .find(|(n, d, _)| *n == name && *d == digest)
+                    else {
+                        return Err(MatchError(format!(
+                            "its finder {name} ({digest}) is not ported to this version of the rewriter"
+                        )));
+                    };
+                    let (start, call_offs) = self.locate_callers(calls)?;
+                    let fn_ = self.function(start, call_offs);
+                    let raw_cuts = finder(&fn_)?;
+                    validate_cuts(&raw_cuts, fn_.end - fn_.start, rule.fps_60)?;
+                    self.apply_cuts(start, &raw_cuts, rule.fps_60)
+                }
+            };
+        }
         if !rule.multi {
             return self.match_fn(&rule.functions[0]);
         }
@@ -601,8 +803,45 @@ impl<'a> Image<'a> {
     }
 }
 
+/// Function-relative cut returned by a dynamic `MATCH_CUTS` finder or locator: `(delta, old_hex, new_hex, reason)`.
+pub type RawCut = (i64, String, String, String);
+
+/// `find(fn)` of an import-anchored `MATCH_CUTS` rule (`calls` + `find`).
+pub type CutFinderFn = fn(&Function) -> Res<Vec<RawCut>>;
+
+/// `locate(module)` of an image-anchored `MATCH_CUTS` rule (`locate`).
+pub type CutLocatorFn = fn(&Image) -> Res<Vec<(i64, Vec<RawCut>)>>;
+
+/// The ported `MATCH_CUTS` finders: `(name, 16-hex-digit sha256 of Python source, port)`.
+pub static CUT_FINDERS: &[(&str, &str, CutFinderFn)] = &[
+    (
+        "find_sora_allocator_multiplier",
+        "145258d081e07527",
+        find_sora_allocator_multiplier,
+    ),
+    (
+        "find_half_rate_check",
+        "f240f42ee18b8610",
+        find_half_rate_check,
+    ),
+];
+
+/// The ported `MATCH_CUTS` locators: `(name, 16-hex-digit sha256 of Python source, port)`.
+pub static CUT_LOCATORS: &[(&str, &str, CutLocatorFn)] = &[
+    (
+        "locate_monolith_region_lock",
+        "cc79dca3470a2e93",
+        locate_monolith_region_lock,
+    ),
+    (
+        "locate_monolith_region_lock_s2",
+        "32a94e289ab3e941",
+        locate_monolith_region_lock_s2,
+    ),
+];
+
 /// `check(module, start)` of a MATCH_CUTS function: refuses the function (a `MatchError`) when data its cuts assume differs
-pub type CheckFn = fn(&Image, i64) -> Res<()>;
+pub type CheckFn = fn(&mut Image, i64) -> Res<()>;
 
 /// The ported checks: (name, sha256 of the Python function's source (16 hex digits, `tools/gen_patch_tables.py`), port). A rule whose check is not here with
 /// its digest does not match, so a changed check in the engine stops its patch until the port is redone.
@@ -616,6 +855,27 @@ pub static CHECKS: &[(&str, &str, CheckFn)] = &[
         "check_lets_go_period_table",
         "c9e9161e7b711f51",
         check_lets_go_period_table,
+    ),
+    ("check_elapsed_step", "b7424e6f7270c367", check_elapsed_step),
+    (
+        "check_refresh_reader",
+        "dc04f4f90eee99d8",
+        check_refresh_reader,
+    ),
+    (
+        "check_sword_shield_period_table",
+        "468fcc53598a62ea",
+        check_sword_shield_period_table,
+    ),
+    (
+        "check_frame_rates(mode_load=19600)",
+        "fc20acc5edbc1aa2",
+        check_frame_rates_4c90,
+    ),
+    (
+        "check_frame_rates(mode_load=19616)",
+        "c66121d6d189719f",
+        check_frame_rates_4ca0,
     ),
 ];
 
@@ -648,7 +908,7 @@ fn ldr64_of(w: u32) -> Option<(u32, u32, i64)> {
 /// `engine_patches.check_redengine_va_reserve`: the bl at +0x14 goes to a standard PLT stub whose GOT slot's JMPREL entry names
 /// `nn::os::AllocateAddressRegion(uintptr_t*, size_t)`. (The Python's reads raise `struct.error` / `ValueError` on a damaged module, which stops the whole
 /// run; here they refuse the rule.)
-fn check_redengine_va_reserve(module: &Image, start: i64) -> Res<()> {
+fn check_redengine_va_reserve(module: &mut Image, start: i64) -> Res<()> {
     let img = module.image;
     let call_pc = start + 0x14;
     let w = word_at(img, call_pc)?;
@@ -739,7 +999,7 @@ fn check_redengine_va_reserve(module: &Image, start: i64) -> Res<()> {
 
 /// `engine_patches.check_lets_go_period_table`: the relocated table behind the constructor's ADRP/LDR at +0xc0 starts with the periods 16,666,667 and
 /// 33,333,334 ns (the fingerprint normalizes its address across builds). A module whose relocations cannot be read refuses the rule (the Python raises there).
-fn check_lets_go_period_table(module: &Image, start: i64) -> Res<()> {
+fn check_lets_go_period_table(module: &mut Image, start: i64) -> Res<()> {
     let (page_word, load_word) = (
         word_at(module.image, start + 0xc0)?,
         word_at(module.image, start + 0xc4)?,
@@ -770,6 +1030,1524 @@ fn check_lets_go_period_table(module: &Image, start: i64) -> Res<()> {
         ));
     }
     Ok(())
+}
+
+/// `010036E00FB20000` (The Great Ace Attorney Chronicles): confirm the frame limiter's elapsed step function exists.
+fn check_elapsed_step(module: &mut Image, _start: i64) -> Res<()> {
+    module.locate(
+        0x494,
+        &["c329ad55be9be1f6e9341da0e49079012394f2c0cf3297e3610b9940ea88ce57"],
+    )?;
+    Ok(())
+}
+
+/// `0100544020572000` (Atelier Yumia): confirm the neighboring refresh-rate reader precedes the interval reader.
+fn check_refresh_reader(module: &mut Image, start: i64) -> Res<()> {
+    const REFRESH_READER: [u8; 12] = [
+        0x08, 0x80, 0x42, 0xb9, 0x28, 0x00, 0x00, 0xb9, 0xc0, 0x03, 0x5f, 0xd6,
+    ];
+    let ok = usize::try_from(start).ok().and_then(|s| {
+        s.checked_sub(REFRESH_READER.len())
+            .and_then(|lo| module.image.get(lo..s))
+    }) == Some(&REFRESH_READER[..]);
+    if !ok {
+        return Err(MatchError(
+            "expected the native refresh-rate reader before the interval reader".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `engine_patches.check_sword_shield_period_table` (Pokémon Sword & Shield): verify the scheduler vtable, setter, store,
+/// and the 16,666,667 / 33,333,334 ns period table.
+fn check_sword_shield_period_table(module: &mut Image, start: i64) -> Res<()> {
+    let image = module.image;
+    let pointers = crate::fde::try_got_values(image).map_err(MatchError)?;
+    let relocated_load = |pc: i64, register: u32| -> Res<i64> {
+        let (page_word, load_word) = (word_at(image, pc)?, word_at(image, pc + 4)?);
+        let (Some(page), Some(load)) = (adrp_of(page_word, pc), ldr64_of(load_word)) else {
+            return Ok(0);
+        };
+        if page.0 != register || (load.0, load.1) != (register, register) {
+            return Ok(0);
+        }
+        Ok(pointers.get(page.1 + load.2).unwrap_or(0))
+    };
+    let vtable = relocated_load(start + 0x140, 9)?;
+    let setter = pointers.get(vtable + 0x18).unwrap_or(0);
+    let store = pointers.get(vtable + 0x20).unwrap_or(0);
+    const SETTER_BYTES: [u8; 16] = [
+        0x02, 0xd9, 0x62, 0xf8, 0x08, 0x00, 0x40, 0xf9, 0x03, 0x09, 0x40, 0xf9, 0x60, 0x00, 0x1f,
+        0xd6,
+    ];
+    const STORE_BYTES: [u8; 12] = [
+        0x08, 0xd0, 0x21, 0x8b, 0x02, 0x09, 0x00, 0xf9, 0xc0, 0x03, 0x5f, 0xd6,
+    ];
+    let img_len = image.len() as i64;
+    if !(module.text_end <= vtable && vtable <= img_len - 0x28)
+        || !(0 < setter && setter <= module.text_end - 24)
+        || !(0 < store && store <= module.text_end - 12)
+        || image.get((setter + 8) as usize..(setter + 24) as usize) != Some(&SETTER_BYTES[..])
+        || image.get(store as usize..(store + 12) as usize) != Some(&STORE_BYTES[..])
+    {
+        return Err(MatchError(
+            "the scheduler period setter or its store does not match".into(),
+        ));
+    }
+    let table = relocated_load(setter, 8)?;
+    let mut periods = 16_666_667u64.to_le_bytes().to_vec();
+    periods.extend(33_333_334u64.to_le_bytes());
+    let ok = table >= module.text_end
+        && usize::try_from(table)
+            .ok()
+            .and_then(|t| image.get(t..t.checked_add(periods.len())?))
+            == Some(&periods[..]);
+    if !ok {
+        return Err(MatchError(
+            "the first two scheduler periods are not 16,666,667 and 33,333,334 ns".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `0100C2A01A730000` (`partial(check_frame_rates, mode_load=...)`): confirm the relocated frame-rate table holds 30 and 60.
+fn check_frame_rates_at(module: &Image, start: i64, mode_load: i64) -> Res<()> {
+    let table_page = start + mode_load - 8;
+    let (page_word, low_word) = (
+        word_at(module.image, table_page)?,
+        word_at(module.image, table_page + 4)?,
+    );
+    let Some((_, page)) = adrp_of(page_word, table_page) else {
+        return Err(MatchError(
+            "the native frame-rate table does not contain 30 and 60".into(),
+        ));
+    };
+    let table = page + ((low_word >> 10) & 0xfff) as i64;
+    const RATES: [u8; 8] = [0x1e, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00];
+    let ok = table >= module.text_end
+        && usize::try_from(table)
+            .ok()
+            .and_then(|t| module.image.get(t..t.checked_add(8)?))
+            == Some(&RATES[..]);
+    if !ok {
+        return Err(MatchError(
+            "the native frame-rate table does not contain 30 and 60".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_frame_rates_4c90(module: &mut Image, start: i64) -> Res<()> {
+    check_frame_rates_at(module, start, 0x4c90)
+}
+
+fn check_frame_rates_4ca0(module: &mut Image, start: i64) -> Res<()> {
+    check_frame_rates_at(module, start, 0x4ca0)
+}
+
+/// `engine_patches.find_sora_allocator_multiplier` (used by `01001E9023920000` and `01002C9022770000`):
+/// locate the SORA allocator's 10.0x reservation multiplier before `nn::os::AllocateAddressRegion`
+/// and lower it to 2.75x (`alias_only`).
+fn find_sora_allocator_multiplier(fn_: &Function) -> Res<Vec<RawCut>> {
+    if fn_.calls.len() != 1 {
+        return Err(MatchError(format!(
+            "expected 1 AllocateAddressRegion call in initializer, got {}",
+            fn_.calls.len()
+        )));
+    }
+    let call_off = fn_.calls[0];
+    if call_off < 0 || call_off % 4 != 0 || (call_off / 4) as usize >= fn_.words.len() {
+        return Err(MatchError(
+            "AllocateAddressRegion call offset out of range".into(),
+        ));
+    }
+    let call_idx = (call_off / 4) as usize;
+    let ins = fn_.decoded()?;
+    let targets = fn_.branch_targets();
+
+    fn base_reg(name: &str) -> String {
+        match name {
+            "fp" | "x29" | "w29" => "x29".to_string(),
+            "lr" | "x30" | "w30" => "x30".to_string(),
+            _ => {
+                if let Some(tail) = name.strip_prefix(['w', 'x'])
+                    && !tail.is_empty()
+                    && tail.bytes().all(|c| c.is_ascii_digit())
+                {
+                    return format!("x{tail}");
+                }
+                if let Some(tail) = name.strip_prefix(['b', 'h', 's', 'd', 'q', 'v'])
+                    && !tail.is_empty()
+                    && tail.bytes().all(|c| c.is_ascii_digit())
+                {
+                    return format!("v{tail}");
+                }
+                name.to_string()
+            }
+        }
+    }
+
+    fn reg_num(op: &cs::Ins, idx: usize, prefix: &str) -> Option<u32> {
+        let o = op.ops.get(idx)?;
+        if o.ty != cs::OP_REG {
+            return None;
+        }
+        let name = cs::reg_name(o.reg);
+        let tail = name.strip_prefix(prefix)?;
+        if !tail.is_empty() && tail.bytes().all(|c| c.is_ascii_digit()) {
+            tail.parse::<u32>().ok()
+        } else {
+            None
+        }
+    }
+
+    fn last_write(ins: &[cs::Ins], reg: &str, before: usize, start: usize) -> Option<usize> {
+        let want = base_reg(reg);
+        for i in (start..before).rev() {
+            let writes: &[u16] = ins[i].regs.as_ref().map(|r| &r.1[..]).unwrap_or(&[]);
+            if writes.iter().any(|&r| base_reg(cs::reg_name(r)) == want) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn is_sp_restore(op: &cs::Ins) -> bool {
+        if !matches!(op.mn(), "ldr" | "ldp") {
+            return false;
+        }
+        op.ops
+            .last()
+            .is_some_and(|mem| mem.ty == cs::OP_MEM && cs::reg_name(mem.base) == "sp")
+    }
+
+    let mut blk_start = call_idx;
+    while blk_start > call_idx.saturating_sub(16) {
+        if targets.contains(&(fn_.start + 4 * blk_start as i64)) {
+            break;
+        }
+        let prev = &ins[blk_start - 1];
+        let mn = prev.mn();
+        if mn.starts_with('b') || mn.starts_with("cb") || mn.starts_with("tb") || mn == "ret" {
+            break;
+        }
+        blk_start -= 1;
+    }
+
+    // arg0: &out_base on stack (add x0, sp, #imm)
+    let x0_idx = last_write(&ins, "x0", call_idx, blk_start);
+    let Some(x0_idx) = x0_idx else {
+        return Err(MatchError(
+            "AllocateAddressRegion arg0 is not a stack slot address".into(),
+        ));
+    };
+    let x0_op = &ins[x0_idx];
+    if x0_op.mn() != "add"
+        || x0_op.ops.len() != 3
+        || reg_num(x0_op, 0, "x") != Some(0)
+        || x0_op.ops[1].ty != cs::OP_REG
+        || cs::reg_name(x0_op.ops[1].reg) != "sp"
+        || x0_op.ops[2].ty != cs::OP_IMM
+    {
+        return Err(MatchError(
+            "AllocateAddressRegion arg0 is not a stack slot address".into(),
+        ));
+    }
+    let out_slot = x0_op.ops[2].imm;
+
+    // arg1: mov x1, xSize (callee-saved x19..x28)
+    let x1_idx = last_write(&ins, "x1", call_idx, blk_start);
+    let Some(x1_idx) = x1_idx else {
+        return Err(MatchError(
+            "AllocateAddressRegion arg1 is not mov x1, xSize".into(),
+        ));
+    };
+    if ins[x1_idx].mn() != "mov" || reg_num(&ins[x1_idx], 0, "x") != Some(1) {
+        return Err(MatchError(
+            "AllocateAddressRegion arg1 is not mov x1, xSize".into(),
+        ));
+    }
+    let Some(size_reg) = reg_num(&ins[x1_idx], 1, "x") else {
+        return Err(MatchError(
+            "AllocateAddressRegion size is not held in a callee-saved register".into(),
+        ));
+    };
+    if !(19..=28).contains(&size_reg) {
+        return Err(MatchError(
+            "AllocateAddressRegion size is not held in a callee-saved register".into(),
+        ));
+    }
+    let size_base = format!("x{size_reg}");
+    if last_write(&ins, &size_base, call_idx, x1_idx + 1).is_some() {
+        return Err(MatchError(
+            "reservation size register overwritten before AllocateAddressRegion".into(),
+        ));
+    }
+
+    // xSize = xTmp & ~0x1fffff (2 MiB alignment)
+    let Some(align_idx) = last_write(&ins, &size_base, x1_idx, blk_start) else {
+        return Err(MatchError(
+            "reservation size is not aligned to 2 MiB".into(),
+        ));
+    };
+    let align_op = &ins[align_idx];
+    if align_op.mn() != "and"
+        || align_op.ops.len() != 3
+        || reg_num(align_op, 0, "x") != Some(size_reg)
+        || align_op.ops[2].ty != cs::OP_IMM
+        || (align_op.ops[2].imm as u64) != 0xffff_ffff_ffe0_0000
+    {
+        return Err(MatchError(
+            "reservation size is not aligned to 2 MiB".into(),
+        ));
+    }
+    let Some(tmp_reg) = reg_num(align_op, 1, "x") else {
+        return Err(MatchError(
+            "unexpected source register for 2 MiB alignment".into(),
+        ));
+    };
+
+    // xTmp = xCvt + xMask, with wMask = 0x1fffff
+    let tmp_name = format!("x{tmp_reg}");
+    let Some(add_idx) = last_write(&ins, &tmp_name, align_idx, blk_start) else {
+        return Err(MatchError("2 MiB round-up add not found".into()));
+    };
+    let add_op = &ins[add_idx];
+    if add_op.mn() != "add"
+        || add_op.ops.len() != 3
+        || reg_num(add_op, 0, "x") != Some(tmp_reg)
+        || add_op.ops[2].shift_value != 0
+        || add_op.ops[2].ext() != 0
+    {
+        return Err(MatchError("2 MiB round-up add not found".into()));
+    }
+    let (Some(lhs), Some(rhs)) = (reg_num(add_op, 1, "x"), reg_num(add_op, 2, "x")) else {
+        return Err(MatchError(
+            "2 MiB round-up add operands are not registers".into(),
+        ));
+    };
+
+    let mut cvt_idx = None;
+    for (a, b) in [(lhs, rhs), (rhs, lhs)] {
+        let ia = last_write(&ins, &format!("x{a}"), add_idx, blk_start);
+        let ib = last_write(&ins, &format!("x{b}"), add_idx, blk_start);
+        if let (Some(ia), Some(ib)) = (ia, ib)
+            && ins[ia].mn() == "fcvtzu"
+            && reg_num(&ins[ia], 0, "x") == Some(a)
+            && ins[ib].mn() == "mov"
+            && reg_num(&ins[ib], 0, "w") == Some(b)
+            && ins[ib]
+                .ops
+                .get(1)
+                .is_some_and(|o| o.ty == cs::OP_IMM && o.imm == 0x1fffff)
+        {
+            cvt_idx = Some(ia);
+            break;
+        }
+    }
+    let Some(cvt_idx) = cvt_idx else {
+        return Err(MatchError(
+            "expected fcvtzu + 0x1fffff round-up before 2 MiB alignment".into(),
+        ));
+    };
+
+    let Some(prod_fp) = reg_num(&ins[cvt_idx], 1, "d") else {
+        return Err(MatchError("fcvtzu input is not a double register".into()));
+    };
+
+    // dProd = dCap * dMul, with fmov dMul, #10.0 and ucvtf dCap, xCap
+    let Some(fmul_idx) = last_write(&ins, &format!("d{prod_fp}"), cvt_idx, blk_start) else {
+        return Err(MatchError("expected fmul feeding fcvtzu".into()));
+    };
+    let fmul_op = &ins[fmul_idx];
+    if fmul_op.mn() != "fmul" || reg_num(fmul_op, 0, "d") != Some(prod_fp) {
+        return Err(MatchError("expected fmul feeding fcvtzu".into()));
+    }
+    let (Some(fa), Some(fb)) = (reg_num(fmul_op, 1, "d"), reg_num(fmul_op, 2, "d")) else {
+        return Err(MatchError("fmul operands are not double registers".into()));
+    };
+
+    let mut found_fmov_ucvtf = None;
+    for (ma, ca) in [(fa, fb), (fb, fa)] {
+        let im = last_write(&ins, &format!("d{ma}"), fmul_idx, blk_start);
+        let ic = last_write(&ins, &format!("d{ca}"), fmul_idx, blk_start);
+        if let (Some(im), Some(ic)) = (im, ic)
+            && (fn_.words[im] & 0xffff_ffe0) == 0x1e64_9000
+            && (fn_.words[im] & 31) == ma
+            && ins[ic].mn() == "ucvtf"
+            && reg_num(&ins[ic], 0, "d") == Some(ca)
+        {
+            found_fmov_ucvtf = Some((im, ic));
+            break;
+        }
+    }
+    let Some((fmov_idx, ucvtf_idx)) = found_fmov_ucvtf else {
+        return Err(MatchError(
+            "expected fmov d*, #10.0 and ucvtf d*, xCap feeding fmul".into(),
+        ));
+    };
+    let fmov_count = (blk_start..call_idx)
+        .filter(|&i| (fn_.words[i] & 0xffff_ffe0) == 0x1e64_9000)
+        .count();
+    if fmov_count != 1 {
+        return Err(MatchError(
+            "multiple fmov d*, #10.0 instructions in pre-call block".into(),
+        ));
+    }
+
+    let Some(cap_reg) = reg_num(&ins[ucvtf_idx], 1, "x") else {
+        return Err(MatchError(
+            "allocator capacity is not in a distinct callee-saved register".into(),
+        ));
+    };
+    if !(19..=28).contains(&cap_reg) || cap_reg == size_reg {
+        return Err(MatchError(
+            "allocator capacity is not in a distinct callee-saved register".into(),
+        ));
+    }
+    let cap_base = format!("x{cap_reg}");
+    let Some(cap_align) = last_write(&ins, &cap_base, ucvtf_idx, blk_start) else {
+        return Err(MatchError(
+            "allocator capacity is not 64 KiB aligned before ucvtf".into(),
+        ));
+    };
+    let cap_op = &ins[cap_align];
+    if cap_op.mn() != "and"
+        || cap_op.ops.len() != 3
+        || reg_num(cap_op, 0, "x") != Some(cap_reg)
+        || reg_num(cap_op, 1, "x") != Some(cap_reg)
+        || cap_op.ops[2].ty != cs::OP_IMM
+        || (cap_op.ops[2].imm as u64) != 0xffff_ffff_ffff_0000
+    {
+        return Err(MatchError(
+            "allocator capacity is not 64 KiB aligned before ucvtf".into(),
+        ));
+    }
+    if last_write(&ins, &cap_base, call_idx, cap_align + 1).is_some() {
+        return Err(MatchError(
+            "allocator capacity register modified before AllocateAddressRegion".into(),
+        ));
+    }
+
+    // Post-call check: cbz w0, ok; ok loads out_base from [sp, #out_slot]; xSize is only read by one
+    // `sub x2, xSize, xCap` feeding a call.
+    if call_idx + 1 >= ins.len() {
+        return Err(MatchError(
+            "expected cbz w0 after AllocateAddressRegion".into(),
+        ));
+    }
+    let cbz_op = &ins[call_idx + 1];
+    if cbz_op.mn() != "cbz"
+        || reg_num(cbz_op, 0, "w") != Some(0)
+        || cbz_op.ops.len() != 2
+        || cbz_op.ops[1].ty != cs::OP_IMM
+    {
+        return Err(MatchError(
+            "expected cbz w0 after AllocateAddressRegion".into(),
+        ));
+    }
+    let ok_addr = cbz_op.ops[1].imm;
+    if !(fn_.start + 4 * (call_idx as i64 + 1) < ok_addr && ok_addr < fn_.end)
+        || (ok_addr - fn_.start) % 4 != 0
+    {
+        return Err(MatchError(
+            "cbz w0 success target is outside the function".into(),
+        ));
+    }
+    let ok_idx = ((ok_addr - fn_.start) / 4) as usize;
+    let ok_op = &ins[ok_idx];
+    if ok_op.mn() != "ldr"
+        || ok_op.ops.len() != 2
+        || reg_num(ok_op, 0, "x").is_none()
+        || ok_op.ops[1].ty != cs::OP_MEM
+        || cs::reg_name(ok_op.ops[1].base) != "sp"
+        || ok_op.ops[1].disp as i64 != out_slot
+    {
+        return Err(MatchError(
+            "AllocateAddressRegion success path does not load returned base from stack slot".into(),
+        ));
+    }
+
+    let mut sub_idx = None;
+    for (i, op) in ins.iter().enumerate().skip(call_idx + 1) {
+        let (reads, writes): (&[u16], &[u16]) = op
+            .regs
+            .as_ref()
+            .map(|r| (&r.0[..], &r.1[..]))
+            .unwrap_or((&[], &[]));
+        let reads_size = reads
+            .iter()
+            .any(|&r| base_reg(cs::reg_name(r)) == size_base);
+        let writes_size = writes
+            .iter()
+            .any(|&r| base_reg(cs::reg_name(r)) == size_base);
+        if writes_size && !is_sp_restore(op) {
+            return Err(MatchError(format!(
+                "unexpected write to {size_base} at +{:#x}",
+                i * 4
+            )));
+        }
+        if reads_size {
+            if sub_idx.is_some()
+                || i <= ok_idx
+                || op.mn() != "sub"
+                || op.ops.len() != 3
+                || reg_num(op, 0, "x") != Some(2)
+                || reg_num(op, 1, "x") != Some(size_reg)
+                || reg_num(op, 2, "x") != Some(cap_reg)
+                || op.ops[2].shift_value != 0
+                || op.ops[2].ext() != 0
+            {
+                return Err(MatchError(format!(
+                    "unexpected use of {size_base} at +{:#x}",
+                    i * 4
+                )));
+            }
+            sub_idx = Some(i);
+        }
+    }
+    let Some(sub_idx) = sub_idx else {
+        return Err(MatchError(format!(
+            "tail range sub x2, {size_base}, {cap_base} not found after AllocateAddressRegion"
+        )));
+    };
+    for (i, op) in ins.iter().enumerate().take(sub_idx).skip(ok_idx) {
+        let writes: &[u16] = op.regs.as_ref().map(|r| &r.1[..]).unwrap_or(&[]);
+        if writes
+            .iter()
+            .any(|&r| base_reg(cs::reg_name(r)) == cap_base)
+        {
+            return Err(MatchError(format!(
+                "capacity register {cap_base} overwritten before tail range calculation at +{:#x}",
+                i * 4
+            )));
+        }
+    }
+    let mut fed_call = false;
+    for op in ins
+        .iter()
+        .take((sub_idx + 7).min(ins.len()))
+        .skip(sub_idx + 1)
+    {
+        let mn = op.mn();
+        if mn == "bl" {
+            fed_call = true;
+            break;
+        }
+        if mn.starts_with('b') || mn.starts_with("cb") || mn.starts_with("tb") || mn == "ret" {
+            break;
+        }
+        let writes: &[u16] = op.regs.as_ref().map(|r| &r.1[..]).unwrap_or(&[]);
+        if writes.iter().any(|&r| base_reg(cs::reg_name(r)) == "x2") {
+            break;
+        }
+    }
+    if !fed_call {
+        return Err(MatchError(
+            "tail range size in x2 does not feed a direct call".into(),
+        ));
+    }
+
+    let old_word = fn_.words[fmov_idx];
+    let rd = old_word & 31;
+    let new_word = 0x1e60_d000 | rd; // fmov d<rd>, #2.75
+    Ok(vec![(
+        (fmov_idx * 4) as i64,
+        hex(&old_word.to_le_bytes()),
+        hex(&new_word.to_le_bytes()),
+        format!("SORA allocator: fmov d{rd},#10.0 → fmov d{rd},#2.75"),
+    )])
+}
+
+/// `0100BDE00862A000/patches.py:find_half_rate_check`: locate the Adventure map half-rate render-skip check
+/// in Mario Tennis Aces's frame scheduler (`fps_60`).
+fn find_half_rate_check(fn_: &Function) -> Res<Vec<RawCut>> {
+    fn rel_target(word: u32, off: i64) -> Option<i64> {
+        if word & 0xfc00_0000 == 0x1400_0000 {
+            return Some(off + signed((word & 0x3ffffff) as i64, 26) * 4);
+        }
+        if word & 0x7e00_0000 == 0x3400_0000 {
+            return Some(off + signed(((word >> 5) & 0x7ffff) as i64, 19) * 4);
+        }
+        if word & 0x7e00_0000 == 0x3600_0000 {
+            return Some(off + signed(((word >> 5) & 0x3fff) as i64, 14) * 4);
+        }
+        None
+    }
+
+    fn got_slot(words: &[u32], base: i64, off: i64, reg: u32) -> Option<i64> {
+        if off < 0 || off % 4 != 0 {
+            return None;
+        }
+        let i = (off / 4) as usize;
+        if i + 1 >= words.len() {
+            return None;
+        }
+        let page = adrp_of(words[i], base + off)?;
+        let load = ldr64_of(words[i + 1])?;
+        if page.0 != reg || load.0 != reg || load.1 != reg {
+            return None;
+        }
+        Some(page.1 + load.2)
+    }
+
+    if fn_.calls.len() != 1 {
+        return Err(MatchError(format!(
+            "expected 1 GetCurrentFocusState call, found {}",
+            fn_.calls.len()
+        )));
+    }
+    let call_off = fn_.calls[0];
+    let words = &fn_.words;
+    let size = (words.len() * 4) as i64;
+    let word = |off: i64| -> Option<u32> {
+        if off < 0 || off % 4 != 0 {
+            return None;
+        }
+        words.get((off / 4) as usize).copied()
+    };
+
+    // When focus returns, the check branches back to the half-rate flag load.
+    let back_off = call_off + 0x20;
+    if call_off < 0 || back_off + 4 > size {
+        return Err(MatchError(
+            "focus-return branch is past function end".into(),
+        ));
+    }
+    if word(call_off + 4) != Some(0x7100_041f) // cmp w0, #1
+        || word(call_off + 8) != Some(0x1a9f_17e8) // cset w8, eq
+        || word(call_off + 12) != Some(0x3900_0288)
+    // strb w8, [x20]
+    {
+        return Err(MatchError(
+            "unexpected focus-state check after GetCurrentFocusState".into(),
+        ));
+    }
+    let Some(half_off) = word(back_off).and_then(|w| rel_target(w, back_off)) else {
+        return Err(MatchError(
+            "focus-return branch does not target the half-rate block".into(),
+        ));
+    };
+    if !(0x24 <= half_off && half_off < call_off - 0x28) || half_off % 4 != 0 {
+        return Err(MatchError(
+            "focus-return branch does not target the half-rate block".into(),
+        ));
+    }
+
+    // Verify the default 60 fps store, focus branch, half-rate guard and parity toggle.
+    let load_off = half_off + 8;
+    let Some(cbz_half) = word(half_off + 12) else {
+        return Err(MatchError("half-rate control flow does not match".into()));
+    };
+    let Some(tbnz_skip) = word(half_off + 16) else {
+        return Err(MatchError("half-rate control flow does not match".into()));
+    };
+    let Some(branch_store) = word(half_off + 40) else {
+        return Err(MatchError("half-rate control flow does not match".into()));
+    };
+    let done_off = rel_target(cbz_half, half_off + 12);
+    let store_off = rel_target(branch_store, half_off + 40);
+    let focus_off = word(half_off - 8).and_then(|w| rel_target(w, half_off - 8));
+    let (Some(done_off), Some(store_off), Some(focus_off)) = (done_off, store_off, focus_off)
+    else {
+        return Err(MatchError("half-rate control flow does not match".into()));
+    };
+    if store_off != done_off - 4
+        || rel_target(tbnz_skip, half_off + 16) != Some(done_off)
+        || !(half_off + 44 <= focus_off
+            && focus_off < call_off
+            && call_off < store_off
+            && store_off < size)
+    {
+        return Err(MatchError("half-rate control flow does not match".into()));
+    }
+
+    if word(half_off - 28) != Some(0x3200_03e8) // mov w8, #1
+        || word(half_off - 24) != Some(0x3900_0268) // strb w8, [x19]
+        || word(half_off - 12) != Some(0x3940_0288) // ldrb w8, [x20]
+        || word(half_off - 4) != Some(0x2a1f_03e8) // mov w8, wzr
+        || word(load_off) != Some(0x3940_0129) // ldrb w9, [x9]
+        || word(half_off + 28) != Some(0xb940_0108) // ldr w8, [x8]
+        || word(half_off + 32) != Some(0x2a28_03e8) // mvn w8, w8
+        || word(half_off + 36) != Some(0x1200_0108) // and w8, w8, #1
+        || word(store_off) != Some(0x3900_0268)
+    // strb w8, [x19]
+    {
+        return Err(MatchError(
+            "half-rate instruction sequence does not match".into(),
+        ));
+    }
+
+    let half_got = got_slot(words, fn_.start, half_off, 9);
+    let frame_got_half = got_slot(words, fn_.start, half_off + 20, 8);
+    let frame_got_focus = got_slot(words, fn_.start, focus_off, 21);
+    if half_got.is_none() || frame_got_half.is_none() || frame_got_half != frame_got_focus {
+        return Err(MatchError(
+            "half-rate or frame-counter GOT loads do not match".into(),
+        ));
+    }
+
+    Ok(vec![(
+        load_off,
+        hex(&0x3940_0129u32.to_le_bytes()), // ldrb w9, [x9]
+        hex(&0x2a1f_03e9u32.to_le_bytes()), // mov w9, wzr
+        "ignore the Adventure map half-rate flag at 60 fps".to_string(),
+    )])
+}
+
+/// Unique offset of NUL-terminated ASCII string `text` at or after `text_end` (`engine_patches._find_cstring`).
+fn find_cstring(image: &[u8], text_end: i64, text: &[u8]) -> Res<i64> {
+    let mut needle = Vec::with_capacity(text.len() + 1);
+    needle.extend_from_slice(text);
+    needle.push(0);
+    let mut hits = Vec::new();
+    let start = usize::try_from(text_end)
+        .unwrap_or(image.len())
+        .min(image.len());
+    let mut pos = start;
+    while pos + needle.len() <= image.len() {
+        let Some(rel) = image[pos..]
+            .windows(needle.len())
+            .position(|w| w == needle.as_slice())
+        else {
+            break;
+        };
+        let idx = pos + rel;
+        if idx == start || image[idx - 1] == 0 {
+            hits.push(idx as i64);
+        }
+        pos = idx + 1;
+    }
+    if hits.len() != 1 {
+        let label = String::from_utf8_lossy(text);
+        return Err(MatchError(format!(
+            "{} '{}' strings (need exactly one)",
+            hits.len(),
+            label
+        )));
+    }
+    Ok(hits[0])
+}
+
+fn bl_target(w: u32, pc: i64) -> Option<i64> {
+    if (w & 0xfc00_0000) != 0x9400_0000 {
+        return None;
+    }
+    Some(pc + signed((w & 0x3ffffff) as i64, 26) * 4)
+}
+
+fn is_branch_or_ret(w: u32) -> bool {
+    if (w & 0x7c00_0000) == 0x1400_0000 {
+        return true; // b / bl
+    }
+    if (w & 0xff00_0010) == 0x5400_0000 {
+        return true; // b.cond
+    }
+    if matches!(w & 0x7e00_0000, 0x3400_0000 | 0x3600_0000) {
+        return true; // cbz/cbnz/tbz/tbnz
+    }
+    if matches!(w, 0xd65f_03c0 | 0xd65f_0bff | 0xd65f_0fff) {
+        return true; // ret / retaa / retab
+    }
+    matches!(w & 0xffff_fc1f, 0xd61f_0000 | 0xd63f_0000) // br / blr
+}
+
+/// `[(start_pc, end_pc), ...]` loading `target_va` via `adrp+add` or `adr` (`engine_patches._find_string_refs`).
+fn find_string_refs(
+    words: &[u32],
+    start_word: usize,
+    end_word: usize,
+    target_va: i64,
+    dst_reg: Option<u32>,
+) -> Vec<(i64, i64)> {
+    let end_word = end_word.min(words.len());
+    let start_word = start_word.min(end_word);
+    let page = target_va & !0xfff;
+    let lo = (target_va & 0xfff) as u32;
+    let mut refs = Vec::new();
+    for i in start_word..end_word {
+        let w = words[i];
+        let pc = (i as i64) * 4;
+        if (w & 0x9f00_0000) == 0x1000_0000 {
+            // adr xD, imm
+            let immlo = (w >> 29) & 3;
+            let immhi = (w >> 5) & 0x7ffff;
+            let imm = signed(((immhi << 2) | immlo) as i64, 21);
+            if pc + imm == target_va && dst_reg.is_none_or(|d| (w & 31) == d) {
+                refs.push((pc, pc));
+            }
+            continue;
+        }
+        let Some((rd, p)) = adrp_of(w, pc) else {
+            continue;
+        };
+        if p != page {
+            continue;
+        }
+        for (j, &u) in words
+            .iter()
+            .enumerate()
+            .take((i + 9).min(end_word))
+            .skip(i + 1)
+        {
+            if (u & 0xffc0_0000) == 0x9100_0000
+                && ((u >> 5) & 31) == rd
+                && ((u >> 10) & 0xfff) == lo
+                && dst_reg.is_none_or(|d| (u & 31) == d)
+            {
+                refs.push((pc, (j as i64) * 4));
+                break;
+            }
+            if is_branch_or_ret(u) {
+                break;
+            }
+            if adrp_of(u, (j as i64) * 4).is_some() && (u & 31) == rd {
+                break;
+            }
+        }
+    }
+    refs
+}
+
+fn text_words_vec(image: &[u8], text_end: i64) -> Vec<u32> {
+    let lim = (text_end.min(image.len() as i64).max(0) / 4 * 4) as usize;
+    image[..lim]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect()
+}
+
+/// `engine_patches.locate_monolith_region_lock`: enable the recursive mutex on Monolith's Switch 1
+/// `ml::Memory::Region` heaps (`and w3, w3, #1` → `mov w3, #1`).
+fn locate_monolith_region_lock(module: &Image) -> Res<Vec<(i64, Vec<RawCut>)>> {
+    let (img, text_end) = (module.image, module.text_end);
+    let data_va = find_cstring(img, text_end, b"CloudData")?;
+    let top_va = find_cstring(img, text_end, b"CloudTop")?;
+    let work_va = find_cstring(img, text_end, b"CloudWork")?;
+
+    let words = text_words_vec(img, text_end);
+    let data_refs = find_string_refs(&words, 0, words.len(), data_va, Some(2));
+    if data_refs.len() != 1 {
+        return Err(MatchError(format!(
+            "{} x2 references to CloudData (need exactly one)",
+            data_refs.len()
+        )));
+    }
+    let (data_adrp, data_add) = data_refs[0];
+    let owners: Vec<(i64, i64)> = module
+        .function_list
+        .iter()
+        .copied()
+        .filter(|&(s, e)| s <= data_adrp && data_add < e)
+        .collect();
+    if owners.len() != 1 {
+        return Err(MatchError(format!(
+            "{} unwind functions own CloudData reference at {data_adrp:#x}",
+            owners.len()
+        )));
+    }
+    let (start, end) = owners[0];
+
+    let top_refs = find_string_refs(
+        &words,
+        (start / 4) as usize,
+        (end / 4) as usize,
+        top_va,
+        Some(2),
+    );
+    let work_refs = find_string_refs(
+        &words,
+        (start / 4) as usize,
+        (end / 4) as usize,
+        work_va,
+        Some(2),
+    );
+    if top_refs.len() != 1 || work_refs.len() != 1 {
+        return Err(MatchError(format!(
+            "expected unique CloudTop/CloudWork refs in {start:#x} (got {}/{})",
+            top_refs.len(),
+            work_refs.len()
+        )));
+    }
+    if !(top_refs[0].1 < data_adrp && data_add < work_refs[0].0) {
+        return Err(MatchError(format!(
+            "CloudTop/CloudData/CloudWork order mismatch in {start:#x}"
+        )));
+    }
+
+    let next_bl_after = |add_pc: i64| -> Res<(i64, i64)> {
+        let limit = (add_pc + 68).min(end);
+        let mut pc = add_pc + 4;
+        while pc < limit {
+            let Some(&w) = words.get((pc / 4) as usize) else {
+                break;
+            };
+            if let Some(target) = bl_target(w, pc) {
+                return Ok((pc, target));
+            }
+            if (w & 0xfc00_0000) == 0x1400_0000
+                || (w & 0xff00_0010) == 0x5400_0000
+                || matches!(w & 0x7e00_0000, 0x3400_0000 | 0x3600_0000)
+                || w == 0xd65f_03c0
+            {
+                break;
+            }
+            pc += 4;
+        }
+        Err(MatchError(format!(
+            "no straight-line bl after string load at {add_pc:#x}"
+        )))
+    };
+
+    let (_, top_callee) = next_bl_after(top_refs[0].1)?;
+    let (_, wrap) = next_bl_after(data_add)?;
+    let (_, work_callee) = next_bl_after(work_refs[0].1)?;
+    if !(top_callee == wrap && wrap == work_callee) {
+        return Err(MatchError(format!(
+            "CloudTop/CloudData/CloudWork call different functions ({top_callee:#x}, {wrap:#x}, {work_callee:#x})"
+        )));
+    }
+    let Some(&wrap_end) = module.functions.get(&wrap) else {
+        return Err(MatchError(format!(
+            "Region::create wrapper at {wrap:#x} has no unwind entry"
+        )));
+    };
+    let wrap_size = wrap_end - wrap;
+    if !(0x20..=0x80).contains(&wrap_size) {
+        return Err(MatchError(format!(
+            "Region::create wrapper at {wrap:#x} has unexpected size {wrap_size:#x}"
+        )));
+    }
+    let wrap_start_w = (wrap / 4) as usize;
+    let wrap_end_w = (wrap_end / 4) as usize;
+    if wrap_end_w > words.len() {
+        return Err(MatchError(format!(
+            "Region::create wrapper at {wrap:#x} is truncated"
+        )));
+    }
+    let wrap_words = &words[wrap_start_w..wrap_end_w];
+    let and_pcs: Vec<i64> = wrap_words
+        .iter()
+        .enumerate()
+        .filter_map(|(k, &w)| (w == 0x1200_0063).then_some(wrap + (k as i64) * 4))
+        .collect();
+    if and_pcs.len() != 1 {
+        return Err(MatchError(format!(
+            "Region::create wrapper at {wrap:#x} has {} `and w3, w3, #1` instructions (need 1)",
+            and_pcs.len()
+        )));
+    }
+    if !wrap_words
+        .iter()
+        .any(|&w| matches!(w, 0x3200_03e4 | 0x5280_0024))
+    {
+        return Err(MatchError(format!(
+            "Region::create wrapper at {wrap:#x} does not set w4=#1"
+        )));
+    }
+    if !wrap_words
+        .iter()
+        .any(|&w| matches!(w, 0x321c_03e5 | 0x5280_0205))
+    {
+        return Err(MatchError(format!(
+            "Region::create wrapper at {wrap:#x} does not set w5=#0x10"
+        )));
+    }
+    let wrap_bls: Vec<(i64, i64)> = wrap_words
+        .iter()
+        .enumerate()
+        .filter_map(|(k, &w)| {
+            let pc = wrap + (k as i64) * 4;
+            bl_target(w, pc).map(|t| (pc, t))
+        })
+        .collect();
+    if wrap_bls.len() != 1 || !module.functions.contains_key(&wrap_bls[0].1) {
+        return Err(MatchError(format!(
+            "Region::create wrapper at {wrap:#x} does not call a single unwind function"
+        )));
+    }
+    let (and_pc, bl_pc) = (and_pcs[0], wrap_bls[0].0);
+    if and_pc >= bl_pc {
+        return Err(MatchError(format!(
+            "Region::create wrapper `and w3, w3, #1` at {and_pc:#x} is not before bl at {bl_pc:#x}"
+        )));
+    }
+
+    // Confirm no branch or later write to w3/x3 occurs between `and w3, w3, #1` and `bl`.
+    let between = img
+        .get((and_pc + 4) as usize..bl_pc as usize)
+        .ok_or_else(|| MatchError(format!("Region::create wrapper at {wrap:#x} is truncated")))?;
+    let ins = cs::disasm(between, and_pc + 4);
+    if ins.len() * 4 != between.len() {
+        return Err(MatchError(format!(
+            "undecodable instruction in Region::create wrapper at {wrap:#x}"
+        )));
+    }
+    for op in &ins {
+        let mn = op.mn();
+        if matches!(
+            mn,
+            "b" | "bl" | "br" | "blr" | "ret" | "cbz" | "cbnz" | "tbz" | "tbnz"
+        ) || mn.starts_with("b.")
+        {
+            return Err(MatchError(format!(
+                "branch {mn} inside Region::create wrapper at {:#x}",
+                op.address
+            )));
+        }
+        let writes: &[u16] = op.regs.as_ref().map(|r| &r.1[..]).unwrap_or(&[]);
+        if writes
+            .iter()
+            .any(|&r| matches!(cs::reg_name(r), "x3" | "w3"))
+        {
+            return Err(MatchError(format!(
+                "w3 overwritten at {:#x} before Region::create bl",
+                op.address
+            )));
+        }
+    }
+
+    Ok(vec![(
+        wrap,
+        vec![(
+            and_pc - wrap,
+            "63000012".to_string(), // and w3, w3, #1
+            "23008052".to_string(), // mov w3, #1
+            "Monolith ml::Memory::Region: enable recursive mutex (and w3, w3, #1 → mov w3, #1) for concurrent DevFileThread loads"
+                .to_string(),
+        )],
+    )])
+}
+
+/// `engine_patches._find_monolith_region_flag_cut`: locate the unique
+/// `tst w*, #1; mov wF, #0x38; mov wT, #0x3a; ... csel; ... ldr/and #~2/orr/str [x*, #0xc8]` site.
+fn find_monolith_region_flag_cut(
+    module: &Image,
+    words: &[u32],
+    start: i64,
+    label: &str,
+) -> Res<(i64, i64, u32)> {
+    let end = module.functions[&start];
+    let img = module.image;
+    let targets = module.function(start, Vec::new()).branch_targets();
+    let mut matches: Vec<(i64, i64, u32)> = Vec::new();
+
+    fn touches_reg(regs: &[u16], num: u32) -> bool {
+        let w = format!("w{num}");
+        let x = format!("x{num}");
+        regs.iter().any(|&r| {
+            let n = cs::reg_name(r);
+            n == w || n == x
+        })
+    }
+
+    fn writes_flags(op: &cs::Ins, writes: &[u16]) -> bool {
+        writes.iter().any(|&r| cs::reg_name(r) == "nzcv")
+            || matches!(
+                op.mn(),
+                "cmp"
+                    | "cmn"
+                    | "tst"
+                    | "fcmp"
+                    | "fcmpe"
+                    | "ccmp"
+                    | "ccmn"
+                    | "msr"
+                    | "adds"
+                    | "subs"
+                    | "ands"
+                    | "bics"
+                    | "adcs"
+                    | "sbcs"
+            )
+    }
+
+    let mut pc_38 = start;
+    while pc_38 < end {
+        let Some(&w_38) = words.get((pc_38 / 4) as usize) else {
+            break;
+        };
+        if (w_38 & 0xffff_ffe0) != 0x5280_0700 {
+            // mov wD, #0x38
+            pc_38 += 4;
+            continue;
+        }
+        let r_false = w_38 & 31;
+
+        // Find the immediately preceding straight-line bl (region slot allocator).
+        let mut slot_bl: Option<(i64, i64)> = None;
+        let back_lim = start.max(pc_38 - 44);
+        let mut back = pc_38 - 4;
+        while back >= back_lim {
+            let Some(&bw) = words.get((back / 4) as usize) else {
+                break;
+            };
+            if let Some(target) = bl_target(bw, back) {
+                slot_bl = Some((back, target));
+                break;
+            }
+            if is_branch_or_ret(bw) {
+                break;
+            }
+            back -= 4;
+        }
+        let Some((slot_bl_pc, slot_alloc)) = slot_bl else {
+            pc_38 += 4;
+            continue;
+        };
+        if !module.functions.contains_key(&slot_alloc) {
+            pc_38 += 4;
+            continue;
+        }
+
+        // Collect the straight-line block after bl slot_alloc (up to 24 instructions).
+        let blk_start = slot_bl_pc + 4;
+        let mut blk_end = end.min(blk_start + 96);
+        let mut cur = blk_start;
+        while cur < blk_end {
+            let Some(&cw) = words.get((cur / 4) as usize) else {
+                blk_end = cur;
+                break;
+            };
+            if is_branch_or_ret(cw) {
+                blk_end = cur;
+                break;
+            }
+            cur += 4;
+        }
+        if pc_38 >= blk_end {
+            pc_38 += 4;
+            continue;
+        }
+
+        let blk_start_w = (blk_start / 4) as usize;
+        let blk_end_w = (blk_end / 4) as usize;
+        if blk_end_w > words.len() {
+            pc_38 += 4;
+            continue;
+        }
+        let blk_words = &words[blk_start_w..blk_end_w];
+        let blk_pc = |k: usize| blk_start + (k as i64) * 4;
+
+        let tst_pcs: Vec<i64> = blk_words
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &w)| ((w & 0xffff_fc1f) == 0x7200_001f).then_some(blk_pc(k)))
+            .collect();
+        let t3a_hits: Vec<(i64, u32)> = blk_words
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &w)| ((w & 0xffff_ffe0) == 0x5280_0740).then_some((blk_pc(k), w & 31)))
+            .collect();
+        if tst_pcs.len() != 1 || t3a_hits.len() != 1 {
+            pc_38 += 4;
+            continue;
+        }
+        let tst_pc = tst_pcs[0];
+        let (pc_3a, r_true) = t3a_hits[0];
+        if r_true == r_false {
+            pc_38 += 4;
+            continue;
+        }
+
+        let after_all = tst_pc.max(pc_38).max(pc_3a);
+        let mut csel_hit = None;
+        for (k, &w) in blk_words.iter().enumerate() {
+            let p = blk_pc(k);
+            if p <= after_all || (w & 0xffe0_0c00) != 0x1a80_0000 {
+                continue;
+            }
+            let (rm, cond, rn, rd) = ((w >> 16) & 31, (w >> 12) & 15, (w >> 5) & 31, w & 31);
+            if (cond == 1 && rn == r_true && rm == r_false)
+                || (cond == 0 && rn == r_false && rm == r_true)
+            {
+                csel_hit = Some((p, rd));
+                break;
+            }
+        }
+        let Some((csel_pc, r_out)) = csel_hit else {
+            pc_38 += 4;
+            continue;
+        };
+
+        // Locate ldr w*, [xS, #0xc8]; ... and w*, w*, #~2; ... orr w*, w*, w_out; ... str w*, [xS, #0xc8].
+        let mut flag_tail = None;
+        for (idx, &w) in blk_words.iter().enumerate() {
+            let p = blk_pc(idx);
+            if p <= csel_pc || (w & 0xffff_fc00) != 0xb940_c800 {
+                continue;
+            }
+            let (r_slot, r_ldr) = ((w >> 5) & 31, w & 31);
+            let (mut and_hit, mut orr_hit, mut str_hit) = (None, None, None);
+            for (k2, &w2) in blk_words.iter().enumerate().skip(idx + 1) {
+                let p2 = blk_pc(k2);
+                match (and_hit, orr_hit) {
+                    (None, _) => {
+                        if (w2 & 0xffff_fc00) == 0x121e_7800 && ((w2 >> 5) & 31) == r_ldr {
+                            and_hit = Some((p2, w2 & 31));
+                        }
+                    }
+                    (Some((_, a_reg)), None) => {
+                        let (rn, rm) = ((w2 >> 5) & 31, (w2 >> 16) & 31);
+                        if (w2 & 0xffe0_fc00) == 0x2a00_0000
+                            && ((rn == a_reg && rm == r_out) || (rn == r_out && rm == a_reg))
+                        {
+                            orr_hit = Some((p2, w2 & 31));
+                        }
+                    }
+                    (Some(_), Some((_, o_reg))) => {
+                        if (w2 & 0xffff_fc00) == 0xb900_c800
+                            && ((w2 >> 5) & 31) == r_slot
+                            && (w2 & 31) == o_reg
+                        {
+                            str_hit = Some(p2);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let (Some((and_pc, r_and)), Some((orr_pc, r_orr)), Some(str_pc)) =
+                (and_hit, orr_hit, str_hit)
+            {
+                flag_tail = Some((p, r_slot, r_ldr, and_pc, r_and, orr_pc, r_orr, str_pc));
+                break;
+            }
+        }
+        let Some((ldr_pc, r_slot, r_ldr, and_pc, r_and, orr_pc, r_orr, str_pc)) = flag_tail else {
+            pc_38 += 4;
+            continue;
+        };
+
+        let mut interior_target = false;
+        let mut tpc = blk_start + 4;
+        while tpc <= str_pc {
+            if targets.contains(&tpc) {
+                interior_target = true;
+                break;
+            }
+            tpc += 4;
+        }
+        if interior_target {
+            pc_38 += 4;
+            continue;
+        }
+
+        // Disassemble blk_start..str_pc+4 and check dataflow / flag preservation.
+        let Some(raw) = img.get(blk_start as usize..(str_pc + 4) as usize) else {
+            pc_38 += 4;
+            continue;
+        };
+        let ins = cs::disasm(raw, blk_start);
+        if ins.len() * 4 != raw.len() {
+            pc_38 += 4;
+            continue;
+        }
+        let mut ok = true;
+        for op in &ins {
+            let addr = op.address;
+            let (reads, writes): (&[u16], &[u16]) = op
+                .regs
+                .as_ref()
+                .map(|r| (&r.0[..], &r.1[..]))
+                .unwrap_or((&[], &[]));
+            if tst_pc < addr && addr < csel_pc && writes_flags(op, writes) {
+                ok = false;
+                break;
+            }
+            if pc_38 < addr
+                && addr < csel_pc
+                && (touches_reg(reads, r_false) || touches_reg(writes, r_false))
+            {
+                ok = false;
+                break;
+            }
+            if pc_3a < addr && addr < csel_pc && touches_reg(writes, r_true) {
+                ok = false;
+                break;
+            }
+            if csel_pc < addr && addr < orr_pc && touches_reg(writes, r_out) {
+                ok = false;
+                break;
+            }
+            if ldr_pc < addr && addr < str_pc && touches_reg(writes, r_slot) {
+                ok = false;
+                break;
+            }
+            if ldr_pc < addr && addr < and_pc && touches_reg(writes, r_ldr) {
+                ok = false;
+                break;
+            }
+            if and_pc < addr && addr < orr_pc && touches_reg(writes, r_and) {
+                ok = false;
+                break;
+            }
+            if orr_pc < addr && addr < str_pc && touches_reg(writes, r_orr) {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            pc_38 += 4;
+            continue;
+        }
+
+        if r_out != r_false {
+            // Ensure r_false is dead after csel (written before any read in straight-line code).
+            let mut dead = false;
+            let mut check_pc = csel_pc + 4;
+            while check_pc < blk_end {
+                let Some(slice) = img.get(check_pc as usize..(check_pc + 4) as usize) else {
+                    break;
+                };
+                let op_list = cs::disasm(slice, check_pc);
+                if op_list.len() != 1 {
+                    break;
+                }
+                let (reads, writes): (&[u16], &[u16]) = op_list[0]
+                    .regs
+                    .as_ref()
+                    .map(|r| (&r.0[..], &r.1[..]))
+                    .unwrap_or((&[], &[]));
+                if touches_reg(reads, r_false) {
+                    break;
+                }
+                if touches_reg(writes, r_false) {
+                    dead = true;
+                    break;
+                }
+                check_pc += 4;
+            }
+            if !dead {
+                pc_38 += 4;
+                continue;
+            }
+        }
+
+        matches.push((slot_alloc, pc_38, r_false));
+        pc_38 += 4;
+    }
+
+    if matches.len() != 1 {
+        return Err(MatchError(format!(
+            "{label} at {start:#x}: {} verified region-flag sequences (need 1)",
+            matches.len()
+        )));
+    }
+    Ok(matches[0])
+}
+
+/// `engine_patches.locate_monolith_region_lock_s2`: enable the recursive mutex on Monolith's Switch 2 /
+/// stripped-name `ml::Memory::Region` heaps (`mov w*, #0x38` → `mov w*, #0x3a` in both `Region::create_impl`
+/// and `Region::register` atomically).
+fn locate_monolith_region_lock_s2(module: &Image) -> Res<Vec<(i64, Vec<RawCut>)>> {
+    let (img, text_end) = (module.image, module.text_end);
+    let shd_va = find_cstring(img, text_end, b"/monolib/shader/cloud/shd_cloud.wishp")?;
+
+    let words = text_words_vec(img, text_end);
+    let shd_refs = find_string_refs(&words, 0, words.len(), shd_va, None);
+    if shd_refs.len() != 1 {
+        return Err(MatchError(format!(
+            "{} references to shd_cloud.wishp (need exactly one)",
+            shd_refs.len()
+        )));
+    }
+    let (ref_lo, ref_hi) = shd_refs[0];
+    let holder_owners: Vec<(i64, i64)> = module
+        .function_list
+        .iter()
+        .copied()
+        .filter(|&(s, e)| s <= ref_lo && ref_hi < e)
+        .collect();
+    if holder_owners.len() != 1 {
+        return Err(MatchError(format!(
+            "{} unwind functions own shd_cloud.wishp reference at {ref_lo:#x}",
+            holder_owners.len()
+        )));
+    }
+    let holder_start = holder_owners[0].0;
+
+    // CloudSystem::CloudSystem is the sole direct caller of CloudShaderHolder.
+    let holder_callers: Vec<i64> = words
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &w)| {
+            let pc = (i as i64) * 4;
+            (bl_target(w, pc) == Some(holder_start)).then_some(pc)
+        })
+        .collect();
+    if holder_callers.len() != 1 {
+        return Err(MatchError(format!(
+            "{} direct callers of CloudShaderHolder at {holder_start:#x} (need 1)",
+            holder_callers.len()
+        )));
+    }
+    let holder_call_pc = holder_callers[0];
+    let cloud_owners: Vec<(i64, i64)> = module
+        .function_list
+        .iter()
+        .copied()
+        .filter(|&(s, e)| s <= holder_call_pc && holder_call_pc < e)
+        .collect();
+    if cloud_owners.len() != 1 {
+        return Err(MatchError(format!(
+            "{} unwind functions own CloudShaderHolder call at {holder_call_pc:#x}",
+            cloud_owners.len()
+        )));
+    }
+    let cloud_start = cloud_owners[0].0;
+
+    // CloudSystem creates CloudTop, CloudData, and CloudWork via three consecutive Region::create calls.
+    let mut prior_bls = Vec::new();
+    let mut pc = cloud_start;
+    while pc < holder_call_pc {
+        if let Some(&w) = words.get((pc / 4) as usize)
+            && let Some(t) = bl_target(w, pc)
+        {
+            prior_bls.push(t);
+        }
+        pc += 4;
+    }
+    let mut triples: BTreeSet<i64> = BTreeSet::new();
+    for win in prior_bls.windows(3) {
+        if win[0] == win[1] && win[1] == win[2] {
+            triples.insert(win[0]);
+        }
+    }
+    if triples.len() != 1 {
+        return Err(MatchError(format!(
+            "expected 1 callee called 3 times consecutively in CloudSystem at {cloud_start:#x} (got {})",
+            triples.len()
+        )));
+    }
+    let wrap = *triples.iter().next().unwrap();
+    let Some(&wrap_end) = module.functions.get(&wrap) else {
+        return Err(MatchError(format!(
+            "Region::create wrapper at {wrap:#x} has no unwind entry"
+        )));
+    };
+
+    // Strictly disjoint from the Switch 1 wrapper (0x20..=0x80): Switch 2 branches between w4=#3 and w4=#1.
+    let wrap_size = wrap_end - wrap;
+    if !(0x80 < wrap_size && wrap_size <= 0x180) {
+        return Err(MatchError(format!(
+            "Switch 2 Region::create wrapper at {wrap:#x} has unexpected size {wrap_size:#x}"
+        )));
+    }
+    let wrap_start_w = (wrap / 4) as usize;
+    let wrap_end_w = (wrap_end / 4) as usize;
+    if wrap_end_w > words.len() {
+        return Err(MatchError(format!(
+            "Switch 2 Region::create wrapper at {wrap:#x} is truncated"
+        )));
+    }
+    let wrap_words = &words[wrap_start_w..wrap_end_w];
+    if !wrap_words
+        .iter()
+        .any(|&w| matches!(w, 0x5280_0064 | 0x3200_07e4))
+    {
+        return Err(MatchError(format!(
+            "Switch 2 Region::create wrapper at {wrap:#x} does not set w4=#3"
+        )));
+    }
+    if !wrap_words
+        .iter()
+        .any(|&w| matches!(w, 0x5280_0024 | 0x3200_03e4))
+    {
+        return Err(MatchError(format!(
+            "Switch 2 Region::create wrapper at {wrap:#x} does not set w4=#1"
+        )));
+    }
+    if !wrap_words
+        .iter()
+        .any(|&w| matches!(w, 0x321c_03e5 | 0x5280_0205))
+    {
+        return Err(MatchError(format!(
+            "Switch 2 Region::create wrapper at {wrap:#x} does not set w5=#0x10"
+        )));
+    }
+    let wrap_bls: Vec<i64> = wrap_words
+        .iter()
+        .enumerate()
+        .filter_map(|(k, &w)| bl_target(w, wrap + (k as i64) * 4))
+        .collect();
+    if wrap_bls.len() != 1 || !module.functions.contains_key(&wrap_bls[0]) {
+        return Err(MatchError(format!(
+            "Switch 2 Region::create wrapper at {wrap:#x} does not call a single unwind function"
+        )));
+    }
+    let impl_fn = wrap_bls[0];
+
+    // Region::create_impl delegates non-virtual subregions to Region::register with `and w3, w*, #1`.
+    let impl_end = module.functions[&impl_fn];
+    let mut reg_targets: BTreeSet<i64> = BTreeSet::new();
+    let mut pc = impl_fn;
+    while pc < impl_end {
+        let Some(&w) = words.get((pc / 4) as usize) else {
+            break;
+        };
+        if (w & 0xffff_fc1f) != 0x1200_0003 {
+            pc += 4;
+            continue;
+        }
+        let nxt_lim = (pc + 36).min(impl_end);
+        let mut nxt = pc + 4;
+        while nxt < nxt_lim {
+            let Some(&nw) = words.get((nxt / 4) as usize) else {
+                break;
+            };
+            if let Some(target) = bl_target(nw, nxt) {
+                if module.functions.contains_key(&target) && target != impl_fn {
+                    reg_targets.insert(target);
+                }
+                break;
+            }
+            if is_branch_or_ret(nw) {
+                break;
+            }
+            nxt += 4;
+        }
+        pc += 4;
+    }
+    if reg_targets.len() != 1 {
+        return Err(MatchError(format!(
+            "Region::create_impl at {impl_fn:#x}: {} Region::register callees after `and w3, w*, #1` (need 1)",
+            reg_targets.len()
+        )));
+    }
+    let reg_fn = *reg_targets.iter().next().unwrap();
+
+    let (impl_alloc, impl_pc, impl_rd) =
+        find_monolith_region_flag_cut(module, &words, impl_fn, "Region::create_impl")?;
+    let (reg_alloc, reg_pc, reg_rd) =
+        find_monolith_region_flag_cut(module, &words, reg_fn, "Region::register")?;
+    if impl_alloc != reg_alloc {
+        return Err(MatchError(format!(
+            "Region::create_impl ({impl_alloc:#x}) and Region::register ({reg_alloc:#x}) use different slot allocators"
+        )));
+    }
+
+    let cut_for = |fn_start: i64, cut_pc: i64, rd: u32, fn_label: &str| -> (i64, Vec<RawCut>) {
+        let old_hex = hex(&(0x5280_0700u32 | rd).to_le_bytes());
+        let new_hex = hex(&(0x5280_0740u32 | rd).to_le_bytes());
+        (
+            fn_start,
+            vec![(
+                cut_pc - fn_start,
+                old_hex,
+                new_hex,
+                format!(
+                    "Monolith ml::Memory::{fn_label}: enable recursive mutex (mov w{rd}, #0x38 → #0x3a)"
+                ),
+            )],
+        )
+    };
+
+    Ok(vec![
+        cut_for(impl_fn, impl_pc, impl_rd, "Region::create_impl"),
+        cut_for(reg_fn, reg_pc, reg_rd, "Region::register"),
+    ])
 }
 
 /// A function an anchored MATCH_FRAME_STEP rule located, for its `find` (`nso_match.Function`): start and end (module offsets), `calls` (offsets in it of its calls
@@ -806,6 +2584,23 @@ impl<'a> Image<'a> {
 }
 
 impl Function<'_> {
+    /// `Function._decoded`: decode every word of the function (mapping `TRAP_WORD` to `BRK`).
+    pub fn decoded(&self) -> Res<Vec<cs::Ins>> {
+        let code: Vec<u8> = self
+            .words
+            .iter()
+            .flat_map(|&w| (if w == TRAP_WORD { BRK } else { w }).to_le_bytes())
+            .collect();
+        let ins = cs::disasm(&code, self.start);
+        if ins.len() != self.words.len() {
+            return Err(MatchError(format!(
+                "undecodable function at {:#x}",
+                self.start
+            )));
+        }
+        Ok(ins)
+    }
+
     /// the module's text words (`text`)
     pub fn text_words(&self) -> impl Iterator<Item = u32> + '_ {
         self.text
@@ -964,11 +2759,13 @@ pub fn resolve(
         outcomes,
         red,
         alias_only,
+        None,
     )
 }
 
 /// [`resolve`] on a shared [`LazyImage`] (built at the first call with rules; a damaged image gives every call the same
 /// refusal it would give alone)
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_in(
     shared: &mut LazyImage,
     rules: &[Rule],
@@ -976,6 +2773,7 @@ pub fn resolve_in(
     outcomes: Option<&mut Vec<Outcome>>,
     red: bool,
     mut alias_only: Option<&mut Vec<i64>>,
+    mut fps_60: Option<&mut Vec<i64>>,
 ) -> Res<Vec<(i64, String, String, String)>> {
     if rules.is_empty() {
         return Ok(vec![]);
@@ -1019,7 +2817,7 @@ pub fn resolve_in(
         let (mut found, mut misses) = (Vec::new(), Vec::new());
         for (i, rule) in alternatives.iter().enumerate() {
             match module.match_patch(rule) {
-                Ok(g) => found.push((i + 1, rule.alias_only, g)),
+                Ok(g) => found.push((i + 1, rule.alias_only, rule.fps_60, g)),
                 Err(e) => misses.push(e.0),
             }
         }
@@ -1032,11 +2830,18 @@ pub fn resolve_in(
             missed(report, red, name, &why, outcomes);
             continue;
         }
-        let (i, alias, got) = found.pop().unwrap();
+        let (i, alias, is_fps60, got) = found.pop().unwrap();
         if alias && let Some(a) = alias_only.as_deref_mut() {
             for c in &got {
                 if !a.contains(&c.0) {
                     a.push(c.0);
+                }
+            }
+        }
+        if is_fps60 && let Some(f) = fps_60.as_deref_mut() {
+            for c in &got {
+                if !f.contains(&c.0) {
+                    f.push(c.0);
                 }
             }
         }

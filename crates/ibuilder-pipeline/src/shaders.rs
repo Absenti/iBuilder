@@ -542,8 +542,12 @@ fn stale_air_emit(ctx: &Ctx, pack: &Path) -> Option<String> {
 /// holding none, and its inputs are there. The pack judged is the one `build_shaders_with_mode` judges, after its first two steps: `recover_pack` (an `<id>.old` with no `<id>` is
 /// put back) and `install_shader_packs` (a waiting tar of this id replaces the pack: judged from its skeleton, [`crate::shaderpack::pending_install_view`]).
 /// `tests/contract_equivalence.rs` compares it with `do_shaders` over random states.
+fn is_valid_title_id(tid: &str) -> bool {
+    tid.len() == 16 && tid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn shaders_will_build(ctx: &Ctx) -> bool {
-    let Some(tid) = ctx.title_id() else {
+    let Some(tid) = ctx.title_id().filter(|t| is_valid_title_id(t)) else {
         return false;
     };
     let chain = ctx.cfg.get_or("shader_chain", "");
@@ -1009,7 +1013,7 @@ fn build_shaders_with_mode(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Optio
 fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> {
     let tid = ctx.title_id();
     let chain = ctx.cfg.get_or("shader_chain", "").to_string();
-    let Some(tid) = tid.filter(|_| !chain.is_empty()) else {
+    let Some(tid) = tid.filter(|t| !chain.is_empty() && is_valid_title_id(t)) else {
         ctx.log("stage 3 shaders: no title id or no host chain in the config -- not built on this device");
         return Ok(None);
     };
@@ -1476,11 +1480,13 @@ fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> 
                 gate: &gate,
                 oodle,
             };
+            // the backend decodes Oodle / LZ5 with its built-in decoder first (no game binary, no certificate); the
+            // game's own decoder below is only the fallback for what that one could not read
             let first = backend.split(&make_req(None), &split_log);
             let final_res = match first {
                 Err(e) if is_oodle_split_err(&e) && ctx.adapters.oodle.is_some() => {
                     let provider = ctx.adapters.oodle.clone().unwrap();
-                    ctx.log("stage 3 shaders: Oodle-compressed shaders detected — opening game's own Oodle decoder");
+                    ctx.log(&format!("stage 3 shaders: Oodle-compressed shaders the built-in decoder could not read ({e}) — opening game's own Oodle decoder"));
                     let modules_csv = ctx.cfg.modules().join(" ");
                     let session_res: Result<Box<dyn crate::adapters::OodleSession>> = if provider
                         .needs_framework()
@@ -1502,7 +1508,7 @@ fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> 
                                 );
                                 if ctx.export_only {
                                     Err(PipelineError::failed(
-                                        "Oodle-compressed shaders require a signing certificate (.p12) in this app to load the game's decoder on iOS",
+                                        "Oodle-compressed shaders the built-in decoder could not read require a signing certificate (.p12) in this app to load the game's decoder on iOS -- import your .p12 (or SideStore / LiveContainer 1 tap) in Settings > Certificate and build again",
                                     ))
                                 } else {
                                     provider.open(&fw, &flat, &modules_csv, &*ctx.log)
@@ -1666,6 +1672,8 @@ fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> 
     crate::shaderpack::set_lazy_variants(crate::shaderpack::lazy_variants_wanted(ctx));
     crate::shaderpack::set_pipelined_prep(crate::shaderpack::pipelined_prep_wanted(ctx));
     crate::shaderpack::set_fp16_fast(crate::shaderpack::fp16_fast_wanted(ctx));
+    crate::shaderpack::set_fp16_relax(crate::shaderpack::fp16_relax_wanted(ctx));
+    crate::shaderpack::set_struct_dedup(crate::shaderpack::struct_dedup_wanted(ctx));
     crate::shaderpack::set_pack_limit(cache_limit_bytes(ctx));
     let cas = shader_cache_folder(ctx, &chain, resumed).unwrap_or_else(|| {
         // no shared cache: the build's own, kept in the work folder, which is what a resumed run restores from
@@ -1678,7 +1686,7 @@ fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> 
     let cpu0 = cpu_seconds();
     let t_wall = Instant::now();
     let img = {
-        let last_mem = Mutex::new(Instant::now() - std::time::Duration::from_secs(60));
+        let last_mem: Mutex<Option<Instant>> = Mutex::new(None);
         let docs = ctx.docs.clone();
         let (log, mem) = (ctx.log.clone(), ctx.mem.clone());
         // the shader count in gameapp.stage: at most once a second (the app reads it once a second), the last count always (review r4 §6.3)
@@ -1701,9 +1709,9 @@ fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> 
                     Instant::now(),
                 );
                 let mut lm = last_mem.lock().unwrap();
-                if lm.elapsed().as_secs() >= 15 {
+                if lm.is_none_or(|t| t.elapsed().as_secs() >= 15) {
                     // the memory as the translation goes: what a killed run leaves to read
-                    *lm = Instant::now();
+                    *lm = Some(Instant::now());
                     mem_line(&format!("shaders {done}/{total}"), &*log, &*mem);
                 }
             }
@@ -1862,6 +1870,8 @@ fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> 
             ("msl_minify", crate::shaderpack::msl_minify()),
             ("lib_dedup", crate::shaderpack::lib_dedup()),
             ("single_file_cas", crate::shaderpack::single_file_cas()),
+            ("fp16_relax", crate::shaderpack::fp16_relax()),
+            ("struct_dedup", crate::shaderpack::struct_dedup()),
             ("air_emit", air_emit),
         ] {
             if on {
@@ -1912,7 +1922,21 @@ fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> 
         install_pack(&tmp, &pack)
     };
     if let Err(e) = assemble() {
-        rmtree(&tmp); // the half-made pack (a whole library: ~2.2 GB for Grizzy) is of no use; the old one, if any, is still in its place (install_pack)
+        // Restore the translated library (and its digests table) if it was already moved into `tmp`,
+        // so a disk-full failure during pack assembly does not discard hours of translation work.
+        let staged_img = tmp.join(img.file_name().unwrap_or_default());
+        if is_file(&staged_img) && !is_file(&img) {
+            let _ = fs::rename(&staged_img, &img);
+        }
+        let table = img.with_file_name(format!(
+            "{}.digests",
+            img.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        let staged_table = tmp.join(table.file_name().unwrap_or_default());
+        if is_file(&staged_table) && !is_file(&table) {
+            let _ = fs::rename(&staged_table, &table);
+        }
+        rmtree(&tmp); // the half-made pack is of no use; the old one, if any, is still in its place (install_pack)
         drop_previous_library(&work);
         ctx.log(&format!(
             "stage 3 shaders: [RED] the pack could not be installed: {e}"
@@ -2806,7 +2830,11 @@ mod tests {
         let split = SplitLog {
             inner: &log,
             mem: &mem,
-            last: Mutex::new(Instant::now() - Duration::from_secs(20)),
+            last: Mutex::new(
+                Instant::now()
+                    .checked_sub(Duration::from_secs(20))
+                    .unwrap_or_else(Instant::now),
+            ),
         };
         split.line("progress: 10/100");
         split.line("progress: 11/100");
@@ -2830,6 +2858,102 @@ mod tests {
             split.last.try_lock().is_ok(),
             "the limiter's lock is free after a line"
         );
+    }
+
+    /// A GL / Vulkan layer pack built on this device with AIR wanted records `air_emit` (and the compiler's fingerprint) as an NVN pack does: without the rows
+    /// `stale_air_emit` said "built without AIR" and the layer library was set aside and made again at every run
+    #[test]
+    fn a_layer_pack_built_with_air_is_not_stale_for_air() {
+        struct LayerStub;
+        impl crate::adapters::ShaderBackend for LayerStub {
+            fn split_version(&self) -> String {
+                "1".into()
+            }
+            fn air_compiler_fp(&self) -> Option<String> {
+                Some("fp1".into())
+            }
+            fn layer_version(&self) -> String {
+                "lv".into()
+            }
+            fn build_layer(
+                &self,
+                req: &crate::adapters::LayerRequest<'_>,
+                _: &dyn crate::log::Log,
+            ) -> crate::error::Result<Option<crate::adapters::LayerResult>> {
+                fs::create_dir_all(req.out_dir.join("vk/msl"))?;
+                fs::write(
+                    req.out_dir.join("vk/vk_shaders.tsv"),
+                    "k\tcomp:1,1,1\t\tmsl/k.metal\n",
+                )?;
+                Ok(Some(crate::adapters::LayerResult {
+                    api: "vk".into(),
+                    shaders: 1,
+                    lines: vec![],
+                    air: usize::from(req.air),
+                }))
+            }
+            fn split(
+                &self,
+                _: &crate::adapters::SplitRequest<'_>,
+                _: &dyn crate::log::Log,
+            ) -> crate::error::Result<crate::adapters::SplitResult> {
+                unreachable!()
+            }
+            fn build(
+                &self,
+                _: &crate::adapters::BuildRequest<'_>,
+                _: &mut dyn FnMut(&str),
+            ) -> crate::error::Result<std::path::PathBuf> {
+                unreachable!()
+            }
+            fn live_translate(
+                &self,
+                _: &crate::adapters::LiveRequest<'_>,
+                _: &dyn crate::log::Log,
+            ) -> crate::error::Result<crate::adapters::LiveResult> {
+                unreachable!()
+            }
+        }
+        for on in [true, false] {
+            let d = crate::testutil::TempDir::new("layer-air");
+            let mut ctx = Ctx::builder(d.path()).build();
+            let backend: Arc<dyn crate::adapters::ShaderBackend> = Arc::new(LayerStub);
+            ctx.adapters.shaders = Some(backend.clone());
+            crate::testutil::write(
+                ctx.docs.app_settings(),
+                if on {
+                    "shader_air_emit\t1\n"
+                } else {
+                    "shader_air_emit\t0\n"
+                },
+            );
+            let pack = d.path().join("packs/0100000000010000");
+            fs::create_dir_all(pack.parent().unwrap()).unwrap();
+            let tools = crate::mock::mock_tools();
+            let none = std::path::Path::new("/nonexistent");
+            let made = crate::layers::try_layers(
+                &ctx,
+                &backend,
+                &tools,
+                "0100000000010000",
+                "c",
+                none,
+                none,
+                &[],
+                "-",
+                "1",
+                &[],
+                &d.path().join("work"),
+                1,
+                &pack,
+            );
+            assert_eq!(made.as_deref(), Some(pack.as_path()));
+            assert_eq!(pack_air_emit(&pack), on);
+            let txt = read_text(&pack.join("pack.txt")).unwrap();
+            assert_eq!(txt.contains("air_emit_fp\tfp1\n"), on, "{txt}");
+            assert!(stale_air_emit(&ctx, &pack).is_none(), "{txt}");
+            assert_eq!(crate::layers::current(&pack, "lv"), Some("vk"));
+        }
     }
 
     #[test]

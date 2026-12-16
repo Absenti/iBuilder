@@ -8,14 +8,14 @@
 use crate::adapters::BootRequest;
 use crate::ctx::Ctx;
 use crate::markers::{
-    boot_only_consume, boot_only_mark_attempted, framework_is_export_only, note_boot_result,
-    read_framework_stamp,
+    boot_only_consume, boot_only_mark_attempted, framework_is_export_only, framework_requires_jit,
+    note_boot_result, read_framework_stamp,
 };
 use crate::memory::{mem_line, release_memory};
 use crate::mods::apply_mods;
 use crate::previous_engine;
 use crate::profile::{
-    apply_heap_check, check_address_space, presize_heap, profile_modules,
+    apply_heap_check, check_address_space, presize_heap, profile_modules_in,
     prune_orphan_derived_table, set_alias_size, set_game_env,
 };
 use crate::settings::{
@@ -145,8 +145,6 @@ pub fn boot_only(ctx: &mut Ctx) -> i32 {
         ctx.log("boot-only: no boot host in this build (the dlopen adapter is not registered)");
         return 2;
     }
-    let modules = profile_modules(ctx)
-        .unwrap_or_else(|| ctx.cfg.get_or("modules", "main subsdk0 sdk").to_string());
     let framework = ctx.cfg.get_or("framework_out", "").to_string();
     let flat = ctx
         .cfg
@@ -154,6 +152,8 @@ pub fn boot_only(ctx: &mut Ctx) -> i32 {
         .map(PathBuf::from)
         .unwrap_or_else(|| ctx.docs.extract())
         .join("flat");
+    let modules = profile_modules_in(ctx, &flat)
+        .unwrap_or_else(|| ctx.cfg.get_or("modules", "main subsdk0 sdk").to_string());
     let profile = ctx.cfg.get_or("profile", "").to_string();
     // Nothing to boot from: the request can never be honoured until a build exists, so it goes (an armed request nobody can honour would make every launch try, and fail, by itself).
     // The next tap runs the whole chain.
@@ -237,6 +237,18 @@ pub fn boot_only(ctx: &mut Ctx) -> i32 {
         boot_only_consume(
             ctx,
             "the framework is signed for export only, so it cannot be booted here",
+        );
+        return 3;
+    }
+    // C-8.1.1: Signed ad hoc under transient JIT (CS_DEBUGGED): re-check JIT at boot so launching later without JIT gives a clear message instead of failing dlopen.
+    if let Some(msg) = crate::sys::boot::jit_boot_refusal(
+        framework_requires_jit(ctx),
+        crate::sys::boot::process_has_jit(),
+    ) {
+        ctx.log(&format!("boot-only: [RED] {msg}"));
+        boot_only_consume(
+            ctx,
+            "the framework was signed ad hoc under JIT and JIT is not active",
         );
         return 3;
     }

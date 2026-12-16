@@ -4,6 +4,8 @@
 //! The Apple kernel modifies x18 and tpidr_el0; Horizon's thread area, svc and timers have no counterpart on Apple.
 //! See `docs/crates/REWRITE-RUST.md` for the mapping from the Python source to these modules.
 
+pub mod arm32;
+pub mod arm32_thumb;
 pub mod detect;
 pub mod fde;
 pub mod frame;

@@ -195,6 +195,9 @@ pub fn nlg_shaders(
 ) -> Res<()> {
     let d = src.read_all().map_err(|e| Failure::Red(e.to_string()))?;
     let stem = f.rel.strip_suffix(".dict").unwrap_or(&f.rel);
+    if d.get(4..6) == Some(&[0x01, 0x01]) {
+        return nlg1_shaders(cx, f.root, &d, stem, label, out);
+    }
     if d.get(4..6) == Some(&NLG4_DICT) {
         return nlg4_shaders(cx, f.root, &d, stem, label, out);
     }
@@ -434,6 +437,148 @@ fn zstd_frame_len(d: &[u8], p: usize) -> Res<usize> {
             return Ok(q + chk - p);
         }
     }
+}
+
+fn nlg1_shaders(
+    cx: &Ctx<'_>,
+    root: usize,
+    d: &[u8],
+    stem: &str,
+    label: &str,
+    out: &mut Vec<Shader>,
+) -> Res<()> {
+    let hdr = span(d, 16, 4, label)?;
+    let bundles = u16le(hdr, 0)? as usize;
+    let variants = hdr[2] as usize;
+    let files = hdr[3];
+    let tables = 20 + 12 * variants;
+    let start = tables + 4 * bundles * variants;
+    let count = u32le(span(d, 8, 4, label)?, 0)? as usize;
+    let end = start + 16 * count;
+    if end > d.len() {
+        red!("{label}: truncated NLG chunk table");
+    }
+    if files == 0 || !d[end..].starts_with(b".data\0") {
+        return Ok(());
+    }
+    let Some(data_file) = read_sibling(cx, root, &format!("{stem}.data"))? else {
+        return Ok(());
+    };
+    let mut chunks = Vec::with_capacity(count);
+    for i in 0..count {
+        let o = start + 16 * i;
+        let pos = u32le(d, o)? as usize;
+        let length = u32le(d, o + 4)? as usize;
+        let stored = u32le(d, o + 8)? as usize;
+        let file = d[o + 14];
+        chunks.push((pos, length, stored, file));
+    }
+    let nentries = bundles * variants;
+    for i in 0..nentries {
+        let o = tables + 4 * i;
+        let top = u16le(d, o)? as usize;
+        let ci = u16le(d, o + 2)? as usize;
+        if ci >= count {
+            red!("{label}: invalid NLG table chunk {ci}");
+        }
+        let (pos, length, stored, file) = chunks[ci];
+        if file != 0 || stored != 0 {
+            continue;
+        }
+        if top * 12 > length {
+            red!("{label}: truncated NLG entry table");
+        }
+        if pos
+            .checked_add(top * 12)
+            .is_none_or(|e| e > data_file.len())
+        {
+            red!("{label}: short NLG table read");
+        }
+        let table = &data_file[pos..pos + top * 12];
+        let mut programs: Vec<(usize, usize)> = Vec::new();
+        for k in 0..top {
+            let kind = u32le(table, 12 * k)?;
+            let size = u32le(table, 12 * k + 4)? as usize;
+            let off = u32le(table, 12 * k + 8)? as usize;
+            if (kind & 0x803f_ffff) == 0x1b400 {
+                programs.push((size, off));
+            }
+        }
+        if programs.is_empty() {
+            continue;
+        }
+        let extent = programs
+            .iter()
+            .map(|&(s, o)| o.saturating_add(s))
+            .max()
+            .unwrap_or(0);
+        let mut matched = false;
+        for &(base, limit, cstored, cfile) in &chunks {
+            if cfile != 0 || cstored != 0 || limit < extent {
+                continue;
+            }
+            let first_off = base.saturating_add(programs[0].1);
+            if data_file.get(first_off..first_off + 4) != Some(b"HSOG") {
+                continue;
+            }
+            for &(size, off) in &programs {
+                let s = base.saturating_add(off);
+                let slice = data_file
+                    .get(s..s.saturating_add(size))
+                    .ok_or_else(|| Failure::Red(format!("{label}: truncated HSOG program")))?;
+                nlg_hsog(slice, &format!("{label}#HSOG{i}@{off:#x}"), out)?;
+            }
+            matched = true;
+            break;
+        }
+        if !matched {
+            red!("{label}: missing HSOG program chunk");
+        }
+    }
+    Ok(())
+}
+
+fn nlg_hsog(data: &[u8], label: &str, out: &mut Vec<Shader>) -> Res<()> {
+    if data.len() < 128 || &data[..4] != b"HSOG" {
+        red!("{label}: missing HSOG header");
+    }
+    let codes = u32le(data, 8)? as usize;
+    let controls = u32le(data, 12)? as usize;
+    let mut p = 128usize;
+    let mut c = 128usize.saturating_add(codes);
+    if controls == 0 || c.saturating_add(controls) != data.len() {
+        red!("{label}: invalid HSOG lengths");
+    }
+    while c < data.len() {
+        if c + 0x708 > data.len() || data[c..c + 4] != CTL_MAGIC {
+            red!("{label}: invalid HSOG control at {c:#x}");
+        }
+        let n = u32le(data, c + 0x20)? as usize;
+        let size = u32le(data, c + 0x704)? as usize;
+        if n < 0x708 || c + n > data.len() || size == 0 || p + size > 128 + codes {
+            red!("{label}: invalid HSOG stage lengths");
+        }
+        let ctl = &data[c..c + n];
+        let code = &data[p..p + size];
+        let Some(st) = glslc_stage(ctl, code)? else {
+            red!("{label}: invalid HSOG stage at {c:#x}");
+        };
+        if check(st, ctl, code)?.is_some() {
+            red!("{label}: invalid HSOG stage at {c:#x}");
+        }
+        out.push(Shader {
+            label: format!("{label}#var"),
+            st,
+            ctl: ctl.to_vec(),
+            code: code.to_vec(),
+        });
+        p += size;
+        c += n;
+    }
+    if p != 128 + codes {
+        red!("{label}: unused HSOG code");
+    }
+    Ok(())
 }
 
 fn nlg4_unzs(d: &[u8], zstd: &dyn Zstd) -> Res<Vec<u8>> {

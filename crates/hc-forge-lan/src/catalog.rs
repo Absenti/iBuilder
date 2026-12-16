@@ -66,7 +66,7 @@ impl Catalog {
         let mut by_id = BTreeMap::new();
         let mut payloads = BTreeMap::new();
         for dir in dirs {
-            let (entry, rel_payload) = load_game(&canonical_root, &dir)?;
+            let (entry, dir_canonical, rel_payload) = load_game(&canonical_root, &dir)?;
             if by_id.contains_key(&entry.title_id) {
                 return Err(Error::Protocol(format!(
                     "{}: title id {} appears twice in {}",
@@ -75,7 +75,7 @@ impl Catalog {
                     canonical_root.display()
                 )));
             }
-            by_id.insert(entry.title_id.clone(), dir);
+            by_id.insert(entry.title_id.clone(), dir_canonical);
             payloads.insert(entry.title_id.clone(), rel_payload);
             games.push(entry);
         }
@@ -102,8 +102,8 @@ impl Catalog {
         self.games.iter().find(|g| g.title_id == want)
     }
 
-    /// Opens the payload of a game, re-checking that it is still inside the root (a game folder
-    /// replaced by a symlink after the scan must not escape it).
+    /// Opens the payload of a game, re-checking that it is still inside the game's own folder
+    /// (a payload or game folder replaced by a symlink after the scan must not escape it).
     pub fn open_payload(&self, title_id: &str) -> Result<(File, GameEntry)> {
         let entry = self
             .get(title_id)
@@ -122,11 +122,11 @@ impl Catalog {
         let path = dir.join(rel);
         let canonical = fs::canonicalize(&path)
             .map_err(|e| Error::NotFound(format!("{}: {e}", path.display())))?;
-        if !canonical.starts_with(&self.canonical_root) {
+        if !canonical.starts_with(&dir) || !canonical.starts_with(&self.canonical_root) {
             return Err(Error::UnsafePath(format!(
                 "{} escapes {}",
                 canonical.display(),
-                self.root.display()
+                dir.display()
             )));
         }
         let file = File::open(&canonical)?;
@@ -134,7 +134,7 @@ impl Catalog {
     }
 }
 
-fn load_game(root: &Path, dir: &Path) -> Result<(GameEntry, PathBuf)> {
+fn load_game(root: &Path, dir: &Path) -> Result<(GameEntry, PathBuf, PathBuf)> {
     let dir_name = dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -184,17 +184,31 @@ fn load_game(root: &Path, dir: &Path) -> Result<(GameEntry, PathBuf)> {
         })
         .unwrap_or_else(|| "0.0.0".to_string());
 
+    let dir_canonical = fs::canonicalize(dir).map_err(|e| {
+        Error::Io(std::io::Error::new(
+            e.kind(),
+            format!("{}: {e}", dir.display()),
+        ))
+    })?;
+    if !dir_canonical.starts_with(root) {
+        return Err(Error::UnsafePath(format!(
+            "{} escapes {}",
+            dir_canonical.display(),
+            root.display()
+        )));
+    }
+
     let payload_path = match rows.get("payload").and_then(|v| v.first()) {
-        Some(rel) => resolve_relative(dir, rel)?,
-        None => pick_default_payload(dir)?,
+        Some(rel) => resolve_relative(&dir_canonical, rel)?,
+        None => pick_default_payload(&dir_canonical)?,
     };
     let canonical = fs::canonicalize(&payload_path)
         .map_err(|e| Error::NotFound(format!("{}: {e}", payload_path.display())))?;
-    if !canonical.starts_with(root) {
+    if !canonical.starts_with(&dir_canonical) {
         return Err(Error::UnsafePath(format!(
             "{} escapes {}",
             canonical.display(),
-            root.display()
+            dir_canonical.display()
         )));
     }
     let meta = fs::metadata(&canonical)?;
@@ -214,7 +228,6 @@ fn load_game(root: &Path, dir: &Path) -> Result<(GameEntry, PathBuf)> {
         Some(h) => Some(h),
         None => Some(sha256_file(&canonical)?),
     };
-    let dir_canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let payload_name = canonical
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -235,6 +248,7 @@ fn load_game(root: &Path, dir: &Path) -> Result<(GameEntry, PathBuf)> {
             sha256,
             payload_name,
         },
+        dir_canonical,
         rel_payload,
     ))
 }
@@ -476,6 +490,37 @@ mod tests {
             assert!(matches!(e, Error::UnsafePath(_)), "{e:?}");
             fs::remove_dir_all(&root).unwrap();
             fs::remove_dir_all(&outside).unwrap();
+        }
+    }
+
+    #[test]
+    fn symlink_to_sibling_game_is_refused_at_load() {
+        #[cfg(unix)]
+        {
+            let root = temp_root("sibling-load");
+            let a = game(&root, "0100AAAAAAAAAAAA", "", b"a");
+            let b = game(&root, "0100BBBBBBBBBBBB", "", b"secret-b");
+            fs::remove_file(a.join("framework")).unwrap();
+            std::os::unix::fs::symlink(b.join("framework"), a.join("framework")).unwrap();
+            let e = Catalog::load(&root).unwrap_err();
+            assert!(matches!(e, Error::UnsafePath(_)), "{e:?}");
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn opening_a_payload_refuses_a_swapped_symlink_to_sibling_game() {
+        #[cfg(unix)]
+        {
+            let root = temp_root("sibling-swap");
+            let a = game(&root, "0100AAAAAAAAAAAA", "", b"a");
+            let b = game(&root, "0100BBBBBBBBBBBB", "", b"secret-b");
+            let c = Catalog::load(&root).unwrap();
+            fs::remove_file(a.join("framework")).unwrap();
+            std::os::unix::fs::symlink(b.join("framework"), a.join("framework")).unwrap();
+            let e = c.open_payload("0100AAAAAAAAAAAA").unwrap_err();
+            assert!(matches!(e, Error::UnsafePath(_)), "{e:?}");
+            fs::remove_dir_all(&root).unwrap();
         }
     }
 }

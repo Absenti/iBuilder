@@ -1,0 +1,363 @@
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 66c2cf0..38b468c 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -28037,7 +28037,36 @@ static void fbd_written(id t) {
+         if (e->inc && (e->src == b || (e->heap && h && e->heap == h))) e->dfull = 1;
+     }
+ }
++// DM_MFX_TEMPORAL=1 (engine-patches-next 0620, an experiment, off by default): the present's MetalFX temporal scaler (mfxt_encode) needs a depth texture at its input's size. The engine has no
++// notion of "the main 3D pass", so every draw pass's 2D depth attachment is remembered here (MFXT_DEPTH_SLOTS, the most recent kept) and the present takes the smallest one that covers its input
++// (mfxt_take_depth). That is a guess: the presented picture is the game's final, post-processed and UI-composited image, and a depth texture of a matching size is not proven to be its scene's.
++// Off (DM_MFX_TEMPORAL unset or 0) this is one relaxed load per pass and nothing is kept
++enum { MFXT_DEPTH_SLOTS = 8 };
++static int g_mfxt_on = -1;   // DM_MFX_TEMPORAL as resolved by mfxt_on (at the first present MetalFX scales): -1 not yet, 0 off, 1 on
++static os_unfair_lock g_mfxt_dlock = OS_UNFAIR_LOCK_INIT;
++typedef struct { id<MTLTexture> t; uint64_t epoch, seq; } mfxt_dslot;
++static mfxt_dslot g_mfxt_dslot[MFXT_DEPTH_SLOTS];   // under g_mfxt_dlock; epoch: g_mfxt_epoch when last bound (0 = empty), seq: g_mfxt_seq then
++static uint64_t g_mfxt_epoch = 1, g_mfxt_seq;   // under g_mfxt_dlock: one more at each present that takes a depth; at each pass that binds one
++static int mfxt_depth_fmt(MTLPixelFormat f) { return f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth16Unorm || f == MTLPixelFormatDepth32Float_Stencil8; }
++static void mfxt_note_depth(MTL4RenderPassDescriptor *d) {
++    if (__atomic_load_n(&g_mfxt_on, __ATOMIC_RELAXED) <= 0 || !d) return;
++    id<MTLTexture> t = d.depthAttachment.texture;
++    // Level 0, slice 0 of a plain 2D texture the GPU keeps (not memoryless: DM_NVN_MEMLESS), of a depth format MetalFX may take
++    if (!t || d.depthAttachment.level || d.depthAttachment.slice || d.renderTargetArrayLength > 1 || t.textureType != MTLTextureType2D || t.storageMode == MTLStorageModeMemoryless || !mfxt_depth_fmt(t.pixelFormat)) return;
++    id<MTLTexture> old = nil;
++    os_unfair_lock_lock(&g_mfxt_dlock);
++    int k = 0;
++    for (int i = 0; i < MFXT_DEPTH_SLOTS; i++) {
++        if (g_mfxt_dslot[i].t == t) { k = i; break; }
++        if (g_mfxt_dslot[i].epoch < g_mfxt_dslot[k].epoch) k = i;   // else the least recently bound (an empty slot first)
++    }
++    old = g_mfxt_dslot[k].t;
++    g_mfxt_dslot[k].t = t; g_mfxt_dslot[k].epoch = g_mfxt_epoch; g_mfxt_dslot[k].seq = ++g_mfxt_seq;
++    os_unfair_lock_unlock(&g_mfxt_dlock);
++    old = nil;
++}
+ static void fbd_pass_begin(MTL4RenderPassDescriptor *d, int main_pass) {
++    mfxt_note_depth(d);   // DM_MFX_TEMPORAL (0620); a no-op when off
+     if ((!g_fbd_any && !g_fb_pool_root) || !d) return;
+     id<MTLTexture> dt = d.depthAttachment.texture, st = d.stencilAttachment.texture;
+     if (d.depthAttachment.resolveTexture) fbd_written(d.depthAttachment.resolveTexture);
+@@ -36814,6 +36840,12 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
+ static id<MTL4Compiler> g_fx_comp;
+ static int g_fx_mode = -1;   // 1 = metalfx, 0 = off
+ static int fg_on(void); static double fg_fixed_scale(void);
++// DM_MFX_TEMPORAL (0620): 1 or on, else 0; *bad (when given) set for a value that is neither
++static int mfxt_parse(const char *e, int *bad) {
++    int v = e && (!strcmp(e, "1") || !strcmp(e, "on")), off = !e || !*e || !strcmp(e, "0") || !strcmp(e, "off");
++    if (bad) *bad = !v && !off;
++    return v;
++}
+ static int fx_mode(void) {
+     if (g_fx_mode >= 0) return g_fx_mode;
+     const char *e = getenv("DM_PRESENT_UPSCALE"); int v = 0;
+@@ -36823,6 +36855,7 @@ static int fx_mode(void) {
+     if (!v && fg_on() && fg_fixed_scale() > 0 && fg_fixed_scale() < 1.0) { v = 1; MLOG("present upscaling: metalfx, as frame generation scales its frames below shown size (DM_FRAMEGEN_SCALE)"); }
+     if (v && !(g_q4 && [MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev])) { MLOG("present upscaling: this GPU has no Metal 4 MetalFX spatial scaler; the present scales bilinearly"); v = 0; }
+     MLOG("present upscaling (DM_PRESENT_UPSCALE): %s", v ? "metalfx, MetalFX's spatial scaler where the picture is shown larger than the game renders it" : "off, bilinear");
++    if (!v && mfxt_parse(getenv("DM_MFX_TEMPORAL"), NULL)) MLOG("[RED] DM_MFX_TEMPORAL=1 replaces MetalFX's spatial scaler in the present, which is off here (DM_PRESENT_UPSCALE): no temporal scaler");
+     return g_fx_mode = v;
+ }
+ // DM_FX_DYNIN=1 (0547, off by default; blueprint 4.3): dynamic resolution moves the content rectangle of the window texture (the game's crop) every few frames, and a spatial scaler made for the
+@@ -36870,6 +36903,110 @@ static void fx_edge(id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteg
+     [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+     [ce endEncoding];
+ }
++// ---------- MetalFX temporal scaler in the present (DM_MFX_TEMPORAL, engine-patches-next 0620: an experiment, off by default) ----------
++// With DM_MFX_TEMPORAL=1 and DM_PRESENT_UPSCALE=metalfx, the present thread's upscale (fx_encode with g_fx_present) runs MetalFX's temporal scaler instead of the spatial one, with:
++//   colour: the spatial scaler's own input (the presented picture, in place or copied to the origin, as fx_encode prepares it), its display-encoded values as they are;
++//   depth: a depth attachment the draw passes bound recently that covers the input (mfxt_take_depth: a size match, not a proof it is the scene's depth); none, no temporal scaler this present;
++//   motion: a texture of zeros (RG16Float, the input's size). Switch games give the host no motion vectors (NVN2's DLSS is the exception and has its own path: dlss_scaler_for);
++//   jitter: 0 (the game does not jitter its projection for us).
++// Without real motion vectors this is a temporal accumulator, not a reconstruction: still pictures gain detail over frames, but anything that moves is blended with where it was and can
++// ghost or smear. MetalFX's own history rejection limits it; nothing here measures it. Its history is reset (MTLFXTemporalScaler.reset) on a new scaler, a new input or content size, another depth texture
++// and any present that did not go through it (a gap, a fallback). The engine sees no scene cuts as such: a cut that keeps all of those is blended over the next frames. Anything the temporal scaler
++// cannot take (no depth, a usage or format MetalFX refuses, a scale outside its range, within FX_REMAKE_PRESENTS of the last scaler) leaves the present to the spatial scaler (counted, logged once per reason).
++// Untested on a device. Reading the depth: the present may run on its own queue (DM_PRESENT_QUEUE) while the next frame clears that depth on g_q4, so a picture can be blended against the next frame's depth
++// (a wrong weight, not a fault: the texture is held here). The scaler is built synchronously (requiresSynchronousInitialization, the ANE failure of dlss_scaler_for's note)
++typedef struct { id<MTL4FXTemporalScaler> sc; id<MTLTexture> mv, out, dep; NSUInteger key[7], refused[7], cw, ch; float lo, hi; uint64_t made_at, last_n, n, resets, fallback, why_logged; int made; } mfxt_state;
++static mfxt_state g_mfxt;   // the present thread's, as g_fx_present
++static int mfxt_on(void) {
++    int m = __atomic_load_n(&g_mfxt_on, __ATOMIC_RELAXED); if (m >= 0) return m;
++    const char *e = getenv("DM_MFX_TEMPORAL"); int bad = 0, v = mfxt_parse(e, &bad);
++    if (bad) MLOG("[RED] DM_MFX_TEMPORAL=%s: 0 or 1; keeping 0 (MetalFX's spatial scaler)", e);
++    if (v && !(g_q4 && [MTLFXTemporalScalerDescriptor supportsMetal4FX:g_dev])) { MLOG("present upscaling (DM_MFX_TEMPORAL=1): this GPU has no Metal 4 MetalFX temporal scaler; the spatial scaler stays"); v = 0; }
++    if (v) MLOG("present upscaling (DM_MFX_TEMPORAL=1, experiment): MetalFX's temporal scaler instead of the spatial one, with a recently bound depth texture of the input's size, zero motion and no jitter: "
++                "it accumulates still pictures and can ghost moving ones; the spatial scaler wherever no depth texture fits");
++    __atomic_store_n(&g_mfxt_on, v, __ATOMIC_RELAXED);
++    return v;
++}
++// The depth for an input of sw x sh: among those bound since the present before last, the smallest that covers it with each side at most 1.5 times the input's (so not a larger shadow map or
++// another view's target), of two that size the one bound last; nil when none. Those bound before that are let go
++static id<MTLTexture> mfxt_take_depth(NSUInteger sw, NSUInteger sh) {
++    id<MTLTexture> best = nil, drop[MFXT_DEPTH_SLOTS] = {nil};   // released after the lock
++    uint64_t best_seq = 0;
++    os_unfair_lock_lock(&g_mfxt_dlock);
++    uint64_t ep = g_mfxt_epoch++;
++    for (int i = 0; i < MFXT_DEPTH_SLOTS; i++) {
++        mfxt_dslot *s = &g_mfxt_dslot[i]; id<MTLTexture> t = s->t;
++        if (!t) continue;
++        if (s->epoch + 1 < ep) { drop[i] = t; s->t = nil; s->epoch = 0; continue; }
++        if (t.width < sw || t.height < sh || t.width * 2 > sw * 3 || t.height * 2 > sh * 3) continue;
++        NSUInteger a = t.width * t.height, ba = best ? best.width * best.height : 0;
++        if (!best || a < ba || (a == ba && s->seq > best_seq)) { best = t; best_seq = s->seq; }
++    }
++    os_unfair_lock_unlock(&g_mfxt_dlock);
++    (void)drop;
++    return best;
++}
++// A present the spatial scaler draws instead: counted, each reason logged once (bit `why` of why_logged)
++static id<MTLTexture> mfxt_fallback(mfxt_state *m, int why, const char *what) {
++    m->fallback++;
++    if (!(m->why_logged & (1ull << why))) { m->why_logged |= 1ull << why; MLOG("present upscaling (DM_MFX_TEMPORAL): %s; MetalFX's spatial scaler draws (fallback #%llu, %llu temporal so far)", what, (unsigned long long)m->fallback, (unsigned long long)m->n); }
++    return nil;
++}
++// Encodes the temporal scaler from in (the scaler input, sw x sh, content cw x ch at its origin) to ow x oh: writes canvas when given and it may, else a texture of its own. Returns what it wrote, or nil
++// (the spatial scaler draws this present: mfxt_fallback). After fx_encode's mfx_order, as the spatial scaler
++static id<MTLTexture> mfxt_encode(mfxt_state *m, id<MTL4CommandBuffer> cb, id<MTLTexture> in, NSUInteger sw, NSUInteger sh, NSUInteger cw, NSUInteger ch, NSUInteger ow, NSUInteger oh, MTLPixelFormat out_pf, id<MTLTexture> canvas) {
++    int reset = m->last_n + 1 != g_present_n || m->cw != cw || m->ch != ch;
++    id<MTLTexture> dep = mfxt_take_depth(sw, sh);
++    if (!dep) return mfxt_fallback(m, 0, "no depth texture bound in the last two frames covers the input");
++    float s_lo = MIN((float)ow / (float)cw, (float)oh / (float)ch), s_hi = MAX((float)ow / (float)cw, (float)oh / (float)ch);
++    NSUInteger key[7] = {sw, sh, in.pixelFormat, dep.pixelFormat, ow, oh, out_pf};
++    id<MTL4FXTemporalScaler> sc = m->sc;
++    if (!sc || memcmp(key, m->key, sizeof key) || s_lo < m->lo || s_hi > m->hi) {
++        if (!memcmp(key, m->refused, sizeof key)) return mfxt_fallback(m, 1, "MetalFX made no temporal scaler for these sizes and formats");
++        if (m->made && g_present_n < m->made_at + FX_REMAKE_PRESENTS) return mfxt_fallback(m, 2, "a temporal scaler is made at most once per FX_REMAKE_PRESENTS presents");
++        pthread_mutex_lock(&g_pq_mu); while (g_pq_inflight) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu);   // presents on the GPU may still run the old one
++        res_remove(m->out); res_remove(m->mv); m->sc = nil; m->out = m->mv = nil; memset(m->key, 0, sizeof m->key);
++        uint64_t t0 = now_ns(); NSError *e = nil;
++        if (!g_fx_comp) g_fx_comp = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&e];
++        float dmin = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:g_dev], dmax = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:g_dev];
++        float lo = MIN(s_lo, MAX(MIN((float)ow / (float)sw, (float)oh / (float)sh), dmin)), hi = MAX(s_hi, dmax);
++        MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
++        d.colorTextureFormat = in.pixelFormat; d.depthTextureFormat = dep.pixelFormat; d.motionTextureFormat = MTLPixelFormatRG16Float; d.outputTextureFormat = out_pf;
++        d.inputWidth = sw; d.inputHeight = sh; d.outputWidth = ow; d.outputHeight = oh;
++        d.autoExposureEnabled = NO; d.requiresSynchronousInitialization = YES;
++        d.inputContentPropertiesEnabled = YES; d.inputContentMinScale = lo; d.inputContentMaxScale = hi;
++        @try { sc = g_fx_comp ? [d newTemporalScalerWithDevice:g_dev compiler:g_fx_comp] : nil; } @catch (NSException *x) { (void)x; sc = nil; }
++        m->made_at = g_present_n; m->made++;
++        if (!sc) { memcpy(m->refused, key, sizeof key);
++            MLOG("present upscaling (DM_MFX_TEMPORAL): MetalFX makes no temporal scaler for %lux%lu colour %lu depth %lu → %lux%lu format %lu (scale %.2f-%.2f, device %.2f-%.2f)%s", (unsigned long)sw, (unsigned long)sh,
++                 (unsigned long)in.pixelFormat, (unsigned long)dep.pixelFormat, (unsigned long)ow, (unsigned long)oh, (unsigned long)out_pf, lo, hi, dmin, dmax, g_fx_comp ? "" : " (no Metal 4 compiler)");
++            return mfxt_fallback(m, 1, "MetalFX made no temporal scaler for these sizes and formats"); }
++        m->sc = sc; memcpy(m->key, key, sizeof key); m->lo = lo; m->hi = hi; reset = 1;
++        MLOG("present upscaling (DM_MFX_TEMPORAL): MetalFX temporal scaler %lux%lu → %lux%lu (colour %lu, depth %lu %lux%lu, zero motion, output %lu, scale %.2f-%.2f, scaler #%d, made in %.1f ms)", (unsigned long)sw, (unsigned long)sh,
++             (unsigned long)ow, (unsigned long)oh, (unsigned long)in.pixelFormat, (unsigned long)dep.pixelFormat, (unsigned long)dep.width, (unsigned long)dep.height, (unsigned long)out_pf, lo, hi, m->made, (now_ns() - t0) / 1e6);
++    }
++    if ((in.usage & sc.colorTextureUsage) != sc.colorTextureUsage) return mfxt_fallback(m, 3, "the picture's texture lacks the temporal scaler's colour usage");
++    if ((dep.usage & sc.depthTextureUsage) != sc.depthTextureUsage) return mfxt_fallback(m, 4, "the depth texture lacks the temporal scaler's depth usage");
++    if (!m->mv) {   // the zero motion texture: shared, written once by the CPU, so no GPU work orders before the scaler's
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:sw height:sh mipmapped:NO];
++        td.storageMode = MTLStorageModeShared; td.usage = sc.motionTextureUsage | MTLTextureUsageShaderRead;
++        id<MTLTexture> mv = [g_dev newTextureWithDescriptor:td];
++        if (!mv) return mfxt_fallback(m, 5, "cannot create the zero motion texture");
++        void *z = calloc(sw * sh, 4); if (!z) return mfxt_fallback(m, 5, "cannot create the zero motion texture");
++        [mv replaceRegion:MTLRegionMake2D(0, 0, sw, sh) mipmapLevel:0 withBytes:z bytesPerRow:sw * 4]; free(z);
++        mv.label = @"present temporal upscale zero motion"; res_add(mv); res_commit(); m->mv = mv;
++    }
++    id<MTLTexture> out = canvas && (canvas.usage & sc.outputTextureUsage) == sc.outputTextureUsage ? canvas : fx_tex(&m->out, out_pf, ow, oh, sc.outputTextureUsage | MTLTextureUsageShaderRead, @"present temporal upscale output");
++    if (!out) return mfxt_fallback(m, 6, "cannot create the temporal scaler's output texture");
++    reset |= dep != m->dep; m->dep = dep;   // held: the last scaler's command buffer may still read it
++    sc.colorTexture = in; sc.depthTexture = dep; sc.motionTexture = m->mv; sc.outputTexture = out;
++    sc.inputContentWidth = cw; sc.inputContentHeight = ch;
++    sc.jitterOffsetX = 0; sc.jitterOffsetY = 0; sc.motionVectorScaleX = 1; sc.motionVectorScaleY = 1; sc.preExposure = 1; sc.depthReversed = NO; sc.reset = reset;
++    [sc encodeToCommandBuffer:cb];
++    m->last_n = g_present_n; m->cw = cw; m->ch = ch; m->resets += reset;
++    if (!m->n++ || !(m->n % 3600)) MLOG("present upscaling (DM_MFX_TEMPORAL): %llu presents by the temporal scaler (%llu history resets), %llu by the spatial one instead", (unsigned long long)m->n, (unsigned long long)m->resets, (unsigned long long)m->fallback);
++    return out;
++}
+ // Encodes the upscale of the rectangle r of raw into cb (see above). Returns the scaled picture, which the present pass draws 1:1 into vp; or the canvas, when the scaler wrote it
+ // (*wrote = 1: no pass); or nil (the bilinear pass). canvas: the present's target when the picture fills it unflipped (else nil), written by the scaler where it takes it.
+ // remake_wait: fx is the present thread's, whose textures presents still on the GPU may read: a new scaler waits for them and for FX_REMAKE_PRESENTS presents since the last.
+@@ -36916,8 +37053,11 @@ static void fx_edge(id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteg
+     // The scaler after the queue's earlier work (the frame's rendering, the last present's scaler): behind the copy of the crop, or reading in place behind one word (mfx_order)
+     mfx_order(cb, raw, MTLOriginMake(r[0], r[1], 0), MTLSizeMake(cw, ch, 1), in_place ? nil : in);
+     if (!in_place && (cw != sw || ch != sh)) fx_edge(cb, raw, r, in);   // DM_FX_DYNIN only: a content smaller than the scaler's input (the legacy scaler is made for the content)
++    // DM_MFX_TEMPORAL=1 (0620, the present thread's state only): MetalFX's temporal scaler instead, writing the canvas or its own output; nil, the spatial scaler as before
++    id<MTLTexture> tout = remake_wait && mfxt_on() ? mfxt_encode(&g_mfxt, cb, in, sw, sh, cw, ch, ow, oh, out_pf, direct ? canvas : nil) : nil;
++    if (tout) { direct = tout == canvas; out = tout; } else {
+     sc.colorTexture = in; sc.inputContentWidth = cw; sc.inputContentHeight = ch; sc.outputTexture = out;   // (cw <= sw, ch <= sh: fits)
+-    [sc encodeToCommandBuffer:cb];
++    [sc encodeToCommandBuffer:cb]; }
+     if ((cw != sw || ch != sh) && !fx->driven_n++ && remake_wait) MLOG("present upscaling: MetalFX content %lux%lu of the scaler's %lux%lu input, no new scaler (DM_FX_DYNIN)", (unsigned long)cw, (unsigned long)ch, (unsigned long)sw, (unsigned long)sh);
+     if (in_place && !fx->in_place_n++ && remake_wait) MLOG("present upscaling: MetalFX reads the presented texture itself (%lux%lu), no copy (DM_FX_INPLACE=0 copies it)", (unsigned long)cw, (unsigned long)ch);
+     if (direct && !fx->direct_n++ && remake_wait) MLOG("present upscaling: MetalFX writes the drawable itself (%lux%lu), no present pass after it (DM_FX_DIRECT=0 keeps the pass)", (unsigned long)ow, (unsigned long)oh);
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 1ef4acd..b3d7394 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1046,6 +1046,14 @@ check_t_fx_dynin: t_fx_dynin
+ 	DM_FX_DYNIN=1 DM_NVN_ENC_THREAD=0 ./t_fx_dynin
+ 	DM_FX_DYNIN=1 DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert ./t_fx_dynin
+ 	DM_NVN_ENC_THREAD=0 ./t_fx_dynin
++# engine-patches-next 0620: DM_MFX_TEMPORAL, MetalFX's temporal scaler in the present with a bound depth and zero motion, the spatial scaler as fallback (real MetalFX on this Mac; on, and unset)
++t_mfx_temporal: t_mfx_temporal.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_mfx_temporal.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_mfx_temporal
++check_t_mfx_temporal: t_mfx_temporal
++	DM_MFX_TEMPORAL=1 DM_NVN_ENC_THREAD=0 ./t_mfx_temporal
++	DM_MFX_TEMPORAL=1 DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert ./t_mfx_temporal
++	DM_NVN_ENC_THREAD=0 ./t_mfx_temporal
+ .PHONY: check_t_copy_alias
+ check_t_copy_alias: t_copy_alias
+ 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_copy_alias
+diff --git a/dm/gfx/tests/t_mfx_temporal.m b/dm/gfx/tests/t_mfx_temporal.m
+new file mode 100644
+index 0000000..3a34f6f
+--- /dev/null
++++ b/dm/gfx/tests/t_mfx_temporal.m
+@@ -0,0 +1,152 @@
++// DM_MFX_TEMPORAL (engine-patches-next 0620, an experiment): the present's MetalFX temporal scaler in place of the spatial one, through present_encode_m4 with the present thread's own state (g_fx_present,
++// g_mfxt) and real MetalFX on this Mac. A 192x108 window texture of four quadrants (red, green / blue, yellow) scaled to a 384x216 canvas.
++//   always: mfxt_parse (1 / on, 0 / off / empty / unset; anything else is 0 and flagged).
++//   DM_MFX_TEMPORAL=1: no depth bound, the spatial scaler draws (a fallback); a depth attachment of the input's size bound through fbd_pass_begin (the draw passes' hook), the temporal scaler draws,
++//     history reset on its first present only while presents follow each other, reset again after a gap, a new content size or another depth texture; the picture's quadrants are right; a depth too
++//     small, a 1024x1024 shadow map, a memoryless or layered one are not taken; a depth not bound for two presents is let go (fallback, then a reset when it is back).
++//   unset: nothing is remembered from the passes, every present is the spatial scaler's, no temporal scaler made.
++// No motion vectors are checked: there are none (a zero texture); what that does to moving pictures (ghosting) is not measured here.
++// make GAME=<id> check_t_mfx_temporal
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
++enum { WW = 192, WH = 108, CW = 384, CH = 216 };
++static const uint8_t quad[4][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 0}};   // RGB
++static id<MTLTexture> mk(MTLPixelFormat pf, NSUInteger w, NSUInteger h, MTLStorageMode sm, MTLTextureUsage u) {
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO]; d.storageMode = sm; d.usage = u;
++    id<MTLTexture> t = [g_dev newTextureWithDescriptor:d]; if (sm != MTLStorageModeMemoryless) { res_add(t); res_commit(); } return t;
++}
++static void fill_window(id<MTLTexture> win, int cw, int ch) {
++    NSUInteger w = win.width, h = win.height;
++    id<MTLTexture> stg = mk(MTLPixelFormatRGBA8Unorm, w, h, MTLStorageModeShared, MTLTextureUsageShaderRead);
++    uint8_t *p = malloc(w * h * 4);
++    for (NSUInteger y = 0; y < h; y++) for (NSUInteger x = 0; x < w; x++) {
++        uint8_t *c = p + 4 * (y * w + x);
++        if ((int)x < cw && (int)y < ch) { const uint8_t *q = quad[((int)x * 2 >= cw) + 2 * ((int)y * 2 >= ch)]; c[0] = q[0]; c[1] = q[1]; c[2] = q[2]; } else { c[0] = 255; c[1] = 0; c[2] = 255; }
++        c[3] = 255;
++    }
++    [stg replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:p bytesPerRow:w * 4]; free(p);
++    id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
++    [b copyFromTexture:stg toTexture:win]; [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
++    res_remove(stg);
++}
++static id<MTLBuffer> t_uvb; static id<MTLSharedEvent> t_ev; static uint64_t t_evn;
++static int present(id<MTLTexture> win, id<MTLTexture> canvas, int cw, int ch) {
++    int crop[4] = {0, 0, cw, ch};
++    id<MTL4CommandAllocator> al = [g_dev newCommandAllocator]; id<MTL4CommandBuffer> cb = [g_dev newCommandBuffer];
++    [cb beginCommandBufferWithAllocator:al];
++    int kind = present_encode_m4(cb, win, canvas, crop, t_uvb, &g_fx_present); cb_end(cb, nil);
++    [g_q4 commit:&cb count:1]; [g_q4 signalEvent:t_ev value:++t_evn];
++    if (![t_ev waitUntilSignaledValue:t_evn timeoutMS:10000]) { CHECK(0, "the present completes"); return -1; }
++    g_present_n++;
++    return kind;
++}
++static NSData *read_tex(id<MTLTexture> t) {
++    NSUInteger w = t.width, h = t.height; id<MTLBuffer> rb = [g_dev newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
++    id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++    [bl copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:w * h * 4];
++    [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
++    return [NSData dataWithBytes:rb.contents length:w * h * 4];
++}
++// The quadrants' colours at their centres (+-tol), BGRA canvas: the number wrong
++static int quads_bad(NSData *px, int tol) {
++    const uint8_t *o = px.bytes; int bad = 0;
++    for (int q = 0; q < 4; q++) { int x = (q & 1 ? 3 : 1) * CW / 4, y = (q >> 1 ? 3 : 1) * CH / 4; const uint8_t *b = o + 4 * (y * CW + x);
++        if (abs(b[2] - quad[q][0]) > tol || abs(b[1] - quad[q][1]) > tol || abs(b[0] - quad[q][2]) > tol) { bad++; fprintf(stderr, "  quadrant %d: %d %d %d\n", q, b[2], b[1], b[0]); } }
++    return bad;
++}
++// A draw pass binding depth t (through the draw passes' hook, as enc_r_begin_pass does)
++static void bind_depth(id<MTLTexture> t, int layers) {
++    MTL4RenderPassDescriptor *d = [MTL4RenderPassDescriptor new];
++    d.depthAttachment.texture = t; d.renderTargetArrayLength = layers;
++    fbd_pass_begin(d, 1);
++}
++static int slots_used(void) { int n = 0; for (int i = 0; i < MFXT_DEPTH_SLOTS; i++) n += g_mfxt_dslot[i].t != nil; return n; }
++int main(void) { @autoreleasepool {
++    setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1); setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_PSO_HYBRID", "0", 1); setenv("DM_NVN_PREDICT", "0", 1);
++    setenv("DM_PRESENT_UPSCALE", "metalfx", 1); setenv("DM_PSO_MTL4", "1", 1);
++    const char *te = getenv("DM_MFX_TEMPORAL"); int want = te && !strcmp(te, "1");
++    // mfxt_parse
++    struct { const char *s; int v, bad; } pc[] = {{NULL, 0, 0}, {"", 0, 0}, {"0", 0, 0}, {"off", 0, 0}, {"1", 1, 0}, {"on", 1, 0}, {"2", 0, 1}, {"yes", 0, 1}, {"metalfx", 0, 1}};
++    for (size_t i = 0; i < sizeof pc / sizeof pc[0]; i++) { int bad = -1, v = mfxt_parse(pc[i].s, &bad); CHECK(v == pc[i].v && bad == pc[i].bad, "mfxt_parse"); if (v != pc[i].v || bad != pc[i].bad) fprintf(stderr, "  \"%s\" -> %d bad %d\n", pc[i].s ? pc[i].s : "(null)", v, bad); }
++    CHECK(mfxt_parse("1", NULL) == 1, "mfxt_parse without a bad flag");
++    mtl_init();
++    if (!(g_q4 && [MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev])) { printf("no Metal 4 MetalFX spatial scaler on this GPU: present not checked (%d checks, %d failed)\n", checks, failed); return failed != 0; }
++    int tsup = [MTLFXTemporalScalerDescriptor supportsMetal4FX:g_dev];
++    printf("Metal 4 MetalFX temporal scaler: %s (input content scale %.2f-%.2f)\n", tsup ? "yes" : "no", [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:g_dev], [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:g_dev]);
++    CHECK(fx_mode() == 1, "DM_PRESENT_UPSCALE=metalfx is on");
++    t_uvb = [g_dev newBufferWithLength:sizeof(float) * 8 options:MTLResourceStorageModeShared]; res_add(t_uvb); res_commit(); t_ev = [g_dev newSharedEvent];
++    id<MTLTexture> win = mk(MTLPixelFormatRGBA8Unorm, WW, WH, MTLStorageModePrivate, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
++    id<MTLTexture> canvas = mk(MTLPixelFormatBGRA8Unorm, CW, CH, MTLStorageModePrivate, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
++    id<MTLTexture> depth = mk(MTLPixelFormatDepth32Float, WW, WH, MTLStorageModePrivate, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
++    fill_window(win, WW, WH);
++    g_present_n = 100;
++    if (!want) {
++        bind_depth(depth, 0);   // before the first present: mfxt_on not resolved yet
++        CHECK(present(win, canvas, WW, WH) == PRESENT_METALFX, "unset: the spatial scaler draws");
++        CHECK(mfxt_on() == 0 && g_mfxt_on == 0, "unset: DM_MFX_TEMPORAL is off");
++        for (int i = 0; i < 4; i++) { bind_depth(depth, 0); CHECK(present(win, canvas, WW, WH) == PRESENT_METALFX, "unset: the spatial scaler draws"); }
++        CHECK(slots_used() == 0, "unset: the passes' depth attachments are not remembered");
++        CHECK(g_mfxt.sc == nil && g_mfxt.made == 0 && g_mfxt.n == 0 && g_mfxt.fallback == 0, "unset: no temporal scaler made, none tried");
++        CHECK(g_fx_present.made == 1, "unset: the spatial scaler as before");
++        CHECK(quads_bad(read_tex(canvas), 4) == 0, "unset: the picture is right");
++        printf("mfx temporal (DM_MFX_TEMPORAL unset): %d checks, %d failed\n", checks, failed);
++        return failed != 0;
++    }
++    CHECK(mfxt_on() == tsup, "DM_MFX_TEMPORAL=1 is on where the GPU has a Metal 4 temporal scaler");
++    if (!tsup) { printf("no Metal 4 MetalFX temporal scaler on this GPU: temporal path not checked (%d checks, %d failed)\n", checks, failed); return failed != 0; }
++    // no depth bound: the spatial scaler
++    CHECK(present(win, canvas, WW, WH) == PRESENT_METALFX, "no depth: through MetalFX");
++    CHECK(g_mfxt.n == 0 && g_mfxt.fallback == 1 && g_mfxt.sc == nil, "no depth: the spatial scaler draws, a fallback counted, no temporal scaler made");
++    // depths that are not taken: too small, a shadow map, memoryless, layered
++    id<MTLTexture> small = mk(MTLPixelFormatDepth32Float, 96, 54, MTLStorageModePrivate, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
++    id<MTLTexture> shadow = mk(MTLPixelFormatDepth32Float, 1024, 1024, MTLStorageModePrivate, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
++    id<MTLTexture> mless = mk(MTLPixelFormatDepth32Float, WW, WH, MTLStorageModeMemoryless, MTLTextureUsageRenderTarget);
++    bind_depth(small, 0); bind_depth(shadow, 0);
++    if (mless) bind_depth(mless, 0);
++    bind_depth(depth, 2);
++    CHECK(slots_used() == 2, "a memoryless and a layered depth attachment are not remembered");
++    CHECK(present(win, canvas, WW, WH) == PRESENT_METALFX && g_mfxt.n == 0 && g_mfxt.fallback == 2, "only a too small depth and a shadow map: the spatial scaler draws");
++    // the input's depth: the temporal scaler, its history reset on the first present only
++    uint64_t fb = g_mfxt.fallback;
++    for (int i = 0; i < 10; i++) { bind_depth(shadow, 0); bind_depth(depth, 0); bind_depth(small, 0); CHECK(present(win, canvas, WW, WH) == PRESENT_METALFX, "depth bound: through MetalFX"); }
++    CHECK(g_mfxt.sc != nil && g_mfxt.made == 1, "one temporal scaler made");
++    CHECK(g_mfxt.n == 10 && g_mfxt.fallback == fb, "ten presents by the temporal scaler, no fallback");
++    CHECK(g_mfxt.dep == depth, "the depth of the input's size is taken (not the shadow map, not the smaller one)");
++    CHECK(g_mfxt.resets == 1, "the history is reset on the first temporal present only");
++    CHECK(quads_bad(read_tex(canvas), 8) == 0, "the temporal scaler's picture: the quadrants are right");
++    printf("temporal scaler %lux%lu -> %lux%lu, colour usage %#lx, depth usage %#lx, motion usage %#lx, output usage %#lx, wrote the canvas: %s\n", (unsigned long)g_mfxt.sc.inputWidth, (unsigned long)g_mfxt.sc.inputHeight,
++           (unsigned long)g_mfxt.sc.outputWidth, (unsigned long)g_mfxt.sc.outputHeight, (unsigned long)g_mfxt.sc.colorTextureUsage, (unsigned long)g_mfxt.sc.depthTextureUsage, (unsigned long)g_mfxt.sc.motionTextureUsage,
++           (unsigned long)g_mfxt.sc.outputTextureUsage, g_mfxt.out == nil ? "yes" : "no (own output)");
++    // a gap in the presents: reset
++    g_present_n += 3; bind_depth(depth, 0);
++    CHECK(present(win, canvas, WW, WH) == PRESENT_METALFX && g_mfxt.n == 11 && g_mfxt.resets == 2, "a gap in the presents resets the history");
++    // another depth texture of the input's size: reset
++    id<MTLTexture> depth2 = mk(MTLPixelFormatDepth32Float, WW, WH, MTLStorageModePrivate, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
++    bind_depth(depth2, 0);
++    CHECK(present(win, canvas, WW, WH) == PRESENT_METALFX && g_mfxt.n == 12 && g_mfxt.resets == 3 && g_mfxt.dep == depth2, "another depth texture resets the history");
++    // depth not bound again: kept for the present after, let go at the one after that (fallback), then back with a reset
++    CHECK(present(win, canvas, WW, WH) == PRESENT_METALFX && g_mfxt.n == 13 && g_mfxt.resets == 3, "a depth bound one present ago is still taken");
++    fb = g_mfxt.fallback;
++    CHECK(present(win, canvas, WW, WH) == PRESENT_METALFX && g_mfxt.n == 13 && g_mfxt.fallback == fb + 1, "a depth not bound for two presents is let go: the spatial scaler draws");
++    CHECK(slots_used() == 0, "... and no longer held");
++    bind_depth(depth2, 0);
++    CHECK(present(win, canvas, WW, WH) == PRESENT_METALFX && g_mfxt.n == 14 && g_mfxt.resets == 4, "back after a fallback: the history is reset");
++    // a smaller content in a window of the same size (no DM_FX_DYNIN: a new spatial scaler, rate-limited; the temporal one follows it)
++    g_present_n += 40;
++    fill_window(win, 160, 90);
++    id<MTLTexture> d160 = mk(MTLPixelFormatDepth32Float, 160, 90, MTLStorageModePrivate, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
++    bind_depth(d160, 0);
++    CHECK(present(win, canvas, 160, 90) == PRESENT_METALFX, "a new content size: through MetalFX");
++    CHECK(g_mfxt.made == 2 && g_mfxt.n == 15 && g_mfxt.dep == d160 && g_mfxt.sc.inputWidth == 160, "a new content size: a temporal scaler made for it, with its depth");
++    for (int i = 0; i < 4; i++) { bind_depth(d160, 0); present(win, canvas, 160, 90); }
++    CHECK(g_mfxt.n == 19 && quads_bad(read_tex(canvas), 8) == 0, "the new size's picture is right");
++    printf("mfx temporal (DM_MFX_TEMPORAL=1): %llu temporal presents, %llu resets, %llu fallbacks, %d scalers; %d checks, %d failed\n", (unsigned long long)g_mfxt.n, (unsigned long long)g_mfxt.resets,
++           (unsigned long long)g_mfxt.fallback, g_mfxt.made, checks, failed);
++    return failed != 0;
++} }

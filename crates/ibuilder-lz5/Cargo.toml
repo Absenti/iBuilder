@@ -1,0 +1,9 @@
+[package]
+name = "ibuilder-lz5"
+description = "LZ5 2.0.1 decompressor (BSD-2-Clause, inikep/lz5 branch lz5_v2.0) for Unreal paks with compression method 3 (DRAGON QUEST XI S)"
+edition.workspace = true
+version.workspace = true
+license = "BSD-2-Clause"
+
+[build-dependencies]
+cc = "1"

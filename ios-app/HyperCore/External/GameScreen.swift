@@ -169,8 +169,15 @@ final class GameScreenController: UIViewController {
         painter?.stop(); painter = nil
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers.removeAll()
-        model?.padUp = false
-        model?.onDisplay = false
+        // Not now: teardown runs from dismantleUIViewController, inside SwiftUI's graph invalidation, and a @Published write
+        // there makes SwiftUI read the graph it is modifying (Swift's « Simultaneous accesses … » abort, seen on iOS 26 when the
+        // player closed). The next main-queue turn is after the invalidation; a value already false is not written at all.
+        if let model, model.padUp || model.onDisplay {
+            DispatchQueue.main.async {
+                if model.padUp { model.padUp = false }
+                if model.onDisplay { model.onDisplay = false }
+            }
+        }
     }
 
     deinit { padTimer?.invalidate(); telemetryTimer?.invalidate() }

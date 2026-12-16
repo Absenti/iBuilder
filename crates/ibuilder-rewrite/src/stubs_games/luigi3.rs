@@ -23,10 +23,12 @@ pub static PORT: GamePort = GamePort {
             RulePort {
                 stub: skeleton_guard_140,
                 find: None,
+                locate: None,
             },
             RulePort {
                 stub: skeleton_guard_100,
                 find: None,
+                locate: None,
             },
         ],
     )],

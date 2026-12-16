@@ -24,6 +24,7 @@ COMMIT=e1b562a8bed273a02f30b59b66a5d499793cede5
 SHA256="${GLSLANG_SHA256:-9c09b901149c729df745057dafa815278aaa101b84d2b6e14f16a42de52f97f2}"
 URL="https://github.com/KhronosGroup/glslang/archive/refs/tags/$TAG.tar.gz"
 OUT="${GLSLANG_OUT:-$ROOT/target/glslang}"
+case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
 MIN="${GLSLANG_MIN_IOS:-18.0}"
 KINDS=("$@"); [ ${#KINDS[@]} -gt 0 ] || KINDS=(ios sim mac)
 say() { printf '[glslang] %s\n' "$*" >&2; }

@@ -94,6 +94,8 @@ final class ShaderPrep: ObservableObject {
     @Published private(set) var clearing = false
     /// the queue stopped (a cancel, or it was loaded at launch): « Reprendre la file » starts it
     @Published private(set) var stopped = true
+    /// `started(rc: -2)` retries left: the run in the way ends without a `setBusy(false)` when Swift never knew of it
+    private var busyRetries = 12
     @Published private(set) var notice: String?
     @Published private(set) var thermal = 0
 
@@ -429,6 +431,7 @@ final class ShaderPrep: ObservableObject {
     /// « Reprendre la file »: a queue loaded at launch, or stopped by a cancel.
     func resumeQueue() {
         stopped = false
+        busyRetries = 12
         notice = nil
         pump()
     }
@@ -673,6 +676,7 @@ final class ShaderPrep: ObservableObject {
         starting = false
         switch rc {
         case 0:
+            busyRetries = 12
             if stopped || !isQueued(id) {
                 current = id
                 dequeuedCurrent = true
@@ -680,9 +684,24 @@ final class ShaderPrep: ObservableObject {
                 startTimer()
                 return
             }
+            if clearing || refillHold {
+                // a cache clear or a refill began while it started: stop it quietly and keep the game at the head,
+                // `pump` resumes once `clearing` / `refillHold` end
+                current = id
+                dequeuedCurrent = true
+                reinsertAfterFinish = queue.first { $0.id == id }
+                ibuilder_prepare_cancel()
+                startTimer()
+                return
+            }
             current = id
             userPaused = false
-            autoPaused = false
+            if busyElsewhere {
+                ibuilder_prepare_pause(1)
+                autoPaused = true
+            } else {
+                autoPaused = false
+            }
             seenLogSeq = 0
             live = Live(state: "running", title: id)
             ScreenAwake.hold("shader-prep")   // the screen stays on: iOS suspends the app (and its compiles) when it locks
@@ -694,9 +713,16 @@ final class ShaderPrep: ObservableObject {
             // the continued task is asked for here, from the foreground, as a build does at its start; a queue of several games keeps the one task (its title follows the game in `poll`)
             if UIApplication.shared.applicationState == .active { ensureContinuedTask() }
         case -2:
-            // a game runs in this process, or a run is already under way: wait for the next change (setBusy) instead of asking again
-            busyElsewhere = true
+            // a game runs in this process, or a run is already under way. busyElsewhere stays owned by setBusy(_:) / quiesceForEnvironmentChange()
+            // (setting it here could outlive the setBusy(false) that already came). When RootView knows of the game, its setBusy(false) pumps again;
+            // otherwise try again every 5 s, a minute at most, then stop (« Reprendre la file »)
             notice = why.isEmpty ? String(localized: "Une partie est en cours : la préparation attend.") : why
+            if busyRetries > 0 {
+                busyRetries -= 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.pump() }
+            } else {
+                stopped = true
+            }
             endContinuedTaskIfIdle(success: false)
         default:
             log("\(id) : \(why.isEmpty ? "la préparation n'a pas démarré (code \(rc))" : why)")

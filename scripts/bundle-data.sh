@@ -46,9 +46,12 @@ for p in "$ENGINE"/dm/games/*/game.tsv; do
       cp "$OLD_ENGINE/dm/games/$d/$extra" "$APP/dm/games/$d/$extra"; carried="$carried $d/$extra"
     fi
   done
-  # this repo's learned tables win over the engine's (same rule as the .NET build)
+  # this repo's learned tables win over the engine's (same rule as the .NET build); a folder imported from upstream (upstream.txt) only fills what the engine lacks:
+  # once the engine registers that game, its own tables win (review C-4)
   for over in "$ROOT/app/game-tables/$d"/*.tsv; do
-    [ -f "$over" ] && cp "$over" "$APP/dm/games/$d/$(basename "$over")"
+    [ -f "$over" ] || continue
+    [ -f "$ROOT/app/game-tables/$d/upstream.txt" ] && [ -f "$APP/dm/games/$d/$(basename "$over")" ] && continue
+    cp "$over" "$APP/dm/games/$d/$(basename "$over")"
   done
   tables=$((tables + 1))
 done
@@ -62,7 +65,11 @@ if [ -n "$OLD_ENGINE" ]; then
     for extra in bf_want.tsv dual_want.tsv geo_mesh.tsv shader_facts_manual.tsv pso_manifest.tsv pso_manifest.tsv.gz shader_seen.tsv bench.tsv gl_capture.tsv; do
       [ -f "$(dirname "$p")/$extra" ] && cp "$(dirname "$p")/$extra" "$APP/dm/games/$d/$extra"
     done
-    for over in "$ROOT/app/game-tables/$d"/*.tsv; do [ -f "$over" ] && cp "$over" "$APP/dm/games/$d/$(basename "$over")"; done
+    for over in "$ROOT/app/game-tables/$d"/*.tsv; do
+      [ -f "$over" ] || continue
+      [ -f "$ROOT/app/game-tables/$d/upstream.txt" ] && [ -f "$APP/dm/games/$d/$(basename "$over")" ] && continue
+      cp "$over" "$APP/dm/games/$d/$(basename "$over")"
+    done
     carried="$carried $d/(all)"; tables=$((tables + 1))
   done
 fi
@@ -74,7 +81,18 @@ for over_dir in "$ROOT"/app/game-tables/*/; do
   cp "$over_dir"*.tsv "$APP/dm/games/$d/" 2>/dev/null || true
   tables=$((tables + 1))
 done
-say "game tables: $tables"
+# Prewarm-only game folders: upstream nxnative ships hundreds of dm/games/<tid>/pso_manifest.tsv.gz without a game.tsv
+# (games that run with a derived profile still benefit from their bundled prewarm seed list).
+pso_only=0
+for p in "$ENGINE"/dm/games/*/pso_manifest.tsv.gz; do
+  [ -f "$p" ] || continue
+  d="$(basename "$(dirname "$p")")"
+  [ -f "$APP/dm/games/$d/pso_manifest.tsv.gz" ] && continue
+  mkdir -p "$APP/dm/games/$d"
+  cp "$p" "$APP/dm/games/$d/pso_manifest.tsv.gz"
+  pso_only=$((pso_only + 1))
+done
+say "game tables: $tables (+ $pso_only pso_manifest-only folders)"
 if [ -n "$OLD_ENGINE" ]; then
   say "per-game tables, next tree -> bundle (game.tsv, then the kinds the chain reads), and what the shipped tree had that the next one lacks:"
   for k in game.tsv bf_want.tsv dual_want.tsv geo_mesh.tsv shader_facts_manual.tsv pso_manifest.tsv pso_manifest.tsv.gz shader_seen.tsv bench.tsv gl_capture.tsv; do

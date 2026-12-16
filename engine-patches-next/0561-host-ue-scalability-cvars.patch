@@ -1,7 +1,3 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# host/ue: expose r.ViewDistanceScale, foliage.LODDistanceScale, r.Shadow.DistanceScale, and r.MipMapLODBias via DM_UE_VIEW_DISTANCE / DM_UE_FOLIAGE_DISTANCE / DM_UE_SHADOW_DISTANCE / DM_UE_LOD_BIAS
-
-# FIX 2026-12-11 (C-2.11): the scale-active flag and dm_ue_cvar_tick state live at file scope and are reset by dm_ue_cvar_teardown (called from lifecycle teardown).
 diff --git a/dm/host/hle_lifecycle.c b/dm/host/hle_lifecycle.c
 index 4371aa1..fff017f 100644
 --- a/dm/host/hle_lifecycle.c
@@ -160,7 +156,7 @@ index 81e14bd..1448efd 100644
      }
      puts("Unreal console variables: named by the rewriter, the texture pool raised, kept and left as set, a missing variable left alone");
 diff --git a/dm/tools/ue_cvar.py b/dm/tools/ue_cvar.py
-index d3f1b70..6f44c96 100644
+index fe42231..9432e7a 100644
 --- a/dm/tools/ue_cvar.py
 +++ b/dm/tools/ue_cvar.py
 @@ -12,7 +12,7 @@ import re, struct, sys, os

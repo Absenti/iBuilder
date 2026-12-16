@@ -42,7 +42,7 @@ struct UpstreamProfilesCard: View {
                     Button {
                         guard !busy, !refresh.running else { return }
                         let n = UpstreamProfiles.clearCache()
-                        note = String(localized: "Cache des profils vidé : \(ByteCountFormatter.string(fromByteCount: n, countStyle: .file))")
+                        note = String(localized: "Cache des profils vidé : \(fileByteText(n))")
                         cached = UpstreamProfiles.cachedIds()
                     } label: {
                         pillLabel("Vider le cache des profils")

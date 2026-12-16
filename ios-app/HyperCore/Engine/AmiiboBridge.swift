@@ -134,6 +134,80 @@ enum AmiiboBridge {
     }
 }
 
+/// Builds localized JSON payloads for the host's in-game Amiibo picker (`DM_AMIIBO_MENU_TEXT`)
+/// and Cheats + Memory Scanner submenu (`DM_CHEATS_MENU_TEXT`, NX2Apple patches 0075 & 0083).
+enum InGameMenuLocalization {
+    static func amiiboMenuJSON() -> String? {
+        let dict: [String: String] = [
+            "menuTitle": String(localized: "Amiibo"),
+            "scanAction": String(localized: "Scanner un Amiibo…"),
+            "removeAction": String(localized: "Retirer %@"),
+            "noneOnReader": String(localized: "Aucun Amiibo sur le lecteur"),
+            "alreadyActiveTitle": String(localized: "Amiibo déjà sur le lecteur"),
+            "alreadyActiveMessage": String(localized: "Retire l'Amiibo actuel ou attends la fin de la lecture avant d'en scanner un autre."),
+            "invalidFileTitle": String(localized: "Fichier Amiibo invalide"),
+            "invalidFileMessage": String(localized: "Ce fichier n'est pas une image Amiibo brute (.bin de 520 à 572 octets)."),
+            "unreadableTitle": String(localized: "Impossible d'ouvrir le fichier"),
+            "unreadableMessage": String(localized: "Le fichier choisi n'a pas pu être lu depuis Fichiers."),
+            "ok": String(localized: "OK"),
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func cheatsMenuJSON() -> String? {
+        let dict: [String: String] = [
+            "cheatsTitle": String(localized: "Codes de triche"),
+            "memoryScannerMenu": String(localized: "Scanner mémoire…"),
+            "masterSwitch": String(localized: "Activer tous les codes"),
+            "masterSubtitle": String(localized: "Toujours actif"),
+            "needsBuilderBake": String(localized: "Rebuild requis"),
+            "unavailable": String(localized: "Indisponible"),
+            "scannerTitle": String(localized: "Scanner mémoire"),
+            "hideButton": String(localized: "Masquer"),
+            "resetButton": String(localized: "Réinitialiser"),
+            "valuePlaceholder": String(localized: "Entrer une valeur"),
+            "firstScanButton": String(localized: "Premier scan"),
+            "equalsButton": String(localized: "Égal"),
+            "increasedButton": String(localized: "Augmenté"),
+            "decreasedButton": String(localized: "Diminué"),
+            "changedButton": String(localized: "Modifié"),
+            "unchangedButton": String(localized: "Inchangé"),
+            "modifyAction": String(localized: "Modifier"),
+            "saveAction": String(localized: "Enregistrer"),
+            "cancelAction": String(localized: "Annuler"),
+            "confirmAction": String(localized: "Appliquer"),
+            "saveConfirmAction": String(localized: "Enregistrer"),
+            "modifyTitle": String(localized: "Modifier la valeur"),
+            "modifyMessage": String(localized: "Adresse : %@"),
+            "saveTitle": String(localized: "Enregistrer comme code"),
+            "saveMessage": String(localized: "Ajoute cette adresse à %@.txt et recharge les codes."),
+            "cheatNamePlaceholder": String(localized: "Nom du code"),
+            "defaultCheatName": String(localized: "Scan %@"),
+            "hitsSummary": String(localized: "%@ résultats"),
+            "hitsCappedNotice": String(localized: "Affichage des %@ premiers résultats sur %@. Affinez la recherche."),
+            "emptyPrompt": String(localized: "Lance un premier scan pour chercher une valeur en mémoire."),
+            "noMatches": String(localized: "Aucun résultat."),
+            "scanningStatus": String(localized: "Recherche en cours…"),
+            "invalidValueError": String(localized: "Valeur invalide."),
+            "writeSuccess": String(localized: "%@ mis à %@."),
+            "writeFailed": String(localized: "Impossible d'écrire à %@."),
+            "saveSuccess": String(localized: "Code enregistré."),
+            "saveFailed": String(localized: "Impossible d'enregistrer le code."),
+            "saveUnavailable": String(localized: "Enregistrement indisponible."),
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func environmentPairs() -> [(String, String)] {
+        var pairs: [(String, String)] = []
+        if let amiibo = amiiboMenuJSON() { pairs.append(("DM_AMIIBO_MENU_TEXT", amiibo)) }
+        if let cheats = cheatsMenuJSON() { pairs.append(("DM_CHEATS_MENU_TEXT", cheats)) }
+        return pairs
+    }
+}
+
 #if canImport(UIKit)
 import UIKit
 

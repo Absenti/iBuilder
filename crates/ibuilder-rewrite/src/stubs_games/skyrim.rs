@@ -19,10 +19,12 @@ pub static PORT: GamePort = GamePort {
             RulePort {
                 stub: havok_startup_threads_v0,
                 find: None,
+                locate: None,
             },
             RulePort {
                 stub: havok_startup_threads_1_1_404,
                 find: None,
+                locate: None,
             },
         ],
     )],

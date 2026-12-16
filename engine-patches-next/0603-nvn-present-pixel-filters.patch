@@ -1,0 +1,213 @@
+diff --git a/dm/gfx/msl/present.metal b/dm/gfx/msl/present.metal
+index 63fb62b..43342b9 100644
+--- a/dm/gfx/msl/present.metal
++++ b/dm/gfx/msl/present.metal
+@@ -10,7 +10,7 @@ using namespace metal;
+ struct V { float4 p [[position]]; float2 uv; };
+ vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = uv; return o; }
+ // 16 floats (nvn_mtl.m present_uniforms): the crop's rectangle and its clamped edges in texture coordinates; BT.2446's terms for the peak L_HDR in nits (mtld3d hdr_uniforms:
+-// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); pq.x: paper white W in nits, pq.y: RCAS sharpening strength 0..1 (DM_PRESENT_SHARP), pq.z: 1 = FXAA (DM_PRESENT_AA), pq.w: an integer, bits 0-3 the SDR colour profile (DM_PRESENT_COLOR, fs only)
++// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); pq.x: paper white W in nits, pq.y: RCAS sharpening strength 0..1 (DM_PRESENT_SHARP), pq.z: 1 = FXAA (DM_PRESENT_AA), pq.w: an integer, bits 0-3 the SDR colour profile (DM_PRESENT_COLOR, fs only), bits 4-5 the pixel filter (DM_PRESENT_FILTER)
+ struct Crop { float4 rect; float4 edge; float4 itm; float4 pq; };
+ // Minification: texels per pixel the filter widens to at most (smaller pictures alias a little again). A radius-1 tent
+ // spans at most 2 * 3 = 6 texels an axis (3 bilinear fetches, 9 in 2D; at most 4 in 2D up to 2:1).
+@@ -91,11 +91,33 @@ static float3 fxaa_sample(texture2d<float> t, sampler s, float2 uv, float2 inv,
+     float lb = fxaa_luma(b);
+     return lb < lMin || lb > lMax ? a * 0.5f : b;
+ }
++// DM_PRESENT_FILTER (nvn_mtl.m present_filter_vp draws the picture at a whole multiple k of its texels, centred): each pixel takes its own texel unfiltered (read, no
++// sampler); FXAA and RCAS are skipped. A picture that does not fit even at 1x keeps the usual filtered fit.
++//   1 integer  the texel as it is
++//   2 lcd      the texel, its last pixel column and row x 0.8 (a grid, from k = 2), and from k = 3 its thirds weighted R, G, B in turn (the other two channels x 0.8)
++//   3 crt      scanlines (each texel row brightest at its centre: 1 - 0.45 d^2, d = -1..1 across the row, from k = 2) and an aperture-grille mask on the canvas's pixel
++//              columns (R, G, B in turn, the other two x 0.85), x 1.15 to make up part of the loss but never above the texel's own value
++static float3 pixel_filter(texture2d<float> t, float2 uv, float2 size, float2 step, float4 edge, int mode, float2 frag) {
++    float2 p = uv * size, tc = clamp(floor(p), floor(edge.xy * size), floor(edge.zw * size));
++    float3 col = t.read(uint2(tc)).rgb;
++    if (mode == 1) return col;
++    float2 f = fract(p), k = round(1.0f / max(step, 1e-4f));
++    if (mode == 2) {
++        float grid = (k.x >= 2.0f && f.x > 1.0f - step.x) || (k.y >= 2.0f && f.y > 1.0f - step.y) ? 0.8f : 1.0f;
++        float3 sub = k.x >= 3.0f ? select(float3(0.8f), float3(1.0f), int3(0, 1, 2) == int3(min(int(f.x * 3.0f), 2))) : float3(1.0f);
++        return col * sub * grid;
++    }
++    float d = (f.y - 0.5f) * 2.0f, scan = k.y >= 2.0f ? 1.0f - 0.45f * d * d : 1.0f;
++    float3 mask = select(float3(0.85f), float3(1.0f), int3(0, 1, 2) == int3(int(frag.x) % 3));
++    return min(col * scan * mask * 1.15f, col);
++}
+ 
+ static float4 src_sample(V in, texture2d<float> t, sampler s, constant Crop& c) {
+     float2 uv = in.uv * c.rect.zw + c.rect.xy;
+     float2 size = float2(t.get_width(), t.get_height());
+     float2 step = abs(float2(dfdx(uv.x), dfdy(uv.y))) * size;   // texels per pixel: uv is linear over the triangle, so the derivatives are exact
++    int fm = int(c.pq.w) >> 4;
++    if (fm && step.x < 1.001 && step.y < 1.001) return float4(pixel_filter(t, uv, size, step, c.edge, fm, in.p.xy), 1.0);
+     if (step.x < 1.001 && step.y < 1.001) {
+         if (c.pq.z > 0.5f) {   // FXAA first, then RCAS (if on) sharpens the anti-aliased centre against the raw cross taps: at full strength it gives back part of the edge contrast
+             float3 a = fxaa_sample(t, s, uv, 1.0f / size, c.edge);
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 41dbbcf..48a2f80 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -36268,6 +36268,12 @@ static int present_env_opt(_Atomic int *slot, const char *env, const char *const
+ static int present_color_val(void) { static const char *const k[] = {"off", "vivid", "cinema", "neutral"}; return present_env_opt(&g_present_color, "DM_PRESENT_COLOR", k, 4); }
+ void mtl_present_color_set(int mode) { atomic_store_explicit(&g_present_color, mode >= 0 && mode <= 3 ? mode : 0, memory_order_release); }
+ int mtl_present_color_get(void) { return present_color_val(); }
++// DM_PRESENT_FILTER=off|integer|lcd|crt (or 0..3, default off): the picture at a whole multiple of its texels (present_filter_vp), point sampled, plain or with an LCD grid or
++// CRT scanlines (present.metal pixel_filter); no MetalFX for it
++static _Atomic int g_present_filter = -1;
++static int present_filter_val(void) { static const char *const k[] = {"off", "integer", "lcd", "crt"}; return present_env_opt(&g_present_filter, "DM_PRESENT_FILTER", k, 4); }
++void mtl_present_filter_set(int mode) { atomic_store_explicit(&g_present_filter, mode >= 0 && mode <= 3 ? mode : 0, memory_order_release); }
++int mtl_present_filter_get(void) { return present_filter_val(); }
+ // Why the present pass must draw the picture itself (it changes its pixels), NULL when it would only copy it: then MetalFX may write the drawable directly (present_encode_m4)
+ static const char *present_pass_why(void) {
+     if (present_sharp_val() > 1e-4f) return "DM_PRESENT_SHARP sharpens it";
+@@ -36276,7 +36282,7 @@ static int present_env_opt(_Atomic int *slot, const char *env, const char *const
+     return NULL;
+ }
+ // The present pass's 16 constants (present.metal Crop): the crop rectangle of tex and its edges clamped to texel centres (r: x, y, w, h), flipped for the lower-left origin; for
+-// ROUTE_ITM the BT.2446 terms of L_HDR (mtld3d hdr_uniforms: L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); the paper white; pq.y = RCAS sharp (0..1); pq.z = FXAA on (1); pq.w = colour profile (ROUTE_COPY)
++// ROUTE_ITM the BT.2446 terms of L_HDR (mtld3d hdr_uniforms: L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); the paper white; pq.y = RCAS sharp (0..1); pq.z = FXAA on (1); pq.w = colour profile (ROUTE_COPY) + 16 x pixel filter
+ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, const NSUInteger r[4], int flipped, int route) {
+     NSUInteger tw = tex.width, th = tex.height, cx = r[0], cy = r[1], cw = r[2], ch = r[3];
+     memset(u, 0, sizeof(float) * PRESENT_UNIFORMS);
+@@ -36296,6 +36302,7 @@ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, cons
+     u[13] = present_sharp_val();
+     u[14] = (float)present_aa_val();
+     u[15] = route == ROUTE_COPY ? (float)present_color_val() : 0.0f;   // the HDR routes and PQ-to-SDR take no colour profile
++    u[15] += 16.0f * present_filter_val();
+ }
+ // The layer the present wants (front_layer_hdr): HDR with DM_HDR=1 or 2 on a screen with EDR headroom, one layer for both HDR routes
+ static int hdr_layer_want(void) { return !hdr_mode() || !hdr_capable() ? HDR_LAYER_SDR : HDR_LAYER_HDR; }
+@@ -36378,6 +36385,13 @@ static MTLViewport present_viewport(double pw, double ph, double dw, double dh)
+     if (fabs((dw / dh) / (pw / ph) - 1) < 0.01) vp = (MTLViewport){0, 0, dw, dh, 0, 1};
+     return vp;
+ }
++// DM_PRESENT_FILTER: the crop (r) at the largest whole multiple k of its texels that fits the canvas, centred with black bars, in square texels whatever shape it is shown in
++// otherwise (present_shape); vp, the usual fit, when the filter is off or even k = 1 does not fit
++static MTLViewport present_filter_vp(MTLViewport vp, const NSUInteger r[4], double dw, double dh) {
++    if (!present_filter_val() || !r[2] || !r[3]) return vp;
++    double k = floor(fmin(dw / r[2], dh / r[3])), w = k * r[2], h = k * r[3];
++    return k < 1 ? vp : (MTLViewport){floor((dw - w) / 2), floor((dh - h) / 2), w, h, 0, 1};
++}
+ // The shape the picture is shown in, whatever part of the texture it comes from. The Switch's compositor stretches a buffer's crop to the layer, so a crop only picks texels: Super
+ // Mario Galaxy 2 draws its storybook cutscenes anamorphically into 1200x960 of a 1920x1080 swapchain (800x640 handheld). The layer fills the display, 16:9, unless the game sized it
+ // (vi::CreateLayer with a size, hle_vi.c). A screen of another shape than 16:9 (DM_SCREEN_ASPECT, loader.c) counts only for a crop or a texture of its shape: only builds with
+@@ -36407,7 +36421,7 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
+     NSUInteger r[4]; if (!present_crop_rect(src, crop, r)) return 0;
+     double dw = dst.width, dh = dst.height, pw, ph;
+     present_shape(src, crop, &pw, &ph);
+-    MTLViewport vp = present_viewport(pw, ph, dw, dh);
++    MTLViewport vp = present_filter_vp(present_viewport(pw, ph, dw, dh), r, dw, dh);
+     NSUInteger cx = r[0], cy = r[1], cw = r[2], ch = r[3];
+     static uint64_t last_crop[8]; uint64_t meta[8] = {src.width, src.height, cx, cy, cw, ch, dst.width, dst.height};
+     if (memcmp(meta, last_crop, sizeof meta)) { memcpy(last_crop, meta, sizeof meta);
+@@ -36860,9 +36874,10 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
+     id<MTLRenderPipelineState> ps = present_pipeline(dst.pixelFormat, route);
+     double dw = dst.width, dh = dst.height, pw, ph;
+     present_shape(src, crop, &pw, &ph);
+-    MTLViewport vp = present_viewport(pw, ph, dw, dh);
++    MTLViewport vp = present_filter_vp(present_viewport(pw, ph, dw, dh), r, dw, dh);
+     int full = vp.originX == 0 && vp.originY == 0 && vp.width == dw && vp.height == dh;
+     int flipped = t_present_origin_ll, wrote = 0;
++    if (present_filter_val()) fx = NULL;   // DM_PRESENT_FILTER: the texels themselves, not MetalFX's scaled picture
+     static int direct_ok = -1; if (direct_ok < 0) { const char *e = getenv("DM_FX_DIRECT"); direct_ok = !(e && !strcmp(e, "0")); }
+     // The picture fills dst unflipped: MetalFX may write dst itself, as the pass would only copy its output 1:1 (fx_encode). Not on another route: MetalFX scales the window's
+     // own (perceptual) values, which the route's pass then decodes, from a scaler output of half floats (an 8-bit one would band the PQ values)
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index 9d8e2b3..b97cbd7 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -693,6 +693,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     atomic_store_explicit(&g_present_sharp_milli, -1, memory_order_release);
+     atomic_store_explicit(&g_present_aa, -1, memory_order_release);
+     atomic_store_explicit(&g_present_color, -1, memory_order_release);
++    atomic_store_explicit(&g_present_filter, -1, memory_order_release);
+     g_present_link_env = 0;
+     atomic_store(&g_fstep_fine, 0);
+     g_link_applied = 0; g_link_vrr_was = 0; g_link_gvrr_was = 0; g_link_hz_was = 0; g_link_waited = 0;
+diff --git a/dm/gfx/tests/t_present_filters.m b/dm/gfx/tests/t_present_filters.m
+index 074dab9..f055afd 100644
+--- a/dm/gfx/tests/t_present_filters.m
++++ b/dm/gfx/tests/t_present_filters.m
+@@ -115,6 +115,72 @@ static void test_color(void) {
+     CHECK(!memcmp(vivid, off, sizeof off) && present_pass_why() == NULL, "colour set back off: the present is as before");
+ }
+ 
++// DM_PRESENT_FILTER (0603): a source whose every texel differs (R = 8x, G = 14y, B = 100), so the texel each pixel took can be checked
++static uint8_t g_grid[TW * TH * 4];
++static int near(int a, double b) { return fabs(a - b) <= 1.0; }
++// The CPU's pixel_filter for canvas pixel (x, y) at scale k from origin (ox, oy); 1 if within 1 of the GPU's value in each channel
++static int filter_px_ok(const uint8_t *img, int w, int x, int y, int k, int ox, int oy, int mode) {
++    int tx = (x - ox) / k, ty = (y - oy) / k, jx = (x - ox) % k, jy = (y - oy) % k;
++    const uint8_t *s = g_grid + ((size_t)ty * TW + tx) * 4, *o = at(img, w, x, y);
++    double c[3] = {s[0], s[1], s[2]}, e[3];
++    for (int ch = 0; ch < 3; ch++) {
++        if (mode == 1) e[ch] = c[ch];
++        else if (mode == 2) e[ch] = c[ch] * ((k >= 2 && (jx == k - 1 || jy == k - 1)) ? 0.8 : 1.0) * (k >= 3 && MIN(jx * 3 / k, 2) != ch ? 0.8 : 1.0);
++        else { double d = ((jy + 0.5) / k - 0.5) * 2, scan = k >= 2 ? 1 - 0.45 * d * d : 1; e[ch] = fmin(c[ch] * scan * (x % 3 == ch ? 1.0 : 0.85) * 1.15, c[ch]); }
++    }
++    return near(o[2], e[0]) && near(o[1], e[1]) && near(o[0], e[2]) && o[3] == 255;
++}
++// Every pixel of a w x h canvas: the filter's value inside the k x (TW, TH) picture at (ox, oy), black outside
++static int filter_img_ok(const uint8_t *img, int w, int h, int k, int ox, int oy, int mode) {
++    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
++        int in = x >= ox && x < ox + k * TW && y >= oy && y < oy + k * TH;
++        const uint8_t *o = at(img, w, x, y);
++        if (in ? !filter_px_ok(img, w, x, y, k, ox, oy, mode) : (o[0] || o[1] || o[2] || o[3] != 255)) {
++            printf("    pixel %d,%d (k %d, mode %d): %u,%u,%u\n", x, y, k, mode, o[2], o[1], o[0]); return 0; }
++    }
++    return 1;
++}
++static int vp_is(MTLViewport v, double x, double y, double w, double h) { return v.originX == x && v.originY == y && v.width == w && v.height == h; }
++static void test_filter(void) {
++    static uint8_t off[100 * 60 * 4], off2[100 * 60 * 4], img[100 * 60 * 4], aa[100 * 60 * 4], o64[64 * 36 * 4], o70[70 * 40 * 4], o1[TW * TH * 4];
++    for (int y = 0; y < TH; y++) for (int x = 0; x < TW; x++) { uint8_t *p = g_grid + ((size_t)y * TW + x) * 4; p[0] = x * 8; p[1] = y * 14; p[2] = 100; p[3] = 255; }
++    id<MTLTexture> src = make_src(g_grid);
++    CHECK(present_filter_val() == 0, "DM_PRESENT_FILTER unset: off");
++    MTLViewport fit = present_viewport(1920, 1080, 100, 60); NSUInteger r[4] = {0, 0, TW, TH};
++    CHECK(vp_is(present_filter_vp(fit, r, 100, 60), fit.originX, fit.originY, fit.width, fit.height), "filter off: the usual fit (%.0f,%.0f %.0fx%.0f)", fit.originX, fit.originY, fit.width, fit.height);
++    render(src, 100, 60, off);
++    render(src, TW, TH, o1);
++    CHECK(same_as_src(g_grid, o1), "filter off: the 1:1 present is the source");
++    // The integer factor: the largest whole multiple that fits, centred
++    mtl_present_filter_set(1);
++    CHECK(vp_is(present_filter_vp(fit, r, 100, 60), 2, 3, 96, 54), "integer: 32x18 in 100x60 is x3 at 2,3");
++    CHECK(vp_is(present_filter_vp(fit, r, 64, 36), 0, 0, 64, 36), "integer: 32x18 in 64x36 is x2, filling it");
++    CHECK(vp_is(present_filter_vp(fit, r, 70, 40), 3, 2, 64, 36), "integer: 32x18 in 70x40 is x2 at 3,2");
++    NSUInteger r2[4] = {0, 0, 320, 240}, r3[4] = {0, 0, 1280, 720}, r4[4] = {0, 0, 2000, 720};
++    CHECK(vp_is(present_filter_vp(fit, r2, 2556, 1179), 638, 109, 1280, 960), "integer: 320x240 on a 2556x1179 screen is x4 (1280x960 at 638,109)");
++    CHECK(vp_is(present_filter_vp(fit, r3, 1920, 1080), 320, 180, 1280, 720), "integer: 1280x720 on 1920x1080 is x1 (not 1.5)");
++    CHECK(vp_is(present_filter_vp(fit, r4, 1920, 1080), fit.originX, fit.originY, fit.width, fit.height), "integer: a crop wider than the canvas keeps the usual fit");
++    render(src, 100, 60, img); CHECK(filter_img_ok(img, 100, 60, 3, 2, 3, 1), "integer x3 into 100x60: every pixel its texel, black bars");
++    render(src, 64, 36, o64); CHECK(filter_img_ok(o64, 64, 36, 2, 0, 0, 1), "integer x2 into 64x36");
++    render(src, 70, 40, o70); CHECK(filter_img_ok(o70, 70, 40, 2, 3, 2, 1), "integer x2 into 70x40, centred");
++    CHECK(memcmp(img, off, sizeof off) != 0, "integer differs from the filtered fit");
++    mtl_present_aa_set(1); mtl_present_sharp_milli_set(1000); mtl_present_color_set(0);
++    render(src, 100, 60, aa);
++    CHECK(!memcmp(aa, img, sizeof img), "integer: FXAA and RCAS do not touch the point-sampled texels");
++    mtl_present_aa_set(0); mtl_present_sharp_milli_set(0);
++    mtl_present_filter_set(2);
++    render(src, 100, 60, img); CHECK(filter_img_ok(img, 100, 60, 3, 2, 3, 2), "lcd x3: grid and R, G, B thirds as specified");
++    CHECK(at(img, 100, 2 + 3 * 5 + 2, 3 + 3 * 4)[2] < at(img, 100, 2 + 3 * 5, 3 + 3 * 4)[2], "lcd: a texel's last column is darker than its first in red");
++    render(src, 64, 36, o64); CHECK(filter_img_ok(o64, 64, 36, 2, 0, 0, 2), "lcd x2: grid only");
++    mtl_present_filter_set(3);
++    render(src, 100, 60, img); CHECK(filter_img_ok(img, 100, 60, 3, 2, 3, 3), "crt x3: scanlines and mask as specified");
++    const uint8_t *row_mid = at(img, 100, 2 + 3 * 5 + 1, 3 + 3 * 4 + 1), *row_edge = at(img, 100, 2 + 3 * 5 + 1, 3 + 3 * 4);
++    CHECK(row_mid[0] > row_edge[0], "crt: a texel row is brighter at its centre than at its edge (%u > %u)", row_mid[0], row_edge[0]);
++    mtl_present_filter_set(0);
++    render(src, 100, 60, off2);
++    CHECK(!memcmp(off, off2, sizeof off), "filter set back off: the present is as before");
++}
++
+ int main(void) { @autoreleasepool {
+     mtl_init();
+     for (int y = 0; y < TH; y++) for (int x = 0; x < TW; x++) {
+@@ -123,6 +189,7 @@ int main(void) { @autoreleasepool {
+     }
+     test_aa();
+     test_color();
++    test_filter();
+     printf("t_present_filters: %d checks, %d failed\n", checks, failed);
+     return failed ? 1 : 0;
+ } }

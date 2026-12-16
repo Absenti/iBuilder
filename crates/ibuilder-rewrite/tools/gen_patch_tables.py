@@ -22,7 +22,7 @@ usage: gen_patch_tables.py <engine dm dir> [--coverage <file>] [--no-overlay] > 
   CUTS / OBS / CAPABILITIES by build ID, MATCH_CUTS by rule, FRAME_STEP / STUBS by build ID, MATCH_FRAME_STEP /
   MATCH_STUBS by rule; `ibuilder-rewrite --list-ported` prints the same rows for what the Rust side can rewrite.
 """
-import ast, glob, hashlib, importlib.util, inspect, io, json, os, sys, tokenize
+import ast, functools, glob, hashlib, importlib.util, inspect, io, json, os, sys, tokenize
 
 args = sys.argv[1:]
 coverage_path = None
@@ -80,30 +80,64 @@ def called_by(c):
     return f'Some(CalledBy {{ size: {c["size"]}, fingerprints: &[{", ".join(s(x) for x in c["fingerprints"])}], call: {c["call"]} }})'
 
 
+def callback_ref(fn):
+    """a Python callback (check, find, locate) as (function name, sha256 of its source, 16 hex digits);
+    functools.partial hashes the underlying function source plus its bound positional/keyword arguments."""
+    if isinstance(fn, functools.partial):
+        base = fn.func
+        parts = [repr(a) for a in fn.args] + [f'{k}={v!r}' for k, v in sorted((fn.keywords or {}).items())]
+        args_desc = ','.join(parts)
+        name = f'{base.__name__}({args_desc})'
+        payload = inspect.getsource(base) + f'\n# partial: {args_desc}\n'
+        digest = hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]
+        return f'({s(name)}, {s(digest)})'
+    digest = hashlib.sha256(inspect.getsource(fn).encode('utf-8')).hexdigest()[:16]
+    return f'({s(fn.__name__)}, {s(digest)})'
+
+
 def check(fn):
     """a MATCH_CUTS function's `check(module, start)` as (function name, sha256 of its source, 16 hex digits): the Rust port of that name is run only when its digest is
     the one it was verified against (`matching::CHECKS`), so a changed check stops the rule instead of silently running a stale port"""
     c = fn.get('check')
     if c is None: return 'None'
-    digest = hashlib.sha256(inspect.getsource(c).encode('utf-8')).hexdigest()[:16]
-    return f'Some(({s(c.__name__)}, {s(digest)}))'
+    return f'Some({callback_ref(c)})'
 
 
-def fn_rule(fn):
+def call_syms(calls):
+    syms = (calls,) if isinstance(calls, str) else tuple(calls)
+    return ', '.join(s(x) for x in syms)
+
+
+def fn_rule(fn, owner='?', mod='?', rule_name='?'):
+    missing = [k for k in ('size', 'fingerprints', 'cuts') if k not in fn]
+    if missing:
+        raise ValueError(
+            f"unported dynamic MATCH_CUTS rule {owner} {mod}: {rule_name!r} "
+            f"(missing static keys {missing}; has {sorted(fn.keys())})"
+        )
     cuts = ', '.join(f'Cut {{ off: {o}, old: {s(old)}, new: {s(new)}, why: {s(why)} }}' for o, old, new, why in fn['cuts'])
     fps = ', '.join(s(x) for x in fn['fingerprints'])
     return f'FnRule {{ size: {fn["size"]}, fingerprints: &[{fps}], cuts: &[{cuts}], called_by: {called_by(fn.get("called_by"))}, check: {check(fn)} }}'
 
 
-def rule(r):
+def rule(r, owner='?', mod='?'):
     alias = 'true' if r.get('alias_only', False) else 'false'
+    fps60 = 'true' if r.get('fps_60', False) else 'false'
+    if 'locate' in r:
+        dyn = f'Some(DynamicRule::Located {{ locate: {callback_ref(r["locate"])} }})'
+        return f'Rule {{ name: {s(r["name"])}, multi: false, functions: &[], alias_only: {alias}, fps_60: {fps60}, dynamic: {dyn} }}'
+    if 'calls' in r or 'find' in r:
+        if 'calls' not in r or 'find' not in r:
+            raise ValueError(f"malformed anchored MATCH_CUTS rule {owner} {mod}: {r['name']!r}")
+        dyn = f'Some(DynamicRule::Anchored {{ calls: &[{call_syms(r["calls"])}], find: {callback_ref(r["find"])} }})'
+        return f'Rule {{ name: {s(r["name"])}, multi: false, functions: &[], alias_only: {alias}, fps_60: {fps60}, dynamic: {dyn} }}'
     if 'functions' in r:
-        return f'Rule {{ name: {s(r["name"])}, multi: true, functions: &[{", ".join(fn_rule(f) for f in r["functions"])}], alias_only: {alias} }}'
-    return f'Rule {{ name: {s(r["name"])}, multi: false, functions: &[{fn_rule(r)}], alias_only: {alias} }}'
+        return f'Rule {{ name: {s(r["name"])}, multi: true, functions: &[{", ".join(fn_rule(f, owner, mod, r["name"]) for f in r["functions"])}], alias_only: {alias}, fps_60: {fps60}, dynamic: None }}'
+    return f'Rule {{ name: {s(r["name"])}, multi: false, functions: &[{fn_rule(r, owner, mod, r["name"])}], alias_only: {alias}, fps_60: {fps60}, dynamic: None }}'
 
 
-def rules(d):
-    return ', '.join(f'({s(mod)}, &[{", ".join(rule(r) for r in rs)}])' for mod, rs in d.items())
+def rules(d, owner='?'):
+    return ', '.join(f'({s(mod)}, &[{", ".join(rule(r, owner, mod) for r in rs)}])' for mod, rs in d.items())
 
 CODE_NAMES = ('FRAME_STEP', 'STUBS', 'MATCH_FRAME_STEP', 'MATCH_STUBS')
 
@@ -155,21 +189,39 @@ def game_name(profile):
 
 def match_rule(r):
     """a MATCH_FRAME_STEP / MATCH_STUBS rule as a Rust MatchRule: the data around its stub function"""
+    fps_req = 'true' if r.get('fps_required', False) else 'false'
+    if 'locate' in r:
+        assert set(r) <= {'name', 'locate', 'stub', 'reviewed', 'others', 'anchor', 'fps_required'}, r
+        others = ', '.join(f'({s(label)}, 0, &[])' for label in r.get('others', ()))
+        anchor = f'Some({s(r["anchor"])})' if 'anchor' in r else 'None'
+        return (f'MatchRule {{ name: {s(r["name"])}, size: 0, fingerprints: &[], calls: None, '
+                f'has_find: false, has_locate: true, anchor: {anchor}, others: &[{others}], '
+                f'fps_required: {fps_req}, called_by: None }}')
     if 'calls' in r:
-        assert set(r) <= {'name', 'calls', 'find', 'stub', 'reviewed', 'others'}, r
+        assert set(r) <= {'name', 'calls', 'find', 'stub', 'reviewed', 'others', 'fps_required'}, r
         # an anchored rule's others are labels its find returns the starts of (all or nothing): (label, 0, no fingerprints)
         others = ', '.join(f'({s(label)}, 0, &[])' for label in r.get('others', ()))
-        return f'MatchRule {{ name: {s(r["name"])}, size: 0, fingerprints: &[], calls: Some({s(r["calls"])}), others: &[{others}], fps_required: false, called_by: None }}'
+        return (f'MatchRule {{ name: {s(r["name"])}, size: 0, fingerprints: &[], calls: Some({s(r["calls"])}), '
+                f'has_find: true, has_locate: false, anchor: None, others: &[{others}], '
+                f'fps_required: {fps_req}, called_by: None }}')
+    if 'find' in r:
+        assert set(r) <= {'name', 'size', 'fingerprints', 'find', 'stub', 'reviewed', 'others', 'fps_required'}, r
+        others = ', '.join(f'({s(label)}, 0, &[])' for label in r.get('others', ()))
+        fps = ', '.join(s(x) for x in r['fingerprints'])
+        return (f'MatchRule {{ name: {s(r["name"])}, size: {r["size"]}, fingerprints: &[{fps}], calls: None, '
+                f'has_find: true, has_locate: false, anchor: None, others: &[{others}], '
+                f'fps_required: {fps_req}, called_by: None }}')
     assert set(r) <= {'name', 'size', 'fingerprints', 'stub', 'others', 'called_by', 'fps_required'}, r
     others = ', '.join(f'({s(label)}, {fn["size"]}, &[{", ".join(s(x) for x in fn["fingerprints"])}])' for label, fn in r.get('others', {}).items())
     fps = ', '.join(s(x) for x in r['fingerprints'])
-    return (f'MatchRule {{ name: {s(r["name"])}, size: {r["size"]}, fingerprints: &[{fps}], calls: None, others: &[{others}], '
-            f'fps_required: {"true" if r.get("fps_required", False) else "false"}, called_by: {called_by(r.get("called_by"))} }}')
+    return (f'MatchRule {{ name: {s(r["name"])}, size: {r["size"]}, fingerprints: &[{fps}], calls: None, '
+            f'has_find: false, has_locate: false, anchor: None, others: &[{others}], '
+            f'fps_required: {fps_req}, called_by: {called_by(r.get("called_by"))} }}')
 
 
 out = ['// @generated by tools/gen_patch_tables.py from the engine\'s patch files; do not edit.',
-       '#![allow(clippy::all)]',
-       'use crate::patches::{CalledBy, Cut, FnRule, MatchRule, Obs, Rule};', '']
+       '#![allow(clippy::all, unused_imports)]',
+       'use crate::patches::{CalledBy, Cut, DynamicRule, FnRule, MatchRule, Obs, Rule};', '']
 cuts, alias_cuts, obs, caps, sdk_rules, prof_rules = {}, {}, {}, {}, [], []
 code = {k: [] for k in CODE_NAMES}      # table -> [(who, [keys])]  (FRAME_STEP / STUBS: build IDs; MATCH_*: module names)
 match_rules = {'MATCH_FRAME_STEP': [], 'MATCH_STUBS': []}   # table -> [(profile, module, [rule dicts])]
@@ -244,13 +296,13 @@ out.append('/// SDK-wide and engine-wide MATCH_CUTS in the order the files load 
 out.append('pub static SDK_MATCH_CUTS: &[(&str, &[Rule])] = &[')
 for base, mc in sdk_rules:
     for mod, rs in mc.items():
-        out.append(f'    ({s(mod)}, &[{", ".join(rule(r) for r in rs)}]),')
+        out.append(f'    ({s(mod)}, &[{", ".join(rule(r, base, mod) for r in rs)}]),')
 out.append('];')
 out.append('')
 out.append('/// per-game MATCH_CUTS: (profile, [(module, rules)])')
 out.append('pub static PROFILE_MATCH_CUTS: &[(&str, &[(&str, &[Rule])])] = &[')
 for prof, mc in prof_rules:
-    out.append(f'    ({s(prof)}, &[{rules(mc)}]),')
+    out.append(f'    ({s(prof)}, &[{rules(mc, prof)}]),')
 out.append('];')
 out.append('')
 out.append('/// FRAME_STEP of the patch files: (build ID, profile). The stub functions are code: `stubs_games`')

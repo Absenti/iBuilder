@@ -56,6 +56,8 @@ struct ConsoleLandscapeLibraryView: View {
 
             VStack(spacing: 12) {
                 topConsoleBar(palette: palette)
+                PreparingBanner(games: games)
+                    .padding(.horizontal, 16)
 
                 if let cur {
                     HStack(spacing: 18) {
@@ -172,6 +174,12 @@ struct ConsoleLandscapeLibraryView: View {
         }
         .onChange(of: shelf.sheet?.id) { _, sheet in
             gamepad.isActive = (shelf.playing == nil && sheet == nil)
+        }
+        .onChange(of: items) { _, _ in
+            updateGamepadHandlers()
+        }
+        .onChange(of: tab) { _, _ in
+            updateGamepadHandlers()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { games.scan(); library.refresh() }
@@ -430,8 +438,14 @@ struct ConsoleLandscapeLibraryView: View {
     }
 
     private func configureGamepad() {
+        updateGamepadHandlers()
+        gamepad.start()
+    }
+
+    private func updateGamepadHandlers() {
         gamepad.isActive = (shelf.playing == nil && shelf.sheet == nil)
         gamepad.onMove = { delta in
+            guard tab == .library else { return }
             let list = sortedItems
             guard !list.isEmpty else { return }
             let idx = list.firstIndex { $0.id == focused } ?? 0
@@ -442,7 +456,7 @@ struct ConsoleLandscapeLibraryView: View {
             cycleTab(delta)
         }
         gamepad.onPrimary = {
-            guard let cur = current else { return }
+            guard tab == .library, let cur = current else { return }
             switch cur.state {
             case .built where !chain.running && DeviceCompat.canRun:
                 shelf.play(cur)
@@ -462,9 +476,9 @@ struct ConsoleLandscapeLibraryView: View {
             }
         }
         gamepad.onDetails = {
+            guard tab == .library else { return }
             if let cur = current { shelf.sheet = cur }
         }
-        gamepad.start()
     }
 }
 

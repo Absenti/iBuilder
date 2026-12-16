@@ -11,6 +11,7 @@ const RULES: &[(&str, &[RulePort])] = &[(
     &[RulePort {
         stub: enable_60_fps,
         find: None,
+        locate: None,
     }],
 )];
 
@@ -23,7 +24,7 @@ pub static PORT: GamePort = GamePort {
     match_stubs: RULES,
 };
 
-/// The European release (`01006CF00CF60000`, base 1.0.0): its `dm/games/01006CF00CF60000/patches.py` is the same file, matched by the same fingerprints.
+/// The European release (`01006CF00CF60000`, base 1.0.0): its `dm/games/01006CF00CF60000/patches.py` (engine-patches-next/0600) is the same file, matched by the same fingerprints.
 pub static PORT_EU: GamePort = GamePort {
     profile: "01006CF00CF60000",
     digest: "fca64489cbc1d927",

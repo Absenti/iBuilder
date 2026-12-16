@@ -36,6 +36,7 @@
 #![deny(unsafe_code)]
 #![deny(missing_debug_implementations)]
 
+pub mod build_worker;
 pub mod catalog;
 pub mod client;
 pub mod crc;
@@ -48,6 +49,7 @@ pub mod remote_cache;
 pub mod remote_source;
 pub mod server;
 
+pub use build_worker::{BuildJobRequest, BuildJobResult, BuildWorker};
 pub use catalog::{Catalog, sha256_file, sha256_file_with_cancel};
 pub use client::{
     CANCEL_POLL, Client, ClientOptions, DownloadReport, VerifyReport, fetch_resumable,

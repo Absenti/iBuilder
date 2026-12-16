@@ -1,0 +1,127 @@
+Subject: [PATCH] 0649: arm32 translator: NEON structure loads and stores of three elements, every lane size
+
+arm32_xlate.c knew VLD1/2/4 and VST1/2/4 of multiple structures, and one lane
+of 16-bit VLD2/VLD4 only. VLD3 / VST3, VLD2/3/4 to all lanes, and the 8- and
+32-bit (and all the store) single-lane forms were left untranslated, so the
+game stopped on "unimplemented ARM32 instruction" the first time it ran one.
+Seen on Ni no Kuni 1.0.0 (base build b674eae1..., main+0x98ae14, 0xf461059d,
+vld3.32 {d16,d18,d20}, [r1:64]!), right after New Game.
+
+t_arm32_xlate.c checks 150 of these forms against a plain model.
+
+diff --git a/dm/host/tests/t_arm32_xlate.c b/dm/host/tests/t_arm32_xlate.c
+index daf35c6..9cf945d 100644
+--- a/dm/host/tests/t_arm32_xlate.c
++++ b/dm/host/tests/t_arm32_xlate.c
+@@ -424,6 +424,41 @@ int main(int argc, char **argv) {
+         assert(!memcmp(ctx.v + 20 * 8, mask, sizeof mask));
+         assert(ctx.v[23 * 8] == 0xcd && ctx.v[23 * 8 + 1] == 0xab && ctx.v[23 * 8 + 2] == 0);
+     }
++    {
++        // VLD2-4 / VST2-4: three-register structures, one lane, and all lanes, against a plain model of each form
++        int ran = 0;
++        for (int kind = 0; kind < 3; kind++) for (int load = 0; load < 2; load++) for (int n = 2; n <= 4; n++) for (int size = 0; size < 3; size++)
++        for (int stride = 1; stride <= 2; stride++) for (int lane = 0; lane < (8 >> size); lane++) {
++            if (kind == 0 && n != 3) continue;                   // the multiple-structure forms of 2 and 4 registers have tests of their own
++            if (kind != 1 && lane) continue;
++            if (kind == 1 && size == 0 && stride == 2) continue; // no such encoding
++            if (kind == 2 && !load) continue;
++            const int vd = 17, esz = 1 << size, elems = 8 >> size, post = ran % 3; // [r1], [r1]!, [r1], r2
++            uint32_t w = 0xF4000000u | (uint32_t)load << 21 | 1u << 22 | 1u << 16 | (uint32_t)(vd & 15) << 12 | (post == 0 ? 15u : post == 1 ? 13u : 2u);
++            if (kind == 0) w |= (uint32_t)(3 + stride) << 8 | (uint32_t)size << 6;
++            else if (kind == 1) w |= 1u << 23 | (uint32_t)(size << 2 | (n - 1)) << 8 | (uint32_t)lane << (5 + size) | (size ? (uint32_t)(stride - 1) << (4 + size) : 0);
++            else w |= 1u << 23 | (uint32_t)(12 + n - 1) << 8 | (uint32_t)size << 6 | (uint32_t)(stride - 1) << 5;
++            arm32_ctx_t ctx = {0};
++            ctx.r[13] = 0x10080000u; ctx.r[1] = 0x10003000u; ctx.r[2] = 0x44;
++            uint8_t mem[32], regs[256], *guest = g_guest32_base + ctx.r[1];
++            for (int i = 0; i < 32; i++) guest[i] = mem[i] = (uint8_t)(0x80 + i * 3);
++            for (int i = 0; i < 256; i++) ((uint8_t *)ctx.v)[i] = regs[i] = (uint8_t)(i ^ 0x5a);
++            for (int k = 0; k < n; k++) for (int e = 0; e < elems; e++) {
++                if (kind == 1 && e != lane) continue;
++                uint8_t *r = regs + (vd + k * stride) * 8 + e * esz, *m = mem + (kind == 0 ? e * n + k : k) * esz;
++                if (load) memcpy(r, m, esz); else memcpy(m, r, esz);
++            }
++            const uint32_t prog[] = { w, 0xE12FFF1Eu };
++            g_last_fb_word = 0;
++            run_arm32_prog(prog, 2, &ctx, 0x00400000u);
++            uint32_t bytes = (uint32_t)(n * esz * (kind == 0 ? elems : 1));
++            if (g_last_fb_word || memcmp(ctx.v, regs, 256) || memcmp(guest, mem, 32) || ctx.r[1] != 0x10003000u + (post == 0 ? 0 : post == 1 ? bytes : 0x44)) {
++                printf("FAIL structure load/store %#010x\n", w); return 1;
++            }
++            ran++;
++        }
++        printf("PASS %d structure load/store forms\n", ran);
++    }
+     {
+         mixed = 1;
+         arm32_ctx_t ctx = {0};
+diff --git a/dm/tools/arm32_xlate.c b/dm/tools/arm32_xlate.c
+index 303de25..c33482e 100644
+--- a/dm/tools/arm32_xlate.c
++++ b/dm/tools/arm32_xlate.c
+@@ -941,6 +941,22 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
+                 else if (rm != 15) emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
+                 return 1;
+             }
++            // VLD3/VST3 (type=4: inc=1; type=5: inc=2)
++            if ((type == 4 || type == 5) && size <= 2) {
++                int inc = (type == 5) ? 2 : 1;
++                if (vd + 2 * inc >= 32) return 0;
++                emit(e, a64_add_uxtw(REG_X15, REG_BASE, rn));
++                if (L) {
++                    emit(e, 0x0C404000u | (size << 10) | ((uint32_t)REG_X15 << 5) | 16u); // LD3 {v16..v18}
++                    for (int k = 0; k < 3; k++) emit_store_d(e, vd + k * inc, 16 + k);
++                } else {
++                    for (int k = 0; k < 3; k++) emit_load_d(e, 16 + k, vd + k * inc);
++                    emit(e, 0x0C004000u | (size << 10) | ((uint32_t)REG_X15 << 5) | 16u); // ST3 {v16..v18}
++                }
++                if (rm == 13) emit(e, a64_add_imm(0, 0, rn, rn, 24, 0));
++                else if (rm != 15) emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
++                return 1;
++            }
+             return 0;
+         } else { // Single element load/store/replicate (bit23 == 1)
+             uint32_t op8_11 = (w >> 8) & 0xFu;
+@@ -957,17 +973,34 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
+                 else if (rm != 15) emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
+                 return 1;
+             }
+-            // VLD2.16 / VLD4.16 into one lane. Use consecutive scratch registers
+-            // since adjacent guest D registers share a single host vector.
+-            if (L && (op8_11 == 5 || op8_11 == 7)) {
+-                int count = op8_11 - 3, stride = 1 + ((w >> 5) & 1);
++            // VLD2 / VLD3 / VLD4 (one structure to all lanes): op8_11 in 13..15. size 3 is VLD4.32 with a 16-byte alignment hint
++            if (L && op8_11 >= 0xD) {
++                int count = (int)(op8_11 & 3u) + 1, stride = 1 + (int)((w >> 5) & 1);
++                uint32_t size = (w >> 6) & 3u;
++                if (size == 3) { if (count != 4) return 0; size = 2; }
+                 if (vd + (count - 1) * stride >= 32) return 0;
+-                for (int i = 0; i < count; i++) emit_load_d(e, 16 + i, vd + i * stride);
+                 emit(e, a64_add_uxtw(REG_X15, REG_BASE, rn));
+-                uint32_t base = count == 2 ? 0x0D604000u : 0x0D606000u;
+-                emit(e, base | (((w >> 6) & 3u) << 11) | (REG_X15 << 5) | 16u);
++                uint32_t base = count == 2 ? 0x0D60C000u : count == 3 ? 0x0D40E000u : 0x0D60E000u; // LD2R / LD3R / LD4R {v16..}
++                emit(e, base | (size << 10) | ((uint32_t)REG_X15 << 5) | 16u);
+                 for (int i = 0; i < count; i++) emit_store_d(e, vd + i * stride, 16 + i);
+-                if (rm == 13) emit(e, a64_add_imm(0, 0, rn, rn, 2 * count, 0));
++                if (rm == 13) emit(e, a64_add_imm(0, 0, rn, rn, (uint32_t)count << size, 0));
++                else if (rm != 15) emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
++                return 1;
++            }
++            // VLD2 / VLD3 / VLD4 / VST2 / VST3 / VST4 (one structure to or from one lane): op8_11 = size:(count - 1).
++            // Use consecutive scratch registers since adjacent guest D registers share a single host vector.
++            if (op8_11 < 0xC && (op8_11 & 3u) != 0) {
++                int count = (int)(op8_11 & 3u) + 1, size = (int)(op8_11 >> 2);
++                int stride = size == 0 ? 1 : 1 + (int)((w >> (4 + size)) & 1);
++                uint32_t lane = (w >> (5 + size)) & (7u >> size);
++                if (vd + (count - 1) * stride >= 32) return 0;
++                for (int i = 0; i < count; i++) emit_load_d(e, 16 + i, vd + i * stride);
++                emit(e, a64_add_uxtw(REG_X15, REG_BASE, rn));
++                uint32_t base = count == 2 ? 0x0D200000u : count == 3 ? 0x0D002000u : 0x0D202000u; // ST2 / ST3 / ST4 {v16.b..}[lane]
++                uint32_t form = size == 0 ? lane << 10 : size == 1 ? 0x4000u | (lane << 11) : 0x8000u | (lane << 12);
++                emit(e, base | form | (L ? 0x00400000u : 0u) | ((uint32_t)REG_X15 << 5) | 16u);
++                if (L) for (int i = 0; i < count; i++) emit_store_d(e, vd + i * stride, 16 + i);
++                if (rm == 13) emit(e, a64_add_imm(0, 0, rn, rn, (uint32_t)count << size, 0));
+                 else if (rm != 15) emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
+                 return 1;
+             }

@@ -82,7 +82,10 @@ impl Piece {
     }
 }
 
-/// One module's pieces: `x0` (original text), `w` (read/write image), `x1` (patch area), and optional `x2` (back patch area when `BACK_LEN != 0`).
+/// One module's pieces:
+/// - AArch64 (`arm32_ix: None`): `x0` (original text), `w` (read/write image), `x1` (patch area), optional `x2`.
+/// - ARM32 (`arm32_ix: Some(ix)`): `x0` (translated AArch64 `.tr.bin` -> `__TEXT,__dm<tag><m>tr`),
+///   `w` (ELF32 guest image `.bin` -> `__DM<tag><m>W,__img`), `arm32_ix` (`.tr.idx` -> `__DATA,__dm<tag><m>ix`).
 #[derive(Clone, Debug)]
 pub struct ModulePieces {
     pub name: String,
@@ -90,6 +93,7 @@ pub struct ModulePieces {
     pub w: Piece,
     pub x1: Piece,
     pub x2: Option<Piece>,
+    pub arm32_ix: Option<Piece>,
 }
 
 /// A module's rewritten files.
@@ -111,11 +115,61 @@ impl ModuleSource {
     }
 
     /// `pieces()` + `section_bytes()`: cut the module's image at the engine's 16K-aligned boundaries.
+    /// For ARM32 (`# ARCH\t32` in `fixups.tsv`), reads `<name>.tr.bin`, `<name>.bin`, and `<name>.tr.idx`.
     pub fn pieces(&self) -> Result<ModulePieces> {
+        let hdr = FixupsHeader::read(&self.fixups_tsv)?;
+        if hdr.get("ARCH").map(str::trim) == Some("32") {
+            let dir = self.fixups_tsv.parent().unwrap_or_else(|| Path::new("."));
+            let tr_path = abspath(&dir.join(format!("{}.tr.bin", self.name)));
+            let bin_path = abspath(&dir.join(format!("{}.bin", self.name)));
+            let ix_path = abspath(&dir.join(format!("{}.tr.idx", self.name)));
+            let tr_sz = std::fs::metadata(&tr_path)
+                .map_err(|e| Error::io(tr_path.display().to_string(), e))?
+                .len();
+            let bin_sz = std::fs::metadata(&bin_path)
+                .map_err(|e| Error::io(bin_path.display().to_string(), e))?
+                .len();
+            let ix_sz = std::fs::metadata(&ix_path)
+                .map_err(|e| Error::io(ix_path.display().to_string(), e))?
+                .len();
+            ensure!(
+                tr_sz % PG == 0,
+                "{}: arm32 .tr.bin size ({tr_sz:#x}) is not 16 KiB aligned",
+                tr_path.display()
+            );
+            return Ok(ModulePieces {
+                name: self.name.clone(),
+                x0: Piece {
+                    len: tr_sz,
+                    data: PieceData::File {
+                        path: tr_path,
+                        offset: 0,
+                        fill: tr_sz,
+                    },
+                },
+                w: Piece {
+                    len: bin_sz,
+                    data: PieceData::File {
+                        path: bin_path,
+                        offset: 0,
+                        fill: bin_sz,
+                    },
+                },
+                x1: Piece::zeros(0),
+                x2: None,
+                arm32_ix: Some(Piece {
+                    len: ix_sz,
+                    data: PieceData::File {
+                        path: ix_path,
+                        offset: 0,
+                        fill: ix_sz,
+                    },
+                }),
+            });
+        }
         let sz = std::fs::metadata(&self.patched_bin)
             .map_err(|e| Error::io(self.patched_bin.display().to_string(), e))?
             .len();
-        let hdr = FixupsHeader::read(&self.fixups_tsv)?;
         let ranges = piece_ranges(&hdr, sz, Mode::Assemble)?;
         let bin = abspath(&self.patched_bin);
         let mk = |&(lo, hi): &(u64, u64)| -> Result<Piece> {
@@ -151,6 +205,7 @@ impl ModuleSource {
             w: mk(&ranges[1])?,
             x1: mk(&ranges[2])?,
             x2,
+            arm32_ix: None,
         })
     }
 }
@@ -165,6 +220,7 @@ pub fn synthetic_pieces(names: &[String]) -> Vec<ModulePieces> {
             w: Piece::zeros(PG),
             x1: Piece::zeros(PG),
             x2: None,
+            arm32_ix: None,
         })
         .collect()
 }
@@ -208,6 +264,8 @@ pub struct Plan {
     game_secs: Vec<(u64, usize, u8)>,
     w_offsets: Vec<u64>,
     data_parts: Vec<DataPart>,
+    /// ARM32 `.tr.idx` sections appended to `__DATA`: `(file_offset, module_index)`.
+    arm32_ix_writes: Vec<(u64, usize)>,
     le_old_off: u64,
     le_old_size: u64,
     le_new_off: u64,
@@ -318,16 +376,24 @@ impl Plan {
             text.filesize
         );
 
-        // ---- lay the game's x0/x1(/x2) into __TEXT, right after the host's __TEXT content --------------------
+        // ---- lay the game's x0/x1(/x2) (or arm32 tr) into __TEXT, right after the host's __TEXT content --------
         let mut x0x1: Vec<(String, usize, u8, u64)> = Vec::new(); // (section name, module, 0|1|2, len)
         for (i, m) in modules.iter().enumerate() {
-            x0x1.push((format!("__dm{tag}{}x0", m.name), i, 0, m.x0.len));
+            if m.arm32_ix.is_some() {
+                x0x1.push((format!("__dm{tag}{}tr", m.name), i, 0, m.x0.len));
+            } else {
+                x0x1.push((format!("__dm{tag}{}x0", m.name), i, 0, m.x0.len));
+            }
         }
         for (i, m) in modules.iter().enumerate() {
-            x0x1.push((format!("__dm{tag}{}x1", m.name), i, 1, m.x1.len));
+            if m.arm32_ix.is_none() {
+                x0x1.push((format!("__dm{tag}{}x1", m.name), i, 1, m.x1.len));
+            }
         }
         for (i, m) in modules.iter().enumerate() {
-            if let Some(x2) = &m.x2 {
+            if m.arm32_ix.is_none()
+                && let Some(x2) = &m.x2
+            {
                 x0x1.push((format!("__dm{tag}{}x2", m.name), i, 2, x2.len));
             }
         }
@@ -472,11 +538,44 @@ impl Plan {
             Ok(s)
         };
         let new_dc = moved("__DATA_CONST")?;
-        let new_dd = moved("__DATA")?;
+        let mut new_dd = moved("__DATA")?;
+        let mut arm32_ix_writes: Vec<(u64, usize)> = Vec::new();
+        let mut le_new_off = le_new_off;
+        if modules.iter().any(|m| m.arm32_ix.is_some()) {
+            let mut dd_rel = align(new_dd.vmsize.max(new_dd.filesize), 16);
+            for (i, m) in modules.iter().enumerate() {
+                if let Some(ix) = &m.arm32_ix {
+                    let sname = format!("__dm{tag}{}ix", m.name);
+                    ensure!(
+                        sname.len() <= 16,
+                        "section name {sname} is longer than 16 bytes"
+                    );
+                    let rel = align(dd_rel, 16);
+                    let foff = new_dd.fileoff + rel;
+                    new_dd.secs.push(Section::plain(
+                        &sname,
+                        new_dd.vmaddr + rel,
+                        ix.len,
+                        to_u32(foff as i128, "arm32 ix section offset")?,
+                        4,
+                        S_REGULAR,
+                    ));
+                    arm32_ix_writes.push((foff, i));
+                    dd_rel = rel + ix.len;
+                }
+            }
+            let grown = align(dd_rel, PG);
+            new_dd.filesize = grown;
+            new_dd.vmsize = grown;
+            le_new_off = new_dd.fileoff + grown;
+        }
         let mut new_le = le.clone();
         new_le.fileoff = le_new_off;
         new_le.filesize = le_size_new;
         new_le.vmsize = new_le.vmsize.max(align(le_size_new, PG));
+        if !arm32_ix_writes.is_empty() {
+            new_le.vmaddr = new_le.vmaddr.max(align(new_dd.vmaddr + new_dd.vmsize, PG));
+        }
         new_le.secs = Vec::new();
         let mut data_two = vec![new_dc, new_dd];
         data_two.sort_by_key(|s| s.vmaddr); // stable, like Python's sorted()
@@ -604,6 +703,7 @@ impl Plan {
             game_secs: game_offsets,
             w_offsets,
             data_parts,
+            arm32_ix_writes,
             le_old_off: le.fileoff,
             le_old_size: le.filesize,
             le_new_off,
@@ -678,6 +778,11 @@ impl Plan {
                 &mut buf,
                 "host data segment",
             )?;
+        }
+        for &(off, mi) in &self.arm32_ix_writes {
+            let m = &modules[mi];
+            let ix = m.arm32_ix.as_ref().expect("arm32_ix piece present");
+            write_piece(ix, out, off, &mut buf, &format!("{} ix", m.name))?;
         }
         // __LINKEDIT with the chained-fixups blob replaced by the grown one
         let before = self.cf_rel;
@@ -997,6 +1102,7 @@ mod tests {
                 w: mk(0x20, 0x4000),
                 x1: mk(0x30, 0x4000),
                 x2: None,
+                arm32_ix: None,
             },
             ModulePieces {
                 name: "sdk".into(),
@@ -1004,6 +1110,7 @@ mod tests {
                 w: mk(0x50, 0x8000),
                 x1: mk(0x60, 0x4000),
                 x2: None,
+                arm32_ix: None,
             },
         ]
     }
@@ -1302,6 +1409,7 @@ mod tests {
             w: Piece::zeros(PG),
             x1: Piece::zeros(PG),
             x2: None,
+            arm32_ix: None,
         }];
         assert!(Plan::new(&host, &long, "").is_err());
         let ok10 = vec![ModulePieces {
@@ -1310,6 +1418,7 @@ mod tests {
             w: Piece::zeros(PG),
             x1: Piece::zeros(PG),
             x2: None,
+            arm32_ix: None,
         }];
         assert!(Plan::new(&host, &ok10, "").is_ok());
         // header slack: add enough segments that the load commands no longer fit before __text (0x4000)
@@ -1320,6 +1429,7 @@ mod tests {
                 w: Piece::zeros(PG),
                 x1: Piece::zeros(PG),
                 x2: None,
+                arm32_ix: None,
             })
             .collect();
         let e = Plan::new(&host, &many, "").err().expect("must not fit");
@@ -1399,6 +1509,7 @@ mod tests {
                 w: Piece::zeros(w),
                 x1: Piece::zeros(0x4000),
                 x2: None,
+                arm32_ix: None,
             }]
         };
         Plan::new(&host, &big(0x7ff0_0000), "")
@@ -1533,5 +1644,48 @@ mod tests {
         let (out_hdr, _, _) = parse(&out.0).unwrap();
         assert_eq!(out_hdr.lc_end, 32 + plan.new_lc_bytes.len() as u64);
         assert!(out_hdr.lc_end <= out_hdr.first_sec_off.unwrap());
+    }
+
+    #[test]
+    fn arm32_sections_are_embedded_in_text_w_and_data() {
+        let host = synthetic_host(0x200);
+        let tr_bytes = vec![0xAAu8; 0x4000];
+        let w_bytes = vec![0xBBu8; 0x2000];
+        let ix_bytes = vec![0xCCu8; 0x100];
+        let mods = vec![ModulePieces {
+            name: "main".into(),
+            x0: Piece::bytes(tr_bytes.clone()),
+            w: Piece::bytes(w_bytes.clone()),
+            x1: Piece::zeros(0),
+            x2: None,
+            arm32_ix: Some(Piece::bytes(ix_bytes.clone())),
+        }];
+        let plan = Plan::new(&host, &mods, "").expect("arm32 plan must succeed");
+        let mut out = MemSink::default();
+        plan.write(&host, &mods, &mut out).unwrap();
+        let (_, _, segs) = parse(&out.0).unwrap();
+        let text = segs.iter().find(|s| s.name == "__TEXT").unwrap();
+        let tr_sec = text.secs.iter().find(|s| s.name == "__dmmaintr").unwrap();
+        assert_eq!(tr_sec.size, 0x4000);
+        assert_eq!(tr_sec.offset as u64 % PG, 0);
+        assert_eq!(
+            &out.0[tr_sec.offset as usize..tr_sec.offset as usize + 0x4000],
+            tr_bytes.as_slice()
+        );
+        let w_seg = segs.iter().find(|s| s.name == "__DMmainW").unwrap();
+        let w_sec = w_seg.secs.iter().find(|s| s.name == "__img").unwrap();
+        assert_eq!(w_sec.size, 0x2000);
+        assert_eq!(
+            &out.0[w_sec.offset as usize..w_sec.offset as usize + 0x2000],
+            w_bytes.as_slice()
+        );
+        let data = segs.iter().find(|s| s.name == "__DATA").unwrap();
+        let ix_sec = data.secs.iter().find(|s| s.name == "__dmmainix").unwrap();
+        assert_eq!(ix_sec.size, 0x100);
+        assert_eq!(
+            &out.0[ix_sec.offset as usize..ix_sec.offset as usize + 0x100],
+            ix_bytes.as_slice()
+        );
+        assert!(first_vm_overlap(&segs).is_none());
     }
 }

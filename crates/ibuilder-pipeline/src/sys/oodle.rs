@@ -344,10 +344,12 @@ impl OodleProvider for InProcessOodleProvider {
                     CStr::from_ptr(p).to_string_lossy().into_owned()
                 }
             };
-            return Err(PipelineError::failed(format!(
-                "Oodle: dlopen({}) failed: {msg}",
-                load_path.display()
-            )));
+            log.line(&format!("stage 3 shaders: dlopen detail: {msg}"));
+            let reason = super::fwload::dlopen_failure_reason_with_cert(
+                &msg,
+                super::boot::has_signing_cert(),
+            );
+            return Err(PipelineError::failed(format!("Oodle: {reason}")));
         }
         // The image is in the process from here on, whatever fails next: `dlclose` does not unload it (dyld keeps a framework), so a later `dlopen` of this path returns it. It is
         // recorded now, not after `dm_oodle_open`: a missing symbol or a refused open used to leave it unrecorded, and a framework rebuilt at the same path then passed `check` and ran

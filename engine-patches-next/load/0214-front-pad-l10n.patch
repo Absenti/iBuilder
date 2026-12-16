@@ -1,0 +1,417 @@
+# Localize the in-game gear menu, touch editor, controllers, capture and cheats sheets via NSBundle.mainBundle (docs/LOCALIZATION.md).
+
+--- a/load/front_host.h	2026-12-15 12:39:28
++++ b/load/front_host.h	2026-12-15 13:53:49
+@@ -21,6 +21,12 @@
+     while (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) vc = vc.presentedViewController;
+     return vc;
+ }
++// Look up a localized UI string in the app's Localizable.strings (French keys, docs/LOCALIZATION.md),
++// falling back to `enFallback` when loaded outside the app bundle (e.g. a bare test harness).
++static inline NSString *front_l10n(NSString *frKey, NSString *enFallback) {
++    NSString *s = [[NSBundle mainBundle] localizedStringForKey:frKey value:@"__FRONT_L10N_MISSING__" table:nil];
++    return [s isEqualToString:@"__FRONT_L10N_MISSING__"] ? enFallback : s;
++}
+ // A short message over the game (a screenshot saved, a clip failed): fades by itself, takes no touch.
+ void front_toast(NSString *text);
+ 
+--- a/load/front_pad.m	2026-12-15 12:39:28
++++ b/load/front_pad.m	2026-12-15 13:53:49
+@@ -76,7 +76,7 @@
+         UILabel *l = [UILabel new];
+         l.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold]; l.textColor = UIColor.whiteColor;
+         l.textAlignment = NSTextAlignmentCenter; l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+-        l.layer.cornerRadius = 6; l.layer.masksToBounds = YES; l.userInteractionEnabled = NO; l.text = @"-- fps";
++        l.layer.cornerRadius = 6; l.layer.masksToBounds = YES; l.userInteractionEnabled = NO; l.text = [NSString stringWithFormat:front_l10n(@"%@ i/s", @"%@ fps"), @"--"];
+         l.accessibilityIdentifier = @"fps";
+         l.frame = g_fps_frame;
+         [pad addSubview:l];
+@@ -85,7 +85,7 @@
+         [g_fps_timer invalidate];
+         g_fps_timer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+             (void) t; uint64_t n = mtl_present_count(); double now = CACurrentMediaTime();
+-            if (now - t0 < 1.5) g_fps.text = [NSString stringWithFormat:@"%.0f fps", (n - n0) / (now - t0)];   // a longer span was time in the background: no reading
++            if (now - t0 < 1.5) g_fps.text = [NSString stringWithFormat:front_l10n(@"%@ i/s", @"%@ fps"), [NSString stringWithFormat:@"%.0f", (n - n0) / (now - t0)]];   // a longer span was time in the background: no reading
+             n0 = n; t0 = now;
+         }];
+         fprintf(stderr, "[front_pad] frame-rate counter on\n");
+@@ -265,33 +265,33 @@
+     int mode = dm_opmode();
+     NSMutableArray<UIMenuElement *> *modes = [NSMutableArray array];
+     for (int m = 1; m >= 0; m--) {
+-        UIAction *a = [UIAction actionWithTitle:m ? @"Docked" : @"Handheld" image:nil identifier:nil handler:^(UIAction *x) {
++        UIAction *a = [UIAction actionWithTitle:m ? front_l10n(@"Docké", @"Docked") : front_l10n(@"Portable", @"Handheld") image:nil identifier:nil handler:^(UIAction *x) {
+             (void) x; dm_set_opmode(m); dm_gamepad_opmode_changed(); setting_keep("DM_OPMODE", m ? "1" : "0");
+         }];
+         a.state = mode == m ? UIMenuElementStateOn : UIMenuElementStateOff;
+         [modes addObject:a];
+     }
+-    UIMenu *console = [UIMenu menuWithTitle:@"Console mode" image:[UIImage systemImageNamed:@"tv"] identifier:nil
++    UIMenu *console = [UIMenu menuWithTitle:front_l10n(@"Mode Console", @"Console Mode") image:[UIImage systemImageNamed:@"tv"] identifier:nil
+                                     options:UIMenuOptionsSingleSelection children:modes];
+     // Picture: Fit shows the whole 16:9 picture, Fill covers the screen (edges cropped). The game view lays out again.
+     const char *fit = getenv("DM_PICTURE_FIT");
+     BOOL fill = fit && !strcmp(fit, "fill");
+-    UIMenu *picture = [UIMenu menuWithTitle:@"Picture" image:[UIImage systemImageNamed:@"rectangle.expand.vertical"] identifier:nil
++    UIMenu *picture = [UIMenu menuWithTitle:front_l10n(@"Image", @"Picture") image:[UIImage systemImageNamed:@"rectangle.expand.vertical"] identifier:nil
+                                     options:UIMenuOptionsSingleSelection children:@[
+-        ({ UIAction *a = [UIAction actionWithTitle:@"Fit" image:nil identifier:nil handler:^(UIAction *x) { (void) x; setting_keep("DM_PICTURE_FIT", "fit");
++        ({ UIAction *a = [UIAction actionWithTitle:front_l10n(@"Ajuster", @"Fit") image:nil identifier:nil handler:^(UIAction *x) { (void) x; setting_keep("DM_PICTURE_FIT", "fit");
+                [NSNotificationCenter.defaultCenter postNotificationName:@"DmFrontPictureShape" object:nil]; }];
+            a.state = fill ? UIMenuElementStateOff : UIMenuElementStateOn; a; }),
+-        ({ UIAction *a = [UIAction actionWithTitle:@"Fill screen" image:nil identifier:nil handler:^(UIAction *x) { (void) x; setting_keep("DM_PICTURE_FIT", "fill");
++        ({ UIAction *a = [UIAction actionWithTitle:front_l10n(@"Remplir l'écran", @"Fill screen") image:nil identifier:nil handler:^(UIAction *x) { (void) x; setting_keep("DM_PICTURE_FIT", "fill");
+                [NSNotificationCenter.defaultCenter postNotificationName:@"DmFrontPictureShape" object:nil]; }];
+            a.state = fill ? UIMenuElementStateOn : UIMenuElementStateOff; a; }),
+     ]];
+     NSMutableArray<UIMenuElement *> *items = [NSMutableArray arrayWithObjects:console, picture, nil];
+-    [items addObject:toggle(@"Game rumble", @"iphone.radiowaves.left.and.right", dm_haptics_enabled() != 0, ^(BOOL on) {
++    [items addObject:toggle(front_l10n(@"Vibrations du jeu", @"Game rumble"), @"iphone.radiowaves.left.and.right", dm_haptics_enabled() != 0, ^(BOOL on) {
+         dm_haptics_set_enabled(on); setting_keep("DM_RUMBLE", on ? "1" : "0"); })];
+-    [items addObject:toggle(@"Touch feedback", @"hand.tap", env_on("DM_TOUCH_HAPTICS", YES), ^(BOOL on) {
++    [items addObject:toggle(front_l10n(@"Retour tactile", @"Touch feedback"), @"hand.tap", env_on("DM_TOUCH_HAPTICS", YES), ^(BOOL on) {
+         dm_gamepad_touch_feedback(on); setting_keep("DM_TOUCH_HAPTICS", on ? "1" : "0"); })];
+     if (mtl_low_latency_set != NULL && mtl_low_latency_on != NULL)
+-        [items addObject:toggle(@"Low latency", @"bolt", mtl_low_latency_on() != 0, ^(BOOL on) {
++        [items addObject:toggle(front_l10n(@"Faible latence", @"Low latency"), @"bolt", mtl_low_latency_on() != 0, ^(BOOL on) {
+             mtl_low_latency_set(on); setting_keep("DM_PRESENT_DRAIN", on ? "1" : "0"); setting_keep("DM_PRESENT_LATCH", on ? "1" : "0"); })];
+     if (mtl_present_sharp_milli_set != NULL && mtl_present_sharp_milli_get != NULL) {
+         int cur = mtl_present_sharp_milli_get();
+@@ -302,7 +302,7 @@
+         for (int i = 0; i < 5; i++) {
+             int milli = millis[i];
+             const char *str = strs[i];
+-            UIAction *a = [UIAction actionWithTitle:labels[i] image:nil identifier:nil handler:^(UIAction *x) {
++            UIAction *a = [UIAction actionWithTitle:(i == 0 ? front_l10n(@"Off", @"Off") : labels[i]) image:nil identifier:nil handler:^(UIAction *x) {
+                 (void)x;
+                 mtl_present_sharp_milli_set(milli);
+                 setting_keep("present_sharp", str);
+@@ -310,7 +310,7 @@
+             a.state = abs(cur - milli) < 80 ? UIMenuElementStateOn : UIMenuElementStateOff;
+             [sharps addObject:a];
+         }
+-        [items addObject:[UIMenu menuWithTitle:@"Sharpness (RCAS)" image:[UIImage systemImageNamed:@"sparkles"] identifier:nil options:UIMenuOptionsSingleSelection children:sharps]];
++        [items addObject:[UIMenu menuWithTitle:front_l10n(@"Netteté (RCAS)", @"Sharpness (RCAS)") image:[UIImage systemImageNamed:@"sparkles"] identifier:nil options:UIMenuOptionsSingleSelection children:sharps]];
+     }
+     // A shader the game's library lacks is translated while the game runs (paches/0008, the app's shim reads the choice at
+     // each new shader): pause the game a moment so the object is drawn from its first frame, keep playing (it appears a
+@@ -318,20 +318,20 @@
+     const char *lm = getenv("DM_LIVE_SHADERS");
+     NSString *live = lm && *lm ? @(lm) : @"pause";
+     NSMutableArray<UIMenuElement *> *lives = [NSMutableArray array];
+-    NSArray *choices = @[@[@"pause", @"Pause the game a moment"], @[@"skip", @"Keep playing (drawn a moment later)"], @[@"off", @"Off (drawn without)"]];
++    NSArray *choices = @[@[@"pause", front_l10n(@"Mettre le jeu en pause un instant", @"Pause the game a moment")], @[@"skip", front_l10n(@"Continuer à jouer (affiché juste après)", @"Keep playing (drawn a moment later)")], @[@"off", front_l10n(@"Désactivé (affiché sans)", @"Off (drawn without)")]];
+     for (NSArray *c in choices) {
+         NSString *value = c[0];
+         UIAction *a = [UIAction actionWithTitle:c[1] image:nil identifier:nil handler:^(UIAction *x) { (void) x; setting_keep("DM_LIVE_SHADERS", value.UTF8String); }];
+         a.state = [live isEqualToString:value] ? UIMenuElementStateOn : UIMenuElementStateOff;
+         [lives addObject:a];
+     }
+-    [items addObject:[UIMenu menuWithTitle:@"Missing graphics" image:[UIImage systemImageNamed:@"wand.and.stars"] identifier:nil
++    [items addObject:[UIMenu menuWithTitle:front_l10n(@"Shaders manquants", @"Missing shaders") image:[UIImage systemImageNamed:@"wand.and.stars"] identifier:nil
+                                    options:UIMenuOptionsSingleSelection children:lives]];
+-    UIAction *later = [UIAction actionWithTitle:@"Frame generation, memory, resolution: in the game's settings (next start)"
++    UIAction *later = [UIAction actionWithTitle:front_l10n(@"Frame generation, mémoire, résolution : dans les réglages du jeu (prochain lancement)", @"Frame generation, memory, resolution: in the game's settings (next start)")
+                                           image:nil identifier:nil handler:^(UIAction *x) { (void) x; }];
+     later.attributes = UIMenuElementAttributesDisabled;
+     [items addObject:later];
+-    return [UIMenu menuWithTitle:@"Game" image:[UIImage systemImageNamed:@"slider.horizontal.3"] identifier:nil options:0 children:items];
++    return [UIMenu menuWithTitle:front_l10n(@"Jeu", @"Game") image:[UIImage systemImageNamed:@"slider.horizontal.3"] identifier:nil options:0 children:items];
+ }
+ 
+ static BOOL hud_wanted(void)
+@@ -357,13 +357,13 @@
+         NSMutableArray<UIMenuElement *> *layouts = [NSMutableArray array];
+         for (int l = 0; l < 3; l++) {
+             if (!dm_pad_layout_offered(l)) continue;
+-            UIAction *a = [UIAction actionWithTitle:names[l] image:nil identifier:nil handler:^(UIAction *x) { (void) x; dm_pad_layout_set(l); }];
++            UIAction *a = [UIAction actionWithTitle:(l == 2 ? front_l10n(@"Tactile", @"Tap") : names[l]) image:nil identifier:nil handler:^(UIAction *x) { (void) x; dm_pad_layout_set(l); }];
+             a.state = dm_pad_layout() == l ? UIMenuElementStateOn : UIMenuElementStateOff;
+             [layouts addObject:a];
+         }
+-        UIMenu *layout = [UIMenu menuWithTitle:@"Controller layout" image:nil identifier:nil
++        UIMenu *layout = [UIMenu menuWithTitle:front_l10n(@"Disposition tactile", @"Touch layout") image:nil identifier:nil
+                                        options:UIMenuOptionsSingleSelection children:layouts];
+-        UIAction *fps = [UIAction actionWithTitle:@"Show FPS" image:nil identifier:nil handler:^(UIAction *x) {
++        UIAction *fps = [UIAction actionWithTitle:front_l10n(@"Afficher les fps", @"Show FPS") image:nil identifier:nil handler:^(UIAction *x) {
+             (void) x;
+             BOOL on = !fps_wanted();
+             [NSUserDefaults.standardUserDefaults setBool:on forKey:@"DMShowFPS"];
+@@ -375,12 +375,12 @@
+             (void)x;
+             [NSNotificationCenter.defaultCenter postNotificationName:@"GameAppAmiiboRequested" object:nil];
+         }];
+-        UIAction *hudToggle = [UIAction actionWithTitle:@"Perf HUD" image:[UIImage systemImageNamed:@"gauge.with.dots.needle.33percent"] identifier:nil handler:^(UIAction *x) {
++        UIAction *hudToggle = [UIAction actionWithTitle:front_l10n(@"HUD perf", @"Perf HUD") image:[UIImage systemImageNamed:@"gauge.with.dots.needle.33percent"] identifier:nil handler:^(UIAction *x) {
+             (void)x;
+             [NSNotificationCenter.defaultCenter postNotificationName:@"GameAppHudToggleRequested" object:nil];
+         }];
+         hudToggle.state = hud_wanted() ? UIMenuElementStateOn : UIMenuElementStateOff;
+-        UIAction *quit = [UIAction actionWithTitle:@"Quit game" image:nil identifier:nil handler:^(UIAction *x) {
++        UIAction *quit = [UIAction actionWithTitle:front_l10n(@"Quitter le jeu", @"Quit game") image:nil identifier:nil handler:^(UIAction *x) {
+             (void) x;
+             [NSNotificationCenter.defaultCenter postNotificationName:@"GameAppQuitRequested" object:nil];
+         }];
+--- a/load/front_edit.m	2026-12-15 12:39:28
++++ b/load/front_edit.m	2026-12-15 13:53:49
+@@ -96,12 +96,12 @@
+ - (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b { return YES; }
+ - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)t { return ![t.view isDescendantOfView:_panel]; }
+ 
+-static UIButton *panel_button(NSString *title, UIColor *tint, id target, SEL action) {
++static UIButton *panel_button(NSString *title, NSString *aid, UIColor *tint, id target, SEL action) {
+     UIButtonConfiguration *c = UIButtonConfiguration.filledButtonConfiguration;
+     c.title = title; c.baseBackgroundColor = tint; c.baseForegroundColor = UIColor.whiteColor; c.contentInsets = NSDirectionalEdgeInsetsMake(5, 10, 5, 10);
+     c.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *a) { NSMutableDictionary *d = [a mutableCopy]; d[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold]; return d; };
+     UIButton *b = [UIButton buttonWithConfiguration:c primaryAction:nil];
+-    [b addTarget:target action:action forControlEvents:UIControlEventTouchUpInside]; b.accessibilityIdentifier = title;
++    [b addTarget:target action:action forControlEvents:UIControlEventTouchUpInside]; b.accessibilityIdentifier = aid;
+     return b;
+ }
+ static UILabel *panel_label(NSString *s, CGFloat size, UIFontWeight w) {
+@@ -119,15 +119,15 @@
+     [_opacity addTarget:self action:@selector(opacityChanged:) forControlEvents:UIControlEventValueChanged];
+     _sizeValue = panel_label(@"", 12, UIFontWeightRegular); _opacityValue = panel_label(@"", 12, UIFontWeightRegular);
+     for (UILabel *l in @[_sizeValue, _opacityValue]) { l.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightRegular]; [l.widthAnchor constraintEqualToConstant:40].active = YES; }
+-    UILabel *sl = panel_label(@"Size", 12, UIFontWeightRegular), *ol = panel_label(@"Opacity", 12, UIFontWeightRegular);
++    UILabel *sl = panel_label(front_l10n(@"Taille", @"Size"), 12, UIFontWeightRegular), *ol = panel_label(front_l10n(@"Opacité", @"Opacity"), 12, UIFontWeightRegular);
+     for (UILabel *l in @[sl, ol]) [l.widthAnchor constraintEqualToConstant:50].active = YES;
+     _layoutPick = [[UISegmentedControl alloc] initWithItems:@[@"2D", @"3D"]];
+     _layoutPick.selectedSegmentIndex = dm_pad_layout() == 1 ? 1 : 0; _layoutPick.accessibilityIdentifier = @"layout-pick";
+     [_layoutPick addTarget:self action:@selector(layoutPicked:) forControlEvents:UIControlEventValueChanged];
+-    UIButton *reset = panel_button(@"Reset", [UIColor colorWithWhite:0.45 alpha:1], self, @selector(reset)),
+-             *cancel = panel_button(@"Cancel", [UIColor colorWithWhite:0.45 alpha:1], self, @selector(cancel)),
+-             *def = panel_button(@"Save as default", [UIColor colorWithWhite:0.45 alpha:1], self, @selector(saveDefault)),
+-             *done = panel_button(@"Done", UIColor.systemBlueColor, self, @selector(done));
++    UIButton *reset = panel_button(front_l10n(@"Réinitialiser", @"Reset"), @"Reset", [UIColor colorWithWhite:0.45 alpha:1], self, @selector(reset)),
++             *cancel = panel_button(front_l10n(@"Annuler", @"Cancel"), @"Cancel", [UIColor colorWithWhite:0.45 alpha:1], self, @selector(cancel)),
++             *def = panel_button(front_l10n(@"Par défaut", @"Save as default"), @"Save as default", [UIColor colorWithWhite:0.45 alpha:1], self, @selector(saveDefault)),
++             *done = panel_button(front_l10n(@"Terminé", @"Done"), @"Done", UIColor.systemBlueColor, self, @selector(done));
+     UIStackView *col = [[UIStackView alloc] initWithArrangedSubviews:@[
+         [self row:dm_pad_layout_offered(1) ? @[_title, _layoutPick] : @[_title]],   // one touch layout since nxnative 12809b7: no 2D/3D switch
+         [self row:@[sl, _size, _sizeValue]], [self row:@[ol, _opacity, _opacityValue]],
+@@ -152,7 +152,7 @@
+ }
+ - (void)updatePanel {
+     BOOL has = _sel >= 0;
+-    _title.text = has ? [NSString stringWithFormat:@"%s", tl_titles[_sel]] : (g_set ? @"Portrait layout: drag or pinch a control" : @"Landscape layout: drag or pinch a control");
++    _title.text = has ? [NSString stringWithFormat:@"%s", tl_titles[_sel]] : (g_set ? front_l10n(@"Portrait : glisse ou pince un contrôle", @"Portrait layout: drag or pinch a control") : front_l10n(@"Paysage : glisse ou pince un contrôle", @"Landscape layout: drag or pinch a control"));
+     _size.enabled = has; _size.value = has ? g_tl.g[g_set][_sel].scale : 1;
+     _sizeValue.text = has ? [NSString stringWithFormat:@"%.0f%%", g_tl.g[g_set][_sel].scale * 100] : @"";
+     _opacityValue.text = [NSString stringWithFormat:@"%.0f%%", g_tl.opacity * 100];
+@@ -244,13 +244,13 @@
+ - (void)done {
+     BOOL ok = tl_write(game_file());
+     fprintf(stderr, "[front_pad] touch layout editor: %s (%s)\n", ok ? "saved" : "not saved", game_file().UTF8String ?: "no game folder");
+-    if (!ok) front_toast(@"The layout could not be saved");
++    if (!ok) front_toast(front_l10n(@"Impossible d'enregistrer la disposition", @"The layout could not be saved"));
+     [self close];
+ }
+ - (void)saveDefault {
+     BOOL ok = tl_write(default_file()) && (game_file() == nil || tl_write(game_file()));
+     fprintf(stderr, "[front_pad] touch layout editor: saved as the default for every game: %s\n", ok ? "yes" : "no");
+-    front_toast(ok ? @"Saved as the default for games without a layout of their own" : @"The layout could not be saved");
++    front_toast(ok ? front_l10n(@"Enregistré par défaut pour les jeux sans disposition propre", @"Saved as the default for games without a layout of their own") : front_l10n(@"Impossible d'enregistrer la disposition", @"The layout could not be saved"));
+ }
+ @end
+ 
+@@ -267,7 +267,7 @@
+ }
+ 
+ NSArray<UIMenuElement *> *front_edit_menu_elements(void) {
+-    UIAction *a = [UIAction actionWithTitle:@"Edit controls" image:[UIImage systemImageNamed:@"hand.draw"] identifier:nil handler:^(UIAction *x) {
++    UIAction *a = [UIAction actionWithTitle:front_l10n(@"Modifier les contrôles", @"Edit controls") image:[UIImage systemImageNamed:@"hand.draw"] identifier:nil handler:^(UIAction *x) {
+         (void) x;
+         dispatch_async(dispatch_get_main_queue(), ^{ edit_begin(); });   // after the menu has closed
+     }];
+--- a/load/front_pads.m	2026-12-15 12:39:28
++++ b/load/front_pads.m	2026-12-15 13:53:49
+@@ -83,14 +83,14 @@
+     if ((self = [super initWithStyle:UITableViewStyleInsetGrouped])) {
+         _player = p; _name = name; _waiting = -1;
+         pr_map_for(root(), name.UTF8String, &_map);
+-        self.title = [NSString stringWithFormat:@"Player %d: buttons", p + 1];
++        self.title = [NSString stringWithFormat:front_l10n(@"Joueur %lld : boutons", @"Player %lld: buttons"), (long long)(p + 1)];
+     }
+     return self;
+ }
+ - (void)viewDidLoad {
+     [super viewDidLoad];
+     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(finish)];
+-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Reset" style:UIBarButtonItemStylePlain target:self action:@selector(resetAll)];
++    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:front_l10n(@"Réinitialiser", @"Reset") style:UIBarButtonItemStylePlain target:self action:@selector(resetAll)];
+     self.tableView.accessibilityIdentifier = @"remap-table";
+ }
+ - (void)viewWillDisappear:(BOOL)animated { [super viewWillDisappear:animated]; g_cap_on = NO; g_cap_done = nil; }
+@@ -99,14 +99,14 @@
+ - (NSInteger)numberOfSectionsInTableView:(UITableView *)t { return 1; }
+ - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return IM_BUTTONS; }
+ - (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
+-    return [NSString stringWithFormat:@"%@. Tap a Switch button, then press the button you want to use for it.", _name];
++    return [NSString stringWithFormat:front_l10n(@"%@. Touche un bouton Switch, puis appuie sur le bouton voulu.", @"%@. Tap a Switch button, then press the button you want to use for it."), _name];
+ }
+ - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
+     UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+     int a = (int) ip.row, src = pr_source_of(&_map, a);
+     UIListContentConfiguration *cfg = [UIListContentConfiguration valueCellConfiguration];
+     cfg.text = @(pr_titles[a]);
+-    cfg.secondaryText = _waiting == a ? @"Press a button on the controller..." : src < 0 ? @"nothing" : @(k_where[src]);
++    cfg.secondaryText = _waiting == a ? front_l10n(@"Appuie sur un bouton de la manette…", @"Press a button on the controller...") : src < 0 ? front_l10n(@"aucun", @"nothing") : @(k_where[src]);
+     if (_waiting == a) cfg.secondaryTextProperties.color = UIColor.systemOrangeColor;
+     else if (src != a) cfg.secondaryTextProperties.color = UIColor.systemBlueColor;   // changed
+     c.contentConfiguration = cfg;
+@@ -153,25 +153,25 @@
+         NSMutableArray<UIMenuElement *> *numbers = [NSMutableArray array];
+         for (int q = 0; q < MAX(4, top + 2) && q < PLAYERS; q++) {
+             int from = p, to = q;
+-            UIAction *a = [UIAction actionWithTitle:[NSString stringWithFormat:@"Player %d", q + 1] image:nil identifier:nil handler:^(UIAction *x) { (void) x; dm_pad_player_swap(from, to); }];
++            UIAction *a = [UIAction actionWithTitle:[NSString stringWithFormat:front_l10n(@"Joueur %lld", @"Player %lld"), (long long)(q + 1)] image:nil identifier:nil handler:^(UIAction *x) { (void) x; dm_pad_player_swap(from, to); }];
+             a.state = q == p ? UIMenuElementStateOn : UIMenuElementStateOff;
+             [numbers addObject:a];
+         }
+-        [kids addObject:[UIMenu menuWithTitle:@"Player number" image:[UIImage systemImageNamed:@"person.2"] identifier:nil options:UIMenuOptionsSingleSelection children:numbers]];
++        [kids addObject:[UIMenu menuWithTitle:front_l10n(@"Numéro de joueur", @"Player number") image:[UIImage systemImageNamed:@"person.2"] identifier:nil options:UIMenuOptionsSingleSelection children:numbers]];
+         int pp = p;
+-        [kids addObject:[UIAction actionWithTitle:@"Remap buttons" image:[UIImage systemImageNamed:@"gamecontroller"] identifier:nil handler:^(UIAction *x) {
++        [kids addObject:[UIAction actionWithTitle:front_l10n(@"Reconfigurer les boutons", @"Remap buttons") image:[UIImage systemImageNamed:@"gamecontroller"] identifier:nil handler:^(UIAction *x) {
+             (void) x; dispatch_async(dispatch_get_main_queue(), ^{ open_remap(pp, name); }); }]];
+         pad_map m; pr_map_for(root(), nb, &m);
+         if (!pad_map_is_default(&m))
+-            [kids addObject:[UIAction actionWithTitle:@"Reset buttons" image:[UIImage systemImageNamed:@"arrow.counterclockwise"] identifier:nil handler:^(UIAction *x) {
++            [kids addObject:[UIAction actionWithTitle:front_l10n(@"Réinitialiser les boutons", @"Reset buttons") image:[UIImage systemImageNamed:@"arrow.counterclockwise"] identifier:nil handler:^(UIAction *x) {
+                 (void) x; pad_map d; pad_map_default(&d); map_store(name.UTF8String, &d); }]];
+-        UIMenu *m1 = [UIMenu menuWithTitle:[NSString stringWithFormat:@"Player %d: %@", p + 1, name] image:[UIImage systemImageNamed:@"gamecontroller.fill"] identifier:nil options:0 children:kids];
++        UIMenu *m1 = [UIMenu menuWithTitle:[NSString stringWithFormat:front_l10n(@"Joueur %lld : %@", @"Player %lld: %@"), (long long)(p + 1), name] image:[UIImage systemImageNamed:@"gamecontroller.fill"] identifier:nil options:0 children:kids];
+         [items addObject:m1];
+     }
+     if (!items.count) {
+-        UIAction *none = [UIAction actionWithTitle:@"No controller connected: the touch controls are player 1" image:nil identifier:nil handler:^(UIAction *x) { (void) x; }];
++        UIAction *none = [UIAction actionWithTitle:front_l10n(@"Aucune manette connectée : les contrôles tactiles sont joueur 1", @"No controller connected: the touch controls are player 1") image:nil identifier:nil handler:^(UIAction *x) { (void) x; }];
+         none.attributes = UIMenuElementAttributesDisabled;
+         [items addObject:none];
+     }
+-    return @[[UIMenu menuWithTitle:@"Controllers" image:[UIImage systemImageNamed:@"gamecontroller"] identifier:nil options:0 children:items]];
++    return @[[UIMenu menuWithTitle:front_l10n(@"Manettes", @"Controllers") image:[UIImage systemImageNamed:@"gamecontroller"] identifier:nil options:0 children:items]];
+ }
+--- a/load/front_capture.m	2026-12-15 12:39:28
++++ b/load/front_capture.m	2026-12-15 13:53:49
+@@ -33,7 +33,7 @@
+     void (^answer)(PHAuthorizationStatus) = ^(PHAuthorizationStatus st) {
+         dispatch_async(dispatch_get_main_queue(), ^{
+             if (st == PHAuthorizationStatusAuthorized || st == PHAuthorizationStatusLimited) go();
+-            else front_toast(@"Photos access is off: allow adding photos in Settings > Privacy > Photos");
++            else front_toast(front_l10n(@"Accès à Photos désactivé : autorise l'ajout dans Réglages › Confidentialité › Photos", @"Photos access is off: allow adding photos in Settings > Privacy > Photos"));
+         });
+     };
+     [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:answer];
+@@ -47,14 +47,14 @@
+ }
+ static void take_screenshot(void) {
+     UIImage *img = game_picture();
+-    if (!img) { front_toast(@"No picture to save yet"); return; }
++    if (!img) { front_toast(front_l10n(@"Aucune image à enregistrer pour l'instant", @"No picture to save yet")); return; }
+     flash();
+     with_photos_access(^{
+         [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{ [PHAssetChangeRequest creationRequestForAssetFromImage:img]; }
+                                         completionHandler:^(BOOL ok, NSError *e) {
+             dispatch_async(dispatch_get_main_queue(), ^{
+                 fprintf(stderr, "[front_pad] screenshot %s\n", ok ? "saved to Photos" : (e.localizedDescription.UTF8String ?: "not saved"));
+-                front_toast(ok ? @"Screenshot saved to Photos" : @"The screenshot could not be saved");
++                front_toast(ok ? front_l10n(@"Capture enregistrée dans Photos", @"Screenshot saved to Photos") : front_l10n(@"Impossible d'enregistrer la capture", @"The screenshot could not be saved"));
+             });
+         }];
+     });
+@@ -76,21 +76,21 @@
+ static void toggle_recording(void) {
+     RPScreenRecorder *r = RPScreenRecorder.sharedRecorder;
+     if (!g_recording) {
+-        if (!r.isAvailable) { front_toast(@"Screen recording is not available here"); return; }
++        if (!r.isAvailable) { front_toast(front_l10n(@"L'enregistrement d'écran n'est pas disponible ici", @"Screen recording is not available here")); return; }
+         r.microphoneEnabled = NO;
+         [r startRecordingWithHandler:^(NSError *e) {
+             dispatch_async(dispatch_get_main_queue(), ^{
+-                if (e) { fprintf(stderr, "[front_pad] recording did not start: %s\n", e.localizedDescription.UTF8String); front_toast(@"Recording did not start"); return; }
++                if (e) { fprintf(stderr, "[front_pad] recording did not start: %s\n", e.localizedDescription.UTF8String); front_toast(front_l10n(@"L'enregistrement n'a pas démarré", @"Recording did not start")); return; }
+                 g_recording = YES;
+                 fprintf(stderr, "[front_pad] recording a clip\n");
+-                front_toast(@"Recording: open the menu and tap Stop recording");
++                front_toast(front_l10n(@"Enregistrement en cours : ouvre le menu et touche Arrêter l'enregistrement", @"Recording: open the menu and tap Stop recording"));
+             });
+         }];
+     } else {
+         [r stopRecordingWithHandler:^(RPPreviewViewController *pv, NSError *e) {
+             dispatch_async(dispatch_get_main_queue(), ^{
+                 g_recording = NO;
+-                if (e || !pv) { fprintf(stderr, "[front_pad] recording ended without a clip: %s\n", e.localizedDescription.UTF8String ?: "none"); front_toast(@"No clip was kept"); return; }
++                if (e || !pv) { fprintf(stderr, "[front_pad] recording ended without a clip: %s\n", e.localizedDescription.UTF8String ?: "none"); front_toast(front_l10n(@"Aucun clip n'a été conservé", @"No clip was kept")); return; }
+                 if (!g_preview_delegate) g_preview_delegate = [FrontPreviewDelegate new];
+                 pv.previewControllerDelegate = g_preview_delegate;
+                 UIViewController *top = front_top_vc();
+@@ -110,14 +110,14 @@
+ static void buffer_set(BOOL on) API_AVAILABLE(ios(15.0)) {
+     RPScreenRecorder *r = RPScreenRecorder.sharedRecorder;
+     if (on) {
+-        if (!r.isAvailable) { front_toast(@"Screen recording is not available here"); return; }
++        if (!r.isAvailable) { front_toast(front_l10n(@"L'enregistrement d'écran n'est pas disponible ici", @"Screen recording is not available here")); return; }
+         r.microphoneEnabled = NO;
+         [r startClipBufferingWithCompletionHandler:^(NSError *e) {
+             dispatch_async(dispatch_get_main_queue(), ^{
+                 g_buffering = e == nil;
+                 [NSUserDefaults.standardUserDefaults setBool:g_buffering forKey:k_buffer_key];
+                 fprintf(stderr, "[front_pad] clip buffer %s\n", e ? e.localizedDescription.UTF8String : "on (the last seconds are kept)");
+-                if (e) front_toast(@"The clip buffer could not start");
++                if (e) front_toast(front_l10n(@"Impossible de démarrer le buffer de clip", @"The clip buffer could not start"));
+             });
+         }];
+     } else {
+@@ -135,7 +135,7 @@
+                 // ReplayKit's buffer can be shorter than asked for: take what it allows once
+                 if (seconds > 15) { fprintf(stderr, "[front_pad] a %.0f s clip was refused (%s): trying 15 s\n", seconds, e.localizedDescription.UTF8String); export_clip(15); return; }
+                 fprintf(stderr, "[front_pad] the clip could not be exported: %s\n", e.localizedDescription.UTF8String);
+-                front_toast(@"No clip could be saved: the buffer was off or empty"); return;
++                front_toast(front_l10n(@"Aucun clip enregistré : le buffer était désactivé ou vide", @"No clip could be saved: the buffer was off or empty")); return;
+             }
+             with_photos_access(^{
+                 [PHPhotoLibrary.sharedPhotoLibrary performChanges:^{ [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:url]; }
+@@ -143,7 +143,7 @@
+                     (void) e2; [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+                     dispatch_async(dispatch_get_main_queue(), ^{
+                         fprintf(stderr, "[front_pad] the last %.0f s: %s\n", seconds, ok ? "saved to Photos" : "not saved");
+-                        front_toast(ok ? [NSString stringWithFormat:@"The last %.0f seconds are in Photos", seconds] : @"The clip could not be saved");
++                        front_toast(ok ? [NSString stringWithFormat:front_l10n(@"Les %lld dernières secondes sont dans Photos", @"The last %lld seconds are in Photos"), (long long)llround(seconds)] : front_l10n(@"Impossible d'enregistrer le clip", @"The clip could not be saved"));
+                     });
+                 }];
+             });
+@@ -158,17 +158,17 @@
+ 
+ NSArray<UIMenuElement *> *front_capture_menu_elements(void) {
+     NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
+-    [items addObject:[UIAction actionWithTitle:@"Screenshot" image:[UIImage systemImageNamed:@"camera.viewfinder"] identifier:nil handler:^(UIAction *x) {
++    [items addObject:[UIAction actionWithTitle:front_l10n(@"Capture d'écran", @"Screenshot") image:[UIImage systemImageNamed:@"camera.viewfinder"] identifier:nil handler:^(UIAction *x) {
+         (void) x; dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ take_screenshot(); });   // after the menu has closed
+     }]];
+-    [items addObject:[UIAction actionWithTitle:g_recording ? @"Stop recording" : @"Record a clip" image:[UIImage systemImageNamed:g_recording ? @"stop.circle" : @"record.circle"] identifier:nil
++    [items addObject:[UIAction actionWithTitle:g_recording ? front_l10n(@"Arrêter l'enregistrement", @"Stop recording") : front_l10n(@"Enregistrer un clip", @"Record a clip") image:[UIImage systemImageNamed:g_recording ? @"stop.circle" : @"record.circle"] identifier:nil
+                                        handler:^(UIAction *x) { (void) x; toggle_recording(); }]];
+     if (@available(iOS 15.0, *)) {
+-        UIAction *buf = [UIAction actionWithTitle:@"Keep the last 30 s ready" image:[UIImage systemImageNamed:@"clock.arrow.circlepath"] identifier:nil handler:^(UIAction *x) { (void) x; buffer_set(!g_buffering); }];
++        UIAction *buf = [UIAction actionWithTitle:front_l10n(@"Garder les 30 dernières s prêtes", @"Keep the last 30 s ready") image:[UIImage systemImageNamed:@"clock.arrow.circlepath"] identifier:nil handler:^(UIAction *x) { (void) x; buffer_set(!g_buffering); }];
+         buf.state = g_buffering ? UIMenuElementStateOn : UIMenuElementStateOff;
+-        UIAction *save = [UIAction actionWithTitle:@"Save the last 30 s" image:[UIImage systemImageNamed:@"square.and.arrow.down"] identifier:nil handler:^(UIAction *x) { (void) x; export_clip(30); }];
++        UIAction *save = [UIAction actionWithTitle:front_l10n(@"Enregistrer les 30 dernières s", @"Save the last 30 s") image:[UIImage systemImageNamed:@"square.and.arrow.down"] identifier:nil handler:^(UIAction *x) { (void) x; export_clip(30); }];
+         if (!g_buffering) save.attributes = UIMenuElementAttributesDisabled;
+         [items addObject:buf]; [items addObject:save];
+     }
+-    return @[[UIMenu menuWithTitle:@"Capture" image:[UIImage systemImageNamed:@"camera"] identifier:nil options:0 children:items]];
++    return @[[UIMenu menuWithTitle:front_l10n(@"Capture", @"Capture") image:[UIImage systemImageNamed:@"camera"] identifier:nil options:0 children:items]];
+ }
+--- a/load/cheats_menu.m	2026-12-15 12:39:28
++++ b/load/cheats_menu.m	2026-12-15 13:53:49
+@@ -65,6 +65,6 @@
+         [rows addObject:a];
+     }
+     if (rows.count == 0) return items;
+-    UIMenu *menu = [UIMenu menuWithTitle:@"Cheats" image:[UIImage systemImageNamed:@"wand.and.stars"] identifier:nil options:0 children:rows];
++    UIMenu *menu = [UIMenu menuWithTitle:front_l10n(@"Cheats", @"Cheats") image:[UIImage systemImageNamed:@"wand.and.stars"] identifier:nil options:0 children:rows];
+     return [items arrayByAddingObject:menu];
+ }

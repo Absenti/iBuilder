@@ -184,6 +184,27 @@ enum StorageOptimizer {
                 for u in (try? fm.contentsOfDirectory(at: g, includingPropertiesForKeys: nil)) ?? [] where u.lastPathComponent.hasPrefix(".restauration-") || u.lastPathComponent.hasPrefix(".import-") {
                     leftovers.append(u)
                 }
+                let modsDir = g.appendingPathComponent("mods", isDirectory: true)
+                for u in (try? fm.contentsOfDirectory(at: modsDir, includingPropertiesForKeys: nil)) ?? [] where u.lastPathComponent.hasPrefix(".import-") {
+                    if Date().timeIntervalSince(newestModification(u)) >= 3600 {
+                        leftovers.append(u)
+                    }
+                }
+            }
+            // Abandoned resumable NAS (SFTP) and LAN downloads (`Documents/tmp/{sftp,lan}/<id>/*.part`),
+            // swept when no transfer is running and the partial file has been untouched for at least 1 hour.
+            if !transfersRunning {
+                let tmpDir = docs.appendingPathComponent("tmp", isDirectory: true)
+                for sub in ["sftp", "lan"] {
+                    let subDir = tmpDir.appendingPathComponent(sub, isDirectory: true)
+                    for bucket in (try? fm.contentsOfDirectory(at: subDir, includingPropertiesForKeys: nil)) ?? [] {
+                        for u in (try? fm.contentsOfDirectory(at: bucket, includingPropertiesForKeys: nil)) ?? [] where u.pathExtension.lowercased() == "part" {
+                            if Date().timeIntervalSince(newestModification(u)) >= 3600 {
+                                leftovers.append(u)
+                            }
+                        }
+                    }
+                }
             }
             // 2b. a half-written slot, an unfinished one (no `COMPLETE`) of a game that is gone, and a whole one whose `games/<id>` is gone from
             // the disk too (`StorageLeftoverLogic.isLeftoverSlot`).  Measured only once the library has loaded (`SettingsView.measureUsageNow`).
@@ -226,11 +247,18 @@ enum StorageOptimizer {
     static func optimize(_ plan: Plan) async -> Int64 {
         let snaps = plan.oldSnapshots
         let folders = plan.folders, files = plan.files
+        // the plan was made earlier: a NAS / LAN download resumed since then writes to its old `.part` again
+        let transfersRunning = !SourceStore.shared.downloads.isEmpty
         let freed = await Task.detached(priority: .utility) { () -> Int64 in
             let fm = FileManager.default
             var n: Int64 = 0
             for f in folders { n += size(f); try? fm.removeItem(at: f) }
-            for f in files { n += size(f); try? fm.removeItem(at: f) }
+            for f in files {
+                let p = f.path
+                if f.pathExtension.lowercased() == "part", p.contains("/tmp/sftp/") || p.contains("/tmp/lan/"),
+                   transfersRunning || Date().timeIntervalSince(newestModification(f)) < 3600 { continue }
+                n += size(f); try? fm.removeItem(at: f)
+            }
             return n
         }.value
         var total = freed

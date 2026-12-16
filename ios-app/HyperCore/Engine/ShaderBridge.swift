@@ -39,9 +39,27 @@ final class ShaderBridge {
     private nonisolated(unsafe) static var translateMemFn: TranslateMemRawFn?
     private nonisolated(unsafe) static var freeBlobFn: FreeBlobFn?
 
-    private(set) var version: String?
-    private(set) var lastError: String?
-    private(set) var loaded = false
+    private var _version: String?
+    private var _lastError: String?
+    private var _loaded = false
+
+    var version: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _version
+    }
+
+    var lastError: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastError
+    }
+
+    var loaded: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _loaded
+    }
 
     static var frameworkPath: String {
         let exe = Bundle.main.bundlePath
@@ -57,13 +75,13 @@ final class ShaderBridge {
     func load() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if loaded { return true }
+        if _loaded { return true }
         guard Self.frameworkPresent else {
-            lastError = "RyujinxShaderBridge.framework absent du bundle"
+            _lastError = "RyujinxShaderBridge.framework absent du bundle"
             return false
         }
         guard let h = dlopen(Self.frameworkPath, RTLD_NOW | RTLD_LOCAL) else {
-            lastError = dlerror().map { String(cString: $0) } ?? "dlopen échoué"
+            _lastError = dlerror().map { String(cString: $0) } ?? "dlopen échoué"
             return false
         }
         handle = h
@@ -72,7 +90,7 @@ final class ShaderBridge {
               let tsym = dlsym(h, "hc_ryujinx_translate"),
               let fsym = dlsym(h, "hyper_shader_bridge_free")
         else {
-            lastError = "symboles hc_ryujinx_translate / hyper_shader_bridge_* manquants"
+            _lastError = "symboles hc_ryujinx_translate / hyper_shader_bridge_* manquants"
             return false
         }
         let versionFn = unsafeBitCast(vsym, to: VersionFn.self)
@@ -84,9 +102,9 @@ final class ShaderBridge {
             Self.translateMemFn = unsafeBitCast(msym, to: TranslateMemRawFn.self)
             Self.freeBlobFn = unsafeBitCast(bsym, to: FreeBlobFn.self)
         }
-        version = versionFn().map { String(cString: $0) }
-        loaded = true
-        lastError = nil
+        _version = versionFn().map { String(cString: $0) }
+        _loaded = true
+        _lastError = nil
         return true
     }
 
@@ -139,8 +157,13 @@ final class ShaderBridge {
 
     /// What the Build screen shows: the framework is a Mach-O iOS dylib built by NativeAOT.
     var summary: String {
-        if loaded { return version ?? String(localized: "chargé") }
-        if let lastError { return lastError }
+        let (isLoaded, ver, err): (Bool, String?, String?) = {
+            lock.lock()
+            defer { lock.unlock() }
+            return (_loaded, _version, _lastError)
+        }()
+        if isLoaded { return ver ?? String(localized: "chargé") }
+        if let err { return err }
         return Self.frameworkPresent ? String(localized: "présent, non chargé") : String(localized: "absent du bundle")
     }
 }

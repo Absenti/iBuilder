@@ -18,7 +18,8 @@ enum GameSettingsFile {
         // `metalfx_game`: MetalFX's spatial scaler IN PLACE OF the game's own upscaler (not temporal: the old
         // `metalfx_temporal` key means the same and stays readable, the sheet no longer writes it)
         "upscaler": ["off", "metalfx_quality", "metalfx_balanced", "metalfx_performance", "metalfx_auto", "metalfx_game", "metalfx_temporal"],
-        "render_scale": ["auto", "1.0", "0.75", "0.67", "0.65", "0.59", "0.5", "0.4", "0.33"],
+        // 1.25 / 1.5 / 2.0: above the game's size (experimental), with DM_RENDER_SCALE_MAX_SUPER=1 (settings.rs); offered for `supersampleGames` only
+        "render_scale": ["auto", "1.0", "0.75", "0.67", "0.65", "0.59", "0.5", "0.4", "0.33", "1.25", "1.5", "2.0"],
         "framegen": ["off", "on", "perf", "ultra"],
         "pso_nowait": ["0", "1"],
         "pso_nowait_ms": ["auto", "0", "16", "33", "50", "100"],
@@ -54,6 +55,7 @@ enum GameSettingsFile {
         "ue_view_distance": ["auto", "0.4", "0.6", "0.8", "1.0"],
         "ue_lod_bias": ["auto", "0", "1", "2"],
         "low_memory": ["auto", "1", "0"],
+        "pso_warm_max": ["auto", "3000", "6000", "12000", "20000", "30000", "0"],
         "thermal_cap": ["auto", "1", "0"],
         "present_sharp": ["0", "0.25", "0.5", "0.75", "1.0"],
         "widescreen_aspect": ["off", "16:10", "19.5:9", "21:9"],
@@ -61,9 +63,16 @@ enum GameSettingsFile {
         // local multiplayer: DM_NETWORK=lan (sockets on the Wi-Fi, players found by Bonjour, LDN rooms), `0` writes DM_NETWORK=off
         "lan_play": ["0", "1"],
         "air_emit": ["auto", "1", "0"],
-        // the touch controls (DM_TOUCH_SIZE / DM_TOUCH_STICK, read by the host's DmGamepad.m at the start): the « Commandes » screen of the game sheet
+        // the touch controls (DM_TOUCH_SIZE / DM_TOUCH_STICK + portrait overrides, read by the host's DmGamepad.m at the start): the game sheet's « Commandes » screen
         "touch_size": ["auto", "small", "medium", "large"],
         "touch_stick": ["auto", "corner", "higher", "inward"],
+        "touch_size_portrait": ["auto", "small", "medium", "large"],
+        "touch_stick_portrait": ["auto", "corner", "higher", "inward"],
+        // NX2Apple engine switches in base-next + app pre-launch memory purge
+        "audio_mute": ["0", "1"],
+        "virtual_nmouse": ["1", "0"],
+        "no_bc_astc": ["auto", "all", "bc1", "0"],
+        "mem_purge_mb": ["0", "2048", "4096"],
         // HDR output (DM_HDR, passed through as a switch the game's launcher.json offers): 0 off, 1 SDR shown as HDR (BT.2446), 2 the game's own HDR
         "DM_HDR": ["0", "1", "2"],
         // engine switches passed through when the game's launcher.json offers them (apply_game_settings): the « Commandes » and display rows
@@ -80,6 +89,21 @@ enum GameSettingsFile {
         "DM_VARIABLE_STEP": ["1", "0"],
         // the Switch 2 controllers' back buttons GL/GR (DM_PAD_MAP source-only, nxnative 12809b7): what they press, `auto` nothing
         "pad_back": ["auto", "zlzr", "lr", "l3r3"],
+        // the present's filters (engine 0606-0608): FXAA 3.11 (DM_PRESENT_AA), the SDR colour look (DM_PRESENT_COLOR; `neutral` expands limited 16-235 to full range),
+        // the 2D filter (DM_PRESENT_FILTER: turns MetalFX, the AA and the sharpening off while on)
+        "present_aa": ["0", "1"],
+        "present_color": ["off", "neutral", "vivid", "cinema"],
+        "present_filter": ["off", "integer", "lcd", "crt"],
+        // experimental engine switches, off unless chosen (settings.rs `game_setting`)
+        "mfx_temporal": ["0", "1"],
+        "mfx_interp": ["0", "1"],
+        "pass_trim": ["0", "audit", "1"],
+        "tex_lossy": ["0", "1"],
+        "lod_bias_auto": ["0", "1"],
+        "present_dither": ["0", "1"],
+        "tex_adaptive": ["0", "1"],
+        // « Auto » (app-only, the core ignores the row): the first ~60 s of play choose the cap, the heat the 3D size, for the next launch (`AutoTuneLogic`)
+        "auto_tune": ["0", "1"],
     ]
 
     static func accepts(key: String, value: String) -> Bool { accepted[key]?.contains(value) ?? false }
@@ -87,10 +111,58 @@ enum GameSettingsFile {
     /// The games whose profile starts at « Mémoire » (`PRESET_MEMORY_GAMES` of settings.rs: Ocarina of Time, killed for its memory on an iPhone 15 Pro).
     private static let memoryProfileGames: Set<String> = ["0400486024DEC000"]
 
-    /// The games whose engine build honours `DM_FPS_TARGET=40` (a `FRAME_STEP_120` build: Ocarina of Time). Elsewhere the
-    /// engine logs it and keeps the game's own rate, so « 40 » is not offered there (settings.rs, docs/PERFORMANCE-TUNING.md).
+    /// The games whose engine build has its own 40 (a `FRAME_STEP_120` build: Ocarina of Time; `FPS40_STEP_GAMES` of settings.rs).
     static let fps40Games: Set<String> = ["0400486024DEC000"]
-    static func supports40(_ id: String) -> Bool { fps40Games.contains(id.uppercased()) }
+    /// The screen goes to 120 Hz (ProMotion): 40 images/s are one image every 3 refreshes there.
+    static var screenIs120Hz: Bool { UIScreen.main.maximumFramesPerSecond >= 120 }
+    /// Whether « 40 » is offered for this game: its build has the 1/120 s step, or the screen is 120 Hz and the core asks for the engine's generic 40
+    /// (`DM_FPS40_GENERIC=1` beside `DM_FPS_TARGET=40`, settings.rs `apply_preset`). The generic 40 is honoured only by the NVN games that present at the display's rate
+    /// without an engine limiter; any other game keeps its own rate (the engine says so in its log), which the sheet says (`fps40IsGeneric`).
+    static func supports40(_ id: String) -> Bool { natively40(id) || screenIs120Hz }
+    /// The build's own 40 (`fps40Games`): sure to apply.
+    static func natively40(_ id: String) -> Bool { fps40Games.contains(id.uppercased()) }
+    /// « 40 » is the engine's generic one here: it works on some games only.
+    static func fps40IsGeneric(_ id: String) -> Bool { !natively40(id) }
+
+    /// The build has a render-scale stub (`# RENDER_SCALE` in its fixups header): `DM_RENDER_SCALE` is honoured. nil before the first build.
+    static func honoursRenderScale(_ id: String) -> Bool? {
+        guard let header = UnrealGameDetector.fixupsHeader(titleID: id, documentsDir: Engine.documents) else { return nil }
+        return UnrealGameDetector.fixupsRenderScaleMax(header) != nil
+    }
+
+    /// The game's table lets the host pace at the display's rate (`present_interval display`): the engine's generic 40 can apply.
+    static func presentsAtDisplayRate(_ id: String) -> Bool {
+        UnrealGameDetector.gameTsvText(titleID: id, documentsDir: Engine.documents, bundleDir: Bundle.main.bundleURL)
+            .map(UnrealGameDetector.gameTsvPresentsAtDisplayRate) ?? false
+    }
+
+    /// « Auto » may choose 40: the build's own 40, or a 120 Hz screen and a game that presents at the display's rate (the generic 40's condition).
+    static func autoTuneAllows40(_ id: String) -> Bool { natively40(id) || (screenIs120Hz && presentsAtDisplayRate(id)) }
+
+    /// « Auto »: the cap chosen from the first ~60 s, written for the next launch (the engine has no live cap switch).
+    static func autoTuneWriteCap(_ id: String, _ cap: Int) {
+        let v = String(cap)
+        guard accepts(key: "fps", value: v), value(id, "fps") != v else { return }
+        set(id, "fps", v)
+        RunJournal.app("auto : cadence \(v) i/s au prochain lancement (p95 GPU des 60 premières secondes)")
+    }
+
+    /// « Auto »: the session's heat moves the 3D size one notch for the next launch, only where the build honours the render scale.
+    static func autoTuneWriteScale(_ id: String, _ session: AutoTuneLogic.Session) {
+        let honoured = honoursRenderScale(id) == true
+        // the size the game runs at now: the explicit row, else the profile's or the upscaler mode's (review C-4: a Turbo FPS 0.5 read as 100 % stepped « down » to 0.75)
+        let current = effectiveRenderScale(id)
+        guard let next = AutoTuneLogic.scaleDecision(current: current, thermalPeak: session.thermalPeak,
+                                                     nominalSeconds: session.nominalSeconds, honoured: honoured) else { return }
+        let v = AutoTuneLogic.scaleRowValue(next)
+        if v == "auto" { remove(id, keys: ["render_scale"]) } else { set(id, "render_scale", v) }
+        RunJournal.app("auto : taille 3D \(v) au prochain lancement (pic thermique \(session.thermalPeak), \(session.nominalSeconds) s au frais)")
+    }
+
+    /// The builds whose render-scale stub takes a size above 100 % (`SUPERSAMPLE_GAMES` of settings.rs, engine 0606-0608): Tears of the Kingdom, Breath of the Wild 1.9.0,
+    /// Hades II. Elsewhere the host keeps the game's size, so 125 / 150 / 200 % are not offered.
+    static let supersampleGames: Set<String> = ["0100F2C0115B6000", "01007EF00011E000", "0100A00019DE0000"]
+    static func supportsSupersample(_ id: String) -> Bool { supersampleGames.contains(id.uppercased()) }
 
     /// Whether this game is an Unreal Engine 4/5 title whose console variables (`r.Streaming.PoolSize`, `r.ViewDistanceScale`, `r.MipMapLODBias`) the host can patch.
     static func supportsUnreal(_ id: String) -> Bool {
@@ -226,9 +298,10 @@ enum GameSettingsFile {
     }
 
     /// Rows no profile covers nor clears (`replaceAll`).
-    static let keptAcrossProfiles = [GameLanguageLogic.key, GameHDRLogic.key, "touch_size", "touch_stick",
+    static let keptAcrossProfiles = [GameLanguageLogic.key, GameHDRLogic.key, "touch_size", "touch_stick", "touch_size_portrait", "touch_stick_portrait", "audio_mute",
+                                     "virtual_nmouse", "no_bc_astc", "mem_purge_mb",
                                      "DM_RUMBLE", "DM_RUMBLE_GAIN", "DM_RUMBLE_MIN", "DM_TOUCH_HAPTICS", "DM_PAD_PRESS_TO_JOIN", "DM_MENU_BUTTON",
-                                     "DM_SCREEN_ASPECT", "DM_PAD_LETTERS", "pad_back", "lan_play", "air_emit"]
+                                     "DM_SCREEN_ASPECT", "DM_PAD_LETTERS", "pad_back", "lan_play", "air_emit", "auto_tune"]
                                     + SessionHistory.cosmeticKeys.sorted()
 
     private static func launcherJSON(_ id: String) -> Data? {
@@ -312,6 +385,7 @@ enum GameSettingsFile {
             supportsUnreal: supportsUnreal(id),
             supportsDynRes: supportsDynamicResolution(id),
             gfxFeatures: gfxFeatures(id),
+            supportsSupersample: supportsSupersample(id),
             accepted: accepted
         )
         return replaceAll(id, basePreset: profile.basePreset, rows: filtered)
@@ -563,6 +637,7 @@ struct ProfilePicker: View {
                 supportsUnreal: sue,
                 supportsDynRes: sdyn,
                 gfxFeatures: gfx,
+                supportsSupersample: GameSettingsFile.supportsSupersample(id),
                 accepted: GameSettingsFile.accepted
             )
         }?.id
@@ -588,7 +663,7 @@ struct ProfilePicker: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(p.title).font(Theme.body(14, .semibold)).foregroundStyle(on ? gameAccent : Theme.text)
-                            Text(p.key == "quality_40" && !GameSettingsFile.supports40(id) ? "MetalFX qualité ; 40 images/s pour les seuls jeux qui le gèrent" : p.line)
+                            Text(p.key == "quality_40" && GameSettingsFile.fps40IsGeneric(id) ? "MetalFX qualité ; 40 images/s pour les seuls jeux qui le gèrent" : p.line)
                                 .font(Theme.body(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                         }
                         .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
@@ -738,6 +813,9 @@ struct GameSettingsCard: View {
     @State private var advancedOpen = false
     @State private var controlsOpen = false
     @State private var experimentalOpen = false
+    /// what is typed in the search field: the rows of every section that match, in one list
+    @State private var query = ""
+    @State private var matchCount = 0
     /// bumped when something wrote rows behind the segments' back (the advice, the diagnostic): they read their value again
     @Binding var refresh: Int
     @State private var advice: (QualityAdvisor.Advice)?
@@ -754,7 +832,28 @@ struct GameSettingsCard: View {
         let usable = options.filter { GameSettingsFile.accepts(key: key, value: $0.0) }
         guard usable.count >= 2 else { return AnyView(EmptyView()) }
         let onDone = after ?? { refresh += 1 }
-        return AnyView(Segmented(label: label, caption: caption, options: usable, id: id, key: key, fallback: fallback, implied: implied, after: onDone))
+        return AnyView(found(label, caption, options: usable, key: key) {
+            Segmented(label: label, caption: caption, options: usable, id: id, key: key, fallback: fallback, implied: implied, after: onDone)
+        })
+    }
+
+    private var searching: Bool { !SettingsSearchLogic.words(query).isEmpty }
+
+    /// A setting of the card: always there without a search, else only when its title, its explanation, its choices or its key match.
+    @ViewBuilder private func found<V: View>(_ label: LocalizedStringKey, _ caption: LocalizedStringKey? = nil,
+                                             options: [(String, LocalizedStringKey)] = [], key: String = "", @ViewBuilder _ content: () -> V) -> some View {
+        if !searching {
+            content()
+        } else if SettingsSearchLogic.matches(query, texts: label.searchTexts + (caption?.searchTexts ?? []) + [key]
+            // « Oui », « Non » and « Auto » are on nearly every row: they would find everything
+            + options.filter { !["0", "1", "on", "off", "auto"].contains($0.0) }.flatMap { $0.1.searchTexts }) {
+            content().preference(key: SettingsMatchCount.self, value: 1)
+        }
+    }
+
+    /// A « Segmented » bound to several rows at once, searchable like the others.
+    private func boundRow(_ label: LocalizedStringKey, caption: LocalizedStringKey, options: [(String, LocalizedStringKey)], selection: Binding<String>) -> some View {
+        found(label, caption, options: options) { Segmented(label: label, caption: caption, options: options, selection: selection) }
     }
 
     /// A row on one of the engine's own switches: shown only when the game's launcher.json offers it on this device (the engine keeps the row for the
@@ -768,41 +867,38 @@ struct GameSettingsCard: View {
     }
 
     /// « Commandes » : the game's rumble, the touch controls' feedback and menu button, the controllers joining, the letters and the Switch 2 back buttons.
-    private func controlsSection(_ lr: [String: LauncherRow]) -> some View {
+    @ViewBuilder private func controlsRows(_ lr: [String: LauncherRow]) -> some View {
         // CoolBoost « Max Éco » turns the touch feedback off and raises the rumble cutoff unless a row says otherwise: the rows show that
         let coolMax = GameSettingsFile.effective(id, "coolboost")?.value == "max"
         let rumble = lr["DM_RUMBLE"]
         let rumbleOn = rumble != nil && (GameSettingsFile.effective(id, "DM_RUMBLE")?.value ?? rumble?.defaultValue) != rumble?.values.last
-        return VStack(alignment: .leading, spacing: 16) {
-            if lr.isEmpty {
-                Text("Les autres réglages de commandes apparaissent une fois le jeu construit : seuls ceux que le jeu et cet appareil gèrent sont proposés.")
-                    .font(Theme.body(11)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
-            }
-            engineRow("Vibrations du jeu", caption: "Les vibrations que le jeu envoie, sur une manette connectée ou sur le téléphone. « Vibrations (Haptics) » ne règle que le téléphone.",
-                      env: "DM_RUMBLE", rows: lr, [("1", "Activées"), ("0", "Coupées")])
-            if rumbleOn {
-                engineRow("Force des vibrations", caption: "×1 : la force voulue par le jeu.",
-                          env: "DM_RUMBLE_GAIN", rows: lr, [("0.5", "×0,5"), ("1.0", "×1"), ("1.5", "×1,5"), ("2.0", "×2"), ("3.0", "×3")])
-                engineRow("Seuil des vibrations", caption: "Ignore les vibrations plus faibles que ce niveau, utile si une manette bourdonne sans arrêt (Mario Kart 8 Deluxe : 0,45). Sans effet sur le téléphone.",
-                          env: "DM_RUMBLE_MIN", rows: lr, fallback: coolMax ? "0.35" : nil,
-                          [("0", "Aucun"), ("0.2", "0,2"), ("0.35", "0,35"), ("0.45", "0,45"), ("0.6", "0,6")])
-            }
-            engineRow("Retour tactile", caption: "Un léger tap quand tu appuies sur un bouton à l'écran.",
-                      env: "DM_TOUCH_HAPTICS", rows: lr, fallback: coolMax ? "0" : nil, [("1", "Activé"), ("0", "Coupé")])
-            engineRow("Appuyer pour rejoindre", caption: "Avec plusieurs manettes : une manette devient un joueur quand tu appuies sur un de ses boutons. « Non » : chaque manette reçoit un numéro de joueur dès sa connexion.",
-                      env: "DM_PAD_PRESS_TO_JOIN", rows: lr, [("0", "Non"), ("1", "Oui")])
-            engineRow("Boutons par lettre", caption: "Manette non Nintendo : ses boutons font ce que dit leur lettre (le A d'une manette Xbox fait A). « Non » : ils gardent leur place (le bouton du bas fait B).",
-                      env: "DM_PAD_LETTERS", rows: lr, [("0", "Non"), ("1", "Oui")])
-            // the back buttons need an engine that knows GL/GR: the same build offers « Buttons by letter »
-            if lr["DM_PAD_LETTERS"] != nil {
-                row("Boutons arrière GL / GR", caption: "Manettes Switch 2 : ce que font les deux boutons à l'arrière.",
-                    key: "pad_back", fallback: "auto",
-                    [("auto", "Aucun"), ("zlzr", "ZL / ZR"), ("lr", "L / R"), ("l3r3", "L3 / R3")])
-            }
-            engineRow("Bouton menu en jeu", caption: "Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran).",
-                      env: "DM_MENU_BUTTON", rows: lr, [("dim", "Atténué"), ("fade", "Auto"), ("off", "Caché")])
+        if lr.isEmpty, !searching {
+            Text("Les autres réglages de commandes apparaissent une fois le jeu construit : seuls ceux que le jeu et cet appareil gèrent sont proposés.")
+                .font(Theme.body(11)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
         }
-        .padding(16)
+        engineRow("Vibrations du jeu", caption: "Les vibrations que le jeu envoie, sur une manette connectée ou sur le téléphone. « Vibrations (Haptics) » ne règle que le téléphone.",
+                  env: "DM_RUMBLE", rows: lr, [("1", "Activées"), ("0", "Coupées")])
+        if rumbleOn {
+            engineRow("Force des vibrations", caption: "×1 : la force voulue par le jeu.",
+                      env: "DM_RUMBLE_GAIN", rows: lr, [("0.5", "×0,5"), ("1.0", "×1"), ("1.5", "×1,5"), ("2.0", "×2"), ("3.0", "×3")])
+            engineRow("Seuil des vibrations", caption: "Ignore les vibrations plus faibles que ce niveau, utile si une manette bourdonne sans arrêt (Mario Kart 8 Deluxe : 0,45). Sans effet sur le téléphone.",
+                      env: "DM_RUMBLE_MIN", rows: lr, fallback: coolMax ? "0.35" : nil,
+                      [("0", "Aucun"), ("0.2", "0,2"), ("0.35", "0,35"), ("0.45", "0,45"), ("0.6", "0,6")])
+        }
+        engineRow("Retour tactile", caption: "Un léger tap quand tu appuies sur un bouton à l'écran.",
+                  env: "DM_TOUCH_HAPTICS", rows: lr, fallback: coolMax ? "0" : nil, [("1", "Activé"), ("0", "Coupé")])
+        engineRow("Appuyer pour rejoindre", caption: "Avec plusieurs manettes : une manette devient un joueur quand tu appuies sur un de ses boutons. « Non » : chaque manette reçoit un numéro de joueur dès sa connexion.",
+                  env: "DM_PAD_PRESS_TO_JOIN", rows: lr, [("0", "Non"), ("1", "Oui")])
+        engineRow("Boutons par lettre", caption: "Manette non Nintendo : ses boutons font ce que dit leur lettre (le A d'une manette Xbox fait A). « Non » : ils gardent leur place (le bouton du bas fait B).",
+                  env: "DM_PAD_LETTERS", rows: lr, [("0", "Non"), ("1", "Oui")])
+        // the back buttons need an engine that knows GL/GR: the same build offers « Buttons by letter »
+        if lr["DM_PAD_LETTERS"] != nil {
+            row("Boutons arrière GL / GR", caption: "Manettes Switch 2 : ce que font les deux boutons à l'arrière.",
+                key: "pad_back", fallback: "auto",
+                [("auto", "Aucun"), ("zlzr", "ZL / ZR"), ("lr", "L / R"), ("l3r3", "L3 / R3")])
+        }
+        engineRow("Bouton menu en jeu", caption: "Le bouton ⚙︎ pendant la partie : atténué, invisible jusqu'à ce que tu touches l'écran, ou caché (le menu en jeu n'est alors plus accessible à l'écran).",
+                  env: "DM_MENU_BUTTON", rows: lr, [("dim", "Atténué"), ("fade", "Auto"), ("off", "Caché")])
     }
 
     /// « HDR »'s choices: « Du jeu » only for a game that renders HDR itself (its launcher.json lists `2`).
@@ -846,6 +942,109 @@ struct GameSettingsCard: View {
         refresh += 1
     }
 
+    /// The rows shown first, without opening anything.
+    @ViewBuilder private func essentialRows(_ lr: [String: LauncherRow]) -> some View {
+        found("Langue du jeu", key: GameLanguageLogic.key) { GameLanguagePicker(id: id) }
+        row("Mode Auto", caption: "Mesure le GPU pendant la première minute de jeu puis choisit la cadence (60, 40 ou 30) ; baisse la taille de la 3D avant la surchauffe et la remonte au frais (jeux qui acceptent une taille de rendu). S'applique au lancement suivant.",
+            key: "auto_tune", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        row("Images par seconde", caption: fpsCaption, key: "fps", fallback: "auto",
+            [("auto", "Du jeu"), ("30", "30")] + (GameSettingsFile.supports40(id) ? [("40", "40")] : []) + [("60", "60")])
+        // DM_VARIABLE_STEP needs DM_FPS_TARGET=60 (the catalogue's `needs`): the row is there only at 60
+        if LauncherRowLogic.fpsTarget(fps: GameSettingsFile.effective(id, "fps")?.value, rows: lr) == "60" {
+            engineRow("Cadence variable", caption: "Le jeu avance selon le temps pris par chaque image : une scène lourde tourne entre 30 et 60 images/s au lieu de ralentir.",
+                      env: "DM_VARIABLE_STEP", rows: lr, [("0", "Non"), ("1", "Oui")])
+        }
+        row("Upscaling MetalFX", caption: upscalerCaption(), key: "upscaler", fallback: "off",
+            implied: { GameSettingsFile.metalFXImpliedByFramegen(id) }, after: modeChosen,
+            [("off", "Aucun"), ("metalfx_quality", "Qualité"), ("metalfx_balanced", "Équil."), ("metalfx_performance", "Perf."), ("metalfx_game", "Du jeu")]
+                + (GameSettingsFile.supportsDynamicResolution(id) ? [("metalfx_auto", "Auto")] : []))
+        row("Mode de la console", caption: inGame(.consoleMode), key: "mode", fallback: "auto", [("auto", "Auto"), ("handheld", "Portable"), ("docked", "Dock")])
+        // DM_DISPLAY_RES needs DM_OPMODE=1: the TV resolution counts only docked
+        if LauncherRowLogic.docked(mode: GameSettingsFile.effective(id, "mode")?.value, rows: lr) {
+            engineRow("Résolution TV", caption: "La résolution de télé que le jeu croit avoir en mode Dock. Plus haut : plus de pixels, plus lent et plus chaud.",
+                      env: "DM_DISPLAY_RES", rows: lr, [("auto", "Auto"), ("720", "720p"), ("1080", "1080p"), ("1440", "1440p"), ("2160", "4K")])
+        }
+        if GameSettingsFile.screenSupportsHDR {
+            row("HDR", caption: "Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement.",
+                key: GameHDRLogic.key, fallback: GameHDRLogic.off,
+                hdrOptions)
+        }
+        row("Cadrage de l'image", caption: inGame(.pictureFit), key: "picture", fallback: "fit", [("fit", "Ajustée"), ("fill", "Remplie")])
+        engineRow("Forme de l'image", caption: "Le jeu dessine une image à la forme de l'écran au lieu du 16:9. Plus haute : plus de pixels, un peu plus de GPU et de chaleur. « Portrait plein » étend l'image en portrait jusqu'en haut de l'écran.",
+                  env: "DM_SCREEN_ASPECT", rows: lr,
+                  [("auto", "Écran"), ("portrait-full", "Portrait plein"), ("1.43", "1,43:1"), ("0", "16:9")])
+        row("Afficher les images par seconde", key: "show_fps", fallback: "1", [("0", "Non"), ("1", "Oui")])
+        row("Vibrations (Haptics)", caption: inGame(.rumble),
+            key: "phone_haptics", fallback: "1",
+            [("1", "Activées"), ("0", "Coupées")])
+        row("Multijoueur local", caption: "Joue avec d'autres appareils sur le même Wi-Fi (modes LAN et sans fil local du jeu). iOS demande l'accès au réseau local au lancement du jeu.",
+            key: "lan_play", fallback: "0",
+            [("0", "Non"), ("1", "Oui")])
+    }
+
+    /// The card without a search: the essential rows, then the collapsed sections.
+    @ViewBuilder private func sections(_ lr: [String: LauncherRow]) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ProfilePicker(id: id, refresh: $refresh)
+            essentialRows(lr)
+        }
+        .padding(16)
+        Hairline()
+        Button { withAnimation(.easeInOut(duration: 0.2)) { controlsOpen.toggle() } } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Commandes").font(Theme.display(16, .medium)).foregroundStyle(Theme.text)
+                    Text("Vibrations, retour tactile, bouton menu, manettes").font(Theme.body(12)).foregroundStyle(Theme.muted)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: controlsOpen ? "chevron.up" : "chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.dim)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 13).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("game-settings-controls")
+        if controlsOpen {
+            Hairline()
+            VStack(alignment: .leading, spacing: 16) { controlsRows(lr) }.padding(16)
+        }
+        Hairline()
+        Button { withAnimation(.easeInOut(duration: 0.2)) { advancedOpen.toggle() } } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Avancé").font(Theme.display(16, .medium)).foregroundStyle(Theme.text)
+                    Text("Qualité 3D, shaders, mémoire et cadence").font(Theme.body(12)).foregroundStyle(Theme.muted)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: advancedOpen ? "chevron.up" : "chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.dim)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 13).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("game-settings-advanced")
+        if advancedOpen {
+            Hairline()
+            VStack(alignment: .leading, spacing: 16) { advancedRows }.padding(16)
+        }
+        Hairline()
+        Button { withAnimation(.easeInOut(duration: 0.2)) { experimentalOpen.toggle() } } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Expérimental").font(Theme.display(16, .medium)).foregroundStyle(Theme.warn)
+                    Text("Profils Turbo/CoolBoost, FrameGen, Metal 4, format large").font(Theme.body(12)).foregroundStyle(Theme.muted)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: experimentalOpen ? "chevron.up" : "chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.dim)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 13).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("game-settings-experimental")
+        if experimentalOpen {
+            Hairline()
+            VStack(alignment: .leading, spacing: 16) { experimentalRows }.padding(16)
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             SectionLabel(title: "Réglages de ce jeu")
@@ -853,98 +1052,26 @@ struct GameSettingsCard: View {
                 Text("Ce fichier n'a pas d'identifiant de titre : ses réglages ne peuvent pas être enregistrés.").font(Theme.body(12)).foregroundStyle(Theme.warn)
             } else {
                 let lr = GameSettingsFile.launcherRows(id)
+                SettingsSearchField(query: $query)
                 GroupCard {
-                    VStack(alignment: .leading, spacing: 16) {
-                        ProfilePicker(id: id, refresh: $refresh)
-                        row("Images par seconde", caption: inGame(.fpsCap), key: "fps", fallback: "auto",
-                            [("auto", "Du jeu"), ("30", "30")] + (GameSettingsFile.supports40(id) ? [("40", "40")] : []) + [("60", "60")])
-                        // DM_VARIABLE_STEP needs DM_FPS_TARGET=60 (the catalogue's `needs`): the row is there only at 60
-                        if LauncherRowLogic.fpsTarget(fps: GameSettingsFile.effective(id, "fps")?.value, rows: lr) == "60" {
-                            engineRow("Cadence variable", caption: "Le jeu avance selon le temps pris par chaque image : une scène lourde tourne entre 30 et 60 images/s au lieu de ralentir.",
-                                      env: "DM_VARIABLE_STEP", rows: lr, [("0", "Non"), ("1", "Oui")])
-                        }
-                        row("Upscaling MetalFX", caption: upscalerCaption(), key: "upscaler", fallback: "off",
-                            implied: { GameSettingsFile.metalFXImpliedByFramegen(id) }, after: modeChosen,
-                            [("off", "Aucun"), ("metalfx_quality", "Qualité"), ("metalfx_balanced", "Équil."), ("metalfx_performance", "Perf."), ("metalfx_game", "Du jeu")]
-                                + (GameSettingsFile.supportsDynamicResolution(id) ? [("metalfx_auto", "Auto")] : []))
-                        row("Mode de la console", caption: inGame(.consoleMode), key: "mode", fallback: "auto", [("auto", "Auto"), ("handheld", "Portable"), ("docked", "Dock")])
-                        // DM_DISPLAY_RES needs DM_OPMODE=1: the TV resolution counts only docked
-                        if LauncherRowLogic.docked(mode: GameSettingsFile.effective(id, "mode")?.value, rows: lr) {
-                            engineRow("Résolution TV", caption: "La résolution de télé que le jeu croit avoir en mode Dock. Plus haut : plus de pixels, plus lent et plus chaud.",
-                                      env: "DM_DISPLAY_RES", rows: lr, [("auto", "Auto"), ("720", "720p"), ("1080", "1080p"), ("1440", "1440p"), ("2160", "4K")])
-                        }
-                        GameLanguagePicker(id: id)
-                        if GameSettingsFile.screenSupportsHDR {
-                            row("HDR", caption: "Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement.",
-                                key: GameHDRLogic.key, fallback: GameHDRLogic.off,
-                                hdrOptions)
-                        }
-                        row("Cadrage de l'image", caption: inGame(.pictureFit), key: "picture", fallback: "fit", [("fit", "Ajustée"), ("fill", "Remplie")])
-                        engineRow("Forme de l'image", caption: "Le jeu dessine une image à la forme de l'écran au lieu du 16:9. Plus haute : plus de pixels, un peu plus de GPU et de chaleur. « Portrait plein » étend l'image en portrait jusqu'en haut de l'écran.",
-                                  env: "DM_SCREEN_ASPECT", rows: lr,
-                                  [("auto", "Écran"), ("portrait-full", "Portrait plein"), ("1.43", "1,43:1"), ("0", "16:9")])
-                        row("Afficher les images par seconde", key: "show_fps", fallback: "1", [("0", "Non"), ("1", "Oui")])
-                        row("Vibrations (Haptics)", caption: inGame(.rumble),
-                            key: "phone_haptics", fallback: "1",
-                            [("1", "Activées"), ("0", "Coupées")])
-                        row("Multijoueur local", caption: "Joue avec d'autres appareils sur le même Wi-Fi (modes LAN et sans fil local du jeu). iOS demande l'accès au réseau local au lancement du jeu.",
-                            key: "lan_play", fallback: "0",
-                            [("0", "Non"), ("1", "Oui")])
-                    }
-                    .padding(16)
-                    Hairline()
-                    Button { withAnimation(.easeInOut(duration: 0.2)) { controlsOpen.toggle() } } label: {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Commandes").font(Theme.display(16, .medium)).foregroundStyle(Theme.text)
-                                Text("Vibrations, retour tactile, bouton menu, manettes").font(Theme.body(12)).foregroundStyle(Theme.muted)
+                    if searching {
+                        VStack(alignment: .leading, spacing: 16) {
+                            found("Profil rapide") { ProfilePicker(id: id, refresh: $refresh) }
+                            essentialRows(lr)
+                            controlsRows(lr)
+                            advancedRows
+                            experimentalRows
+                            if matchCount == 0 {
+                                Text("Aucun réglage trouvé.").font(Theme.body(13)).foregroundStyle(Theme.muted)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .accessibilityIdentifier("settings-search-none")
                             }
-                            Spacer(minLength: 8)
-                            Image(systemName: controlsOpen ? "chevron.up" : "chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.dim)
                         }
-                        .padding(.horizontal, 16).padding(.vertical, 13).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("game-settings-controls")
-                    if controlsOpen {
-                        Hairline()
-                        controlsSection(lr)
-                    }
-                    Hairline()
-                    Button { withAnimation(.easeInOut(duration: 0.2)) { advancedOpen.toggle() } } label: {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Avancé").font(Theme.display(16, .medium)).foregroundStyle(Theme.text)
-                                Text("Qualité 3D, shaders, mémoire et cadence").font(Theme.body(12)).foregroundStyle(Theme.muted)
-                            }
-                            Spacer(minLength: 8)
-                            Image(systemName: advancedOpen ? "chevron.up" : "chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.dim)
-                        }
-                        .padding(.horizontal, 16).padding(.vertical, 13).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("game-settings-advanced")
-                    if advancedOpen {
-                        Hairline()
-                        advancedSection
-                    }
-                    Hairline()
-                    Button { withAnimation(.easeInOut(duration: 0.2)) { experimentalOpen.toggle() } } label: {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Expérimental").font(Theme.display(16, .medium)).foregroundStyle(Theme.warn)
-                                Text("Profils Turbo/CoolBoost, FrameGen, Metal 4, format large").font(Theme.body(12)).foregroundStyle(Theme.muted)
-                            }
-                            Spacer(minLength: 8)
-                            Image(systemName: experimentalOpen ? "chevron.up" : "chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.dim)
-                        }
-                        .padding(.horizontal, 16).padding(.vertical, 13).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("game-settings-experimental")
-                    if experimentalOpen {
-                        Hairline()
-                        experimentalSection
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(16)
+                        .onPreferenceChange(SettingsMatchCount.self) { matchCount = $0 }
+                    } else {
+                        sections(lr)
                     }
                 }
                 .id(refresh)
@@ -1063,12 +1190,14 @@ struct GameSettingsCard: View {
         LocalizedStringKey(inGameText(s))
     }
 
-    private func subHeader(_ title: LocalizedStringKey) -> some View {
-        Text(title)
-            .font(Theme.body(11, .semibold))
-            .foregroundStyle(gameAccent)
-            .textCase(.uppercase)
-            .padding(.top, 4)
+    @ViewBuilder private func subHeader(_ title: LocalizedStringKey) -> some View {
+        if !searching {
+            Text(title)
+                .font(Theme.body(11, .semibold))
+                .foregroundStyle(gameAccent)
+                .textCase(.uppercase)
+                .padding(.top, 4)
+        }
     }
 
     private var psoNoWaitSelection: Binding<String> {
@@ -1125,180 +1254,217 @@ struct GameSettingsCard: View {
         )
     }
 
-    private var advancedSection: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            subHeader("Qualité & 3D")
-            row("Taille de la 3D", caption: "Fixe la taille du rendu 3D, avec ou sans MetalFX (un mode MetalFX la fixe déjà, et ce réglage l'emporte s'il est posé après). Pour les jeux qui acceptent une taille de rendu.",
-                key: "render_scale", fallback: "auto", after: { refresh += 1 },
-                [("auto", "Auto"), ("0.75", "75 %"), ("0.67", "67 %"), ("0.5", "50 %"), ("0.4", "40 %"), ("0.33", "33 %")])
-            if GameSettingsFile.supportsSwitch2(id) {
-                row("Échelle graphique Switch 2", caption: "Réduit le budget GPU natif des jeux Switch 2 (80 % ou Éco) : moins de bande passante mémoire et de chauffe.",
-                    key: "gfx_scale", fallback: "0", [("0", "100 %"), ("1", "80 %"), ("2", "Éco")])
-            }
-            row("Textures réduites", caption: "Saute les plus grandes versions des textures (un à trois niveaux) : moins de mémoire, moins de netteté.",
-                key: "mip_skip", fallback: "off", [("off", "Non"), ("1", "1 niveau"), ("2", "2 niveaux"), ("3", "3 niveaux")])
-            row("Détail des textures (LOD)", caption: "Décale les textures 3D vers des niveaux plus légers : moins de bande passante GPU et de chauffe.",
-                key: "lod_bias", fallback: "auto", [("auto", "Auto"), ("0", "Normal"), ("0.5", "+0,5"), ("1.0", "+1"), ("2.0", "+2")])
-            row("Filtrage anisotrope", caption: "Rend les sols et textures en angle rasant beaucoup plus nets pour un coût GPU quasi nul sur Apple Silicon (ignore le pixel art et les ombres).",
-                key: "aniso", fallback: "auto", after: {
-                    if let v = GameSettingsFile.value(id, "aniso"), v != "auto" {
-                        GameSettingsFile.remove(id, keys: ["aniso_cap"])
-                    }
-                    refresh += 1
-                }, [("auto", "Auto"), ("4", "4×"), ("8", "8×"), ("16", "16×")])
-            row("Netteté (RCAS)", caption: LocalizedStringKey(String(localized: "Accentue les détails de l'image finale (filtre RCAS 5 taps, compatible MetalFX) sans flou sur les zones plates.") + "\n" + inGameText(.sharpness)),
-                key: "present_sharp", fallback: "0", [("0", "Non"), ("0.25", "Légère"), ("0.5", "Moyenne"), ("0.75", "Forte"), ("1.0", "Max")])
-            if vm.supportsUnreal {
-                row("Pool textures Unreal Engine", caption: "Uniquement pour les jeux Unreal Engine (sans effet ailleurs) : agrandit r.Streaming.PoolSize pour éviter les textures floues. Prudence au-delà de 512–768 Mo sur iPhone 8 Go.",
-                    key: "ue_tex_pool", fallback: "auto", [("auto", "Auto"), ("0", "Jeu"), ("512", "512 Mo"), ("768", "768 Mo"), ("1024", "1 Go")])
-                row("Distance d'affichage (Unreal)", caption: "Uniquement pour les jeux Unreal Engine : réduit la distance de vue, le feuillage et les ombres (sans effet ailleurs).",
-                    key: "ue_view_distance", fallback: "auto", [("auto", "Auto"), ("0.4", "40 %"), ("0.6", "60 %"), ("0.8", "80 %"), ("1.0", "100 %")])
-                row("Textures distantes (Unreal)", caption: "Uniquement pour les jeux Unreal Engine : règle r.MipMapLODBias pour alléger les textures.",
-                    key: "ue_lod_bias", fallback: "auto", [("auto", "Auto"), ("0", "Jeu"), ("1", "+1"), ("2", "+2")])
-            }
-
-            subHeader("Shaders & Mémoire")
-            if !ExportedGame.isPlayer {
-                row("Shaders manquants en partie", caption: "Quand un shader n'a pas été préparé : attendre sa traduction, continuer sans lui, ou ne rien traduire.",
-                    key: "DM_LIVE_SHADERS", fallback: "pause", [("pause", "Attendre"), ("skip", "Continuer"), ("off", "Aucun")])
-            }
-            row("Préparation pendant la partie", caption: "Prépare en arrière-plan les shaders qui vont servir. « Vus » ne prépare que ceux de cet \(DeviceCompat.deviceWord).",
-                key: "prewarm", fallback: "auto", [("auto", "Auto"), ("off", "Aucune"), ("user", "Vus"), ("low", "Douce"), ("fast", "Rapide")])
-            row("Pré-chargement des shaders", caption: "Activé : charge les bibliothèques en arrière-plan dès qu'une scène se crée. Coupé : économise CPU et RAM au lancement (utile sur les gros jeux).",
-                key: "shader_prefetch", fallback: "auto", [("auto", "Auto"), ("1", "Activé"), ("0", "Coupé")])
-            row("Pré-compilation au lancement", caption: "Part des pipelines compilés avant la première image (écran de progression). « 5 % » ou « 8 % » évite le figeage écran noir sur les vidéos d'intro des gros jeux comme Ocarina of Time.",
-                key: "pso_head", fallback: "auto", [("auto", "Auto"), ("5", "5 %"), ("8", "8 %")])
-            Segmented(
-                label: "Compilation sans blocage",
-                caption: "Auto : l'app choisit pour ce jeu (elle attend les pipelines, sauf pour les très grosses listes de shaders). 16 / 33 / 50 ms : l'image continue sans figer pendant qu'un pipeline compile, avec ce budget par image ; un dessin peut manquer le temps de la compilation.",
-                options: [("off", "Non"), ("auto", "Auto"), ("16", "16 ms"), ("33", "33 ms"), ("50", "50 ms")],
-                selection: psoNoWaitSelection
-            )
-            row("Mode mémoire GPU basse (anti-Jetsam)", caption: "Réduit les buffers d'upload (8/16 Mo), libère les cibles inutilisées au bout d'1 s et limite à 2 allocators. Très recommandé si tu actives Metal 4 ou si un gros jeu ferme par manque de RAM.",
-                key: "low_memory", fallback: "auto", [("auto", "Auto"), ("1", "Activé"), ("0", "Non")])
-
-            subHeader("Cadence & Latence")
-            row("Rattrapage de cadence (Payback)", caption: "Coupé : après une frame lente, le jeu n'accélère pas brutalement pour rattraper le retard (supprime les micro-saccades à 30 images/s sur Ocarina of Time).",
-                key: "fps_payback", fallback: "on", [("on", "Activé"), ("off", "Coupé")])
-            Segmented(
-                label: "Présentation & latence",
-                caption: "Fluide (3×) lisse les mouvements (+1 frame de latence). Basse / Min 1f réduit le délai commandes → écran (~16 ms à 60 i/s).",
-                options: [("auto", "Auto"), ("smooth", "Fluide (3×)"), ("low", "Basse"), ("min", "Min 1f")],
-                selection: presentLatencySelection
-            )
-            row("Bridage thermique 30 FPS", caption: "Par défaut, iOS/moteur verrouille à 30 FPS dès que l'\(DeviceCompat.deviceWord) chauffe (état sérieux). « Coupé » lève ce bridage pour garder 40/60 FPS si tu joues avec un ventilateur MagSafe.",
-                key: "thermal_cap", fallback: "auto", [("auto", "Auto"), ("1", "Activé"), ("0", "Coupé")])
-            if GameSettingsFile.supportsDynamicResolution(id) {
-                row("Lissage de résolution", caption: "Nombre d'images par seconde de montée/descente progressive pour la résolution dynamique (0 = immédiat).",
-                    key: "res_trickle", fallback: "auto", [("auto", "Auto"), ("0", "0"), ("1", "1"), ("2", "2"), ("4", "4")])
-            }
-        }
-        .padding(16)
+    /// The frame rate row's caption: with a generic 40 on offer, say it works on some games only.
+    private var fpsCaption: LocalizedStringKey {
+        guard GameSettingsFile.supports40(id), GameSettingsFile.fps40IsGeneric(id) else { return inGame(.fpsCap) }
+        return LocalizedStringKey(inGameText(.fpsCap) + "\n" + String(localized: "40 sur écran 120 Hz : seulement certains jeux le prennent (les autres gardent leur cadence) ; un jeu dont la logique est calée sur 30/60 peut tourner plus lentement."))
     }
 
-    private var experimentalSection: some View {
+    @ViewBuilder private var advancedRows: some View {
+        subHeader("Qualité & 3D")
+        row("Taille de la 3D", caption: "Fixe la taille du rendu 3D, avec ou sans MetalFX (un mode MetalFX la fixe déjà, et ce réglage l'emporte s'il est posé après). Pour les jeux qui acceptent une taille de rendu.",
+            key: "render_scale", fallback: "auto", after: { refresh += 1 },
+            [("auto", "Auto"), ("0.75", "75 %"), ("0.67", "67 %"), ("0.5", "50 %"), ("0.4", "40 %"), ("0.33", "33 %")])
+        if GameSettingsFile.supportsSwitch2(id) {
+            row("Échelle graphique Switch 2", caption: "Réduit le budget GPU natif des jeux Switch 2 (80 % ou Éco) : moins de bande passante mémoire et de chauffe.",
+                key: "gfx_scale", fallback: "0", [("0", "100 %"), ("1", "80 %"), ("2", "Éco")])
+        }
+        row("Textures réduites", caption: "Saute les plus grandes versions des textures (un à trois niveaux) : moins de mémoire, moins de netteté.",
+            key: "mip_skip", fallback: "off", [("off", "Non"), ("1", "1 niveau"), ("2", "2 niveaux"), ("3", "3 niveaux")])
+        row("Détail des textures (LOD)", caption: "Décale les textures 3D vers des niveaux plus légers : moins de bande passante GPU et de chauffe.",
+            key: "lod_bias", fallback: "auto", [("auto", "Auto"), ("0", "Normal"), ("0.5", "+0,5"), ("1.0", "+1"), ("2.0", "+2")])
+        row("Filtrage anisotrope", caption: "Rend les sols et textures en angle rasant beaucoup plus nets pour un coût GPU quasi nul sur Apple Silicon (ignore le pixel art et les ombres).",
+            key: "aniso", fallback: "auto", after: {
+                if let v = GameSettingsFile.value(id, "aniso"), v != "auto" {
+                    GameSettingsFile.remove(id, keys: ["aniso_cap"])
+                }
+                refresh += 1
+            }, [("auto", "Auto"), ("4", "4×"), ("8", "8×"), ("16", "16×")])
+        row("Lissage des bords (FXAA)", caption: "Adoucit les bords en escalier de l'image finale (FXAA), pour un petit coût GPU ; l'image peut être un peu plus douce.",
+            key: "present_aa", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        row("Couleurs", caption: "« Plage complète » corrige les jeux délavés (plage 16–235 étendue à 0–255). « Vif » sature pour les écrans OLED, « Cinéma » adoucit. Image SDR seulement : sans effet en HDR.",
+            key: "present_color", fallback: "off", [("off", "Non"), ("neutral", "Plage complète (jeux délavés)"), ("vivid", "Vif (OLED)"), ("cinema", "Cinéma (doux)")])
+        row("Filtre 2D", caption: "Pour jeux 2D/rétro : pixels nets (agrandissement entier, souvent 1× pour un jeu 720p sur iPhone), grille LCD ou écran CRT. Coupe MetalFX, le lissage et la netteté tant qu'il est actif.",
+            key: "present_filter", fallback: "off", [("off", "Non"), ("integer", "Pixels nets"), ("lcd", "LCD"), ("crt", "CRT")])
+        row("Netteté (RCAS)", caption: LocalizedStringKey(String(localized: "Accentue les détails de l'image finale (filtre RCAS 5 taps, compatible MetalFX) sans flou sur les zones plates.") + "\n" + inGameText(.sharpness)),
+            key: "present_sharp", fallback: "0", [("0", "Non"), ("0.25", "Légère"), ("0.5", "Moyenne"), ("0.75", "Forte"), ("1.0", "Max")])
+        if vm.supportsUnreal {
+            row("Pool textures Unreal Engine", caption: "Uniquement pour les jeux Unreal Engine (sans effet ailleurs) : agrandit r.Streaming.PoolSize pour éviter les textures floues. Prudence au-delà de 512–768 Mo sur iPhone 8 Go.",
+                key: "ue_tex_pool", fallback: "auto", [("auto", "Auto"), ("0", "Jeu"), ("512", "512 Mo"), ("768", "768 Mo"), ("1024", "1 Go")])
+            row("Distance d'affichage (Unreal)", caption: "Uniquement pour les jeux Unreal Engine : réduit la distance de vue, le feuillage et les ombres (sans effet ailleurs).",
+                key: "ue_view_distance", fallback: "auto", [("auto", "Auto"), ("0.4", "40 %"), ("0.6", "60 %"), ("0.8", "80 %"), ("1.0", "100 %")])
+            row("Textures distantes (Unreal)", caption: "Uniquement pour les jeux Unreal Engine : règle r.MipMapLODBias pour alléger les textures.",
+                key: "ue_lod_bias", fallback: "auto", [("auto", "Auto"), ("0", "Jeu"), ("1", "+1"), ("2", "+2")])
+        }
+
+        subHeader("Shaders & Mémoire")
+        if !ExportedGame.isPlayer {
+            row("Shaders manquants en partie", caption: "Quand un shader n'a pas été préparé : attendre sa traduction, continuer sans lui, ou ne rien traduire.",
+                key: "DM_LIVE_SHADERS", fallback: "pause", [("pause", "Attendre"), ("skip", "Continuer"), ("off", "Aucun")])
+        }
+        row("Préparation pendant la partie", caption: "Prépare en arrière-plan les shaders qui vont servir. « Vus » ne prépare que ceux de cet \(DeviceCompat.deviceWord).",
+            key: "prewarm", fallback: "auto", [("auto", "Auto"), ("off", "Aucune"), ("user", "Vus"), ("low", "Douce"), ("fast", "Rapide")])
+        row("Pré-chargement des shaders", caption: "Activé : charge les bibliothèques en arrière-plan dès qu'une scène se crée. Coupé : économise CPU et RAM au lancement (utile sur les gros jeux).",
+            key: "shader_prefetch", fallback: "auto", [("auto", "Auto"), ("1", "Activé"), ("0", "Coupé")])
+        row("Pré-compilation au lancement", caption: "Part des pipelines compilés avant la première image (écran de progression). « 5 % » ou « 8 % » évite le figeage écran noir sur les vidéos d'intro des gros jeux comme Ocarina of Time.",
+            key: "pso_head", fallback: "auto", [("auto", "Auto"), ("5", "5 %"), ("8", "8 %")])
+        boundRow(
+            "Compilation sans blocage",
+            caption: "Auto : l'app choisit pour ce jeu (elle attend les pipelines, sauf pour les très grosses listes de shaders). 16 / 33 / 50 ms : l'image continue sans figer pendant qu'un pipeline compile, avec ce budget par image ; un dessin peut manquer le temps de la compilation.",
+            options: [("off", "Non"), ("auto", "Auto"), ("16", "16 ms"), ("33", "33 ms"), ("50", "50 ms")],
+            selection: psoNoWaitSelection
+        )
+        row("Mode mémoire GPU basse (anti-Jetsam)", caption: "Réduit les buffers d'upload (8/16 Mo), libère les cibles inutilisées au bout d'1 s et limite à 2 allocators. Très recommandé si tu actives Metal 4 ou si un gros jeu ferme par manque de RAM.",
+            key: "low_memory", fallback: "auto", [("auto", "Auto"), ("1", "Activé"), ("0", "Non")])
+        row("Limite de préchauffage des pipelines", caption: "Plafonne le nombre de pipelines préparés au lancement (DM_PSO_WARM_MAX). Une limite basse économise la RAM GPU et accélère le démarrage, au prix de quelques compilations pendant la partie. Sans effet avec les pipelines Metal 4.",
+            key: "pso_warm_max", fallback: "auto", [("auto", "Auto"), ("3000", "3 000"), ("6000", "6 000"), ("12000", "12 000"), ("20000", "20 000"), ("30000", "30 000"), ("0", "Illimité")])
+
+        subHeader("Cadence & Latence")
+        row("Rattrapage de cadence (Payback)", caption: "Coupé : après une frame lente, le jeu n'accélère pas brutalement pour rattraper le retard (supprime les micro-saccades à 30 images/s sur Ocarina of Time).",
+            key: "fps_payback", fallback: "on", [("on", "Activé"), ("off", "Coupé")])
+        boundRow(
+            "Présentation & latence",
+            caption: "Fluide (3×) lisse les mouvements (+1 frame de latence). Basse / Min 1f réduit le délai commandes → écran (~16 ms à 60 i/s) ; Min 1f est la basse latence à 2 images.",
+            options: [("auto", "Auto"), ("smooth", "Fluide (3×)"), ("low", "Basse"), ("min", "Min 1f")],
+            selection: presentLatencySelection
+        )
+        row("Bridage thermique 30 FPS", caption: "Par défaut, iOS/moteur verrouille à 30 FPS dès que l'\(DeviceCompat.deviceWord) chauffe (état sérieux). « Coupé » lève ce bridage pour garder 40/60 FPS si tu joues avec un ventilateur MagSafe.",
+            key: "thermal_cap", fallback: "auto", [("auto", "Auto"), ("1", "Activé"), ("0", "Coupé")])
+        if GameSettingsFile.supportsDynamicResolution(id) {
+            row("Lissage de résolution", caption: "Nombre d'images par seconde de montée/descente progressive pour la résolution dynamique (0 = immédiat).",
+                key: "res_trickle", fallback: "auto", [("auto", "Auto"), ("0", "0"), ("1", "1"), ("2", "2"), ("4", "4")])
+        }
+    }
+
+    @ViewBuilder private var experimentalRows: some View {
         let currentPreset = GameSettingsFile.value(id, "DM_PRESET") ?? GameSettingsFile.defaultPreset(for: id)
         let cols = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
-        return VStack(alignment: .leading, spacing: 16) {
-            Label("Options expérimentales ou à gain non mesuré : peuvent provoquer des artefacts, ralentir le jeu ou augmenter la chauffe.",
-                  systemImage: "exclamationmark.triangle.fill")
-                .font(Theme.body(11, .medium))
-                .foregroundStyle(Theme.warn)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.warn.opacity(0.12)))
+        if !searching {
+        Label("Options expérimentales ou à gain non mesuré : peuvent provoquer des artefacts, ralentir le jeu ou augmenter la chauffe.",
+              systemImage: "exclamationmark.triangle.fill")
+            .font(Theme.body(11, .medium))
+            .foregroundStyle(Theme.warn)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.warn.opacity(0.12)))
 
-            LazyVGrid(columns: cols, spacing: 8) {
-                ForEach(ProfilePicker.experimentalProfiles, id: \.key) { p in
-                    let on = currentPreset == p.key
-                    Button {
-                        let clearKeys = Set(GameSettingsFile.presetRows(currentPreset, for: id).keys)
-                            .union(GameSettingsFile.presetRows(p.key, for: id).keys)
-                        GameSettingsFile.remove(id, keys: Array(clearKeys))
-                        GameSettingsFile.set(id, "DM_PRESET", p.key)
-                        refresh += 1
-                    } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(p.title).font(Theme.body(13, .semibold)).foregroundStyle(on ? Theme.warn : Theme.text)
-                            Text(p.line).font(Theme.body(10)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-                        .padding(.horizontal, 10).padding(.vertical, 8)
-                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(on ? Theme.warn.opacity(0.14) : Theme.ground))
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(on ? Theme.warn.opacity(0.7) : Theme.line))
+        LazyVGrid(columns: cols, spacing: 8) {
+            ForEach(ProfilePicker.experimentalProfiles, id: \.key) { p in
+                let on = currentPreset == p.key
+                Button {
+                    let clearKeys = Set(GameSettingsFile.presetRows(currentPreset, for: id).keys)
+                        .union(GameSettingsFile.presetRows(p.key, for: id).keys)
+                    GameSettingsFile.remove(id, keys: Array(clearKeys))
+                    GameSettingsFile.set(id, "DM_PRESET", p.key)
+                    refresh += 1
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(p.title).font(Theme.body(13, .semibold)).foregroundStyle(on ? Theme.warn : Theme.text)
+                        Text(p.line).font(Theme.body(10)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("profile-\(p.key)")
+                    .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(on ? Theme.warn.opacity(0.14) : Theme.ground))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(on ? Theme.warn.opacity(0.7) : Theme.line))
                 }
-            }
-
-            row("Frame generation", caption: "Double la fluidité (30 → 60 ou 60 → 120 images/s sur écran 120 Hz) en interpolant une image intermédiaire.",
-                key: "framegen", fallback: "off", [("off", "Aucune"), ("on", "2× Qualité"), ("perf", "2× Perf."), ("ultra", "2× Ultra")])
-            if !ExportedGame.isPlayer {
-                row("Format large (Widescreen)",
-                    caption: "Étend le ratio 16:9 natif vers un format plus large (expérimental, selon le jeu). Nécessite de reconstruire le jeu (étape 2).",
-                    key: "widescreen_aspect", fallback: "off",
-                    [("off", "Non"), ("16:10", "16:10"), ("19.5:9", "19.5:9"), ("21:9", "21:9")])
-            }
-            row("Pipelines Metal 4 (expérimental)", caption: "« Bases » active les bases Metal 4 (~4 µs) et l'archive disque illimitée sans reconstruire le jeu. « Complet » ajoute les shaders hybrides anti-stutter (nécessite l'option build « Shaders hybrides Metal 4 »). Empreinte RAM plus élevée : risque d'arrêt Jetsam sur les gros jeux.",
-                key: "pso_mtl4", fallback: "auto", [("auto", "Auto"), ("bases", "Bases"), ("full", "Complet"), ("off", "Non")])
-            row("Mémoire GPU économisée (expérimental)", caption: "Garde certaines cibles de rendu hors de la mémoire. Peut abîmer l'image : à n'essayer qu'en cas de manque de mémoire.",
-                key: "memless", fallback: "0", [("0", "Non"), ("1", "Oui")])
-            Segmented(
-                label: "CoolBoost & cœurs éco",
-                caption: "Réduit l'attente active des threads. « Cœurs éco » (DM_QOS_MAP) peut ralentir le jeu à chaud (mesuré : 0,58× à l'état thermique sérieux).",
-                options: [("off", "Non"), ("balanced", "Équilibré"), ("max", "Max Éco"), ("qos", "Cœurs éco")],
-                selection: coolBoostSelection
-            )
-            row("Ignorer textures libérées (expérimental)", caption: "Expérimental, gain non mesuré : évite de recréer les textures libérées par le jeu. Peut causer des artefacts.",
-                key: "skip_retired", fallback: "0", [("0", "Non"), ("1", "Oui")])
-            let rows = GameSettingsFile.allEffectiveRows(id)
-            let feats = vm.gfxFeatures
-            if feats.shadows || (rows["skip_shadows"] ?? "0") != "0" {
-                row("Ombres dynamiques (expérimental)", caption: "Réduit la fréquence (1/2, 1/3) ou coupe les passes d'ombres profondeur carrées (≥ 512×512) pour alléger le GPU.",
-                    key: "skip_shadows", fallback: "0", [("0", "Auto"), ("rate2", "1/2"), ("rate3", "1/3"), ("1", "Off")])
-            }
-            if feats.trilinear || (rows["no_trilinear"] ?? "0") != "0" {
-                row("Filtrage bilinéaire (sans trilinéaire)", caption: "Expérimental : force le filtrage mipmap Nearest sur les surfaces 3D pour diviser par 2 les lectures de textures.",
-                    key: "no_trilinear", fallback: "0", [("0", "Non"), ("1", "Oui")])
-            }
-            if feats.aniso || (rows["aniso_cap"] ?? "auto") != "auto" {
-                row("Plafond d'anisotropie (expérimental)", caption: "Expérimental : limite l'anisotropie maximale des textures 3D pour réduire la bande passante mémoire.",
-                    key: "aniso_cap", fallback: "auto", after: {
-                        if let v = GameSettingsFile.value(id, "aniso_cap"), v != "auto" {
-                            GameSettingsFile.remove(id, keys: ["aniso"])
-                        }
-                        refresh += 1
-                    }, [("auto", "Jeu"), ("2", "2×"), ("1", "1×")])
-            }
-            if feats.tess || (rows["skip_tess"] ?? "0") != "0" {
-                row("Ignorer la tessellation (expérimental)", caption: "Expérimental : ignore les passes de tessellation (herbe, neige, déformation) pour éviter les pics GPU.",
-                    key: "skip_tess", fallback: "0", [("0", "Non"), ("1", "Oui")])
-            }
-            if feats.geo || (rows["skip_geo"] ?? "0") != "0" {
-                row("Ignorer les geometry shaders (expérimental)", caption: "Expérimental : ignore les geometry shaders émulés sur Metal (particules, fourrure, géométrie procédurale).",
-                    key: "skip_geo", fallback: "0", [("0", "Non"), ("1", "Oui")])
-            }
-            if feats.bloom || (rows["skip_bloom"] ?? "0") != "0" {
-                row("Couper le Bloom / Glow HDR (expérimental)", caption: "Expérimental : saute les passes HDR flottantes basse résolution (bloom, lueur) tout en protégeant l'auto-exposition.",
-                    key: "skip_bloom", fallback: "0", [("0", "Non"), ("1", "Oui")])
-            }
-            if feats.cubemap || (rows["skip_cubemap"] ?? "0") != "0" {
-                row("Ignorer les réflexions cubemap (expérimental)", caption: "Expérimental : ignore la mise à jour des sondes cubemap dynamiques chaque image.",
-                    key: "skip_cubemap", fallback: "0", [("0", "Non"), ("1", "Oui")])
-            }
-            row("Maintien de cadence (FPS Hold)", caption: "Expérimental, gain non mesuré : tente de lisser les chutes sous le plafond de cadence.",
-                key: "fps_hold", fallback: "1", [("1", "Oui"), ("0", "Non")])
-            if !feats.hasRuntimeFile {
-                Text("Lancez le jeu une fois pour détecter automatiquement ses effets GPU compatibles (bloom, cubemaps, ombres, tessellation…).")
-                    .font(Theme.body(11))
-                    .foregroundStyle(Theme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 4)
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("profile-\(p.key)")
             }
         }
-        .padding(16)
+        }
+
+        row("Frame generation", caption: "Double la fluidité (30 → 60 ou 60 → 120 images/s sur écran 120 Hz) en interpolant une image intermédiaire.",
+            key: "framegen", fallback: "off", [("off", "Aucune"), ("on", "2× Qualité"), ("perf", "2× Perf."), ("ultra", "2× Ultra")])
+        if !ExportedGame.isPlayer {
+            row("Format large (Widescreen)",
+                caption: "Étend le ratio 16:9 natif vers un format plus large (expérimental, selon le jeu). Nécessite de reconstruire le jeu (étape 2).",
+                key: "widescreen_aspect", fallback: "off",
+                [("off", "Non"), ("16:10", "16:10"), ("19.5:9", "19.5:9"), ("21:9", "21:9")])
+        }
+        row("Pipelines Metal 4 (expérimental)", caption: "« Bases » active les bases Metal 4 (~4 µs) et l'archive disque illimitée sans reconstruire le jeu. « Complet » ajoute les shaders hybrides anti-stutter (nécessite l'option build « Shaders hybrides Metal 4 »). Empreinte RAM plus élevée : risque d'arrêt Jetsam sur les gros jeux.",
+            key: "pso_mtl4", fallback: "auto", [("auto", "Auto"), ("bases", "Bases"), ("full", "Complet"), ("off", "Non")])
+        row("Mémoire GPU économisée (expérimental)", caption: "Garde certaines cibles de rendu hors de la mémoire. Peut abîmer l'image : à n'essayer qu'en cas de manque de mémoire.",
+            key: "memless", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        boundRow(
+            "CoolBoost & cœurs éco",
+            caption: "Réduit l'attente active des threads. « Cœurs éco » (DM_QOS_MAP) peut ralentir le jeu à chaud (mesuré : 0,58× à l'état thermique sérieux).",
+            options: [("off", "Non"), ("balanced", "Équilibré"), ("max", "Max Éco"), ("qos", "Cœurs éco")],
+            selection: coolBoostSelection
+        )
+        row("Ignorer textures libérées (expérimental)", caption: "Expérimental, gain non mesuré : évite de recréer les textures libérées par le jeu. Peut causer des artefacts.",
+            key: "skip_retired", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        let rows = GameSettingsFile.allEffectiveRows(id)
+        let feats = vm.gfxFeatures
+        if feats.shadows || (rows["skip_shadows"] ?? "0") != "0" {
+            row("Ombres dynamiques (expérimental)", caption: "Réduit la fréquence (1/2, 1/3) ou coupe les passes d'ombres profondeur carrées (≥ 512×512) pour alléger le GPU.",
+                key: "skip_shadows", fallback: "0", [("0", "Auto"), ("rate2", "1/2"), ("rate3", "1/3"), ("1", "Off")])
+        }
+        if feats.trilinear || (rows["no_trilinear"] ?? "0") != "0" {
+            row("Filtrage bilinéaire (sans trilinéaire)", caption: "Expérimental : force le filtrage mipmap Nearest sur les surfaces 3D pour diviser par 2 les lectures de textures.",
+                key: "no_trilinear", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        }
+        if feats.aniso || (rows["aniso_cap"] ?? "auto") != "auto" {
+            row("Plafond d'anisotropie (expérimental)", caption: "Expérimental : limite l'anisotropie maximale des textures 3D pour réduire la bande passante mémoire.",
+                key: "aniso_cap", fallback: "auto", after: {
+                    if let v = GameSettingsFile.value(id, "aniso_cap"), v != "auto" {
+                        GameSettingsFile.remove(id, keys: ["aniso"])
+                    }
+                    refresh += 1
+                }, [("auto", "Jeu"), ("2", "2×"), ("1", "1×")])
+        }
+        if feats.tess || (rows["skip_tess"] ?? "0") != "0" {
+            row("Ignorer la tessellation (expérimental)", caption: "Expérimental : ignore les passes de tessellation (herbe, neige, déformation) pour éviter les pics GPU.",
+                key: "skip_tess", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        }
+        if feats.geo || (rows["skip_geo"] ?? "0") != "0" {
+            row("Ignorer les geometry shaders (expérimental)", caption: "Expérimental : ignore les geometry shaders émulés sur Metal (particules, fourrure, géométrie procédurale).",
+                key: "skip_geo", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        }
+        if feats.bloom || (rows["skip_bloom"] ?? "0") != "0" {
+            row("Couper le Bloom / Glow HDR (expérimental)", caption: "Expérimental : saute les passes HDR flottantes basse résolution (bloom, lueur) tout en protégeant l'auto-exposition.",
+                key: "skip_bloom", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        }
+        if feats.cubemap || (rows["skip_cubemap"] ?? "0") != "0" {
+            row("Ignorer les réflexions cubemap (expérimental)", caption: "Expérimental : ignore la mise à jour des sondes cubemap dynamiques chaque image.",
+                key: "skip_cubemap", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        }
+        row("Maintien de cadence (FPS Hold)", caption: "Expérimental, gain non mesuré : tente de lisser les chutes sous le plafond de cadence.",
+            key: "fps_hold", fallback: "1", [("1", "Oui"), ("0", "Non")])
+        if GameSettingsFile.supportsSupersample(id) || ["1.25", "1.5", "2.0"].contains(rows["render_scale"] ?? "") {
+            row("Suréchantillonnage (expérimental)", caption: "Rend la 3D plus grande que l'écran du jeu pour une image plus fine : bien plus de GPU, de chaleur et de mémoire. Seulement Tears of the Kingdom, Breath of the Wild 1.9.0 et Hades II.",
+                key: "render_scale", fallback: "auto", after: { refresh += 1 },
+                [("auto", "Auto"), ("1.25", "125 %"), ("1.5", "150 %"), ("2.0", "200 %")])
+        }
+        row("MetalFX temporel (expérimental)", caption: "Avec un mode MetalFX : remplace l'agrandissement par sa version temporelle. Les jeux Switch ne donnent pas leurs mouvements : traînées possibles quand ça bouge.",
+            key: "mfx_temporal", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        row("Interpolation MetalFX (expérimental)", caption: "Test seulement : vérifie si l'appareil saurait interpoler et l'écrit dans le log ; aucune image n'est ajoutée.",
+            key: "mfx_interp", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        row("Passes de rendu inutiles (expérimental)", caption: "« Audit » note seulement dans le log les passes qui semblent sans effet ; « Oui » les saute : un effet peut disparaître.",
+            key: "pass_trim", fallback: "0", [("0", "Non"), ("audit", "Audit"), ("1", "Oui")])
+        row("Textures compressées avec perte (expérimental)", caption: "Compresse les textures pour gagner de la mémoire, au prix d'un peu de finesse ; gain non mesuré.",
+            key: "tex_lossy", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        row("Textures adaptatives (expérimental)", caption: "Baisse la qualité des textures quand la mémoire manque ; gain non mesuré.",
+            key: "tex_adaptive", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        row("Textures nettes en échelle réduite", caption: "Quand l'échelle de rendu est réduite, garde les textures nettes (LOD bias négatif, filtrage anisotrope 8×). Sans effet en pleine échelle.",
+            key: "lod_bias_auto", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        row("Dithering anti-banding (SDR)", caption: "Ajoute un grain imperceptible pour supprimer les escaliers de dégradé dans les ciels et ombres.",
+            key: "present_dither", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        row("Couper le son du jeu", caption: "Lance le jeu en mode muet (DM_AUDIO_MUTE).",
+            key: "audio_mute", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        row("Souris virtuelle Switch 2", caption: "Émule la souris Joy-Con 2 via le tactile ou un pointeur quand le jeu la demande.",
+            key: "virtual_nmouse", fallback: "1", [("1", "Oui"), ("0", "Non")])
+        row("Compression GPU BC → ASTC", caption: "Sur iPhone sans BC matériel (avant A17 Pro) : « Tout » convertit BC1–BC3 en ASTC 4×4, « BC1 » seulement BC1, « Non » décompresse tout en RGBA.",
+            key: "no_bc_astc", fallback: "auto", [("auto", "Auto"), ("all", "Tout"), ("bc1", "BC1"), ("0", "Non")])
+        row("Purge mémoire avant lancement", caption: "Libère la RAM physique avant de charger un gros jeu (garde 1,2 Go de marge) pour réduire les arrêts iOS Jetsam.",
+            key: "mem_purge_mb", fallback: "0", [("0", "Non"), ("2048", "2 Go"), ("4096", "4 Go")])
+        if !feats.hasRuntimeFile, !searching {
+            Text("Lancez le jeu une fois pour détecter automatiquement ses effets GPU compatibles (bloom, cubemaps, ombres, tessellation…).")
+                .font(Theme.body(11))
+                .foregroundStyle(Theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 4)
+        }
     }
 
     @ViewBuilder private var adviceBlock: some View {

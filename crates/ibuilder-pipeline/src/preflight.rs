@@ -1,9 +1,9 @@
 //! Checks of a game's ExeFS BEFORE stage 2 spends time on it, and the hints that turn a rewriter's low-level failure into something a player can act on.
 //!
 //! Why this exists (device log, 2026-11-19): Mario Kart 8 Deluxe from a merged XCI failed at stage 2 with `KeyError: 2`. The package carries the 4.0.0 update beside the
-//! base game; the extractor read the base game (1.0.0), whose `main` is a 32-bit AArch32 program (`main.npdm` Is64BitInstruction = 0). The rewriter (and the engine's host)
-//! handle AArch64 only, so it tripped on the first thing it parses (the unwind table pointer encodings) and said nothing useful. A 32-bit program cannot run on an iPhone at all
-//! (Apple's A-series cores have no AArch32), so the right answer is an early, plain refusal that says what the file is and what to try, not a parser error minutes later.
+//! base game; the extractor read the base game (1.0.0), whose `main` is a 32-bit AArch32 program (`main.npdm` Is64BitInstruction = 0). A 32-bit title is built when
+//! its profile declares `arch 32` (AOT-translated via `arm32_xlate`): the engine's own, or the one the profile stage guessed (a warning says it is experimental); a 32-bit program
+//! whose table says neither gets an early, plain refusal instead of a parser error minutes later.
 //!
 //! * `check` looks at `main.npdm` (the process flags) and the modules' NSO headers (build ids against the profile's `build` rows) and returns findings; a `fatal` one stops the chain.
 //! * `rewrite_hint` adds a sentence to a rewriter failure whose text is a known low-level signature (`KeyError: <n>` from the unwind table, a missing MOD0, ...).
@@ -63,6 +63,18 @@ pub fn known_builds(game_tsv: &str) -> Vec<(String, Vec<(String, String)>)> {
     out
 }
 
+/// Whether a `game.tsv` declares `arch\t32` (32-bit ARM profile translated via `arm32_xlate`).
+pub fn profile_is_arm32(game_tsv: &str) -> bool {
+    game_tsv.lines().any(|line| {
+        let clean = line.split('#').next().unwrap_or("").trim();
+        let mut cols = clean.split('\t');
+        cols.next().map(str::trim) == Some("arch") && cols.next().map(str::trim) == Some("32")
+    })
+}
+
+/// The first words of a guessed game table (`ibuilder_profile::derive`).
+const PROVISIONAL_HEAD: &str = "# Provisional game profile";
+
 /// `check(exe_dir, modules, game_tsv)`: the findings for the ExeFS in `exe_dir` (the game table's text is optional: without it the build ids are not compared).
 pub fn check(exe_dir: &Path, modules: &[String], game_tsv: Option<&str>) -> Vec<Finding> {
     let mut out = Vec::new();
@@ -73,21 +85,34 @@ pub fn check(exe_dir: &Path, modules: &[String], game_tsv: Option<&str>) -> Vec<
 
     if let Some((is64, space)) = npdm.as_deref().and_then(npdm_flags)
         && !is64
+        && !game_tsv.is_some_and(profile_is_arm32)
     {
         let id = main_id
             .as_deref()
             .map(|i| format!(", main build id {i}"))
             .unwrap_or_default();
         out.push(Finding {
-                fatal: true,
-                code: "aarch32",
-                text: format!(
-                    "this game's code is a 32-bit (AArch32) program (main.npdm: Is64BitInstruction = 0, address space type {space}{id}); the rewriter and the engine's host handle AArch64 only, and Apple's A-series cores \
-                     cannot run 32-bit ARM code at all. If this package also carries an update, that update was probably left out and only the base game was read: import the update as a file of its own \
-                     (a newer build of the same title may be 64-bit); otherwise this title cannot be built here"
-                ),
-            });
-        return out; // nothing after this is meaningful for a 32-bit program
+            fatal: true,
+            code: "aarch32",
+            text: format!(
+                "this game's code is a 32-bit (AArch32) program (main.npdm: Is64BitInstruction = 0, address space type {space}{id}) and is not yet supported by the engine (no `arch 32` profile). \
+                 If this package also carries an update, that update was probably left out and only the base game was read: import the update as a file of its own \
+                 (a newer build of the same title may be 64-bit)"
+            ),
+        });
+        return out; // nothing after this is meaningful for an unsupported 32-bit program
+    }
+
+    if let Some((false, _)) = npdm.as_deref().and_then(npdm_flags)
+        && game_tsv.is_some_and(|t| t.starts_with(PROVISIONAL_HEAD))
+    {
+        out.push(Finding {
+            fatal: false,
+            code: "aarch32-experimental",
+            text: "EXPERIMENTAL: this game's code is a 32-bit (AArch32) program and the engine has no profile for it: the code is translated with a guessed profile; the game may not start, or stop on an \
+                   instruction the translator does not know"
+                .into(),
+        });
     }
 
     if let (Some(tsv), Some(id)) = (game_tsv, main_id.as_deref()) {
@@ -105,12 +130,14 @@ pub fn check(exe_dir: &Path, modules: &[String], game_tsv: Option<&str>) -> Vec<
                     .map(|(label, _)| label.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
+                // never a refusal, 32-bit games included: the game may well run without its update (Ni no Kuni 1.0.0 does). The app recommends the update
+                // on the game page (UpdateSelectionLogic.recommendation); what the translator does not know stops the game with its own message.
                 out.push(Finding {
                     fatal: false,
                     code: "unknown-build",
                     text: format!(
-                        "main's build id {id} is not one of the builds this game's profile knows ({list}): this is another version (the base game without its update, or a newer update); the profile's \
-                         build-specific settings and patches may not apply to it"
+                        "update recommended: main's build id {id} is not one of the builds this game's profile knows ({list}): this is another version (the base game without its update, or a newer \
+                         update); the build goes on, but the profile's build-specific settings and patches may not apply to it"
                     ),
                 });
             }
@@ -218,11 +245,52 @@ mod tests {
         assert!(f[0].fatal && f[0].code == "aarch32");
         assert!(
             f[0].text.contains("32-bit (AArch32)")
+                && f[0].text.contains("not yet supported by the engine")
                 && f[0].text.contains("b5c39b5b7c62a88ec25fa897858c874e")
                 && f[0].text.contains("update"),
             "{}",
             f[0].text
         );
+    }
+
+    #[test]
+    fn a_32_bit_program_with_arch_32_profile_passes_preflight() {
+        let bid = [
+            0xc3, 0x2b, 0x29, 0xcb, 0x5f, 0xba, 0x96, 0xd9, 0xcb, 0xae, 0x59, 0x27, 0x95, 0x1d,
+            0x35, 0x89,
+        ];
+        let d = dir(&[("main.npdm", npdm(0x4)), ("main", nso(bid))]);
+        let tsv = "title_id\t0100E5600D446000\narch\t32\nbuild\tv131072\t1.0.2\tmain=c32b29cb5fba96d9cbae5927951d3589\n";
+        assert!(
+            check(d.path(), &["main".into()], Some(tsv)).is_empty(),
+            "known arch 32 build must pass preflight"
+        );
+        // Another build (the base game without its update) on an arch 32 profile is built too, with a warning that names the known version.
+        let other = dir(&[("main.npdm", npdm(0x4)), ("main", nso([0xaa; 16]))]);
+        let f = check(other.path(), &["main".into()], Some(tsv));
+        assert_eq!(f.len(), 1);
+        assert!(
+            !f[0].fatal
+                && f[0].code == "unknown-build"
+                && f[0].text.contains("1.0.2 (v131072)")
+                && f[0].text.contains("update recommended"),
+            "{f:?}"
+        );
+        // A guessed `arch 32` table is built too, and said to be experimental.
+        let guessed = format!("{PROVISIONAL_HEAD} (derived)\n{tsv}");
+        let f = check(d.path(), &["main".into()], Some(&guessed));
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(
+            !f[0].fatal
+                && f[0].code == "aarch32-experimental"
+                && f[0].text.contains("EXPERIMENTAL"),
+            "{f:?}"
+        );
+        // Same binary against a profile without `arch 32` is still refused as fatal aarch32.
+        let no_arch = "title_id\t0100E5600D446000\nbuild\tv131072\t1.0.2\tmain=c32b29cb5fba96d9cbae5927951d3589\n";
+        let f2 = check(d.path(), &["main".into()], Some(no_arch));
+        assert_eq!(f2.len(), 1);
+        assert!(f2[0].fatal && f2[0].code == "aarch32", "{f2:?}");
     }
 
     #[test]

@@ -8,7 +8,7 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -20,6 +20,9 @@ use sha2::{Digest, Sha256};
 use crate::error::{Error, Result};
 use crate::pake::{RecordType, SecureChannel, validate_pairing_code, write_raw_record};
 use crate::proto::{MAX_DATA_BYTES, MAX_FRAME_PAYLOAD, MAX_LIST_ENTRIES, MAX_STRING};
+use crate::server::{
+    AcceptErrorAction, DEFAULT_MAX_CONNECTIONS, classify_accept_error, try_acquire_slot,
+};
 
 /// Artifact categories transferred from iPhone to iPad for a game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +89,8 @@ pub struct PeerServerOptions {
     pub write_timeout: Duration,
     /// Maximum failed pairing attempts before locking out the pairing session.
     pub max_failed_attempts: usize,
+    /// Cap on simultaneous peer handler threads (same default as v1 server).
+    pub max_connections: usize,
 }
 
 impl Default for PeerServerOptions {
@@ -94,6 +99,7 @@ impl Default for PeerServerOptions {
             read_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(30),
             max_failed_attempts: 5,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
         }
     }
 }
@@ -474,12 +480,18 @@ impl PeerServer {
         let handle = thread::Builder::new()
             .name(format!("ibfl0002-peer-{local_addr}"))
             .spawn(move || {
+                let active = Arc::new(AtomicUsize::new(0));
                 while !shutdown_bg.load(Ordering::Acquire) {
                     match self.listener.accept() {
-                        Ok((stream, _)) => {
+                        Ok((stream, peer)) => {
                             if shutdown_bg.load(Ordering::Acquire) {
                                 break;
                             }
+                            let Some(slot) = try_acquire_slot(&active, self.opts.max_connections)
+                            else {
+                                let _ = stream.shutdown(Shutdown::Both);
+                                continue;
+                            };
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_nodelay(true);
                             let _ = stream.set_read_timeout(Some(self.opts.read_timeout));
@@ -488,14 +500,32 @@ impl PeerServer {
                             let src = self.source.clone();
                             let opts = self.opts.clone();
                             let failed = failed_bg.clone();
-                            let _ = thread::spawn(move || {
-                                handle_peer_conn(stream, &code, &src, &opts, &failed);
-                            });
+                            if let Err(e) = thread::Builder::new()
+                                .name(format!("ibfl0002-conn-{peer}"))
+                                .spawn(move || {
+                                    let _slot = slot;
+                                    handle_peer_conn(stream, &code, &src, &opts, &failed);
+                                })
+                            {
+                                eprintln!("ibfl0002: {peer}: failed to spawn handler thread: {e}");
+                                thread::sleep(Duration::from_millis(50));
+                                continue;
+                            }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(10));
                         }
-                        Err(_) => break,
+                        Err(e) => match classify_accept_error(&e) {
+                            AcceptErrorAction::Continue => {}
+                            AcceptErrorAction::Backoff => {
+                                eprintln!("ibfl0002: accept resource pressure: {e}");
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                            AcceptErrorAction::Fatal => {
+                                eprintln!("ibfl0002: fatal accept error: {e}");
+                                break;
+                            }
+                        },
                     }
                 }
             })?;
@@ -834,5 +864,49 @@ mod tests {
         let err =
             encode_list_response(&src).expect_err("a list past MAX_FRAME_PAYLOAD must be refused");
         assert!(err.to_string().contains("file list too large"), "{err}");
+    }
+
+    #[test]
+    fn peer_server_enforces_max_connections_and_recovers_after_release() {
+        let src = PeerGameSource {
+            title_id: "0100CAFE00001000".into(),
+            built_slot_dir: None,
+            shader_pack_dir: None,
+            saves_dir: None,
+        };
+        let opts = PeerServerOptions {
+            read_timeout: Duration::from_secs(2),
+            write_timeout: Duration::from_secs(2),
+            max_connections: 1,
+            ..Default::default()
+        };
+        let server =
+            PeerServer::bind("127.0.0.1:0".parse().unwrap(), "123456".into(), &src, opts).unwrap();
+        let addr = server.local_addr();
+        let handle = server.spawn().unwrap();
+
+        // Hold the only available connection slot open without sending ClientHello.
+        let holder = TcpStream::connect(addr).unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        // A second peer must be closed immediately because the slot cap is 1.
+        let mut rejected = TcpStream::connect(addr).unwrap();
+        rejected
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut buf = [0u8; 1];
+        let n = rejected.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "second connection should be closed when limit=1");
+        drop(rejected);
+
+        // Once the first connection closes, the slot is freed and a paired client succeeds.
+        drop(holder);
+        thread::sleep(Duration::from_millis(50));
+        let mut client = PeerClient::connect(addr, "123456", PeerClientOptions::default()).unwrap();
+        let (tid, list) = client.list_artifacts().unwrap();
+        assert_eq!(tid, "0100CAFE00001000");
+        assert!(list.is_empty());
+
+        handle.stop();
     }
 }

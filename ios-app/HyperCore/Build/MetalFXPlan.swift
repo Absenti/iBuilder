@@ -306,16 +306,34 @@ struct MetalFXPlan: Equatable {
                            drawableFormat: drawableFormat, reason: reason)
     }
 
-    /// The line the HUD and Réglages print.
-    var summary: String {
+    private var barsText: String { "\(geometry.barsLeft)/\(geometry.barsRight)/\(geometry.barsTop)/\(geometry.barsBottom)" }
+
+    /// The line the HUD and the logs print (French, like every log line).
+    var summary: String { summaryLine(bars: "bandes \(barsText)", framebufferOnly: framebufferOnly ? "OUI" : "NON") }
+
+    /// The same line for Réglages, in the app's language.
+    var displaySummary: String {
+        summaryLine(bars: String(localized: "bandes \(barsText)"), framebufferOnly: framebufferOnly ? "YES" : "NO")
+    }
+
+    /// `reason` for Réglages, in the app's language (the card only asks A2: accepted, or demoted to A1).
+    var displayReason: String {
+        guard requested == .a2Direct else { return reason }
+        switch mode {
+        case .a1Pillarbox: return String(localized: "A2 exige que l'image remplisse le drawable (bandes \(barsText)) : A1 retenu")
+        case .a2Direct: return String(localized: "le scaler écrit le drawable")
+        case .off: return reason
+        }
+    }
+
+    private func summaryLine(bars: String, framebufferOnly: String) -> String {
         let g = geometry
-        let bars = "bandes \(g.barsLeft)/\(g.barsRight)/\(g.barsTop)/\(g.barsBottom)"
         if mode == .off {
             return "MetalFX off · drawable \(g.drawableW)×\(g.drawableH)"
         }
         return "MetalFX \(mode.label) · drawable \(g.drawableW)×\(g.drawableH)"
             + " · image \(g.width)×\(g.height)+\(g.x)+\(g.y) · mfxOutTex \(g.width)×\(g.height)"
-            + " · \(bars) · framebufferOnly \(framebufferOnly ? "OUI" : "NON")"
+            + " · \(bars) · framebufferOnly \(framebufferOnly)"
     }
 }
 

@@ -262,3 +262,16 @@ Base : `LNPANDY/NX2Apple` `3eaf86bcc8d63cde906347724abfc11e9414153a` (`main`), m
 **Contrôles** (M1 Pro) : `build-host-next.sh device` **94/94** objets, chaîne `1c374d88f11f`, exports 3 331 -> 3 945 (aucun perdu hors liste permise), 21 symboles de l'app exportés, 134 noms `DM_*` de l'app : aucun perdu ; bouche-trous 12 -> **7**, les mêmes 7 que l'hôte neuf précédent. Tests ciblés (pas toute la suite) : `gfx` `pso_warm`, `pso_prewarm`, `pkg_evict`, `shmap_warm`, `vk_spirv`, `vk_msl_src`, `vk_compute`, `pso_skip_safe`, `sparse_pool_cache`, `pso_warm_stall`, `pso_pending` ; hôte `t_ldn` (149), `t_lan_discovery` (54), `t_oodle`, `t_pad_hid` (186), `t_switch2` (178), `t_hid` (810), `t_haptics` : **tous passent**.
 
 **Pour l'utilisateur** : nouvelle chaîne, donc **chaque jeu est à reconstruire** (les sauvegardes restent). Le portage Rust de la chaîne (étape 3) doit suivre (`scripts/rust-shader-chain.txt`), comme au §9.6-1.
+
+## 11. Rebase sur NX2Apple `main` `ee669d76` / `nxnative` `fdbc3d0d` (2026-12-13)
+
+Base : `LNPANDY/NX2Apple` `ee669d76d012880d39549927ffc80b41fd2d5406` (`main`), moteur `seedds/nxnative` `fdbc3d0d49537524a6e18fb760927bca8e132545`, chaîne de shaders **`297be8ad2fb8`** (avant : `3eaf86bc`, `12809b7d0fa1`, chaîne `1c374d88f11f`).
+
+**Série** : les 4 patchs `base/`, les 86 patchs racine (`0412`–`0637`) et les 7 patchs `host/` (`0006`–`0014`) ont été rebasés à trois voies et exportés avec 0 fuzz / 0 offset. Résolutions notables : `nvn_mtl.m` (`sbq_trim` dans `0202`, `compile_only` dans `0412`/`0415`/`0558`/`0585`, `g_seg_work` dans `0542`/`0553`, `res_budget_pressure` dans `0613`, `cs_ro_publish` dans `host/0007`), et `t_pso_warm.m` (`0583`/`0597` : `warm_prepare` à 3 arguments).
+
+**Nouveau (`load/0213`)** : `engine-patches-next/load/0213-nx2apple-fdbc3d0-arm32-bridges.patch` génère `arm32_bridges_gen.h` via `dm/tools/gen_arm32_bridges.py` avant la compilation de l'hôte iOS (`hle_arm32.c`).
+
+**Chaîne Rust (étape 3)** : portée à `297be8ad2fb8` (`crates/ibuilder-shader/src/templates.rs` régénéré : `TG_FENCE` avec `mem_device | mem_threadgroup` et boucle HMMA déroulée ; `storage_subword_msl` ajouté dans `steps.rs` et câblé dans `post.rs`, `difftest.rs`, `finish/geometry.rs` ; `CHAIN` et `scripts/rust-shader-chain.txt` mis à `297be8ad2fb8`). SPIRV-Cross inchangé (`65302cea117c41f7`).
+
+**Contrôles** : `build-host-next.sh device` **97/97** objets, exports 3 331 -> 4 020 (aucun perdu hors liste permise), 21/21 symboles app, 155 `DM_*` vérifiés ; `build-host-next.sh simulator` 92/97 objets (5 sources appareil), exports 2 932 -> 3 365 (aucun perdu hors liste permise, `_mtl_pool_add` ajouté à `HOST_EXPORTS_ALLOW_LOST`), 19/19 symboles app. `cargo test` vert sur `ibuilder-shader`, `ibuilder-profile`, `hc-flags`, `ibuilder-shaderbuild`, `ibuilder-pipeline`.
+

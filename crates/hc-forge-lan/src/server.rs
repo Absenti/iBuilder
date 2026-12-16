@@ -175,7 +175,7 @@ impl Drop for ServerHandle {
     }
 }
 
-struct ConnectionSlot {
+pub(crate) struct ConnectionSlot {
     active: Arc<AtomicUsize>,
 }
 
@@ -185,7 +185,7 @@ impl Drop for ConnectionSlot {
     }
 }
 
-fn try_acquire_slot(active: &Arc<AtomicUsize>, limit: usize) -> Option<ConnectionSlot> {
+pub(crate) fn try_acquire_slot(active: &Arc<AtomicUsize>, limit: usize) -> Option<ConnectionSlot> {
     if limit == 0 {
         return None;
     }
@@ -201,6 +201,44 @@ fn try_acquire_slot(active: &Arc<AtomicUsize>, limit: usize) -> Option<Connectio
                 });
             }
             Err(next) => cur = next,
+        }
+    }
+}
+
+/// How an accept loop should react to a non-`WouldBlock` `TcpListener::accept` error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcceptErrorAction {
+    /// Per-peer or signal error (`Interrupted`, `ConnectionAborted`, `ConnectionReset`, `TimedOut`).
+    Continue,
+    /// Transient resource exhaustion (`OutOfMemory`, `EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`).
+    Backoff,
+    /// Fatal listener error (e.g. `EBADF`, `EINVAL`).
+    Fatal,
+}
+
+pub(crate) fn classify_accept_error(e: &std::io::Error) -> AcceptErrorAction {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::Interrupted
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionReset
+        | ErrorKind::TimedOut => AcceptErrorAction::Continue,
+        ErrorKind::OutOfMemory => AcceptErrorAction::Backoff,
+        _ => {
+            #[cfg(unix)]
+            if let Some(code) = e.raw_os_error() {
+                const ENOMEM: i32 = 12;
+                const ENFILE: i32 = 23;
+                const EMFILE: i32 = 24;
+                #[cfg(target_os = "linux")]
+                const ENOBUFS: i32 = 105;
+                #[cfg(not(target_os = "linux"))]
+                const ENOBUFS: i32 = 55;
+                if matches!(code, ENOMEM | ENFILE | EMFILE | ENOBUFS) {
+                    return AcceptErrorAction::Backoff;
+                }
+            }
+            AcceptErrorAction::Fatal
         }
     }
 }
@@ -230,25 +268,47 @@ fn run(
                     continue;
                 };
                 let catalog = Arc::clone(&catalog);
-                let opts = opts.clone();
+                let conn_opts = opts.clone();
                 if let Err(e) = thread::Builder::new()
                     .name(format!("hyperforge-conn-{peer}"))
                     .spawn(move || {
                         let _slot = slot;
-                        if let Err(e) = handle_connection(stream, &catalog, &opts)
-                            && opts.verbose
+                        if let Err(e) = handle_connection(stream, &catalog, &conn_opts)
+                            && conn_opts.verbose
                         {
                             eprintln!("hyperforge: {peer}: {e}");
                         }
                     })
                 {
-                    return Err(Error::Io(e));
+                    if opts.verbose {
+                        eprintln!("hyperforge: {peer}: failed to spawn handler thread: {e}");
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(15));
             }
-            Err(e) => return Err(Error::Io(e)),
+            Err(e) => match classify_accept_error(&e) {
+                AcceptErrorAction::Continue => {
+                    if opts.verbose {
+                        eprintln!("hyperforge: transient accept error: {e}");
+                    }
+                }
+                AcceptErrorAction::Backoff => {
+                    if opts.verbose {
+                        eprintln!("hyperforge: accept resource pressure: {e}");
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                AcceptErrorAction::Fatal => {
+                    if opts.verbose {
+                        eprintln!("hyperforge: fatal accept error: {e}");
+                    }
+                    return Err(Error::Io(e));
+                }
+            },
         }
     }
 }
@@ -458,6 +518,43 @@ mod tests {
     #[test]
     fn server_options_masks_its_caps_to_what_it_implements() {
         assert_eq!(CAPS & (CAP_RANGE | CAP_SHA256 | CAP_RESUME), CAPS);
+    }
+
+    #[test]
+    fn accept_error_classification_keeps_server_alive_on_transient_errors() {
+        use std::io::{Error as IoError, ErrorKind};
+
+        for kind in [
+            ErrorKind::Interrupted,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::TimedOut,
+        ] {
+            assert_eq!(
+                classify_accept_error(&IoError::new(kind, "transient")),
+                AcceptErrorAction::Continue,
+                "kind {kind:?} should continue"
+            );
+        }
+        assert_eq!(
+            classify_accept_error(&IoError::new(ErrorKind::OutOfMemory, "oom")),
+            AcceptErrorAction::Backoff
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                classify_accept_error(&IoError::from_raw_os_error(24)), // EMFILE
+                AcceptErrorAction::Backoff
+            );
+            assert_eq!(
+                classify_accept_error(&IoError::from_raw_os_error(23)), // ENFILE
+                AcceptErrorAction::Backoff
+            );
+        }
+        assert_eq!(
+            classify_accept_error(&IoError::new(ErrorKind::InvalidInput, "bad listener")),
+            AcceptErrorAction::Fatal
+        );
     }
 
     #[test]

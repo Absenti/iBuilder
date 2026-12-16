@@ -1,0 +1,19 @@
+# engine-patches-next/load/: for nxnative fdbc3d0d (LNPANDY/NX2Apple ee669d76 main).
+# Generate arm32_bridges_gen.h (needed by dm/host/hle_arm32.c) before compiling host sources.
+
+diff --git a/tools/build_host_ios.sh b/tools/build_host_ios.sh
+--- a/tools/build_host_ios.sh
++++ b/tools/build_host_ios.sh
+@@ -77,6 +77,12 @@ say "== 2. host_msl_gen.h (dm/gfx/tools/host_msl.py --sdk iphoneos) =="
+ ( cd "$ENGINE" && python3 dm/gfx/tools/host_msl.py --sdk iphoneos --min 26.0 "$INC/host_msl_gen.h" dm/gfx/msl/*.metal ) >>"$LOG" 2>&1
+ echo "  host_msl exit=$?" | tee -a "$LOG"
+ 
++if [ -f "$ENGINE/dm/tools/gen_arm32_bridges.py" ]; then
++    say "== 2b. arm32_bridges_gen.h (dm/tools/gen_arm32_bridges.py) =="
++    ( cd "$ENGINE/dm/host" && python3 ../tools/gen_arm32_bridges.py "$INC/arm32_bridges_gen.h" ) >>"$LOG" 2>&1 \
++        || { say "gen_arm32_bridges.py FAILED"; exit 1; }
++fi
++
+ # ---------------------------------------------------------------------------------------------------
+ # 3. the source list, exactly as dm/host/Makefile's SRC/GFX wildcards (see the Makefile lines 29/32),
+ #    minus gen_build.py's iOS exclusions (_mac = Mac-only; ../ios/Sources is the iOS project's own).

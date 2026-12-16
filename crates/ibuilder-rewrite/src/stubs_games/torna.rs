@@ -8,19 +8,32 @@ use crate::stubs_games::GamePort;
 use crate::{Fail, Res};
 use ibuilder_a64::asm::{self, b, beq, ldrx};
 
+const RULES: &[(&str, &[RulePort])] = &[(
+    "main",
+    &[RulePort {
+        stub: camera_step,
+        find: None,
+        locate: None,
+    }],
+)];
+
 pub static PORT: GamePort = GamePort {
     profile: "0100C9F009F7A000",
-    digest: "d2ae393d82544a2b",
+    digest: "7b058683143c9d9c",
     frame_step: &[],
     stubs: &[],
     match_frame_step: &[],
-    match_stubs: &[(
-        "main",
-        &[RulePort {
-            stub: camera_step,
-            find: None,
-        }],
-    )],
+    match_stubs: RULES,
+};
+
+/// Xenoblade Chronicles 2 (`0100E95004038000`) imports the same shared `bf2_camera_step` rule from `engine_patches.py`.
+pub static PORT_XC2: GamePort = GamePort {
+    profile: "0100E95004038000",
+    digest: "7b058683143c9d9c",
+    frame_step: &[],
+    stubs: &[],
+    match_frame_step: &[],
+    match_stubs: RULES,
 };
 
 /// Keep the 30 Hz stick sensitivity at the native 60 Hz interval.

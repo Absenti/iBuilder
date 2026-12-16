@@ -105,6 +105,10 @@ const MAX_EXP: u8 = 28;
 const MAX_BLOCK_TABLE: u64 = 256 << 20;
 /// Decompressed chunks held at once, whatever their mode.
 pub const CACHED_BLOCKS: usize = 4;
+/// Byte budget for the decompressed block LRU (caps memory on crafted huge-block `.ncz` files).
+const MAX_CACHE_BYTES: usize = 64 << 20;
+/// Blocks larger than this are never retained alongside other cached blocks.
+const MAX_CACHED_BLOCK: usize = 16 << 20;
 /// The slice size a solid stream is read in; it is what the LRU caches.
 const SOLID_CHUNK: usize = 1 << 20;
 /// Free space kept beyond twice the stream before a solid stream spills to disk.
@@ -436,7 +440,11 @@ impl Spill {
             .open(&path)
             .ok()?;
         // Unlinked at once: the space comes back when the handle closes, even after a crash.
-        std::fs::remove_file(&path).ok()?;
+        if std::fs::remove_file(&path).is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
         Some(Spill { file, upto: 0 })
     }
 }
@@ -872,16 +880,27 @@ impl Ncz {
                 out
             }
         };
-        // Insert, evicting the least recently used chunk once all four are held.
-        if state.slots.len() == CACHED_BLOCKS {
-            let victim = state
-                .slots
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| s.used)
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            state.slots.remove(victim);
+        // Insert, evicting LRU chunks to stay within both the slot count and the byte budget
+        // (and keeping at most one oversized block > 16 MiB so a crafted 256 MiB-block file
+        // cannot pin 4 × 256 MiB = 1 GiB in RAM).
+        if data.len() > MAX_CACHED_BLOCK {
+            state.slots.clear();
+        } else {
+            let mut cached_bytes: usize = state.slots.iter().map(|s| s.data.len()).sum();
+            while state.slots.len() >= CACHED_BLOCKS
+                || (!state.slots.is_empty()
+                    && cached_bytes.saturating_add(data.len()) > MAX_CACHE_BYTES)
+            {
+                let victim = state
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.used)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                cached_bytes = cached_bytes.saturating_sub(state.slots[victim].data.len());
+                state.slots.remove(victim);
+            }
         }
         state.slots.push(Slot {
             index,

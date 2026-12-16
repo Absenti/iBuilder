@@ -684,11 +684,12 @@ mod tests {
             render_scale: 0,
             fs_capabilities: Vec::new(),
             fs_match: None,
-            stub_match: None,
+            stub_matches: Vec::new(),
             shared_stub_matches: Vec::new(),
             native_fps_blocked: false,
             match_tsv: None,
             alias_applied: Vec::new(),
+            fps_cuts: Vec::new(),
             spin_sites: Vec::new(),
             spin_words: Vec::new(),
         }

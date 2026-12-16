@@ -45,14 +45,32 @@ pub struct FnRule {
     pub check: Option<(&'static str, &'static str)>,
 }
 
-/// A rule of `nso_match`: one function (`multi == false`, `functions.len() == 1`) or several that must change together. `alias_only`: its cuts exist only to
-/// fit an iPhone's small alias region (fixups ALIAS_CUT rows, which the Mac loader undoes under a Switch-sized alias region).
+/// Dynamic `MATCH_CUTS` rule (`nso_match.Image.match`): either anchored on the unique caller of one or more
+/// imported symbols (`calls` + `find`), or located image-wide (`locate`). The callback is keyed by
+/// `(Python function name, 16-hex-digit sha256 of its source)` in `matching::CUT_FINDERS` / `matching::CUT_LOCATORS`.
+#[derive(Debug, Clone, Copy)]
+pub enum DynamicRule {
+    Anchored {
+        calls: &'static [&'static str],
+        find: (&'static str, &'static str),
+    },
+    Located {
+        locate: (&'static str, &'static str),
+    },
+}
+
+/// A rule of `nso_match`: one function (`multi == false`, `functions.len() == 1`), several that must change together
+/// (`multi == true`), or a dynamic rule (`dynamic: Some(...)`, `functions` empty). `alias_only`: its cuts exist only to
+/// fit an iPhone's small alias region (fixups ALIAS_CUT rows, which the Mac loader undoes under a Switch-sized alias
+/// region). `fps_60`: runtime-selectable 60 fps cuts.
 #[derive(Debug, Clone, Copy)]
 pub struct Rule {
     pub name: &'static str,
     pub multi: bool,
     pub functions: &'static [FnRule],
     pub alias_only: bool,
+    pub fps_60: bool,
+    pub dynamic: Option<DynamicRule>,
 }
 
 /// A rule of MATCH_FRAME_STEP / MATCH_STUBS (`nso_match.locate_stub`): the data around its stub function (`stubs_games`
@@ -66,6 +84,12 @@ pub struct MatchRule {
     pub size: usize,
     pub fingerprints: &'static [&'static str],
     pub calls: Option<&'static str>,
+    /// true when the rule has a `find(fn)` callback (anchored on `calls` or on `size`/`fingerprints`)
+    pub has_find: bool,
+    /// true when the rule has a `locate(module)` image-wide callback
+    pub has_locate: bool,
+    /// optional log description of an image-anchored rule's anchor (`rule['anchor']`)
+    pub anchor: Option<&'static str>,
     pub others: &'static [(&'static str, usize, &'static [&'static str])],
     /// MATCH_STUBS: `fps_required`, native engine frame targets stay off unless the stub sets `ctx.fps_ready`
     pub fps_required: bool,

@@ -3,7 +3,7 @@
 # (review r4 §6.3: find|while read|shasum|cut was 8.4x slower for the crates, 19x for a plain folder). The values are IDENTICAL to the ones the per-file loops produced.
 #
 #   hash_listing [<hex digits kept, default 64>]   stdin: one path per line (relative to the current folder); stdout: `<sha256 prefix> <path>` per line, in input order
-#   rust_tree_hashes <repo root>                   one line per crate: `<crate>TAB<sha256 of its src/, include/, Cargo.toml, build.rs>`
+#   rust_tree_hashes <repo root>                   one line per crate: `<crate>TAB<sha256 of its src/, include/, c/, vendor/, Cargo.toml, build.rs>`
 #   dir_tree_hash <folder>                         sha256 of the sorted `<16 hex> <path>` listing of every file of the folder (.DS_Store and ._* left out)
 #   crate_tree_hash <crate folder>                 the value rust_tree_hashes prints for one crate
 #   framework_id_listing <repo root> <engine> <host dylib> <shader chain> <cargo features>
@@ -21,7 +21,7 @@ hash_listing() {
 }
 
 crate_tree_hash() {
-  (cd "$1" && { find src include -type f 2>/dev/null; ls Cargo.toml build.rs 2>/dev/null; } | LC_ALL=C sort | hash_listing) | shasum -a 256 | cut -d' ' -f1
+  (cd "$1" && { find src include c vendor spirv-grammar -type f 2>/dev/null || true; ls Cargo.toml build.rs 2>/dev/null || true; } | LC_ALL=C sort | hash_listing) | shasum -a 256 | cut -d' ' -f1
 }
 
 rust_tree_hashes() {

@@ -105,6 +105,45 @@ func gameapp_identity_store_bytes(
     return TestState.identityStoreRC
 }
 
+/// `SideStoreCertImport.importFromLiveContainer(automatic:)` asks it first; no certificate in these tests.
+func gameapp_identity_status(_ p12Len: UnsafeMutablePointer<Int>?) -> Int32 {
+    p12Len?.pointee = 0
+    return 0
+}
+
+/// Optional mock override for `nxpocket_p12_certificate` in unit tests (nil -> returns -1 so
+/// `CertTeamCheck.inspectPKCS12` exercises the `SecPKCS12Import` fallback on macOS).
+private nonisolated(unsafe) var mockP12CertOverride: ((Data, String) -> (rc: Int32, der: Data))?
+
+func nxpocket_p12_certificate(
+    _ p12: UnsafePointer<UInt8>?,
+    _ p12Length: Int32,
+    _ passphrase: UnsafePointer<CChar>?,
+    _ der: UnsafeMutablePointer<UInt8>?,
+    _ derCapacity: Int32,
+    _ derLength: UnsafeMutablePointer<Int32>?,
+    _ error: UnsafeMutablePointer<CChar>?,
+    _ errorLength: Int32
+) -> Int32 {
+    derLength?.pointee = 0
+    if let error, errorLength > 0 { error[0] = 0 }
+    guard let override = mockP12CertOverride, let p12, p12Length > 0 else {
+        return -1
+    }
+    let data = Data(bytes: p12, count: Int(p12Length))
+    let pass = passphrase.map { String(cString: $0) } ?? ""
+    let res = override(data, pass)
+    if res.rc == 0, let der, res.der.count <= Int(derCapacity) {
+        res.der.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                memcpy(der, base, res.der.count)
+            }
+        }
+        derLength?.pointee = Int32(res.der.count)
+    }
+    return res.rc
+}
+
 func ibuilder_direct_trim_cache(_ targetMB: Int32) -> Int32 {
     TestState.lock.lock()
     TestState.trimCalls.append(targetMB)
@@ -224,6 +263,265 @@ private func testSigningInspector() {
     checkEqual(missingEnt.increasedMemorySummary, "non (absent du profil)", "increasedMemorySummary false")
 }
 
+// MARK: - CertTeamCheck Tests
+
+private func derTLV(_ tag: UInt8, _ content: [UInt8]) -> [UInt8] {
+    var out: [UInt8] = [tag]
+    let len = content.count
+    if len < 0x80 {
+        out.append(UInt8(len))
+    } else if len < 0x100 {
+        out.append(0x81)
+        out.append(UInt8(len))
+    } else {
+        out.append(0x82)
+        out.append(UInt8((len >> 8) & 0xFF))
+        out.append(UInt8(len & 0xFF))
+    }
+    out.append(contentsOf: content)
+    return out
+}
+
+private func derName(_ attrs: [(oid: [UInt8], valueTag: UInt8, value: [UInt8])]) -> [UInt8] {
+    var rdns: [UInt8] = []
+    for attr in attrs {
+        let oid = derTLV(0x06, attr.oid)
+        let val = derTLV(attr.valueTag, attr.value)
+        let atv = derTLV(0x30, oid + val)
+        rdns.append(contentsOf: derTLV(0x31, atv))
+    }
+    return derTLV(0x30, rdns)
+}
+
+private func makeSyntheticCertDER(
+    includeVersion: Bool = true,
+    issuerAttrs: [(oid: [UInt8], valueTag: UInt8, value: [UInt8])],
+    subjectAttrs: [(oid: [UInt8], valueTag: UInt8, value: [UInt8])],
+    notBefore: (tag: UInt8, ascii: String)? = nil,
+    notAfter: (tag: UInt8, ascii: String)? = nil,
+    extraSubjectPadding: Int = 0
+) -> Data {
+    var tbsBody: [UInt8] = []
+    if includeVersion {
+        tbsBody.append(contentsOf: derTLV(0xA0, derTLV(0x02, [0x02]))) // v3
+    }
+    tbsBody.append(contentsOf: derTLV(0x02, [0x01, 0x02])) // serialNumber
+    tbsBody.append(contentsOf: derTLV(0x30, derTLV(0x06, [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B]))) // signature
+    tbsBody.append(contentsOf: derName(issuerAttrs))
+    var validityBody: [UInt8] = []
+    if let nb = notBefore, let na = notAfter {
+        validityBody.append(contentsOf: derTLV(nb.tag, Array(nb.ascii.utf8)))
+        validityBody.append(contentsOf: derTLV(na.tag, Array(na.ascii.utf8)))
+    }
+    tbsBody.append(contentsOf: derTLV(0x30, validityBody)) // validity
+    tbsBody.append(contentsOf: derName(subjectAttrs))
+    if extraSubjectPadding > 0 {
+        tbsBody.append(contentsOf: derTLV(0x30, Array(repeating: 0x05, count: extraSubjectPadding))) // subjectPublicKeyInfo padding
+    }
+    let tbs = derTLV(0x30, tbsBody)
+    let sigAlg = derTLV(0x30, [])
+    let sigVal = derTLV(0x03, [0x00])
+    return Data(derTLV(0x30, tbs + sigAlg + sigVal))
+}
+
+private func testCertTeamCheck() {
+    let oidCN: [UInt8] = [0x55, 0x04, 0x03]
+    let oidOU: [UInt8] = [0x55, 0x04, 0x0B]
+
+    // 1. v3 cert with issuer OU != subject OU (PrintableString) -> extracts subject OU, ignores issuer OU
+    let v3Cert = makeSyntheticCertDER(
+        includeVersion: true,
+        issuerAttrs: [
+            (oidCN, 0x0C, Array("Apple WWDR".utf8)),
+            (oidOU, 0x13, Array("ISSUEROU99".utf8)),
+        ],
+        subjectAttrs: [
+            (oidCN, 0x0C, Array("Apple Development: Test User".utf8)),
+            (oidOU, 0x13, Array("TEAM123456".utf8)),
+        ],
+        extraSubjectPadding: 140 // forces multi-byte DER length (>= 0x81) on tbsCertificate & Certificate
+    )
+    checkEqual(
+        CertTeamCheck.organizationalUnit(fromCertificateDER: v3Cert),
+        "TEAM123456",
+        "CertTeamCheck extracts subject OU (PrintableString) and ignores issuer OU"
+    )
+
+    // 2. v1 cert (no [0] version tag) with UTF8String OU
+    let v1Cert = makeSyntheticCertDER(
+        includeVersion: false,
+        issuerAttrs: [(oidCN, 0x0C, Array("Root".utf8))],
+        subjectAttrs: [(oidOU, 0x0C, Array("UTF8TEAM99".utf8))]
+    )
+    checkEqual(
+        CertTeamCheck.organizationalUnit(fromCertificateDER: v1Cert),
+        "UTF8TEAM99",
+        "CertTeamCheck extracts subject OU from v1 cert (UTF8String)"
+    )
+
+    // 3. BMPString (UTF-16BE) OU
+    let bmpBytes = Array("BMPTEAM777".data(using: .utf16BigEndian)!)
+    let bmpCert = makeSyntheticCertDER(
+        includeVersion: true,
+        issuerAttrs: [(oidCN, 0x0C, Array("Root".utf8))],
+        subjectAttrs: [(oidOU, 0x1E, bmpBytes)]
+    )
+    checkEqual(
+        CertTeamCheck.organizationalUnit(fromCertificateDER: bmpCert),
+        "BMPTEAM777",
+        "CertTeamCheck extracts subject OU from BMPString"
+    )
+
+    // 4. Subject without OU -> nil (even if issuer has an OU)
+    let noOUCert = makeSyntheticCertDER(
+        includeVersion: true,
+        issuerAttrs: [(oidOU, 0x13, Array("ISSUERONLY".utf8))],
+        subjectAttrs: [(oidCN, 0x0C, Array("No OU Cert".utf8))]
+    )
+    check(
+        CertTeamCheck.organizationalUnit(fromCertificateDER: noOUCert) == nil,
+        "CertTeamCheck returns nil when subject has no OU"
+    )
+
+    // 5. Malformed, truncated, empty, and indefinite-length DER -> nil (no crash)
+    check(CertTeamCheck.organizationalUnit(fromCertificateDER: Data()) == nil, "empty DER -> nil")
+    check(CertTeamCheck.organizationalUnit(fromCertificateDER: Data([0x30, 0x80, 0x00, 0x00])) == nil, "indefinite length DER -> nil")
+    check(CertTeamCheck.organizationalUnit(fromCertificateDER: v3Cert.prefix(12)) == nil, "truncated DER -> nil")
+    check(CertTeamCheck.organizationalUnit(fromCertificateDER: Data("not der at all".utf8)) == nil, "garbage DER -> nil")
+
+    // 6. mismatchWarning comparison logic
+    let warn = CertTeamCheck.mismatchWarning(certTeamID: "CERT111111", appTeamID: "APP2222222")
+    check(warn != nil, "different Team IDs produce a warning")
+    check(warn?.contains("CERT111111") == true, "warning includes certificate Team ID")
+    check(warn?.contains("APP2222222") == true, "warning includes app Team ID")
+    check(warn?.contains(".p12") == true, "warning mentions .p12")
+    check(warn?.contains("Oodle") == true, "warning mentions Oodle")
+
+    check(CertTeamCheck.mismatchWarning(certTeamID: "ABCDE12345", appTeamID: "ABCDE12345") == nil, "matching Team IDs -> nil")
+    check(CertTeamCheck.mismatchWarning(certTeamID: "abcde12345", appTeamID: "ABCDE12345") == nil, "case-insensitive matching Team IDs -> nil")
+    check(CertTeamCheck.mismatchWarning(certTeamID: nil, appTeamID: "APP2222222") == nil, "unknown cert Team ID -> nil")
+    check(CertTeamCheck.mismatchWarning(certTeamID: "CERT111111", appTeamID: nil) == nil, "unknown app Team ID -> nil")
+    check(CertTeamCheck.mismatchWarning(certTeamID: "   ", appTeamID: "APP2222222") == nil, "blank cert Team ID -> nil")
+
+    // 7. Unreadable .p12 (e.g. garbage / MAC-less / wrong pass) -> nil warning (never false-positive)
+    check(
+        CertTeamCheck.mismatchWarning(forPKCS12: Data("not a p12".utf8), passphrase: "", appTeamID: "APP2222222") == nil,
+        "unreadable .p12 produces no warning"
+    )
+
+    // 8. Real OpenSSL-generated .p12 with OU (when TEST_P12_OU_PATH is provided)
+    if let p12Path = ProcessInfo.processInfo.environment["TEST_P12_OU_PATH"],
+       let p12Data = try? Data(contentsOf: URL(fileURLWithPath: p12Path)) {
+        checkEqual(
+            CertTeamCheck.teamID(fromPKCS12: p12Data, passphrase: "testpass"),
+            "OU98765432",
+            "SecPKCS12Import -> DER extracts real OpenSSL .p12 OU"
+        )
+        check(
+            CertTeamCheck.teamID(fromPKCS12: p12Data, passphrase: "wrong") == nil,
+            "SecPKCS12Import with wrong passphrase returns nil"
+        )
+        check(
+            CertTeamCheck.mismatchWarning(forPKCS12: p12Data, passphrase: "testpass", appTeamID: "OU98765432") == nil,
+            "real .p12 with matching appTeamID produces no warning"
+        )
+        let realWarn = CertTeamCheck.mismatchWarning(forPKCS12: p12Data, passphrase: "testpass", appTeamID: "OTHER11111")
+        check(
+            realWarn?.contains("OU98765432") == true && realWarn?.contains("OTHER11111") == true,
+            "real .p12 with different appTeamID produces mismatch warning"
+        )
+        check(!CertTeamCheck.opensWithEmptyPassphrase(p12Data), "password-protected .p12 does not open with empty passphrase")
+    }
+    check(!CertTeamCheck.opensWithEmptyPassphrase(Data()), "empty data does not open with empty passphrase")
+    check(!CertTeamCheck.opensWithEmptyPassphrase(Data("garbage".utf8)), "garbage data does not open with empty passphrase")
+
+    // 8b. OpenSSL shim path (SideStore MAC-less .p12 that SecPKCS12Import rejects)
+    let sideStoreDER = makeSyntheticCertDER(
+        issuerAttrs: [(oidCN, 0x0C, Array("Apple WWDR".utf8))],
+        subjectAttrs: [
+            (oidCN, 0x0C, Array("Apple Development: SideStore User".utf8)),
+            (oidOU, 0x13, Array("SIDE123456".utf8)),
+        ],
+        notBefore: (0x17, "250101000000Z"),
+        notAfter: (0x17, "280101000000Z")
+    )
+    mockP12CertOverride = { _, pass in
+        pass.isEmpty ? (0, sideStoreDER) : (1, Data())
+    }
+    let fakeMaclessP12 = Data("macless-sidestore-p12".utf8)
+    check(CertTeamCheck.opensWithEmptyPassphrase(fakeMaclessP12), "OpenSSL shim opens MAC-less SideStore .p12 with empty passphrase")
+    checkEqual(CertTeamCheck.teamID(fromPKCS12: fakeMaclessP12, passphrase: ""), "SIDE123456", "OpenSSL shim extracts Team ID from MAC-less SideStore .p12")
+    check(CertTeamCheck.isWrongPassphrase(fakeMaclessP12, passphrase: "bad"), "OpenSSL shim reports wrong passphrase")
+    mockP12CertOverride = nil
+
+    // 9. certificateDetails: CN, Distribution detection, UTCTime & GeneralizedTime notAfter
+    let distCert = makeSyntheticCertDER(
+        issuerAttrs: [(oidCN, 0x0C, Array("Apple WWDR".utf8))],
+        subjectAttrs: [
+            (oidCN, 0x0C, Array("Apple Distribution: Example Corp".utf8)),
+            (oidOU, 0x13, Array("DISTTEAM01".utf8)),
+        ],
+        notBefore: (0x17, "250101000000Z"),
+        notAfter: (0x17, "260101000000Z")
+    )
+    let distDetails = CertTeamCheck.certificateDetails(fromCertificateDER: distCert)
+    checkEqual(distDetails?.teamID, "DISTTEAM01", "certificateDetails extracts OU")
+    checkEqual(distDetails?.commonName, "Apple Distribution: Example Corp", "certificateDetails extracts CN")
+    check(distDetails?.isDistribution == true, "Apple Distribution CN detected as distribution")
+    check(distDetails?.notAfter != nil, "UTCTime notAfter parsed")
+
+    let genTimeCert = makeSyntheticCertDER(
+        issuerAttrs: [(oidCN, 0x0C, Array("Root".utf8))],
+        subjectAttrs: [
+            (oidCN, 0x0C, Array("Apple Development: Dev User".utf8)),
+            (oidOU, 0x13, Array("DEVTEAM999".utf8)),
+        ],
+        notBefore: (0x18, "20250101000000Z"),
+        notAfter: (0x18, "20550615120000Z")
+    )
+    let genDetails = CertTeamCheck.certificateDetails(fromCertificateDER: genTimeCert)
+    check(genDetails?.isDistribution == false, "Apple Development CN is not distribution")
+    check(genDetails?.notAfter != nil, "GeneralizedTime notAfter parsed")
+
+    // 10. CertTeamCheck.evaluate health states
+    let refNow = Date(timeIntervalSince1970: 1_780_000_000) // ~2026-05-28
+    let future = refNow.addingTimeInterval(30 * 86_400)
+    let past = refNow.addingTimeInterval(-3600)
+
+    checkEqual(CertTeamCheck.evaluate(identityPresent: false, metadata: nil, appTeamID: "DEVTEAM999", now: refNow).health, .missing, "missing identity")
+    checkEqual(CertTeamCheck.evaluate(identityPresent: true, metadata: nil, appTeamID: "DEVTEAM999", now: refNow).health, .presentUnknown, "present without metadata")
+    checkEqual(
+        CertTeamCheck.evaluate(identityPresent: true, metadata: .init(teamID: "DEVTEAM999", commonName: "Apple Development: X", notAfter: future), appTeamID: "DEVTEAM999", now: refNow).health,
+        .valid(team: "DEVTEAM999"),
+        "valid dev cert matching team"
+    )
+    checkEqual(
+        CertTeamCheck.evaluate(identityPresent: true, metadata: .init(teamID: "OTHER11111", commonName: "Apple Development: X", notAfter: future), appTeamID: "DEVTEAM999", now: refNow).health,
+        .wrongTeam(cert: "OTHER11111", app: "DEVTEAM999"),
+        "wrong team detected"
+    )
+    checkEqual(
+        CertTeamCheck.evaluate(identityPresent: true, metadata: .init(teamID: "DEVTEAM999", commonName: "Apple Development: X", notAfter: past), appTeamID: "DEVTEAM999", now: refNow).health,
+        .expired,
+        "expired cert detected"
+    )
+    checkEqual(
+        CertTeamCheck.evaluate(identityPresent: true, metadata: .init(teamID: "DEVTEAM999", commonName: "Apple Distribution: X", notAfter: future), appTeamID: "DEVTEAM999", now: refNow).health,
+        .distribution,
+        "distribution cert detected"
+    )
+    checkEqual(
+        CertTeamCheck.evaluate(identityPresent: true, metadata: .init(teamID: "DEVTEAM999", commonName: "Apple Development: X", notAfter: future), appTeamID: nil, now: refNow).health,
+        .presentUnknown,
+        "unknown app team ID is not marked green valid"
+    )
+    checkEqual(
+        CertTeamCheck.evaluate(identityPresent: true, metadata: .init(teamID: "DEVTEAM999", commonName: "Apple Development: X", notAfter: future), appTeamID: "", now: refNow).health,
+        .presentUnknown,
+        "empty app team ID is not marked green valid"
+    )
+}
+
 // MARK: - SideStoreCertImport Tests
 
 @MainActor
@@ -233,6 +531,11 @@ private func testSideStoreCertImport() {
     let reqStr = req?.absoluteString ?? ""
     check(reqStr.hasPrefix("sidestore://certificate?callback_template="), "requestURL prefix")
     check(reqStr.contains("%24%28BASE64_CERT%29") && reqStr.contains("%24%28PASSWORD%29"), "requestURL RFC 3986 encoded placeholders")
+
+    check(SideStoreCertImport.requestURL(for: .altStore)?.absoluteString.hasPrefix("altstore-classic://certificate?callback_template=ibuildernx%3A%2F%2F") == true, "requestURL AltStore Classic")
+    check(SideStoreCertImport.requestURL(for: .feather)?.absoluteString.hasPrefix("feather://export-certificate?callback_template=ibuildernx%3A%2F%2F") == true, "requestURL Feather")
+    checkEqual(CertStore.offered { _ in false }, [.sideStore], "no store found: SideStore is offered")
+    checkEqual(CertStore.offered { $0 != .sideStore }, [.altStore, .feather], "installed stores are offered")
 
     let sample = Data([0x30, 0x82, 0x01, 0x23, 0xFB, 0xFF])
     let stdB64 = sample.base64EncodedString()
@@ -276,7 +579,7 @@ private func testSideStoreCertImport() {
     TestState.identityStoreCalls = 0
     let importer = SideStoreCertImport.shared
 
-    // C-3.1: a callback is only taken while a request opened by openSideStore() is pending (one-time, expires)
+    // C-3.1: a callback is only taken while a request opened by openStore() is pending (one-time, expires)
     let t0 = Date()
     check(!SideStoreCertImport.acceptsCallback(pendingDeadline: nil, now: t0), "no pending request: callback refused")
     check(SideStoreCertImport.acceptsCallback(pendingDeadline: t0.addingTimeInterval(60), now: t0), "pending request: callback accepted")
@@ -286,29 +589,29 @@ private func testSideStoreCertImport() {
     check(importer.pendingRequestDeadline == nil, "no request pending at start")
     check(importer.handle(url: unsolicitedURL), "handle consumes an unsolicited callback")
     check(!importer.lastSuccess, "unsolicited valid certificate is refused")
-    check(importer.lastMessage.contains("aucun import SideStore"), "unsolicited callback says no import is pending")
+    check(importer.lastMessage.contains("aucun import n'est en cours"), "unsolicited callback says no import is pending")
     checkEqual(TestState.identityStoreCalls, 0, "unsolicited callback does not touch the Keychain")
     checkEqual(identityNotifs, 0, "unsolicited callback posts no identityDidChange")
-    importer.openSideStore()
-    check(importer.pendingRequestDeadline != nil, "openSideStore opens a request")
+    importer.openStore()
+    check(importer.pendingRequestDeadline != nil, "openStore opens a request")
     check(importer.handle(url: unsolicitedURL, now: Date().addingTimeInterval(SideStoreCertImport.pendingRequestLifetime + 1)), "handle consumes a late callback")
     check(!importer.lastSuccess, "callback after the request expired is refused")
     checkEqual(TestState.identityStoreCalls, 0, "expired request does not touch the Keychain")
     check(importer.pendingRequestDeadline == nil, "an expired request is cleared")
-    importer.openSideStore()
-    check(importer.handle(url: URL(string: "ibuildernx://other-host")!), "handle consumes another ibuildernx URL")
+    importer.openStore()
+    check(!importer.handle(url: URL(string: "ibuildernx://other-host")!), "handle ignores another ibuildernx host")
     check(importer.pendingRequestDeadline != nil, "another ibuildernx URL does not use up the pending request")
 
     // Non-PKCS12 rejected before store call
     let junkURL = URL(string: "ibuildernx://sidestore-cert?cert=\(urlB64NoPad)&pw=p%26w%3D1%23ok")!
-    importer.openSideStore()
+    importer.openStore()
     check(importer.handle(url: junkURL), "handle consumes callback URL")
     check(!importer.lastSuccess, "non-PKCS12 fails")
     checkEqual(TestState.identityStoreCalls, 0, "non-PKCS12 does not call store")
 
     // Wrong passphrase rejected before store call
     let wrongPwURL = URL(string: "ibuildernx://sidestore-cert?cert=\(p12B64Url)&pw=wrongpass")!
-    importer.openSideStore()
+    importer.openStore()
     check(importer.handle(url: wrongPwURL), "handle consumes wrong-pw URL")
     check(!importer.lastSuccess, "wrong passphrase fails")
     checkEqual(TestState.identityStoreCalls, 0, "wrong passphrase does not overwrite Keychain")
@@ -316,7 +619,7 @@ private func testSideStoreCertImport() {
     // Valid PKCS#12 + rc == 0 (Keychain)
     TestState.identityStoreRC = 0
     let validURL = URL(string: "ibuildernx://sidestore-cert?cert=\(p12B64Url)&pw=p&w=1#ok")!
-    importer.openSideStore()
+    importer.openStore()
     check(importer.handle(url: validURL), "handle consumes valid URL")
     check(importer.lastSuccess, "rc == 0 succeeds")
     checkEqual(TestState.identityStoreCalls, 1, "store called once")
@@ -331,17 +634,63 @@ private func testSideStoreCertImport() {
 
     // Valid PKCS#12 + rc == 1 (protected storage fallback)
     TestState.identityStoreRC = 1
-    importer.openSideStore()
+    importer.openStore()
     check(importer.handle(url: validURL), "handle consumes valid URL rc == 1")
     check(importer.lastSuccess, "rc == 1 succeeds")
     checkEqual(identityNotifs, 2, "rc == 1 posts identityDidChange")
 
     // Store failure rc == -1
     TestState.identityStoreRC = -1
-    importer.openSideStore()
+    importer.openStore()
     check(importer.handle(url: validURL), "handle consumes valid URL rc == -1")
     check(!importer.lastSuccess, "rc == -1 fails")
     checkEqual(identityNotifs, 2, "rc == -1 does not post identityDidChange")
+
+    // Cold-launch persistence (10 min window survives process restart) + 1-tap logging without secrets
+    let suiteName = "dev.ibuilder.test.sidestore.\(UUID().uuidString)"
+    let suite = UserDefaults(suiteName: suiteName)!
+    defer { suite.removePersistentDomain(forName: suiteName) }
+    var logged: [String] = []
+    let prevSink = SideStoreCertImport.onAutoImportLog
+    SideStoreCertImport.onAutoImportLog = { logged.append($0) }
+    defer { SideStoreCertImport.onAutoImportLog = prevSink }
+
+    let coldT0 = Date(timeIntervalSince1970: 1_800_000_000)
+    let beforeKill = SideStoreCertImport(defaults: suite)
+    beforeKill.openStore(now: coldT0)
+    check(logged.contains { $0.contains("demande d'export envoyée") }, "openStore logs request sent")
+
+    // Simulate cold relaunch: fresh instance reading the same UserDefaults
+    TestState.identityStoreRC = 0
+    let afterRelaunch = SideStoreCertImport(defaults: suite)
+    check(afterRelaunch.pendingRequestDeadline != nil, "cold relaunch restores pending deadline")
+    check(afterRelaunch.handle(url: validURL, now: coldT0.addingTimeInterval(60)), "cold relaunch consumes callback")
+    check(afterRelaunch.lastSuccess, "cold relaunch accepts callback within 10 min")
+    check(logged.contains { $0.contains("callback reçu") }, "handle logs callback received")
+    check(logged.contains { $0.contains("certificat importé dans le Keychain") }, "handle logs import success")
+
+    // Replay after cold-relaunch consume must be refused even by a third fresh instance
+    let thirdLaunch = SideStoreCertImport(defaults: suite)
+    check(thirdLaunch.pendingRequestDeadline == nil, "consumed deadline is removed from UserDefaults")
+    check(thirdLaunch.handle(url: validURL, now: coldT0.addingTimeInterval(65)), "replay after cold relaunch is consumed")
+    check(!thirdLaunch.lastSuccess, "replay after cold relaunch is refused")
+    check(logged.contains { $0.contains("callback refusé") }, "handle logs refused callback")
+
+    // Another store, across a relaunch: its name is in the message
+    beforeKill.openStore(.feather, now: coldT0)
+    let featherLaunch = SideStoreCertImport(defaults: suite)
+    check(featherLaunch.handle(url: validURL, now: coldT0.addingTimeInterval(60)) && featherLaunch.lastSuccess, "Feather callback accepted after relaunch")
+    check(featherLaunch.lastMessage.contains("Feather") && !featherLaunch.lastMessage.contains("SideStore"), "message names the store asked")
+
+    // Expired persisted deadline after cold relaunch (> 10 min) is refused
+    beforeKill.openStore(now: coldT0)
+    let lateLaunch = SideStoreCertImport(defaults: suite)
+    check(lateLaunch.handle(url: validURL, now: coldT0.addingTimeInterval(SideStoreCertImport.pendingRequestLifetime + 1)), "expired cold-relaunch callback consumed")
+    check(!lateLaunch.lastSuccess, "expired cold-relaunch callback refused")
+
+    // Security: no log line ever contains certificate bytes or passphrase
+    let leakedSecret = logged.contains { $0.contains("p&w=1#ok") || $0.contains(String(p12B64Url.prefix(16))) }
+    check(!leakedSecret, "1-tap logs never contain passphrase or certificate bytes")
 }
 
 // MARK: - AmiiboBridge Tests
@@ -687,6 +1036,31 @@ private func testMetalFXActiveContract() {
           "MetalFX on when no setting and flagBit on")
 }
 
+private func testSettingsSearch() {
+    let row = ["Langue du jeu", "Game language", "DM_LANG"]
+    check(SettingsSearchLogic.matches("", texts: row), "no search: every setting")
+    check(SettingsSearchLogic.matches("  LANGUE ", texts: row), "case and spaces do not count")
+    check(SettingsSearchLogic.matches("jeu lang", texts: row), "every word, in any order")
+    check(SettingsSearchLogic.matches("dm_lang", texts: row), "the settings key")
+    check(!SettingsSearchLogic.matches("langue auto", texts: row), "a word that is nowhere: not found")
+    check(SettingsSearchLogic.matches("memoire etendue", texts: ["Mémoire étendue"]), "accents do not count")
+    let card = hyperCoreSourceSlice("Library/GameSettingsCard.swift", from: "func essentialRows(", to: "func sections(")
+    if let lang = card.range(of: "\"Langue du jeu\""), let auto = card.range(of: "\"Mode Auto\"") {
+        check(lang.lowerBound < auto.lowerBound, "« Langue du jeu » comes before « Mode Auto »")
+    } else {
+        check(false, "« Langue du jeu » and « Mode Auto » are both in the essential rows")
+    }
+}
+
+private func testSignatureRefusalDiagnosis() {
+    let start = "[gameapp] ==== chain run start, pid 1 ====\n"
+    let refused = "[gameapp] dlopen FAILED: iOS refused the signature of the game's framework: the imported certificate\n"
+    check(ProfileFixRules.signatureRefused(chainLog: start + refused), "the last launch was refused")
+    check(ProfileFixRules.signatureRefused(chainLog: refused), "a log cut before its start line")
+    check(!ProfileFixRules.signatureRefused(chainLog: start + refused + start + "frames 12\n"), "a later launch that loaded")
+    check(!ProfileFixRules.signatureRefused(chainLog: ""), "an empty log")
+}
+
 private func testCrashDoctorIsFailure() {
     func isFailure(_ rc: Int32?) -> Bool {
         guard let rc else { return false }
@@ -945,6 +1319,49 @@ private func testShaderPrepPolicy() {
             check(!ShaderPrepPolicy.shouldPromptBeforePlay(s, sourceCapMiB: 700), "startReady never triggers prepareAsk prompt")
         }
     }
+
+    // 8. GpuArchivePrepLogic: inspect split archives, stale OS detection, arm/consume one-shot precompile, clearArchives
+    let gpuTmp = FileManager.default.temporaryDirectory.appendingPathComponent("gpu-archive-test-\(UUID().uuidString)")
+    let fm = FileManager.default
+    try? fm.createDirectory(at: gpuTmp, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: gpuTmp) }
+
+    let emptyGpu = GpuArchivePrepLogic.inspect(gameDir: gpuTmp, currentOS: "Version 26.2 (Build 23C55)")
+    checkEqual(emptyGpu.archivedPipelines, 0, "empty dir has 0 archived pipelines")
+    check(!emptyGpu.canPrecompile, "empty dir without pso_user/manifest cannot precompile")
+    check(!emptyGpu.armed, "empty dir is not armed")
+
+    try? "# pso_user\nR\tabcd\nC\tef01\nM\t2345\nS\tignored\n".write(to: gpuTmp.appendingPathComponent("pso_user.tsv"), atomically: true, encoding: .utf8)
+    try? Data(repeating: 0xAA, count: 1024).write(to: gpuTmp.appendingPathComponent("pipelines-abc-applegpu.mtlarchive"))
+    try? "iBuilderPSO3\nhost=now\nchain=abc\nos=Version 26.2 (Build 23C55) (23C55)\ngpu=applegpu\nkind=render\npipelines=12\n"
+        .write(to: gpuTmp.appendingPathComponent("pipelines-abc-applegpu.mtlarchive.hdr"), atomically: true, encoding: .utf8)
+    try? Data(repeating: 0xBB, count: 512).write(to: gpuTmp.appendingPathComponent("pipelines-abc-applegpu-compute.mtlarchive"))
+    try? "iBuilderPSO3\nhost=now\nchain=abc\nos=Version 26.2 (Build 23C55) (23C55)\ngpu=applegpu\nkind=compute\npipelines=3\n"
+        .write(to: gpuTmp.appendingPathComponent("pipelines-abc-applegpu-compute.mtlarchive.hdr"), atomically: true, encoding: .utf8)
+
+    let populated = GpuArchivePrepLogic.inspect(gameDir: gpuTmp, currentOS: "Version 26.2 (Build 23C55)")
+    checkEqual(populated.archivedPipelines, 15, "sums render + compute .hdr pipeline counts")
+    checkEqual(populated.archiveFiles, 2, "counts both split archive files")
+    checkEqual(populated.archiveBytes, 1536, "sums bytes of both archive files")
+    checkEqual(populated.userPipelines, 3, "counts R/C/M rows in pso_user.tsv")
+    check(!populated.staleOS, "matching OS is not stale")
+    check(populated.canPrecompile, "pso_user.tsv enables precompile")
+
+    let stale = GpuArchivePrepLogic.inspect(gameDir: gpuTmp, currentOS: "Version 26.3 (Build 23D10)")
+    check(stale.staleOS, "newer iOS marks archive as staleOS")
+
+    check(GpuArchivePrepLogic.armPrecompile(gameDir: gpuTmp, clearExisting: false), "armPrecompile succeeds")
+    check(GpuArchivePrepLogic.inspect(gameDir: gpuTmp, currentOS: "Version 26.2 (Build 23C55)").armed, "inspect reports armed")
+    let env = GpuArchivePrepLogic.consumeArmedPrecompile(gameDir: gpuTmp)
+    checkEqual(env.count, 3, "consumeArmedPrecompile returns 3 env overrides")
+    check(env.contains { $0.0 == "DM_PSO_PREPARE_PERCENT" && $0.1 == "100" }, "sets DM_PSO_PREPARE_PERCENT=100")
+    check(env.contains { $0.0 == "DM_PSO_USER_FIRST" && $0.1 == "1" }, "sets DM_PSO_USER_FIRST=1")
+    check(env.contains { $0.0 == "DM_PSO_BINARY_ARCHIVE" && $0.1 == "1" }, "sets DM_PSO_BINARY_ARCHIVE=1")
+    check(GpuArchivePrepLogic.consumeArmedPrecompile(gameDir: gpuTmp).isEmpty, "one-shot marker consumed once")
+
+    let removed = GpuArchivePrepLogic.clearArchives(gameDir: gpuTmp)
+    checkEqual(removed, 4, "clearArchives removes both .mtlarchive and both .hdr files")
+    checkEqual(GpuArchivePrepLogic.inspect(gameDir: gpuTmp).archiveFiles, 0, "no archive files left after clearArchives")
 }
 
 // MARK: - SaveArchiveNaming Tests
@@ -1816,6 +2233,14 @@ func testHostCapabilities() {
     check(text.contains("2/4 fonctions du contrat exportées"), "capabilities: report counts (\(text))")
     check(text.contains("✗ dm_set_opmode [en jeu]") && text.contains("✓ mtl_low_latency_set [en jeu]"), "capabilities: report marks")
     check(!text.lowercased().contains("compatible"), "capabilities: the report never says compatible")
+    // the notes the player reads come from the app (accents, translations), not from the ASCII contract file
+    check(text.contains("— mode docké/portable, appliqué en jeu\n"), "capabilities: the report shows the app's own note")
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let contract = (try? String(contentsOf: root.appendingPathComponent("contracts/host-surface.tsv"), encoding: .utf8)) ?? ""
+    let symbols = contract.split(separator: "\n").filter { !$0.hasPrefix("#") }.compactMap { $0.split(separator: "\t").first.map(String.init) }
+        .filter { $0.contains("_") }
+    check(symbols.count > 40, "capabilities: the contract file is read (\(symbols.count) symbols)")
+    checkEqual(symbols.filter { HostCapabilities.noteText($0) == nil }, [], "capabilities: every contract symbol has a note in the app")
     // fill: a 16:9 layer covering the screen, centred; fit: the screen itself
     let phone = CGRect(x: 0, y: 0, width: 2532, height: 1170)
     checkEqual(PictureFitFallback.frame(in: phone, fill: false), phone, "fit: the bounds")
@@ -2014,6 +2439,20 @@ func testSessionAverageGpu() {
     let pts = (0..<60).map { pt($0, $0 < 30 ? 30 : 10) }
     checkEqual(SessionRecord.averageGpuMs(pts), 20, "a slow half and a fast half average to the middle")
     checkEqual(SessionRecord.averageGpuMs([pt(1, .nan), pt(2, 0), pt(3, 8)]), 8, "NaN and zero are not samples")
+    // a frozen game: its seconds without an image count in the frame rate, and their repeated GPU time counts nowhere
+    func run(_ drawn: Int, _ frozen: Int, gpu: Double = 30) -> SessionRecord {
+        let p = (0..<(drawn + frozen)).map { SessionPoint(tSec: $0, fps: $0 < drawn ? 30 : 0, gpuMs: gpu, thermalRaw: 0, memMB: 1) }
+        return SessionRecord(recordedAt: Date(timeIntervalSince1970: 0), avgFps: SessionRecord.averageFps(p), avgGpuMs: SessionRecord.averageGpuMs(p),
+                             peakThermalRaw: 0, peakMemMB: 1, points: p)
+    }
+    checkEqual(SessionRecord.averageFps([]), 0, "no point: no frame rate")
+    checkEqual(run(0, 105).avgFps, 0, "frozen from the start: 0 fps")
+    checkEqual(run(25, 75).avgFps, 7.5, "frozen three quarters of the time: the zeros count")
+    checkEqual(run(100, 0).avgFps, 30, "a steady game keeps its frame rate")
+    check(run(0, 105).avgGpuMs == nil, "frozen: no GPU time")
+    check(run(1, 104).gpuP95ForAdvice == nil, "frozen: no GPU advice from a few frames")
+    checkEqual(run(90, 0).gpuP95ForAdvice, 30, "a played session still gives its GPU p95")
+    check(run(30, 0).gpuP95ForAdvice == nil, "a short session gives no advice")
 }
 
 func testLogRedactor() {
@@ -2297,7 +2736,7 @@ private func testUpdateNamedLikeItsGameIsNotTheGame() {
           "a game whose own id reads as a DLC stays the game")
     check(!PackageMetaLogic.isBuiltGameFile(tie: 0, metaKind: .application, kind: .base, headTitleId: g, gameId: g), "no tie, not that game")
     let shelf = hyperCoreSourceSlice("Library/Shelf.swift", from: "for e in library.imports {", to: "var externalUpdates")
-    check(shelf.contains("PackageMetaLogic.isBuiltGameFile(tie: Self.tie(e, to: $0)"), "the shelf files imports by isBuiltGameFile")
+    check(shelf.contains("PackageMetaLogic.isBuiltGameFile(tie: fastTie(e, to: $0)"), "the shelf files imports by isBuiltGameFile")
 }
 
 func testPackageMeta() {
@@ -2476,14 +2915,18 @@ func testLanguageChoice() {
     }
 
     typealias A = AppLanguageLogic
-    check(A.choice(nil) == nil && A.choice("de") == nil, "Système, and an unshipped code, are no choice")
+    check(A.choice(nil) == nil && A.choice("ru") == nil, "Système, and an unshipped code, are no choice")
     checkEqual(A.choice("es"), "es", "a shipped language")
+    checkEqual(A.choice("pt-BR"), "pt-BR", "a shipped language with a region")
     checkEqual(A.appleLanguages(for: "zh-Hans"), ["zh-Hans"], "a choice writes the one code")
     check(A.appleLanguages(for: nil) == nil, "Système removes AppleLanguages")
-    checkEqual(A.resolve(["de-DE", "fr-FR"]), "fr", "iOS picks the first shipped language")
+    checkEqual(A.resolve(["ru-RU", "fr-FR"]), "fr", "iOS picks the first shipped language")
+    checkEqual(A.resolve(["de-DE", "fr-FR"]), "de", "German with a region")
+    checkEqual(A.resolve(["ja-JP"]), "ja", "Japanese with a region")
+    checkEqual(A.resolve(["pt-PT"]), "pt-BR", "any Portuguese gets the shipped Brazilian Portuguese")
     checkEqual(A.resolve(["zh-Hans-CN"]), "zh-Hans", "Simplified Chinese with a region")
     checkEqual(A.resolve(["zh-Hant-TW"]), "en", "Traditional Chinese is not shipped: English")
-    checkEqual(A.resolve(["de"]), "en", "nothing shipped: English (the development region)")
+    checkEqual(A.resolve(["ru"]), "en", "nothing shipped: English (the development region)")
     check(A.needsRelaunch(choice: "en", running: "fr", system: ["fr-FR"]), "English chosen in a French app: relaunch")
     check(!A.needsRelaunch(choice: nil, running: "fr", system: ["fr-FR"]), "Système, already French: nothing to do")
     check(A.needsRelaunch(choice: nil, running: "en", system: ["fr-FR"]), "back to Système from English on a French iPhone: relaunch")
@@ -3963,7 +4406,11 @@ private func testBuiltGameOpenedInPlaceKeepsItsContainer() {
     // imported update lookup in startNow/BuildQueue/ResumeBuild, and PartialBuild dismissing ResumeBanner.
     let items = hyperCoreSourceSlice("Library/Shelf.swift", from: "func externalFor(_ g: GameEntry) -> ExternalGame?", to: "// files not built yet")
     check(items.contains("if entry == nil, let ext = externalFor(g) {") && items.contains("item.external = ext"), "a built game with no import takes its in-place bookmark")
-    check(items.contains("if (entry != nil || item.external != nil), let upd = Self.newestUpdate"), "a built external game detects available imported updates")
+    let snapBuild = hyperCoreSourceSlice("Library/Shelf.swift", from: "for (gid, built, _, _) in gameSpecs where built {", to: "self.diskSnapshot = snap")
+    check(items.contains("if (entry != nil || item.external != nil), g.built, disk.updateAvailableByGameId.contains(g.id) { item.updateAvailable = true }")
+          && snapBuild.contains("UpdateSelectionLogic.BuiltUpdateStamp.needsRebuild(gameDir: Engine.gameDir(gid), currentUpdate: best)")
+          && snapBuild.contains("snap.updateAvailableByGameId.insert(gid)"),
+          "a built external game detects available imported updates")
     let unbuiltExt = hyperCoreSourceSlice("Library/Shelf.swift", from: "for ext in baseExternals {", to: "// only in a source")
     check(unbuiltExt.contains("item.progress = chain.stageFraction") && unbuiltExt.contains("else if chain.pausedContainer == cur { item.state = .paused }"),
           "an unbuilt external game shows progress while building and paused state when paused")
@@ -4279,7 +4726,7 @@ private func testStorageDeletesWaitForIdle() {
     } else {
         check(false, "the per-entry delete is guarded by busy")
     }
-    let home = hyperCoreSourceSlice("Settings/SettingsHome.swift", from: "struct SettingsHome: View {", to: "private struct MailComposerSheet")
+    let home = hyperCoreSourceSlice("Settings/SettingsHome.swift", from: "struct SettingsHome: View {", to: "struct MailComposerSheet: UIViewControllerRepresentable")
     check(home.contains(busyRule), "Réglages uses the storage page's busy rule")
     let clear = hyperCoreSourceSlice("Settings/SettingsHome.swift", from: ".alert(\"Vider le cache de shaders ?\"", to: "Button(\"Annuler\", role: .cancel) {}")
     if let guardBusy = clear.range(of: "guard !busy else {"), let wipe = clear.range(of: "Storage.clearShaderCache(") {
@@ -4336,7 +4783,7 @@ private func testFlagDoctorRefusedBootIsNotATest() {
 /// G-5.6: what the storage and save actions of Réglages say (a restore that left the old save aside, a refusal during a build, an optimization) is
 /// shown again, a failure in the error colour.
 private func testSettingsStorageFeedbackIsShown() {
-    let stockage = hyperCoreSourceSlice("Settings/SettingsView.swift", from: "SectionHeader(title: \"Stockage\", caption: \"par jeu\")", to: ".id(\"stockage\")")
+    let stockage = hyperCoreSourceSlice("Settings/SettingsView.swift", from: "SectionHeader(title: \"Stockage\", caption: \"par jeu\")", to: ".settingsAnchor(\"stockage\")")
     check(stockage.contains("if let freed {") && stockage.contains("Label(freed.text"), "the last storage or save action is shown under « Optimiser le stockage »")
     check(stockage.contains("foregroundStyle(freed.ok ? Theme.ok : Theme.error)"), "a failed storage or save action is shown in the error colour")
     let restore = hyperCoreSourceSlice("Settings/SettingsView.swift", from: ".alert(\"Restaurer cette sauvegarde ?\"", to: "Button(\"Annuler\", role: .cancel) {}")
@@ -4570,8 +5017,10 @@ private func testCompanionChoiceOfferable() {
 private func testCompanionChoiceWiring() {
     let download = hyperCoreSourceSlice("Engine/Sources.swift", from: "func download(_ file: RemoteFile, includeCompanions: Bool = true) {", to: "/// Not in games/, not downloading, not queued")
     check(download.contains("if let choice = pendingChoice(for: file) {"), "a base game with companions asks first")
-    check(download.contains("companionChoice = choice\n        } else {\n            _ = startDownload(file, companions: [], parentBaseId: nil)"),
-          "no companion: the download starts at once, nothing queued")
+    check(download.contains("companionChoice = choice\n        } else {\n            if let confirm = arm32Confirmation(for: file, companions: [], selectedUpdates: []) {"),
+          "no companion: checks 32-bit confirmation before starting, nothing queued")
+    check(download.contains("_ = startDownload(file, companions: [], parentBaseId: nil)"),
+          "no companion: the download starts at once when no confirmation is needed")
     check(download.contains("RunJournal.app(\"companions chosen for"), "the choice is in the journal")
     check(download.contains("RunJournal.app(\"updates / DLCs chosen for"), "the choice from the NAS is in the journal")
     check(download.contains("CompanionChoiceLogic.offerable(baseTitleId: titleId, candidates: candidates, localNames: local, busyIds: busy, sourceId: sourceId)"),
@@ -4595,6 +5044,14 @@ private func testCompanionChoiceWiring() {
 
     let alert = hyperCoreSourceSlice("App/RootView.swift", from: "private struct TransferFailureAlert", to: "private struct ConsoleLandscapeLibraryHost")
     check(alert.contains("Button(\"Réessayer\") { sources.retryFailedCompanions() }"), "the failure alert retries a failed update / DLC")
+    check(alert.contains("Button(\"Télécharger quand même\") { sources.confirmPendingArm32Download() }"),
+          "32-bit confirmation alert lets the user proceed anyway (e.g. update added later)")
+    check(alert.contains("sources.pendingArm32Confirmation != nil && !sources.deferCompanionChoice && sources.companionChoice == nil"),
+          "32-bit confirmation waits for modal sheets to dismiss before presenting")
+    check(alert.contains("&& !sources.companionSheetUp") && presenter.contains("onDismiss: { sources.companionSheetUp = false }"),
+          "32-bit confirmation raised from « Mises à jour et DLC » waits for that sheet's onDismiss, not only for `companionChoice` to be nil")
+    check(alert.contains("DispatchQueue.main.async {") && !alert.contains("{ if !$0, !sources.deferCompanionChoice, sources.companionChoice == nil { sources.cancelPendingArm32Download() } }"),
+          "the alert's setter does not clear the confirmation before « Télécharger quand même » runs")
     let attach = hyperCoreSourceSlice("App/RootView.swift", from: "struct DeleteAndUpdate: ViewModifier {", to: "nonisolated private static func attach(")
     check(attach.contains("if Self.titleId(of: it) != nil, !sources.sources.isEmpty {\n            askOrigin = it"), "« Depuis le NAS » is asked whenever a source is set up (C-1.3)")
     check(attach.contains("guard let it, !sources.deferCompanionChoice else { return }"), "asked from the game's sheet: only once that sheet is gone (C-1.5)")
@@ -4604,6 +5061,88 @@ private func testCompanionChoiceWiring() {
     check(gameSheet.contains("ListRow(title: \"Disponible sur le NAS\""), "the game sheet says what the NAS still has for the game")
     let dlcSheet = hyperCoreSourceSlice("Library/DLCSheet.swift", from: "struct DLCSheet: View {", to: "private func attachedRow(")
     check(dlcSheet.contains("CapsuleButton(title: \"Depuis le NAS…\"") && dlcSheet.contains("CompanionChoiceSheet(choice: choice)"), "the DLC sheet offers the NAS too")
+}
+
+/// All 32-bit ARM pre-download scenarios: never hard-refuses, allows direct download when an `arch 32` profile or a 64-bit/unknown update
+/// is selected, local, or active/queued, and asks confirmation with the right reason otherwise.
+private func testArm32DownloadDecisionAllScenarios() {
+    typealias L = CompanionChoiceLogic
+    let base = "0100152000022000" // Mario Kart 8 Deluxe (base 1.0.0 is 32-bit, update 3.0.x is 64-bit)
+    let upd  = "0100152000022800"
+    let dlc  = "0100152000023001"
+
+    // 1. 64-bit or unknown arch -> proceed directly
+    check(L.arm32Decision(fileTitleId: base, fileArch: "arm64", hasArm32Profile: false, selectedUpdateArches: [], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: false) == .proceed,
+          "arm64 base proceeds directly")
+    check(L.arm32Decision(fileTitleId: base, fileArch: nil, hasArm32Profile: false, selectedUpdateArches: [], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: false) == .proceed,
+          "unknown arch base proceeds directly")
+
+    // 2. Standalone update or DLC -> proceed directly even if arm32
+    check(L.arm32Decision(fileTitleId: upd, fileArch: "arm32", hasArm32Profile: false, selectedUpdateArches: [], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: false) == .proceed,
+          "standalone update proceeds directly")
+    check(L.arm32Decision(fileTitleId: dlc, fileArch: "arm32", hasArm32Profile: false, selectedUpdateArches: [], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: false) == .proceed,
+          "standalone DLC proceeds directly")
+
+    // 3. 32-bit base WITH arch 32 profile -> proceed directly
+    check(L.arm32Decision(fileTitleId: base, fileArch: "arm32", hasArm32Profile: true, selectedUpdateArches: [], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: false) == .proceed,
+          "arm32 base with arch 32 profile proceeds directly")
+    // 3b. arch 32 profile, but the base's main build is not one the profile lists -> confirm(.unsupportedBuild) unless an update comes along
+    check(L.arm32Decision(fileTitleId: base, fileArch: "arm32", hasArm32Profile: true, selectedUpdateArches: [], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: false, profileSupportsBuild: false) == .confirm(.unsupportedBuild),
+          "arm32 base of a build the profile does not list asks confirmation")
+    check(L.arm32Decision(fileTitleId: base, fileArch: "arm32", hasArm32Profile: true, selectedUpdateArches: [], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: true, profileSupportsBuild: false) == .confirm(.unsupportedBuild),
+          "unsupported build with the update on another source still asks")
+    check(L.arm32Decision(fileTitleId: base, fileArch: "arm32", hasArm32Profile: true, selectedUpdateArches: ["arm32"], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: false, profileSupportsBuild: false) == .proceed,
+          "unsupported build with a selected update proceeds (the update may be the listed build)")
+    check(L.arm32Decision(fileTitleId: base, fileArch: "arm32", hasArm32Profile: true, selectedUpdateArches: [], hasLocalOrActiveUpdate: true, hasUpdateOnOtherSource: false, profileSupportsBuild: false) == .proceed,
+          "unsupported build with a local update proceeds")
+    check(L.arm32Decision(fileTitleId: base, fileArch: "arm32", hasArm32Profile: true, selectedUpdateArches: [], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: false, profileSupportsBuild: true) == .proceed,
+          "listed build proceeds")
+    check(L.arm32Decision(fileTitleId: base, fileArch: "arm32", hasArm32Profile: true, selectedUpdateArches: [], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: false, profileSupportsBuild: nil) == .proceed,
+          "unknown build id proceeds (never blocks on a guess)")
+    check(L.arm32Decision(fileTitleId: upd, fileArch: "arm32", hasArm32Profile: true, selectedUpdateArches: [], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: false, profileSupportsBuild: false) == .proceed,
+          "a standalone update never asks")
+    // 3c. the profile's build rows, matched like preflight.rs known_builds
+    let tsv = "title\tX\narch\t32\nbuild\tv0\t1.0.0\tmain=A71EC0B9FF4F54CB41A5DE4CF7472D89\tsubsdk0=858b30ec # base\nbuild\tv131072\t1.0.2\tmain=deadbeef sdk=00\n"
+    check(L.profileSupportsMainBuild(gameTsv: tsv, mainBuild: "a71ec0b9ff4f54cb41a5de4cf7472d89") == true, "listed main build (case-insensitive)")
+    check(L.profileSupportsMainBuild(gameTsv: tsv, mainBuild: "DEADBEEF00112233") == true, "a shorter listed id is a prefix of the build id")
+    check(L.profileSupportsMainBuild(gameTsv: tsv, mainBuild: "0123456789abcdef0123456789abcdef") == false, "unlisted build")
+    check(L.profileSupportsMainBuild(gameTsv: tsv, mainBuild: nil) == nil, "no build id: unknown")
+    check(L.profileSupportsMainBuild(gameTsv: "arch\t32\n", mainBuild: "0123") == nil, "no build rows: unknown")
+    check(L.profileSupportsMainBuild(gameTsv: "arch\t32\nbuild\tv0\t1.0.0\tsubsdk0=11\n", mainBuild: "0123") == nil, "no main= in the build rows: unknown")
+
+    // 4. 32-bit base + selected update (64-bit or unknown) -> proceed directly
+    check(L.arm32Decision(fileTitleId: base, fileArch: "arm32", hasArm32Profile: false, selectedUpdateArches: ["arm64"], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: false) == .proceed,
+          "arm32 base with selected arm64 update proceeds directly")
+    check(L.arm32Decision(fileTitleId: base, fileArch: "arm32", hasArm32Profile: false, selectedUpdateArches: [nil], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: false) == .proceed,
+          "arm32 base with selected unknown-arch update proceeds directly")
+    check(L.arm32Decision(fileTitleId: base, fileArch: "arm32", hasArm32Profile: false, selectedUpdateArches: ["arm32", "arm64"], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: false) == .proceed,
+          "arm32 base with at least one non-arm32 selected update proceeds directly")
+
+    // 5. 32-bit base + ALL selected updates are also known arm32 -> confirm(.selectedUpdatesAlsoArm32)
+    check(L.arm32Decision(fileTitleId: base, fileArch: "arm32", hasArm32Profile: false, selectedUpdateArches: ["arm32"], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: false) == .confirm(.selectedUpdatesAlsoArm32),
+          "arm32 base with only arm32 selected update asks confirmation")
+
+    // 6. 32-bit base + local or active/queued update -> proceed directly
+    check(L.arm32Decision(fileTitleId: base, fileArch: "arm32", hasArm32Profile: false, selectedUpdateArches: [], hasLocalOrActiveUpdate: true, hasUpdateOnOtherSource: false) == .proceed,
+          "arm32 base with local or active update proceeds directly")
+
+    // 7. 32-bit base + update on another source -> confirm(.updateOnOtherSource)
+    check(L.arm32Decision(fileTitleId: base, fileArch: "arm32", hasArm32Profile: false, selectedUpdateArches: [], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: true) == .confirm(.updateOnOtherSource),
+          "arm32 base with update on another source asks confirmation noting other source")
+
+    // 8. 32-bit base + no update anywhere (user may add one later) -> confirm(.baseOnlyNoUpdate)
+    check(L.arm32Decision(fileTitleId: base, fileArch: "arm32", hasArm32Profile: false, selectedUpdateArches: [], hasLocalOrActiveUpdate: false, hasUpdateOnOtherSource: false) == .confirm(.baseOnlyNoUpdate),
+          "arm32 base without update asks confirmation instead of hard refusing")
+
+    // 9. Local/active update detection helper
+    check(L.hasLocalOrActiveUpdate(baseTitleId: base, localNames: ["MK8 [0100152000022800][v196608].nsp"], activeTitleIds: []),
+          "detects local update by filename titleId")
+    check(L.hasLocalOrActiveUpdate(baseTitleId: base, localNames: [], activeTitleIds: [upd]),
+          "detects active/queued update by titleId")
+    check(!L.hasLocalOrActiveUpdate(baseTitleId: base, localNames: ["MK8 [0100152000023001].nsp"], activeTitleIds: [dlc]),
+          "does not mistake DLC for an update")
+    check(!L.hasLocalOrActiveUpdate(baseTitleId: base, localNames: ["Other [0100999000000800].nsp"], activeTitleIds: []),
+          "ignores updates of other games")
 }
 
 /// G-5.10: clearing the upstream profiles cache is disabled and guarded while a build, game, or upstream refresh runs.
@@ -4700,6 +5239,30 @@ private func testDLCListLogicNewArrivalsAndManualRemovals() {
 }
 
 /// Multiple updates in `games/`: the newest version must win even when smaller (e.g. `.nsz`), not the largest file.
+/// « Mise à jour recommandée »: the base game alone while its profile (or a source) knows a newer version, and never on a guess.
+private func testUpdateRecommendation() {
+    typealias U = UpdateSelectionLogic
+    func rec(_ tsv: String?, ids: [String] = [], has: Bool = false, file: Bool? = false, nas: Bool = false) -> U.Recommendation? {
+        U.recommendation(gameTsv: tsv, buildIds: ids, hasUpdate: has, fileHasUpdate: file, sourceHasUpdate: nas)
+    }
+    let base = "b674eae1de612966e022bca01e300026", upd = "c32b29cb5fba96d9cbae5927951d3589"
+    let both = "arch\t32\nbuild\tv131072\t1.0.2\tmain=\(upd)\tsdk=df8e\nbuild\tv0\t1.0.0\tmain=\(base) sdk=8c5b # base\npackage\tv131072\n"
+    let onlyUpdate = "build\tv327680\t1.1.3\tmain=d467f5ad\n"
+    let v102 = U.Recommendation(version: "1.0.2"), v113 = U.Recommendation(version: "1.1.3"), unnamed = U.Recommendation(version: nil)
+    checkEqual(rec(both), v102, "base file, not built yet: the profile's newest version is recommended")
+    checkEqual(rec(both, ids: ["8C5B", base.uppercased()], file: nil), v102, "a built base the profile lists: recommended even when its file is gone")
+    checkEqual(rec(both, ids: [upd]), nil, "the updated build: nothing")
+    checkEqual(rec(both, has: true), nil, "an update is installed: nothing")
+    checkEqual(rec(both, file: true), nil, "a merged file carries its update: nothing")
+    checkEqual(rec(onlyUpdate, ids: ["aa11"]), v113, "a built base the profile does not list: recommended")
+    checkEqual(rec(onlyUpdate, ids: ["aa11"], file: nil), nil, "an unlisted build whose file cannot be read: no guess")
+    checkEqual(rec("build\tv0\t1.0.0\tmain=\(base)\n"), nil, "a profile made for the base game: nothing")
+    checkEqual(rec("build\tv0\t1.0.0\tmain=\(base)\n", nas: true), unnamed, "…unless a source holds an update")
+    checkEqual(rec(nil), nil, "no profile, no source: nothing")
+    checkEqual(rec(nil, nas: true), unnamed, "no profile, an update on a source: recommended, without a version")
+    checkEqual(rec("build\tv65536\tv65536\tmain=11\n"), unnamed, "a raw label is not shown as a version")
+}
+
 private func testUpdateSelectionPicksNewestNotLargest() {
     let t0 = Date(timeIntervalSince1970: 1_700_000_000)
     let t1 = t0.addingTimeInterval(3600)
@@ -4968,13 +5531,35 @@ func testTouchLayoutLogic() {
 enum HyperCoreLogicTests {
     @MainActor
     static func main() {
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--only"), idx + 1 < args.count {
+            let filter = args[idx + 1]
+            switch filter {
+            case "CertTeamCheck":
+                testCertTeamCheck()
+            case "SideStoreCertImport":
+                testSideStoreCertImport()
+            default:
+                fputs("FAIL swift-tests: unknown --only filter: \(filter)\n", stderr)
+                exit(2)
+            }
+            if failedChecks > 0 {
+                fputs("FAIL swift-tests (\(filter)): \(passedChecks) passed, \(failedChecks) failed\n", stderr)
+                exit(1)
+            }
+            print("PASS swift-tests (\(filter)): \(passedChecks) checks, 0 failed")
+            return
+        }
         testSigningInspector()
+        testCertTeamCheck()
         testSideStoreCertImport()
         testAmiiboBridge()
         testDynamicScaleGovernor()
         testQualityAdvisorAndPerfMeterContract()
         testMetalFXActiveContract()
         testCrashDoctorIsFailure()
+        testSettingsSearch()
+        testSignatureRefusalDiagnosis()
         testBuildQueueResumeCompletion()
         testGameSettingsFileAcceptedKeys()
         testDLCBuildTimeAutoDiscoveryAndListOverride()
@@ -5063,10 +5648,12 @@ enum HyperCoreLogicTests {
         testCompanionChoiceDefaultsAndTotal()
         testCompanionChoiceOfferable()
         testCompanionChoiceWiring()
+        testArm32DownloadDecisionAllScenarios()
         testPlayConfigRefresh()
         testPreviousEngineReviewWiring()
         testDLCListLogicNewArrivalsAndManualRemovals()
         testUpdateSelectionPicksNewestNotLargest()
+        testUpdateRecommendation()
         testUpdateRebuildDetectionAcrossVersions()
         testCompanionChoiceReviewBugFixes()
         testDeletedGameIsNotShownAsReadyToBuild()

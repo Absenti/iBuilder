@@ -15,14 +15,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod air;
 pub mod game;
 pub mod gl;
 pub mod idtech4;
 pub mod mvgl;
 pub mod py;
+pub mod smolv;
 pub mod spv;
 pub mod tools;
 pub mod vk;
+pub mod vk_gro;
 pub mod walk;
 
 pub use tools::{LayerTools, ToolRun};
@@ -60,6 +63,9 @@ pub struct Layer {
     /// `(file name, MSL text)` of every Metal function the Python's library holds, in the order the Python passes them to the Metal compiler: `<key>.metal`,
     /// `<key>_d.metal`, `<key>_vp<n>.metal` (Vulkan), `<key>_v.metal` / `<key>_f.metal` (GL). The function in `<name>.metal` is `vk_<name>` / `gl_<name>`.
     pub msl: Vec<(String, String)>,
+    /// Shaders eligible for AIR compilation ([`air`]: Vulkan compute/fragment/vertex and OpenGL vertex/fragment): `<api>_<job.name>` goes to
+    /// `<out>/<api>/air/<job.name>.metallib` ([`Layer::write_air`]), which the host loads before `msl/<job.name>.metal`.
+    pub air: Vec<air::AirJob>,
     /// the lines the Python prints on stdout (`[RED] ... does not translate`, the skipped stages, the summary)
     pub log: Vec<String>,
     /// shaders in the table
@@ -67,18 +73,76 @@ pub struct Layer {
 }
 
 impl Layer {
-    /// `<out>/<api>/<api>_shaders.tsv` and `<out>/<api>/msl/<name>.metal`. Files are written whole; an existing `msl/` folder is replaced.
+    /// `<out>/<api>/<api>_shaders.tsv` and `<out>/<api>/msl/<name>.metal`. Files are written whole; an existing `msl/` folder is replaced, an existing `air/` removed.
     pub fn write(&self, out: &Path) -> std::io::Result<()> {
         let dir = out.join(self.api.dir());
         let msl = dir.join("msl");
         if msl.is_dir() {
             std::fs::remove_dir_all(&msl)?;
         }
+        // an `air/` of an earlier library would shadow the new Metal source ([`Layer::write_air`] makes the new one)
+        if dir.join("air").is_dir() {
+            std::fs::remove_dir_all(dir.join("air"))?;
+        }
         std::fs::create_dir_all(&msl)?;
         for (name, text) in &self.msl {
             std::fs::write(msl.join(name), text.as_bytes())?;
         }
         std::fs::write(dir.join(self.api.table_name()), self.table.as_bytes())
+    }
+
+    /// `<out>/<api>/air/<name>.metallib` for every function of [`Layer::air`] the AIR compiler `translate` makes (`(&AirJob, function name)` -> the `.metallib`, or why
+    /// not); an existing `air/` folder is replaced, and one is made only when a function is written. Returns how many were written and the refusals,
+    /// `(name, why)`: those functions keep their Metal source.
+    pub fn write_air(
+        &self,
+        out: &Path,
+        translate: &air::TranslateFn,
+    ) -> std::io::Result<(usize, Vec<(String, String)>)> {
+        let dir = out.join(self.api.dir()).join("air");
+        if dir.is_dir() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        let made: Vec<(String, Result<Vec<u8>, String>)> = {
+            use rayon::prelude::*;
+            self.air
+                .par_iter()
+                .map(|job| {
+                    let f = format!("{}_{}", self.api.dir(), job.name);
+                    (job.name.clone(), translate(job, &f))
+                })
+                .collect()
+        };
+        let tmp_dir = out.join(self.api.dir()).join("air.tmp");
+        if tmp_dir.exists() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+        let (mut n, mut refused) = (0, Vec::new());
+        let write_res: std::io::Result<()> = (|| {
+            for (name, r) in made {
+                match r {
+                    Ok(lib) => {
+                        if n == 0 {
+                            std::fs::create_dir_all(&tmp_dir)?;
+                        }
+                        let tmp = tmp_dir.join(format!("{name}.metallib.part"));
+                        std::fs::write(&tmp, &lib)?;
+                        std::fs::rename(&tmp, tmp_dir.join(format!("{name}.metallib")))?;
+                        n += 1;
+                    }
+                    Err(e) => refused.push((name, e)),
+                }
+            }
+            if n > 0 {
+                std::fs::rename(&tmp_dir, &dir)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(e);
+        }
+        Ok((n, refused))
     }
 }
 
@@ -89,11 +153,14 @@ pub fn layer_version() -> String {
     let mut h = Sha256::new();
     for s in [
         include_str!("vk.rs"),
+        include_str!("vk_gro.rs"),
+        include_str!("smolv.rs"),
         include_str!("gl.rs"),
         include_str!("mvgl.rs"),
         include_str!("walk.rs"),
         include_str!("py.rs"),
         include_str!("spv.rs"),
+        include_str!("air.rs"),
         include_str!("tools.rs"),
         include_str!("game.rs"),
     ] {
@@ -122,4 +189,73 @@ impl std::error::Error for Fatal {}
 /// `red(msg)`: the text `sys.exit` prints
 pub fn red<T>(msg: impl AsRef<str>) -> Result<T, Fatal> {
     Err(Fatal(format!("[RED] {}", msg.as_ref())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layer(air: &[(&str, &[u8])]) -> Layer {
+        Layer {
+            api: Api::Vk,
+            table: "a\tcomp:1,1,1\t\tmsl/a.metal\n".into(),
+            msl: vec![
+                ("a.metal".into(), "// a".into()),
+                ("b.metal".into(), "// b".into()),
+            ],
+            air: air
+                .iter()
+                .map(|(n, w)| air::AirJob {
+                    name: n.to_string(),
+                    spv: w.to_vec(),
+                    argument_buffer: false,
+                    expected_argbuf0_slots: None,
+                    argbuf0_layout: None,
+                    flip_vert_y: false,
+                    fixup_clipspace: false,
+                    use_opname_for_user_attr: false,
+                })
+                .collect(),
+            log: vec![],
+            shaders: 2,
+        }
+    }
+
+    #[test]
+    fn write_air_writes_what_translates_and_replaces_an_old_folder() {
+        let out = std::env::temp_dir().join(format!("glvk-air-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let l = layer(&[("a", b"ok"), ("b", b"no")]);
+        l.write(&out).unwrap();
+        std::fs::create_dir_all(out.join("vk/air")).unwrap();
+        std::fs::write(out.join("vk/air/old.metallib"), b"x").unwrap();
+        let tr = |job: &air::AirJob, f: &str| -> Result<Vec<u8>, String> {
+            if job.spv == b"ok" {
+                Ok(format!("lib {f}").into_bytes())
+            } else {
+                Err(format!("refused {f}"))
+            }
+        };
+        let (n, refused) = l.write_air(&out, &tr).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(refused, vec![("b".to_string(), "refused vk_b".to_string())]);
+        assert_eq!(
+            std::fs::read(out.join("vk/air/a.metallib")).unwrap(),
+            b"lib vk_a"
+        );
+        let mut names: Vec<_> = std::fs::read_dir(out.join("vk/air"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec![std::ffi::OsString::from("a.metallib")]);
+        // nothing translates: no folder; and a rewrite of the layer drops the AIR of the library before it
+        assert_eq!(layer(&[("b", b"no")]).write_air(&out, &tr).unwrap().0, 0);
+        assert!(!out.join("vk/air").exists());
+        l.write_air(&out, &tr).unwrap();
+        l.write(&out).unwrap();
+        assert!(!out.join("vk/air").exists());
+        assert!(out.join("vk/msl/b.metal").is_file());
+        std::fs::remove_dir_all(&out).unwrap();
+    }
 }

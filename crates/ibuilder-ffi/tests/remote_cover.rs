@@ -859,3 +859,102 @@ fn remote_exefs_prefers_update_and_skips_empty_program_nca() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn read_cover_and_arch_detects_arm32_and_arm64() {
+    let keys = testgen::keys();
+    let icon = jpeg(8_000);
+    let ctrl = control_with_key(&icon, testgen::CONTENT_KEY, [0u8; 16]);
+    // a `main` NSO header whose module id starts with 0xa7 0xb8 ... (the 16 bytes a game table's `build` row holds)
+    let mut nso = vec![0u8; 0x100];
+    nso[0..4].copy_from_slice(b"NSO0");
+    for (i, b) in nso[0x40..0x60].iter_mut().enumerate() {
+        *b = 0xa7u8.wrapping_add((i as u8).wrapping_mul(0x11));
+    }
+    let want_build: String = nso[0x40..0x50].iter().map(|b| format!("{b:02x}")).collect();
+    let make_prog = |is_64bit: bool| {
+        let mut npdm = vec![0u8; 0x80];
+        npdm[0..4].copy_from_slice(b"META");
+        npdm[0x0C] = if is_64bit { 1 } else { 0 };
+        let sections = [Section {
+            fs_type: 1,
+            encryption: 3,
+            upper: 0,
+            ivfc: None,
+            patch_info: None,
+            compression: None,
+            plain: testgen::pfs0(&[("main", nso.clone()), ("main.npdm", npdm)]),
+        }];
+        testgen::nca(0, &sections, &|_, start, buf| {
+            Ctr::decrypt(&testgen::CONTENT_KEY, 0, start, buf);
+        })
+    };
+
+    let nsp32 = testgen::pfs0(&[
+        ("control.nca", ctrl.clone()),
+        ("program.nca", make_prog(false)),
+    ]);
+    let (src32, stats32) = reader(nsp32, 4 << 20);
+    let (out32, arch32) =
+        ibuilder_ffi::remote_cover::read_cover_and_arch(src32, &stats32, "nsp", Some(&keys));
+    assert!(matches!(out32, Outcome::Icon { .. }));
+    assert_eq!(arch32, Some("arm32"));
+    let (src32b, stats32b) = reader(
+        testgen::pfs0(&[
+            ("control.nca", ctrl.clone()),
+            ("program.nca", make_prog(false)),
+        ]),
+        4 << 20,
+    );
+    let (_, arch32b, build32) = ibuilder_ffi::remote_cover::read_cover_arch_and_build(
+        src32b,
+        &stats32b,
+        "nsp",
+        Some(&keys),
+    );
+    assert_eq!(arch32b, Some("arm32"));
+    assert_eq!(build32.as_deref(), Some(want_build.as_str()));
+
+    let nsp64 = testgen::pfs0(&[
+        ("control.nca", ctrl.clone()),
+        ("program.nca", make_prog(true)),
+    ]);
+    let (src64, stats64) = reader(nsp64, 4 << 20);
+    let (out64, arch64) =
+        ibuilder_ffi::remote_cover::read_cover_and_arch(src64, &stats64, "nsp", Some(&keys));
+    assert!(matches!(out64, Outcome::Icon { .. }));
+    assert_eq!(arch64, Some("arm64"));
+    let (src64b, stats64b) = reader(
+        testgen::pfs0(&[
+            ("control.nca", ctrl.clone()),
+            ("program.nca", make_prog(true)),
+        ]),
+        4 << 20,
+    );
+    let (_, _, build64) = ibuilder_ffi::remote_cover::read_cover_arch_and_build(
+        src64b,
+        &stats64b,
+        "nsp",
+        Some(&keys),
+    );
+    assert_eq!(
+        build64, None,
+        "the build id is read only for a 32-bit program"
+    );
+
+    // Mixed container with an uninspected compressed `.ncz` patch must not falsely report `"arm32"`.
+    let mixed = testgen::pfs0(&[
+        ("control.nca", ctrl),
+        ("program.nca", make_prog(false)),
+        ("patch.ncz", vec![0u8; 0x4000]),
+    ]);
+    let (src_mixed, stats_mixed) = reader(mixed, 4 << 20);
+    let (out_mixed, arch_mixed) = ibuilder_ffi::remote_cover::read_cover_and_arch(
+        src_mixed,
+        &stats_mixed,
+        "nsz",
+        Some(&keys),
+    );
+    assert!(matches!(out_mixed, Outcome::Icon { .. }));
+    assert_eq!(arch_mixed, None);
+}

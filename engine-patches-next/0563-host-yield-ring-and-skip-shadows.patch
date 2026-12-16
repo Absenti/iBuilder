@@ -1,6 +1,5 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 3eda884..39dde30 100644
+index 0cbdde4..c5efdc1 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -59,6 +59,7 @@
@@ -11,7 +10,7 @@ index 3eda884..39dde30 100644
  #include "nvn_warm_head.h"   // DM_PSO_PREPARE_PERCENT: the head of the prewarm lists built before the first frame (pure C, dm/gfx/tests/t_warm_head.c)
  #include "msl_image.h"
  #include "../msl_mount.h"
-@@ -27682,6 +27683,14 @@ static int mdx_next(const p_draw *dw, const p_draw_idx *di) {
+@@ -29431,6 +29432,14 @@ static int mdx_next(const p_draw *dw, const p_draw_idx *di) {
  #include "nvn_feedback.inc"
  
  static int g_skip_fs_n = -1;
@@ -26,7 +25,7 @@ index 3eda884..39dde30 100644
  static __attribute__((noinline, cold)) int skip_fs_draw_slow(__unsafe_unretained NvProg *pr);
  static inline int skip_fs_draw(__unsafe_unretained NvProg *pr) {   // DM_NVN_SKIP_FS (diagnostic), also for task / mesh draws
      if (__builtin_expect(g_skip_fs_n == 0 && g_ub_n == 0, 1)) return 0;
-@@ -29453,6 +29462,22 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+@@ -31202,6 +31211,22 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
      if (g_nubd && (g_enc || ubd_lazy()) && ubd_conflict(pr, dw, di)) { g_ubd_conflicts++; rp_end(); ubd_land(); }   // land the deferred inline updates before this draw (see ubd_conflict)
      if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_conflict_prog(pr, dw, di)) rt_mirror_drain();
      if (__builtin_expect(g_vsdump_on != 0, 0)) vertex_dump(pr->sh[0], dw, di);
@@ -121,10 +120,10 @@ index 5936e53..377670a 100644
      return 0;
  }
 diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
-index 20fcd00..32704d4 100644
+index dc7a9a7..9e183e2 100644
 --- a/dm/host/hle_thread.c
 +++ b/dm/host/hle_thread.c
-@@ -85,7 +85,8 @@ typedef struct thr {
+@@ -86,7 +86,8 @@ typedef struct thr {
      uint64_t nspin, nspin_seen, spin_site; const char *spin_mod;   // Spin wait passes (dm_spin_wait; those that yield count in nyield too) and where the last one was
      uint64_t srun_svc, srun_t0, spin_ret;     // Current spin wait: nsvc at its passes, when it began, when the last pass returned
      uint64_t cpu_seen_us;                     // CPU time (µs) at the last power report (dm_thread_cpu)
@@ -134,7 +133,7 @@ index 20fcd00..32704d4 100644
      uint64_t yrun_clk;                        // dm_clock_reads at the last yield: a pass that read the clock since makes the yield a clock wait (thr_yield)
      uint64_t cw_sig, cw_run, cw_last, cw_end, cw_per, cw_per2, cw_wake, ncwpred, ncwpred_seen;   // The clock wait followed (clock_wait): its x19–x28, the run it was last seen in, when its last yield returned,
      int cw_ok, cw_pred, cw_after, cw_trip;    // when its last wait ended, the last two periods between ends, when the predicted sleep ended, predicted sleeps (and at the last power report); periods in a row that matched, a predicted sleep in this run, yields after it, waits in a row that ended at the first poll after it
-@@ -1091,13 +1092,34 @@ static uint64_t yield_sig(const uint64_t *regs) {
+@@ -1100,13 +1101,34 @@ static uint64_t yield_sig(const uint64_t *regs) {
      return sig;
  }
  static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict);
@@ -171,7 +170,7 @@ index 20fcd00..32704d4 100644
      if (clock) { me->nclkyield++; clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
      else if (!moved) yield_for(me, y0 - me->yrun_t0, 0);
      me->poll_ret = now_ns();
-@@ -1211,8 +1233,8 @@ static void poll_wait_end(int64_t ns, int64_t r, const uint64_t *regs, uint64_t
+@@ -1220,8 +1242,8 @@ static void poll_wait_end(int64_t ns, int64_t r, const uint64_t *regs, uint64_t
      if (ns) { me->poll_ret = now_ns(); return; }
      uint64_t now = now_ns(), sig = fnv_mix(yield_sig(regs), target_sig);
      int same = me->yrun_svc && me->yrun_svc + 1 == me->nsvc && now >= me->poll_ret && now - me->poll_ret <= SPIN_GAP_NS;

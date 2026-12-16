@@ -37,7 +37,7 @@ shader-finish = ["shaders", "ibuilder-shaderbuild/f2-finish"]
 shadersplit = ["shaders", "dep:ibuilder-shadersplit"]
 shader-host-tools = ["shaders", "ibuilder-shaderbuild/host-tools", "ibuilder-glvk?/host-tools"]
 #   glvk            games without NVN shaders that draw through the host's GL / Vulkan layer (ibuilder-glvk: the vk_shaders.py / gl_shaders.py ports)
-glvk = ["shaders", "dep:ibuilder-glvk"]
+glvk = ["shaders", "dep:ibuilder-glvk", "dep:ibuilder-air"]
 mock-stages = ["ibuilder-pipeline/mock"]
 # measuring only (docs/chain/MEMORY-RUST.md): the allocation profiler replaces the global allocator and the binary prints where the live heap was at its peak
 memprofile = ["ibuilder-alloc/profile"]
@@ -60,6 +60,8 @@ hc-keys = { path = "../hc-keys", optional = true }
 ibuilder-shaderbuild = { path = "../ibuilder-shaderbuild", optional = true }
 ibuilder-shadersplit = { path = "../ibuilder-shadersplit", optional = true }
 ibuilder-glvk = { path = "../ibuilder-glvk", optional = true }
+# the Vulkan layer's AIR libraries (ibuilder_glvk::air): the same compiler stage 3 links through ibuilder-shaderbuild
+ibuilder-air = { path = "../ibuilder-air", optional = true }
 # the build's global rayon pool (utility QoS workers, `build_pool`) and the rewrite's own pool
 rayon = { workspace = true }
 # the rewrite reads the module through a file mapping (clean pages are not footprint)

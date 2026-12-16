@@ -93,6 +93,7 @@ pub fn try_layers(
         work: &lwork,
         jobs,
         tools,
+        air: crate::shaderpack::air_emit_wanted(ctx),
     };
     let r = backend.build_layer(&req, &*ctx.log);
     rmtree(&lwork);
@@ -119,6 +120,14 @@ pub fn try_layers(
         r.shaders,
         r.api
     );
+    // built with AIR wanted: recorded as the NVN packs record it, or `shaders::stale_air_emit` sets the pack aside at every run ("built without AIR")
+    if req.air {
+        info.push_str("air_emit\t1\n");
+        if let Some(fp) = backend.air_compiler_fp() {
+            info.push_str(&format!("air_emit_fp\t{fp}\n"));
+        }
+        info.push_str(&format!("air_emitted\t{}\n", r.air));
+    }
     // the split's record (which readers the game needed), as a library keeps it: the targeted re-split (`shaders::split_verdict`) reads it
     for (k, v) in record {
         info.push_str(&format!("{k}\t{v}\n"));
@@ -132,9 +141,14 @@ pub fn try_layers(
         return None;
     }
     ctx.log(&format!(
-        "stage 3 shaders: Documents/shaders/{tid} holds the game's {} layer library ({} shaders, Metal source): the host's {} layer reads it",
+        "stage 3 shaders: Documents/shaders/{tid} holds the game's {} layer library ({} shaders, Metal source{}): the host's {} layer reads it",
         r.api,
         r.shaders,
+        if r.air > 0 {
+            format!(", {} as AIR", r.air)
+        } else {
+            String::new()
+        },
         if r.api == "vk" { "Vulkan" } else { "GL" }
     ));
     Some(pack.to_path_buf())

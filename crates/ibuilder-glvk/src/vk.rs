@@ -212,10 +212,22 @@ fn bgfx_modules(data: &[u8]) -> Vec<(usize, Vec<u8>)> {
 pub type Source = (String, String, Vec<u8>);
 
 /// The modules of one input file: `(offset in it, or None for a whole SPIR-V file, bytes)`
-type Modules = Vec<(Option<usize>, Vec<u8>)>;
+enum ModAt {
+    Whole,
+    Offset(usize),
+    Member(String),
+}
+type Modules = Vec<(ModAt, Vec<u8>)>;
 
-/// A translated shader: `(key, stage field, resources, [(msl file name, text)], where)`
-type Done = (String, String, Vec<String>, Vec<(String, String)>, String);
+/// A translated shader: `(key, stage field, resources, [(msl file name, text)], where, the module for the AIR compiler)`
+type Done = (
+    String,
+    String,
+    Vec<String>,
+    Vec<(String, String)>,
+    String,
+    Option<crate::air::AirJob>,
+);
 
 /// `spirv_sources(roots)`: every SPIR-V module of the roots, deduplicated by key (the first one found keeps its path)
 pub fn spirv_sources(roots: &[PathBuf]) -> Result<Vec<Source>, Fatal> {
@@ -236,7 +248,7 @@ pub fn spirv_sources(roots: &[PathBuf]) -> Result<Vec<Source>, Fatal> {
                         .map_err(|e| Fatal(format!("[RED] {e}")))?;
                     let found = bgfx_modules(&m.image)
                         .into_iter()
-                        .map(|(o, d)| (Some(o), d))
+                        .map(|(o, d)| (ModAt::Offset(o), d))
                         .collect();
                     modules.push((name, found));
                 }
@@ -248,14 +260,51 @@ pub fn spirv_sources(roots: &[PathBuf]) -> Result<Vec<Source>, Fatal> {
                         let name = format!("/{}", f.rel);
                         if head.starts_with(&SPIRV_MAGIC) {
                             let data = f.read().map_err(|e| fatal(format!("{}: {e}", f.rel)))?;
-                            modules.push((name, vec![(None, data)]));
+                            modules.push((name, vec![(ModAt::Whole, data)]));
                         } else if head == MATERIAL_MAGIC {
                             let data = f.read().map_err(|e| fatal(format!("{}: {e}", f.rel)))?;
                             let found = bgfx_modules(&data)
                                 .into_iter()
-                                .map(|(o, d)| (Some(o), d))
+                                .map(|(o, d)| (ModAt::Offset(o), d))
                                 .collect();
                             modules.push((name, found));
+                        } else if head.starts_with(b"PK\x03\x04")
+                            && f.rel.to_ascii_lowercase().ends_with(".gro")
+                        {
+                            let src = f.loc.open().map_err(|e| fatal(format!("{}: {e}", f.rel)))?;
+                            if crate::vk_gro::is_shader_archive(&f.rel, &head, &src) {
+                                match crate::vk_gro::shader_modules(&name, &src) {
+                                    Ok(raw_mods) => {
+                                        let mut found = Vec::with_capacity(raw_mods.len());
+                                        let mut skipped = 0usize;
+                                        for (member, data) in raw_mods {
+                                            if !whole_module(&data, 0, data.len()) {
+                                                skipped += 1;
+                                                continue;
+                                            }
+                                            found.push((ModAt::Member(member), data));
+                                        }
+                                        if skipped > 0 {
+                                            eprintln!(
+                                                "[glvk] {name}: skipped {skipped} incomplete/invalid SMOL-V module(s)"
+                                            );
+                                        }
+                                        if found.is_empty() && skipped > 0 {
+                                            return Err(fatal(format!(
+                                                "{name}: no valid SPIR-V module decoded ({skipped} skipped)"
+                                            )));
+                                        }
+                                        if !found.is_empty() {
+                                            modules.push((name, found));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        eprintln!(
+                                            "[glvk] {name}: skipping unreadable .gro shader archive ({e})"
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -268,8 +317,9 @@ pub fn spirv_sources(roots: &[PathBuf]) -> Result<Vec<Source>, Fatal> {
                     continue;
                 }
                 let at = match offset {
-                    None => name.clone(),
-                    Some(o) => format!("{name}@{o:#x}"),
+                    ModAt::Whole => name.clone(),
+                    ModAt::Offset(o) => format!("{name}@{o:#x}"),
+                    ModAt::Member(m) => format!("{name}!{m}"),
                 };
                 out.push((key, at, data));
             }
@@ -1124,8 +1174,15 @@ impl<K: PartialEq + Copy, V> OMap<K, V> {
 
 /// What [`one`] returns for a shader
 enum Row {
-    /// `(key, stage field, resources, [(msl file name, text)], where)`
-    Ok(String, String, Vec<String>, Vec<(String, String)>, String),
+    /// `(key, stage field, resources, [(msl file name, text)], where, the module for the AIR compiler)`
+    Ok(
+        String,
+        String,
+        Vec<String>,
+        Vec<(String, String)>,
+        String,
+        Option<crate::air::AirJob>,
+    ),
     /// a stage that is skipped and counted
     Skipped(String),
 }
@@ -1185,6 +1242,7 @@ fn one(source: &Source, tools: &dyn LayerTools, tmp: &Path) -> Result<Row, Fatal
             vec![],
             vec![],
             path.clone(),
+            None,
         ));
     }
     if !matches!(stage.as_str(), "vert" | "frag" | "comp") {
@@ -1656,7 +1714,25 @@ fn one(source: &Source, tools: &dyn LayerTools, tmp: &Path) -> Result<Row, Fatal
             }
         }
     }
-    Ok(Row::Ok(key.clone(), field, res, msls, path.clone()))
+    // AIR (crate::air): the function `vk_<key>` from the module SPIRV-Cross translated, when its interface is the MSL's
+    let air = crate::air::vk_module(&crate::air::VkAirIn {
+        words: &words,
+        stage: &stage,
+        argument_buffers: !argsets.is_empty(),
+        pc_slot,
+    })
+    .ok()
+    .map(|w| crate::air::AirJob {
+        name: key.clone(),
+        spv: crate::spv::bytes(&w),
+        argument_buffer: false,
+        expected_argbuf0_slots: None,
+        argbuf0_layout: None,
+        flip_vert_y: stage == "vert",
+        fixup_clipspace: false,
+        use_opname_for_user_attr: false,
+    });
+    Ok(Row::Ok(key.clone(), field, res, msls, path.clone(), air))
 }
 
 /// Python truthiness of a JSON value
@@ -1697,9 +1773,9 @@ pub fn build(
     for row in rows {
         match row? {
             Row::Skipped(s) => *skipped.entry(s).or_insert(0) += 1,
-            Row::Ok(key, stage, res, msl, src) => match seen.iter_mut().find(|r| r.0 == key) {
-                Some(r) => *r = (key, stage, res, msl, src),
-                None => seen.push((key, stage, res, msl, src)),
+            Row::Ok(key, stage, res, msl, src, air) => match seen.iter_mut().find(|r| r.0 == key) {
+                Some(r) => *r = (key, stage, res, msl, src, air),
+                None => seen.push((key, stage, res, msl, src, air)),
             },
         }
     }
@@ -1735,14 +1811,16 @@ pub fn build(
     ];
     let mut rows: Vec<&Done> = seen.iter().collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
-    for (k, stage, res, _, src) in rows {
+    for (k, stage, res, _, src, _) in rows {
         tsv.push(format!("{k}\t{stage}\t{}\t{src}", res.join(" ")));
     }
     log.push(format!("vk: {} shaders", seen.len()));
+    let air = seen.iter().filter_map(|r| r.5.clone()).collect();
     Ok(Layer {
         api: Api::Vk,
         table: tsv.join("\n") + "\n",
         msl,
+        air,
         log,
         shaders: seen.len(),
     })

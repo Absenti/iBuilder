@@ -1,7 +1,3 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): hle_svc.c: upstream's BSS fstatfs path with our mincore skip
-# nvn/host: skip mincore() scan when ample disk is free, encode MetalFX upscaler before compiling replaced compute PSO, reserve DVA slots for compute/mesh, add DM_NVN_LOD_BIAS and DM_NVN_TEX_MIP_SKIP=3
-
-# FIX 2026-12-11 (C-2.17): the mincore skip threshold counts the BSS segments too; the 10-s log says when dirty bytes were not counted.
 diff --git a/dm/gfx/nvn/nvn_aniso.h b/dm/gfx/nvn/nvn_aniso.h
 index 9ab8a1a..191eb23 100644
 --- a/dm/gfx/nvn/nvn_aniso.h
@@ -71,7 +67,7 @@ index c636fba..dd3dd44 100644
          return s;
      }
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 3940ba7..3eda884 100644
+index 2576ba5..0cbdde4 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -218,7 +218,7 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
@@ -147,7 +143,7 @@ index 3940ba7..3eda884 100644
      os_unfair_lock_unlock(&g_dva_lk);
  }
  // mtl_arch_save's part (going to the background, the graceful exit, atexit). Going to the background (wait_ms <= 0, nothing waits for it): inside a background task, what is already
-@@ -14355,7 +14382,14 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
+@@ -15859,7 +15886,14 @@ static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min,
      d.sAddressMode = wrapm(p.ws); d.tAddressMode = wrapm(p.wt); d.rAddressMode = wrapm(p.wr);
      float lod_min, lod_max; samp_lod_clamp(p.lod_min, p.lod_max, &lod_min, &lod_max);
      d.lodMinClamp = lod_min; d.lodMaxClamp = lod_max;
@@ -163,7 +159,7 @@ index 3940ba7..3eda884 100644
      if (g_aniso_floor < 0) {
          g_aniso_floor = nvn_aniso_env(getenv("DM_NVN_ANISO"));
          if (g_aniso_floor) MLOG("DM_NVN_ANISO: surface samplers filter with anisotropy %d or more", g_aniso_floor);
-@@ -30075,8 +30109,8 @@ static void dispatch_(const p_dispatch *dp) {
+@@ -31824,8 +31858,8 @@ static void dispatch_(const p_dispatch *dp) {
      image_prepare(pr, 0x20);
      // NDVE needs the prepared bindings and sees the whole sequence even when a translated pipeline is unavailable.
      if (ndve >= 0 && ndve_engine_dispatch(cs, ndve)) return;
@@ -174,10 +170,10 @@ index 3940ba7..3eda884 100644
      // in the frame: the replay waits for the GPU (as an indirect-count multi-draw does, mdi_wait) and reads it. Mario Kart World's spilled dispatches are all direct, of 1 to 3 workgroups
      uint64_t tg_groups = 0;
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 9d5a0d7..7d7ac8a 100644
+index 5d5e67d..1d21bdc 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1614,3 +1614,10 @@ t_pso_seed_gz: t_pso_seed_gz.m $(MTL_T_DEP)
+@@ -1640,3 +1640,10 @@ t_pso_seed_gz: t_pso_seed_gz.m $(MTL_T_DEP)
  .PHONY: check_t_pso_seed_gz
  check_t_pso_seed_gz: t_pso_seed_gz
  	MTL_DEBUG_LAYER=1 ./t_pso_seed_gz
@@ -239,10 +235,10 @@ index 0000000..5936e53
 +    return 0;
 +}
 diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
-index 4bfeae3..f3199ca 100644
+index ff19a73..cfc1efa 100644
 --- a/dm/host/hle_svc.c
 +++ b/dm/host/hle_svc.c
-@@ -215,12 +215,6 @@ static void *guest_file_thread(void *arg) {
+@@ -217,12 +217,6 @@ static void *guest_file_thread(void *arg) {
      for (unsigned sec = 1; !bg_sleep(1); sec++) {
          struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st; struct timespec t0, t1;
          if (g_gf_n && sec % 10 == 0) guest_file_sweep();
@@ -255,7 +251,7 @@ index 4bfeae3..f3199ca 100644
          int fs_ok = 0;
          if (g_gf_n) fs_ok = !fstatfs(g_gf_tab[0], &fs);
          else {
-@@ -229,7 +223,22 @@ static void *guest_file_thread(void *arg) {
+@@ -231,7 +225,22 @@ static void *guest_file_thread(void *arg) {
              if (nb > 0 && g_gf_bss[0].nfds > 0) fs_ok = !fstatfs(g_gf_bss[0].fds[0], &fs);
              pthread_mutex_unlock(&g_gf_bss_mu);
          }
@@ -279,7 +275,7 @@ index 4bfeae3..f3199ca 100644
          if (fs_ok && g_gf_min_free && room < (double)g_gf_min_free) {
              if (imp < 0 || sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
              if (room < g_gf_min_free / 2.0 || imp - need < (double)g_gf_min_free) {
-@@ -251,9 +260,11 @@ static void *guest_file_thread(void *arg) {
+@@ -253,9 +262,11 @@ static void *guest_file_thread(void *arg) {
          pthread_mutex_unlock(&g_gf_bss_mu);
          int ru_ok = !proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ru);
          if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) != KERN_SUCCESS) memset(&vi, 0, sizeof vi);

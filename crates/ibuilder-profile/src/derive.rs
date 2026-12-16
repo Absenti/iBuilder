@@ -13,7 +13,7 @@
 use crate::error::{Error, Result};
 use crate::facts::{Facts, facts_of};
 use crate::game::{Game, find_dir, write_profile};
-use crate::guess::{Guess, guess};
+use crate::guess::{GL_CAPTURE_TSV, GlEvidence, Guess, gl_capture_table, guess};
 use crate::nacp;
 use crate::syms::HookSet;
 use crate::upstream::{self, Miss, Upstream};
@@ -280,6 +280,37 @@ fn parent_of(p: &Path) -> PathBuf {
     p.parent().map(Path::to_path_buf).unwrap_or_default()
 }
 
+/// `.gl_capture_guess`: the guessed profile's OpenGL capture decision, written beside the provisional table once it is made, so a
+/// `gl_capture.tsv` deleted by hand stays deleted and `main` is not scanned again on every boot.
+pub const GL_CAPTURE_DECIDED: &str = ".gl_capture_guess";
+
+/// The guessed profile's OpenGL capture ([`GlEvidence::gl_capture`]): `gl_capture.tsv` is written in the provisional folder when the
+/// evidence says OpenGL and no decision was made there before. Only the provisional folder: a registered or upstream table (and a
+/// `gl_capture.tsv` already there) is never touched.
+fn guess_gl_capture(
+    pdir: &Path,
+    evidence: Option<GlEvidence>,
+    log: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let decided = pdir.join(GL_CAPTURE_DECIDED);
+    let table = pdir.join(GL_CAPTURE_TSV);
+    if decided.exists() {
+        return Ok(());
+    }
+    let why = evidence.as_ref().and_then(GlEvidence::gl_capture);
+    let note = match (&why, table.exists()) {
+        (_, true) => "kept: gl_capture.tsv was already there".to_string(),
+        (Some(why), false) => {
+            std::fs::write(&table, gl_capture_table(why))?;
+            log(&format!("  OpenGL capture on (guessed): {why}"));
+            format!("on: {why}")
+        }
+        (None, false) => "off: no OpenGL beside NVN in main".to_string(),
+    };
+    std::fs::write(decided, note + "\n")?;
+    Ok(())
+}
+
 /// `write_provisional_profile`: the provisional `game.tsv` + the empty tables. Returns `(facts, guess)`.
 #[allow(clippy::too_many_arguments)]
 pub fn write_provisional_profile(
@@ -398,12 +429,15 @@ fn write_provisional(
         "# ---- Identity ----".into(),
         format!("title_id\t{app:016X}"),
         format!("program_id\t{program:016X}"),
+    ];
+    l.extend(key("arch", None));
+    l.extend([
         String::new(),
         "# ---- App ----".into(),
         format!("name\t{name}"),
         format!("ipa\t{}", ipa_name(name, app)),
         "app_category\tpublic.app-category.games".into(),
-    ];
+    ]);
     l.extend(key("pad_layout", None));
     l.extend(key("op_mode", None));
     l.push(String::new());
@@ -443,11 +477,12 @@ fn write_provisional(
         }
         std::fs::write(pdir.join(n), text)?;
     }
+    guess_gl_capture(pdir, GlEvidence::of_facts(&f), log)?;
     log(&format!(
         "  provisional profile written: {}/game.tsv",
         pdir.display()
     ));
-    for k in ["modules", "mem_reserve", "op_mode"] {
+    for k in ["arch", "modules", "mem_reserve", "op_mode"] {
         if let Some((v, why)) = g.get(k)
             && !why.is_empty()
         {
@@ -486,6 +521,22 @@ fn render(
     Ok(out_tsv.to_path_buf())
 }
 
+/// Whether a `game.tsv` declares `arch\t32` (AOT-translated 32-bit ARM profile).
+pub fn game_tsv_is_arm32(path: &Path) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| tsv_is_arm32(&text))
+}
+
+fn tsv_is_arm32(text: &str) -> bool {
+    text.lines().any(|line| {
+        let clean = line.split('#').next().unwrap_or("").trim();
+        let mut cols = clean.split('\t');
+        cols.next().map(str::trim) == Some("arch") && cols.next().map(str::trim) == Some("32")
+    })
+}
+
+/// What the log says when a 32-bit ARM program has no `arch 32` table of the engine's: it is built all the same, with a guessed one.
+pub const ARM32_EXPERIMENTAL: &str = "32-bit ARM program (main.npdm: the 64-bit instruction flag is clear) without an `arch 32` engine profile: EXPERIMENTAL, its code is translated with a guessed profile";
+
 /// `derive(cfg, log)`: derive `<Documents>/profile.tsv` for the game already extracted under `<Documents>/extract`.
 pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> {
     let extract = &cfg.extract_out;
@@ -499,13 +550,7 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
         .clone()
         .unwrap_or_else(|| parent_of(extract).join("profile.tsv"));
     let app = title_id(extract, &exefs)?;
-    // upstream's check_aarch64 runs before derive_profile: a 32-bit ARM program has no AArch64 dynamic table, so say what it is instead of a `KeyError` from the first module
-    if !crate::facts::aarch64(&exefs.join("main.npdm")) {
-        return Err(Error::Format(format!(
-            "{app:016X} is a 32-bit ARM program (main.npdm: the 64-bit instruction flag is clear): Apple silicon cannot run 32-bit ARM code, and the host runs a game's own AArch64 code, so it cannot be ported \
-             (if the package also carries an update, import the update as a file of its own: a newer build may be 64-bit)"
-        )));
-    }
+    let is_aarch64 = crate::facts::aarch64(&exefs.join("main.npdm"));
     let nacp_path = extract.join("control.nacp");
     let (mut name, mut display) = (None, None);
     match (nacp::name(&nacp_path), nacp::version(&nacp_path)) {
@@ -525,7 +570,15 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
         .clone()
         .unwrap_or_else(|| parent_of(extract).join("profile-derived").join(&id));
     let table = games_dir.join(&id).join("game.tsv");
-    if table.is_file() {
+    // a table's architecture must match the program's: a 64-bit table does not fit a 32-bit program, and an `arch 32` table does not fit a 64-bit build
+    let fits = |t: &Path| is_aarch64 != game_tsv_is_arm32(t);
+    let other_arch = if is_aarch64 { "32-bit" } else { "64-bit" };
+    let mut hint = None;
+    if table.is_file() && !fits(&table) {
+        hint = Some(format!(
+            "dm/games/{id}/game.tsv is for a {other_arch} build"
+        ));
+    } else if table.is_file() {
         // a provisional table derived before this bundle registered the game would shadow the engine's own for the stages after this one
         let cache_root = cfg
             .upstream
@@ -565,10 +618,15 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
     }
 
     // ... unless the engine's repository has the game's folder (cached, or fetched now)
-    let mut hint = None;
-    if let Some(up) = &cfg.upstream {
+    if let (Some(up), None) = (&cfg.upstream, &hint) {
         let known = upstream::known_keys(&games_dir);
         match upstream::lookup(up, &id, &known, log) {
+            Ok(found) if !fits(&found.dir().join("game.tsv")) => {
+                hint = Some(format!(
+                    "upstream's table ({}) is for a {other_arch} build",
+                    found.how()
+                ))
+            }
             Ok(found) => {
                 let prov = found.provenance();
                 log(&format!(
@@ -612,12 +670,18 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
         }
     }
 
+    if !is_aarch64 {
+        log(&format!("profile: {id}: {ARM32_EXPERIMENTAL}"));
+    }
+
     // a provisional table derived from another build of the game (an update: other modules, memory, RomFS) is derived again; its device notes are kept
     let gtsv = pdir.join("game.tsv");
     let mut stale = None;
     if let (Ok(old), Some(bid)) = (std::fs::read_to_string(&gtsv), main_build_id(&exefs)) {
         let builds = table_main_builds(&old);
-        if !builds.is_empty() && !builds.iter().any(|b| b.eq_ignore_ascii_case(&bid)) {
+        if (!builds.is_empty() && !builds.iter().any(|b| b.eq_ignore_ascii_case(&bid)))
+            || is_aarch64 == game_tsv_is_arm32(&gtsv)
+        {
             stale = Some((old, bid));
         }
     }
@@ -626,6 +690,15 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
             "profile: reusing the provisional table already derived: {}/game.tsv",
             pdir.display()
         ));
+        if !pdir.join(GL_CAPTURE_DECIDED).exists() {
+            // derived before the guess turned the OpenGL capture on: main alone answers (once: the decision is kept beside the table)
+            match GlEvidence::of_main(&exefs.join("main")) {
+                Ok(e) => guess_gl_capture(&pdir, Some(e), log)?,
+                Err(e) => log(&format!(
+                    "  the OpenGL capture guess could not read main ({e}): left as it is"
+                )),
+            }
+        }
     } else {
         match &stale {
             Some((_, bid)) => log(&format!(
@@ -652,7 +725,10 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
             stale.is_some(),
             log,
         )?;
-        if let Some((old, _)) = &stale {
+        // the device's memory keys do not cross from a 64-bit build to a 32-bit one, or back
+        if let Some((old, _)) = &stale
+            && tsv_is_arm32(old) != is_aarch64
+        {
             let new = std::fs::read_to_string(&gtsv)?;
             let (fresh, keys) = with_device_keys(&new, old);
             if fresh != new {

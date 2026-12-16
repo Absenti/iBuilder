@@ -315,21 +315,48 @@ impl PackCas {
             (st.file.clone(), list, skipped)
         };
 
-        let mut buf = Vec::new();
-        let mut exported = 0usize;
-        for (digest, offset, total_len) in to_copy {
-            if total_len < REC_FIXED as u64 || total_len > MAX_RECORD_BYTES {
-                return corrupt("invalid record length during delta export");
-            }
-            let mut raw = vec![0u8; total_len as usize];
-            file.read_exact_at(&mut raw, offset)?;
-            // Validate framing matches expected digest before emitting.
-            let _ = decode_record(&digest, &raw)?;
-            buf.extend_from_slice(&raw);
-            exported += 1;
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
         }
-        let bytes = buf.len() as u64;
-        write_atomic(out_path, &buf)?;
+        let tmp_path = out_path.with_extension(format!("tmp.{}", std::process::id()));
+        let mut out_file = std::io::BufWriter::with_capacity(
+            256 * 1024,
+            OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp_path)?,
+        );
+        let mut exported = 0usize;
+        let mut bytes = 0u64;
+        let write_res: Result<(), PackError> = (|| {
+            for (digest, offset, total_len) in to_copy {
+                if total_len < REC_FIXED as u64 || total_len > MAX_RECORD_BYTES {
+                    return corrupt("invalid record length during delta export");
+                }
+                let mut raw = vec![0u8; total_len as usize];
+                file.read_exact_at(&mut raw, offset)?;
+                // Validate framing matches expected digest before emitting.
+                let _ = decode_record(&digest, &raw)?;
+                out_file.write_all(&raw)?;
+                bytes += total_len;
+                exported += 1;
+            }
+            out_file.flush()?;
+            out_file.get_ref().sync_all()?;
+            Ok(())
+        })();
+        drop(out_file);
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp_path, out_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         Ok(DeltaExportStats {
             exported_entries: exported,
             skipped_entries: skipped,
@@ -340,60 +367,75 @@ impl PackCas {
     /// Validates every `DMSBCASP` record in `delta_path` and appends only digests missing from this
     /// pack. Any corrupt record rejects the import before mutating the pack.
     pub fn import_delta(&self, delta_path: &Path) -> Result<DeltaImportStats, PackError> {
-        let data = fs::read(delta_path)?;
-        // (digest, start, length) of each record in `data`: the records are not copied a second time
-        let mut parsed: Vec<(String, usize, usize)> = Vec::new();
-        let mut pos = 0usize;
-        while pos < data.len() {
-            let rem = &data[pos..];
-            if rem.len() < REC_FIXED {
+        let delta_file = File::open(delta_path)?;
+        let file_len = delta_file.metadata()?.len();
+        // (digest, file_offset, length) of each validated record: never buffers the whole delta in RAM.
+        let mut parsed: Vec<(String, u64, usize)> = Vec::new();
+        let mut pos = 0u64;
+        while pos < file_len {
+            let rem = file_len - pos;
+            if rem < REC_FIXED as u64 {
                 return corrupt("truncated delta record header");
             }
-            if &rem[0..8] != PACK_MAGIC {
+            let mut hdr = [0u8; 14];
+            delta_file.read_exact_at(&mut hdr, pos)?;
+            if &hdr[0..8] != PACK_MAGIC {
                 return corrupt("bad delta pack magic");
             }
-            let ver = u32::from_le_bytes(rem[8..12].try_into().unwrap());
+            let ver = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
             if ver != PACK_VERSION {
                 return corrupt("bad delta pack version");
             }
-            let dlen = u16::from_le_bytes(rem[12..14].try_into().unwrap()) as usize;
-            if dlen == 0 || dlen > 1024 || 14 + dlen + 8 > rem.len() {
+            let dlen = u16::from_le_bytes(hdr[12..14].try_into().unwrap()) as usize;
+            let prefix_len = 14 + dlen + 8;
+            if dlen == 0 || dlen > 1024 || (prefix_len as u64) > rem {
                 return corrupt("bad delta digest length");
             }
-            let digest = std::str::from_utf8(&rem[14..14 + dlen])
+            let mut rest_hdr = vec![0u8; dlen + 8];
+            delta_file.read_exact_at(&mut rest_hdr, pos + 14)?;
+            let digest = std::str::from_utf8(&rest_hdr[..dlen])
                 .map_err(|_| PackError::Corrupt("non-UTF8 delta digest"))?
                 .to_string();
-            let clen_u64 = u64::from_le_bytes(rem[14 + dlen..14 + dlen + 8].try_into().unwrap());
-            let total = (14 + dlen + 8)
+            let clen_u64 = u64::from_le_bytes(rest_hdr[dlen..dlen + 8].try_into().unwrap());
+            let total = prefix_len
                 .checked_add(
                     usize::try_from(clen_u64)
                         .map_err(|_| PackError::Corrupt("delta length overflow"))?,
                 )
                 .ok_or(PackError::Corrupt("delta record overflow"))?;
-            if total as u64 > MAX_RECORD_BYTES || total > rem.len() {
+            if total as u64 > MAX_RECORD_BYTES || (total as u64) > rem {
                 return corrupt("truncated delta record payload");
             }
-            let raw = &rem[..total];
+            let mut raw = vec![0u8; total];
+            delta_file.read_exact_at(&mut raw, pos)?;
             // Verify full zstd + CAS1 payload integrity before accepting anything.
-            let _ = decode_record(&digest, raw)?;
+            let _ = decode_record(&digest, &raw)?;
             parsed.push((digest, pos, total));
-            pos += total;
+            pos += total as u64;
         }
 
         let now = self.now();
-        let mut st = self.inner.lock().unwrap();
         let mut imported = 0usize;
         let mut skipped = 0usize;
         let mut bytes = 0u64;
         for (digest, start, len) in parsed {
+            if self.inner.lock().unwrap().entries.contains_key(&digest) {
+                skipped += 1;
+                continue;
+            }
+            // read again and checked again outside the lock: the bytes written are the bytes checked, even if the
+            // delta file changed since the first pass
+            let mut raw = vec![0u8; len];
+            delta_file.read_exact_at(&mut raw, start)?;
+            let _ = decode_record(&digest, &raw)?;
+            let mut st = self.inner.lock().unwrap();
             if st.entries.contains_key(&digest) {
                 skipped += 1;
                 continue;
             }
-            let raw = &data[start..start + len];
             let off = st.end_offset;
             // written at `end_offset` like `put` (not at the file's end): a failed write leaves `end_offset` where it was, so the bytes past it are a tail the next insert overwrites, never under an entry
-            st.file.write_all_at(raw, off)?;
+            st.file.write_all_at(&raw, off)?;
             let total_len = raw.len() as u64;
             st.end_offset = off + total_len;
             self.pack_written.fetch_add(total_len, Ordering::Relaxed);
@@ -410,6 +452,7 @@ impl PackCas {
             bytes += total_len;
         }
         // bounded like `put`: past the limit by a quarter the pack is compacted (the imported entries are the newest)
+        let mut st = self.inner.lock().unwrap();
         let limit = st.limit;
         if limit > 0 && st.end_offset > st.next_compact_at {
             let _ = self.compact_locked(&mut st, limit);

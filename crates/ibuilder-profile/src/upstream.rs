@@ -7,7 +7,7 @@
 //! The only thing a request names is the repository path of the title ID's folder; no token, no header but `Accept`.
 //!
 //! What is taken from a folder is what the app bundles for a registered game (`scripts/bundle-data.sh`): `game.tsv`
-//! (required) and the small input tables stage 3 and the host read beside it ([`CONSUMED`]). The shader split's
+//! and the small input tables stage 3 and the host read beside it ([`CONSUMED`]). The shader split's
 //! evidence (`shader_map.tsv`, `shader_facts.tsv`, `shader_pairs.tsv`, ...), the code patches (`patches.py`, compiled
 //! into the rewriter at build time) and the Mac's test records are not taken.
 //!
@@ -16,6 +16,13 @@
 //! registered one and its keys checked against the schema this app's host reads; only then is the folder renamed
 //! into place with a `provenance.txt` naming the commit. Anything else leaves no trace but a log line, and the
 //! caller derives the provisional profile as before.
+//!
+//! A folder with no `game.tsv` but a pipeline list (`pso_manifest.tsv[.gz]`: about half of upstream's folders, a game recorded on
+//! upstream's Mac and never profiled) is not a profile: the caller still derives the provisional one ([`Miss::PipelinesOnly`]). Its
+//! list is cached all the same (the same checks: sizes, blob SHA-1, the rows' key layouts counted), and the shader pack's top-up
+//! (`ibuilder_pipeline::shaderpack::top_up_pack`, which looks in `Documents/profiles-cache/<id>/` after the derived and the bundled
+//! folders) puts it beside the provisional game's shader map, so the first Play prewarms what upstream recorded. Such a cached folder
+//! is asked again after [`UNKNOWN_TTL_SECS`], in case upstream has written the game's profile since; it is used meanwhile.
 use crate::game::{Game, render_profile};
 use crate::pyutil::{py_lstrip, py_splitlines, py_strip};
 use std::collections::BTreeSet;
@@ -36,7 +43,7 @@ pub const CACHE_DIR: &str = "profiles-cache";
 /// The record of where a cached folder came from (not a `.tsv`: it never enters the rewrite or shader signatures).
 pub const PROVENANCE: &str = "provenance.txt";
 /// The files of a game folder this app consumes: the ones `scripts/bundle-data.sh` bundles for a registered game.
-pub const CONSUMED: [&str; 9] = [
+pub const CONSUMED: [&str; 10] = [
     "game.tsv",
     "bf_want.tsv",
     "dual_want.tsv",
@@ -46,7 +53,11 @@ pub const CONSUMED: [&str; 9] = [
     "pso_manifest.tsv",
     "bench.tsv",
     "shader_seen.tsv",
+    // an NVN game that also draws through OpenGL (`ibuilder_pipeline::glcapture`: the table's presence turns the capture on); bundle-data.sh bundles it too
+    "gl_capture.tsv",
 ];
+/// The pipeline prewarm lists of a folder (`ibuilder_pipeline::seedlist`): what a folder without `game.tsv` is still taken for.
+pub const SEED_LISTS: [&str; 2] = ["pso_manifest.tsv.gz", "pso_manifest.tsv"];
 /// One file at most. The largest upstream `pso_manifest.tsv` was 12 MiB on 2026-11-28 and Ocarina of Time's seed list (25,163 lines) is
 /// the biggest the app has seen at about 25 MB of text with its pipeline rows; upstream only adds rows, so the cap is 64 MiB (2.5x that), the
 /// same as the shader pack top-up's (`ibuilder_pipeline::shaderpack::TOP_UP_MAX_BYTES`): a table the refresh takes is a table the pack can take.
@@ -61,7 +72,7 @@ pub const UNKNOWN_TTL_SECS: u64 = 24 * 3600;
 /// The keys a `game.tsv` may hold for this app's host: what `game.py header_one` (the port in [`crate::game`]) and
 /// the chain's other readers (rewrite, shader split and build, settings) know. The keys of every profile the app
 /// bundles are added at run time ([`known_keys`]), so an app built from a newer engine knows its own keys.
-pub const SCHEMA_KEYS: [&str; 71] = [
+pub const SCHEMA_KEYS: [&str; 72] = [
     "alloc_big_align",
     "app_category",
     "app_pool",
@@ -78,6 +89,7 @@ pub const SCHEMA_KEYS: [&str; 71] = [
     "game_args",
     "game_env",
     "gpu_timestamps",
+    "ios_seen_shaders",
     "ipa",
     "jit_key_data",
     "jit_out_code",
@@ -136,10 +148,9 @@ pub const SCHEMA_KEYS: [&str; 71] = [
 ];
 
 /// Keys newer than this app's engine that change nothing for its host: taken, and named in the log.
-/// `ios_seen_shaders`, `jit_boot_route`, `nro_optional` (nxnative 2b67b381): read only by upstream's own NSP packer (`scripts/build_ipa_from_nsp.py`),
-/// which this app does not run. (`shader_covers`, `mem_alias_align`, `tex_copy_staging` were here before the engine moved to v1.5.3: its `game.py`,
-/// ported in [`crate::game`], reads them, and its host reads `mem_alias_align` from the runtime profile, so they are [`SCHEMA_KEYS`] now.)
-pub const INERT_KEYS: [&str; 3] = ["ios_seen_shaders", "jit_boot_route", "nro_optional"];
+/// `jit_boot_route`, `nro_optional` (nxnative 2b67b381): read only by upstream's own NSP packer (`scripts/build_ipa_from_nsp.py`),
+/// which this app does not run. (`ios_seen_shaders` is read by `shaderpack::fast_boot_wanted`, so it is a [`SCHEMA_KEYS`] entry now, alongside `shader_covers`, `mem_alias_align`, `tex_copy_staging`.)
+pub const INERT_KEYS: [&str; 2] = ["jit_boot_route", "nro_optional"];
 
 /// The `pso_skey` hex lengths the shipped host reads in an `R` / `M` row of `pso_manifest.tsv` (`nvn_pso_skey.h pso_skey_parse`:
 /// the key and its three older layouts). Upstream main kept the 1024 one (its new fields went into former padding).
@@ -218,6 +229,18 @@ pub struct Provenance {
 }
 
 impl Provenance {
+    /// The folder holds the game's profile (`game.tsv`); without it, only tables (a pipeline list) for the provisional profile.
+    pub fn has_profile(&self) -> bool {
+        self.files.iter().any(|f| f.name == "game.tsv")
+    }
+
+    /// The folder holds a pipeline prewarm list.
+    pub fn has_seed(&self) -> bool {
+        self.files
+            .iter()
+            .any(|f| SEED_LISTS.contains(&f.name.as_str()))
+    }
+
     pub fn bytes(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
     }
@@ -285,7 +308,7 @@ impl Provenance {
         let ok = !p.repo.is_empty()
             && is_commit(&p.commit)
             && is_title_id(&p.id)
-            && p.files.iter().any(|f| f.name == "game.tsv")
+            && (p.has_profile() || p.has_seed())
             && p.files.iter().all(|f| CONSUMED.contains(&f.name.as_str()));
         ok.then_some(p)
     }
@@ -329,6 +352,9 @@ pub enum Miss {
     NotUpstream(String),
     /// a folder was found but this app will not use it (schema, render)
     Refused(String),
+    /// upstream has no `game.tsv` for this title ID, only a pipeline list: the provisional profile is derived, and the list,
+    /// checked and cached in `profiles-cache/<id>/`, goes to the prewarm through the shader pack's top-up
+    PipelinesOnly(String),
     /// the request did not complete (offline, rate limit, timeout, damaged answer)
     Failed(String),
 }
@@ -339,6 +365,7 @@ impl fmt::Display for Miss {
             Miss::Off => f.write_str("off"),
             Miss::NotUpstream(m) => write!(f, "not upstream: {m}"),
             Miss::Refused(m) => write!(f, "refused: {m}"),
+            Miss::PipelinesOnly(m) => write!(f, "pipeline list only: {m}"),
             Miss::Failed(m) => write!(f, "failed: {m}"),
         }
     }
@@ -440,21 +467,44 @@ pub fn validate_dir(
     }
     let r = render_profile(&g).map_err(|e| format!("game.tsv does not render: {e}"))?;
     notes.extend(r.warnings);
+    notes.extend(seed_notes(dir)?);
+    Ok(notes)
+}
+
+/// The pipeline list the host would read in `dir` (`seedlist::seed_in`), when there is one: read whole (inflated when `.gz`; a damaged
+/// stream is an `Err`), its rows counted as `refresh::table_stats` counts them. A row whose key layout this host does not read, or of
+/// an unknown kind, is not a refusal: the host skips it (prewarm only), and the note says how many.
+fn seed_notes(dir: &Path) -> std::result::Result<Vec<String>, String> {
     let pso = ibuilder_pipeline::seedlist::seed_in(dir);
-    if pso.is_file() {
-        let pso_name = pso
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(ibuilder_pipeline::seedlist::SEED_TSV);
-        let st = crate::refresh::table_stats(&pso, pso_name)?;
-        if st.unread > 0 || st.other > 0 {
-            notes.push(format!(
-                "{pso_name}: {} of {} pipeline rows have a key layout this host does not read, {} rows of an unknown kind: the host skips them (prewarm only)",
-                st.unread, st.keyed, st.other
-            ));
-        }
+    if !pso.is_file() {
+        return Ok(vec![]);
+    }
+    let pso_name = pso
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(ibuilder_pipeline::seedlist::SEED_TSV);
+    let st = crate::refresh::table_stats(&pso, pso_name)?;
+    let mut notes = Vec::new();
+    if st.unread > 0 || st.other > 0 {
+        notes.push(format!(
+            "{pso_name}: {} of {} pipeline rows have a key layout this host does not read, {} rows of an unknown kind: the host skips them (prewarm only)",
+            st.unread, st.keyed, st.other
+        ));
     }
     Ok(notes)
+}
+
+/// The check a folder WITHOUT `game.tsv` passes before its pipeline list is kept for the provisional profile's prewarm: a list is there
+/// and reads ([`seed_notes`]: the same row census as a profile folder's). No `game.tsv` may be there: a folder with one is a profile,
+/// checked by [`validate_dir`].
+pub fn validate_pipelines_only(dir: &Path) -> std::result::Result<Vec<String>, String> {
+    if dir.join("game.tsv").exists() {
+        return Err("the folder has a game.tsv: it is a profile, checked as one".into());
+    }
+    if !ibuilder_pipeline::seedlist::has_seed(dir) {
+        return Err("no game.tsv and no pipeline list (pso_manifest.tsv[.gz])".into());
+    }
+    seed_notes(dir)
 }
 
 pub fn now_unix() -> u64 {
@@ -713,6 +763,10 @@ pub(crate) fn temp_tag() -> String {
 
 /// Look up the profile of `id`: the cache first (no request), then, when a fetcher is given, the upstream folder.
 /// `known` is the schema the table must stay within ([`known_keys`]). Every step is logged.
+///
+/// A folder with only a pipeline list ends in [`Miss::PipelinesOnly`] (the caller derives the provisional profile; the list stays in the
+/// cache for the prewarm). Cached, it is served with no request for [`UNKNOWN_TTL_SECS`]; after that a fetcher asks again whether
+/// upstream has the game's profile now, and a failed request leaves the cached list in use.
 pub fn lookup(
     up: &Upstream,
     id: &str,
@@ -730,6 +784,37 @@ pub fn lookup(
             .and_then(|t| Provenance::parse(&t))
             .filter(|p| p.id == id);
         match rec.map(|p| cache_intact(&dir, &p).map(|_| p)) {
+            Some(Ok(p)) if !p.has_profile() => match validate_pipelines_only(&dir) {
+                Ok(notes) => {
+                    for n in notes {
+                        log(&format!("  upstream note: {n}"));
+                    }
+                    let cached = format!(
+                        "the cached {} has no game.tsv: its pipeline list is kept for the provisional profile's prewarm",
+                        p.summary()
+                    );
+                    let age = now_unix().saturating_sub(p.fetched_unix);
+                    let Some(fetcher) = up.fetcher.clone().filter(|_| age >= UNKNOWN_TTL_SECS)
+                    else {
+                        return Err(Miss::PipelinesOnly(cached));
+                    };
+                    log(&format!(
+                        "profile: upstream cache {} holds only a pipeline list, fetched {} h ago: asking again whether upstream has the game's profile now",
+                        dir.display(),
+                        age / 3600
+                    ));
+                    // the cached folder stays until a checked one replaces it whole (install_whole)
+                    return match fetch(up, id, known, fetcher, log) {
+                        Ok(found) => Ok(found),
+                        Err(m @ (Miss::PipelinesOnly(_) | Miss::Refused(_))) => Err(m),
+                        Err(m) => Err(Miss::PipelinesOnly(format!("{cached} (asking again: {m})"))),
+                    };
+                }
+                Err(why) => log(&format!(
+                    "profile: upstream cache {} is damaged ({why}): removed",
+                    dir.display()
+                )),
+            },
             Some(Ok(p)) => {
                 return match validate_dir(&dir, id, known) {
                     Ok(notes) => {
@@ -755,6 +840,18 @@ pub fn lookup(
     let Some(fetcher) = up.fetcher.clone() else {
         return Err(Miss::Off);
     };
+    fetch(up, id, known, fetcher, log)
+}
+
+/// The network half of [`lookup`]: the folder of `id` at the commit `up.git_ref` names, checked, and installed whole in the cache.
+fn fetch(
+    up: &Upstream,
+    id: &str,
+    known: &BTreeSet<String>,
+    fetcher: Arc<dyn Fetcher>,
+    log: &mut dyn FnMut(&str),
+) -> std::result::Result<Found, Miss> {
+    let dir = up.cache_root.join(id);
     if !is_safe_ref(&up.git_ref) {
         return Err(Miss::Failed(format!(
             "the ref {:?} cannot be asked for",
@@ -856,7 +953,8 @@ pub fn lookup(
     }
     want.sort_by_key(|f| CONSUMED.iter().position(|c| *c == f.name));
     skipped.sort();
-    if !want.iter().any(|f| f.name == "game.tsv") {
+    let profile = want.iter().any(|f| f.name == "game.tsv");
+    if !profile && !want.iter().any(|f| SEED_LISTS.contains(&f.name.as_str())) {
         return Err(Miss::NotUpstream(format!(
             "dm/games/{id} at {REPO}@{} has no game.tsv",
             &commit[..12]
@@ -890,8 +988,13 @@ pub fn lookup(
     }
     let _ = fs::remove_file(&scratch);
 
-    // ---- the check a registered table passes, and the schema of this app's host
-    let notes = validate_dir(&part.0, id, known)
+    // ---- the check a registered table passes, and the schema of this app's host (a folder without game.tsv: its pipeline list's)
+    let checked = if profile {
+        validate_dir(&part.0, id, known)
+    } else {
+        validate_pipelines_only(&part.0)
+    };
+    let notes = checked
         .map_err(|why| Miss::Refused(format!("{REPO}@{} dm/games/{id}: {why}", &commit[..12])))?;
     for n in notes {
         log(&format!("  upstream note: {n}"));
@@ -918,6 +1021,13 @@ pub fn lookup(
     install_whole(&up.cache_root, id, &mut part, &tag)
         .map_err(|e| Miss::Failed(format!("{}: {e}", dir.display())))?;
     let _ = fs::remove_file(unknown_marker(up, id));
+    if !profile {
+        return Err(Miss::PipelinesOnly(format!(
+            "{} has no game.tsv: the provisional profile is derived, and its pipeline list is cached in {} for the prewarm",
+            prov.summary(),
+            dir.display()
+        )));
+    }
     Ok(Found::Fetched(dir, prov))
 }
 
@@ -1056,6 +1166,9 @@ mod tests {
                 is_title_id(&id),
                 "invalid title ID dir in app/game-tables: {id}"
             );
+            if crate::bundled::is_imported(&path) {
+                continue; // an upstream profile imported as it is: checked by bundled.rs's test
+            }
             let notes = validate_dir(&path, &id, &known)
                 .unwrap_or_else(|e| panic!("app/game-tables/{id} failed schema validation: {e}"));
             assert!(

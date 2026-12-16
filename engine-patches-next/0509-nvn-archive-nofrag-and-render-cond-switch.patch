@@ -1,43 +1,5 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# RE-CUT 2026-12-06 for engine-patches-next/: engine-patches; on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
-# Re-cut note: applied to the new base with no change of its own (the diff below is regenerated: new context and offsets)
-#
-# --- header of the shipped patch (engine-patches/0509-nvn-archive-nofrag-and-render-cond-switch.patch), unchanged ---
-# nvn: (1) the MTLDevice pipeline archive (0414) leaves out pipelines without a fragment stage on iOS; (2) DM_NVN_RENDER_COND=0
-# ignores render conditions
-#
-# Why: South Park: The Fractured But Whole (01008F2005154000), iPhone 15 Pro, iOS 27.2.1, 2026-11-22.
-#   (1) "[RED] pipeline binary archive: the write failed (Failed to generate machO ... expecting 'fragment' stage in pipeline no. '10')", then "off for this run". A vertex-only
-#       render pipeline (rasterization disabled) added to the archive made every later write fail.
-#   (2) Stretches of frames encoded no draw (draft 0508 counts why). The prime suspect is a render condition the host evaluates false on the CPU, and that needs a switch to try
-#       from the game's env.txt without a rebuild.
-# WHAT IT CHANGES (dm/gfx/nvn/nvn_mtl.m; two tests):
-#   (1) dva_storable, at dva_offer and again at dva_add (an entry queued before): a render or mesh pipeline with no fragment function, no vertex function, or rasterization
-#       disabled is built as before but left out of the archive.
-#       Counted, logged once ("pipeline archive: pipelines without a fragment stage are left out ..."), and the count is in every "written" line
-#       ("pipeline archive: N pipelines without a fragment stage left out").
-#       Default on iOS only. A Mac writes such pipelines and finds them again, and 0414's t_pso_binary_archive relies on that. DM_PSO_ARCHIVE_NOFRAG=1 leaves them out
-#       anywhere, 0 keeps them anywhere.
-#       No persistent poison, unchanged from 0414: the off state is per process, and the file on disk is the last good write. DVA_FAIL_SESSIONS runs in a row that end on a
-#       failed write start the file again empty. With the filter, the pipeline that caused it is no longer offered, so the next session writes normally.
-#   (2) DM_NVN_RENDER_COND=0: SetRenderEnableConditional blocks are still evaluated and counted (0508's true / false / unknown) but never drop anything: draws and clears run, as
-#       before the host evaluated conditions. Logged once when set.
-#       The draws a false condition would have dropped are counted ("render condition ignored ..." at 1-4 and powers of two; the total in 0508's 300-present line).
-#       SetRenderEnable(false), the game's own switch, is kept. Default 1: evaluated, as now.
-#       0508's per-reason counts still count. render_condition_false then stays 0 for conditional blocks; the would-be drops are g_rc_ignored.
-# Env names (games/<id>/env.txt, read by the app's apply_env_files: DM_* names; no launcher row needed): DM_NVN_RENDER_COND=0, DM_PSO_ARCHIVE_NOFRAG=0|1.
-# Shader chain: not touched (b24b25240cad).
-# Tests (M1 Pro, tree = base + 0506 + 0507 + 0508 + 0509):
-#   - t_pso_archive_nofrag (new, make check_t_pso_archive_nofrag) 11/0;
-#   - t_render_cond_switch (new, make check_t_render_cond_switch: default and DM_NVN_RENDER_COND=0) 4/0 + 5/0;
-#   - 0414's check_t_pso_binary_archive 22 sessions / 0 failed;
-#   - t_nvn 506/0, t_dead_targets 197/0, t_drop_reasons 13/0, t_present_keep 10/0, t_vbuf_clamp 15/0.
-#   NOT run on a device; no host dylib built. The iPhone's write failure itself was not reproduced on the Mac (macOS writes such pipelines fine).
-
-# Rebased 2026-11-22 onto the new 0506 (upstream c96c45e9 + 79555b67 + the pool-end fallback): context only, same behaviour.
-
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 2d7671f..987b6d2 100644
+index 354aa7e..307541e 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
 @@ -216,6 +216,7 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
@@ -96,7 +58,7 @@ index 2d7671f..987b6d2 100644
      os_unfair_lock_lock(&g_dva_lk);
      if (g_dva_capped) { os_unfair_lock_unlock(&g_dva_lk); return; }
      if (atomic_load(&g_dva_count) + g_dva_pend.count >= g_dva_count_cap) atomic_fetch_add(&g_dva_dropped, 1);   // no room for it under the count cap
-@@ -2498,6 +2520,12 @@ static void drop_note(int r, const char *fmt, ...) {
+@@ -2997,6 +3019,12 @@ static void drop_note(int r, const char *fmt, ...) {
      MLOG("%sdraw dropped: %s (%llu so far, frame %llu, pass %llu)%s%s", r == DR_PAST || r == DR_CULL || r == DR_SCISSOR || r == DR_RASTDISC ? "" : "[RED] ", g_dr_name[r], (unsigned long long)n,
           (unsigned long long)mtl_frame_now(), (unsigned long long)g_stat_pass_now(), *d ? ": " : "", d);
  }
@@ -109,7 +71,7 @@ index 2d7671f..987b6d2 100644
  static void rc_note_drop(const char *what) {
      drop_note(DR_RC, "%s inside a render-enable block evaluated false: %s at %#llx, values %llu / %llu%s", what,
                g_rc_last_mode >= 2 ? "SetRenderEnable(false)" : g_rc_last_mode ? "draw if not equal" : "draw if equal", (unsigned long long)g_rc_last_addr,
-@@ -2584,6 +2612,10 @@ static void vbuf_skip_note(int s, uint64_t addr, uint64_t size) {   // a draw sk
+@@ -3084,6 +3112,10 @@ static void vbuf_skip_note(int s, uint64_t addr, uint64_t size) {   // a draw sk
  // GPU would at that point in the queue: Ocarina of Time reports its queries a submission ahead of the conditional draws, so every one has landed by then (1.48 million
  // conditions on its Kokiri Forest route, 42% false; the host drew them all, GPU p50 17.06 → 16.44 ms a frame on an M4 Pro). Inside a block evaluated false, draws and clears are dropped
  static int g_rc_skip;   // logical queue state: a render-enable block evaluated false is active
@@ -120,7 +82,7 @@ index 2d7671f..987b6d2 100644
  // Latest command-ordered writer of each report counter. Completed reports are read
  // from memory, so CPU rewrites remain visible. Unfinished queries stay unknown;
  // timestamp counters and explicit writes can supply known bytes before completion.
-@@ -10118,8 +10150,9 @@ static void stretch_note(uint64_t frame_draws) {
+@@ -11596,8 +11628,9 @@ static void stretch_note(uint64_t frame_draws) {
      }
      if (np % 300 == 0) { uint64_t w[DR_N]; for (int i = 0; i < DR_N; i++) { w[i] = g_dr[i] - win_dr0[i]; win_dr0[i] = g_dr[i]; }
          char b[700]; drop_line(b, sizeof b, w);
@@ -132,7 +94,7 @@ index 2d7671f..987b6d2 100644
          win_zero = 0; win_ops0 = g_draw_ops; }
  }
  
-@@ -31578,10 +31611,11 @@ void mtl_exec(const uint8_t *p) {
+@@ -33532,10 +33565,11 @@ void mtl_exec(const uint8_t *p) {
                  break; }
              case OP_RENDER_COND: { const p_render_cond *rc = a;   // SetRenderEnable / SetRenderEnableConditional (hle_nvn.c)
                  g_rc_last_mode = rc->mode; g_rc_last_addr = rc->addr;
@@ -145,7 +107,7 @@ index 2d7671f..987b6d2 100644
                      PD("E %llu conditional render %s addr=%#llx values %llu / %llu%s%s", g_stat_pass, rc->mode ? "draw if not equal" : "draw if equal", (unsigned long long)rc->addr, (unsigned long long)x, (unsigned long long)y, known ? "" : " (unknown, drawn)", g_rc_skip ? " → not drawn" : ""); }
                  break; }
              case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); s->fence = g_fence + 1; s->fenced = 1;   // the fence value this submission (segment) commits with
-@@ -31683,12 +31717,12 @@ void mtl_exec(const uint8_t *p) {
+@@ -33637,12 +33671,12 @@ void mtl_exec(const uint8_t *p) {
              case OP_MULTI_DRAW:
                  // A lookahead from outside the range stops at its boundary, including scans for inline writes to the arguments.
                  g_mdx_epoch++; g_mdx_stop = NULL;
@@ -162,10 +124,10 @@ index 2d7671f..987b6d2 100644
                  const p_draw_idx *di = draw_idx_rec(a, h.size, &t);
                  if (g_ndraw_copy) draw_copy_indexed(di); else draw_(NULL, di);
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index cd8351d..4f19316 100644
+index 5a71caf..ee581c2 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -456,6 +456,16 @@ check_t_present_keep: t_present_keep
+@@ -457,6 +457,16 @@ check_t_present_keep: t_present_keep
  	./t_present_keep && DM_NVN_PRESENT_KEEP=0 ./t_present_keep
  t_drop_reasons: t_drop_reasons.m $(MTL_T_DEP)
  	clang $(CFLAGS) -fobjc-arc -o $@ t_drop_reasons.m $(MTL_T_SRC) $(FW)

@@ -149,6 +149,6 @@ enum SavesSelftest {
 
     /// Bytes and kilobytes both read; `byteText` only speaks MB, which turns a 55-byte save into 0.
     private static func sizeText(_ n: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: n, countStyle: .file)
+        fileByteText(n)
     }
 }

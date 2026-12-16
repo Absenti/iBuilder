@@ -190,7 +190,7 @@ enum LauncherRowLogic {
 
 enum AppLanguageLogic {
     /// The languages the app ships (`Localization/<code>.lproj`), in the picker's order.
-    static let codes = ["fr", "en", "es", "zh-Hans"]
+    static let codes = ["fr", "en", "es", "de", "it", "pt-BR", "ja", "ko", "zh-Hans"]
     /// UserDefaults' list that `Bundle.main` reads at launch: written for a choice, removed for « Système ».
     static let defaultsKey = "AppleLanguages"
     /// The app's own record of the choice (AppleLanguages alone cannot tell a choice from iOS's list).
@@ -220,13 +220,15 @@ enum AppLanguageLogic {
             let p = p.replacingOccurrences(of: "_", with: "-")
             if codes.contains(p) { return p }
             if p.hasPrefix("zh-Hans") || p == "zh-CN" || p == "zh-SG" { return "zh-Hans" }
+            // one Portuguese is shipped (Brazilian): iOS gives it to pt-PT and the other Portuguese too
+            if p == "pt" || p.hasPrefix("pt-") { return "pt-BR" }
             let base = p.split(separator: "-").first.map(String.init) ?? p
             if base != "zh", codes.contains(base) { return base }
         }
         return "en"
     }
 
-    /// A shipped language written in itself: « Français », « English », « Español », « 简体中文 ».
+    /// A shipped language written in itself: « Français », « English », « Español », « Deutsch », « 日本語 », « 简体中文 ».
     static func ownName(_ code: String) -> String {
         let n = Locale(identifier: code).localizedString(forIdentifier: code) ?? code
         return n.prefix(1).uppercased() + n.dropFirst()

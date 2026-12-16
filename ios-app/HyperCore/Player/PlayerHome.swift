@@ -8,11 +8,12 @@ import GameController
 /// The game's cover large on a ground lit by its colour, its name and when it was last saved, one « Jouer », then three tiles
 /// (Sauvegardes, Réglages, Journaux) and the diagnostics.  No tabs, and nothing about importing, building, sources, keys or other
 /// games: none of that is reachable from here, and `ChainRunner` itself refuses to start a build in a player (see `startInner`).
-/// Nothing in this folder reads `SourceStore`, `GamesFolder`, `IncomingFileRouter` or `BuildQueue`, so a player never opens a
-/// network source or watches a folder for games.
+/// Nothing in this folder reads `GamesFolder`, `IncomingFileRouter` or `BuildQueue`, so a player never watches a folder for games;
+/// `SourceStore` holds at most the NAS its saves are sent to (`NASLink`, « NAS »), never a source of games.
 struct PlayerRoot: View {
     @StateObject private var chain = ChainRunner()
     @State private var playing: GameEntry?
+    @Environment(\.scenePhase) private var scenePhase
     /// The export's shader library (« Sans les shaders »): the game does not start without it.
     @StateObject private var shaderPack = PlayerShaderPack()
 
@@ -20,8 +21,12 @@ struct PlayerRoot: View {
         PlayerHome(isPlaying: playing != nil, play: start)
             .environmentObject(chain)
             .environmentObject(shaderPack)
-            .onChange(of: chain.running || playing != nil) { _, busy in
+            .onChange(of: chain.running || playing != nil) { wasBusy, busy in
                 ShaderPrep.shared.setBusy(busy)
+                // a session just ended (both playing == nil and chain.running == false): its save is copied and sent
+                if wasBusy && !busy {
+                    AutoSaveSync.syncPlayerIfEnabled(busy: false)
+                }
             }
             .fullScreenCover(item: $playing) { game in
                 PlayerView(title: game.name, gameID: game.id, failure: chain.playFailure) {
@@ -39,6 +44,15 @@ struct PlayerRoot: View {
                 }
             }
             .modifier(HeatAlert())
+            .task {
+                // the NAS the export carries becomes the save backup target, then the saves not sent yet go (after the first paint)
+                NASLink.importBundledIfNeeded()
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                AutoSaveSync.syncPlayerIfEnabled(busy: chain.running || playing != nil)
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { AutoSaveSync.syncPlayerIfEnabled(busy: chain.running || playing != nil) }
+            }
     }
 
     private func start(_ game: GameEntry) {
@@ -70,6 +84,7 @@ struct PlayerHome: View {
     @EnvironmentObject private var chain: ChainRunner
     @EnvironmentObject private var shaderPack: PlayerShaderPack
     @ObservedObject private var prep = ShaderPrep.shared
+    @ObservedObject private var sources = SourceStore.shared
     @State private var game = ExportedGame.entry
     @State private var panel: Panel?
     @State private var romfsReady = !ExportedGame.romfsAbsent || ExportedGame.ensureRomfsInPlace()
@@ -83,13 +98,16 @@ struct PlayerHome: View {
     @State private var lastSaved = ""
     @State private var copies = 0
     @State private var settingsLine = ""
+    @State private var modsLine = ""
+    @State private var nasLine = ""
+    @State private var languageLine = AppLanguageRow.currentValue
     @State private var shareURL: URL?
     @State private var logsMessage: String?
     @State private var showGuide = false
     @State private var hasGuide = false
     @Environment(\.scenePhase) private var scenePhase
 
-    enum Panel: String, Identifiable { case saves, settings, diagnostics; var id: String { rawValue } }
+    enum Panel: String, Identifiable { case saves, settings, diagnostics, mods, nas, language; var id: String { rawValue } }
     enum ImportTarget {
         case romfs
         case container(String)
@@ -176,6 +194,11 @@ struct PlayerHome: View {
                             glassTile("Réglages", symbol: "slider.horizontal.3", line: Text(settingsLine), id: "player-settings") { panel = .settings }
                             glassTile("Diagnostic", symbol: "waveform.path.ecg", line: Text("Moteur & espace"), id: "player-diagnostics") { panel = .diagnostics }
                         }
+                        HStack(spacing: 10) {
+                            glassTile("Mods et cheats", symbol: "puzzlepiece.extension", line: Text(modsLine), id: "player-mods") { panel = .mods }
+                            glassTile("NAS", symbol: "externaldrive.connected.to.line.below", line: Text(nasLine), id: "player-nas") { panel = .nas }
+                            glassTile("Langue", symbol: "globe", line: Text(languageLine), id: "player-language") { panel = .language }
+                        }
 
                         if hasGuide {
                             Button { showGuide = true } label: {
@@ -228,9 +251,11 @@ struct PlayerHome: View {
         }
         .preferredColorScheme(.dark)
         .onAppear {
+            NASLink.importBundledIfNeeded()
             refresh()
             syncGamepad()
         }
+        .onChange(of: sources.sources.count) { _, _ in nasLine = NASLink.playerLine() }
         .onDisappear { PlayerGamepadHelper.shared.detach() }
         .onChange(of: isPlaying) { _, _ in syncGamepad() }
         .onChange(of: scenePhase) { _, p in if p == .active { refresh() } }
@@ -244,6 +269,14 @@ struct PlayerHome: View {
             case .saves: PlayerSavesSheet(game: game)
             case .settings: PlayerSettingsSheet(game: game)
             case .diagnostics: PlayerDiagnosticsSheet(game: game).environmentObject(chain)
+            case .mods:
+                if let game {
+                    // RomFS files and cheats are applied at each start (`apply_mods`): no rebuild, which a player cannot do
+                    ModsSheet(name: game.name, titleId: game.id, built: false, onRebuild: {})
+                        .environment(\.gameAccent, CoverPalette.forItem(name: game.name, iconData: game.icon).bright)
+                }
+            case .nas: PlayerNASSheet(game: game)
+            case .language: PlayerLanguageSheet(game: game)
             }
         }
         .sheet(item: $shareURL) { url in ShareSheet(url: url) }
@@ -421,6 +454,10 @@ struct PlayerHome: View {
         let fpsVal = GameSettingsFile.effective(g.id, "fps")?.value
         let fps = (fpsVal != nil && fpsVal != "auto") ? String(localized: "\(fpsVal!) i/s") : String(localized: "fps du jeu")
         settingsLine = "\(preset) · \(fps)"
+        let activeMods = Mods.list(titleId: g.id).filter(\.enabled).count
+        modsLine = activeMods == 0 ? String(localized: "Aucun mod actif") : (activeMods == 1 ? String(localized: "1 mod actif") : String(localized: "\(activeMods) mods actifs"))
+        nasLine = NASLink.playerLine()
+        languageLine = AppLanguageRow.currentValue
         Self.moveRootContainersIntoPlace()
         missingContainers = Self.missingContainerPaths()
         needsKeys = Self.requiresKeys()
@@ -605,6 +642,8 @@ struct PlayerHome: View {
         var steps: [(name: String, done: Bool)] = []
         if ExportedGame.romfsAbsent { steps.append(("RomFS.img", romfsReady)) }
         if ExportedGame.shadersAbsent { steps.append(("\(id).shaders.tar", shaderPack.ready)) }
+        let whereText = String(localized: "Dans l'app Fichiers › Sur mon \(DeviceCompat.deviceWord) › iBuilderNX › Exports › \(folder). iBuilderNX les y écrit à l'export de cet IPA.")
+        let howText = String(localized: "Touche « Importer » ci-dessous et choisis le fichier dans ce dossier, ou déplace-le dans Fichiers › Sur mon \(DeviceCompat.deviceWord) › cette app. Depuis un autre appareil : AirDrop puis « Enregistrer dans Fichiers ».")
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "list.number")
@@ -613,6 +652,11 @@ struct PlayerHome: View {
                 Text("Avant de jouer")
                     .font(Theme.display(15, .bold))
                     .foregroundStyle(Theme.text)
+                Spacer()
+                InfoHintButton(
+                    title: "Avant de jouer",
+                    message: whereText + "\n\n" + howText
+                )
             }
             Text(steps.count > 1
                  ? "Cet IPA allégé ne contient pas ces fichiers. Importe-les une seule fois :"
@@ -634,23 +678,10 @@ struct PlayerHome: View {
                         .foregroundStyle(step.done ? Theme.ok : Theme.warn)
                 }
             }
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Où les trouver")
-                    .font(Theme.body(12, .semibold))
-                    .foregroundStyle(Theme.text)
-                Text("Dans l'app Fichiers › Sur mon \(DeviceCompat.deviceWord) › iBuilderNX › Exports › \(folder). iBuilderNX les y écrit à l'export de cet IPA.")
-                    .font(Theme.body(12))
-                    .foregroundStyle(Theme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text("Comment")
-                    .font(Theme.body(12, .semibold))
-                    .foregroundStyle(Theme.text)
-                    .padding(.top, 2)
-                Text("Touche « Importer » ci-dessous et choisis le fichier dans ce dossier, ou déplace-le dans Fichiers › Sur mon \(DeviceCompat.deviceWord) › cette app. Depuis un autre appareil : AirDrop puis « Enregistrer dans Fichiers ».")
-                    .font(Theme.body(12))
-                    .foregroundStyle(Theme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            Text("Dans Fichiers › iBuilderNX › Exports › \(folder).")
+                .font(Theme.body(12))
+                .foregroundStyle(Theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -678,10 +709,6 @@ struct PlayerHome: View {
                         .foregroundStyle(Theme.muted)
                 }
             }
-            Text("Cet export allégé n'inclut pas RomFS.img. iBuilderNX l'a placé dans Fichiers › Sur mon \(DeviceCompat.deviceWord) › iBuilderNX › Exports › \(ExportedGame.companionFolder ?? ""). Importe-le ici, ou dépose-le dans Fichiers › Sur mon \(DeviceCompat.deviceWord) › cette app.")
-                .font(Theme.body(12))
-                .foregroundStyle(Theme.muted)
-                .fixedSize(horizontal: false, vertical: true)
             if copyingFile {
                 ProgressBar(value: max(0.03, copyProgress), height: 7, tint: palette.bright)
             }

@@ -7,6 +7,7 @@
 //! A "GameAppLiveShader" notification (busy 1, then 0) lets the game view say so: `set_notify`.
 
 use crate::env::Env;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -26,7 +27,6 @@ enum State {
 }
 
 struct Item {
-    key: String,
     stage: String,
     ctl: Vec<u8>,
     code: Vec<u8>,
@@ -35,7 +35,8 @@ struct Item {
 
 #[derive(Default)]
 struct Inner {
-    items: Vec<Item>,
+    items: HashMap<String, Item>,
+    pending: VecDeque<String>,
     stop: bool,
     queued: usize,
     waiting: usize,
@@ -130,35 +131,35 @@ impl LiveQueue {
             return (-1, None);
         }
         let mut g = self.inner.lock().unwrap();
-        let mut idx = g.items.iter().position(|it| it.key == key);
         let mut first = false;
         let mut mode = 0u8;
-        if idx.is_none() {
+        if !g.items.contains_key(key) {
             mode = self.effective_mode(); // atomic override if set, else env once per new shader
             if mode == 0 || g.stop {
                 return (-1, None);
             }
+            let owned_key = key.to_string();
             g.items.insert(
-                0,
+                owned_key.clone(),
                 Item {
-                    key: key.to_string(),
                     stage: String::new(),
                     ctl: ctl.to_vec(),
                     code: code.to_vec(),
                     state: State::Queued,
                 },
             );
+            // Push at front so newest shaders are translated first (LIFO, matching the previous `insert(0, ...)`).
+            g.pending.push_front(owned_key);
             g.queued += 1;
             self.work.notify_all();
             first = true;
-            idx = Some(0);
         }
-        let key = key.to_string();
-        if first
-            && mode == 2
-            && g.items[0].state != State::Translated
-            && g.items[0].state != State::Refused
-        {
+        let is_pending = g
+            .items
+            .get(key)
+            .map(|it| !matches!(it.state, State::Translated | State::Refused))
+            .unwrap_or(false);
+        if first && mode == 2 && is_pending {
             let ms = self
                 .env
                 .get("DM_LIVE_SHADERS_WAIT_MS")
@@ -176,8 +177,7 @@ impl LiveQueue {
             loop {
                 let done = g
                     .items
-                    .iter()
-                    .find(|it| it.key == key)
+                    .get(key)
                     .map(|it| matches!(it.state, State::Translated | State::Refused))
                     .unwrap_or(true);
                 if done || g.stop {
@@ -200,9 +200,7 @@ impl LiveQueue {
                 g = self.inner.lock().unwrap();
             }
         }
-        let it = g.items.iter().find(|it| it.key == key);
-        let _ = idx;
-        match it {
+        match g.items.get(key) {
             Some(it) if it.state == State::Translated => {
                 (if first { 1 } else { 2 }, Some(it.stage.clone()))
             }
@@ -229,17 +227,19 @@ impl LiveQueue {
         }
         let mut got = Vec::new();
         let mut taken = 0;
-        for it in g.items.iter_mut() {
-            if got.len() >= 64 {
+        while got.len() < 64 {
+            let Some(k) = g.pending.pop_front() else {
                 break;
-            }
-            if it.state == State::Queued {
+            };
+            if let Some(it) = g.items.get_mut(&k)
+                && it.state == State::Queued
+            {
                 it.state = State::Taken;
                 taken += 1;
-                got.push((it.key.clone(), it.ctl.clone(), it.code.clone()));
+                got.push((k, it.ctl.clone(), it.code.clone()));
             }
         }
-        g.queued -= taken;
+        g.queued = g.queued.saturating_sub(taken);
         if g.stop && got.is_empty() {
             return None;
         }
@@ -250,18 +250,25 @@ impl LiveQueue {
     pub fn done(&self, key: &str, stage: Option<&str>) {
         {
             let mut g = self.inner.lock().unwrap();
-            for it in g.items.iter_mut() {
-                if it.key == key && matches!(it.state, State::Queued | State::Taken) {
-                    match stage {
-                        Some(s) if !s.is_empty() => {
-                            it.state = State::Translated;
-                            it.stage = s.chars().take(23).collect();
-                        }
-                        _ => it.state = State::Refused,
-                    }
-                    it.ctl = Vec::new();
-                    it.code = Vec::new();
+            let mut was_queued = false;
+            if let Some(it) = g.items.get_mut(key)
+                && matches!(it.state, State::Queued | State::Taken)
+            {
+                if it.state == State::Queued {
+                    was_queued = true;
                 }
+                match stage {
+                    Some(s) if !s.is_empty() => {
+                        it.state = State::Translated;
+                        it.stage = s.chars().take(23).collect();
+                    }
+                    _ => it.state = State::Refused,
+                }
+                it.ctl = Vec::new();
+                it.code = Vec::new();
+            }
+            if was_queued {
+                g.queued = g.queued.saturating_sub(1);
             }
             self.answer.notify_all();
         }
@@ -436,5 +443,17 @@ mod tests {
         assert_eq!(q.effective_mode(), LIVE_MODE_PAUSE);
         q.reset();
         assert_eq!(q.effective_mode(), LIVE_MODE_SKIP);
+    }
+
+    #[test]
+    fn done_on_queued_item_decrements_queued_count() {
+        let env = Arc::new(MapEnv::with(&[("DM_LIVE_SHADERS", "skip")]));
+        let q = LiveQueue::new(env);
+        assert_eq!(q.handler(K, b"ctl", b"code").0, 0);
+        // Mark done directly while still Queued (without calling `next()` first).
+        q.done(K, Some("vs"));
+        assert_eq!(q.inner.lock().unwrap().queued, 0);
+        assert!(q.next(10).unwrap().is_empty());
+        assert_eq!(q.handler(K, b"ctl", b"code"), (2, Some("vs".into())));
     }
 }

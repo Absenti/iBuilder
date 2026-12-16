@@ -156,6 +156,8 @@ pub struct Facts {
     /// In file-name order (the Python dict's insertion order: `sorted(exefs.iterdir())`).
     pub mods: Vec<(String, ModFacts)>,
     pub ounce: bool,
+    /// A 32-bit ARM program ([`aarch64`] of its `main.npdm` is false): translated ahead of time, with a guessed `arch 32` profile.
+    pub arm32: bool,
     pub markers: BTreeMap<String, Vec<String>>,
     pub sdkver: BTreeSet<String>,
     pub comps: BTreeSet<String>,
@@ -199,7 +201,7 @@ pub fn kind(comps: &BTreeSet<String>, exports: &BTreeSet<String>) -> String {
 }
 
 /// `pg.aarch64(path)`: `main.npdm`'s Is64BitInstruction flag (META +0x0C bit 0); true without the file or when it is not a META header.
-/// A clear flag is a 32-bit ARM program, whose NSO modules have 8-byte dynamic entries (no AArch64 symbol table to read).
+/// A clear flag is a 32-bit ARM program, whose NSO modules have 8-byte dynamic entries ([`syms::dynsyms`] reads both). It is translated ahead of time (`arm32_xlate`) when its table says `arch 32`: the engine's own, or the guessed one (experimental).
 pub fn aarch64(path: &Path) -> bool {
     match std::fs::read(path) {
         Ok(d) if d.len() > 0x0C && &d[..4] == b"META" => d[0x0C] & 1 != 0,
@@ -404,6 +406,7 @@ pub fn facts_of(exefs: &Path, romfs: &Path) -> Result<Facts> {
     }
     let (sysres, program) = npdm(&exefs.join("main.npdm"))?;
     f.sysres = sysres;
+    f.arm32 = !aarch64(&exefs.join("main.npdm"));
     f.program = program;
     let major: BTreeSet<String> = f
         .sdkver

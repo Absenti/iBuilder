@@ -38,7 +38,7 @@ enum GameAudioSession {
         catch { problems += " [ROUGE] durée du tampon E/S : \(error.localizedDescription)" }
         do { try session.setActive(true) }
         catch { problems += " [ROUGE] activation : \(error.localizedDescription)" }
-        let line = String(format: "session audio : %.0f Hz, tampon E/S %.2f ms (demandé : 5 ms), %d canal(aux) de sortie, mélange %@%@",
+        let line = String(format: "session audio : %.0f Hz, tampon E/S %.2f ms (demandé : 5 ms), %ld canal(aux) de sortie, mélange %@%@",
                           session.sampleRate, session.ioBufferDuration * 1000, session.outputNumberOfChannels, mix ? "oui" : "non", problems)
         lastLine = line
         NSLog("[audio] %@", line)

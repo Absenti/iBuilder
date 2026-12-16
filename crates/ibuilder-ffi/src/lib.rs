@@ -42,6 +42,8 @@ pub mod host;
 pub mod packs;
 /// « Préparer les shaders »: a built game's Metal libraries compiled before its first session (ibuilder_prepare_*, docs/SHADERS-PREPARE.md)
 pub mod prepare;
+// ibuilder_import_normalize: zip / 7z / rar unpacked, solid .nsz / .xcz / split dumps made mountable (hc_vfs::repack)
+pub mod unpack;
 
 use ibuilder_pipeline::adapters::{Adapters, ShaderTools, SignOutcome, Signer, ToolFn, ToolOutput};
 use ibuilder_pipeline::chain::{banner, load_config, reassemble_only, run_chain};
@@ -1448,6 +1450,18 @@ pub unsafe extern "C" fn ibuilder_self_identifier(buf: *mut c_char, cap: c_int) 
 #[unsafe(no_mangle)]
 pub extern "C" fn ibuilder_set_game_layer(layer: *mut c_void) {
     guard((), || sys::boot::set_game_layer(layer))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ibuilder_set_has_signing_cert(present: c_int) {
+    guard((), || {
+        let state = match present {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
+        };
+        sys::boot::set_has_signing_cert(state);
+    })
 }
 
 /// # Safety

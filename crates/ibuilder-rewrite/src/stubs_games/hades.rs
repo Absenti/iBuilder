@@ -20,6 +20,7 @@ pub static PORT: GamePort = GamePort {
         &[RulePort {
             stub: render_size,
             find: Some(find_size),
+            locate: None,
         }],
     )],
     match_stubs: &[],
@@ -31,7 +32,7 @@ fn is_size(w: u32, next: Option<u32>) -> Option<u32> {
 }
 
 /// (offset of the size in the function, its register) after the checks of the rule; a `MatchError` otherwise
-fn find_size(_module: &Image, f: &Function) -> Result<Found, MatchError> {
+fn find_size(_module: &mut Image, f: &Function) -> Result<Found, MatchError> {
     let sites: Vec<(i64, u32)> = (0..f.words.len())
         .filter_map(|i| {
             is_size(f.words[i], f.words.get(i + 1).copied()).map(|rd| (4 * i as i64, rd))

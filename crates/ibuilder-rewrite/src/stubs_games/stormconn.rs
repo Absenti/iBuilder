@@ -20,10 +20,12 @@ pub static PORT: GamePort = GamePort {
             RulePort {
                 stub: enable_60_fps_base,
                 find: None,
+                locate: None,
             },
             RulePort {
                 stub: enable_60_fps_171,
                 find: None,
+                locate: None,
             },
         ],
     )],

@@ -398,6 +398,10 @@ impl Toc {
                     None => return Err(oodle()),
                 },
                 "Zlib" => zlib_whole(&d).map_err(|e| UeErr::Other(format!("error: {e}")))?,
+                "Gzip" => crate::uepak::gzip_block(&d, raw as i128)
+                    .map_err(|e| UeErr::Other(format!("{}: chunk {i} Gzip: {e}", self.path)))?,
+                "Zstd" => crate::uepak::zstd_block(&crate::zstd::Ruzstd, &d, raw as i128)
+                    .map_err(|e| UeErr::Other(format!("{}: chunk {i} Zstd: {e}", self.path)))?,
                 "LZ4" => crate::uepak::lz4_block(&d, raw as usize)
                     .map_err(|e| UeErr::Other(format!("LZ4BlockError: {e}")))?,
                 _ => {
@@ -847,6 +851,56 @@ mod tests {
         assert_eq!(mount_order("a/A_p.utoc"), (1, 0, "a/A_p.utoc".into()));
         assert_eq!(mount_order("a/A2_P.utoc").1, 0);
         assert_eq!(mount_order("a/A_1_2_P.utoc").1, 2);
+    }
+
+    /// One chunk in two blocks, one per codec: the blocks join back into the chunk.
+    #[test]
+    fn gzip_and_zstd_blocks_are_read() {
+        use std::io::Write;
+        let data: Vec<u8> = (0..0x180u32).map(|i| (i * 7) as u8).collect();
+        let (a, b) = data.split_at(0x100);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(a).unwrap();
+        let gz = gz.finish().unwrap();
+        let zs = zstd::bulk::compress(b, 3).unwrap();
+        let dir = std::env::temp_dir().join(format!("uestore-codecs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.ucas");
+        std::fs::write(&file, [gz.as_slice(), &zs].concat()).unwrap();
+
+        let len = (gz.len() + zs.len()) as u64;
+
+        let le = |v: usize, n: usize| v.to_le_bytes()[..n].to_vec();
+        let mut t = vec![0u8; 144];
+        t[..16].copy_from_slice(TOC_MAGIC);
+        t[16] = 3;
+        for (i, v) in [144u32, 1, 2, 12, 2, 32, 0x100, 0, 1]
+            .into_iter()
+            .enumerate()
+        {
+            t[20 + 4 * i..24 + 4 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        t.extend([0u8; 12]); // the chunk's ID
+        t.extend([0, 0, 0, 0, 0, 0, 0, 0, 1, 0x80]); // its range: offset 0, 0x180 bytes
+        for (at, size, raw, m) in [(0, gz.len(), 0x100, 1), (gz.len(), zs.len(), 0x80, 2)] {
+            t.extend(le(at, 5));
+            t.extend(le(size, 3));
+            t.extend(le(raw, 3));
+            t.push(m);
+        }
+        for name in ["Gzip", "Zstd"] {
+            let mut n = name.as_bytes().to_vec();
+            n.resize(32, 0);
+            t.extend(n);
+        }
+        let toc = Toc::parse("t.utoc", "t.utoc", &t, None, &|_| {
+            Some(Loc::Path(file.clone(), len))
+        });
+        let Ok(toc) = toc else { panic!("toc") };
+        let got = toc.read(0, &|| UeErr::Other("oodle".into()), None);
+        std::fs::remove_dir_all(&dir).ok();
+        let Ok(got) = got else { panic!("chunk") };
+        assert_eq!(got, data);
     }
 
     #[test]

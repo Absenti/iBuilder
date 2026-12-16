@@ -87,6 +87,8 @@ enum PerfImpactEstimator {
         }
         if r("memless") == "1" { ramDelta += 5 }
         if r("low_memory") == "1" { ramDelta += 10 }
+        // the engine ignores the limit with the Metal 4 pipelines (they stay in the disk archive, not in memory)
+        if ["3000", "6000"].contains(r("pso_warm_max")), !["bases", "full"].contains(r("pso_mtl4")) { ramDelta += 5 }
         if let bias = Double(r("lod_bias")), bias >= 1 { fpsPct += 5; ramDelta += 5 }
 
         // Unreal Engine games

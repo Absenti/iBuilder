@@ -125,7 +125,7 @@ typedef struct ibuilder_options {
  *     Low Data connection.  max_games: games looked at on the network (<= 0: 24); max_titles: titles of online-only games fetched for the list (0: none).  own_chain: this app's shader chain id
  *     (scripts/rust-shader-chain.txt) or NULL.  The JSON result: {commit, chain, chain_matches, index_asked, titles_fetched, calls, rate_limited, error, games:[{id,status,detail}], log:[...]}.
  *   ibuilder_upstream_status: local files only: {index:{commit,fetched_unix,chain,games}, last_checked_unix, last_changed_unix, last_changed_commit, refreshed:[{id,commit,checked_unix,changed_unix,files,notes}]}.
- *   ibuilder_games_list: local files only: {index_commit,index_unix,chain,games:[{id,title,bundled,online,note,version,fps_target,seed_rows,seen_rows,status_in_readme,refreshed_commit}]}.
+ *   ibuilder_games_list: local files only: {index_commit,index_unix,chain,games:[{id,title,bundled,online,profile,note,version,fps_target,seed_rows,seen_rows,status_in_readme,refreshed_commit}]}.
  * All three: the length the whole text needs (the buf/cap protocol), IBUILDER_E_BAD_ARG for a NULL path.  A pass is NOT repeatable (it asks the network): call ibuilder_upstream_refresh ONCE with a buffer
  * big enough (64 KiB is plenty), not a first call to size it; what does not fit is dropped whole (the log, then the per-game rows), never cut, so the answer is always valid JSON. */
 #define IBUILDER_REFRESH_FORCE 0x1u
@@ -242,6 +242,8 @@ int ibuilder_self_identifier(char *buf, int cap);                               
 /* ---- the guest ------------------------------------------------------------------------------------------------------------------------------- */
 /* Before the boot: the game view's CAMetalLayer (the caller keeps it alive: CFRetain it first).  Handed to the host's dm_front_set_layer right after the dlopen. */
 void ibuilder_set_game_layer(void *layer);
+/* Record whether the app currently holds a signing certificate (.p12): 1 present, 0 absent, <0 unknown (used by dlopen error diagnostics). */
+void ibuilder_set_has_signing_cert(int present);
 /* dlsym on the loaded host (dm_front_pad_create, dm_front_pad_layout, ...); NULL before the framework is loaded or when the host lacks the symbol. */
 void *ibuilder_host_symbol(const char *name);
 /* The player's "Quit game": logs the cause, consumes the boot request, SIGTERM to self (the host answers with its graceful exit). */
@@ -534,6 +536,23 @@ int ibuilder_mods_set(const char *docs, const char *title_id, const char *kind, 
 int ibuilder_mods_delete(const char *docs, const char *title_id, const char *mod);
 int ibuilder_mods_import(const char *docs, const char *title_id, const char *path, char *report, int cap);
 int ibuilder_mods_rebuild_needed(const char *docs, const char *title_id);
+
+/* ---- a game file made usable once, at import ---------------------------------------------------------------------------------------------------------
+ * ibuilder_import_normalize  path is one of:
+ *   a .zip / .7z / .rar (or the first volume of x.part1.rar, x.7z.001, x.zip.001): its game members (.nsp .xci .nsz .xcz .ncz .nup and split parts) are
+ *     extracted, flat, into the archive's folder (the system libarchive, opened with dlopen; an encrypted member is refused);
+ *   a .nsz with solid zstd entries: rewritten as "<stem> [blocs].nsz" in 1 MiB NCZBLOCK blocks (DirectArchive cannot mount a solid one);
+ *   a .xcz: rewritten as "<stem>.nsz" (a PFS0 of its secure partition);
+ *   a bare .ncz: wrapped as "<stem>.nsz" (re-cut in 1 MiB blocks if solid);
+ *   a folder of loose .nca/.ncz files: packed into "<name>.nsp" or "<name>.nsz";
+ *   the first part of a split dump (x.xc0, x.ns0, x.xci.00, x.nsp.001, or a folder x.nsp / x.xci of 00, 01...): joined into "<stem>.<ext>".
+ * Each output is written as <name>.part and renamed when whole; the source is never touched (the caller removes it once the output is accepted).
+ * Returns the number of files made (0: nothing to do, the file is usable as it is); buf gets one line per file made, "+ <path>", then one per source it
+ * replaces, "- <path>" (every volume, every part, or the split folder).  IBUILDER_E_CANCELLED through cancel
+ * (NULL, or an int the caller sets non-zero from another thread; nothing partial is left); IBUILDER_E_IO with the reason in buf and
+ * ibuilder_last_error().  progress (may be NULL) gets the fraction done, 0..1, from the calling thread.  Long: call it off the main thread. */
+typedef void (*ibuilder_import_progress_fn)(void *user, double fraction);
+int ibuilder_import_normalize(const char *path, int *cancel, ibuilder_import_progress_fn progress, void *user, char *buf, int cap);
 
 /* ---- the engine host's over-the-air update (docs/HOST-OTA.md) ----
  * The host (host-prebuilt.dylib) can be replaced by a signed .ibhost pack WITHOUT a new IPA, as long as nothing the app produces or reads changes: the pack's shader chain id must be the

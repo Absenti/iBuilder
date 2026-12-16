@@ -38,7 +38,7 @@ pub fn sub_lines(
     text: &str,
     lines: usize,
     starts: impl Fn(&str) -> bool,
-    mut f: impl FnMut(&Captures) -> String,
+    mut f: impl FnMut(&Captures<str>) -> String,
 ) -> Option<String> {
     let b = text.as_bytes();
     let mut out = String::new();
@@ -88,12 +88,12 @@ pub fn sub_lines(
 }
 
 /// a named group's text, "" when it did not take part (Python's `m.group(n)` is None there; the callers test it as falsy)
-pub fn g<'a>(c: &Captures<'a>, name: &str) -> &'a str {
+pub fn g<'a>(c: &Captures<'a, str>, name: &str) -> &'a str {
     c.name(name).map(|m| m.as_str()).unwrap_or("")
 }
 
 /// whether a named group took part in the match
-pub fn has(c: &Captures, name: &str) -> bool {
+pub fn has(c: &Captures<str>, name: &str) -> bool {
     c.name(name).is_some()
 }
 

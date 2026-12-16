@@ -106,6 +106,12 @@ pub struct TranslateOptions {
     pub enable_zsnap: bool,
     /// When true, lower float-add `OpAtomicCompareExchange` CAS loops to `dm_atomic_add_f32` (`air.atomic.global.add.f32`).
     pub enable_atomic_fadd: bool,
+    /// When true on a Vertex shader, negate `gl_Position.y` (`--flip-vert-y` for Vulkan).
+    pub flip_vert_y: bool,
+    /// When true on a Vertex shader, rewrite `gl_Position.z = 0.5*z + 0.5*w` on `entry_name` without emitting `_z` (`--fixup-clipspace` for OpenGL).
+    pub fixup_clipspace: bool,
+    /// When true, emit `user(<OpName>)` instead of `user(locn<N>)` for vertex outputs and fragment inputs (OpenGL varyings linked by name).
+    pub use_opname_for_user_attr: bool,
 }
 
 impl Default for TranslateOptions {
@@ -132,6 +138,9 @@ impl Default for TranslateOptions {
             enable_loop_guard: false,
             enable_zsnap: false,
             enable_atomic_fadd: false,
+            flip_vert_y: false,
+            fixup_clipspace: false,
+            use_opname_for_user_attr: false,
         }
     }
 }
@@ -813,7 +822,10 @@ pub fn translate_spirv_rc(
         | (u32::from(opts.emit_vs_discard) << 8)
         | (u32::from(opts.enable_loop_guard) << 9)
         | (u32::from(opts.enable_zsnap) << 10)
-        | (u32::from(opts.enable_atomic_fadd) << 11);
+        | (u32::from(opts.enable_atomic_fadd) << 11)
+        | (u32::from(opts.flip_vert_y) << 12)
+        | (u32::from(opts.fixup_clipspace) << 13)
+        | (u32::from(opts.use_opname_for_user_attr) << 14);
     let (layer_from_loc, layer_from_comp) = match opts.vs_layer_from {
         Some((loc, comp)) => (
             i32::try_from(loc).map_err(|_| (-1, "vs_layer_from loc overflow".to_string()))?,
@@ -14119,6 +14131,120 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
                 "expected Itanium ABI symbol {:?} in metallib",
                 std::str::from_utf8(want_sym).unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn vk_vertex_flip_vert_y_and_gl_opname_varyings() {
+        // Minimal Vertex shader: float4 in_pos (loc 0) -> gl_Position, float4 out v_col (loc 0)
+        // Minimal Fragment shader: float4 in v_col (loc 0) -> float4 out o_col (loc 0)
+        let mut vs = vec![0x0723_0203u32, 0x0001_0000, 0, 40, 0];
+        vs.extend(spv_ins(17, &[1])); // Capability Shader
+        vs.extend(spv_ins(14, &[0, 1])); // MemoryModel Logical GLSL450
+        vs.extend(spv_ins(15, &[0, 2, 0x6E69_616D, 0, 14, 15, 16])); // EntryPoint Vertex %2 "main" %in_pos %gl_Position %v_col
+        vs.extend(spv_ins(5, &[16, 0x6F63_5F76, 0x0000_006C])); // OpName %16 "v_col"
+        vs.extend(spv_ins(71, &[14, 30, 0])); // Location 0 on %in_pos
+        vs.extend(spv_ins(71, &[15, 11, 0])); // BuiltIn Position on %gl_Position
+        vs.extend(spv_ins(71, &[16, 30, 0])); // Location 0 on %v_col
+        vs.extend(spv_ins(19, &[10])); // void
+        vs.extend(spv_ins(33, &[11, 10])); // fn()
+        vs.extend(spv_ins(22, &[12, 32])); // f32
+        vs.extend(spv_ins(23, &[13, 12, 4])); // vec4
+        vs.extend(spv_ins(32, &[20, 1, 13])); // ptr Input vec4
+        vs.extend(spv_ins(32, &[21, 3, 13])); // ptr Output vec4
+        vs.extend(spv_ins(59, &[20, 14, 1])); // %in_pos
+        vs.extend(spv_ins(59, &[21, 15, 3])); // %gl_Position
+        vs.extend(spv_ins(59, &[21, 16, 3])); // %v_col
+        vs.extend(spv_ins(54, &[10, 2, 0, 11]));
+        vs.extend(spv_ins(248, &[30]));
+        vs.extend(spv_ins(61, &[13, 31, 14])); // %31 = OpLoad %in_pos
+        vs.extend(spv_ins(62, &[15, 31])); // OpStore %gl_Position %31
+        vs.extend(spv_ins(62, &[16, 31])); // OpStore %v_col %31
+        vs.extend(spv_ins(253, &[]));
+        vs.extend(spv_ins(56, &[]));
+
+        let mut fs = vec![0x0723_0203u32, 0x0001_0000, 0, 40, 0];
+        fs.extend(spv_ins(17, &[1])); // Capability Shader
+        fs.extend(spv_ins(14, &[0, 1])); // MemoryModel Logical GLSL450
+        fs.extend(spv_ins(15, &[4, 2, 0x6E69_616D, 0, 14, 15])); // EntryPoint Fragment %2 "main" %v_col %o_col
+        fs.extend(spv_ins(16, &[2, 7])); // OriginUpperLeft
+        fs.extend(spv_ins(5, &[14, 0x6F63_5F76, 0x0000_006C])); // OpName %14 "v_col"
+        fs.extend(spv_ins(71, &[14, 30, 0])); // Location 0 on %v_col
+        fs.extend(spv_ins(71, &[15, 30, 0])); // Location 0 on %o_col
+        fs.extend(spv_ins(19, &[10]));
+        fs.extend(spv_ins(33, &[11, 10]));
+        fs.extend(spv_ins(22, &[12, 32]));
+        fs.extend(spv_ins(23, &[13, 12, 4]));
+        fs.extend(spv_ins(32, &[20, 1, 13]));
+        fs.extend(spv_ins(32, &[21, 3, 13]));
+        fs.extend(spv_ins(59, &[20, 14, 1]));
+        fs.extend(spv_ins(59, &[21, 15, 3]));
+        fs.extend(spv_ins(54, &[10, 2, 0, 11]));
+        fs.extend(spv_ins(248, &[30]));
+        fs.extend(spv_ins(61, &[13, 31, 14]));
+        fs.extend(spv_ins(62, &[15, 31]));
+        fs.extend(spv_ins(253, &[]));
+        fs.extend(spv_ins(56, &[]));
+
+        let vs_bytes = spv_to_bytes(&vs);
+        let fs_bytes = spv_to_bytes(&fs);
+
+        // 1. Vulkan vertex with flip_vert_y (Direct bindings, user(locn0))
+        let vk_vs = translate_spirv(
+            &vs_bytes,
+            &TranslateOptions {
+                platform: TargetPlatform::MacOS,
+                min_major: 14,
+                min_minor: 0,
+                entry_name: "vk_test_vs".into(),
+                binding_mode: BindingMode::Direct,
+                flip_vert_y: true,
+                ..Default::default()
+            },
+        )
+        .expect("VK vertex flip_vert_y should translate");
+        assert!(vk_vs.starts_with(b"MTLB"));
+        #[cfg(target_os = "macos")]
+        oracle_verify_pso(&vk_vs, "vk_test_vs", None).expect("VK vertex PSO must verify on GPU");
+
+        // 2. OpenGL vertex (fixup_clipspace + use_opname_for_user_attr) + fragment (use_opname_for_user_attr)
+        let gl_vs = translate_spirv(
+            &vs_bytes,
+            &TranslateOptions {
+                platform: TargetPlatform::MacOS,
+                min_major: 14,
+                min_minor: 0,
+                entry_name: "gl_test_v".into(),
+                binding_mode: BindingMode::ArgumentBuffer,
+                fixup_clipspace: true,
+                use_opname_for_user_attr: true,
+                ..Default::default()
+            },
+        )
+        .expect("GL vertex should translate");
+        let gl_fs = translate_spirv(
+            &fs_bytes,
+            &TranslateOptions {
+                platform: TargetPlatform::MacOS,
+                min_major: 14,
+                min_minor: 0,
+                entry_name: "gl_test_f".into(),
+                binding_mode: BindingMode::ArgumentBuffer,
+                use_opname_for_user_attr: true,
+                ..Default::default()
+            },
+        )
+        .expect("GL fragment should translate");
+        assert!(gl_vs.starts_with(b"MTLB"));
+        assert!(gl_fs.starts_with(b"MTLB"));
+        assert!(gl_vs.windows(11).any(|w| w == b"user(v_col)"));
+        assert!(gl_fs.windows(11).any(|w| w == b"user(v_col)"));
+        #[cfg(target_os = "macos")]
+        {
+            oracle_load_metallib(&gl_vs, "gl_test_v", false)
+                .expect("GL vertex metallib loads on GPU");
+            oracle_load_metallib(&gl_fs, "gl_test_f", false)
+                .expect("GL fragment metallib loads on GPU");
         }
     }
 }

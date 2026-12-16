@@ -18,6 +18,7 @@ pub mod border;
 pub mod cs;
 pub mod difftest;
 pub mod finish;
+pub mod fp16_relax;
 pub mod fsuint;
 pub mod guards;
 pub mod hmma;
@@ -31,6 +32,7 @@ pub mod post;
 pub mod pyre;
 pub mod romfs;
 pub mod side;
+pub mod specialize;
 pub mod steps;
 pub mod tables;
 pub mod tf;
@@ -42,11 +44,11 @@ pub mod zsnap;
 
 pub use post::{Job, PostOut, Stage, post_rewrites};
 
-/// The shader chain this stage 3 implements: `dmsh_chain.version()` of nxnative 12809b7d (NX2Apple main), whose Python finisher, rewrites, library ABI
+/// The shader chain this stage 3 implements: `dmsh_chain.version()` of nxnative c0c465fa (NX2Apple main 65e00769 bumped to c0c465fa), whose Python finisher, rewrites, library ABI
 /// (`finish::abi`) and split these crates port. A library is stamped with it (its name `b-<chain>.img` and every json's `chain`), and a build asked for another chain (the host's,
 /// `shader_chain` from the host dylib) is refused by name: a library of these contents stamped with another chain's id would be accepted by that host and read wrong.
 /// `scripts/rust-shader-chain.txt` says the same (package-ipa.sh pairs a host with this stage only when they agree; `tests/chain_id.rs` checks the two).
-pub const CHAIN: &str = "1c374d88f11f";
+pub const CHAIN: &str = "802d58183c87";
 
 /// Descriptor of a supported upstream shader ABI chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,12 +58,22 @@ pub struct ChainSpec {
     pub active: bool,
 }
 
-/// Known upstream shader chains (`1c374d88f11f` is active; `6c53446391cc` is legacy pre-pin).
+/// Known upstream shader chains (`802d58183c87` is active; `6c53446391cc` is legacy pre-pin).
 pub const KNOWN_CHAINS: &[ChainSpec] = &[
     ChainSpec {
-        id: "1c374d88f11f",
-        upstream: "nxnative 12809b7d (NX2Apple main)",
+        id: "802d58183c87",
+        upstream: "nxnative c0c465fa (NX2Apple main 65e00769)",
         active: true,
+    },
+    ChainSpec {
+        id: "297be8ad2fb8",
+        upstream: "nxnative fdbc3d0d (NX2Apple main ee669d76)",
+        active: false,
+    },
+    ChainSpec {
+        id: "1c374d88f11f",
+        upstream: "nxnative 12809b7d (NX2Apple main 3eaf86bc)",
+        active: false,
     },
     ChainSpec {
         id: "e35f77e5041d",

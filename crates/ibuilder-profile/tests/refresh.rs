@@ -2,8 +2,8 @@
 //! GitHub behind the `Fetcher` trait that keeps every URL it is asked and serves one commit at a time.
 use ibuilder_pipeline::refresh::{REFRESHABLE, Record};
 use ibuilder_profile::refresh::{
-    Index, Outcome, PassOptions, REFRESH_INTERVAL_SECS, games_list, parse_chain, refresh_root,
-    run_pass, status_json,
+    Index, Outcome, PassOptions, ProfileState, REFRESH_INTERVAL_SECS, games_list, parse_chain,
+    refresh_root, run_pass, status_json,
 };
 use ibuilder_profile::upstream::{Fetcher, SCHEMA_KEYS, Upstream, git_blob_sha1, known_keys};
 use std::collections::{BTreeMap, BTreeSet};
@@ -861,6 +861,49 @@ fn the_list_of_compatible_games_is_the_bundle_plus_what_upstream_lists() {
         Some(3),
         "the refreshed list is the one counted"
     );
+}
+
+#[test]
+fn the_list_tells_an_online_profile_from_a_pipeline_list_only() {
+    const LIST: &str = "0100CCCC00000000";
+    let w = newer_seed_world("list-kinds");
+    w.gh.set_game(
+        ONLINE,
+        &[("game.tsv", game_tsv("Online Game", ONLINE, "").as_bytes())],
+    );
+    w.gh.set_game(LIST, &[("pso_manifest.tsv", b"S\ta\t0\n")]);
+    let state = |id: &str| {
+        let l = games_list(&w.d, &w.bundle_games());
+        l.games.iter().find(|g| g.id == id).unwrap().profile
+    };
+    let pass = |max_titles, now| {
+        w.pass_with(
+            &[],
+            PassOptions {
+                index_only: true,
+                force: true,
+                max_titles,
+                now,
+                ..PassOptions::default()
+            },
+        )
+    };
+    pass(0, T0);
+    assert_eq!(state(BUNDLED), ProfileState::Bundled);
+    assert_eq!(state(ONLINE), ProfileState::Unknown, "not looked at yet");
+    pass(10, T0 + 10);
+    assert_eq!(state(ONLINE), ProfileState::Online);
+    assert_eq!(state(LIST), ProfileState::None, "listed, without a profile");
+    // a folder that changed is looked at again, and a 404 alone is remembered: the next pass does not ask a second time
+    w.gh.set_game(LIST, &[("pso_manifest.tsv", b"S\tb\t0\n")]);
+    w.gh.push_commit(99);
+    pass(0, T0 + 20);
+    assert_eq!(state(LIST), ProfileState::Unknown);
+    pass(10, T0 + 30);
+    assert_eq!(state(LIST), ProfileState::None);
+    w.gh.forget();
+    pass(10, T0 + 40);
+    assert!(!w.gh.asked().iter().any(|u| u.ends_with("game.tsv")));
 }
 
 #[test]

@@ -1,16 +1,8 @@
-# engine-patches-next only (2026-12-11): quitting Mario Kart World from the app hung for 20 s until the app closed itself during dm_host_teardown_for_shell.
-# Cause: dm_gfx_teardown() in nvn_teardown.inc held g_deferred_mu while assigning g_deferred = nil. Dropping the array destroyed an NvPkg still waiting behind a future fence;
-# -[NvPkg dealloc] (nvn_mtl.m) called defer_obj_release(tex) -> defer_obj_at() -> pthread_mutex_lock(&g_deferred_mu), self-deadlocking on the non-recursive mutex.
-# Fix: move g_deferred into a local variable under g_deferred_mu, unlock, then release outside the lock in a loop until g_deferred stays nil (handling any objects re-enqueued by dealloc).
-#
-# WHAT IT CHANGES: dm/gfx/nvn/nvn_teardown.inc (dm_gfx_teardown releases g_deferred outside g_deferred_mu in a loop), dm/gfx/tests/t_mtl_teardown.m (Case 5: deferred NvPkg with tex/spare
-# across dm_gfx_teardown: deadlocks/SIGALRM before, passes and releases both NvPkg and tex after). Chain identity unchanged.
-#
 diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
-index 31f54a0..9016af1 100644
+index 679cf08..28af6aa 100644
 --- a/dm/gfx/nvn/nvn_teardown.inc
 +++ b/dm/gfx/nvn/nvn_teardown.inc
-@@ -566,9 +566,17 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+@@ -617,9 +617,17 @@ void dm_gfx_teardown(void) { @autoreleasepool {
      g_snap_res = nil; g_snap_ev = nil;
  
      defer_drain_wait();

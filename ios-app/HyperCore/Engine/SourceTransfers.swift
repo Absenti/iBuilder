@@ -759,6 +759,8 @@ enum SourceRemoteFiles {
 @MainActor
 enum AutoSaveSync {
     static let sourceKey = "auto_save_backup_source"
+    /// the exported app's « Sauvegarde automatique » switch (its NAS stays chosen when it is off)
+    static let playerAutoKey = "player_nas_auto_backup"
     private static let stampsKey = "auto_save_backup_stamps"
 
     /// At most this many auto-save uploads at once (one SFTP session each).
@@ -767,17 +769,33 @@ enum AutoSaveSync {
     private static var syncing = false
 
     static func syncPendingSavesIfEnabled(library: LibraryStore, chain: ChainRunner) {
-        guard !chain.running, !ExportedGame.isPlayer, !syncing else { return }
+        guard !chain.running, !ExportedGame.isPlayer else { return }
+        sync(games: library.games.map { (id: $0.id, name: $0.name) }, snapshotFirst: false)
+    }
+
+    /// The exported app's pass (`ExportedGame.isPlayer`): its one game, never while it runs.  A player has no launch maintenance, so the
+    /// save is copied first (`auto`: nothing new when it did not change), then sent when that copy is newer than the last one sent.
+    static func syncPlayerIfEnabled(busy: Bool) {
+        guard ExportedGame.isPlayer, !busy, AppSettings.bool(playerAutoKey, default: true), let game = ExportedGame.entry else { return }
+        sync(games: [(id: game.id, name: game.name)], snapshotFirst: true)
+    }
+
+    /// The source the saves go to, when it can be sent to (its key pinned, its secret stored).
+    static var target: GameSource? {
         let targetId = AppSettings.string(sourceKey) ?? ""
-        guard !targetId.isEmpty,
-              UploadStore.shared.targets.contains(where: { $0.id == targetId }) else { return }
+        guard !targetId.isEmpty else { return nil }
+        return UploadStore.shared.targets.first { $0.id == targetId }
+    }
+
+    private static func sync(games: [(id: String, name: String)], snapshotFirst: Bool) {
+        guard !syncing, let targetId = target?.id else { return }
         let stamps = (UserDefaults.standard.dictionary(forKey: stampsKey) as? [String: TimeInterval]) ?? [:]
-        let games = library.games.map { (id: $0.id, name: $0.name) }
         syncing = true
         Task {
             // every game's manifests are read off the main thread (this runs at each return to the foreground)
             let latest = await Task.detached(priority: .utility) {
-                games.compactMap { g in Saves.snapshots(for: g.id).first.map { (game: g, snap: $0) } }
+                if snapshotFirst { for g in games { _ = Saves.snapshot(titleID: g.id, origin: .auto) } }
+                return games.compactMap { g in Saves.snapshots(for: g.id).first.map { (game: g, snap: $0) } }
             }.value
             var pending = latest.filter { item in
                 let key = AutoSaveSyncLogic.stampKey(targetId: targetId, titleID: item.game.id)
@@ -811,5 +829,119 @@ enum AutoSaveSync {
             }
             next()
         }
+    }
+
+    /// « Envoyer maintenant » : a fresh copy of the save sent at once, whatever was sent before (`onDone` with the result's text).
+    static func sendNow(titleID: String, name: String, onDone: @escaping @MainActor (Bool, String) -> Void) {
+        guard let targetId = target?.id else {
+            onDone(false, String(localized: "Aucune NAS prête : saisis son mot de passe d'abord."))
+            return
+        }
+        Task {
+            let snap = await Task.detached(priority: .userInitiated) { () -> Saves.Snapshot? in
+                _ = Saves.snapshot(titleID: titleID, origin: .auto)
+                return Saves.snapshots(for: titleID).first
+            }.value
+            guard let snap else {
+                onDone(false, String(localized: "Aucune sauvegarde à envoyer : joue d'abord une partie."))
+                return
+            }
+            guard !UploadStore.shared.isRunning(file: snap.payload, kind: .save) else {
+                onDone(false, String(localized: "Un envoi de cette sauvegarde est déjà en cours."))
+                return
+            }
+            let key = AutoSaveSyncLogic.stampKey(targetId: targetId, titleID: titleID)
+            let stamp = snap.date.timeIntervalSince1970
+            UploadStore.shared.upload(file: snap.payload, kind: .save, title: name, components: UploadStore.components(for: snap), to: targetId) { ok in
+                if ok {
+                    var current = (UserDefaults.standard.dictionary(forKey: stampsKey) as? [String: TimeInterval]) ?? [:]
+                    current[key] = stamp
+                    UserDefaults.standard.set(current, forKey: stampsKey)
+                }
+                onDone(ok, ok ? String(localized: "Sauvegarde envoyée sur la NAS.") : (UploadStore.shared.last?.text ?? String(localized: "Envoi impossible.")))
+            }
+            // refused before starting (no callback): say why
+            if !UploadStore.shared.isRunning(file: snap.payload, kind: .save) {
+                onDone(false, UploadStore.shared.last?.text ?? String(localized: "Envoi impossible."))
+            }
+        }
+    }
+}
+
+/// The NAS an exported app sends its saves to (« Sauvegarde NAS » of the export sheet): written as `games/<id>/nas-link.json` only while
+/// the IPA is written (so it travels in it), removed right after and at each launch.  The password or key is in it only when the user
+/// asked for it at export; otherwise the exported app asks for it once and keeps it in its own Keychain (`SFTPSecrets`).
+struct NASLink: Codable, Equatable {
+    var name: String
+    var config: SFTPConfig
+    var secret: String?
+    var passphrase: String?
+
+    static let fileName = "nas-link.json"
+    /// the export stamp of the last link the exported app took in (a newer export brings it again)
+    private static let importedKey = "nas_link_imported"
+
+    nonisolated static func url(titleID: String) -> URL { Engine.documents.appendingPathComponent("games/\(titleID)/\(fileName)") }
+
+    /// The link of one NAS source, with its secret only when `withSecret` (nil: not a complete, trusted NAS).
+    @MainActor static func make(sourceId: String, withSecret: Bool) -> NASLink? {
+        guard let src = SourceStore.shared.source(sourceId), src.kind == .sftp, let cfg = src.sftp, cfg.isComplete, !cfg.hostKey.isEmpty else { return nil }
+        return NASLink(name: src.name, config: cfg,
+                       secret: withSecret ? SFTPSecrets.get(source: sourceId, field: "secret") : nil,
+                       passphrase: withSecret ? SFTPSecrets.get(source: sourceId, field: "passphrase") : nil)
+    }
+
+    nonisolated func write(to url: URL) -> Bool {
+        guard let data = try? JSONEncoder().encode(self) else { return false }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        return (try? data.write(to: url, options: [.atomic, .completeFileProtection])) != nil
+    }
+
+    /// Any link left in Documents (an export stopped by a crash, a copy an older exported app made): removed.
+    nonisolated static func purgeLeftovers() {
+        let fm = FileManager.default
+        let games = Engine.documents.appendingPathComponent("games", isDirectory: true)
+        for tid in (try? fm.contentsOfDirectory(atPath: games.path)) ?? [] {
+            let f = games.appendingPathComponent(tid).appendingPathComponent(fileName)
+            if fm.fileExists(atPath: f.path) { try? fm.removeItem(at: f) }
+        }
+    }
+
+    /// The exported app's first launch of an export that carries a link: the NAS becomes its save backup target (the same server
+    /// already known is updated, not added twice).  Read from the app bundle, never copied into Documents.
+    @MainActor static func importBundledIfNeeded() {
+        guard ExportedGame.isPlayer, let tid = ExportedGame.titleId else { return }
+        let bundled = ExportedGame.root.appendingPathComponent("documents/games/\(tid)/\(fileName)")
+        guard let data = try? Data(contentsOf: bundled), let link = try? JSONDecoder().decode(NASLink.self, from: data),
+              link.config.isComplete, !link.config.hostKey.isEmpty else { return }
+        let stamp = ExportedGame.manifest?["exported"] ?? "?"
+        guard UserDefaults.standard.string(forKey: importedKey) != stamp else { return }
+        let store = SourceStore.shared
+        let known = store.sources.first {
+            $0.kind == .sftp && $0.sftp?.host == link.config.host && $0.sftp?.port == link.config.port && $0.sftp?.user == link.config.user
+        }
+        let id: String
+        if let known {
+            store.updateSFTP(known.id, link.config, secret: link.secret ?? "", passphrase: link.passphrase ?? "", name: link.name, listNow: false)
+            id = known.id
+        } else {
+            id = store.addSFTP(link.config, secret: link.secret ?? "", passphrase: link.passphrase ?? "", name: link.name, listNow: false)
+        }
+        AppSettings.set(AutoSaveSync.sourceKey, string: id)
+        UserDefaults.standard.set(stamp, forKey: importedKey)
+        RunJournal.app("NAS des sauvegardes reprise de l'export : \(link.config.label)" + (link.secret == nil ? " (mot de passe à saisir)" : ""))
+    }
+
+    /// The NAS source the exported app sends its saves to (whether or not its secret is stored yet).
+    @MainActor static var playerSource: GameSource? {
+        let id = AppSettings.string(AutoSaveSync.sourceKey) ?? ""
+        guard !id.isEmpty, let s = SourceStore.shared.source(id), s.kind == .sftp else { return nil }
+        return s
+    }
+
+    /// The NAS tile's line on the exported app's home screen.
+    @MainActor static func playerLine() -> String {
+        guard let s = playerSource else { return String(localized: "Non configurée") }
+        return SFTPSecrets.hasSecret(source: s.id) ? s.name : String(localized: "Mot de passe requis")
     }
 }

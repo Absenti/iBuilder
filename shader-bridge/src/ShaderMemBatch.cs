@@ -31,8 +31,31 @@ public static unsafe class ShaderMemBatch
         return p;
     }
 
-    static readonly JsonSerializerOptions s_indented = new() { WriteIndented = true };
+    static readonly JsonWriterOptions s_compactWriter = new() { Indented = false };
     [ThreadStatic] static MemoryStream t_ms;
+    [ThreadStatic] static MemoryStream t_resMs;
+
+    static void AppendTexOrImages(JsonArray dst, IReadOnlyCollection<TextureDescriptor> list)
+    {
+        foreach (var t in list)
+        {
+            var o = new JsonObject
+            {
+                ["binding"] = t.Binding,
+                ["type"] = (int)t.Type,
+                ["format"] = t.Format.ToString(),
+                ["cbuf_slot"] = t.CbufSlot,
+                ["handle"] = t.HandleIndex,
+                ["array"] = t.ArrayLength,
+                ["separate"] = t.Separate,
+                ["flags"] = (int)t.Flags,
+            };
+            if (t.BufferBias >= 0) o["tbx"] = t.BufferBias;
+            if (t.BufferBias >= 0 && (t.Type & SamplerType.Mask) == SamplerType.Texture2D) o["row_bias"] = true;
+            if (t.C2SlotArray) o["c2_slots"] = true; // nxnative 100a5f2: a proven c[2]-only dynamic slot array (BindlessElimination.IsC2SlotHandle)
+            dst.Add((JsonNode)o);
+        }
+    }
 
     [UnmanagedCallersOnly(EntryPoint = "hc_ryujinx_free_blob")]
     public static void FreeBlob(byte* ptr)
@@ -94,6 +117,8 @@ public static unsafe class ShaderMemBatch
 
             uint ok = 0;
             int bad = 0;
+            // one stack buffer for the keys of the whole batch: a stackalloc inside the loop grows the frame per job (CA2014)
+            Span<byte> keyStack = stackalloc byte[256];
             foreach (JsonNode node in jobs)
             {
                 if (node is not JsonObject job) continue;
@@ -172,15 +197,8 @@ public static unsafe class ShaderMemBatch
                     }
                     foreach (var b in p.Info.CBuffers) res["cbufs"].AsArray().Add((JsonNode)new JsonObject { ["binding"] = b.Binding, ["slot"] = b.Slot, ["fixed"] = b.FixedSize });
                     foreach (var b in p.Info.SBuffers) res["sbufs"].AsArray().Add((JsonNode)new JsonObject { ["binding"] = b.Binding, ["slot"] = b.Slot, ["cb_slot"] = b.SbCbSlot, ["cb_offset"] = b.SbCbOffset, ["flags"] = (int)b.Flags });
-                    foreach (var (list, name) in new[] { (p.Info.Textures, "textures"), (p.Info.Images, "images") })
-                        foreach (var t in list)
-                        {
-                            var o = new JsonObject { ["binding"] = t.Binding, ["type"] = (int)t.Type, ["format"] = t.Format.ToString(), ["cbuf_slot"] = t.CbufSlot, ["handle"] = t.HandleIndex, ["array"] = t.ArrayLength, ["separate"] = t.Separate, ["flags"] = (int)t.Flags };
-                            if (t.BufferBias >= 0) o["tbx"] = t.BufferBias;
-                            if (t.BufferBias >= 0 && (t.Type & SamplerType.Mask) == SamplerType.Texture2D) o["row_bias"] = true;
-                            if (t.C2SlotArray) o["c2_slots"] = true;   // nxnative 100a5f2: a proven c[2]-only dynamic slot array (BindlessElimination.IsC2SlotHandle)
-                            res[name].AsArray().Add((JsonNode)o);
-                        }
+                    AppendTexOrImages(res["textures"].AsArray(), p.Info.Textures);
+                    AppendTexOrImages(res["images"].AsArray(), p.Info.Images);
                     if (acc.Fetch1D.Count > 0) { var f1 = new JsonArray(); foreach (int h in acc.Fetch1D) f1.Add((JsonNode)JsonValue.Create(h)); res["fetch1d"] = f1; }
                     if (p.Info.FirstStores.Count > 0)   // nxnative 100a5f2 (bb260083): the first invocation's stores, hoisted by the translator (FirstStoreHoist.cs) for the host to make
                     {
@@ -189,16 +207,41 @@ public static unsafe class ShaderMemBatch
                             fs.Add((JsonNode)new JsonObject { ["reg"] = st.Reg, ["word"] = st.Word, ["value"] = st.Value });
                         res["first_store"] = fs;
                     }
-                    byte[] resBytes = Encoding.UTF8.GetBytes(res.ToJsonString(s_indented));
-                    byte[] keyBytes = Encoding.UTF8.GetBytes(key);
-                    bw.Write((ushort)keyBytes.Length);
-                    bw.Write(keyBytes);
+                    var resMs = t_resMs;
+                    if (resMs == null)
+                    {
+                        resMs = new MemoryStream(4096);
+                        t_resMs = resMs;
+                    }
+                    else
+                    {
+                        resMs.SetLength(0);
+                    }
+                    using (var jw = new Utf8JsonWriter(resMs, s_compactWriter))
+                    {
+                        res.WriteTo(jw);
+                    }
+                    int keyByteCount = Encoding.UTF8.GetByteCount(key);
+                    if (keyByteCount <= 256)
+                    {
+                        Span<byte> keyBuf = keyStack.Slice(0, keyByteCount);
+                        Encoding.UTF8.GetBytes(key, keyBuf);
+                        bw.Write((ushort)keyByteCount);
+                        bw.Write(keyBuf);
+                    }
+                    else
+                    {
+                        byte[] keyBytes = Encoding.UTF8.GetBytes(key);
+                        bw.Write((ushort)keyBytes.Length);
+                        bw.Write(keyBytes);
+                    }
                     bw.Write((uint)spv.Length);
                     bw.Write(spv);
                     bw.Write((uint)(readerSpv?.Length ?? 0));
                     if (readerSpv != null && readerSpv.Length > 0) bw.Write(readerSpv);
-                    bw.Write((uint)resBytes.Length);
-                    bw.Write(resBytes);
+                    int resLen = (int)resMs.Length;
+                    bw.Write((uint)resLen);
+                    bw.Write(resMs.GetBuffer(), 0, resLen);
                     ok++;
                 }
                 catch (Exception e)

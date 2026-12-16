@@ -14,6 +14,17 @@ pub trait OodleDecoder: Send + Sync {
     fn try_decode(&self, comp: &[u8], raw_len: usize, legacy_lzna: bool) -> Option<Vec<u8>> {
         self.decode(comp, raw_len, legacy_lzna).ok()
     }
+
+    /// Distinguishes decoder capabilities in `splitjobs/` memo keys (e.g. `"builtin"` vs `"builtin+game"`),
+    /// so a fallback pass with the game's decoder never reuses a `.job` produced by the built-in decoder alone.
+    fn memo_tag(&self) -> &'static str {
+        "game"
+    }
+
+    /// Number of blocks this decoder failed on (when > 0 during a job, `split` skips memoising that job).
+    fn misses(&self) -> usize {
+        0
+    }
 }
 
 /// True when `err` indicates that the split stopped because Oodle or LZ5 decoding is required.

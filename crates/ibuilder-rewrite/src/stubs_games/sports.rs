@@ -17,6 +17,7 @@ pub static PORT: GamePort = GamePort {
         &[RulePort {
             stub: frame_step,
             find: None,
+            locate: None,
         }],
     )],
     match_stubs: &[(
@@ -25,10 +26,12 @@ pub static PORT: GamePort = GamePort {
             RulePort {
                 stub: bowling_step_sync_1_5_0,
                 find: None,
+                locate: None,
             },
             RulePort {
                 stub: bowling_step_sync_v0,
                 find: None,
+                locate: None,
             },
         ],
     )],

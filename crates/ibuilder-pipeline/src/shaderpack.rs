@@ -216,7 +216,6 @@ struct Member {
 }
 
 const MAX_PACK_MEMBERS: usize = 250_000;
-const MAX_PACK_BYTES: u64 = 16u64 << 30;
 
 fn safe_rel_path(rel: &str) -> Option<PathBuf> {
     if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
@@ -325,7 +324,11 @@ fn pack_tar_id(name: &str, path: &Path) -> Result<String, String> {
 fn unpack_pack_tar(path: &Path, tid: &str, tmp: &Path, skeleton: bool) -> io::Result<()> {
     rmtree(tmp);
     fs::create_dir_all(tmp)?;
-    let mut ar = tar::Archive::new(fs::File::open(path)?);
+    let file = fs::File::open(path)?;
+    // a pack is a plain (uncompressed) tar: its members can never hold more bytes than the tar itself, so the tar's own size bounds the unpacking (a fixed 16 GiB cap refused
+    // real packs of ~32 GB, issue #36) and still refuses headers that claim more than the file holds (the skeleton counts sizes from headers without reading them)
+    let max_bytes = file.metadata()?.len();
+    let mut ar = tar::Archive::new(file);
     let mut extracted_members = 0usize;
     let mut extracted_bytes = 0u64;
     for e in ar.entries()? {
@@ -386,7 +389,7 @@ fn unpack_pack_tar(path: &Path, tid: &str, tmp: &Path, skeleton: bool) -> io::Re
         if let Some(p) = target.parent() {
             fs::create_dir_all(p)?;
         }
-        let remaining = MAX_PACK_BYTES.saturating_sub(extracted_bytes);
+        let remaining = max_bytes.saturating_sub(extracted_bytes);
         let mut out = fs::File::create(&target)?;
         let n = if skeleton && rel_str.starts_with("b-") {
             e.header().size()?
@@ -396,7 +399,7 @@ fn unpack_pack_tar(path: &Path, tid: &str, tmp: &Path, skeleton: bool) -> io::Re
         if n > remaining {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "shader pack exceeded maximum extracted size",
+                format!("shader pack exceeded its own size ({max_bytes} bytes) when unpacked"),
             ));
         }
         extracted_bytes += n;
@@ -433,20 +436,51 @@ pub fn install_shader_packs(ctx: &Ctx) -> Vec<String> {
         let mut tmp_name = dest.as_os_str().to_owned();
         tmp_name.push(".part");
         let tmp = PathBuf::from(tmp_name);
-        let result = (|| -> io::Result<()> {
-            unpack_pack_tar(&path, &tid, &tmp, false)?;
-            crate::shaders::install_pack(&tmp, &dest)?; // the old pack stays until the new one is in its place (review r3 §4.6, r4 §4.1)
-            fs::remove_file(&path)?;
+        // `Err((e, true))`: the archive itself is refused (corrupt or not a pack); `false`: a passing failure (disk full,
+        // the install's rename) that leaves the archive as it is for the next try
+        let result = (|| -> Result<(), (io::Error, bool)> {
+            unpack_pack_tar(&path, &tid, &tmp, false).map_err(|e| {
+                let passing = e.kind() == io::ErrorKind::StorageFull
+                    || e.raw_os_error() == Some(libc::ENOSPC)
+                    || e.raw_os_error() == Some(libc::EDQUOT);
+                (e, !passing)
+            })?;
+            crate::shaders::install_pack(&tmp, &dest).map_err(|e| (e, false))?; // the old pack stays until the new one is in its place (review r3 §4.6, r4 §4.1)
             Ok(())
         })();
         match result {
             Ok(()) => {
+                // installed: the .tar is only a leftover now, a failed removal does not undo the install
+                if let Err(e) = fs::remove_file(&path) {
+                    ctx.log(&format!(
+                        "shader pack {name}: the .tar could not be removed: {e}"
+                    ));
+                }
                 ctx.log(&format!("shader pack {name} installed into Documents/shaders/{tid} (the .tar was removed: the folder is the pack now)"));
                 done.push(tid);
             }
-            Err(e) => {
+            Err((e, false)) => {
+                rmtree(&tmp);
+                ctx.log(&format!(
+                    "shader pack {name} could not be installed: {e} (kept for the next try)"
+                ));
+            }
+            Err((e, true)) => {
                 rmtree(&tmp); // a half-extracted `.part` is of no use to anyone and takes the room of the next try
-                ctx.log(&format!("shader pack {name} could not be installed: {e}"));
+                // Quarantine the corrupt/refused archive so the app does not treat it as an installed pack
+                // and every subsequent build does not fail on it again.
+                let mut bad_name = path.as_os_str().to_owned();
+                bad_name.push(".bad");
+                let bad_path = PathBuf::from(bad_name);
+                let _ = fs::remove_file(&bad_path);
+                let quarantined = fs::rename(&path, &bad_path).is_ok();
+                if quarantined {
+                    ctx.log(&format!(
+                        "shader pack {name} could not be installed: {e} (renamed to {name}.bad)"
+                    ));
+                } else {
+                    ctx.log(&format!("shader pack {name} could not be installed: {e}"));
+                }
             }
         }
     }
@@ -1383,6 +1417,10 @@ static SINGLE_FILE_CAS: AtomicBool = AtomicBool::new(false);
 static LAZY_VARIANTS: AtomicBool = AtomicBool::new(false);
 static PIPELINED_PREP: AtomicBool = AtomicBool::new(false);
 static FP16_FAST: AtomicBool = AtomicBool::new(false);
+/// the app's « FP16 des pixel shaders (expérimental) » (`shader_fp16_relax`): safe fragment temporaries of the `.metal` outputs become `half` (`ibuilder_shader::fp16_relax`)
+static FP16_RELAX: AtomicBool = AtomicBool::new(false);
+/// the app's « Fusion des shaders identiques (expérimental) » (`shader_struct_dedup`): a `.metal` output structurally identical to one already built takes its bytes (`ibuilder_shader::specialize`)
+static STRUCT_DEDUP: AtomicBool = AtomicBool::new(false);
 /// this build completes a fast-boot PARTIAL pack (`pack.txt` `partial 1`): every shader is built, whatever the fast-boot setting says (`complete_partial`)
 static COMPLETE_PARTIAL: AtomicBool = AtomicBool::new(false);
 
@@ -1479,6 +1517,18 @@ pub fn set_fp16_fast(on: bool) {
 pub fn fp16_fast() -> bool {
     FP16_FAST.load(Ordering::Relaxed)
 }
+pub fn set_fp16_relax(on: bool) {
+    FP16_RELAX.store(on, Ordering::Relaxed);
+}
+pub fn fp16_relax() -> bool {
+    FP16_RELAX.load(Ordering::Relaxed)
+}
+pub fn set_struct_dedup(on: bool) {
+    STRUCT_DEDUP.store(on, Ordering::Relaxed);
+}
+pub fn struct_dedup() -> bool {
+    STRUCT_DEDUP.load(Ordering::Relaxed)
+}
 
 fn app_bool_setting(ctx: &Ctx, key: &str) -> bool {
     matches!(
@@ -1492,22 +1542,40 @@ fn app_bool_setting(ctx: &Ctx, key: &str) -> bool {
 }
 
 pub fn fast_boot_wanted(ctx: &Ctx) -> u8 {
-    match crate::shaders::app_setting(ctx, "fast_boot_shaders")
+    let raw = crate::shaders::app_setting(ctx, "fast_boot_shaders")
         .unwrap_or_default()
         .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "1" | "seen" | "fast" => 1,
-        "2" | "no_effects" | "noeffects" => 2,
-        _ => 0,
+        .to_ascii_lowercase();
+    if !raw.is_empty() {
+        return match raw.as_str() {
+            "1" | "seen" | "fast" => 1,
+            "2" | "no_effects" | "noeffects" => 2,
+            _ => 0,
+        };
     }
+    if ctx.cfg.get_or("ios_seen_shaders", "").trim() == "1" {
+        return 1;
+    }
+    0
 }
 pub fn msl_minify_wanted(ctx: &Ctx) -> bool {
     app_bool_setting(ctx, "shader_minify")
 }
 pub fn lib_dedup_wanted(ctx: &Ctx) -> bool {
     app_bool_setting(ctx, "shader_dedup")
+}
+/// FP16 relaxation of the pixel shaders: the app's `shader_fp16_relax` (Réglages › Expérimental), or a developer's `DM_SHADER_FP16=1`. Off by default.
+pub fn fp16_relax_wanted(ctx: &Ctx) -> bool {
+    app_bool_setting(ctx, "shader_fp16_relax") || experimental_env("DM_SHADER_FP16")
+}
+/// Structural deduplication of the `.metal` outputs: the app's `shader_struct_dedup` (Réglages › Expérimental). Off by default.
+pub fn struct_dedup_wanted(ctx: &Ctx) -> bool {
+    app_bool_setting(ctx, "shader_struct_dedup")
+}
+/// OpenGL shaders kept from one session to the next: the app's « Shaders OpenGL gardés d'une session à l'autre (expérimental) » (`shader_gl_capture`). Off by
+/// default. On, every boot of a game with an NVN or GL layer pack captures the GLSL it compiles (`DM_GL_CAPTURE`) and the next boot translates it (crate::glcapture).
+pub fn gl_capture_wanted(ctx: &Ctx) -> bool {
+    app_bool_setting(ctx, "shader_gl_capture")
 }
 pub fn single_file_cas_wanted(ctx: &Ctx) -> bool {
     let raw = ctx
@@ -1979,6 +2047,57 @@ mod stale_cache_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// ibuilder_profile::upstream: an upstream folder with only `pso_manifest.tsv.gz` (no `game.tsv`) is cached in `Documents/profiles-cache/<id>/` while the
+    /// guessed profile (`profile-derived/<id>/`, its empty `pso_manifest.tsv`) stays the game's table: the top-up still brings the list to the pack.
+    #[test]
+    fn top_up_pack_takes_a_pipeline_list_only_upstream_cache_beside_a_guessed_profile() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let root = std::env::temp_dir().join(format!("hc-seed-only-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        let bundle = root.join("bundle");
+        let tid = "0100BBBB00000001";
+        let pack = docs.join("shaders").join(tid);
+        fs::create_dir_all(&pack).unwrap();
+        fs::write(
+            pack.join("shader_map.tsv"),
+            "package\tidx\tstage\tdm_ctl_sha16\np\t0\tps\t0000000000000001\n",
+        )
+        .unwrap();
+        // the guessed profile and its empty list, copied into the pack by the build
+        let derived = docs.join("profile-derived").join(tid);
+        fs::create_dir_all(&derived).unwrap();
+        fs::write(derived.join("game.tsv"), "# Provisional game profile\n").unwrap();
+        fs::write(derived.join(crate::seedlist::SEED_TSV), "# provisional\n").unwrap();
+        fs::write(pack.join(crate::seedlist::SEED_TSV), "# provisional\n").unwrap();
+        // the upstream cache: a pipeline list and its record, no game.tsv
+        let cache = docs.join("profiles-cache").join(tid);
+        fs::create_dir_all(&cache).unwrap();
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(b"S\t0000000000000001_b\t0\nR\t0001\n")
+            .unwrap();
+        fs::write(cache.join(crate::seedlist::SEED_GZ), enc.finish().unwrap()).unwrap();
+
+        let ctx = Ctx::builder(&docs).bundle(&bundle).build();
+        assert_eq!(
+            crate::profile::table_dir(&ctx, tid),
+            Some(derived.clone()),
+            "the guessed profile stays the game's table"
+        );
+        assert_eq!(predicted_seed_lines(&ctx, tid), Some(2));
+        assert_eq!(
+            top_up_pack(&ctx, tid, &pack),
+            vec![crate::seedlist::SEED_GZ.to_string()]
+        );
+        assert_eq!(
+            crate::profile::seed_list_lines(&crate::seedlist::seed_in(&pack)).unwrap(),
+            2
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn top_up_pack_replaces_empty_seed_tsv_with_non_empty_tsv_but_skips_empty_source() {
         let root = std::env::temp_dir().join(format!("hc-empty-seed-tsv-{}", std::process::id()));
@@ -2019,6 +2138,47 @@ mod stale_cache_tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn pack_with(path: &Path, members: &[(&str, u64, &[u8])]) {
+        let mut b = tar::Builder::new(fs::File::create(path).unwrap());
+        for (name, size, data) in members {
+            let mut h = tar::Header::new_gnu();
+            h.set_path(name).unwrap();
+            h.set_size(*size);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_cksum();
+            b.append(&h, *data).unwrap();
+        }
+        b.finish().unwrap();
+    }
+
+    #[test]
+    fn unpack_pack_tar_is_bounded_by_the_tar_size_not_a_fixed_cap() {
+        let root =
+            ScratchDir(std::env::temp_dir().join(format!("hc-pack-size-{}", std::process::id())));
+        let _ = fs::remove_dir_all(root.path());
+        fs::create_dir_all(root.path()).unwrap();
+        let tid = "0100AAAAAAAAAAAA";
+        let ok = root.path().join("ok.tar");
+        pack_with(
+            &ok,
+            &[
+                ("0100AAAAAAAAAAAA/pack.txt", 3, b"abc"),
+                ("0100AAAAAAAAAAAA/b-0/lib.bin", 5, b"12345"),
+            ],
+        );
+        let out = root.path().join("out");
+        unpack_pack_tar(&ok, tid, &out, false).unwrap();
+        assert_eq!(fs::read(out.join("b-0/lib.bin")).unwrap(), b"12345");
+        unpack_pack_tar(&ok, tid, &out, true).unwrap();
+
+        // a header that claims more than the whole tar holds (a skeleton counts it without reading it) is refused
+        let lie = root.path().join("lie.tar");
+        pack_with(&lie, &[("0100AAAAAAAAAAAA/b-0/lib.bin", 1 << 40, b"")]);
+        let err = unpack_pack_tar(&lie, tid, &out, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

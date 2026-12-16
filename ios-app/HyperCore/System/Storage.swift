@@ -13,7 +13,7 @@ enum Storage {
         let bytes: Int64
     }
 
-    static func size(of url: URL) -> Int64 {
+    nonisolated static func size(of url: URL) -> Int64 {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
@@ -31,7 +31,7 @@ enum Storage {
     }
 
     /// Everything the app can reclaim, biggest first.
-    static func breakdown() -> [Item] {
+    nonisolated static func breakdown() -> [Item] {
         let docs = Engine.documents
         let candidates: [(String, URL)] = [
             (String(localized: "Extraction (jeu décompressé)"), docs.appendingPathComponent("extract")),
@@ -117,7 +117,7 @@ enum Storage {
         let importFiles = (try? fm.contentsOfDirectory(at: Engine.importsDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
         for url in gameFiles + importFiles {
             let ext = url.pathExtension.lowercased()
-            guard ["nsp", "xci", "nsz", "nup"].contains(ext) else { continue }
+            guard ["nsp", "xci", "nsz", "xcz", "ncz", "nup"].contains(ext) else { continue }
             let sz = entrySize(url)
             guard sz > 0 else { continue }
             let base = url.deletingPathExtension().lastPathComponent
@@ -491,18 +491,18 @@ enum Saves {
         let message: String
     }
 
-    static var exportsDir: URL { Engine.documents.appendingPathComponent("Exports", isDirectory: true) }
+    nonisolated static var exportsDir: URL { Engine.documents.appendingPathComponent("Exports", isDirectory: true) }
     nonisolated static var snapshotsDir: URL { Engine.documents.appendingPathComponent("Saves", isDirectory: true) }
     nonisolated static func snapshotsDir(for titleID: String) -> URL {
         snapshotsDir.appendingPathComponent(titleID, isDirectory: true)
     }
 
-    static func liveSave(_ titleID: String) -> URL {
+    nonisolated static func liveSave(_ titleID: String) -> URL {
         Engine.gamesDir.appendingPathComponent(titleID, isDirectory: true)
             .appendingPathComponent("save", isDirectory: true)
     }
 
-    static func all(includeWithoutSave: Bool = false) -> [Entry] {
+    nonisolated static func all(includeWithoutSave: Bool = false) -> [Entry] {
         let fm = FileManager.default
         let dirs = (try? fm.contentsOfDirectory(at: Engine.gamesDir, includingPropertiesForKeys: [.isDirectoryKey],
                                                options: [.skipsHiddenFiles])) ?? []
@@ -573,13 +573,13 @@ enum Saves {
     /// `auto`: nothing is made when the save holds what the newest snapshot already holds (whatever that snapshot's origin), and the
     /// retention runs after.  Manual, before-restore and before-import snapshots are always made (a manifest only, when nothing changed).
     @discardableResult
-    static func snapshot(titleID: String, origin: Origin = .manuelle, label: String? = nil) -> Snapshot? {
+    nonisolated static func snapshot(titleID: String, origin: Origin = .manuelle, label: String? = nil) -> Snapshot? {
         snapshotOutcome(titleID: titleID, origin: origin, label: label).snapshot
     }
 
     /// `snapshot(titleID:)` with the reason when nothing was made.
     @discardableResult
-    static func snapshotOutcome(titleID: String, origin: Origin = .manuelle, label: String? = nil) -> SnapshotOutcome {
+    nonisolated static func snapshotOutcome(titleID: String, origin: Origin = .manuelle, label: String? = nil) -> SnapshotOutcome {
         let source = liveSave(titleID)
         guard FileManager.default.fileExists(atPath: source.path) else { return .noSave }
         let store = store(for: titleID)
@@ -795,7 +795,11 @@ enum Saves {
 
     /// Where the bytes of one file of the snapshot are (its blob, or the file of a legacy copy).
     static func contentURL(_ snap: Snapshot, path: String) -> URL? {
-        if let e = snap.entries?.first(where: { $0.path == path }) { return store(for: snap.titleID).blob(e.hash) }
+        guard SaveVault.isSafeRelativePath(path) else { return nil }
+        if let e = snap.entries?.first(where: { $0.path == path }) {
+            guard SaveVault.isBlobName(e.hash) else { return nil }
+            return store(for: snap.titleID).blob(e.hash)
+        }
         let u = snap.payload.appendingPathComponent(path)
         return FileManager.default.fileExists(atPath: u.path) ? u : nil
     }
@@ -958,7 +962,7 @@ enum Saves {
 
     // MARK: - Snapshot internals
 
-    static var appVersion: String {
+    nonisolated static var appVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
     }
 
@@ -985,7 +989,7 @@ enum Saves {
 
     static func openInFiles() { Storage.openExports() }
 
-    static func exports() -> [URL] {
+    nonisolated static func exports() -> [URL] {
         let fm = FileManager.default
         let items = (try? fm.contentsOfDirectory(at: exportsDir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         return items.sorted {

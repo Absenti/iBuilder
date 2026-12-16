@@ -45,6 +45,9 @@ struct AirArgSlotC {
 //   bit 9 (0x200): enable_loop_guard (dm_loop [[buffer(28)]] containment for compute loops)
 //   bit 10 (0x400): enable_zsnap (dm_zsnap FragCoord.z snap for fragment shaders)
 //   bit 11 (0x800): enable_atomic_fadd (dm_atomic_add_f32 lowering for float-add CAS loops)
+//   bit 12 (0x1000): flip_vert_y (negate gl_Position.y in vertex shaders, for Vulkan --flip-vert-y)
+//   bit 13 (0x2000): fixup_clipspace (gl_Position.z = 0.5*z + 0.5*w on entry_name without _z, for OpenGL --fixup-clipspace)
+//   bit 14 (0x4000): use_opname_for_user_attr (emit user(<OpName>) instead of user(locn<N>) for vertex outputs and fragment inputs, for OpenGL)
 int air_ffi_translate_spirv_ex(
     const uint32_t *words, size_t word_count,
     uint8_t platform, uint16_t min_major, uint16_t min_minor,

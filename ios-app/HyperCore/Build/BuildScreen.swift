@@ -9,7 +9,7 @@ enum BuildClock {
     /// `4:12`, `0:02`, `1:03:20`
     static func clock(_ t: TimeInterval) -> String {
         let s = Int(max(0, t.rounded(.down)))
-        return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
+        return s >= 3600 ? String(format: "%ld:%02ld:%02ld", s / 3600, s % 3600 / 60, s % 60) : String(format: "%ld:%02ld", s / 60, s % 60)
     }
 
     /// `2 min 05 s`, the way the build's line says elapsed time

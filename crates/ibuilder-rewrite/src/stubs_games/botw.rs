@@ -3,52 +3,28 @@
 //! scale (state +0x10) the 3D views, and the screen shape (DM_SCREEN_ASPECT, a screen taller than 16:9: the output and layout sizes, the sead projection's vertical angle, the HUD
 //! at the screen's edges by `duo_anchor.c`, captures and the map).
 
-use crate::Res;
-use crate::stubs::StubCtx;
+use crate::matching::{Function, Image, MatchError};
+use crate::stubs::{Found, RulePort, StubCtx};
 use crate::stubs_games::{GamePort, orig_word, word_hex};
-use ibuilder_a64::asm::{self, addi, b, ldrx};
+use crate::{Fail, Res};
+use ibuilder_a64::asm::{self, addi, b, beq, bl, cbnzw, ldrx};
 
 pub static PORT: GamePort = GamePort {
     profile: "01007EF00011E000",
-    digest: "84db6bcd8e3bc198",
-    frame_step: &[("cd57b23fa4bbad65803d9788c01821ee", frame_step)],
-    stubs: &[],
-    match_frame_step: &[],
+    digest: "e6bf17645364f646",
+    frame_step: &[],
+    stubs: &[("cd57b23fa4bbad65803d9788c01821ee", render_step)],
+    match_frame_step: &[(
+        "main",
+        &[RulePort {
+            stub: clock_step,
+            find: Some(find_clock),
+            locate: None,
+        }],
+    )],
     match_stubs: &[],
 };
 
-const B1: [u32; 2] = [
-    0xb9400211, // ldr w17,[x16]          target fps (0 = off)
-    0x34000191, // cbz w17,orig (+12)
-];
-const B2: [u32; 10] = [
-    0xb4000131, // cbz x17,orig (+9)
-    0x3940a631, // ldrb w17,[x17,#0x29]   the VFR's override
-    0x350000f1, // cbnz w17,orig (+7)     the framework keeps the game's interval
-    0xb9402211, // ldr w17,[x16,#0x20]    step in vsyncs
-    0x340000b1, // cbz w17,orig (+5)      not decided yet
-    0x2a1103e1, // mov w1,w17
-    0xf9401a11, // ldr x17,[x16,#0x30]
-    0x8b214231, // add x17,x17,w1,uxtw
-    0xf9001a11, // str x17,[x16,#0x30]    vsyncs stepped
-    0xa9be7bfd, // orig: stp x29,x30,[sp,#-0x20]!
-];
-const B3: [u32; 7] = [
-    0xb9400211, // ldr w17,[x16]          target fps (0 = off)
-    0x340000b1, // cbz w17,orig (+5)
-    0x3940a411, // ldrb w17,[x0,#0x29]    the VFR's override
-    0x34000051, // cbz w17,pub (+2)       none: 0
-    0xb9402c11, // ldr w17,[x0,#0x2c]
-    0xb9002611, // pub: str w17,[x16,#0x24]  the game's own step: the host holds frames that long
-    0xa9be7bfd, // orig: stp x29,x30,[sp,#-0x20]!
-];
-const B4: [u32; 5] = [
-    0xb40000a8, // cbz x8,back (+5)
-    0xbd403d00, // ldr s0,[x8,#0x3c]      its ratio
-    0x1e202008, // fcmp s0,#0.0
-    0x5400004d, // b.le back (+2)
-    0x1e204008, // fmov s8,s0
-];
 const B5: [u32; 8] = [
     0xbd401100, // ldr s0,[x8,#0x10]      render scale
     0x1e202008, // fcmp s0,#0.0
@@ -596,56 +572,10 @@ fn cam_fovy(ctx: &mut StubCtx, site: i64, orig: &str, x8_page: i64, why: &str) -
     put_b(ctx, site, start, why)
 }
 
-fn frame_step(ctx: &mut StubCtx) -> Res<()> {
-    ctx.site(0x11269b8, "fd7bbea9")?;
-    ctx.site(0x151d3d0, "fd7bbea9")?;
-    let start = ctx.here();
-    adrp_state(ctx, 16)?;
-    for w in B1 {
-        ctx.emit(w);
+fn render_step(ctx: &mut StubCtx) -> Res<()> {
+    if ctx.state == 0 {
+        return Ok(());
     }
-    let w = asm::adrp(17, ctx.here(), 0x1e93890)?;
-    ctx.emit(w);
-    ctx.emit(ldrx(17, 17, 0x890 / 8)); // the VFR
-    for w in B2 {
-        ctx.emit(w);
-    }
-    emit_b(ctx, 0x11269bc)?;
-    put_b(
-        ctx,
-        0x11269b8,
-        start,
-        "setWaitVsyncInterval: the host's step unless the VFR override is set (state page target fps; 0 = the game's interval)",
-    )?;
-    let start = ctx.here();
-    adrp_state(ctx, 16)?;
-    for w in B3 {
-        ctx.emit(w);
-    }
-    emit_b(ctx, 0x151d3d4)?;
-    put_b(
-        ctx,
-        0x151d3d0,
-        start,
-        "VFR::updateInterval: its own override published for the host (state page target fps; 0 = original)",
-    )?;
-    ctx.site(0xeb0f80, "08f144f9")?;
-    ctx.site(0xeb0f88, "080140bd")?;
-    let start = ctx.here();
-    ctx.emit(0xbd400108);
-    let w = asm::adrp(8, ctx.here(), 0x1e93890)?;
-    ctx.emit(w);
-    ctx.emit(ldrx(8, 8, 0x890 / 8));
-    for w in B4 {
-        ctx.emit(w);
-    }
-    emit_b(ctx, 0xeb0f8c)?;
-    put_b(
-        ctx,
-        0xeb0f88,
-        start,
-        "held-button counts step by the VFR ratio (menu repeat in game time at any frame step)",
-    )?;
     ctx.site(0x1266880, "88ae40f9")?;
     ctx.site(0x126686c, &word_hex(b(0x126686c, 0x1266950)?))?;
     let apply = ctx.here();
@@ -1025,5 +955,930 @@ fn frame_step(ctx: &mut StubCtx) -> Res<()> {
     let w = b(0xf75ba4, start)? | 0x80000000;
     ctx.put(0xf75ba4, &[w], "screen copy into a 16:9 picture (camera photo): the screen's middle 16:9 band, not the whole taller screen squashed into it");
     ctx.add_capability("SCREEN_ASPECT");
+    Ok(())
+}
+
+// ---- VFR frame step (MATCH_FRAME_STEP: find_clock / clock_step) ----
+
+const INTERVAL_FLOOR_CUTS: [(i64, &str, u32, &str); 5] = [
+    (
+        0x100,
+        "6041201e",
+        0x1e204140,
+        "lower bound of the candidate interval: fmov s0,s11 (2.0) \u{2192} fmov s0,s10 (1.0)",
+    ),
+    (
+        0x104,
+        "7f0b0071",
+        0x7100077f,
+        "lower bound of the candidate interval: cmp w27,#2 \u{2192} cmp w27,#1",
+    ),
+    (
+        0x050,
+        "78008052",
+        0x52800058,
+        "step-down target recorded when stepping up, max(candidate, w24) \u{2212} 1: mov w24,#3 \u{2192} mov w24,#2",
+    ),
+    (
+        0x13c,
+        "1f0d0071",
+        0x7100091f,
+        "step-down target recorded when stepping up: cmp w8,#3 \u{2192} cmp w8,#2",
+    ),
+    (
+        0x188,
+        "3f0d0071",
+        0x7100093f,
+        "stepping down stops at < 3 \u{2192} at < 2: cmp w9,#3 \u{2192} cmp w9,#2",
+    ),
+];
+
+const INTERVAL_GPU_CUTS: [(i64, &str, u32, &str); 2] = [
+    (
+        0x144,
+        "c00000b4",
+        0x14000003,
+        "interval controller always takes the GPU time path (CPU span timing)",
+    ),
+    (
+        0x19c,
+        "c00000b4",
+        0x14000003,
+        "interval controller always takes the GPU time path (takes max(CPU span, GPU time))",
+    ),
+];
+
+const CLOCK_FUNCTIONS: [(&str, usize, &str); 20] = [
+    (
+        "update",
+        0x148,
+        "60882703e44d6e5b6e876f3f617571e0277a94fb3e37b40febd9656752b867df",
+    ),
+    (
+        "setter",
+        0x30,
+        "ce295d1ba2a0a63c0e62197a464cb97fd87cd70c4f1d50b5324365c18c139b8a",
+    ),
+    (
+        "scene",
+        0x240,
+        "5d2f0cf2a7146d862f7c2c3c79e029c57da408cadc4f8b6beff6043d92e264fe",
+    ),
+    (
+        "delegate",
+        0x178,
+        "6e496f94aeacc2cdb9e6960554505fe2ba94a0facfd5ccab93a1d2f3f929a888",
+    ),
+    (
+        "initialize",
+        0xdc,
+        "7f4e08fbbb946da81229af4cfb4737228120ef44ab3011796c553a0aafbb58a6",
+    ),
+    (
+        "ramp",
+        0x110,
+        "2cec7e40f1ec1444cdb50926af386341afe6fa9e9c2e702245a078d4167bee3a",
+    ),
+    (
+        "allocate",
+        0x84,
+        "4a0ee04c1fa34b2625ac1b276d78c2dfe44219baed807144b5b6836d8246b45e",
+    ),
+    (
+        "reset",
+        0x94,
+        "3ee6839d03ad187f5b0f3015d1a6b6031287f67d77b546edf2885b51c5aaa5e1",
+    ),
+    (
+        "target",
+        0x88,
+        "22591f1b2066873aa1eef2fbe2acb56ce66f808e98f7d90e2b58d847e10b4539",
+    ),
+    (
+        "integer",
+        0x64,
+        "644e073820a5a53fbc2bc325206f32d2a4e00f00fad3641979e12533af86c9d9",
+    ),
+    (
+        "scaled",
+        0x5c,
+        "4477e50d5d29ddbc0a6279075466211e52ee6e58e5a6089f52ea5e840ba95f96",
+    ),
+    (
+        "actor_delta",
+        0x5c,
+        "09e2b9342b5169a4f1d27127e4cbdfcc1488ee96442ca6a0b47750dcc11ae45f",
+    ),
+    (
+        "fade",
+        0x135c,
+        "6cedf2bbf4804469f15d6b00c8f893318994c6b6adca10a14235bef81769e7e9",
+    ),
+    (
+        "layout",
+        0xcc,
+        "62a6c49974cdee5c04baa31e14e9dd125624337c53e5af463d11eb012c768afe",
+    ),
+    (
+        "sound",
+        0x7c,
+        "4f87f420968fe6becd5f43bf2a09cecaed46bed550bf850c827a90d8349c4550",
+    ),
+    (
+        "solver",
+        0x110,
+        "219f03483492db8577d437e2fda72d1f8d02249cf962b660b32e21b29352f0a9",
+    ),
+    (
+        "arrow",
+        0x160,
+        "884d28f28c86a94ef9bc3bfeb2efa0f1a789aa25c9f0a7bdea304cf074290669",
+    ),
+    (
+        "platform",
+        0x354,
+        "41a3fc2e00e7f7ec9da3108f614a6eb97ea4a2b21697c7f85bfe52b9696bfc5a",
+    ),
+    (
+        "angle",
+        0x50,
+        "1b057fb92a7806118294ce62cb1ff66964066c76e4be1c650f9fd97514edb152",
+    ),
+    (
+        "menu",
+        0x1a0,
+        "0e7c1bc32036d76e6deaac5abc292746e1129cb5bee79aab94a796a9a6c525d4",
+    ),
+];
+
+fn clock_signed(n: u32, bits: u32) -> i64 {
+    let n = n as i64;
+    if n & (1 << (bits - 1)) != 0 {
+        n - (1 << bits)
+    } else {
+        n
+    }
+}
+
+fn rd_u32(img: &[u8], off: i64) -> Result<u32, MatchError> {
+    usize::try_from(off)
+        .ok()
+        .and_then(|o| img.get(o..o.checked_add(4)?))
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| MatchError(format!("BotW: cannot read word at {off:#x}")))
+}
+
+fn rd_i32(img: &[u8], off: i64) -> Result<i32, MatchError> {
+    rd_u32(img, off).map(|w| w as i32)
+}
+
+fn adrp_decode(w: u32, pc: i64) -> Option<(u32, i64)> {
+    if w & 0x9f000000 != 0x90000000 {
+        return None;
+    }
+    let disp = clock_signed((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3), 21);
+    Some((w & 31, (pc & !0xfff) + (disp << 12)))
+}
+
+fn clock_owner(module: &mut Image, label: &str, target: Option<i64>) -> Result<i64, MatchError> {
+    let (_, size, digest) = CLOCK_FUNCTIONS
+        .iter()
+        .find(|(l, _, _)| *l == label)
+        .copied()
+        .unwrap();
+    let Some(t) = target else {
+        return module
+            .locate(size, &[digest])
+            .map_err(|e| MatchError(format!("BotW {label}: {}", e.0)));
+    };
+    if module.functions.get(&t).copied() != Some(t + size as i64)
+        || module.fingerprint(t)?.as_str() != digest
+    {
+        return Err(MatchError(format!(
+            "BotW {label}: unexpected callee at {t:#x}"
+        )));
+    }
+    Ok(t)
+}
+
+fn clock_branch(module: &Image, at: i64, opcode: u32) -> Result<i64, MatchError> {
+    let word = rd_u32(module.image, at)?;
+    if word & 0xfc000000 != opcode {
+        return Err(MatchError(format!("BotW: unexpected branch at {at:#x}")));
+    }
+    let target = at + 4 * clock_signed(word & 0x3ffffff, 26);
+    if !(0 <= target && target < module.text_end) {
+        return Err(MatchError(format!(
+            "BotW: branch at {at:#x} leaves the text segment"
+        )));
+    }
+    Ok(target)
+}
+
+fn clock_address(
+    module: &Image,
+    at: i64,
+    low: i64,
+    low_opcode: u32,
+    scale: i64,
+) -> Result<i64, MatchError> {
+    let high = rd_u32(module.image, at)?;
+    let word = rd_u32(module.image, low)?;
+    let Some((rd, page)) = adrp_decode(high, at) else {
+        return Err(MatchError(format!(
+            "BotW: invalid global access at {at:#x}/{low:#x}"
+        )));
+    };
+    if word & 0xffc00000 != low_opcode || ((word >> 5) & 31) != rd {
+        return Err(MatchError(format!(
+            "BotW: invalid global access at {at:#x}/{low:#x}"
+        )));
+    }
+    Ok(page + (((word >> 10) & 0xfff) as i64) * scale)
+}
+
+fn find_clock(module: &mut Image, f: &Function) -> Result<Found, MatchError> {
+    let update = f.start;
+    let setter = clock_owner(module, "setter", None)?;
+    let scene = clock_owner(module, "scene", None)?;
+    let delegate = clock_owner(module, "delegate", None)?;
+    let initialize = clock_owner(module, "initialize", None)?;
+    let relocated = crate::fde::try_got_values(module.image)
+        .map_err(|e| MatchError(format!("BotW: cannot read the VFR relocations: {e}")))?;
+    let slots: Vec<i64> = relocated
+        .iter()
+        .filter(|&(s, target)| target == setter && relocated.get(s + 8).is_some())
+        .map(|(s, _)| s)
+        .collect();
+    if slots.len() != 1 {
+        return Err(MatchError(
+            "BotW: expected one framework setter/getter vtable pair".into(),
+        ));
+    }
+    let slot = slots[0];
+    let getter = relocated.get(slot + 8).unwrap();
+    if module.functions.get(&getter).copied() != Some(getter + 8)
+        || rd_u32(module.image, getter)? != 0x9108a000
+    {
+        return Err(MatchError(
+            "BotW: interval getter uses a different controller".into(),
+        ));
+    }
+    let read = clock_branch(module, getter + 4, 0x14000000)?;
+    let write = clock_branch(module, setter + 0x18, 0x94000000)?;
+    let mut read_want = [0u8; 8];
+    read_want[..4].copy_from_slice(&0xb9401c00u32.to_le_bytes());
+    read_want[4..].copy_from_slice(&0xd65f03c0u32.to_le_bytes());
+    let mut write_want = [0u8; 8];
+    write_want[..4].copy_from_slice(&0xb9001c08u32.to_le_bytes());
+    write_want[4..].copy_from_slice(&0xd65f03c0u32.to_le_bytes());
+    if module.image.get(read as usize..read as usize + 8) != Some(&read_want[..])
+        || module
+            .image
+            .get((write + 0x38) as usize..(write + 0x40) as usize)
+            != Some(&write_want[..])
+    {
+        return Err(MatchError(
+            "BotW: interval setter and getter do not share the controller interval".into(),
+        ));
+    }
+    let mut inc_update = Vec::new();
+    let mut inc_init = Vec::new();
+    let n_words = (module.text_end / 4).max(0) as usize;
+    for i in 0..n_words {
+        let word = u32::from_le_bytes(module.image[i * 4..i * 4 + 4].try_into().unwrap());
+        if word & 0x7c000000 == 0x14000000 {
+            let target = (i as i64 + clock_signed(word & 0x3ffffff, 26)) * 4;
+            if target == update {
+                inc_update.push((i * 4) as i64);
+            } else if target == initialize {
+                inc_init.push((i * 4) as i64);
+            }
+        }
+    }
+    let mut inc_update_set = inc_update;
+    inc_update_set.sort();
+    inc_update_set.dedup();
+    let mut want_callers = vec![scene + 0x50, delegate + 0xc4];
+    want_callers.sort();
+    let update_in_rel = relocated.iter().any(|(_, v)| v == update);
+    if inc_update_set != want_callers || update_in_rel {
+        return Err(MatchError(
+            "BotW: unexpected callers of the VFR update".into(),
+        ));
+    }
+    let vfr = clock_address(module, scene + 0x2c, scene + 0x30, 0x91000000, 1)?;
+    let slot_vfr = clock_address(module, delegate + 0x40, delegate + 0x48, 0xf9400000, 8)?;
+    let mod0 = rd_u32(module.image, 4)? as i64;
+    let bss_lo = rd_i32(module.image, mod0 + 8)? as i64;
+    let bss_hi = rd_i32(module.image, mod0 + 12)? as i64;
+    if vfr & 7 != 0
+        || !(mod0 + bss_lo <= vfr && vfr <= mod0 + bss_hi - 8)
+        || relocated.get(slot_vfr) != Some(vfr)
+    {
+        return Err(MatchError(
+            "BotW: the two VFR updates do not load the same global instance".into(),
+        ));
+    }
+    let init_in_rel = relocated.iter().any(|(_, v)| v == initialize);
+    if inc_init.len() != 1 || init_in_rel {
+        return Err(MatchError("BotW: expected one VFR initializer call".into()));
+    }
+    let init_call = inc_init[0];
+    let start = init_call - 16;
+    if start < 12 {
+        return Err(MatchError("BotW: VFR arguments precede the module".into()));
+    }
+    let base = rd_u32(module.image, start)?;
+    let ramps = rd_u32(module.image, start + 4)?;
+    let instance = rd_u32(module.image, start + 8)?;
+    let heap = rd_u32(module.image, start + 12)?;
+    if base != 0x52800041
+        || ramps != 0x528000e2
+        || instance != 0xf9400100
+        || heap != 0xaa1703e3
+        || clock_branch(module, init_call, 0x94000000)? != initialize
+    {
+        return Err(MatchError(
+            "BotW: VFR initializer does not receive base interval 2 and seven multipliers".into(),
+        ));
+    }
+    let init_slot = clock_address(module, start - 12, start - 4, 0xf9400000, 8)?;
+    if relocated.get(init_slot) != Some(vfr) {
+        return Err(MatchError(
+            "BotW: initializer belongs to a different VFR instance".into(),
+        ));
+    }
+    let vtable = slot - 0x130;
+
+    // match_interval_controller
+    let interval_floor = module
+        .locate(
+            0x1cc,
+            &["0695ffc1af68746dc367a22e4bd6f29843f1a253348bb2f35e27eaf87be30de2"],
+        )
+        .map_err(|e| MatchError(format!("BotW interval_floor: {}", e.0)))?;
+    let interval_gpu = module
+        .locate(
+            0x1e0,
+            &["ee1fe889adad1c8d3daa35bd74a3ee5c3e3a4c87069e450b892aeeb69f5e917c"],
+        )
+        .map_err(|e| MatchError(format!("BotW interval_gpu: {}", e.0)))?;
+    if (relocated.get(vtable + 0xe0), relocated.get(vtable + 0xe8))
+        != (Some(interval_floor), Some(interval_gpu))
+    {
+        return Err(MatchError(
+            "BotW: the VFR framework does not run these interval and GPU timing functions".into(),
+        ));
+    }
+    let threshold = clock_address(
+        module,
+        interval_floor + 0x64,
+        interval_floor + 0x68,
+        0xbd400000,
+        4,
+    )?;
+    if threshold < module.text_end
+        || module.image.get(threshold as usize..threshold as usize + 4)
+            != Some(&0.9f32.to_le_bytes()[..])
+    {
+        return Err(MatchError(
+            "BotW: the interval rounding threshold changed".into(),
+        ));
+    }
+    let frequency = clock_address(
+        module,
+        interval_floor + 0x34,
+        interval_floor + 0x3c,
+        0xf9400000,
+        8,
+    )?;
+    let writer = module.locate(
+        0x1c,
+        &["2cd5acaddd312e126cd5a7f1052c25c724449d7e4f54398f5219b65debab8c49"],
+    )?;
+    if relocated.get(frequency)
+        != Some(clock_address(
+            module,
+            writer + 0xc,
+            writer + 0x10,
+            0xf9000000,
+            8,
+        )?)
+    {
+        return Err(MatchError(
+            "BotW: the interval controller does not read the system tick frequency".into(),
+        ));
+    }
+
+    let ramp_t = clock_branch(module, update + 0xe8, 0x94000000)?;
+    let ramp = clock_owner(module, "ramp", Some(ramp_t))?;
+    let alloc_t = clock_branch(module, initialize + 0x48, 0x94000000)?;
+    clock_owner(module, "allocate", Some(alloc_t))?;
+    let reset = clock_owner(module, "reset", None)?;
+    clock_owner(module, "target", None)?;
+    if clock_branch(module, reset + 0x54, 0x94000000)?
+        != clock_branch(module, update + 0x108, 0x94000000)?
+    {
+        return Err(MatchError(
+            "BotW: ramp reset does not update the same VFR state".into(),
+        ));
+    }
+    let fade = clock_owner(module, "fade", None)?;
+    let layout = clock_owner(module, "layout", None)?;
+    let sound = clock_owner(module, "sound", None)?;
+    let solver = clock_owner(module, "solver", None)?;
+    let arrow = clock_owner(module, "arrow", None)?;
+    let platform = clock_owner(module, "platform", None)?;
+    let menu = clock_owner(module, "menu", None)?;
+
+    let int_t = clock_branch(module, ramp + 0x58, 0x94000000)?;
+    let integer = clock_owner(module, "integer", Some(int_t))?;
+    if clock_branch(module, fade + 0x22c, 0x94000000)? != integer
+        || clock_branch(module, layout + 0x88, 0x94000000)? != integer
+    {
+        return Err(MatchError(
+            "BotW: fade and layout do not read the same interval as the ramps".into(),
+        ));
+    }
+    let scaled_t = clock_branch(module, sound + 0x34, 0x94000000)?;
+    let scaled = clock_owner(module, "scaled", Some(scaled_t))?;
+    if clock_branch(module, delegate + 0xe4, 0x94000000)? != scaled
+        || clock_branch(module, delegate + 0x104, 0x94000000)? != solver
+    {
+        return Err(MatchError(
+            "BotW: sound and the solver do not receive the same scaled VFR time".into(),
+        ));
+    }
+    let physics_slot = clock_address(module, delegate + 0xc8, delegate + 0xcc, 0xf9400000, 8)?;
+    if relocated.get(physics_slot)
+        != Some(clock_address(
+            module,
+            platform + 0x4c,
+            platform + 0x50,
+            0x91000000,
+            1,
+        )?)
+    {
+        return Err(MatchError(
+            "BotW: the platform time scale belongs to a different physics system".into(),
+        ));
+    }
+    let advance = clock_branch(module, arrow + 0x38, 0x94000000)?;
+    let average = clock_branch(module, arrow + 0x58, 0x94000000)?;
+    let ad_t = clock_branch(module, advance + 0x24, 0x94000000)?;
+    let actor_delta = clock_owner(module, "actor_delta", Some(ad_t))?;
+    if clock_branch(module, average + 0x30, 0x94000000)? != actor_delta {
+        return Err(MatchError(
+            "BotW: arrow velocity uses different time sources".into(),
+        ));
+    }
+    let tk_int = relocated.get(clock_address(
+        module,
+        integer + 0xc,
+        integer + 0x14,
+        0xf9400000,
+        8,
+    )?);
+    let tk_scaled = relocated.get(clock_address(
+        module,
+        scaled + 0xc,
+        scaled + 0x14,
+        0xf9400000,
+        8,
+    )?);
+    let tk_ad = relocated.get(clock_address(
+        module,
+        actor_delta + 0xc,
+        actor_delta + 0x14,
+        0xf9400000,
+        8,
+    )?);
+    if tk_int.is_none() || tk_int != tk_scaled || tk_int != tk_ad {
+        return Err(MatchError(
+            "BotW: VFR getters select different thread clocks".into(),
+        ));
+    }
+    if clock_address(module, ramp + 0x50, ramp + 0x54, 0xf9400000, 8)? != vfr
+        || clock_address(module, layout + 0x7c, layout + 0x80, 0x91000000, 1)? != vfr
+        || clock_address(module, sound + 0x10, sound + 0x14, 0x91000000, 1)? != vfr
+        || relocated.get(clock_address(
+            module,
+            fade + 0x220,
+            fade + 0x224,
+            0xf9400000,
+            8,
+        )?) != Some(vfr)
+        || relocated.get(clock_address(
+            module,
+            advance + 0x10,
+            advance + 0x1c,
+            0xf9400000,
+            8,
+        )?) != Some(vfr)
+        || clock_address(module, average + 0x14, average + 0x18, 0x91000000, 1)? != vfr
+    {
+        return Err(MatchError(
+            "BotW: a ramp, UI, sound or arrow reader uses a different VFR instance".into(),
+        ));
+    }
+    let c0 = clock_address(module, ramp + 0x6c, ramp + 0x74, 0xbd400000, 4)?;
+    let c1 = clock_address(module, ramp + 0xac, ramp + 0xb0, 0xbd400000, 4)?;
+    let c2 = clock_address(module, fade + 0x238, fade + 0x244, 0xbd400000, 4)?;
+    let c3 = relocated
+        .get(clock_address(
+            module,
+            menu + 0x88,
+            menu + 0x90,
+            0xf9400000,
+            8,
+        )?)
+        .unwrap_or(0);
+    for (at, value) in [(c0, 0.01f32), (c1, 0.01f32), (c2, 0.2f32), (c3, 1.0f32)] {
+        let ok = at >= module.text_end
+            && usize::try_from(at)
+                .ok()
+                .and_then(|o| module.image.get(o..o.checked_add(4)?))
+                == Some(&value.to_le_bytes()[..]);
+        if !ok {
+            return Err(MatchError(format!(
+                "BotW: relocated clock literal at {at:#x} is not {value}"
+            )));
+        }
+    }
+    let angle_t = clock_branch(module, platform + 0x264, 0x94000000)?;
+    let angle = clock_owner(module, "angle", Some(angle_t))?;
+    let atan2 = crate::detect::ue_region::plt_stubs(module.image, module.text_end, "atan2f");
+    if atan2.len() != 1 {
+        return Err(MatchError(
+            "BotW: expected one atan2f import for the moving-platform angle".into(),
+        ));
+    }
+    let atan2_off = *atan2.iter().next().unwrap();
+    Ok(Found {
+        values: vec![
+            ("vfr", vec![vfr - update]),
+            ("atan2", vec![atan2_off - update]),
+        ],
+        others: vec![
+            ("interval_floor", interval_floor),
+            ("interval_gpu", interval_gpu),
+            ("setter", setter),
+            ("ramp", ramp),
+            ("fade", fade),
+            ("layout", layout),
+            ("sound", sound),
+            ("solver", solver),
+            ("arrow", arrow),
+            ("platform", platform),
+            ("angle", angle),
+            ("menu", menu),
+        ],
+    })
+}
+
+fn words_hex(vals: &[u32]) -> String {
+    vals.iter().map(|&w| word_hex(w)).collect()
+}
+
+fn botw_other(ctx: &StubCtx, label: &str) -> Res<i64> {
+    ctx.other(label)
+        .ok_or_else(|| Fail::new(format!("KeyError: '{}'", label)))
+}
+
+fn emit_if_zero(ctx: &mut StubCtx, reg: u32, to: i64, wide: bool) -> Res<()> {
+    let w = (cbnzw(reg, ctx.here(), to)? ^ (1 << 24)) | (u32::from(wide) << 31);
+    ctx.emit(w);
+    Ok(())
+}
+
+fn emit_vfr_entry(ctx: &mut StubCtx, site: i64) -> Res<(i64, i64)> {
+    ctx.site(site, &word_hex(0xa9be7bfd))?;
+    let original = ctx.here();
+    ctx.emit(0xa9be7bfd);
+    emit_b(ctx, site + 4)?;
+    let clear = ctx.here();
+    ctx.emit(0xb9030e1f);
+    ctx.emit(0xb9030a1f);
+    emit_b(ctx, original)?;
+    Ok((original, clear))
+}
+
+fn emit_with_ratio(
+    ctx: &mut StubCtx,
+    site: i64,
+    original_word: u32,
+    instructions: &[u32],
+    why: &str,
+) -> Res<()> {
+    ctx.site(site, &word_hex(original_word))?;
+    let start = ctx.here();
+    ctx.emit(original_word);
+    adrp_state(ctx, 16)?;
+    ctx.emit(0xb9430e10);
+    let target = ctx.here() + (instructions.len() as i64 + 1) * 4;
+    emit_if_zero(ctx, 16, target, false)?;
+    for &w in instructions {
+        ctx.emit(w);
+    }
+    emit_b(ctx, site + 4)?;
+    put_b(ctx, site, start, why)
+}
+
+fn clock_step(ctx: &mut StubCtx) -> Res<()> {
+    // apply_interval_controller
+    let floor_base = botw_other(ctx, "interval_floor")?;
+    for (off, orig, repl, why) in INTERVAL_FLOOR_CUTS {
+        let site = floor_base + off;
+        ctx.site(site, orig)?;
+        ctx.put(site, &[repl], why);
+    }
+    let gpu_base = botw_other(ctx, "interval_gpu")?;
+    for (off, orig, repl, why) in INTERVAL_GPU_CUTS {
+        let site = gpu_base + off;
+        ctx.site(site, orig)?;
+        let msg = format!(
+            "{why}: cbz x0,#{:#x} \u{2192} b #{:#x}",
+            site + 0x18,
+            site + 0xc
+        );
+        ctx.put(site, &[repl], &msg);
+    }
+
+    let vfr = ctx.base + ctx.found_get("vfr")?[0];
+    let atan2 = ctx.base + ctx.found_get("atan2")?[0];
+
+    let setter_site = botw_other(ctx, "setter")?;
+    let (original, clear) = emit_vfr_entry(ctx, setter_site)?;
+    let deliver = ctx.here();
+    emit_if_zero(ctx, 17, clear, false)?;
+    for w in [0x2a1103e1u32, 0xf9401a11, 0x8b214231, 0xf9001a11] {
+        ctx.emit(w);
+    }
+    ctx.emit(0xb9030e09);
+    ctx.emit(0xb9030a09);
+    emit_b(ctx, original)?;
+    let legacy = ctx.here();
+    ctx.emit(0x2a1f03e9);
+    ctx.emit(0xb9402211);
+    emit_b(ctx, deliver)?;
+    let start = ctx.here();
+    adrp_state(ctx, 16)?;
+    ctx.emit(0xb9400211);
+    emit_if_zero(ctx, 17, clear, false)?;
+    let w = asm::adrp(17, ctx.here(), vfr)?;
+    ctx.emit(w);
+    ctx.emit(ldrx(17, 17, ((vfr & 0xfff) / 8) as u32));
+    emit_if_zero(ctx, 17, clear, true)?;
+    ctx.emit(0x3940a631);
+    let w = cbnzw(17, ctx.here(), clear)?;
+    ctx.emit(w);
+    ctx.emit(0xb9400611);
+    let w = cbnzw(17, ctx.here(), legacy)?;
+    ctx.emit(w);
+    ctx.emit(0xf9418209);
+    emit_if_zero(ctx, 9, legacy, true)?;
+    ctx.emit(0xd360fd31);
+    emit_b(ctx, deliver)?;
+    put_b(
+        ctx,
+        setter_site,
+        start,
+        "setWaitVsyncInterval: latch one clock sample per frame and deliver the whole-vsync interval",
+    )?;
+
+    let upd_site = ctx.base;
+    let (original, clear) = emit_vfr_entry(ctx, upd_site)?;
+    let fixed = ctx.here();
+    ctx.emit(0xb9402c11);
+    ctx.emit(0xb9002611);
+    emit_b(ctx, clear)?;
+    let start = ctx.here();
+    adrp_state(ctx, 16)?;
+    ctx.emit(0xb9400211);
+    emit_if_zero(ctx, 17, clear, false)?;
+    ctx.emit(0x3940a411);
+    let w = cbnzw(17, ctx.here(), fixed)?;
+    ctx.emit(w);
+    ctx.emit(0xb900261f);
+    ctx.emit(0xb9400611);
+    let w = cbnzw(17, ctx.here(), clear)?;
+    ctx.emit(w);
+    ctx.emit(0xb9430211);
+    emit_if_zero(ctx, 17, clear, false)?;
+    emit_b(ctx, original)?;
+    put_b(
+        ctx,
+        upd_site,
+        start,
+        "VFR::updateInterval: publish its own fixed step and retire the latched ratio on override or movie entry",
+    )?;
+
+    let ratio_site = ctx.base + 0xb4;
+    ctx.site(
+        ratio_site,
+        &words_hex(&[0x1e202020, 0x3900a268, 0x54000040, 0xbd003e61]),
+    )?;
+    let compare = ctx.here();
+    ctx.emit(0x1e202020);
+    emit_b(ctx, ratio_site + 4)?;
+    let start = ctx.here();
+    adrp_state(ctx, 16)?;
+    ctx.emit(0xb9430e09);
+    emit_if_zero(ctx, 9, compare, false)?;
+    ctx.emit(0x1e270121);
+    ctx.emit(addi(17, 16, 0x308, 0));
+    for w in [0x885f7e29u32, 0x880a7e3f, 0x35ffffca] {
+        ctx.emit(w);
+    }
+    emit_if_zero(ctx, 9, compare, false)?;
+    for w in [
+        0x1e22c030u32,
+        0x1e67d011,
+        0x1e711a10,
+        0xfd400e11,
+        0x1e712a10,
+        0xfd000e10,
+    ] {
+        ctx.emit(w);
+    }
+    emit_b(ctx, compare)?;
+    put_b(
+        ctx,
+        ratio_site,
+        start,
+        "VFR::calc: the latched frame duration in 1/30 s ticks",
+    )?;
+
+    let ramp = botw_other(ctx, "ramp")? + 0x5c;
+    ctx.site(
+        ramp,
+        &words_hex(&[0x7100041f, 0x54000241, 0xb9400e68, 0x370001a8]),
+    )?;
+    ctx.site(ramp + 0x40, &words_hex(&[0x11000508, 0xb9000e68]))?;
+    let original = ctx.here();
+    ctx.emit(0x7100041f);
+    emit_b(ctx, ramp + 4)?;
+    let clear = ctx.here();
+    ctx.emit(0xb900015f);
+    emit_b(ctx, original)?;
+    let slow = ctx.here();
+    emit_b(ctx, ramp + 0x4c)?;
+    let start = ctx.here();
+    let w = asm::adrp(9, ctx.here(), vfr)?;
+    ctx.emit(w);
+    ctx.emit(ldrx(9, 9, ((vfr & 0xfff) / 8) as u32));
+    emit_if_zero(ctx, 9, original, true)?;
+    ctx.emit(ldrx(9, 9, 0x80 / 8));
+    ctx.emit(0xcb090269);
+    ctx.emit(0xf101c13f);
+    let w = beq(ctx.here(), original)? | 2;
+    ctx.emit(w);
+    ctx.emit(0xf2400d3f);
+    let w = beq(ctx.here(), original)? | 1;
+    ctx.emit(w);
+    adrp_state(ctx, 16)?;
+    ctx.emit(addi(10, 16, 0x320, 0));
+    ctx.emit(0x8b49094a);
+    ctx.emit(0xb9430e10);
+    emit_if_zero(ctx, 16, clear, false)?;
+    for w in [0x1e270210u32, 0x1e2e1011, 0x1e312200] {
+        ctx.emit(w);
+    }
+    let w = beq(ctx.here(), slow)? | 2;
+    ctx.emit(w);
+    for w in [
+        0xb9400e68u32,
+        0x1e19a211,
+        0xb9400149,
+        0x34000088,
+        0x34000069,
+        0x51000529,
+        0x14000004,
+        0x7200011f,
+        0x52a01009,
+        0x1a9f0129,
+        0x0b090231,
+        0x12005e29,
+        0x11000529,
+        0xb9000149,
+        0x37c00051,
+    ] {
+        ctx.emit(w);
+    }
+    emit_b(ctx, ramp + 0x40)?;
+    emit_b(ctx, ramp + 0x10)?;
+    put_b(
+        ctx,
+        ramp,
+        start,
+        "VFR time multipliers: advance each active ramp at its native 30 Hz",
+    )?;
+
+    let fade_site = botw_other(ctx, "fade")? + 0x240;
+    emit_with_ratio(
+        ctx,
+        fade_site,
+        0x1e210800,
+        &[0x1e270200],
+        "screen fade: take the VFR frame duration",
+    )?;
+    let layout_site = botw_other(ctx, "layout")? + 0xa4;
+    emit_with_ratio(
+        ctx,
+        layout_site,
+        0x1e210800,
+        &[0x1e270200],
+        "layout animation: take the VFR frame duration",
+    )?;
+
+    let sound = botw_other(ctx, "sound")? + 0x38;
+    ctx.site(sound, &words_hex(&[0x1e2c1001, 0x1e212000, 0x1e204c28]))?;
+    emit_with_ratio(
+        ctx,
+        sound,
+        0x1e2c1001,
+        &[0x1e270202, 0x1e220821],
+        "sound frame: floor the scaled delta at half of this frame in console ticks",
+    )?;
+
+    let solver_site = botw_other(ctx, "solver")? + 0x48;
+    emit_with_ratio(
+        ctx,
+        solver_site,
+        0x1e220822,
+        &[0x1e211010, 0x1e304842],
+        "Havok solver: keep three substeps at high frame rates and preserve the true frame duration",
+    )?;
+
+    let arrow_site = botw_other(ctx, "arrow")? + 0xcc;
+    emit_with_ratio(
+        ctx,
+        arrow_site,
+        0xbd410a81,
+        &[0x1e270203, 0x1e230821],
+        "falling arrows: scale the vertical acceleration by the console frames elapsed",
+    )?;
+
+    let plat_site = botw_other(ctx, "platform")? + 0x264;
+    let angle = botw_other(ctx, "angle")?;
+    let orig_bl = bl(plat_site, angle)?;
+    ctx.site(plat_site, &word_hex(orig_bl))?;
+    let fallback = ctx.here();
+    emit_b(ctx, angle)?;
+    let start = ctx.here();
+    adrp_state(ctx, 16)?;
+    ctx.emit(0xb9430e10);
+    emit_if_zero(ctx, 16, fallback, false)?;
+    for w in [
+        0x3dc00000u32,
+        0x6e20dc01,
+        0x7e30d822,
+        0x5e140423,
+        0x1e232842,
+        0x5e1c0401,
+        0x1e20c021,
+        0x1e21c040,
+        0xa9bf7bfd,
+        0x910003fd,
+    ] {
+        ctx.emit(w);
+    }
+    let w = bl(ctx.here(), atan2)?;
+    ctx.emit(w);
+    for w in [0xa8c17bfdu32, 0x1e202800, 0xd65f03c0] {
+        ctx.emit(w);
+    }
+    let w = bl(plat_site, start)?;
+    ctx.put(
+        plat_site,
+        &[w],
+        "keyframed-body rotation: use the vector part to retain small angles between frames",
+    );
+
+    let menu_site = botw_other(ctx, "menu")? + 0x98;
+    ctx.site(menu_site, &word_hex(0xbd400108))?;
+    let start = ctx.here();
+    ctx.emit(0xbd400108);
+    let w = asm::adrp(8, ctx.here(), vfr)?;
+    ctx.emit(w);
+    ctx.emit(ldrx(8, 8, ((vfr & 0xfff) / 8) as u32));
+    for w in [
+        0xb40000a8u32,
+        0xbd403d00,
+        0x1e202008,
+        0x5400004d,
+        0x1e204008,
+    ] {
+        ctx.emit(w);
+    }
+    emit_b(ctx, menu_site + 4)?;
+    put_b(
+        ctx,
+        menu_site,
+        start,
+        "held-button counts step by the VFR ratio (menu repeat in game time at any frame step)",
+    )?;
+    ctx.add_capability("FRAME_STEP_VARIABLE");
     Ok(())
 }

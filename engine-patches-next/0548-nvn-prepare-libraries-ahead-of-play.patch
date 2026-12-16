@@ -1,42 +1,8 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): applied without conflict
-# engine-patches-next only (new, 2026-11-29): dm_prep_compile, a game's Metal libraries compiled BEFORE it is played, for the system's compile cache (the app's "Préparer les shaders"). Applies after 0550.
-#
-# Origin:  written in this repository (docs/SHADERS-PREPARE.md: the app's preparation compiles with the host's own options, which an earlier
-#          app had to keep equal to the host's by hand). No upstream commit. Licence: the licence of the tree it patches (the engine's MIT licence, Copyright (c) 2026 seedds and contributors).
-# Which cache the engine reuses at play time (read in the code, measured on the Mac):
-#   * LIBRARIES: paches/0007's src_compile calls [MTLDevice newLibraryWithSource:options:] for each library at its first use (0.97 s each on this Mac under load, 28-525 ms on an A17 Pro). That compile
-#     is served by the system's Metal compile cache, keyed by the source text and the compile options, shared by every process of the same app: 1-4 ms for a library already compiled. This is what a
-#     preparation must fill, and to fill it the options must be the host's, field for field (0535: optimizationLevel Size; 0007: Relaxed, invariance, MSL 4.0 for "vertex_value<").
-#   * PIPELINES: render, compute and mesh pipelines are made through the MTLDevice on iOS (pso4_on() is 0). The system's cache serves them too (measured: a render pipeline 90 ms cold, 2.9 ms in the next
-#     process; the key is the compiled function and the descriptor, not the source's comments) but only for a descriptor built exactly as the draw builds it, which takes the whole of a game's engine state
-#     (shader map, profile, depth mode, reflection, pulling libraries). The other cache, 0414's MTLBinaryArchive in games/<id>/pso_archive/, is capped at 400 pipelines / 24 MB (the open costs a
-#     footprint that grows with the square of the file) and is filled by the engine's own prewarm while the game runs.
-#   So the preparation compiles LIBRARIES, from outside the engine's per-game state, and leaves the pipelines to the engine's prewarm (0412 / 0415 / 0545), which now meets every library it asks for
-#   in the cache. Why not the pipelines too: a game's engine state is made once per process and frozen by the first game that uses it (hle_profile.c: dm_profile() loads at its first call; warm_start:
-#   g_warm_started++; shmap_read_once: a function-static flag; pso4_on and the options are read once), and a process that has run a prepare of game A must still boot game B for the player. Driving
-#   warm_task for a queue of games in one process would leave the first game's profile, shader map and switches in the game the player starts next. docs/SHADERS-PREPARE.md has the argument.
-# WHAT IT ADDS (dm/gfx/nvn/nvn_mtl.m, at the end; dm/gfx/tests/t_prep_libs.m, new):
-#   int dm_prep_compile(const void *source, size_t length, uint32_t flags, double *ms)   0 compiled; -1 not UTF-8; -2 did not compile (dm_prep_error()); -3 no Metal device
-#   const char *dm_prep_error(void), uint32_t dm_prep_abi(void) (1), int dm_prep_describe(char *buf, size_t cap), void dm_prep_stats(uint64_t out[3])
-#   The library is released at once (the cache keeps the work: 5,000 of them hold nothing here). It touches no per-game state, only a MTLDevice (g_dev when graphics began, else its own) and the options.
-#   Thread-safe, QoS of the calling thread (Metal's compiler service follows its client: 0545), so the caller's workers choose how much of the phone it takes.
-#   The options repeat src_compile's (0007) and 0535's, field for field, and DM_MTL_OPT_SIZE (read at each call). scripts/build-host.sh checks that the host's copy of nvn_mtl.m (0007 applied) still
-#   says the same lines ('src_compile options'); t_prep_libs compiles a source through dm_prep_compile and then through src_compile's own code and expects the second to be a CACHE HIT (0.0 ms after 262 ms),
-#   and another optimization level NOT to be one (221 ms): the equality that matters is Metal's own.
-# Tests (M1 Pro, macOS 27.3): t_prep_libs 24 checks, 0 failed, on (Size) and off (DM_MTL_OPT_SIZE=0); in HOST_TESTS_EXTRA of the switch (scripts/lib-engine-next.sh). Mutation: preserveInvariance = NO fails 4 checks.
-# NOT run on an iPhone: whether the cache keeps what is prepared until the game starts (iOS may purge a Caches folder under storage pressure; it kept ~5,500-5,800 of Ocarina's libraries between
-#   two sessions, DEVICE-FINDINGS), the compile rate on an A17 Pro at background QoS.
-# WHO CALLS IT: the Mac proofs (tools/prepare/) and any host already loaded. NOT the app's preparation: that one would have to dlopen the bare host beside the framework the player boots later, and two
-#   images of the same host in one process make the ObjC runtime keep the first image's classes ("Class X is implemented in both ... which one is used is undefined"): DmGameMarker and the others
-#   would then look for the guest's sections in the wrong image. So the app compiles through its own function (ios-app/HyperCore/Engine/ShaderPrep.swift: the same options, one place), and this one is
-#   the oracle that keeps it honest: its options are pinned by t_prep_libs against src_compile's and its cache equality is measured; tools/prepare/ checks the app's options against it too.
-# Apply with: patch -p1, to the tree after engine-patches-next/0550, in the order of the numbers of this folder (scripts/build-host.sh does).
-
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 2843994..abfcee2 100644
+index f50f464..735824d 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -36469,3 +36469,70 @@ static int msf_cut(void) {
+@@ -38453,3 +38453,70 @@ static int msf_cut(void) {
      return msf_prove(&x, end, ndraw) != 0;
  }
  #pragma clang attribute pop
@@ -108,10 +74,10 @@ index 2843994..abfcee2 100644
 +    }
 +}
 diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
-index 87eb37b..043f7cb 100644
+index 21e5537..7c131b6 100644
 --- a/dm/gfx/tests/Makefile
 +++ b/dm/gfx/tests/Makefile
-@@ -1569,3 +1569,10 @@ t_stall_watch: t_stall_watch.c ../nvn/hle_nvn.c ../nvn/nvn_stall_watch.h ../../h
+@@ -1595,3 +1595,10 @@ t_stall_watch: t_stall_watch.c ../nvn/hle_nvn.c ../nvn/nvn_stall_watch.h ../../h
  	clang $(CFLAGS) -DDM_TEST_NVN_SDK -fobjc-arc -o $@ t_stall_watch.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
  t_submit_compile: t_submit_compile.m $(MTL_T_DEP)
  	clang $(CFLAGS) -fobjc-arc -o $@ t_submit_compile.m $(MTL_T_SRC) $(FW)

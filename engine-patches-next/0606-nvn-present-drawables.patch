@@ -1,0 +1,109 @@
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 48a2f80..8aa7837 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -53,6 +53,7 @@
+ #include "nvn_primitive.h"
+ #include "nvn_link_drain.h"
+ #include "nvn_link_latch.h"
++#include "nvn_present_drawables.h"   // engine-patches-next 0606: DM_PRESENT_DRAWABLES
+ #include "nvn_gpu_keep.h"
+ #include "nvn_present_history.h"
+ #include "nvn_timestamp.h"
+@@ -759,6 +760,14 @@ static int dm_low_memory(void) {
+ #define EXT_SERIAL (1ull << 62)   // mtl_ext_tex's serials: external producers' textures, which the present path owns (never pinned, never on the deferred-release queue)
+ int g_dm_present_link;   // Present pacing mode (runtime value of DM_PRESENT_LINK, modified directly during same-process alternating measurement): 0 = acquire the drawable itself; 1 = display link at 60 Hz; 2 = display link at 120 Hz, the game presents a frame every other display-link tick
+ static int g_present_latency;   // DM_PRESENT_LATENCY: the display link's frame latency in a window and in fullscreen alike (0 = not set: link_latency picks it)
++// 0606 DM_PRESENT_DRAWABLES (2 or 3; 0 = not set: the system's 3): the layer's maximumDrawableCount, set once per layer by the present thread and the display link's thread
++static int g_present_drawables; static _Atomic(uintptr_t) g_present_drawables_layer;
++static void present_drawables(CAMetalLayer *layer) {
++    uintptr_t p = (uintptr_t)(__bridge void *)layer;
++    if (!g_present_drawables || !p || atomic_load_explicit(&g_present_drawables_layer, memory_order_relaxed) == p) return;
++    if (atomic_exchange(&g_present_drawables_layer, p) == p) return;
++    if (nvn_present_drawables_needs_set(g_present_drawables, (unsigned long)layer.maximumDrawableCount)) layer.maximumDrawableCount = (NSUInteger)g_present_drawables;
++}
+ static _Atomic int g_present_link_env;   // Whether DM_PRESENT_LINK was set at startup
+ // Under g_pq_mu: the newest ticket the present queue has handed on: dropped, committed, or completed on the GPU. From then on the game may write the texture that present showed.
+ // That holds because only g_q4 reads a game texture, ahead of the game's later work: the present itself, a snapshot copy (snap_take), or with DM_PRESENT_QUEUE its copy (present_copy),
+@@ -2026,6 +2035,8 @@ static void mtl_init_once(void) {
+     g_dm_present_link = link ? atoi(link) : 1; if (g_dm_present_link < 0 || g_dm_present_link > 2) g_dm_present_link = 1; g_present_link_env = link != NULL;   // Default 1 (real-device same-process alternation: when load exceeds one display-link period, long frames 15% → 0 and frame intervals even out; no difference from 0 at a steady 60); DM_PRESENT_LINK=0 turns it off   // 1 = present on every tick of a 60 Hz display link; 2 = 120 Hz display link, the game presents a frame every other display-link tick (when behind, it can present on the next 8.33 ms display-link tick)
+     const char *latency = getenv("DM_PRESENT_LATENCY");
+     if (latency && atoi(latency) > 0) g_present_latency = atoi(latency);
++    g_present_drawables = nvn_present_drawables_env(getenv("DM_PRESENT_DRAWABLES"));   // 0606: 0 = the layer's own default
++    if (g_present_drawables) MLOG("present: the layer keeps at most %d drawables (DM_PRESENT_DRAWABLES)", g_present_drawables);
+     g_res_check_on = getenv("DM_RES_CHECK") != NULL;
+     g_dev = MTLCreateSystemDefaultDevice();
+     if (!g_dev) MDIE("no Metal device");
+@@ -37141,6 +37152,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
+     if (atomic_load(&g_gpu_lost) || atomic_load(&g_present_suspended)) return 0;
+     CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
+     if (!layer) return 0;
++    present_drawables(layer);   // 0606: DM_PRESENT_DRAWABLES
+     hud_layer(layer);   // draft 0508: DM_METAL_HUD through the layer (developerHUDProperties)
+ #if TARGET_OS_OSX
+     if (!layer.displaySyncEnabled) layer.displaySyncEnabled = YES;   // Windowed mode follows the display's vsync to prevent tearing
+@@ -37706,6 +37718,7 @@ void mtl_set_present_cap_fps(int fps) {
+     CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
+     pthread_mutex_lock(&g_pq_mu); g_link_owns_layer = 1; while (g_classic_busy) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu);   // Wait for the present thread to finish handing over the frame it holds
+     NvMetalDisplayLinkDelegate *delegate = [NvMetalDisplayLinkDelegate new];
++    present_drawables(layer);   // 0606: before the link takes the layer's drawables
+     CAMetalDisplayLink *link = [[CAMetalDisplayLink alloc] initWithMetalLayer:layer];
+     link.preferredFrameRateRange = link_range(g_link_mode);
+     link.preferredFrameLatency = link_latency(); MLOG("display link: frame latency %d (%s)", link_latency(), link_latency_why());
+diff --git a/dm/gfx/nvn/nvn_present_drawables.h b/dm/gfx/nvn/nvn_present_drawables.h
+new file mode 100644
+index 0000000..b848135
+--- /dev/null
++++ b/dm/gfx/nvn/nvn_present_drawables.h
+@@ -0,0 +1,18 @@
++// engine-patches-next only (0606): DM_PRESENT_DRAWABLES=2|3, the CAMetalLayer's maximumDrawableCount (pure C; dm/gfx/tests/t_present_drawables.c).
++// Unset or any other value: the layer keeps the system's default (3), as before. 2: one drawable fewer in flight, so a present cannot stand behind two others
++// (at most one frame less of queue between the game and the screen); the price is that nextDrawable, or the display link's next drawable, waits sooner when the
++// GPU or the compositor is late. 3: the system default, set explicitly.
++#ifndef NVN_PRESENT_DRAWABLES_H
++#define NVN_PRESENT_DRAWABLES_H
++
++static inline int nvn_present_drawables_env(const char *v) {   // 2 or 3; 0 = leave the layer as the system made it
++    if (!v || !v[0] || v[1]) return 0;
++    return v[0] == '2' ? 2 : v[0] == '3' ? 3 : 0;
++}
++
++// Whether the layer must be set: a request, and a count unlike the layer's (CAMetalLayer accepts only 2 or 3)
++static inline int nvn_present_drawables_needs_set(int want, unsigned long have) {
++    return (want == 2 || want == 3) && have != (unsigned long)want;
++}
++
++#endif
+diff --git a/dm/gfx/tests/t_present_drawables.c b/dm/gfx/tests/t_present_drawables.c
+new file mode 100644
+index 0000000..97a37e8
+--- /dev/null
++++ b/dm/gfx/tests/t_present_drawables.c
+@@ -0,0 +1,27 @@
++// engine-patches-next 0606: DM_PRESENT_DRAWABLES parsing and when the layer is set (nvn_present_drawables.h)
++#include "../nvn/nvn_present_drawables.h"
++#include <stdio.h>
++
++static int fails, checks;
++#define CHECK(what, cond) do { checks++; if (!(cond)) { fails++; printf("FAIL: %s\n", what); } } while (0)
++
++int main(void) {
++    CHECK("unset: the system's default", nvn_present_drawables_env(NULL) == 0);
++    CHECK("empty: the system's default", nvn_present_drawables_env("") == 0);
++    CHECK("2", nvn_present_drawables_env("2") == 2);
++    CHECK("3", nvn_present_drawables_env("3") == 3);
++    CHECK("1 is not a count the layer takes", nvn_present_drawables_env("1") == 0);
++    CHECK("4 is not a count the layer takes", nvn_present_drawables_env("4") == 0);
++    CHECK("0", nvn_present_drawables_env("0") == 0);
++    CHECK("22", nvn_present_drawables_env("22") == 0);
++    CHECK("2 with a trailing space", nvn_present_drawables_env("2 ") == 0);
++    CHECK("letters", nvn_present_drawables_env("two") == 0);
++    CHECK("no request: the layer is left alone", !nvn_present_drawables_needs_set(0, 3));
++    CHECK("2 on a layer at 3: set", nvn_present_drawables_needs_set(2, 3));
++    CHECK("2 on a layer already at 2: not set again", !nvn_present_drawables_needs_set(2, 2));
++    CHECK("3 on a layer at 2: set", nvn_present_drawables_needs_set(3, 2));
++    CHECK("3 on a layer at 3: nothing to do", !nvn_present_drawables_needs_set(3, 3));
++    CHECK("an out-of-range request is never set", !nvn_present_drawables_needs_set(4, 3));
++    printf("t_present_drawables: %d/%d checks passed\n", checks - fails, checks);
++    return fails != 0;
++}

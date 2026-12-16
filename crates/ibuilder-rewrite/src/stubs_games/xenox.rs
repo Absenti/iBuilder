@@ -18,6 +18,7 @@ pub static PORT: GamePort = GamePort {
         &[RulePort {
             stub: camera_step,
             find: None,
+            locate: None,
         }],
     )],
 };

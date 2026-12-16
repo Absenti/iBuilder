@@ -20,6 +20,9 @@ struct ExportSheet: View {
     @State private var didDefaultShaders = false
     @State private var didDefaultRomfs = false
     @State private var fileSaveFeedback: (text: String, ok: Bool)?
+    /// « Sauvegarde NAS »: the NAS the exported app sends its saves to ("" none), and whether its password or key goes into the IPA
+    @State private var nasSourceId = ""
+    @State private var nasWithSecret = false
 
     private let embedDefaultLimit: Int64 = 4 << 30
     private let sideloadLimit: Int64 = 4 << 30
@@ -55,6 +58,11 @@ struct ExportSheet: View {
                         .opacity(export.running ? 0.65 : 1)
                     if let plan = export.plan {
                         packageOptionsCard(plan)
+                            .disabled(export.running)
+                            .opacity(export.running ? 0.65 : 1)
+                    }
+                    if !nasTargets.isEmpty {
+                        nasCard
                             .disabled(export.running)
                             .opacity(export.running ? 0.65 : 1)
                     }
@@ -368,6 +376,59 @@ struct ExportSheet: View {
             )
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: - Sauvegarde NAS
+
+    /// The NAS a save can be sent to (key pinned, secret stored): the ones the exported app can take.
+    private var nasTargets: [GameSource] { uploads.targets.filter { $0.kind == .sftp } }
+
+    private var nasCard: some View {
+        let palette = CoverPalette.forItem(name: game.name, iconData: game.icon)
+        let chosen = nasTargets.first { $0.id == nasSourceId }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                SectionLabel(title: "Sauvegarde NAS")
+                InfoHintButton(
+                    title: "Sauvegarde NAS dans l'app exportée",
+                    message: "L'app exportée envoie ses sauvegardes sur cette NAS (dossier SaveBackups) après chaque partie, sans la reconfigurer : son adresse et la clé du serveur déjà vérifiée vont dans l'IPA. Sans le mot de passe dans l'IPA, l'app exportée le demande une seule fois et le garde dans son Trousseau."
+                )
+            }
+            HStack {
+                Text("NAS").font(Theme.body(14, .medium)).foregroundStyle(Theme.text)
+                Spacer()
+                Picker("NAS", selection: $nasSourceId) {
+                    Text("Aucune").tag("")
+                    ForEach(nasTargets) { s in Text(verbatim: s.name).tag(s.id) }
+                }
+                .pickerStyle(.menu)
+                .tint(palette.bright)
+                .accessibilityIdentifier("export-nas-picker")
+            }
+            if let chosen {
+                Text(verbatim: chosen.sftp?.label ?? chosen.location)
+                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.dim)
+                Toggle(isOn: $nasWithSecret) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Inclure le mot de passe").font(Theme.body(14, .medium)).foregroundStyle(Theme.text)
+                        Text(nasWithSecret
+                             ? "Le mot de passe (ou la clé) de la NAS est écrit dans l'IPA : ne partage jamais cet IPA."
+                             : "L'app exportée demandera le mot de passe une fois.")
+                            .font(Theme.body(11))
+                            .foregroundStyle(nasWithSecret ? Theme.warn : Theme.dim)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .toggleStyle(SwitchToggleStyle(tint: palette.bright))
+                .accessibilityIdentifier("export-nas-secret-toggle")
+            }
+        }
+        .padding(16)
+        .background(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .fill(Theme.surface)
+                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
+        )
     }
 
     // MARK: - Package Options (Design 2)
@@ -768,7 +829,8 @@ struct ExportSheet: View {
             embed: embed,
             withoutShaders: withoutShaders,
             withoutRomfs: (export.plan?.canOmitRomfs ?? false) && withoutRomfs,
-            entitlements: entitlements
+            entitlements: entitlements,
+            nasLink: nasSourceId.isEmpty ? nil : NASLink.make(sourceId: nasSourceId, withSecret: nasWithSecret)
         )
     }
 

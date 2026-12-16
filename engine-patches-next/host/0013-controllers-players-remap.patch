@@ -1,9 +1,3 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): DmGamepad.m: upstream applies DM_PAD_MAP (with GL / GR) before the slot; here the per-slot map (g_slotmap) after it
-# RE-CUT 2026-12-06 for engine-patches-next/host/: iOSBuilder paches/0013 (applied by scripts/build-host.sh / load/prebuild_loadable.sh to the engine tree or to a copy of one file); on 100a5f2fe9e5 (seedds/nxnative) + LNPANDY/NX2Apple e64ecbb (v1.5.4).
-# Re-cut note: RECUT: slot_map_load / capture / per-slot maps / Share button re-hooked into upstream's pad_report, pad_listen and controller connect paths
-#
-# --- header of the shipped patch (iOSBuilder paches/0013-controllers-players-remap.patch), unchanged ---
-
 diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
 index b439b1c..42573b5 100644
 --- a/dm/ios/Sources/DmGamepad.m

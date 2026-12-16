@@ -25,7 +25,7 @@ memmap2 = { workspace = true, optional = true }
 memchr = "2"
 # the kept cache's entries (`cache::encode_packed`): zstd frames, the C library the workspace already builds for iOS through hc-vfs and ibuilder-nup (`default-features = false`: no legacy
 # decoder, no dictionary builder, as in hc-vfs)
-zstd = { version = "0.13", default-features = false }
+zstd = { version = "0.14", default-features = false }
 # gzip pipeline records (`pso_manifest.tsv.gz`, dmsh_chain.table_pairs since nxnative 2b67b381): the pure Rust backend, as ibuilder-shadersplit (builds for iOS, already in the lock)
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # preserve_order: the translator's job json keeps the Python dict's insertion order (and so does the reflection); raw_value: the tool memo passes the translator the missed jobs' own JSON texts

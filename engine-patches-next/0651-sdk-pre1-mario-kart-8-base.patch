@@ -1,0 +1,102 @@
+Subject: [PATCH] 0651: NintendoSDK older than 1.0, and Mario Kart 8 Deluxe 1.0.0 without its update
+
+Mario Kart 8 Deluxe 1.0.0 is a 32-bit program built with NintendoSDK 0.12.16.
+Two things stopped it before its first picture:
+
+- dm_sdk_major read "0" from the version string, which is also its answer for
+  "unknown", so everything that follows the SDK took the newest SDKs' side
+  (crash after the shared font load). An SDK older than 1.0 now counts as 1,
+  and dm_sdk_pre1 tells it apart.
+- its NVN check wants device API major 52, minor 32 or more (main+0x988240)
+  and creates no device otherwise; it was given 55.15. A pre-1.0 SDK now gets
+  52.32.
+
+dm/games/0100152000022000/game.tsv lists that build (v0) with its seven
+modules, and "arch 32", which only says that 32-bit executables of this title
+are supported: the updates are 64-bit and are detected from their own files.
+package and shader_versions stay on the updates, which the app recommends.
+
+Played on a Mac without the update: menus, a whole race of Mushroom Cup, its
+results and the start of the next course, at 60 fps. Mii heads are blank.
+
+--- a/dm/games/0100152000022000/game.tsv
++++ b/dm/games/0100152000022000/game.tsv
+@@ -10,6 +10,8 @@
+ # ---- Identity ----
+ title_id	0100152000022000
+ program_id	0100152000022000
++# the base game 1.0.0 is a 32-bit ARM program (SDK 0.12.16, translated ahead of time); the updates are 64-bit and unaffected by this row
++arch	32
+ 
+ # ---- App ----
+ # Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID (build_ipa.sh / NSP script)
+@@ -21,12 +23,13 @@
+ # both merged update copies are extracted; the base game's own build IDs are added when needed
+ build	v1441792	4.0.0	main=2c336a9bcf79c3040ce506cdd391b578	subsdk0=d9de423efc1512328c3c05378c7cb031	sdk=ba520906609c503227871a314a94fb5f
+ build	v1507328	4.0.1	main=158c0c7399aabd7bf83795c2ef3484c7	subsdk0=d9de423efc1512328c3c05378c7cb031	sdk=ba520906609c503227871a314a94fb5f
++build	v0	1.0.0	main=c5b39b5b7c62a88ec25fa897858c874e	subsdk0=5b109840874bb2c4aaf79d658314a918	subsdk1=65fb977974677204abf177847587ab2e	subsdk2=fc36857da0c342fab0755da8d911584e	subsdk3=df815b134bed7daafd826286d2e003cd	subsdk4=db90ec869d595dd3bb6a55753a0b59cc	sdk=66c55bf0d8b166f81ac71bfc179191fd
+ package	v1507328
+ shader_versions	v1441792 v1507328
+ 
+ # ---- Files ----
+-# every module main imports from
+-modules	main subsdk0 sdk
++# every module main imports from; the updates have main, subsdk0 and sdk only (the build rows)
++modules	main subsdk0 subsdk1 subsdk2 subsdk3 subsdk4 sdk
+ romfs_marker	UI/cmn/movie/StaffCredits.mp4
+ zip_store	.bfres:.bfstm:.bslnk:.mp4:.ptcl:.sarc:.szs:.webm:.metallib
+ 
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -201,6 +201,7 @@
+ // The NVN API version the game's own driver would report follows its SDK: games check it and create no device on a mismatch. SDK 10 and older are API 53 (Super Mario 3D World 10.4,
+ // Age of Calamity 9.6, Link's Awakening 8, Odyssey 7.3, Three Houses 6.5); SDK 11 and later take 55.15
+ __attribute__((weak)) int dm_sdk_major(void) { return 0; }   // loader.c; graphics unit tests have no loader
++__attribute__((weak)) int dm_sdk_pre1(void) { return 0; }
+ __attribute__((weak)) int dm_sdk_ounce(void) { return 0; }
+ __attribute__((weak)) int dm_sdk_nvn1_minor(void) { return -1; }
+ __attribute__((weak)) int dm_sdk_nvn2_item(unsigned item, int *out) { (void)item; (void)out; return 0; }
+@@ -212,6 +213,7 @@
+     // only then: Donkey Kong Bananza (SDK 20.5.19) major == 231 and minor >= 30 (main+0x5c61a4), Splatoon Raiders (SDK 21.4.4) minor >= 39 (main+0x31b86b0)
+     int m = dm_sdk_major();
+     if (dm_sdk_ounce()) { api[0] = 231; if (!dm_sdk_nvn2_item(1, &api[1])) api[1] = g_devinfo2[1]; }
++    else if (dm_sdk_pre1()) { api[0] = 52; api[1] = 32; }   // Mario Kart 8 Deluxe 1.0.0 (SDK 0.12.16) requires major == 52 and minor >= 32 (main+0x988240)
+     else if (DM_SDK_OLD(m)) { api[0] = 53; int minor = dm_sdk_nvn1_minor(); api[1] = minor >= 0 ? minor : 313; }
+     else { api[0] = g_devinfo[0]; api[1] = g_devinfo[1]; }
+     LOG("[nvn] device API %d.%d (SDK %d%s)", api[0], api[1], m, dm_sdk_ounce() ? ", Switch 2" : "");
+--- a/dm/host/dm.h
++++ b/dm/host/dm.h
+@@ -209,6 +209,7 @@
+ void *module_sym(module_t *m, const char *name);
+ int dm_sdk_modules(module_t **out, int max);   // modules holding Nintendo's SDK: sdk first, then subsdk0, subsdk1, ... (loader.c)
+ int dm_sdk_major(void);   // SDK major version from the SDK modules' version string (loader.c); 0 = unknown
++int dm_sdk_pre1(void);    // whether that version is older than 1.0 (dm_sdk_major answers 1 for it)
+ int dm_sdk_ounce(void);   // 1 when an SDK module was built for the Switch 2 (its spec string "spec: Ounce", loader.c)
+ int dm_sdk_nvn1_minor(void);   // the minor version from older NVN's own nvnDeviceGetInteger switch, or -1 if its layout is unrecognized
+ int dm_sdk_nvn2_item(unsigned item, int *out);   // a constant NVN2's own nvnDeviceGetInteger answers for item, read from the SDK modules (loader.c); 0 when it has none
+--- a/dm/host/loader.c
++++ b/dm/host/loader.c
+@@ -247,7 +247,8 @@
+ // SDK major version, from the version string the SDK's libraries keep in the SDK modules' read-only data ("NintendoSDK_nnSdk-10_4_0"; SDK 12 spells it NintendoSdk_;
+ // Switch 2 SDKs name a variant first: "NintendoSdk_nnSdk-Generic_20_5_19", Donkey Kong Bananza).
+ // Behaviour that follows the SDK version is decided by it (the NVN API version, the shared-font layout), not by the game profile. 0 = no SDK module or no version string
+-static int g_sdk_major = -1;
++static int g_sdk_major = -1, g_sdk_pre1;
++int dm_sdk_pre1(void) { dm_sdk_major(); return g_sdk_pre1; }
+ int dm_sdk_major(void) {
+     if (g_sdk_major >= 0) return g_sdk_major;
+     g_sdk_major = 0;
+@@ -260,7 +261,12 @@
+             const char *v = p + 7;
+             while (v < e && ((*v >= 'A' && *v <= 'Z') || (*v >= 'a' && *v <= 'z'))) v++;   // a variant name ("Generic") and its '_'
+             if (v > p + 7 && v < e && *v == '_') v++;
+-            if (v < e && *v >= '0' && *v <= '9') { g_sdk_major = atoi(v); LOG("sdk: NintendoSDK nnSdk-%.20s (major %d, in %s)", p + 7, g_sdk_major, ms[i]->name); break; }
++            if (v < e && *v >= '0' && *v <= '9') {
++                // The SDKs from before 1.0 (Mario Kart 8 Deluxe 1.0.0: nnSdk-0_12_16) count as SDK 1: 0 is the answer for "unknown", which takes the newer SDKs' side
++                g_sdk_major = atoi(v); LOG("sdk: NintendoSDK nnSdk-%.20s (major %d, in %s)", p + 7, g_sdk_major, ms[i]->name);
++                if (!g_sdk_major) { g_sdk_pre1 = 1; g_sdk_major = 1; }
++                break;
++            }
+         }
+     }
+     if (!g_sdk_major) LOG("[RED] sdk: no SDK version string in the SDK modules; SDK-dependent behaviour takes the newer SDKs' side");

@@ -182,4 +182,42 @@ enum UpdateSelectionLogic {
             return needsRebuild(stampText: text, stampModifiedAt: mod, currentUpdate: currentUpdate)
         }
     }
+
+    /// « Mise à jour recommandée »: the base game is there without its update while its profile knows a newer version. A recommendation only: the
+    /// build and « Jouer » stay available (`preflight.rs` `unknown-build` is a warning).
+    struct Recommendation: Equatable {
+        /// what the profile calls that version (`1.0.2`); nil when it has no readable one, or when only a source says that an update exists
+        let version: String?
+    }
+
+    /// - `gameTsv`: the game's table, nil when it has none.
+    /// - `buildIds`: the build ids of the built game's modules (empty when not built yet).
+    /// - `hasUpdate`: an update is installed beside the game, or went into its build.
+    /// - `fileHasUpdate`: the game's own file carries an update (a merged XCI); nil when it could not be read. Unknown is never taken for « none »:
+    ///   only a build the profile names as its base then recommends anything.
+    /// - `sourceHasUpdate`: a NAS source holds an update of this game.
+    static func recommendation(gameTsv: String?, buildIds: [String], hasUpdate: Bool, fileHasUpdate: Bool?, sourceHasUpdate: Bool) -> Recommendation? {
+        guard !hasUpdate, fileHasUpdate != true else { return nil }
+        let ids = buildIds.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty }
+        var newest: (raw: UInt32, label: String)?
+        var runs: UInt32?
+        for line in (gameTsv ?? "").split(whereSeparator: \.isNewline) where line.hasPrefix("build\t") {
+            let row = line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+            let cols = row.split(separator: "\t", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard cols.count >= 3, cols[1].hasPrefix("v"), let raw = UInt32(cols[1].dropFirst()) else { continue }
+            if raw >= (newest?.raw ?? 0) { newest = (raw, cols[2]) }
+            let mains = cols.dropFirst(3).flatMap { $0.split(separator: " ") }.filter { $0.hasPrefix("main=") }.map { $0.dropFirst(5).lowercased() }
+            if mains.contains(where: { m in !m.isEmpty && ids.contains { $0.hasPrefix(m) || m.hasPrefix($0) } }) { runs = max(runs ?? 0, raw) }
+        }
+        if let runs {
+            guard runs == 0 else { return nil }   // an updated build the profile knows, whatever files are left
+        } else if fileHasUpdate == nil {
+            return nil
+        }
+        if let newest, newest.raw > 0 {
+            // a label such as `v131072` is not a version a player can look for
+            return Recommendation(version: newest.label.contains(".") ? newest.label : nil)
+        }
+        return sourceHasUpdate ? Recommendation(version: nil) : nil
+    }
 }

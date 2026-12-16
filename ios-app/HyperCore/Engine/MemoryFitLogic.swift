@@ -148,3 +148,49 @@ enum MemoryFitLogic {
         return String(localized: "Mémoire insuffisante : \(s)")
     }
 }
+
+/// Pre-launch physical memory purge (mirrors NX2Apple's `DM_MEM_PURGE_MB`): touches anonymous chunks up to `capMB`
+/// while leaving at least `minHeadroomMB` (1200 MiB) of `os_proc_available_memory()`, then unmaps every chunk before
+/// the game framework loads. Opt-in via `mem_purge_mb` in `settings.tsv` (`0` = off, `2048`, `4096`).
+enum PreLaunchMemoryPurge {
+    static let chunkBytes = 16 * 1024 * 1024
+    static let minHeadroomBytes: UInt64 = 1200 * 1024 * 1024
+    static let maxCapMB = 4096
+
+    /// Pure planner: how many 16 MiB chunks to touch given `capMB` and current `availableBytes`.
+    static func plannedChunks(capMB: Int, availableBytes: UInt64) -> Int {
+        let clampedCap = min(max(capMB, 0), maxCapMB)
+        guard clampedCap > 0, availableBytes > minHeadroomBytes else { return 0 }
+        let budgetBytes = min(UInt64(clampedCap) * 1024 * 1024, availableBytes - minHeadroomBytes)
+        return Int(budgetBytes / UInt64(chunkBytes))
+    }
+
+    #if os(iOS)
+    /// Runs the purge synchronously before loading the game framework, returning how many MiB were purged.
+    @discardableResult
+    static func run(capMB: Int) -> Int {
+        guard capMB > 0 else { return 0 }
+        let clampedCap = min(capMB, maxCapMB)
+        let pageSize = Int(getpagesize())
+        var mappings: [UnsafeMutableRawPointer] = []
+        var touchedMB = 0
+        defer {
+            for ptr in mappings { munmap(ptr, chunkBytes) }
+        }
+        while touchedMB < clampedCap {
+            let avail = UInt64(os_proc_available_memory())
+            guard avail > minHeadroomBytes + UInt64(chunkBytes) else { break }
+            guard let ptr = mmap(nil, chunkBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
+                  ptr != MAP_FAILED else { break }
+            mappings.append(ptr)
+            var off = 0
+            while off < chunkBytes {
+                ptr.storeBytes(of: UInt8(1), toByteOffset: off, as: UInt8.self)
+                off += pageSize
+            }
+            touchedMB += chunkBytes / (1024 * 1024)
+        }
+        return touchedMB
+    }
+    #endif
+}

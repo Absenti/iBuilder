@@ -119,10 +119,12 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+type PackageSlot = std::sync::Arc<std::sync::OnceLock<Result<std::sync::Arc<Package>, String>>>;
+
 /// The packages of a split folder, opened when a shader of one is first asked for (`rec_of`)
 pub struct Packages {
     dir: PathBuf,
-    open: Mutex<HashMap<String, std::sync::Arc<Package>>>,
+    open: Mutex<HashMap<String, PackageSlot>>,
 }
 
 impl Packages {
@@ -134,16 +136,19 @@ impl Packages {
     }
 
     pub fn package(&self, name: &str) -> Result<std::sync::Arc<Package>, String> {
-        let mut g = self.open.lock().unwrap();
-        if let Some(p) = g.get(name) {
-            return Ok(p.clone());
-        }
-        let path = self.dir.join(name);
-        let p = std::sync::Arc::new(
-            Package::open(&path).map_err(|e| format!("{}: {e}", path.display()))?,
-        );
-        g.insert(name.to_string(), p.clone());
-        Ok(p)
+        let cell = {
+            let mut g = self.open.lock().unwrap();
+            g.entry(name.to_string())
+                .or_insert_with(|| std::sync::Arc::new(std::sync::OnceLock::new()))
+                .clone()
+        };
+        cell.get_or_init(|| {
+            let path = self.dir.join(name);
+            Package::open(&path)
+                .map(std::sync::Arc::new)
+                .map_err(|e| format!("{}: {e}", path.display()))
+        })
+        .clone()
     }
 
     /// `rec_of`'s record; the error is the Python's `sys.exit` text
@@ -213,5 +218,32 @@ mod tests {
         assert_eq!(hex(&[0x0a, 0xff]), "0aff");
         assert_eq!(unhex("0aff"), Some(vec![0x0a, 0xff]));
         assert_eq!(unhex("0"), None);
+    }
+
+    #[test]
+    fn packages_concurrent_open_shares_single_loaded_package() {
+        let dir = std::env::temp_dir().join(format!("ibsb-pkgs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("p.bin");
+        let mut data = vec![0u8; 64];
+        data[..8].copy_from_slice(MARKER);
+        data[8..16].copy_from_slice(&[0xab; 8]);
+        File::create(&p).unwrap().write_all(&data).unwrap();
+
+        let pkgs = std::sync::Arc::new(Packages::new(&dir));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let pkgs = pkgs.clone();
+                std::thread::spawn(move || {
+                    let pk = pkgs.package("p.bin").unwrap();
+                    assert_eq!(pk.len(), 1);
+                    std::sync::Arc::as_ptr(&pk) as usize
+                })
+            })
+            .collect();
+        let ptrs: Vec<usize> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(ptrs.iter().all(|&ptr| ptr == ptrs[0]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

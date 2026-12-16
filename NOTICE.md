@@ -73,23 +73,40 @@ Absenti, see [LICENSE](LICENSE)):
 
 ## 4. Rust dependencies
 
-The 29 workspace crates are this project's own code. 27 are MIT (`license.workspace = true`); `hc-keys` is
-`MIT OR Apache-2.0`; `crates/ibuilder-lzham` is `Unlicense` and vendors LZHAM's decompressor
-(`crates/ibuilder-lzham/vendor/`, Rich Geldreich, released to the public domain: see `vendor/LICENSE`).
+The 31 workspace crates are this project's own code, except the two vendored decoders below. 27 are MIT
+(`license.workspace = true`); `hc-keys` is `MIT OR Apache-2.0`; `crates/ibuilder-lzham` is `Unlicense` and vendors
+LZHAM's decompressor (`crates/ibuilder-lzham/vendor/`, Rich Geldreich, released to the public domain: see `vendor/LICENSE`).
 
-`Cargo.lock` pins 233 external packages. This table groups their licenses as `cargo metadata --format-version 1` reports
+The built-in Oodle / LZ5 decoder of stage 3 (`crates/ibuilder-shadersplit/src/builtin_oodle.rs`, tried before the game's
+own decoder) uses two vendored decoders:
+
+* `crates/ibuilder-lz5`: LZ5 2.0.1 (<https://github.com/inikep/lz5>, branch `lz5_v2.0`), Przemyslaw Skibinski and
+  Yann Collet, BSD-2-Clause (`vendor/LICENSE`; its FSE / Huff0 entropy coder is BSD-2-Clause too). Files unchanged, symbols
+  renamed through a prefix header (`vendor/README.md`).
+* `crates/ibuilder-ooz`: oozextract 0.5.7 (<https://github.com/lvlvllvlvllvlvl/oozextract>), published on crates.io under
+  MIT, with its panics turned into errors (`README.md`). **Check upstream:** oozextract describes itself as a port of
+  powzix/ooz (<https://github.com/powzix/ooz>), whose sources are GPL-3.0-or-later; whether the port is a derived work
+  under that license is not settled by this repository.
+
+The other compression wrappers (`crates/ibuilder-shadersplit/src/codecs.rs`) are this project's own code, except Brotli
+(`brotli-decompressor`) and XZ (`lzma-rs`), in the table below. The LZ2K decoder is written from the specification of
+<https://github.com/LunaticInAHat/liblz2k> (The Unlicense).
+
+`Cargo.lock` pins 236 external packages. This table groups their licenses as `cargo metadata --format-version 1` reports
 them for the whole graph (every target platform, so it includes packages the iOS build never compiles, such as `r-efi`
 for UEFI or `wasi`). Run the same command again to regenerate it; a dependency update can change it.
 
 | License expression | Packages | Crates (when few) |
 |---|---|---|
-| `MIT OR Apache-2.0` | 135 | |
-| `Apache-2.0 OR MIT` | 48 | |
+| `MIT OR Apache-2.0` | 131 | |
+| `Apache-2.0 OR MIT` | 49 | |
 | `MIT` | 19 | bytes, capstone-sys, cfg_aliases, dashmap, data-encoding, fancy-regex, lz4_flex, lzma-rs, mio, nix, redox_syscall, ruzstd, simd-adler32, slab, tokio, tokio-macros, tokio-util, twox-hash, zmij |
 | `Unlicense OR MIT` | 6 | aho-corasick, byteorder, jiff, jiff-core, jiff-static, memchr |
-| `BSD-3-Clause` | 5 | curve25519-dalek, ed25519-dalek, subtle, zstd, zstd-safe |
+| `BSD-3-Clause` | 7 | alloc-no-stdlib, alloc-stdlib, curve25519-dalek, ed25519-dalek, subtle, zstd, zstd-safe |
 | `Apache-2.0` | 5 | pageant, russh, russh-cryptovec, russh-sftp, russh-util |
 | `MIT/Apache-2.0` (old spelling of MIT OR Apache-2.0) | 4 | curve25519-dalek-derive, ff, filetime, group |
+| `BSD-3-Clause/MIT` (old spelling of BSD-3-Clause OR MIT) | 1 | brotli-decompressor |
+| `Zlib OR Apache-2.0 OR MIT` | 3 | bytemuck, safe_arch, wide |
 | `Zlib` | 2 | foldhash, zlib-rs |
 | `0BSD OR MIT OR Apache-2.0` | 1 | adler2 |
 | `MIT OR Apache-2.0 OR BSD-1-Clause` | 1 | fiat-crypto |
@@ -101,7 +118,7 @@ for UEFI or `wasi`). Run the same command again to regenerate it; a dependency u
 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | 1 | wasi (WASI targets only) |
 | `BSD-3-Clause AND BSD-2-Clause` | 1 | zstd-sys (bundles the zstd C library) |
 
-**Copyleft check.** No expression is GPL, AGPL or MPL. The only LGPL mention is `r-efi`'s third option; it is
+**Copyleft check.** No expression is GPL, AGPL or MPL (see the oozextract caveat above for `crates/ibuilder-ooz`). The only LGPL mention is `r-efi`'s third option; it is
 offered next to MIT and Apache-2.0, and `r-efi` is not in the dependency graph of `aarch64-apple-darwin` or
 `aarch64-apple-ios` anyway. Every expression offers a permissive option.
 
@@ -111,19 +128,19 @@ compiles the zstd C library (BSD).
 
 ### 4b. The SFTP client (`crates/ibuilder-sftp`, Réglages › Sources › NAS)
 
-`ibuilder-sftp` is MIT like the other workspace crates. It depends on **russh 0.65** (with `russh-cryptovec`, `russh-util`) and
+`ibuilder-sftp` is MIT like the other workspace crates. It depends on **russh 0.66** (with `russh-cryptovec`, `russh-util`) and
 **russh-sftp 4** (Apache-2.0, <https://github.com/warp-tech/russh>, <https://github.com/AspectUnk/russh-sftp>), pure Rust,
-built with the `ring` backend (`default-features = false`, features `ring`, `flate2`, `rsa`: the default `aws-lc-rs` backend
+built with the `ring` backend (`default-features = false`, features `ring`, `flate2` and the optional algorithms listed in its `Cargo.toml`: the default `aws-lc-rs` backend
 needs cmake and a C++ toolchain). No system SSH library is linked. Apache-2.0 asks that its license text and notices travel
 with a redistribution: this entry is where they are named. Licenses read with `cargo metadata --format-version 1
---filter-platform aarch64-apple-ios` for what only this crate brings (147 packages, the RustCrypto family, tokio and futures):
-`MIT OR Apache-2.0` 77, `Apache-2.0 OR MIT` 41, `MIT` 10 (bytes, dashmap, data-encoding, mio, nix, simd-adler32, slab, tokio,
+--filter-platform aarch64-apple-ios` for what only this crate brings (148 packages, the RustCrypto family, tokio and futures):
+`MIT OR Apache-2.0` 77, `Apache-2.0 OR MIT` 42, `MIT` 10 (bytes, dashmap, data-encoding, mio, nix, simd-adler32, slab, tokio,
 tokio-macros, tokio-util), `Unlicense OR MIT` 4, `Apache-2.0` 4 (russh, russh-cryptovec, russh-sftp, russh-util),
 `BSD-3-Clause` 3 (curve25519-dalek, ed25519-dalek, subtle), `MIT/Apache-2.0` 2, and one each of `Apache-2.0 AND ISC` (**ring**,
 whose C and assembly come from BoringSSL: its own `LICENSE` names the OpenSSL and ISC terms, **check upstream** for the exact
 text of the version pinned in `Cargo.lock`), `ISC` (untrusted), `Zlib` (zlib-rs), `MIT OR Zlib OR Apache-2.0` (miniz_oxide),
 `0BSD OR MIT OR Apache-2.0` (adler2) and `(MIT OR Apache-2.0) AND Unicode-3.0` (unicode-ident). No GPL, AGPL, LGPL or MPL.
-`russh` depends on `ssh-key 0.7.0-rc.12`, a release candidate of the RustCrypto `ssh-key` crate: a version to revisit when
+`russh` depends on `ssh-key 0.7.0-rc.13`, a release candidate of the RustCrypto `ssh-key` crate: a version to revisit when
 a final one ships.
 
 ## 5. Fonts

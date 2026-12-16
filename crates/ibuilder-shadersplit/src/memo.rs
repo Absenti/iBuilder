@@ -89,6 +89,54 @@ impl JobMemo {
         }
         self.runs.fetch_add(1, Ordering::Relaxed);
     }
+
+    /// Computes a deterministic fingerprint over the split's input identity (version, game id, and
+    /// `(label, byte_len, mtime_secs)` for every RomFS/update/DLC/main input).
+    pub fn fingerprint(split_ver: &str, game_id: &str, inputs: &[(&str, u64, u64)]) -> String {
+        let mut h = Sha256::new();
+        h.update(b"SSFP01\0");
+        h.update((split_ver.len() as u64).to_le_bytes());
+        h.update(split_ver.as_bytes());
+        h.update((game_id.len() as u64).to_le_bytes());
+        h.update(game_id.as_bytes());
+        let mut sorted: Vec<(&str, u64, u64)> = inputs.to_vec();
+        sorted.sort_unstable();
+        h.update((sorted.len() as u64).to_le_bytes());
+        for (label, len, mtime) in sorted {
+            h.update((label.len() as u64).to_le_bytes());
+            h.update(label.as_bytes());
+            h.update(len.to_le_bytes());
+            h.update(mtime.to_le_bytes());
+        }
+        crate::bytes::hex(&h.finalize()[..16])
+    }
+
+    /// Validates that `self.folder` matches `expected_fp`. If a different fingerprint is recorded
+    /// (game update, DLC added/removed, or reader version bump), stale `.job` files are purged so
+    /// the folder can be safely kept across rebuilds without returning stale scan results.
+    /// Returns `true` if the existing cache matched, `false` if it was invalidated/initialized.
+    pub fn validate_or_invalidate(&self, expected_fp: &str) -> std::io::Result<bool> {
+        let fp_path = self.folder.join("scan-fingerprint.txt");
+        if let Ok(existing) = fs::read_to_string(&fp_path)
+            && existing.trim() == expected_fp
+        {
+            return Ok(true);
+        }
+        if let Ok(entries) = fs::read_dir(&self.folder) {
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let s = name.to_string_lossy();
+                if s.ends_with(".job") || s.contains(".tmp") {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+        write_atomic(&fp_path, |w| {
+            w.write_all(expected_fp.as_bytes())?;
+            w.write_all(b"\n")
+        })?;
+        Ok(false)
+    }
 }
 
 /// Writes `path` whole or not at all (review r2, N7): what `fill` writes goes to `<path>.part` in the same folder, and that is renamed over `path` once it is complete and flushed. On any failure the
@@ -481,6 +529,27 @@ mod tests {
             assert_eq!(fs::read(d.join("t.tsv")).unwrap(), b"old");
         }
         assert!(no_part(&d));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn scan_fingerprint_reuses_matching_cache_and_invalidates_on_change() {
+        let d = dir("fp");
+        let memo = JobMemo::open(&d).unwrap();
+        let fp1 = JobMemo::fingerprint("v1", "0100ABCD", &[("base", 1000, 42)]);
+        assert!(!memo.validate_or_invalidate(&fp1).unwrap());
+        memo.put("k1", &[FileResult::empty("a.bin")]);
+        assert!(memo.get("k1").is_some());
+
+        // Same fingerprint: cache stays warm.
+        assert!(memo.validate_or_invalidate(&fp1).unwrap());
+        assert!(memo.get("k1").is_some());
+
+        // Update / DLC change: fingerprint changes, stale .job entries are purged.
+        let fp2 = JobMemo::fingerprint("v1", "0100ABCD", &[("base", 1000, 42), ("dlc1", 500, 99)]);
+        assert_ne!(fp1, fp2);
+        assert!(!memo.validate_or_invalidate(&fp2).unwrap());
+        assert!(memo.get("k1").is_none());
         let _ = fs::remove_dir_all(&d);
     }
 }

@@ -1,0 +1,198 @@
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index fbb1bd0..61792ae 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -11332,6 +11332,69 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
+     defer_obj_release(root);
+     return fresh_view ? fresh_view : fresh;
+ }
++// ---------- engine-patches-next/0612, DM_TEX_LOSSY=0|1: private colour render targets made with lossy compression ----------
++// Metal's lossy framebuffer compression (MTLTextureCompressionTypeLossy, iOS 15 / macOS 12.5, Apple8 GPUs: A15 and later, M2 and later) keeps a texture in a compressed form whose
++// size is fixed and smaller (Apple: "will guarantee both reduced bandwidth usage and reduced storage requirements"), at the cost of precision where neighbouring values are unrelated.
++// Metal's rules (MTLTexture.h): private storage, allowGPUOptimizedContents, no PixelFormatView / ShaderWrite / ShaderAtomic usage, no 1D or texture buffer, and only some formats.
++// This engine's scope is narrower still: an NVN render target (COMPRESSIBLE flag) in a GPU-only pool (CPU_NO_ACCESS: no CPU read sees the precision loss), no DISPLAY / VIDEO_DECODE
++// / LINEAR / LINEAR_RENDER_TARGET / SPARSE / IMAGE flag, a plain 2D texture (no array, no multisample, no 3D or cube), a colour format of lossy_format_ok (RGBA16F, R11G11B10F,
++// RGB10A2, R16F, RG16F; not RGBA8 / BGRA8, whose sRGB twins are views of the same texture, not depth, stencil, integer or block formats), and only where
++// tex_mtl_ makes a standalone texture (never a storage pair's or an image family's shared heap, never a recycled heap: rh_texture is skipped for it). When Metal returns nil
++// the texture is made lossless as before (counted). Upgrades (tex_upgrade: ShaderWrite added for an image binding) make a lossless texture from it, as Metal requires.
++//   unset or 0   off: the default
++//   1            on, when the device and OS support it (else one line says why and it stays off)
++// Lines: one at start, the first 8 lossy textures and every power of two (count and bytes)
++static int g_lossy_mode = -1;
++static _Atomic uint64_t g_lossy_n, g_lossy_bytes, g_lossy_fail;
++static int lossy_device_ok(void) {
++    if (@available(iOS 15.0, macOS 12.5, *)) {
++        return g_dev && [g_dev supportsFamily:MTLGPUFamilyApple8] && [MTLTextureDescriptor instancesRespondToSelector:@selector(setCompressionType:)];
++    }
++    return 0;
++}
++static int lossy_on(void) {
++    if (g_lossy_mode < 0) {
++        const char *e = getenv("DM_TEX_LOSSY"); int m = e && atoi(e) > 0;
++        if (m && !lossy_device_ok()) { MLOG("DM_TEX_LOSSY=1: off, this GPU or OS has no lossy texture compression (needs an Apple8 GPU family: A15 / M2 or later, iOS 15 / macOS 12.5)"); m = 0; }
++        else if (m) MLOG("DM_TEX_LOSSY=1: private colour render targets (RGBA16F / R11G11B10F / RGB10A2 / R16F / RG16F) made with lossy compression (engine-patches-next/0612)");
++        g_lossy_mode = m;
++    }
++    return g_lossy_mode;
++}
++static int lossy_format_ok(MTLPixelFormat pf) {
++    switch (pf) {
++    case MTLPixelFormatRGBA16Float: case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float:
++        return 1;   // (kept to the HDR formats: Metal asserts, rather than returning nil, on a format the device cannot compress lossily, and no call says which ones it can)
++    default: return 0;
++    }
++}
++// Whether t's descriptor d may take lossy compression (the switch and the device aside): a pure function of both, for the unit test
++static int lossy_eligible(const tex_t *t, MTLTextureDescriptor *d) {
++    if (!t || !d || !t->pool || !(t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE)) return 0;
++    if (!(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || nvn_sparse_pool(t->pool)) return 0;
++    if (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_IMAGE)) return 0;
++    if (t->d.target != NVN_TEXTURE_TARGET_2D || t->d.samples > 1 || fmt_depth(t->d.format)) return 0;
++    if (d.textureType != MTLTextureType2D || d.sampleCount > 1 || d.arrayLength > 1 || d.storageMode != MTLStorageModePrivate) return 0;
++    if (!(d.usage & MTLTextureUsageRenderTarget) || (d.usage & (MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView | (MTLTextureUsage)0x0020))) return 0;   // 0x20: ShaderAtomic
++    return lossy_format_ok(d.pixelFormat);
++}
++// tex_mtl_'s standalone texture: lossy when eligible, nil otherwise (the caller makes it as before)
++static id<MTLTexture> lossy_texture(const tex_t *t, MTLTextureDescriptor *d) {
++    if (lossy_on() <= 0 || !lossy_eligible(t, d)) return nil;
++    id<MTLTexture> mt = nil;
++    if (@available(iOS 15.0, macOS 12.5, *)) {
++        MTLTextureDescriptor *l = [d copy];
++        l.allowGPUOptimizedContents = YES; l.compressionType = MTLTextureCompressionTypeLossy;
++        mt = [g_dev newTextureWithDescriptor:l];
++        if (mt && mt.compressionType != MTLTextureCompressionTypeLossy) mt = nil;   // (made lossless after all: the caller's path, recyclable heap included)
++    }
++    if (!mt) { atomic_fetch_add(&g_lossy_fail, 1); return nil; }
++    uint64_t n = atomic_fetch_add(&g_lossy_n, 1) + 1, b = atomic_fetch_add(&g_lossy_bytes, mt.allocatedSize) + mt.allocatedSize;
++    if (n <= 8 || !(n & (n - 1)))
++        MLOG("DM_TEX_LOSSY: %llu lossy render targets so far (%.1f MB allocated, %llu made lossless after Metal refused); ser=%llu %ux%u format %#x Metal format %lu", (unsigned long long)n,
++             b / 1048576.0, (unsigned long long)atomic_load(&g_lossy_fail), (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (unsigned long)d.pixelFormat);
++    return mt;
++}
+ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<MTLTexture> __strong *owned) {
+     tex_t *t = (tex_t *)ct;
+     if (!t || !t->serial) return NULL;
+@@ -11551,7 +11614,8 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
+         if (!mt) {
+             int prev_scope = t_oom_trim_scoped;
+             t_oom_trim_scoped = 1;
+-            mt = rh_texture(t, d); if (!mt) mt = [g_dev newTextureWithDescriptor:d];
++            mt = g_lossy_mode ? lossy_texture(t, d) : nil;   // 0612 DM_TEX_LOSSY: a private colour render target with lossy compression (never in a recycled heap)
++            if (!mt) mt = rh_texture(t, d); if (!mt) mt = [g_dev newTextureWithDescriptor:d];
+             if (!mt && oom_trim_retry("tex_mtl")) { mt = rh_texture(t, d); if (!mt) mt = [g_dev newTextureWithDescriptor:d]; }
+             t_oom_trim_scoped = prev_scope;
+             if (mt) { res_add(mt); int filled = 0; if (!bcp_up_fill(t, mt)) { filled = tex_init_fill(t, mt); if (!filled) { uint32_t apf; tex_zero_fill(mt, bc_astc(t, &apf)); } }
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 443247f..e8916f8 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1018,6 +1018,12 @@ t_pass_trim: t_pass_trim.m $(MTL_T_DEP)
+ check_t_pass_trim: t_pass_trim
+ 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert ./t_pass_trim
+ 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert ./t_pass_trim
++# engine-patches-next/0612: DM_TEX_LOSSY, private colour render targets with lossy compression (Apple8 GPUs; elsewhere it checks the scope and that nothing changes)
++t_tex_lossy: t_tex_lossy.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_tex_lossy.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_tex_lossy
++check_t_tex_lossy: t_tex_lossy
++	MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert ./t_tex_lossy
+ # engine-patches/0544: DM_NVN_MEMLESS_AB, the A/B capture (shots + log.txt in /tmp/t_memless_ab-pso<c>-enc<e>, the input of hc-validate's ab-check --memless-ab)
+ t_memless_ab: t_memless_ab.m $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_memless_ab.m $(MTL_T_SRC) $(FW)
+diff --git a/dm/gfx/tests/t_tex_lossy.m b/dm/gfx/tests/t_tex_lossy.m
+new file mode 100644
+index 0000000..d18131f
+--- /dev/null
++++ b/dm/gfx/tests/t_tex_lossy.m
+@@ -0,0 +1,91 @@
++// DM_TEX_LOSSY (engine-patches-next/0612): private colour render targets made with Metal's lossy compression where the GPU has it (Apple8: A15 / M2 and later).
++// make GAME=<id> check_t_tex_lossy (under MTL_DEBUG_LAYER=1 with assert mode)
++//   0  the switch: unset / 0 / 1; on a GPU without lossy compression 1 stays off (one line), and nothing else changes
++//   1  scope (lossy_eligible on the descriptors tex_desc makes): a GPU-only 2D colour render target of a float / 10-bit format is in; an RGBA8 one (sRGB twin views),
++//      a depth one, a multisample one, an array, a CPU-visible pool, a DISPLAY / IMAGE flag, a texture without the COMPRESSIBLE flag, ShaderWrite / PixelFormatView usage: out
++//   2  tex_mtl with the switch set: on an Apple8 GPU an eligible target is lossy (compressionType, and every ineligible one lossless); elsewhere every texture is lossless
++//      and the textures are made as with the switch unset (same usage / storage / size)
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
++enum { TW = 64, TH = 64 };
++static pool_t g_gpool, g_cpool; static int64_t g_next_off = 0;
++static tex_t mk(pool_t *p, NVNformat format, int target, int flags, int samples, int depth) {
++    tex_t t = {.magic = MAGIC('T','E','X',0), .serial = 0, .pool = p, .off = g_next_off};
++    static uint64_t ser = 991000; t.serial = ++ser;
++    t.d = (nvn_texdesc){.target = target, .format = format, .flags = flags, .width = TW, .height = TH, .depth = depth, .levels = 1, .samples = samples};
++    nvn_tex_layout(&t.d, &t.L); t.mem = p->mem + t.off; g_next_off += (int64_t)((t.L.size + 0xffff) & ~0xffffull);
++    mtl_tex_init(&t); return t;
++}
++static int elig(tex_t *t) { MTLTextureDescriptor *d = tex_desc(t, 0); return d && lossy_eligible(t, d); }
++static int is_lossy(id<MTLTexture> mt) {
++    if (@available(macOS 12.5, iOS 15.0, *)) return mt && mt.compressionType == MTLTextureCompressionTypeLossy;
++    return 0;
++}
++int main(void) { @autoreleasepool {
++    setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1);
++    setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_PSO_HYBRID", "0", 1); setenv("DM_NVN_PREDICT", "0", 1);
++    unsetenv("DM_TEX_LOSSY");
++    mtl_init();
++    int apple8 = lossy_device_ok();
++    printf("device %s: lossy texture compression %s\n", g_dev.name.UTF8String, apple8 ? "supported (Apple8)" : "not supported");
++    // ---- 0. the switch
++    g_lossy_mode = -1; CHECK(lossy_on() == 0, "0. unset: off");
++    setenv("DM_TEX_LOSSY", "0", 1); g_lossy_mode = -1; CHECK(lossy_on() == 0, "0. 0: off");
++    setenv("DM_TEX_LOSSY", "1", 1); g_lossy_mode = -1; CHECK(lossy_on() == apple8, "0. 1: on only where the device has lossy compression");
++    unsetenv("DM_TEX_LOSSY"); g_lossy_mode = -1;
++
++    void *pm = NULL; if (posix_memalign(&pm, 16384, 32 << 20)) abort(); memset(pm, 0, 32 << 20);
++    void *pc = NULL; if (posix_memalign(&pc, 16384, 32 << 20)) abort(); memset(pc, 0, 32 << 20);
++    g_gpool = (pool_t){.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem = pm, .size = 32 << 20};
++    g_cpool = (pool_t){.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem = pc, .size = 32 << 20};
++    const int RT = NVN_TEXTURE_FLAGS_COMPRESSIBLE, T2 = NVN_TEXTURE_TARGET_2D;
++    // ---- 1. scope
++    tex_t hdr = mk(&g_gpool, NVN_FORMAT_RGBA16F, T2, RT, 1, 1), r11 = mk(&g_gpool, NVN_FORMAT_R11G11B10F, T2, RT, 1, 1), a2 = mk(&g_gpool, NVN_FORMAT_RGB10A2, T2, RT, 1, 1);
++    tex_t r16 = mk(&g_gpool, NVN_FORMAT_R16F, T2, RT, 1, 1);
++    tex_t rgba8 = mk(&g_gpool, NVN_FORMAT_RGBA8, T2, RT, 1, 1), dep = mk(&g_gpool, NVN_FORMAT_DEPTH24_STENCIL8, T2, RT, 1, 1);
++    tex_t ms = mk(&g_gpool, NVN_FORMAT_RGBA16F, NVN_TEXTURE_TARGET_2D_MULTISAMPLE, RT, 4, 1), arr = mk(&g_gpool, NVN_FORMAT_RGBA16F, NVN_TEXTURE_TARGET_2D_ARRAY, RT, 1, 4);
++    tex_t cpu = mk(&g_cpool, NVN_FORMAT_RGBA16F, T2, RT, 1, 1), disp = mk(&g_gpool, NVN_FORMAT_RGBA16F, T2, RT | NVN_TEXTURE_FLAGS_DISPLAY, 1, 1);
++    tex_t img = mk(&g_gpool, NVN_FORMAT_RGBA16F, T2, RT | NVN_TEXTURE_FLAGS_IMAGE, 1, 1), plain = mk(&g_gpool, NVN_FORMAT_RGBA16F, T2, 0, 1, 1);
++    CHECK(elig(&hdr) && elig(&r11) && elig(&a2) && elig(&r16), "1. GPU-only 2D colour render targets RGBA16F / R11G11B10F / RGB10A2 / R16F: in scope");
++    CHECK(!elig(&rgba8), "1. RGBA8 (an sRGB twin is a view of it): out");
++    CHECK(!elig(&dep), "1. depth / stencil: out");
++    CHECK(!elig(&ms) && !elig(&arr), "1. multisample, array: out");
++    CHECK(!elig(&cpu), "1. a CPU-visible pool: out");
++    CHECK(!elig(&disp) && !elig(&img), "1. DISPLAY, IMAGE flags: out");
++    CHECK(!elig(&plain), "1. no COMPRESSIBLE flag (not a render target): out");
++    MTLTextureDescriptor *d = tex_desc(&hdr, 0);
++    MTLTextureUsage u0 = d.usage;
++    d.usage = u0 | MTLTextureUsageShaderWrite; CHECK(!lossy_eligible(&hdr, d), "1. ShaderWrite usage: out");
++    d.usage = u0 | MTLTextureUsagePixelFormatView; CHECK(!lossy_eligible(&hdr, d), "1. PixelFormatView usage: out");
++    d.usage = u0 & ~MTLTextureUsageRenderTarget; CHECK(!lossy_eligible(&hdr, d), "1. no RenderTarget usage: out");
++    d.usage = u0; d.storageMode = MTLStorageModeShared; CHECK(!lossy_eligible(&hdr, d), "1. Shared storage: out");
++    CHECK(!lossy_eligible(NULL, d) && !lossy_eligible(&hdr, nil), "1. nothing: out");
++
++    // ---- 2. tex_mtl with the switch set
++    setenv("DM_TEX_LOSSY", "1", 1); g_lossy_mode = -1;
++    tex_t on_hdr = mk(&g_gpool, NVN_FORMAT_RGBA16F, T2, RT, 1, 1), on_r11 = mk(&g_gpool, NVN_FORMAT_R11G11B10F, T2, RT, 1, 1);
++    tex_t on_rgba8 = mk(&g_gpool, NVN_FORMAT_RGBA8, T2, RT, 1, 1), on_dep = mk(&g_gpool, NVN_FORMAT_DEPTH24_STENCIL8, T2, RT, 1, 1), on_cpu = mk(&g_cpool, NVN_FORMAT_RGBA16F, T2, RT, 1, 1);
++    id<MTLTexture> m_hdr = tex_mtl(&on_hdr), m_r11 = tex_mtl(&on_r11), m_rgba8 = tex_mtl(&on_rgba8), m_dep = tex_mtl(&on_dep), m_cpu = tex_mtl(&on_cpu);
++    CHECK(m_hdr && m_r11 && m_rgba8 && m_dep && m_cpu, "2. every texture made");
++    CHECK(!is_lossy(m_rgba8) && !is_lossy(m_dep) && !is_lossy(m_cpu), "2. ineligible ones lossless");
++    if (apple8) {
++        CHECK(is_lossy(m_hdr) && is_lossy(m_r11), "2. Apple8: the eligible ones lossy");
++        CHECK(atomic_load(&g_lossy_n) >= 2, "2. Apple8: counted");
++    } else {
++        CHECK(!is_lossy(m_hdr) && !is_lossy(m_r11) && g_lossy_mode == 0 && atomic_load(&g_lossy_n) == 0, "2. no lossy compression on this GPU: everything lossless, nothing counted");
++        unsetenv("DM_TEX_LOSSY"); g_lossy_mode = -1;
++        tex_t off_hdr = mk(&g_gpool, NVN_FORMAT_RGBA16F, T2, RT, 1, 1);
++        id<MTLTexture> m_off = tex_mtl(&off_hdr);
++        CHECK(m_off && m_off.usage == m_hdr.usage && m_off.storageMode == m_hdr.storageMode && m_off.pixelFormat == m_hdr.pixelFormat && m_off.width == m_hdr.width,
++              "2. the same texture as with the switch unset");
++    }
++    CHECK(atomic_load(&g_lossy_fail) == 0, "2. Metal refused none");
++    printf("t_tex_lossy: %d checks, %d failed%s\n", checks, failed, apple8 ? "" : " (no Apple8 GPU here: the lossy texture itself is not made)");
++    return failed != 0;
++} }

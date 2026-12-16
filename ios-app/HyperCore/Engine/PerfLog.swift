@@ -101,6 +101,7 @@ final class PerfMeter: ObservableObject {
         liveFrameMs = []
         ingestedAhead.removeAll()
         DynamicScaleGovernor.shared.configure(gameID: gameID)
+        DynamicScaleGovernor.shared.autoTuneAllows40 = gameID.map(GameSettingsFile.autoTuneAllows40) ?? false
         sessionContext = gameID.map(Self.sessionContext(gameID:))
         lock.lock()
         sampleWriteIdx = 0
@@ -138,13 +139,11 @@ final class PerfMeter: ObservableObject {
             UIPrefs.addPlaytime(delta, for: gid)
         }
         guard !sessionPoints.isEmpty else { return }
-        let fpsList = sessionPoints.map(\.fps).filter { $0 > 0 }
-        let avgFps = fpsList.isEmpty ? 0 : fpsList.reduce(0, +) / Double(fpsList.count)
         let peakThermal = sessionPoints.map(\.thermalRaw).max() ?? thermal.rawValue
         let peakMem = sessionPoints.map(\.memMB).max() ?? 0
         let rec = SessionRecord(
             recordedAt: Date(),
-            avgFps: avgFps,
+            avgFps: SessionRecord.averageFps(sessionPoints),
             avgGpuMs: SessionRecord.averageGpuMs(sessionPoints),
             peakThermalRaw: peakThermal,
             peakMemMB: peakMem,
@@ -152,7 +151,10 @@ final class PerfMeter: ObservableObject {
         )
         let docs = Engine.documents
         let summary = sessionSummary(rec)
+        let compatState = CompatRecord.state(points: sessionPoints)
+        let compatSettings = GameSettingsFile.allEffectiveRows(gid)
         let write = {
+            CompatRecordStore.record(gid, state: compatState, settings: compatSettings)
             _ = SessionTelemetryStore.save(rec, titleID: gid, documentsDir: docs)
             if let summary {
                 SessionHistory.record(summary, titleID: gid, documents: docs)
@@ -226,6 +228,9 @@ final class PerfMeter: ObservableObject {
         tick()
         append(event: "stop")
         flushSessionSnapshot(sync: true)
+        if let session = DynamicScaleGovernor.shared.takeAutoTuneSession(), let gid = activeGameID {
+            GameSettingsFile.autoTuneWriteScale(gid, session)
+        }
         started = false
         activeGameID = nil
         DynamicScaleGovernor.shared.stop()
@@ -304,7 +309,11 @@ final class PerfMeter: ObservableObject {
         guard started else { return }
         pump()
         publish()
-        DynamicScaleGovernor.shared.step(p95Ms: p95, thermal: thermal)
+        // a second that drew nothing has no GPU time of its own: `p95` would be the last frames', repeated
+        DynamicScaleGovernor.shared.step(p95Ms: liveFps == 0 ? nil : p95, thermal: thermal)
+        if let cap = DynamicScaleGovernor.shared.takeAutoTuneCap(), let gid = activeGameID {
+            GameSettingsFile.autoTuneWriteCap(gid, cap)
+        }
         append(event: nil)
         ticksSinceSave += 1
         if ticksSinceSave >= 15 {
@@ -345,28 +354,33 @@ final class PerfMeter: ObservableObject {
         mean = values.reduce(0, +) / Double(values.count)
         p95 = sorted[min(sorted.count - 1, Int((Double(sorted.count - 1) * 0.95).rounded()))]
         liveFrameMs = recent
+        warning = warningLine()
+        warningLog = warningLine(log: true)
         let now = Date()
         let dt = now.timeIntervalSince(lastFrameTick)
+        // A point is a measured frame rate.  The game's first reading only sets the base, and a reading too close to the last one (`stop`)
+        // adds nothing: guessing from the GPU time there gave a frozen game its only « fps ».
         if dt >= 0.4, let framesFn = Self.engineSymbol("dm_nvn_frame_count", as: (@convention(c) () -> UInt64).self) {
             let cur = framesFn()
-            if lastFrameCount > 0 && cur >= lastFrameCount {
-                liveFps = Double(cur - lastFrameCount) / dt
-            }
+            let last = lastFrameCount
             lastFrameCount = cur
             lastFrameTick = now
-        } else if let mean, mean > 0 {
+            guard last > 0, cur >= last else { return }
+            liveFps = Double(cur - last) / dt
+        } else if !names.contains("engine"), let mean, mean > 0 {
+            // the app's own command buffers: no frame counter, the GPU time is all there is
             liveFps = min(120, 1000.0 / mean)
+        } else {
+            return
         }
         let elapsed = max(0, Int(now.timeIntervalSince(sessionStart).rounded()))
         sessionPoints.append(SessionPoint(
             tSec: elapsed,
-            fps: liveFps ?? (mean.map { $0 > 0 ? min(120, 1000.0 / $0) : 0 } ?? 0),
+            fps: liveFps ?? 0,
             gpuMs: mean,
             thermalRaw: thermal.rawValue,
             memMB: Self.processResidentMB()
         ))
-        warning = warningLine()
-        warningLog = warningLine(log: true)
     }
 
     private static func processResidentMB() -> Int {

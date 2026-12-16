@@ -31,6 +31,7 @@ use ibuilder_pipeline::stop;
 use ibuilder_shader::tools::{ShaderTools, ToolRun};
 use rayon::prelude::*;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -85,6 +86,11 @@ pub struct BuildOptions {
     pub fast_boot: order::FastBootMode,
     /// Opt-in MSL minification + DCE (`IBUILDER_MSL_MINIFY=1`).
     pub minify_msl: bool,
+    /// Opt-in FP16 relaxation of the pixel shaders' `.metal` outputs (`ibuilder_shader::fp16_relax`; the app's `shader_fp16_relax`, Réglages › Expérimental). Default: what the pipeline set
+    pub fp16_relax: bool,
+    /// Opt-in structural deduplication of the `.metal` outputs (`ibuilder_shader::specialize::structural_key`; the app's `shader_struct_dedup`): a source identical to one already built up to
+    /// whitespace and the renaming of SPIRV-Cross's `_<digits>`, with a byte-identical reflection, takes that one's bytes. Default: what the pipeline set
+    pub struct_dedup: bool,
     /// Developer-only fragment-shader `fast::` promotion (`IBUILDER_EXPERIMENTAL_FP16_FAST=1`; no app setting: see `shaderpack::fp16_fast_wanted`).
     pub fp16_fast: bool,
     /// Developer-only lazy side-variants (`IBUILDER_UNSAFE_LAZY_VARIANTS=1`; no app setting: see `shaderpack::lazy_variants_wanted`): skips `_bx`/`_bf` and their reflection unless `bf_want` or `fs_uint` needs it.
@@ -178,6 +184,8 @@ impl BuildOptions {
             minify_msl: env_bool("IBUILDER_MSL_MINIFY")
                 || ibuilder_pipeline::shaderpack::msl_minify(),
             fp16_fast: ibuilder_pipeline::shaderpack::fp16_fast(),
+            fp16_relax: ibuilder_pipeline::shaderpack::fp16_relax(),
+            struct_dedup: ibuilder_pipeline::shaderpack::struct_dedup(),
             lazy_variants: ibuilder_pipeline::shaderpack::lazy_variants(),
             dedup_extents: env_bool("IBUILDER_LIB_DEDUP")
                 || ibuilder_pipeline::shaderpack::lib_dedup(),
@@ -420,7 +428,11 @@ impl<'a> Progress<'a> {
     fn new(log: &'a (dyn Fn(&str) + Sync)) -> Self {
         Progress {
             log,
-            last: Mutex::new(Instant::now() - std::time::Duration::from_secs(10)),
+            last: Mutex::new(
+                Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(10))
+                    .unwrap_or_else(Instant::now),
+            ),
         }
     }
     fn step(&self, step: &str, done: usize, total: usize, force: bool) {
@@ -460,6 +472,109 @@ impl Drop for Group {
     }
 }
 
+struct XlateDedupCache {
+    entries: HashMap<[u8; 32], (String, ibuilder_shader::tools::MemXlateItem)>,
+    bytes: usize,
+}
+
+impl XlateDedupCache {
+    const MAX_ENTRIES: usize = 4096;
+    const MAX_BYTES: usize = 48 * 1024 * 1024;
+
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+        }
+    }
+
+    fn get(&self, hash: &[u8; 32], key: &str) -> Option<ibuilder_shader::tools::MemXlateItem> {
+        let (orig_key, item) = self.entries.get(hash)?;
+        let mut cloned = item.clone();
+        if orig_key != key
+            && let Ok(mut v) = serde_json::from_slice::<Value>(&cloned.res_json)
+            && let Some(obj) = v.as_object_mut()
+        {
+            obj.insert("key".into(), Value::String(key.to_string()));
+            if let Ok(bytes) = serde_json::to_vec(&v) {
+                cloned.res_json = bytes;
+            }
+        }
+        Some(cloned)
+    }
+
+    fn insert(&mut self, hash: [u8; 32], key: String, item: ibuilder_shader::tools::MemXlateItem) {
+        if self.entries.contains_key(&hash) || self.entries.len() >= Self::MAX_ENTRIES {
+            return;
+        }
+        let item_bytes =
+            item.spv.len() + item.reader_spv.as_ref().map_or(0, Vec::len) + item.res_json.len();
+        if self.bytes.saturating_add(item_bytes) > Self::MAX_BYTES {
+            return;
+        }
+        self.bytes += item_bytes;
+        self.entries.insert(hash, (key, item));
+    }
+}
+
+fn xlate_dedup_hash(job: &serde_json::Map<String, Value>, code: &[u8]) -> [u8; 32] {
+    let mut norm = serde_json::Map::with_capacity(job.len());
+    for (k, v) in job {
+        if k != "key" && k != "code" {
+            norm.insert(k.clone(), v.clone());
+        }
+    }
+    let mut h = Sha256::new();
+    h.update(dumps(&Value::Object(norm), &Opts::COMPACT_SORTED).as_bytes());
+    h.update([0u8]);
+    h.update(code);
+    h.finalize().into()
+}
+
+/// `struct_dedup`: each `.metal` output of `key` whose source is structurally identical (`specialize::structural_key`: whitespace and a consistent renaming of
+/// `_<digits>` only, comments kept) to one this build already finished under the same output suffix, AND whose reflection (`<stem>.json`, or none) is
+/// byte-identical to that one's, takes that one's bytes. Interchangeable by construction; identical bytes then share the library's dedup and Metal's compile cache.
+fn struct_dedup_outputs(sh: &Shared<'_>, key: &str, outputs: &mut [(String, Vec<u8>)]) {
+    let refl: HashMap<String, Vec<u8>> = outputs
+        .iter()
+        .filter(|(n, _)| n.ends_with(".json"))
+        .map(|(n, d)| (n.clone(), d.clone()))
+        .collect();
+    for (name, data) in outputs.iter_mut() {
+        let Some(stem) = name.strip_suffix(".metal") else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(key) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(data) else {
+            continue;
+        };
+        let refl_digest: String = match refl.get(&format!("{stem}.json")) {
+            Some(j) => Sha256::digest(j)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            None => "-".into(),
+        };
+        let k = format!(
+            "{suffix}\0{}\0{refl_digest}",
+            ibuilder_shader::specialize::structural_key(text)
+        );
+        let mut map = sh.struct_sources.lock().unwrap();
+        match map.get(&k) {
+            Some(first) if first.as_slice() != data.as_slice() => {
+                *data = first.as_ref().clone();
+                sh.struct_dedup_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(_) => {}
+            None => {
+                map.insert(k, Arc::new(data.clone()));
+            }
+        }
+    }
+}
+
 struct Shared<'a> {
     env: &'a BuildEnv<'a>,
     /// the caller's tools, counted, behind the tool memo when it is on
@@ -490,6 +605,13 @@ struct Shared<'a> {
     air_fallback_reasons: Mutex<HashMap<String, (usize, String)>>,
     air_side_fallback: AtomicUsize,
     air_side_fallback_reasons: Mutex<HashMap<String, (usize, String)>>,
+    xlate_dedup: Mutex<XlateDedupCache>,
+    xlate_dedup_hits: AtomicUsize,
+    /// `struct_dedup`: (shader-relative output name, structural key, reflection digest) -> the first source built with that key
+    struct_sources: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    struct_dedup_hits: AtomicUsize,
+    /// `fp16_relax`: the pixel-shader sources that had at least one temporary relaxed
+    fp16_relaxed: AtomicUsize,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -802,39 +924,74 @@ fn translate_group(sh: &Shared, id: usize, keys: &[&str]) -> Group {
         }
     }
     if !order.is_empty() && !sh.stopping() {
-        let text = format!(
-            "[{}]",
-            order
-                .iter()
-                .map(|k| dumps(&Value::Object(jobs[*k].0.clone()), &Opts::DEFAULT))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
         if in_mem {
-            let code_refs: Vec<(&str, &[u8])> = order
-                .iter()
-                .filter_map(|k| codes.get(*k).map(|c| (*k, c.as_slice())))
-                .collect();
-            if let Some(mx) = sh.tools.xlate_mem(&text, &code_refs) {
-                parse_xlate_errors(&mx.stderr, &mut xerr);
-                mem_items = mx.items;
-            } else {
-                let _ = std::fs::create_dir_all(&dir);
+            let mut dedup_hashes: HashMap<&str, [u8; 32]> = HashMap::with_capacity(order.len());
+            let mut uncached: Vec<&str> = Vec::with_capacity(order.len());
+            {
+                let cache = sh.xlate_dedup.lock().unwrap();
                 for &k in &order {
-                    if let Some(c) = codes.get(k) {
-                        let _ = std::fs::write(dir.join(format!("{k}.bin")), c);
+                    if let Some(code) = codes.get(k) {
+                        let h = xlate_dedup_hash(&jobs[k].0, code);
+                        if let Some(item) = cache.get(&h, k) {
+                            mem_items.insert(k.to_string(), item);
+                            sh.xlate_dedup_hits.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        dedup_hashes.insert(k, h);
                     }
+                    uncached.push(k);
                 }
-                let jp = dir.join("job.json");
-                if std::fs::write(&jp, &text).is_ok() {
-                    let r = sh.tools.xlate(&[
-                        jp.to_string_lossy().into_owned(),
-                        dir.to_string_lossy().into_owned(),
-                    ]);
-                    parse_xlate_errors(&r.stderr, &mut xerr);
+            }
+            if !uncached.is_empty() {
+                let text = format!(
+                    "[{}]",
+                    uncached
+                        .iter()
+                        .map(|k| dumps(&Value::Object(jobs[*k].0.clone()), &Opts::DEFAULT))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                let code_refs: Vec<(&str, &[u8])> = uncached
+                    .iter()
+                    .filter_map(|k| codes.get(*k).map(|c| (*k, c.as_slice())))
+                    .collect();
+                if let Some(mx) = sh.tools.xlate_mem(&text, &code_refs) {
+                    parse_xlate_errors(&mx.stderr, &mut xerr);
+                    {
+                        let mut cache = sh.xlate_dedup.lock().unwrap();
+                        for (k, item) in &mx.items {
+                            if let Some(&h) = dedup_hashes.get(k.as_str()) {
+                                cache.insert(h, k.clone(), item.clone());
+                            }
+                        }
+                    }
+                    mem_items.extend(mx.items);
+                } else {
+                    let _ = std::fs::create_dir_all(&dir);
+                    for &k in &uncached {
+                        if let Some(c) = codes.get(k) {
+                            let _ = std::fs::write(dir.join(format!("{k}.bin")), c);
+                        }
+                    }
+                    let jp = dir.join("job.json");
+                    if std::fs::write(&jp, &text).is_ok() {
+                        let r = sh.tools.xlate(&[
+                            jp.to_string_lossy().into_owned(),
+                            dir.to_string_lossy().into_owned(),
+                        ]);
+                        parse_xlate_errors(&r.stderr, &mut xerr);
+                    }
                 }
             }
         } else {
+            let text = format!(
+                "[{}]",
+                order
+                    .iter()
+                    .map(|k| dumps(&Value::Object(jobs[*k].0.clone()), &Opts::DEFAULT))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
             let jp = dir.join("job.json");
             match std::fs::write(&jp, text) {
                 Err(e) => {
@@ -933,6 +1090,23 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) {
             } else {
                 None
             };
+        let direct_partner_locs: Option<BTreeSet<u32>> =
+            if direct_inputs.is_some() && job.get("stage").and_then(|v| v.as_str()) == Some("vs") {
+                if let Some(ps) = sh.pairs.get(key) {
+                    let locs_guard = sh.locs.lock().unwrap();
+                    let mut pad = BTreeSet::new();
+                    for p in ps {
+                        if let Some(pl) = locs_guard.get(p) {
+                            pad.extend(pl.iter().copied());
+                        }
+                    }
+                    Some(pad)
+                } else {
+                    Some(BTreeSet::new())
+                }
+            } else {
+                None
+            };
         let direct_hit = if let Some((spv_b, res_b, code_b)) = &direct_inputs
             && let Some(plan) = sh.env.finisher.try_direct_air(
                 key,
@@ -945,6 +1119,7 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) {
                     code: code_b,
                 },
                 need_tables,
+                direct_partner_locs.as_ref(),
             )
             && let Ok(outputs) = try_emit_air_direct(key, &plan)
         {
@@ -1100,9 +1275,10 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) {
                     }
                 }
             }
-            let need_fp16 =
-                sh.o.fp16_fast && job.get("stage").and_then(|v| v.as_str()) == Some("ps");
-            if need_fp16 || sh.o.minify_msl {
+            let is_ps = job.get("stage").and_then(|v| v.as_str()) == Some("ps");
+            let need_fp16 = sh.o.fp16_fast && is_ps;
+            let need_relax = sh.o.fp16_relax && is_ps;
+            if need_fp16 || need_relax || sh.o.minify_msl {
                 let mut processed: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
                 for (name, data) in &mut f.outputs {
                     if !name.ends_with(".metal") {
@@ -1116,11 +1292,24 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) {
                         continue;
                     };
                     let orig = data.clone();
-                    let mut cur = if need_fp16 {
-                        ibuilder_shader::minify::promote_ps_fast_math(text)
-                    } else {
-                        text.to_string()
-                    };
+                    let mut cur = text.to_string();
+                    if need_relax {
+                        // before the minifier: the relaxation reads the translator's one-statement-per-line layout
+                        let r = ibuilder_shader::fp16_relax::relax_fragment_msl(
+                            &cur,
+                            ibuilder_shader::fp16_relax::Fp16Options {
+                                enabled: true,
+                                skip_derivatives: true,
+                            },
+                        );
+                        if r.applied && r.relaxed_lines > 0 {
+                            sh.fp16_relaxed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        cur = r.msl;
+                    }
+                    if need_fp16 {
+                        cur = ibuilder_shader::minify::promote_ps_fast_math(&cur);
+                    }
                     if sh.o.minify_msl {
                         cur = ibuilder_shader::minify::minify_msl(&cur);
                     }
@@ -1128,6 +1317,9 @@ fn fin(sh: &Shared, b: &mut Group, key: &str) {
                     *data = out_bytes.clone();
                     processed.push((orig, out_bytes));
                 }
+            }
+            if sh.o.struct_dedup {
+                struct_dedup_outputs(sh, key, &mut f.outputs);
             }
             (f, meta)
         };
@@ -1388,8 +1580,19 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
     if o.fp16_fast {
         tools_fp.push_str("\0fp16_fast=1");
     }
+    if o.fp16_relax {
+        tools_fp.push_str("\0fp16_relax=1");
+    }
+    if o.struct_dedup {
+        tools_fp.push_str("\0struct_dedup=1");
+    }
     if o.air_emit {
         tools_fp.push_str(&format!("\0air_emit={}", ibuilder_air::COMPILER_FP));
+    }
+    // the direct SPIR-V → AIR path's kill-switch (`IBUILDER_AIR_DIRECT=0`, spv_direct.rs): AIR of the MSL-only path is never served for the direct one, nor the
+    // reverse (review C-4). Only the switched-off case adds a word, so the caches already built (direct path on, the default) keep their keys.
+    if o.air_emit && std::env::var_os("IBUILDER_AIR_DIRECT").is_some_and(|v| v == "0") {
+        tools_fp.push_str("\0air_direct=0");
     }
     // with the tool memo, the translator states its identity (`--source-sha`): the memo keys on it, and so does every shader's digest (the chain id covers the translator's sources too,
     // but a chain given by hand on the Mac may not; without the memo nothing changes, the translator is not asked)
@@ -1600,6 +1803,11 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         air_fallback_reasons: Mutex::new(HashMap::new()),
         air_side_fallback: AtomicUsize::new(0),
         air_side_fallback_reasons: Mutex::new(HashMap::new()),
+        xlate_dedup: Mutex::new(XlateDedupCache::new()),
+        xlate_dedup_hits: AtomicUsize::new(0),
+        struct_sources: Mutex::new(HashMap::new()),
+        struct_dedup_hits: AtomicUsize::new(0),
+        fp16_relaxed: AtomicUsize::new(0),
     };
 
     // ---- translate and finish --------------------------------------------------------------------------------------------------------
@@ -1910,6 +2118,24 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
     if dedup_hits > 0 {
         log(&format!(
             "spirv-cross dedup: {dedup_hits} duplicate SPIR-V calls skipped"
+        ));
+    }
+    if o.fp16_relax {
+        log(&format!(
+            "fp16 relax: {} pixel shader source(s) relaxed",
+            shared.fp16_relaxed.load(Ordering::Relaxed)
+        ));
+    }
+    if o.struct_dedup {
+        log(&format!(
+            "struct dedup: {} .metal source(s) replaced by a structurally identical one",
+            shared.struct_dedup_hits.load(Ordering::Relaxed)
+        ));
+    }
+    let xlate_dedup_hits = shared.xlate_dedup_hits.load(Ordering::Relaxed);
+    if xlate_dedup_hits > 0 {
+        log(&format!(
+            "xlate dedup: {xlate_dedup_hits} duplicate translation calls skipped"
         ));
     }
     let air_counts = if o.air_emit {
@@ -2436,7 +2662,7 @@ fn try_emit_air_direct(
         binding_mode: ibuilder_air::BindingMode::ArgumentBuffer,
         emit_vs_depth_variants: plan.flags.emit_vs_depth_variants,
         emit_vs_geometry_capture: plan.stage == "vs",
-        vs_pad_locs: Vec::new(),
+        vs_pad_locs: plan.flags.vs_pad_locs.clone(),
         enable_border_emu: plan.flags.enable_border_emu,
         enable_blend_zero: plan.flags.enable_blend_zero,
         expected_argbuf0_slots: plan.flags.expected_argbuf0_slots,
@@ -2447,9 +2673,12 @@ fn try_emit_air_direct(
         enable_metalwa: false,
         vs_layer_from: None,
         emit_vs_discard: false,
-        enable_loop_guard: false,
+        enable_loop_guard: plan.flags.enable_loop_guard,
         enable_zsnap: false,
         enable_atomic_fadd: false,
+        flip_vert_y: false,
+        fixup_clipspace: false,
+        use_opname_for_user_attr: false,
     };
     let metallib = ibuilder_air::translate_spirv(&plan.spv, &opts)?;
     let mut outputs = Vec::with_capacity(if plan.flags.has_bx { 3 } else { 2 });
@@ -2634,6 +2863,9 @@ fn try_emit_air_for_shader(
         enable_loop_guard,
         enable_zsnap,
         enable_atomic_fadd,
+        flip_vert_y: false,
+        fixup_clipspace: false,
+        use_opname_for_user_attr: false,
     };
     match ibuilder_air::translate_spirv(spv, &opts) {
         Ok(metallib) => {

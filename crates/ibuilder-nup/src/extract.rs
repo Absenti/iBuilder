@@ -699,6 +699,62 @@ fn finish_parallel(r: Result<()>, first: Mutex<Option<Error>>, opts: &Options) -
     r
 }
 
+/// Page granularity for parallel positioned writes into a sparse file (16 KiB covers both 4 KiB
+/// macOS APFS blocks and 16 KiB iOS ARM64 pages). Two threads writing disjoint byte ranges inside
+/// the same page of a sparse file trigger an APFS zero-fill race (G-8.4.6 / C-8.4.1).
+const WRITE_PAGE_SIZE: u64 = 16 * 1024;
+const PAGE_LOCK_STRIPES: usize = 256;
+
+/// Serializes partial-page `write_all_at` calls that touch the same 16 KiB page while leaving
+/// complete interior pages unlocked. Holds at most one lock at a time (no deadlock possible).
+struct PageLockedWriter<'a> {
+    file: &'a std::fs::File,
+    locks: Vec<Mutex<()>>,
+}
+
+impl<'a> PageLockedWriter<'a> {
+    fn new(file: &'a std::fs::File) -> Self {
+        let locks = (0..PAGE_LOCK_STRIPES).map(|_| Mutex::new(())).collect();
+        Self { file, locks }
+    }
+
+    fn lock_page(&self, page: u64) -> std::sync::MutexGuard<'_, ()> {
+        self.locks[(page as usize) & (PAGE_LOCK_STRIPES - 1)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_all_at(&self, mut buf: &[u8], mut pos: u64) -> std::io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        // Leading partial page (when `pos` is not 16 KiB-aligned).
+        let rem = pos % WRITE_PAGE_SIZE;
+        if rem != 0 {
+            let n = buf.len().min((WRITE_PAGE_SIZE - rem) as usize);
+            let _guard = self.lock_page(pos / WRITE_PAGE_SIZE);
+            self.file.write_all_at(&buf[..n], pos)?;
+            drop(_guard);
+            buf = &buf[n..];
+            pos += n as u64;
+        }
+        // Interior complete 16 KiB pages belong exclusively to this file (disjoint RomFS extents),
+        // so they can be written in one unlocked syscall.
+        let full_len = buf.len() - (buf.len() % WRITE_PAGE_SIZE as usize);
+        if full_len > 0 {
+            self.file.write_all_at(&buf[..full_len], pos)?;
+            buf = &buf[full_len..];
+            pos += full_len as u64;
+        }
+        // Trailing partial page (remaining `< 16 KiB` starting on a page boundary).
+        if !buf.is_empty() {
+            let _guard = self.lock_page(pos / WRITE_PAGE_SIZE);
+            self.file.write_all_at(buf, pos)?;
+        }
+        Ok(())
+    }
+}
+
 /// `romfs_image.write(ents, dst, copy)` with several threads: the image's data section is laid out from the container's sizes, so every file
 /// goes to its own offset (positioned writes) whichever thread gets it; the index and the header are written last.
 /// `src_out`: where a DirectArchive image's sidecar is written (beside the `.part`, renamed with the image by [`pack`]: the live
@@ -785,6 +841,7 @@ fn write_image(
         .num_threads(opts.pool_threads())
         .build()
         .map_err(|e| Error::Msg(format!("thread pool: {e}")))?;
+    let writer = PageLockedWriter::new(&file);
     let r: Result<()> = pool.install(|| {
         files.par_iter().try_for_each(|&(node, off)| -> Result<()> {
             if halt.load(Ordering::Relaxed) {
@@ -794,7 +851,7 @@ fn write_image(
             let r = n.copy_with(
                 node as usize,
                 &mut |c| {
-                    file.write_all_at(c, pos)?;
+                    writer.write_all_at(c, pos)?;
                     pos += c.len() as u64;
                     Ok(())
                 },
@@ -1274,6 +1331,96 @@ mod write_whole_tests {
         std::fs::create_dir(d.join("control.nacp.part")).unwrap();
         assert!(write_whole(&f, b"second").is_err());
         assert_eq!(std::fs::read(&f).unwrap(), b"first");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// G-8.4.6: many small 16-byte-aligned files and multi-page files written in parallel into a
+    /// `set_len` sparse file must never corrupt shared 4 KiB / 16 KiB APFS pages.
+    #[test]
+    fn parallel_page_locked_writes_preserve_small_and_multipage_files() {
+        use super::PageLockedWriter;
+        use rayon::prelude::*;
+
+        let base = std::env::var("IBUILDER_TEST_TMP")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let d = base.join(format!("ibuilder-nup-g846-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+
+        // Build ~1,200 disjoint 16-byte-aligned extents mixing tiny files (sharing 4/16 KiB pages)
+        // and multi-page files (crossing multiple 16 KiB boundaries, delivered in unaligned chunks).
+        let mut extents: Vec<(u64, Vec<u8>)> = Vec::with_capacity(1200);
+        let mut cursor: u64 = 0x20; // RomFS header offset (non-page-aligned, just like real images)
+        for i in 0u32..1200 {
+            let len: usize = match i % 25 {
+                0 => 40_000 + (i as usize % 7) * 137, // spans multiple 16 KiB pages
+                1 => 16_384,                          // exact 16 KiB
+                2 => 4_096,                           // exact 4 KiB
+                _ => 17 + ((i as usize * 97) % 1500), // small files packing many per 16 KiB page
+            };
+            let mut data = vec![0u8; len];
+            for (j, b) in data.iter_mut().enumerate() {
+                // Non-zero deterministic pattern so any APFS zero-fill hole stands out immediately.
+                let v = ((i.wrapping_mul(31) ^ (j as u32).wrapping_mul(17)) & 0xff) as u8;
+                *b = if v == 0 { 0xA5 } else { v };
+            }
+            extents.push((cursor, data));
+            cursor = (cursor + len as u64 + 15) & !15; // 16-byte RomFS alignment
+        }
+        let total_len = cursor;
+
+        let mut expected = vec![0u8; total_len as usize];
+        for (off, data) in &extents {
+            expected[*off as usize..*off as usize + data.len()].copy_from_slice(data);
+        }
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap();
+
+        // Run multiple iterations to catch intermittent APFS sparse-file races.
+        for run in 0..4 {
+            let path = d.join(format!("romfs-{run}.img"));
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap();
+            file.set_len(total_len).unwrap();
+            let writer = PageLockedWriter::new(&file);
+            pool.install(|| {
+                extents.par_iter().try_for_each(|(off, data)| {
+                    // Split larger files into unaligned chunks (like zstd decompression output).
+                    let mut pos = *off;
+                    for chunk in data.chunks(5003) {
+                        writer.write_all_at(chunk, pos)?;
+                        pos += chunk.len() as u64;
+                    }
+                    Ok::<(), std::io::Error>(())
+                })
+            })
+            .unwrap();
+            file.sync_all().ok();
+            drop(file);
+
+            let actual = std::fs::read(&path).unwrap();
+            assert_eq!(actual.len(), expected.len(), "run {run}: length mismatch");
+            if actual != expected {
+                let first_diff = actual
+                    .iter()
+                    .zip(expected.iter())
+                    .position(|(a, b)| a != b)
+                    .unwrap();
+                panic!(
+                    "run {run}: byte mismatch at offset {first_diff:#x}: got {:#x}, expected {:#x}",
+                    actual[first_diff], expected[first_diff]
+                );
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }

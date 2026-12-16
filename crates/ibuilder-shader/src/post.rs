@@ -145,6 +145,7 @@ pub fn post_rewrites(src: &str, job: &Job) -> Result<PostOut, PostError> {
     step!(cur, steps::precise(&cur));
     step!(cur, bit0::bit0_mask(&cur));
     step!(cur, steps::const_subgroup_shuffle(&cur));
+    step!(cur, steps::storage_subword_msl(&cur));
     step!(cur, guards::select_guards(&cur)?);
     step!(cur, ampere::mul_extended(&cur));
     step!(cur, ampere::float_add_msl(&cur)?);

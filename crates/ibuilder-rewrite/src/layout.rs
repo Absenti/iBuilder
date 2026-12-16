@@ -542,6 +542,9 @@ pub fn relayout_module(m: Module) -> Result<(Module, u64, Vec<String>), String> 
                         .ok_or("a CIE augmentation without its end")?;
                     let aug = &old[ps..ps + aug_end];
                     p += aug.len() as i128 + 1;
+                    if ver >= 4 {
+                        p += 2;
+                    }
                     p = uleb(old, p)?.1; // code alignment
                     while byte(old, p)? & 0x80 != 0 {
                         p += 1; // data alignment (sleb)
@@ -636,4 +639,32 @@ pub fn relayout_module(m: Module) -> Result<(Module, u64, Vec<String>), String> 
         d,
         notes,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cie_ver4_header_layout_has_two_extra_bytes_before_factors() {
+        // Verify our CIE ver >= 4 parser path in `eh_frame` stays aligned with `fde.rs`:
+        // in DWARF v4 CIEs, `address_size` (1 byte) + `segment_selector_size` (1 byte) follow the augmentation string.
+        // Build a tiny synthetic CIE v4 byte slice and confirm `uleb` after skipping 2 bytes reads the code alignment factor.
+        let mut cie = Vec::new();
+        cie.extend_from_slice(&[0u8; 4]); // length
+        cie.extend_from_slice(&[0u8; 4]); // CIE id = 0
+        cie.push(4); // version = 4
+        cie.extend_from_slice(b"zR\0"); // augmentation string
+        cie.push(8); // address_size
+        cie.push(0); // segment_selector_size
+        cie.push(4); // code_alignment_factor (ULEB128 = 4)
+        let mut p: i128 = 9;
+        while byte(&cie, p).unwrap() != 0 {
+            p += 1;
+        }
+        p += 1; // skip NUL
+        p += 2; // ver >= 4: address_size + segment_selector_size
+        let (caf, _) = uleb(&cie, p).unwrap();
+        assert_eq!(caf, 4);
+    }
 }

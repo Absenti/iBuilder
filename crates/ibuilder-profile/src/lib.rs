@@ -12,11 +12,13 @@
 //! | `dm/games/game.py` (`Game`, `header_one`, the `profile` subcommand) | [`game`] |
 //! | `gameapp/compare_profile.py` | [`compare`] |
 //! | (new) the profile of a game the app does not bundle, from the engine's repository | [`upstream`] |
+//! | (new) upstream's profiles bundled with the app (`app/game-tables`) and the order a profile is taken in | [`bundled`] |
 //!
 //! `#![forbid(unsafe_code)]`, no process is started, the NSO modules are processed one at a time and in parallel
 //! (rayon) and dropped as soon as their facts are extracted.
 #![forbid(unsafe_code)]
 
+pub mod bundled;
 pub mod compare;
 pub mod derive;
 pub mod error;

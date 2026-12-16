@@ -24,6 +24,184 @@ func runFeatureLogicTests(assertFn: @escaping (Bool, String) -> Void) {
     testAirReportLogic()
     testLogExcerptKeepsTheBoot()
     testGLCaptureNotice()
+    testAutoTuneLogic()
+    testProfileFixRules()
+    testCompatRecord()
+    testGraphicsModsCatalogue()
+    testRenderScaleAndDisplayRateDetection()
+    testCustomProfilesDropSupersampleElsewhere()
+    testPreLaunchMemoryPurgeAndInGameMenuL10n()
+}
+
+private func testAutoTuneLogic() {
+    let A = AutoTuneLogic.self
+    let few = Array(repeating: 10.0, count: A.windowSeconds - 1)
+    fcheck(A.capDecision(p95Samples: few, screenMaxHz: 120, allows40: true) == nil, "auto: no cap before 60 s of samples")
+    let fast = Array(repeating: 12.0, count: A.windowSeconds)
+    fcheckEqual(A.capDecision(p95Samples: fast, screenMaxHz: 60, allows40: false), 60, "auto: p95 < 15 ms -> 60")
+    let mid = Array(repeating: 18.0, count: A.windowSeconds)
+    fcheckEqual(A.capDecision(p95Samples: mid, screenMaxHz: 120, allows40: true), 40, "auto: 120 Hz, p95 < 22 ms, 40 allowed -> 40")
+    fcheckEqual(A.capDecision(p95Samples: mid, screenMaxHz: 120, allows40: false), 30, "auto: 40 not allowed -> 30")
+    fcheckEqual(A.capDecision(p95Samples: mid, screenMaxHz: 60, allows40: true), 30, "auto: 60 Hz screen -> 30")
+    let slow = Array(repeating: 25.0, count: A.windowSeconds)
+    fcheckEqual(A.capDecision(p95Samples: slow, screenMaxHz: 120, allows40: true), 30, "auto: p95 >= 22 ms -> 30")
+    // the 95th percentile, not the mean: a few slow seconds decide
+    let spiky = Array(repeating: 10.0, count: 54) + Array(repeating: 30.0, count: 6)
+    fcheckEqual(A.capDecision(p95Samples: spiky, screenMaxHz: 120, allows40: true), 30, "auto: 10 % of slow seconds weigh in the p95")
+    fcheckEqual(A.p95([]), nil, "auto: empty p95")
+
+    fcheckEqual(A.scaleDecision(current: nil, thermalPeak: 1, nominalSeconds: 0, honoured: true), 0.75, "auto: fair steps 100 % -> 75 %")
+    fcheckEqual(A.scaleDecision(current: 0.75, thermalPeak: 2, nominalSeconds: 0, honoured: true), 0.67, "auto: serious steps 75 % -> 67 %")
+    fcheckEqual(A.scaleDecision(current: 0.5, thermalPeak: 2, nominalSeconds: 0, honoured: true), nil, "auto: 50 % is the floor")
+    fcheckEqual(A.scaleDecision(current: 0.67, thermalPeak: 0, nominalSeconds: 400, honoured: true), 0.75, "auto: a cool session steps back up")
+    fcheckEqual(A.scaleDecision(current: 0.67, thermalPeak: 0, nominalSeconds: 100, honoured: true), nil, "auto: a short cool session changes nothing")
+    fcheckEqual(A.scaleDecision(current: nil, thermalPeak: 0, nominalSeconds: 999, honoured: true), nil, "auto: the game's size is the ceiling")
+    fcheckEqual(A.scaleDecision(current: nil, thermalPeak: 3, nominalSeconds: 0, honoured: false), nil, "auto: no render-scale stub, no size change")
+    fcheckEqual(A.scaleRowValue(1.0), "auto", "auto: 100 % is the auto row")
+    fcheckEqual(A.scaleRowValue(0.67), "0.67", "auto: 67 % row")
+
+    var session = AutoTuneLogic.Session()
+    for _ in 0..<A.windowSeconds { session.tick(p95Ms: 12, thermal: 0) }
+    fcheckEqual(session.takeCap(screenMaxHz: 120, allows40: true), 60, "auto: the session hands the cap once")
+    fcheckEqual(session.takeCap(screenMaxHz: 120, allows40: true), nil, "auto: and only once")
+    session.tick(p95Ms: nil, thermal: 1)
+    fcheckEqual(session.thermalPeak, 1, "auto: the session keeps the thermal peak")
+    fcheckEqual(session.nominalSeconds, A.windowSeconds, "auto: nominal seconds counted")
+}
+
+private func testProfileFixRules() {
+    let R = ProfileFixRules.self
+    fcheckEqual(R.match(logText: "boot ok\n[gl] draw with no usable program (vs 3 fs 9)\n"), .glCapture, "fix rule: no usable program -> OpenGL capture")
+    fcheckEqual(R.match(logText: "exit: killed by jetsam (per-process-limit)\n"), .memoryPreset, "fix rule: jetsam -> Memory profile")
+    fcheckEqual(R.match(logText: "guest: OOM while mapping heap\n"), .memoryPreset, "fix rule: OOM word -> Memory profile")
+    fcheckEqual(R.match(logText: "zoom level 2\nroom 4 loaded\n"), nil, "fix rule: « oom » inside a word is not a match")
+    fcheckEqual(R.match(logText: "loader: subsdk1 not found in exefs\n"), .rebuild, "fix rule: missing subsdk -> rebuild")
+    fcheckEqual(R.match(logText: "loader: subsdk1 loaded\n"), nil, "fix rule: a subsdk that loaded is fine")
+    fcheckEqual(R.match(logText: "draw with no usable program\nlater: out of memory\n"), .memoryPreset, "fix rule: the newest line decides")
+    fcheckEqual(R.match(logText: ""), nil, "fix rule: empty log")
+
+    let u = ProfileFixRules.Undo(action: .glCapture, glCaptureCreated: true, settingsText: "fps\t30\nDM_PRESET\tstandard\n")
+    fcheckEqual(ProfileFixRules.Undo.decode(u.encode()), u, "fix undo: round trip with settings")
+    let none = ProfileFixRules.Undo(action: .memoryPreset, glCaptureCreated: false, settingsText: nil)
+    fcheckEqual(ProfileFixRules.Undo.decode(none.encode()), none, "fix undo: round trip without settings.tsv")
+    fcheck(ProfileFixRules.Undo.decode("fps\t30\n") == nil, "fix undo: a settings file is not an undo record")
+    // « Mémoire » first, then the OpenGL capture: the first original stays and the new marker is noted
+    let first = ProfileFixRules.Undo.record(existing: nil, action: .memoryPreset, settingsText: "fps\t30\n", markerExisted: false)
+    fcheckEqual(first, ProfileFixRules.Undo(action: .memoryPreset, glCaptureCreated: false, settingsText: "fps\t30\n"), "fix undo: first fix keeps the original")
+    let second = ProfileFixRules.Undo.record(existing: first, action: .glCapture, settingsText: "DM_PRESET\tmemory\n", markerExisted: false)
+    fcheckEqual(second, ProfileFixRules.Undo(action: .memoryPreset, glCaptureCreated: true, settingsText: "fps\t30\n"), "fix undo: a later capture fix notes its marker")
+    let kept = ProfileFixRules.Undo.record(existing: first, action: .glCapture, settingsText: nil, markerExisted: true)
+    fcheckEqual(kept, first, "fix undo: a marker that was already there is not removed by undo")
+    // only the fix's rows come back, and only while they hold the fix's value (review C-4: the whole file came back, undoing later changes)
+    let withRows = ProfileFixRules.Undo.record(existing: nil, action: .memoryPreset, settingsText: "fps\t30\n", markerExisted: false, rows: ["DM_PRESET": "memory"])
+    fcheckEqual(ProfileFixRules.Undo.decode(withRows.encode()), withRows, "fix undo: round trip with the fix's rows")
+    let now = ["DM_PRESET": "memory", "fps": "60"]
+    let plan = withRows.restoreRows(current: { now[$0] })
+    fcheck(plan.count == 1 && plan[0].key == "DM_PRESET" && plan[0].value == nil, "fix undo: the fix's row is removed, the later fps change stays")
+    let changed = withRows.restoreRows(current: { ["DM_PRESET": "standard"][$0] })
+    fcheck(changed.isEmpty, "fix undo: a row the player changed after the fix is left")
+    let merged = ProfileFixRules.Undo.record(existing: withRows, action: .glCapture, settingsText: nil, markerExisted: false, rows: ["x": "1"])
+    fcheckEqual(merged.fixRows, ["DM_PRESET": "memory", "x": "1"], "fix undo: a later fix adds its rows")
+}
+
+private func testCompatRecord() {
+    func played(_ drawn: Int, frozen: Int = 0) -> [SessionPoint] {
+        (0..<(drawn + frozen)).map { SessionPoint(tSec: $0, fps: $0 < drawn ? 30 : 0, gpuMs: 10, thermalRaw: 0, memMB: 1) }
+    }
+    fcheckEqual(CompatRecord.state(points: played(30)), .menus, "compat: a short session is menus")
+    fcheckEqual(CompatRecord.state(points: played(90)), .plays, "compat: 90 s plays")
+    fcheckEqual(CompatRecord.state(points: played(0, frozen: 105)), .menus, "compat: a game frozen from the start does not play")
+    fcheckEqual(CompatRecord.state(points: played(20, frozen: 600)), .menus, "compat: 20 s then a long freeze does not play")
+    fcheckEqual(CompatRecord.state(points: played(90, frozen: 10)), .plays, "compat: loadings do not cancel 90 s of images")
+    let at = Date(timeIntervalSince1970: 1_800_000_000)
+    let r = CompatRecord(titleID: "0100F2C0115B6000", state: .plays, appVersion: "2.1 (40)", gameVersion: 327_680, recordedAt: at,
+                         settings: ["fps": "30", "upscaler": "metalfx_quality", "odd": "a\tb"])
+    let back = CompatRecord.decode(r.encode())
+    fcheckEqual(back?.state, .plays, "compat: state round-trips")
+    fcheckEqual(back?.gameVersion, 327_680, "compat: game version round-trips")
+    fcheckEqual(back?.settings["fps"], "30", "compat: settings round-trip")
+    fcheckEqual(back?.settings["odd"], "a b", "compat: a tab in a value is flattened")
+    fcheckEqual(back?.recordedAt, at, "compat: date round-trips")
+    fcheck(CompatRecord.decode("state\tplays\n") == nil, "compat: a record without a title id is rejected")
+    let crash = CompatRecord(titleID: "X", state: .crashes, appVersion: "1", gameVersion: 0, recordedAt: at, settings: [:])
+    let menus = CompatRecord(titleID: "X", state: .menus, appVersion: "1", gameVersion: 0, recordedAt: at, settings: [:])
+    let plays = CompatRecord(titleID: "X", state: .plays, appVersion: "1", gameVersion: 0, recordedAt: at, settings: [:])
+    fcheckEqual(CompatRecord.merged(previous: crash, next: menus).state, .crashes, "compat: a short session does not hide a crash")
+    fcheckEqual(CompatRecord.merged(previous: crash, next: plays).state, .plays, "compat: a session that plays replaces a crash")
+    let newer = CompatRecord(titleID: "X", state: .menus, appVersion: "2", gameVersion: 0, recordedAt: at, settings: [:])
+    fcheckEqual(CompatRecord.merged(previous: crash, next: newer).state, .menus, "compat: a new app version starts over")
+}
+
+private func testGraphicsModsCatalogue() {
+    fcheckEqual(GraphicsModsCatalogue.parse(Data("[]".utf8)), [], "mods catalogue: shipped empty")
+    fcheckEqual(GraphicsModsCatalogue.parse(Data("not json".utf8)), [], "mods catalogue: bad JSON is empty")
+    let json = """
+    [{"name":"Sharper shadows","title_id":"0100F2C0115B6000","game_version":"*","source_url":"https://example.org/a","licence":"MIT"},
+     {"name":"60 fps","title_id":"0100f2c0115b6000","game_version":"327680","source_url":"https://example.org/b","licence":"CC-BY-4.0"},
+     {"name":"No licence","title_id":"0100F2C0115B6000","game_version":"*","source_url":"https://example.org/c","licence":""},
+     {"name":"Bad url","title_id":"0100F2C0115B6000","game_version":"*","source_url":"file:///x","licence":"MIT"},
+     {"name":"Other game","title_id":"01007EF00011E000","game_version":"*","source_url":"https://example.org/d","licence":"MIT"}]
+    """
+    let all = GraphicsModsCatalogue.parse(Data(json.utf8))
+    fcheckEqual(all.count, 3, "mods catalogue: entries without licence or http(s) source dropped")
+    fcheckEqual(GraphicsModsCatalogue.matches(all, titleID: "0100F2C0115B6000", gameVersion: "327680").map(\.name), ["Sharper shadows", "60 fps"],
+                "mods catalogue: any-version and same-version entries match")
+    fcheckEqual(GraphicsModsCatalogue.matches(all, titleID: "0100F2C0115B6000", gameVersion: "0").map(\.name), ["Sharper shadows"],
+                "mods catalogue: another version keeps only « * »")
+    fcheckEqual(GraphicsModsCatalogue.matches(all, titleID: "0100F2C0115B6000", gameVersion: nil).map(\.name), ["Sharper shadows"],
+                "mods catalogue: unknown version keeps only « * »")
+    fcheckEqual(GraphicsModsCatalogue.matches(all, titleID: "0100000000000000", gameVersion: "0"), [], "mods catalogue: another game, nothing")
+}
+
+private func testRenderScaleAndDisplayRateDetection() {
+    fcheckEqual(UnrealGameDetector.fixupsRenderScaleMax("# DYNAMIC_RESOLUTION\t1\n# RENDER_SCALE\t1\n"), 1, "fixups: RENDER_SCALE 1")
+    fcheckEqual(UnrealGameDetector.fixupsRenderScaleMax("# RENDER_SCALE\t0x2\n"), 2, "fixups: RENDER_SCALE hex")
+    fcheckEqual(UnrealGameDetector.fixupsRenderScaleMax("# module\tmain\n"), nil, "fixups: no render-scale stub")
+    fcheck(UnrealGameDetector.gameTsvPresentsAtDisplayRate("title\tX\npresent_interval\tdisplay\n"), "game.tsv: present_interval display")
+    fcheck(!UnrealGameDetector.gameTsvPresentsAtDisplayRate("# present_interval\tdisplay\nfps_target\t60\n"), "game.tsv: a comment is not the row")
+}
+
+private func testCustomProfilesDropSupersampleElsewhere() {
+    let p = CustomProfile(name: "Fine", basePreset: "standard", rows: ["render_scale": "1.5", "present_aa": "1"])
+    let accepted: [String: [String]] = ["render_scale": ["auto", "1.0", "1.5"], "present_aa": ["0", "1"]]
+    let elsewhere = CustomProfilesStore.applicableRows(for: p, supports40: false, supportsSwitch2: false, supportsUnreal: false, supportsDynRes: false, accepted: accepted)
+    fcheckEqual(elsewhere, ["present_aa": "1"], "custom profile: 150 % dropped on a game without the supersampling stub")
+    let there = CustomProfilesStore.applicableRows(for: p, supports40: false, supportsSwitch2: false, supportsUnreal: false, supportsDynRes: false,
+                                                   supportsSupersample: true, accepted: accepted)
+    fcheckEqual(there["render_scale"], "1.5", "custom profile: 150 % kept on a supersampling game")
+}
+
+private func testPreLaunchMemoryPurgeAndInGameMenuL10n() {
+    let mb: UInt64 = 1024 * 1024
+    fcheckEqual(PreLaunchMemoryPurge.plannedChunks(capMB: 0, availableBytes: 6000 * mb), 0, "purge: disabled when cap is 0")
+    fcheckEqual(PreLaunchMemoryPurge.plannedChunks(capMB: 2048, availableBytes: 1200 * mb), 0, "purge: stops at 1200 MiB headroom")
+    fcheckEqual(PreLaunchMemoryPurge.plannedChunks(capMB: 2048, availableBytes: 2000 * mb), 50, "purge: 800 MiB above floor -> 50 x 16 MiB chunks")
+    fcheckEqual(PreLaunchMemoryPurge.plannedChunks(capMB: 2048, availableBytes: 6000 * mb), 128, "purge: capped at 2048 MiB (128 chunks)")
+    fcheckEqual(PreLaunchMemoryPurge.plannedChunks(capMB: 9999, availableBytes: 8000 * mb), 256, "purge: hard-capped at 4096 MiB (256 chunks)")
+
+    let amiiboJSON = InGameMenuLocalization.amiiboMenuJSON()
+    fcheck(amiiboJSON != nil, "l10n: amiibo menu JSON encodes")
+    if let data = amiiboJSON?.data(using: .utf8),
+       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+        fcheck(obj["menuTitle"] == "Amiibo", "l10n: amiibo menuTitle present")
+        fcheck(obj["scanAction"]?.isEmpty == false, "l10n: amiibo scanAction present")
+        fcheck(obj["removeAction"]?.contains("%@") == true, "l10n: amiibo removeAction keeps %@")
+    } else {
+        fcheck(false, "l10n: amiibo menu JSON parses as dictionary")
+    }
+
+    let cheatsJSON = InGameMenuLocalization.cheatsMenuJSON()
+    fcheck(cheatsJSON != nil, "l10n: cheats menu JSON encodes")
+    if let data = cheatsJSON?.data(using: .utf8),
+       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+        fcheck(obj["cheatsTitle"]?.isEmpty == false, "l10n: cheatsTitle present")
+        fcheck(obj["memoryScannerMenu"]?.isEmpty == false, "l10n: memoryScannerMenu present")
+        // the engine passes the count as a String (GameMenuCheats.swift: format(tHitsSummary, String(totalHits))): %@, never %d
+        fcheck(obj["hitsSummary"]?.contains("%@") == true && obj["hitsSummary"]?.contains("%d") == false, "l10n: hitsSummary uses %@")
+        fcheck(obj["modifyMessage"]?.contains("%@") == true, "l10n: modifyMessage keeps %@")
+    } else {
+        fcheck(false, "l10n: cheats menu JSON parses as dictionary")
+    }
 }
 
 private func testGLCaptureNotice() {

@@ -32,11 +32,22 @@ int gameapp_sign(void *user, const char *framework_dir, const char *exe, char *m
                  char *identifier, int identifier_cap, char *err, int err_cap);
 int gameapp_sign_adhoc(void *user, const char *framework_dir, const char *exe, char *mode, int mode_cap,
                        char *identifier, int identifier_cap, char *err, int err_cap);
+/* Re-sign an already-built framework in place with the Keychain .p12 without reassembling the engine. */
+int gameapp_sign_framework_again(const char *framework_dir, const char *exe);
+
+/* Extract leaf X.509 certificate DER from a .p12 using OpenSSL (including legacy provider and MAC-less SideStore exports). */
+#define NXPOCKET_P12_WRONG_PASSWORD 1
+#define NXPOCKET_P12_UNREADABLE 2
+#define NXPOCKET_P12_NO_CERTIFICATE 3
+#define NXPOCKET_P12_TOO_LARGE 4
+int nxpocket_p12_certificate(const unsigned char *p12, int p12Length, const char *passphrase,
+                             unsigned char *der, int derCapacity, int *derLength,
+                             char *error, int errorLength);
 
 /* 1 on a GPU without BC textures (iPhone 12-15 and A14-A16 iPads): every boot decodes them on the CPU. */
 int gameapp_gpu_bc_textures(void);
 
-/* The signing identity kept in the Keychain: 0 present (*p12Len gets its size), 1 none, <0 error. */
+/* The signing identity kept in the Keychain: 0 none, 1 present (*p12Len gets its size). */
 int gameapp_identity_status(size_t *p12Len);
 int gameapp_identity_store_bytes(const uint8_t *p12, size_t len, const char *passphrase);
 

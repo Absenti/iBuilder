@@ -29,6 +29,10 @@ pub struct StubCtx<'a, 'o> {
     pub fps_ready: bool,
     /// `ctx.unity_qs` of plain stubs: Unity's QualitySettings as `unity_fps.py` found them (PTR, IDX, ARR, SIZE, VSYNC), or None
     pub unity_qs: Option<crate::detect::unity_fps::Vsync>,
+    /// `ctx.unity_target` of plain stubs: Unity's Application.targetFrameRate field offset, or None
+    pub unity_target: Option<i64>,
+    /// `ctx.ue_cvars` of profile stubs: Unreal console variables found in main
+    pub ue_cvars: Vec<(String, i64)>,
     /// `ctx.others` of a MATCH_FRAME_STEP rule: label -> start of that function, None (a red line) when it did not match
     pub others: Vec<(&'static str, Option<i64>)>,
     /// `ctx.found` of an anchored rule: what its `find` returned
@@ -45,6 +49,13 @@ impl StubCtx<'_, '_> {
             .iter()
             .find(|(l, _)| *l == label)
             .and_then(|(_, o)| *o)
+    }
+    /// `ctx.ue_cvars.get(name)`: the registered object offset of a recognized Unreal console variable, or None
+    pub fn ue_cvar(&self, name: &str) -> Option<i64> {
+        self.ue_cvars
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, o)| *o)
     }
     /// `ctx.found` of a find that returns one tuple (`found = find(fn)`, unpacked by the stub)
     pub fn found_tuple(&self) -> Res<&[i64]> {
@@ -194,13 +205,17 @@ impl Found {
     }
 }
 
-/// `find(fn)` of an anchored rule: reads the function that calls the anchor (and the module) and returns what the stub needs, or a `MatchError`
-pub type FindFn = fn(&Image, &Function) -> Result<Found, MatchError>;
+/// `find(fn)` of an anchored or fingerprinted-with-find rule: reads the matched function (and the module) and returns what the stub needs, or a `MatchError`
+pub type FindFn = fn(&mut Image, &Function) -> Result<Found, MatchError>;
+
+/// `locate(module)` of an image-anchored rule: locates a target without an unwind entry and returns `(start, found)` (with `found.others` if the rule declares `others`), or a `MatchError`
+pub type LocateFn = fn(&mut Image) -> Result<(i64, Found), MatchError>;
 
 /// The code of one `MATCH_FRAME_STEP` / `MATCH_STUBS` rule (its data is the `MatchRule` of the tables at the same position)
 pub struct RulePort {
     pub stub: StubFn,
     pub find: Option<FindFn>,
+    pub locate: Option<LocateFn>,
 }
 
 /// What `locate_stub` found: the rule, its stub, the start of its function and of each of its others (None: no unique match), and what an anchored rule's `find` returned
@@ -260,6 +275,11 @@ fn stub_unity_qs(rw: &Rw) -> Option<crate::detect::unity_fps::Vsync> {
     rw.unity.qs
 }
 
+/// `UNITY_FPS.get('target')`: what the stubs get as `ctx.unity_target`
+fn stub_unity_target(rw: &Rw) -> Option<i64> {
+    rw.unity.target
+}
+
 /// the fingerprints a rule is looked up with (the registered ones; in unit tests `TEST_FINGERPRINTS` replaces them as the Python's text substitution does)
 pub(crate) fn effective(fps: &[&str]) -> Vec<String> {
     #[allow(unused_mut)]
@@ -286,45 +306,17 @@ type Others = Vec<(&'static str, Option<i64>)>;
 /// (file, rule, its port) of one rule of a group
 type GroupRule = (&'static str, &'static MatchRule, Option<&'static RulePort>);
 
-/// One rule's function (`module.locate_rule(rule)`, or `_anchor_locate` of an anchored rule): its start, the others an anchored rule's find located (None for a
-/// fingerprinted rule, whose others are looked up after), and what the find returned
-fn locate_one(
-    module: &mut Image,
+/// Validate `others` returned by a `find` or `locate` callback against `rule.others`.
+/// When `require_unwind` is true (`find`), every offset must be a verified unwind function;
+/// when false (`locate`), every offset must be 4-byte aligned within `[0, text_end)`.
+fn check_found_others(
+    module: &Image,
     rule: &MatchRule,
-    port: Option<&RulePort>,
-) -> Result<(i64, Option<Others>, Option<Found>), MatchError> {
-    let Some(calls) = rule.calls else {
-        let v = effective(rule.fingerprints);
-        let refs: Vec<&str> = v.iter().map(|s| s.as_str()).collect();
-        let cv = rule
-            .called_by
-            .map(|c| (c.size, effective(c.fingerprints), c.call));
-        let crefs: Option<Vec<&str>> = cv
-            .as_ref()
-            .map(|(_, f, _)| f.iter().map(|s| s.as_str()).collect());
-        let called_by = cv
-            .as_ref()
-            .zip(crefs.as_ref())
-            .map(|((size, _, call), f)| (*size, f.as_slice(), *call));
-        return Ok((module.locate_rule(rule.size, &refs, called_by)?, None, None));
-    };
-    let Some(find) = port.and_then(|p| p.find) else {
-        return Err(MatchError(format!(
-            "the rule anchored on {calls} has no find in this port"
-        )));
-    };
-    let callers = module.callers(calls);
-    if callers.len() != 1 {
-        return Err(MatchError(format!(
-            "{} functions call {calls} (need exactly one)",
-            callers.len()
-        )));
-    }
-    let (start, sites) = callers.into_iter().next().unwrap();
-    let f = module.function(start, sites);
-    let res = find(module, &f)?;
+    res: &Found,
+    require_unwind: bool,
+) -> Result<Others, MatchError> {
     if rule.others.is_empty() {
-        return Ok((start, Some(Vec::new()), Some(res)));
+        return Ok(Vec::new());
     }
     let want: Vec<&'static str> = rule.others.iter().map(|(l, _, _)| *l).collect();
     let mut got: Vec<&str> = res.others.iter().map(|(l, _)| *l).collect();
@@ -358,13 +350,77 @@ fn locate_one(
             .find(|(l, _)| *l == label)
             .map(|(_, a)| *a)
             .unwrap();
-        if !module.functions.contains_key(&at) {
-            return Err(MatchError(format!(
-                "{label}: {at} is not a verified unwind function"
-            )));
+        if require_unwind {
+            if !module.functions.contains_key(&at) {
+                return Err(MatchError(format!(
+                    "{label}: {at} is not a verified unwind function"
+                )));
+            }
+        } else if at % 4 != 0 || !(0 <= at && at < module.text_end) {
+            return Err(MatchError(format!("{label}: {at} is outside text")));
         }
         others.push((label, Some(at)));
     }
+    Ok(others)
+}
+
+/// One rule's function (`nso_match._locate_stub_rule`): image-anchored (`locate`), call-anchored (`calls` + `find`),
+/// fingerprinted with `find`, or plain fingerprinted (`size` + `fingerprints` [+ `called_by`]).
+fn locate_one(
+    module: &mut Image,
+    rule: &MatchRule,
+    port: Option<&RulePort>,
+) -> Result<(i64, Option<Others>, Option<Found>), MatchError> {
+    if rule.has_locate {
+        let Some(locate) = port.and_then(|p| p.locate) else {
+            return Err(MatchError(format!(
+                "the image-anchored rule {} has no locate in this port",
+                crate::matching::py_repr(rule.name)
+            )));
+        };
+        let (start, res) = locate(module)?;
+        if start % 4 != 0 || !(0 <= start && start < module.text_end) {
+            return Err(MatchError(format!("located start {start} is outside text")));
+        }
+        let others = check_found_others(module, rule, &res, false)?;
+        return Ok((start, Some(others), Some(res)));
+    }
+    let (start, sites) = if let Some(calls) = rule.calls {
+        let callers = module.callers(calls);
+        if callers.len() != 1 {
+            return Err(MatchError(format!(
+                "{} functions call {calls} (need exactly one)",
+                callers.len()
+            )));
+        }
+        callers.into_iter().next().unwrap()
+    } else {
+        let v = effective(rule.fingerprints);
+        let refs: Vec<&str> = v.iter().map(|s| s.as_str()).collect();
+        let cv = rule
+            .called_by
+            .map(|c| (c.size, effective(c.fingerprints), c.call));
+        let crefs: Option<Vec<&str>> = cv
+            .as_ref()
+            .map(|(_, f, _)| f.iter().map(|s| s.as_str()).collect());
+        let called_by = cv
+            .as_ref()
+            .zip(crefs.as_ref())
+            .map(|((size, _, call), f)| (*size, f.as_slice(), *call));
+        (module.locate_rule(rule.size, &refs, called_by)?, Vec::new())
+    };
+    if !rule.has_find {
+        return Ok((start, None, None));
+    }
+    let Some(find) = port.and_then(|p| p.find) else {
+        return Err(MatchError(format!(
+            "the rule {} has no find in this port",
+            crate::matching::py_repr(rule.name)
+        )));
+    };
+    let f = module.function(start, sites);
+    let res = find(module, &f)?;
+    let others = check_found_others(module, rule, &res, true)?;
     Ok((start, Some(others), Some(res)))
 }
 
@@ -400,11 +456,15 @@ fn locate_group(
     }
     let (i, start, anchored, got) = found.remove(0);
     let rule = rules[i].0;
+    let how = if let Some(c) = rule.calls {
+        format!(" (the one that calls {c})")
+    } else if let Some(a) = rule.anchor {
+        format!(" ({a})")
+    } else {
+        String::new()
+    };
     lines.push(format!(
-        "{what} {repr}: matched the function at {start:#x}{}{}",
-        rule.calls
-            .map(|c| format!(" (the one that calls {c})"))
-            .unwrap_or_default(),
+        "{what} {repr}: matched the function at {start:#x}{how}{}",
         if rules.len() > 1 {
             format!(" (implementation {} of {})", i + 1, rules.len())
         } else {
@@ -542,6 +602,59 @@ fn locate_shared(rw: &mut Rw) -> Res<Vec<FsMatch>> {
     Ok(out)
 }
 
+/// `nso_match.locate_stubs(..., red=True)` for a profile's `MATCH_STUBS` rules (multiple independent named groups).
+fn locate_profile_stubs(
+    rw: &mut Rw,
+    rules: &'static [MatchRule],
+    ports: &'static [RulePort],
+) -> Res<Vec<FsMatch>> {
+    if rules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut groups: Vec<(&str, Vec<(&'static MatchRule, &'static RulePort)>)> = Vec::new();
+    for (r, p) in rules.iter().zip(ports) {
+        match groups.iter_mut().find(|(n, _)| *n == r.name) {
+            Some((_, v)) => v.push((r, p)),
+            None => groups.push((r.name, vec![(r, p)])),
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    match Image::new(&rw.img.b, rw.text_end) {
+        Err(e) => {
+            for (name, _) in &groups {
+                lines.push(format!(
+                    "[RED] stub {} skipped: {}",
+                    crate::matching::py_repr(name),
+                    e.0
+                ));
+            }
+        }
+        Ok(mut module) => {
+            for (_, alternatives) in &groups {
+                let list: Vec<(&'static MatchRule, Option<&'static RulePort>)> =
+                    alternatives.iter().map(|(r, p)| (*r, Some(*p))).collect();
+                if let Some((i, start, others, found)) =
+                    locate_group(&mut module, &list, "stub", true, &mut lines)
+                {
+                    let (rule, port) = alternatives[i];
+                    out.push(FsMatch {
+                        rule,
+                        stub: port.stub,
+                        start,
+                        others,
+                        found,
+                    });
+                }
+            }
+        }
+    }
+    for l in lines {
+        rw.say(l);
+    }
+    Ok(out)
+}
+
 /// The frame step of a main with no FRAME_STEP of its build, placed by the function it patches (MATCH_FRAME_STEP),
 /// found before any cut changes the image; and the matched stubs (MATCH_STUBS)
 pub fn locate(rw: &mut Rw) -> Res<()> {
@@ -562,7 +675,7 @@ pub fn locate(rw: &mut Rw) -> Res<()> {
         let Some(ports) = stubs_games::match_rules(&profile, &rw.name, true) else {
             return Err(unported(rw, &profile, "MATCH_STUBS"));
         };
-        rw.stub_match = locate_stub(rw, rules, ports)?;
+        rw.stub_matches = locate_profile_stubs(rw, rules, ports)?;
     }
     // the shared (engine-wide) matched stubs of this module, located from the same image
     rw.shared_stub_matches = locate_shared(rw)?;
@@ -583,8 +696,152 @@ type StubChoice = (
     &'static str,
 );
 
+/// Emit runtime-selectable 60 fps cut trampolines reading `TIMING_PAGE` (`patch_nso.py:1774-1807`).
+fn emit_fps_cuts(rw: &mut Rw) -> Res<()> {
+    if rw.fps_cuts.is_empty() {
+        return Ok(());
+    }
+    let timing_page = rw.key_page_off + 0x4000;
+    if timing_page % 0x1000 != 0 {
+        return Err(Fail::new("fps_60 timing page must be page-aligned"));
+    }
+    let fps_cuts = rw.fps_cuts.clone();
+    for c in &fps_cuts {
+        let ob_b = crate::matching::unhex(&c.old);
+        let nb_b = crate::matching::unhex(&c.new);
+        let cur = if c.off < 0 {
+            None
+        } else {
+            rw.img.b.get(c.off as usize..c.off as usize + ob_b.len())
+        };
+        if cur != Some(&ob_b[..]) {
+            return Err(Fail::new(format!(
+                "fps_60 cut original bytes mismatch {:#x}: {}",
+                c.off,
+                cur.map(crate::matching::hex).unwrap_or_default()
+            )));
+        }
+        let mut o = c.off;
+        while o < c.off + ob_b.len() as i64 {
+            if rw.kind_at(o).is_some() || rw.in_window(o) {
+                return Err(Fail::new(format!(
+                    "fps_60 cut site is a rewrite site {o:#x}"
+                )));
+            }
+            o += 4;
+        }
+        let orig_words: Vec<u32> = ob_b
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|ch| u32::from_le_bytes(*ch))
+            .collect();
+        let new_words: Vec<u32> = nb_b
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|ch| u32::from_le_bytes(*ch))
+            .collect();
+        for &w in orig_words.iter().chain(new_words.iter()) {
+            let decoded = ibuilder_a64::cs::disasm(&w.to_le_bytes(), c.off);
+            let Some(ins) = decoded.first() else {
+                return Err(Fail::new(format!(
+                    "fps_60 cut instruction cannot run in trampoline at {:#x}: {w:#010x}",
+                    c.off
+                )));
+            };
+            let mn = ins.mn();
+            let op_str = ins.op_str.as_str();
+            let bad = matches!(
+                mn,
+                "adr"
+                    | "adrp"
+                    | "b"
+                    | "bl"
+                    | "br"
+                    | "blr"
+                    | "ret"
+                    | "cbz"
+                    | "cbnz"
+                    | "tbz"
+                    | "tbnz"
+                    | "svc"
+                    | "mrs"
+                    | "msr"
+            ) || mn.starts_with("b.")
+                || mn.starts_with("ldxr")
+                || mn.starts_with("stxr")
+                || mn.starts_with("ldaxr")
+                || mn.starts_with("stlxr")
+                || mn.starts_with("ldxp")
+                || mn.starts_with("stxp")
+                || mn.starts_with("ldaxp")
+                || mn.starts_with("stlxp")
+                || (mn.starts_with("ldr") && !op_str.contains('['))
+                || crate::ins::has18(ins)
+                || (mn == "sub" && op_str.starts_with("sp, sp, ") && !op_str.contains('#'));
+            if bad {
+                return Err(Fail::new(format!(
+                    "fps_60 cut instruction cannot run in trampoline at {:#x}: {mn} {op_str}",
+                    c.off
+                )));
+            }
+        }
+        rw.use_area(c.off);
+        let entry = rw.here();
+        let orig_pc = entry + (6 + new_words.len() as i64) * 4;
+        // Preserve all registers and NZCV flags: spill x16 to a 16-byte stack slot, test the 1-byte mode on TIMING_PAGE, restore x16, then run new or original words.
+        rw.emit(0xf81f0ff0); // str x16, [sp, #-16]!
+        let w = ibuilder_a64::asm::adrp(16, rw.here(), timing_page)?;
+        rw.emit(w);
+        rw.emit(0x39400210); // ldrb w16, [x16]
+        let w = ibuilder_a64::asm::cbnzw(16, rw.here(), orig_pc)? ^ 0x01000000; // cbz w16, orig_pc
+        rw.emit(w);
+        rw.emit(0xf84107f0); // ldr x16, [sp], #16
+        for &w in &new_words {
+            rw.emit(w);
+        }
+        let back = c.off + ob_b.len() as i64;
+        let w = rw.bx(rw.here(), back)?;
+        rw.emit(w);
+        if rw.here() != orig_pc {
+            return Err(Fail::new("fps_60 trampoline layout mismatch"));
+        }
+        rw.emit(0xf84107f0); // ldr x16, [sp], #16
+        for &w in &orig_words {
+            rw.emit(w);
+        }
+        let w = rw.bx(rw.here(), back)?;
+        rw.emit(w);
+        let mut patch_words = Vec::with_capacity(orig_words.len());
+        patch_words.push(rw.bx(c.off, entry)?);
+        patch_words.resize(orig_words.len(), ibuilder_a64::asm::NOP);
+        let old =
+            crate::matching::hex(&rw.img.b[c.off as usize..c.off as usize + 4 * patch_words.len()]);
+        for (i, w) in patch_words.iter().enumerate() {
+            rw.img.set(c.off + 4 * i as i64, *w);
+        }
+        let new =
+            crate::matching::hex(&rw.img.b[c.off as usize..c.off as usize + 4 * patch_words.len()]);
+        rw.cuts.push(crate::rewriter::CutRow {
+            off: c.off,
+            old,
+            new,
+            why: c.why.clone(),
+        });
+        rw.stat("fps_60_cut");
+    }
+    let name = rw.name.clone();
+    rw.say(format!(
+        "{name}: {} runtime-selectable 60 fps cut(s) via TIMING_PAGE {timing_page:#x}",
+        fps_cuts.len()
+    ));
+    Ok(())
+}
+
 /// The frame step stubs, the build's stubs and the shared matched stubs, in that order
 pub fn emit(rw: &mut Rw) -> Res<()> {
+    emit_fps_cuts(rw)?;
     if rw.name == "main" && has_frame_step(rw) {
         // the build's stubs (FRAME_STEP of its patches.py), or those placed by their function (MATCH_FRAME_STEP: ctx.base is its start)
         let (f, base, others, found, suffix): StubChoice = match &rw.fs_match {
@@ -629,6 +886,8 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
             capabilities: Vec::new(),
             fps_ready: false,
             unity_qs: None,
+            unity_target: None,
+            ue_cvars: Vec::new(),
             others,
             found,
             suffix,
@@ -652,41 +911,91 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
         }
     }
     let registered = patches::stubs_profile(&rw.build_id);
-    if registered.is_some() || rw.stub_match.is_some() {
-        let (f, base, others, found, suffix): StubChoice = match &rw.stub_match {
-            Some(m) => (
-                m.stub,
-                m.start,
-                m.others.clone(),
-                m.found.clone(),
-                " [function match]",
-            ),
-            None => {
-                let Some(f) = stubs_games::stubs(&rw.build_id) else {
-                    return Err(unported(rw, registered.unwrap_or(""), "STUBS"));
-                };
-                (f, 0, Vec::new(), None, "")
-            }
+    if let Some(profile) = registered {
+        let Some(f) = stubs_games::stubs(&rw.build_id) else {
+            return Err(unported(rw, profile, "STUBS"));
         };
         rw.use_area(0);
         let unity_qs = stub_unity_qs(rw);
+        let unity_target = stub_unity_target(rw);
+        let ue_cvars = rw.ue_cvars.clone();
+        let state = rw.fs_state_off;
+        let render_scale = rw.render_scale;
+        let capabilities = rw.fs_capabilities.clone();
         let mut ctx = StubCtx {
             rw,
-            state: 0,
-            base,
-            render_scale: 0,
+            state,
+            base: 0,
+            render_scale,
             step_max: 0,
             no_step: false,
-            capabilities: Vec::new(),
+            capabilities,
             fps_ready: false,
             unity_qs,
-            others,
-            found,
-            suffix,
+            unity_target,
+            ue_cvars,
+            others: Vec::new(),
+            found: None,
+            suffix: "",
             stat: "stub",
         };
         f(&mut ctx)?;
-        if ctx.fps_ready {
+        let (rs, caps, fps_ready) = (ctx.render_scale, ctx.capabilities, ctx.fps_ready);
+        if state == 0 && (rs != 0 || !caps.is_empty()) {
+            return Err(Fail::new("frame controls require an installed frame step"));
+        }
+        rw.render_scale = rs;
+        rw.fs_capabilities = caps;
+        if fps_ready {
+            rw.native_fps_blocked = false;
+        }
+    } else if !rw.stub_matches.is_empty() {
+        let profile = profile_name(rw);
+        let required_names: Vec<&'static str> = patches::match_stub_rules(&profile, &rw.name)
+            .iter()
+            .filter(|r| r.fps_required)
+            .map(|r| r.name)
+            .collect();
+        let matches = std::mem::take(&mut rw.stub_matches);
+        let mut fps_ready_names: Vec<&'static str> = Vec::new();
+        for m in matches {
+            rw.use_area(m.start);
+            let unity_qs = stub_unity_qs(rw);
+            let unity_target = stub_unity_target(rw);
+            let ue_cvars = rw.ue_cvars.clone();
+            let state = rw.fs_state_off;
+            let render_scale = rw.render_scale;
+            let capabilities = rw.fs_capabilities.clone();
+            let mut ctx = StubCtx {
+                rw,
+                state,
+                base: m.start,
+                render_scale,
+                step_max: 0,
+                no_step: false,
+                capabilities,
+                fps_ready: false,
+                unity_qs,
+                unity_target,
+                ue_cvars,
+                others: m.others,
+                found: m.found,
+                suffix: " [function match]",
+                stat: "stub",
+            };
+            (m.stub)(&mut ctx)?;
+            let (rs, caps, fps_ready) = (ctx.render_scale, ctx.capabilities, ctx.fps_ready);
+            if state == 0 && (rs != 0 || !caps.is_empty()) {
+                return Err(Fail::new("frame controls require an installed frame step"));
+            }
+            rw.render_scale = rs;
+            rw.fs_capabilities = caps;
+            if fps_ready {
+                fps_ready_names.push(m.rule.name);
+            }
+        }
+        if !required_names.is_empty() && required_names.iter().all(|n| fps_ready_names.contains(n))
+        {
             rw.native_fps_blocked = false;
         }
     }
@@ -695,6 +1004,7 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
     for m in shared {
         rw.use_area(m.start);
         let unity_qs = stub_unity_qs(rw);
+        let unity_target = stub_unity_target(rw);
         let mut ctx = StubCtx {
             rw,
             state: 0,
@@ -705,6 +1015,8 @@ pub fn emit(rw: &mut Rw) -> Res<()> {
             capabilities: Vec::new(),
             fps_ready: false,
             unity_qs,
+            unity_target,
+            ue_cvars: Vec::new(),
             others: m.others,
             found: m.found,
             suffix: " [function match]",

@@ -837,7 +837,15 @@ impl Store {
     }
 
     /// Entries of other chains cannot hit (the chain is in the digest): their folders go. Returns the names removed. Stray temporary files (older than an hour) of killed builds go too.
+    /// Skips deleting other chains when the directory is marked as a shared/NAS multi-builder cache (`.shared-cas`, `ibuilder-shared-cache.json`, or `IBUILDER_KEEP_OTHER_CHAINS=1`).
     pub fn sweep_other_chains(cas: &Path, chain: &str) -> Vec<String> {
+        if cas.join(".shared-cas").exists()
+            || cas.join("ibuilder-shared-cache.json").exists()
+            || std::env::var_os("IBUILDER_KEEP_OTHER_CHAINS")
+                .is_some_and(|v| v == "1" || v == "true")
+        {
+            return Vec::new();
+        }
         let keep = format!("cas-{chain}.dmsb");
         let mut gone = Vec::new();
         if let Ok(rd) = fs::read_dir(cas) {
@@ -876,7 +884,10 @@ impl Store {
             for d in rd.flatten() {
                 if let Ok(files) = fs::read_dir(d.path()) {
                     for f in files.flatten() {
-                        // a stray temporary file of a killed build; one younger than an hour may be another build's, being written right now
+                        // a stray temporary file of a killed build; check the name before calling stat()
+                        if !f.file_name().to_string_lossy().contains(".tmp-") {
+                            continue;
+                        }
                         let old = f
                             .metadata()
                             .and_then(|m| m.modified())
@@ -884,7 +895,7 @@ impl Store {
                             .and_then(|t| t.elapsed().ok())
                             .map(|a| a.as_secs() >= 3600)
                             .unwrap_or(false);
-                        if old && f.file_name().to_string_lossy().contains(".tmp-") {
+                        if old {
                             let _ = fs::remove_file(f.path());
                         }
                     }

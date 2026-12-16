@@ -529,6 +529,11 @@ fn import(
             ips_no_bid += 1;
             continue;
         }
+        const MAX_PCHTXT_BYTES: u64 = 16 << 20;
+        if c.kind == "exefs" && !is_ips && e.size > MAX_PCHTXT_BYTES {
+            unusable += 1;
+            continue;
+        }
         if !known.is_empty() {
             let bid = if c.kind == "cheats" || is_ips {
                 stem_bid(&file)
@@ -727,6 +732,28 @@ mod atomic_state_tests {
         let back = read_state(&state_path(&d, tid)).unwrap();
         assert_eq!(back.mods.get("MyMod"), Some(&true));
         assert!(hc_core::util::stray_temps(&gdir, "mods.tsv").is_empty());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn oversized_pchtxt_is_skipped_without_reading_into_ram() {
+        let d = std::env::temp_dir().join(format!("ibuilder-mods-bigpch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let docs = d.join("docs");
+        let src_dir = d.join("src");
+        let mod_exefs = src_dir.join("BigMod").join("exefs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&mod_exefs).unwrap();
+        // Sparse 17 MiB file (> 16 MiB cap) so it takes almost no disk space.
+        let big = mod_exefs.join("huge.pchtxt");
+        let f = fs::File::create(&big).unwrap();
+        f.set_len(17 * 1024 * 1024).unwrap();
+        drop(f);
+        let err = import_path(&docs, "0100000000010000", &src_dir).unwrap_err();
+        assert!(
+            err.contains(".pchtxt"),
+            "expected oversized pchtxt to be skipped, got: {err}"
+        );
         let _ = fs::remove_dir_all(&d);
     }
 }

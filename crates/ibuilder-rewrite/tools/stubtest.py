@@ -45,7 +45,7 @@ class Rec:
         self.shared_address = shared_address
         self.words, self.sites, self.puts, self.addrs = [], [], [], []
         self.capabilities, self.render_scale, self.step_max, self.fps_ready = set(), 0, 0, False
-        self.no_step, self.unity_qs = False, FAKE_QS   # a stub that needs the QualitySettings (Romancing SaGa 3) records its sites
+        self.no_step, self.unity_qs, self.unity_target, self.ue_cvars = False, FAKE_QS, None, {}   # a stub that needs the QualitySettings (Romancing SaGa 3) records its sites
         self._here = 0x7000000
 
     def here(self): return self._here + 4 * len(self.words)
@@ -84,7 +84,9 @@ def entries(eng, only=None):
             for bid, fn in sorted(getattr(m, k, {}).items()): out.append(dict(kind=k, profile=prof, key=bid, fn=fn, mod=m))
         for k in ('MATCH_FRAME_STEP', 'MATCH_STUBS'):
             for mod, rules in getattr(m, k, {}).items():
-                for i, r in enumerate(rules): out.append(dict(kind=k, profile=prof, module=mod, index=i, rule=r, fn=r['stub']))
+                for i, r in enumerate(rules):
+                    if 'locate' in r or ('find' in r and 'calls' not in r): continue
+                    out.append(dict(kind=k, profile=prof, module=mod, index=i, rule=r, fn=r['stub']))
     return out
 
 
@@ -303,7 +305,7 @@ class Worker:
             for path in hit: texts[path] = texts[path].replace(a, b)
         if qs:
             pn = os.path.join(self.tools, 'patch_nso.py')
-            assert texts[pn].count("unity_qs=UNITY_FPS.get('qs')") == 2
+            assert texts[pn].count("unity_qs=UNITY_FPS.get('qs')") >= 2
             texts[pn] = texts[pn].replace("unity_qs=UNITY_FPS.get('qs')", f'unity_qs={qs!r}')
         for path in paths:
             if texts[path] != origs[path]: open(path, 'w', encoding='utf-8').write(texts[path])

@@ -25,6 +25,7 @@ pub mod hfs0;
 pub mod hierarchical_sha256;
 pub mod nca;
 pub mod ncz;
+pub mod repack;
 pub mod romfs;
 pub mod sparse;
 #[doc(hidden)]

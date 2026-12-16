@@ -48,7 +48,7 @@ final class PickerPresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePrese
         }
 
         let picker = LoggingDocumentPicker(
-            forOpeningContentTypes: [.ibuilderSwitchArchive, .data],
+            forOpeningContentTypes: [.ibuilderSwitchArchive, .data, .folder],
             asCopy: copy)
         picker.delegate = self
         picker.presentationController?.delegate = self
@@ -90,6 +90,7 @@ final class PickerPresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePrese
                 PickerLog.shared.add("copie adoptée → \(kept.lastPathComponent)")
                 handler?(kept)
             }
+            GamesFolder.shared.scan()
         }
     }
 

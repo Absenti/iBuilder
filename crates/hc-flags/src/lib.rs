@@ -304,17 +304,37 @@ pub fn load(game_dir: &Path) -> io::Result<Flags> {
     ))
 }
 
-/// Write a game's flags atomically (`.tmp` then `rename`), keeping unknown bits.
+/// Write a game's flags atomically (unique `.tmp`, `sync_all`, `rename`), keeping unknown bits.
 pub fn save(game_dir: &Path, flags: Flags) -> io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     fs::create_dir_all(game_dir)?;
     let path = path_for_game(game_dir);
-    let tmp = path.with_extension("tsv.tmp");
+    let tmp = game_dir.join(format!(
+        ".hyperflags.tsv.tmp-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let body = format!(
         "# iBuilderNX per-game acceleration flags (contracts/hyper_abi.h)\nflags\t{}\n",
         flags
     );
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, &path)
+    let write_res = (|| -> io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

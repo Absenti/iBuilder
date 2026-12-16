@@ -1,0 +1,742 @@
+From 5d7f45470827f9097c67232386ec2e0384fe095a Mon Sep 17 00:00:00 2001
+From: Momo <47861319+Absenti@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 20:10:10 +0100
+Subject: [PATCH] 0646: the GL and Vulkan layers' pipeline binary archive
+
+The OpenGL and Vulkan layers built every pipeline again on each launch (a hitch the first time each is drawn). They now keep the GPU code of the pipelines a game built in MTLBinaryArchives in the game's folder (layer-pipelines-<gl|vk>-<gpu>.mtlarchive for render pipelines, ...-compute.mtlarchive for compute ones, ...-nofrag.mtlarchive for render pipelines without a fragment stage: an archive read back with mixed kinds can no longer be written once a render pipeline is added), looked up before a compile, as the NVN archive of 0414: same switches (DM_PSO_BINARY_ARCHIVE, DM_PSO_BINARY_DIR, DM_PSO_ARCHIVE_MB/COUNT/GUARD_MB/NOFRAG), adds off the drawing threads held back by heat and low memory, writes never beside a compile of the layer, written at the background (dm_gfx_suspend), the graceful exit (dm_gfx_quit_begin / dm_gfx_quit), the teardown and atexit. GL game pipelines, Vulkan graphics and compute pipelines; tessellation and the layers' own utility pipelines are left as they were. t_layer_pso_archive (21 checks).
+---
+ dm/gfx/gl/hle_gl.m                 |   3 +-
+ dm/gfx/gl/hle_gl_teardown.inc      |   1 +
+ dm/gfx/layer_pso_archive.h         | 370 +++++++++++++++++++++++++++++
+ dm/gfx/nvn/hle_nvn.c               |  18 +-
+ dm/gfx/tests/Makefile              |   8 +-
+ dm/gfx/tests/t_layer_pso_archive.m | 156 ++++++++++++
+ dm/gfx/vk/hle_vk.m                 |   5 +-
+ dm/gfx/vk/hle_vk_teardown.inc      |   1 +
+ 8 files changed, 556 insertions(+), 6 deletions(-)
+ create mode 100644 dm/gfx/layer_pso_archive.h
+ create mode 100644 dm/gfx/tests/t_layer_pso_archive.m
+
+diff --git a/dm/gfx/gl/hle_gl.m b/dm/gfx/gl/hle_gl.m
+index d6d5093..9da3f05 100644
+--- a/dm/gfx/gl/hle_gl.m
++++ b/dm/gfx/gl/hle_gl.m
+@@ -48,6 +48,7 @@
+ #define RED1(...) do { static int once_; if (!once_) { once_ = 1; LOG("[gl] [RED] " __VA_ARGS__); } } while (0)
+ static int g_log;
+ #define OLOG(...) do { if (g_log) GLOG(__VA_ARGS__); } while (0)
++#include "../layer_pso_archive.h"   // engine-patches-next/0646: the game's pipelines kept from one launch to the next
+ 
+ typedef uint32_t GLenum, GLuint, GLbitfield; typedef int32_t GLint, GLsizei; typedef float GLfloat; typedef double GLdouble; typedef char GLchar; typedef intptr_t GLsizeiptr, GLintptr;
+ typedef void *EGLDisplay, *EGLConfig, *EGLContext, *EGLSurface; typedef int32_t EGLint; typedef uint32_t EGLBoolean, EGLenum;
+@@ -1464,7 +1465,7 @@ static MTLColorWriteMask mtl_color_mask(unsigned m) {
+         }
+         pd.depthAttachmentPixelFormat = (MTLPixelFormat)k->dpf; pd.stencilAttachmentPixelFormat = (MTLPixelFormat)k->spf;
+         NSError *err = nil;
+-        pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
++        pso = lpa_render(g_dev, "gl", pd, &err);   // engine-patches-next/0646: from the pipeline archive, else built as before
+         if (!pso) { static int n; if (n++ < 20) GLOG("[RED] cannot build the pipeline (vs %s, fs %s): %s", p->si[0]->key, p->si[1]->key, err.localizedDescription.UTF8String); }
+         else g_n_pso++;
+     }
+diff --git a/dm/gfx/gl/hle_gl_teardown.inc b/dm/gfx/gl/hle_gl_teardown.inc
+index 1abe253..b1a0089 100644
+--- a/dm/gfx/gl/hle_gl_teardown.inc
++++ b/dm/gfx/gl/hle_gl_teardown.inc
+@@ -116,6 +116,7 @@ void dm_gl_teardown(void) { @autoreleasepool {
+     g_map_wait_ns = 10000000000ull;
+     g_gl_error = 0; g_compiles = 0;
+ 
++    lpa_teardown();   // engine-patches-next/0646: written, then let go (the next session opens it again)
+     g_lib = nil; lmsl_teardown(); g_util = nil; g_read_bc_pso = nil;
+     dm_msl_trailer_teardown();
+     g_samp0 = nil;
+diff --git a/dm/gfx/layer_pso_archive.h b/dm/gfx/layer_pso_archive.h
+new file mode 100644
+index 0000000..42a39bf
+--- /dev/null
++++ b/dm/gfx/layer_pso_archive.h
+@@ -0,0 +1,391 @@
++// The GL and Vulkan layers' pipelines kept from one launch to the next (engine-patches-next/0646): an MTLBinaryArchive per game and layer, the GPU code of the pipelines the game
++// built, looked up before a pipeline is compiled. Without it, every launch of an OpenGL or Vulkan game compiled each pipeline again the first time it was drawn (a hitch each time);
++// the NVN layer has had its own archive since engine-patches/0414 (nvn_mtl.m dva_*), which this follows, with what its device logs taught:
++//  * the files: <game folder>/layer-pipelines-<api>-<gpu>.mtlarchive for render pipelines, ...-<gpu>-compute.mtlarchive for compute ones and ...-<gpu>-nofrag.mtlarchive for render
++//    pipelines without a fragment stage (the folder of DM_SAVE, or DM_PSO_BINARY_DIR), a .hdr beside each naming the host build, the API, the OS build and the GPU, and the number of
++//    pipelines. Three files, because an archive read back from a file that mixes kinds can no longer be written once a render pipeline is added ("Failed to generate machO ... expecting
++//    'fragment' stage in pipeline no. N", macOS 27 on an M1 Pro, t_layer_pso_archive; a fresh archive with both kinds writes fine); another identity: the file is dropped (Metal would
++//    refuse or ignore its binaries). The name never starts with "pipelines-", the prefix the NVN archive clears in the same folder, and the clean-up here only touches "layer-pipelines-<api>-" files;
++//  * bounded as 0414's revision 2 (opening an archive costs memory that grows with the square of its size): DM_PSO_ARCHIVE_MB (24) and DM_PSO_ARCHIVE_COUNT (400 pipelines), for
++//    the three files together; files past either are deleted unopened, the open is measured and a drop past DM_PSO_ARCHIVE_GUARD_MB (150) deletes the file and turns the archive off for the run;
++//  * a render pipeline without a fragment stage is left out on iOS (it made every later write fail on an iPhone 15 Pro, 0414's draft 0509; DM_PSO_ARCHIVE_NOFRAG as there);
++//  * pipelines are added off the drawing threads (a serial utility queue, every LPA_TICK_MS): all below thermal Serious, LPA_HOT_BATCH at Serious, none at Critical or below 400 MiB;
++//  * written when something was added, DM_PSO_ARCHIVE_SECS (60) after the last write and only when the layer compiled nothing for LPA_QUIET_S seconds; and at every end the host
++//    controls: going to the background (dm_gfx_suspend(1)), the graceful exit (dm_gfx_quit_begin / dm_gfx_quit), the layer's teardown and atexit (dm_gl_arch_save / dm_vk_arch_save);
++//  * a write never runs beside a compile of the layer (Metal frees entries a compile reads while an archive is written, nvn_mtl.m ser_begin): the write waits for the compiles under way
++//    (a timed write does not wait: it is put off) and new ones wait for the write;
++//  * a failed write goes on from the last written file; LPA_FAIL_MAX failures in a run turn it off for the run.
++// It is a cache, never a condition of drawing: a miss, a busy archive or any failure is the compile made before. DM_PSO_BINARY_ARCHIVE=0 (or off) turns it off, as for NVN.
++#ifndef DM_LAYER_PSO_ARCHIVE_H
++#define DM_LAYER_PSO_ARCHIVE_H
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#include <TargetConditionals.h>
++#include <os/lock.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/sysctl.h>
++#include <time.h>
++#include <unistd.h>
++#if TARGET_OS_IPHONE
++#include <os/proc.h>
++#endif
++
++enum { LPA_KINDS = 3, LPA_PENDING_MAX = 256, LPA_TICK_MS = 2000, LPA_HOT_BATCH = 8, LPA_FAIL_MAX = 3, LPA_LOOKUP_WAIT_US = 30000, LPA_MB_DEFAULT = 24, LPA_COUNT_DEFAULT = 400,
++       LPA_GUARD_MB_DEFAULT = 150, LPA_SECS_DEFAULT = 60, LPA_QUIET_S = 10, LPA_END_ADDS = 24 };
++#define LPA_LOG(fmt, ...) LOG("[%s] " fmt, g_lpa_api, ##__VA_ARGS__)
++static _Atomic int g_lpa_state;   // 0 not tried, 1 on, 2 off
++static os_unfair_lock g_lpa_init_lk = OS_UNFAIR_LOCK_INIT, g_lpa_lk = OS_UNFAIR_LOCK_INIT;   // g_lpa_lk: the waiting list and its flags
++static pthread_rwlock_t g_lpa_rw = PTHREAD_RWLOCK_INITIALIZER;   // lookups read; an add, the write and a reopen write
++typedef struct { id<MTLBinaryArchive> ar; NSString *path, *hdr_path; _Atomic uint64_t count, size; int dirty; } lpa_file_t;   // [0] render (with fragment), [1] compute, [2] render without fragment
++static lpa_file_t g_lpa_f[LPA_KINDS];
++static int lpa_slot(int kind, id d) {
++    if (kind == 0) {
++        MTLRenderPipelineDescriptor *r = d;
++        return (r.fragmentFunction && r.rasterizationEnabled) ? 0 : 2;
++    }
++    return kind;
++}
++static id<MTLDevice> g_lpa_dev; static NSString *g_lpa_hdr; static const char *g_lpa_api = "layer";
++static dispatch_queue_t g_lpa_q; static NSMutableArray<NSArray *> *g_lpa_pend; static NSMutableSet<NSArray *> *g_lpa_seen;
++static int g_lpa_tick_set, g_lpa_capped, g_lpa_fails, g_lpa_atexit;
++static uint64_t g_lpa_cap, g_lpa_count_cap, g_lpa_guard, g_lpa_secs, g_lpa_last_write_ns;
++static _Atomic uint64_t g_lpa_hits, g_lpa_miss, g_lpa_added, g_lpa_dropped, g_lpa_wr, g_lpa_last_compile_ns, g_lpa_nofrag, g_lpa_deferred;
++static _Atomic int g_lpa_writing, g_lpa_compiling, g_lpa_ending;
++static _Atomic int g_lpa_nofrag_opt = -1;
++static int (*g_lpa_thermal)(void);      // tests: the thermal state (NSProcessInfoThermalState's values); NULL: the system's
++static uint64_t (*g_lpa_avail)(void);   // tests: available memory in bytes; NULL: os_proc_available_memory on iOS, unlimited on the Mac
++static int g_lpa_manual;                // tests: no timer ticks (lpa_tick runs only when the test calls it)
++
++static uint64_t lpa_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++static uint64_t lpa_env_u(const char *name, uint64_t dflt, uint64_t lo, uint64_t hi) {
++    const char *e = getenv(name); if (!e || !*e) return dflt;
++    char *end = NULL; unsigned long long v = strtoull(e, &end, 10);
++    return end == e || *end || v < lo || v > hi ? dflt : v;
++}
++static int lpa_thermal(void) { return g_lpa_thermal ? g_lpa_thermal() : (int)NSProcessInfo.processInfo.thermalState; }
++static uint64_t lpa_avail(void) {
++    if (g_lpa_avail) return g_lpa_avail();
++#if TARGET_OS_IPHONE
++    return (uint64_t)os_proc_available_memory();
++#else
++    return UINT64_MAX;
++#endif
++}
++static uint64_t lpa_file_size(NSString *p) { struct stat st; return p && !stat(p.fileSystemRepresentation, &st) ? (uint64_t)st.st_size : 0; }
++static void lpa_off(const char *why) { if (atomic_exchange(&g_lpa_state, 2) != 2) LPA_LOG("[RED] pipeline binary archive: off for this run (%s); pipelines are built as without it", why); }
++static NSString *lpa_header(NSString *gpu) {   // what the binaries are valid for
++    char b[64] = ""; size_t n = sizeof b; sysctlbyname("kern.osversion", b, &n, NULL, 0);
++    return [NSString stringWithFormat:@"iBuilderLayerPSO1\nhost=%s %s\napi=%s\nos=%@ (%s)\ngpu=%@\n", __DATE__, __TIME__, g_lpa_api, NSProcessInfo.processInfo.operatingSystemVersionString, b, gpu];
++}
++static NSString *lpa_hdr_text(int k) { return [g_lpa_hdr stringByAppendingFormat:@"pipelines=%llu\n", (unsigned long long)atomic_load(&g_lpa_f[k].count)]; }
++static uint64_t lpa_total(void) { uint64_t n = 0; for (int k = 0; k < LPA_KINDS; k++) n += atomic_load(&g_lpa_f[k].count); return n; }
++static uint64_t lpa_total_size(void) { uint64_t s = 0; for (int k = 0; k < LPA_KINDS; k++) s += atomic_load(&g_lpa_f[k].size); return s; }
++static int lpa_hdr_read(NSString *have, uint64_t *count) {   // 1 when the .hdr names this run's identity; *count: its pipelines= line (0 without one)
++    *count = 0; if (!have) return 0; NSMutableString *ident = [NSMutableString string];
++    for (NSString *l in [have componentsSeparatedByString:@"\n"]) { if (!l.length) continue; if ([l hasPrefix:@"pipelines="]) *count = strtoull([l substringFromIndex:10].UTF8String, NULL, 10); else [ident appendFormat:@"%@\n", l]; }
++    return [ident isEqualToString:g_lpa_hdr];
++}
++static void lpa_drop_file(int k) { NSFileManager *fm = NSFileManager.defaultManager; [fm removeItemAtPath:g_lpa_f[k].path error:nil]; [fm removeItemAtPath:g_lpa_f[k].hdr_path error:nil]; }
++static void lpa_drop_files(void) { for (int k = 0; k < LPA_KINDS; k++) lpa_drop_file(k); }
++static id<MTLBinaryArchive> lpa_open_file(NSString *path, NSError **err) {   // the archive in path, or a new empty one (path nil or absent)
++    MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
++    if (path && [NSFileManager.defaultManager fileExistsAtPath:path]) bd.url = [NSURL fileURLWithPath:path];
++    return [g_lpa_dev newBinaryArchiveWithDescriptor:bd error:err];
++}
++static void lpa_save(int wait_ms, int ending);
++void dm_gfx_layer_arch_hook(void (*save)(int wait_ms, int ending));   // hle_nvn.c: called at the background, the graceful exit's two steps
++static int lpa_on(id<MTLDevice> dev, const char *api) {
++    { int s = atomic_load(&g_lpa_state); if (s) return s == 1; }
++    os_unfair_lock_lock(&g_lpa_init_lk);
++    if (!atomic_load(&g_lpa_state)) @autoreleasepool {
++        g_lpa_api = api; g_lpa_dev = dev;
++        const char *e = getenv("DM_PSO_BINARY_ARCHIVE"), *d = getenv("DM_PSO_BINARY_DIR"), *save = getenv("DM_SAVE");
++        NSString *dir = d && *d ? @(d) : save && *save ? [@(save) stringByDeletingLastPathComponent] : nil;
++        if (e && (!strcmp(e, "0") || !strcmp(e, "off"))) { atomic_store(&g_lpa_state, 2); LPA_LOG("pipeline binary archive (DM_PSO_BINARY_ARCHIVE): off"); }
++        else if (!dev || ![dev respondsToSelector:@selector(newBinaryArchiveWithDescriptor:error:)]) lpa_off("this device makes no MTLBinaryArchive");
++        else if (!dir) { atomic_store(&g_lpa_state, 2); LPA_LOG("pipeline binary archive: no game folder (neither DM_PSO_BINARY_DIR nor DM_SAVE is set): not used"); }
++        else {
++            g_lpa_cap = lpa_env_u("DM_PSO_ARCHIVE_MB", LPA_MB_DEFAULT, 1, 4096) << 20;
++            g_lpa_count_cap = lpa_env_u("DM_PSO_ARCHIVE_COUNT", LPA_COUNT_DEFAULT, 1, 100000);
++            g_lpa_guard = lpa_env_u("DM_PSO_ARCHIVE_GUARD_MB", LPA_GUARD_MB_DEFAULT, 0, 65536) << 20;
++            g_lpa_secs = lpa_env_u("DM_PSO_ARCHIVE_SECS", LPA_SECS_DEFAULT, 1, 86400);
++            NSMutableString *gpu = [NSMutableString string];
++            NSString *an = nil; if (@available(iOS 17.0, macOS 14.0, *)) an = dev.architecture.name;
++            NSString *w = an ?: dev.name; for (NSUInteger i = 0; i < w.length && gpu.length < 24; i++) { unichar c = [w characterAtIndex:i]; if (isalnum(c)) [gpu appendFormat:@"%C", c]; }
++            NSString *prefix = [NSString stringWithFormat:@"layer-pipelines-%s-", api];
++            NSString *names[LPA_KINDS] = {
++                [prefix stringByAppendingFormat:@"%@.mtlarchive", gpu],
++                [prefix stringByAppendingFormat:@"%@-compute.mtlarchive", gpu],
++                [prefix stringByAppendingFormat:@"%@-nofrag.mtlarchive", gpu],
++            };
++            g_lpa_hdr = lpa_header(gpu);
++            for (int k = 0; k < LPA_KINDS; k++) { g_lpa_f[k].path = [dir stringByAppendingPathComponent:names[k]]; g_lpa_f[k].hdr_path = [g_lpa_f[k].path stringByAppendingString:@".hdr"]; }
++            NSFileManager *fm = NSFileManager.defaultManager;
++            for (NSString *f in [fm contentsOfDirectoryAtPath:dir error:nil] ?: @[])   // this layer's archives of another GPU in the game's folder are dead weight, a .tmp a write that never ended
++                if ([f hasPrefix:prefix] && ([f hasSuffix:@".tmp"] || (([f hasSuffix:@".mtlarchive"] || [f hasSuffix:@".mtlarchive.hdr"]) && ![f hasPrefix:names[0]] && ![f hasPrefix:names[1]] && ![f hasPrefix:names[2]])))
++                    [fm removeItemAtPath:[dir stringByAppendingPathComponent:f] error:nil];
++            uint64_t had[LPA_KINDS] = {0, 0, 0}; int existed[LPA_KINDS];
++            for (int k = 0; k < LPA_KINDS; k++) {
++                NSString *have = [NSString stringWithContentsOfFile:g_lpa_f[k].hdr_path encoding:NSUTF8StringEncoding error:nil];
++                int ident_ok = lpa_hdr_read(have, &had[k]);
++                if ([fm fileExistsAtPath:g_lpa_f[k].path] && !ident_ok) {
++                    LPA_LOG("pipeline binary archive: %s was made for another host build, OS build or GPU: dropped", names[k].UTF8String); lpa_drop_file(k); had[k] = 0;
++                } else if ([fm fileExistsAtPath:g_lpa_f[k].path] && !had[k]) {
++                    LPA_LOG("pipeline binary archive: %s is of unknown count: deleted unopened", names[k].UTF8String); lpa_drop_file(k);
++                } else if (![fm fileExistsAtPath:g_lpa_f[k].path]) { [fm removeItemAtPath:g_lpa_f[k].hdr_path error:nil]; had[k] = 0; }
++            }
++            uint64_t bytes = 0, had_sum = 0;
++            for (int k = 0; k < LPA_KINDS; k++) { bytes += lpa_file_size(g_lpa_f[k].path); had_sum += had[k]; }
++            if (bytes > g_lpa_cap || had_sum > g_lpa_count_cap) {
++                LPA_LOG("pipeline binary archive: the files hold %llu pipelines in %.1f MB, past the caps (%llu pipelines, %.0f MB): deleted unopened",
++                        (unsigned long long)had_sum, bytes / 1048576.0, (unsigned long long)g_lpa_count_cap, g_lpa_cap / 1048576.0);
++                lpa_drop_files(); for (int k = 0; k < LPA_KINDS; k++) had[k] = 0;
++            }
++            NSError *err = nil; int ok = 1, any_existed = 0;
++            for (int k = 0; k < LPA_KINDS; k++) { existed[k] = [fm fileExistsAtPath:g_lpa_f[k].path]; any_existed |= existed[k]; }
++            uint64_t av0 = lpa_avail();
++            for (int k = 0; k < LPA_KINDS && ok; k++) {
++                g_lpa_f[k].ar = lpa_open_file(g_lpa_f[k].path, &err);
++                if (!g_lpa_f[k].ar && existed[k]) {   // unreadable: started again
++                    LPA_LOG("pipeline binary archive: %s cannot be opened (%s): started again", names[k].UTF8String, err.localizedDescription.UTF8String);
++                    lpa_drop_file(k); existed[k] = 0; had[k] = 0; err = nil; g_lpa_f[k].ar = lpa_open_file(nil, &err);
++                }
++                ok = g_lpa_f[k].ar != nil;
++            }
++            uint64_t av1 = lpa_avail(), cost = av0 != UINT64_MAX && av1 < av0 ? av0 - av1 : 0;
++            if (ok && any_existed && g_lpa_guard && cost > g_lpa_guard) {   // a cache must not cost the game
++                for (int k = 0; k < LPA_KINDS; k++) g_lpa_f[k].ar = nil; lpa_drop_files();
++                char why[160]; snprintf(why, sizeof why, "opening it took %.0f MB of available memory, over DM_PSO_ARCHIVE_GUARD_MB %.0f: the files are deleted", cost / 1048576.0, g_lpa_guard / 1048576.0);
++                lpa_off(why);
++            } else if (!ok) { for (int k = 0; k < LPA_KINDS; k++) g_lpa_f[k].ar = nil; lpa_off(err ? err.localizedDescription.UTF8String : "no archive made"); }
++            else {
++                if (!g_lpa_q) g_lpa_q = dispatch_queue_create("dm.layer.pso-binary-archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
++                os_unfair_lock_lock(&g_lpa_lk);
++                g_lpa_pend = [NSMutableArray array]; g_lpa_seen = [NSMutableSet set]; g_lpa_tick_set = 0; g_lpa_fails = 0;
++                for (int k = 0; k < LPA_KINDS; k++) { g_lpa_f[k].dirty = 0; atomic_store(&g_lpa_f[k].count, existed[k] ? had[k] : 0); atomic_store(&g_lpa_f[k].size, lpa_file_size(g_lpa_f[k].path)); }
++                g_lpa_capped = lpa_total_size() >= g_lpa_cap || lpa_total() >= g_lpa_count_cap;
++                os_unfair_lock_unlock(&g_lpa_lk);
++                g_lpa_last_write_ns = lpa_now(); atomic_store(&g_lpa_ending, 0);
++                atomic_store(&g_lpa_state, 1);
++                LPA_LOG("pipeline binary archive (engine-patches-next/0646): %s, %llu render, %llu compute and %llu nofrag pipelines in %.1f MB (caps %llu pipelines, %.0f MB)%s", names[0].UTF8String,
++                        (unsigned long long)atomic_load(&g_lpa_f[0].count), (unsigned long long)atomic_load(&g_lpa_f[1].count), (unsigned long long)atomic_load(&g_lpa_f[2].count), lpa_total_size() / 1048576.0,
++                        (unsigned long long)g_lpa_count_cap, g_lpa_cap / 1048576.0, g_lpa_capped ? " (full: nothing more is added)" : any_existed ? "" : " (new)");
++                if (!g_lpa_atexit) { g_lpa_atexit = 1; dm_gfx_layer_arch_hook(lpa_save); atexit_b(^{ lpa_save(1000, 1); }); }   // atexit: exit(); the graceful exit's _exit skips it, dm_gfx_quit writes it there
++            }
++        }
++    }
++    os_unfair_lock_unlock(&g_lpa_init_lk);
++    return atomic_load(&g_lpa_state) == 1;
++}
++// A pipeline the archive can keep: a render pipeline without a fragment stage is left out on iOS (DM_PSO_ARCHIVE_NOFRAG=1 anywhere, 0 nowhere)
++static int lpa_nofrag_out(void) { int v = atomic_load(&g_lpa_nofrag_opt); if (v < 0) { const char *e = getenv("DM_PSO_ARCHIVE_NOFRAG"); v = e && *e ? atoi(e) != 0 : TARGET_OS_IPHONE; atomic_store(&g_lpa_nofrag_opt, v); } return v; }
++static int lpa_storable(int kind, id d) {
++    if (kind != 0) return 1;
++    MTLRenderPipelineDescriptor *r = d;
++    if ((r.fragmentFunction && r.rasterizationEnabled) || !lpa_nofrag_out()) return 1;
++    atomic_fetch_add(&g_lpa_nofrag, 1); return 0;
++}
++// The compile gate: a write never runs beside a compile of the layer. lpa_compile_begin returns 1 when it counted the compile (lpa_compile_end then)
++static int lpa_compile_begin(void) {
++    if (atomic_load(&g_lpa_state) != 1) return 0;
++    for (;;) {
++        while (atomic_load(&g_lpa_writing)) usleep(200);
++        atomic_fetch_add(&g_lpa_compiling, 1);
++        if (!atomic_load(&g_lpa_writing)) return 1;
++        atomic_fetch_sub(&g_lpa_compiling, 1);
++    }
++}
++static void lpa_compile_end(void) { atomic_fetch_sub(&g_lpa_compiling, 1); atomic_store(&g_lpa_last_compile_ns, lpa_now()); }
++static int lpa_gate_take(uint64_t wait_ms) {   // the writer: 1 when no compile is under way (waited up to wait_ms); new compiles wait until lpa_gate_give
++    atomic_store(&g_lpa_writing, 1); uint64_t t0 = lpa_now();
++    while (atomic_load(&g_lpa_compiling)) { if (lpa_now() - t0 >= wait_ms * 1000000ull) { atomic_store(&g_lpa_writing, 0); return 0; } usleep(200); }
++    return 1;
++}
++static void lpa_gate_give(void) { atomic_store(&g_lpa_writing, 0); }
++static void lpa_tick(void);
++static void lpa_schedule(uint64_t ms) {   // g_lpa_lk held
++    if (g_lpa_tick_set || g_lpa_manual || !g_lpa_q) return; g_lpa_tick_set = 1;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(ms * NSEC_PER_MSEC)), g_lpa_q, ^{ @autoreleasepool { lpa_tick(); } });
++}
++// Writes the archive's changed files when something was added: final, now (waiting up to gate_ms for the compiles under way); else when DM_PSO_ARCHIVE_SECS passed since the last
++// write and the layer compiled nothing for LPA_QUIET_S seconds, without waiting for a compile (put off otherwise). On g_lpa_q
++static int lpa_write_file(int k, const char **why) {   // one file: .tmp, its header, then renamed over the last one; on a failure it goes on from its last written file. g_lpa_rw held
++    NSString *tmp = [g_lpa_f[k].path stringByAppendingString:@".tmp"]; NSError *err = nil; BOOL ok;
++    @autoreleasepool { ok = [g_lpa_f[k].ar serializeToURL:[NSURL fileURLWithPath:tmp] error:&err]; }
++    if (ok && !rename(tmp.fileSystemRepresentation, g_lpa_f[k].path.fileSystemRepresentation)) {
++        NSError *he = nil; (void)[lpa_hdr_text(k) writeToFile:g_lpa_f[k].hdr_path atomically:YES encoding:NSUTF8StringEncoding error:&he];
++        atomic_store(&g_lpa_f[k].size, lpa_file_size(g_lpa_f[k].path)); g_lpa_f[k].dirty = 0; return 1;
++    }
++    remove(tmp.fileSystemRepresentation);
++    static char buf[256]; snprintf(buf, sizeof buf, "%s", err ? err.localizedDescription.UTF8String : "the write failed"); *why = buf;
++    // What was added since the last write is built again when drawn, and offered again
++    NSError *oe = nil; id<MTLBinaryArchive> a = lpa_open_file(g_lpa_f[k].path, &oe);
++    uint64_t had = 0; lpa_hdr_read([NSString stringWithContentsOfFile:g_lpa_f[k].hdr_path encoding:NSUTF8StringEncoding error:nil], &had);
++    if (!a) return -1;
++    g_lpa_f[k].ar = a; atomic_store(&g_lpa_f[k].count, [NSFileManager.defaultManager fileExistsAtPath:g_lpa_f[k].path] ? had : 0); g_lpa_f[k].dirty = 0;
++    os_unfair_lock_lock(&g_lpa_lk); [g_lpa_seen removeAllObjects]; [g_lpa_seen addObjectsFromArray:g_lpa_pend]; os_unfair_lock_unlock(&g_lpa_lk);
++    return 0;
++}
++static void lpa_write(int final, uint64_t gate_ms) {
++    if (atomic_load(&g_lpa_state) != 1) return;
++    os_unfair_lock_lock(&g_lpa_lk); int dirty = 0; for (int k = 0; k < LPA_KINDS; k++) dirty |= g_lpa_f[k].dirty; os_unfair_lock_unlock(&g_lpa_lk);
++    if (!dirty) return;
++    uint64_t t = lpa_now(), last_c = atomic_load(&g_lpa_last_compile_ns);
++    if (!final && (t - g_lpa_last_write_ns < g_lpa_secs * 1000000000ull || (last_c && t - last_c < LPA_QUIET_S * 1000000000ull))) {
++        atomic_fetch_add(&g_lpa_deferred, 1); os_unfair_lock_lock(&g_lpa_lk); lpa_schedule(5 * LPA_TICK_MS); os_unfair_lock_unlock(&g_lpa_lk); return;
++    }
++    if (!lpa_gate_take(final ? gate_ms : 0)) {
++        if (!final) { atomic_fetch_add(&g_lpa_deferred, 1); os_unfair_lock_lock(&g_lpa_lk); lpa_schedule(5 * LPA_TICK_MS); os_unfair_lock_unlock(&g_lpa_lk); }
++        else LPA_LOG("pipeline binary archive: not written, a compile was still under way after %llu ms", (unsigned long long)gate_ms);
++        return;
++    }
++    pthread_rwlock_wrlock(&g_lpa_rw);
++    int res[LPA_KINDS]; for (int k = 0; k < LPA_KINDS; k++) res[k] = 1; const char *why = NULL;
++    for (int k = 0; k < LPA_KINDS; k++) {
++        os_unfair_lock_lock(&g_lpa_lk); int d = g_lpa_f[k].dirty; os_unfair_lock_unlock(&g_lpa_lk);   // an add runs on g_lpa_q too: none meanwhile
++        if (d) res[k] = lpa_write_file(k, &why);
++    }
++    pthread_rwlock_unlock(&g_lpa_rw); lpa_gate_give();
++    g_lpa_last_write_ns = lpa_now();
++    int all_ok = 1, any_fatal = 0;
++    for (int k = 0; k < LPA_KINDS; k++) { if (res[k] != 1) all_ok = 0; if (res[k] < 0) any_fatal = 1; }
++    if (all_ok) {
++        atomic_fetch_add(&g_lpa_wr, 1);
++        LPA_LOG("pipeline binary archive: written, %llu render, %llu compute and %llu nofrag pipelines, %.1f MB: %llu pipelines taken from it, %llu built, %llu added, %llu dropped (queue full), %llu without a fragment stage left out",
++                (unsigned long long)atomic_load(&g_lpa_f[0].count), (unsigned long long)atomic_load(&g_lpa_f[1].count), (unsigned long long)atomic_load(&g_lpa_f[2].count), lpa_total_size() / 1048576.0, (unsigned long long)g_lpa_hits,
++                (unsigned long long)g_lpa_miss, (unsigned long long)g_lpa_added, (unsigned long long)g_lpa_dropped, (unsigned long long)g_lpa_nofrag);
++        return;
++    }
++    if (any_fatal || ++g_lpa_fails >= LPA_FAIL_MAX) { lpa_off(why); return; }
++    LPA_LOG("[RED] pipeline binary archive: the write failed (%s); it goes on from its last written file (%d of %d failures allowed in a run)", why, g_lpa_fails, LPA_FAIL_MAX);
++}
++static int lpa_fits(void) {   // one more pipeline under the caps (the size at the files' bytes a pipeline so far; empty files: 64 KB a pipeline). g_lpa_lk held
++    uint64_t n = lpa_total(), sz = lpa_total_size(), per = n && sz ? sz / n : 64u << 10;
++    return n < g_lpa_count_cap && per * (n + 1) <= g_lpa_cap;
++}
++static int lpa_add(NSArray *it) {   // one descriptor into the archive, on g_lpa_q; 1 when added
++    int kind = [it[0] intValue], slot = lpa_slot(kind, it[1]);
++    os_unfair_lock_lock(&g_lpa_lk);
++    int fits = !g_lpa_capped && lpa_fits();
++    if (!fits && !g_lpa_capped) {
++        g_lpa_capped = 1; atomic_fetch_add(&g_lpa_dropped, g_lpa_pend.count); [g_lpa_pend removeAllObjects];
++        LPA_LOG("pipeline binary archive: the cap is reached (%llu of %llu pipelines): nothing more is added, the archive stays in use", (unsigned long long)lpa_total(), (unsigned long long)g_lpa_count_cap);
++    }
++    os_unfair_lock_unlock(&g_lpa_lk);
++    if (!fits) return 0;
++    pthread_rwlock_wrlock(&g_lpa_rw);
++    if (atomic_load(&g_lpa_state) != 1) { pthread_rwlock_unlock(&g_lpa_rw); return 0; }
++    NSError *err = nil; BOOL ok;
++    @autoreleasepool { ok = kind == 0 ? [g_lpa_f[slot].ar addRenderPipelineFunctionsWithDescriptor:it[1] error:&err] : [g_lpa_f[slot].ar addComputePipelineFunctionsWithDescriptor:it[1] error:&err]; }
++    pthread_rwlock_unlock(&g_lpa_rw);
++    if (ok) { atomic_fetch_add(&g_lpa_added, 1); atomic_fetch_add(&g_lpa_f[slot].count, 1); os_unfair_lock_lock(&g_lpa_lk); g_lpa_f[slot].dirty = 1; os_unfair_lock_unlock(&g_lpa_lk); }
++    else { static _Atomic int told; if (!atomic_exchange(&told, 1)) LPA_LOG("pipeline binary archive: a pipeline was not added (%s); the others go on", err.localizedDescription.UTF8String); }
++    return ok;
++}
++static void lpa_add_waiting(unsigned allow) {   // up to allow of the waiting descriptors, first in first out. On g_lpa_q
++    for (unsigned done = 0; done < allow; done++) {
++        if (atomic_load(&g_lpa_state) != 1) return;
++        os_unfair_lock_lock(&g_lpa_lk);
++        NSArray *it = g_lpa_pend.count && !g_lpa_capped ? g_lpa_pend[0] : nil;
++        if (it) [g_lpa_pend removeObjectAtIndex:0];
++        os_unfair_lock_unlock(&g_lpa_lk);
++        if (!it) return;
++        lpa_add(it);
++    }
++}
++static void lpa_tick(void) {   // On g_lpa_q: what waits is added (as the heat and the memory allow), then the write if due
++    os_unfair_lock_lock(&g_lpa_lk); g_lpa_tick_set = 0; os_unfair_lock_unlock(&g_lpa_lk);
++    if (atomic_load(&g_lpa_state) != 1 || atomic_load(&g_lpa_ending)) return;
++    int th = lpa_thermal(), low = lpa_avail() < (400ull << 20);
++    unsigned allow = th >= 3 || low ? 0 : th == 2 ? LPA_HOT_BATCH : LPA_PENDING_MAX;
++    lpa_add_waiting(allow);
++    os_unfair_lock_lock(&g_lpa_lk); if (g_lpa_pend.count && !g_lpa_capped) lpa_schedule(allow ? LPA_TICK_MS : 5 * LPA_TICK_MS); os_unfair_lock_unlock(&g_lpa_lk);
++    lpa_write(0, 0);
++}
++// A pipeline from the archive, or nil (the caller then builds it as before and offers it with lpa_offer). kind 0 render, 1 compute
++static id lpa_lookup(int kind, id d) {
++    if (atomic_load(&g_lpa_state) != 1) return nil;
++    int slot = lpa_slot(kind, d);
++    if (!atomic_load(&g_lpa_f[slot].count) || !lpa_storable(kind, d)) { atomic_fetch_add(&g_lpa_miss, 1); return nil; }
++    int got = !atomic_load(&g_lpa_writing) && !pthread_rwlock_tryrdlock(&g_lpa_rw);
++    if (!got && !atomic_load(&g_lpa_writing)) {   // an add holds the lock: wait for it (a compile costs far more); a write: miss at once
++        uint64_t w0 = lpa_now();
++        while (!got && !atomic_load(&g_lpa_writing) && lpa_now() - w0 < LPA_LOOKUP_WAIT_US * 1000ull) { usleep(200); got = !pthread_rwlock_tryrdlock(&g_lpa_rw); }
++    }
++    if (!got) { atomic_fetch_add(&g_lpa_miss, 1); return nil; }
++    id ps = nil;
++    id<MTLBinaryArchive> ar = g_lpa_f[slot].ar; id<MTLDevice> dev = g_lpa_dev;
++    if (atomic_load(&g_lpa_state) == 1 && ar && dev) @autoreleasepool {
++        NSError *err = nil; id dd = [d copy];
++        if (kind == 0) { [(MTLRenderPipelineDescriptor *)dd setBinaryArchives:@[ar]]; ps = [dev newRenderPipelineStateWithDescriptor:dd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&err]; }
++        else { [(MTLComputePipelineDescriptor *)dd setBinaryArchives:@[ar]]; ps = [dev newComputePipelineStateWithDescriptor:dd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&err]; }
++    }
++    pthread_rwlock_unlock(&g_lpa_rw);
++    atomic_fetch_add(ps ? &g_lpa_hits : &g_lpa_miss, 1);
++    return ps;
++}
++static void lpa_offer(int kind, id d) {
++    if (atomic_load(&g_lpa_state) != 1 || !lpa_storable(kind, d)) return;
++    NSArray *it = @[@(kind), [d copy]];
++    os_unfair_lock_lock(&g_lpa_lk);
++    if (!g_lpa_capped && ![g_lpa_seen containsObject:it]) {
++        if (g_lpa_pend.count >= LPA_PENDING_MAX) atomic_fetch_add(&g_lpa_dropped, 1);
++        else { [g_lpa_seen addObject:it]; [g_lpa_pend addObject:it]; lpa_schedule(LPA_TICK_MS); }
++    }
++    os_unfair_lock_unlock(&g_lpa_lk);
++}
++// The layer's pipeline builds: the archive first, then the compile made before (counted by the gate), offered to the archive when it was built
++static id<MTLRenderPipelineState> lpa_render(id<MTLDevice> dev, const char *api, MTLRenderPipelineDescriptor *pd, NSError **err) {
++    int on = lpa_on(dev, api);
++    id<MTLRenderPipelineState> ps = on ? lpa_lookup(0, pd) : nil;
++    if (ps) return ps;
++    int g = lpa_compile_begin();
++    ps = [dev newRenderPipelineStateWithDescriptor:pd error:err];
++    if (g) lpa_compile_end();
++    if (ps && on) lpa_offer(0, pd);
++    return ps;
++}
++static id<MTLComputePipelineState> lpa_compute(id<MTLDevice> dev, const char *api, id<MTLFunction> fn, NSError **err) {
++    if (!lpa_on(dev, api)) return [dev newComputePipelineStateWithFunction:fn error:err];
++    MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new]; cd.computeFunction = fn;
++    id<MTLComputePipelineState> ps = lpa_lookup(1, cd);
++    if (ps) return ps;
++    int g = lpa_compile_begin();
++    ps = [dev newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:err];
++    if (g) lpa_compile_end();
++    if (ps) lpa_offer(1, cd);
++    return ps;
++}
++// An end the host controls (the background, the graceful exit, the teardown, atexit): up to LPA_END_ADDS of what waits is added (none when hot or short of memory), then the archive is
++// written, waiting up to wait_ms for it (0: not waited for); ending: no timed add or write after it
++static void lpa_save(int wait_ms, int ending) {
++    if (atomic_load(&g_lpa_state) != 1 || !g_lpa_q) return;
++    if (ending) atomic_store(&g_lpa_ending, 1);
++    uint64_t gate = wait_ms > 0 ? (uint64_t)wait_ms / 2 : 500;
++    dispatch_semaphore_t s = dispatch_semaphore_create(0);
++    dispatch_async(g_lpa_q, ^{ @autoreleasepool {
++        if (lpa_thermal() < 3 && lpa_avail() >= (400ull << 20)) lpa_add_waiting(LPA_END_ADDS);
++        lpa_write(1, gate);
++        dispatch_semaphore_signal(s);
++    } });
++    if (wait_ms > 0 && dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ms * NSEC_PER_MSEC)))
++        LPA_LOG("pipeline binary archive: the write did not end within %d ms; it goes on", wait_ms);
++}
++// The layer's teardown (session reset): what is added is written, then the archive is let go; the next session opens it again
++static void lpa_teardown(void) {
++    if (atomic_load(&g_lpa_state) == 1) lpa_save(2000, 1);
++    os_unfair_lock_lock(&g_lpa_init_lk);
++    if (g_lpa_q) dispatch_sync(g_lpa_q, ^{});   // a save that ran out of time ends before the archive goes
++    pthread_rwlock_wrlock(&g_lpa_rw);
++    atomic_store(&g_lpa_state, 0); for (int k = 0; k < LPA_KINDS; k++) g_lpa_f[k].ar = nil; g_lpa_dev = nil;
++    pthread_rwlock_unlock(&g_lpa_rw);
++    os_unfair_lock_lock(&g_lpa_lk); [g_lpa_pend removeAllObjects]; [g_lpa_seen removeAllObjects]; for (int k = 0; k < LPA_KINDS; k++) g_lpa_f[k].dirty = 0; g_lpa_capped = 0; os_unfair_lock_unlock(&g_lpa_lk);
++    for (int k = 0; k < LPA_KINDS; k++) atomic_store(&g_lpa_f[k].count, 0); atomic_store(&g_lpa_hits, 0); atomic_store(&g_lpa_miss, 0); atomic_store(&g_lpa_added, 0); atomic_store(&g_lpa_dropped, 0);
++    atomic_store(&g_lpa_nofrag, 0); atomic_store(&g_lpa_deferred, 0); atomic_store(&g_lpa_last_compile_ns, 0); atomic_store(&g_lpa_ending, 0); atomic_store(&g_lpa_nofrag_opt, -1);
++    os_unfair_lock_unlock(&g_lpa_init_lk);
++}
++#endif
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+index 3cf1673..27ee3e9 100644
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -2263,8 +2263,32 @@ static void gfx_drain_worker(void *unused) {
+     if (background) LOG("[nvn] graphics suspended: in-flight GPU work drained");
+     else LOG("[nvn] graphics resumed: in-flight GPU work drained");
+ }
++// engine-patches-next/0646: the GL and Vulkan layers' pipeline archives (layer_pso_archive.h) are written at the same ends as the NVN one; each layer hooks its save when its archive opens
++static void (*_Atomic g_layer_arch[4])(int, int);
++void dm_gfx_layer_arch_hook(void (*save)(int wait_ms, int ending)) {
++    for (int i = 0; i < 4; i++) {
++        void (*cur)(int, int) = atomic_load(&g_layer_arch[i]);
++        if (cur == save) return;
++        if (!cur && atomic_compare_exchange_strong(&g_layer_arch[i], &cur, save)) return;
++        if (cur == save) return;
++    }
++}
++static void layer_arch_save(int wait_ms, int ending) {
++    uint64_t t0 = wait_ms > 0 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
++    for (int i = 0; i < 4; i++) {
++        void (*f)(int, int) = atomic_load(&g_layer_arch[i]);
++        if (!f) continue;
++        int rem = wait_ms;
++        if (wait_ms > 0) {
++            uint64_t el_ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ull;
++            rem = el_ms >= (uint64_t)wait_ms ? 0 : (int)((uint64_t)wait_ms - el_ms);
++        }
++        f(rem, ending);
++    }
++}
+ static void gfx_archive_worker(void *unused) {
+     (void)unused;
++    layer_arch_save(3000, 0);   // inside the background task, as the NVN write below
+     mtl_arch_save(0, 0);
+     atomic_store(&g_archive_handoff, 0);
+ }
+@@ -2340,8 +2354,17 @@ __attribute__((constructor)) static void stall_watch_start(void) {
+     if (bad) LOG("[nvn] DM_STALL_DUMP=%s is not on / off: the stall watchdog runs (the default)", getenv("DM_STALL_DUMP"));
+     pthread_t th; if (!pthread_create(&th, NULL, stall_watch, NULL)) pthread_detach(th);
+ }
+-void dm_gfx_quit(int wait_ms) { mtl_arch_save(wait_ms, 1); }
+-void dm_gfx_quit_begin(void) { mtl_warm_stop(); mtl_arch_save(0, 0); }   // the end's first step: no more prewarm compiles, and what the archive holds starts writing beside the drain (which can wait on a draw that compiles)
++void dm_gfx_quit(int wait_ms) {   // C-8.1.9: shared time budget across layer archives and NVN archive (at most wait_ms total)
++    uint64_t t0 = wait_ms > 0 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
++    layer_arch_save(wait_ms, 1);
++    int rem = wait_ms;
++    if (wait_ms > 0) {
++        uint64_t el_ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ull;
++        rem = el_ms >= (uint64_t)wait_ms ? 0 : (int)((uint64_t)wait_ms - el_ms);
++    }
++    mtl_arch_save(rem, 1);
++}
++void dm_gfx_quit_begin(void) { mtl_warm_stop(); layer_arch_save(0, 0); mtl_arch_save(0, 0); }   // the end's first step: no more prewarm compiles, and what the archive holds starts writing beside the drain (which can wait on a draw that compiles)
+ _Static_assert(DM_QUIT_ARCH_MS == MTL_QUIT_ARCH_MS, "a graceful exit gives the pipeline archive the time a quit does");
+ // One submission at a time: the Metal replay keeps one command buffer and one upload batch for the submission in progress (nvn_mtl.m g_cb). Fire Emblem: Three Houses initializes two queues and
+ // submits on both from two threads; the second submission arrived while the first was replaying and the host stopped with "submit re-entered" at the ninth frame. NVN orders work on different queues only
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 6b66751..082f81f 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -16,7 +16,7 @@ CLANG = $(CCACHE) clang
+ DEBUG ?= -g
+ CFLAGS=-O1 $(DEBUG) -Wall -Wno-unused-function -I../nvn/include -I$(dir $(GAME_H)) -I$(dir $(MSL_H))
+ GFX=$(filter-out ../nvn/hle_nvn.c,$(sort $(wildcard ../nvn/*.c ../nvn/*.m ../nvn/*.S ../tex/*.c ../tex/*.m)))
+-GFX_H=$(wildcard ../nvn/*.h ../nvn/*.inc ../nvn/include/*.h ../tex/*.h) ../../host/hle.h ../../host/registration.h $(GAME_H) $(MSL_H)
++GFX_H=$(wildcard ../nvn/*.h ../nvn/*.inc ../nvn/include/*.h ../tex/*.h) ../layer_pso_archive.h ../../host/hle.h ../../host/registration.h $(GAME_H) $(MSL_H)
+ .DEFAULT_GOAL := t_nvn   # the profile header rule comes first, so keep the default goal as before
+ # Regenerated on every make (host_msl_force), by the host Makefile: a header from an older game.py lacks newer defines; game.py writes it only when it changes, so an unchanged header rebuilds no test
+ $(GAME_H): host_msl_force
+@@ -1293,6 +1293,12 @@ t_gl_msl_src: t_gl_msl_src.m ../gl/hle_gl.m ../gl/gl_aliases.h ../layer_msl.h ..
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_gl_msl_src.m ../../host/hle.c $(MTL_T_SRC) ../nvn/nvn_mtl.m $(FW)
+ check_t_gl_msl_src: t_gl_msl_src
+ 	MTL_DEBUG_LAYER=1 ./t_gl_msl_src && MTL_DEBUG_LAYER=1 ./t_gl_msl_src off
++# engine-patches-next/0646: the GL and Vulkan layers' pipeline archive (layer_pso_archive.h)
++t_layer_pso_archive: t_layer_pso_archive.m ../layer_pso_archive.h
++	clang $(CFLAGS) -fobjc-arc -o $@ t_layer_pso_archive.m -framework Foundation -framework Metal
++.PHONY: check_t_layer_pso_archive
++check_t_layer_pso_archive: t_layer_pso_archive
++	MTL_DEBUG_LAYER=1 ./t_layer_pso_archive
+ .PHONY: check_t_gl_imports gl-imports gl-imports-cpu gl-arguments
+ check_t_gl_imports: t_gl_imports
+ 	MTL_DEBUG_LAYER=1 ./t_gl_imports
+diff --git a/dm/gfx/tests/t_layer_pso_archive.m b/dm/gfx/tests/t_layer_pso_archive.m
+new file mode 100644
+index 0000000..42013f0
+--- /dev/null
++++ b/dm/gfx/tests/t_layer_pso_archive.m
+@@ -0,0 +1,159 @@
++// engine-patches-next/0646: the GL and Vulkan layers' pipeline archive (layer_pso_archive.h), on this Mac's GPU with pipelines from a library compiled from source at run time. Each
++// session is a process of its own (this binary run again with a step), as a launch on the phone is. What it shows:
++//  - a session that ends by its teardown, by the graceful exit's hook (dm_gfx_quit) or by atexit writes the archive, and the NEXT process takes every render and compute pipeline from it
++//    (FailOnBinaryArchiveMiss), and still builds one it never saw;
++//  - a render pipeline without a fragment stage is left out when DM_PSO_ARCHIVE_NOFRAG=1 (iOS's default), and still built;
++//  - heat holds adds back: none at Critical, LPA_HOT_BATCH a tick at Serious, the rest once cool;
++//  - a file made for another identity is dropped, one past DM_PSO_ARCHIVE_COUNT deleted unopened, another GPU's file of the layer deleted, the NVN archive's files left alone;
++//  - DM_PSO_BINARY_ARCHIVE=0 turns it off (no file, pipelines built as before).
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#include <spawn.h>
++#include <sys/wait.h>
++#include <stdio.h>
++extern char **environ;
++#define LOG(fmt, ...) fprintf(stderr, "[dm] " fmt "\n", ##__VA_ARGS__)
++static void (*g_hook)(int, int);
++void dm_gfx_layer_arch_hook(void (*save)(int, int)) { g_hook = save; }   // hle_nvn.c's, here the test's
++#include "../layer_pso_archive.h"
++
++static int checks, failed;
++#define EXPECT(name, want, got) do { long long w_ = (long long)(want), g_ = (long long)(got); checks++; \
++    if (w_ != g_) { printf("FAIL %s: expected %lld, got %lld (line %d)\n", name, w_, g_, __LINE__); failed++; } } while (0)
++
++static id<MTLDevice> g_dev; static id<MTLLibrary> g_lib;
++static const char *k_src =
++    "#include <metal_stdlib>\nusing namespace metal;\n"
++    "struct V { float4 p [[position]]; };\n"
++    "vertex V vs(uint vid [[vertex_id]]) { V o; o.p = float4(float(vid & 1), float(vid >> 1), 0, 1); return o; }\n"
++    "vertex void vs_tf(uint vid [[vertex_id]], device float *out [[buffer(0)]]) { out[vid] = float(vid); }\n"
++    "fragment float4 fs(V i [[stage_in]]) { return float4(i.p.x, 0.25, 0.5, 1); }\n"
++    "kernel void cs(device float *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = b[i] * 2 + 1; }\n";
++static const MTLPixelFormat k_fmt[] = {MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA8Unorm, MTLPixelFormatR8Unorm, MTLPixelFormatRG8Unorm, MTLPixelFormatR16Float,
++    MTLPixelFormatRG16Float, MTLPixelFormatR32Float, MTLPixelFormatRG32Float, MTLPixelFormatRGBA32Float, MTLPixelFormatR16Unorm, MTLPixelFormatRG16Unorm};
++enum { NFMT = sizeof k_fmt / sizeof k_fmt[0] };
++static MTLRenderPipelineDescriptor *rpd(int i) {
++    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
++    d.vertexFunction = [g_lib newFunctionWithName:@"vs"]; d.fragmentFunction = [g_lib newFunctionWithName:@"fs"]; d.colorAttachments[0].pixelFormat = k_fmt[i];
++    return d;
++}
++static MTLRenderPipelineDescriptor *nofrag(void) {
++    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
++    d.vertexFunction = [g_lib newFunctionWithName:@"vs_tf"]; d.rasterizationEnabled = NO;
++    return d;
++}
++static int build_all(int n) {   // n render pipelines, the compute one, the vertex-only one: how many were built
++    int ok = 0; NSError *e = nil;
++    for (int i = 0; i < n; i++) ok += lpa_render(g_dev, "gl", rpd(i), &e) != nil;
++    ok += lpa_compute(g_dev, "gl", [g_lib newFunctionWithName:@"cs"], &e) != nil;
++    ok += lpa_render(g_dev, "gl", nofrag(), &e) != nil;
++    return ok;
++}
++static NSString *g_dir;
++static NSString *file(NSString *suffix) { return [g_dir stringByAppendingPathComponent:[NSString stringWithFormat:@"layer-pipelines-gl-%@", suffix]]; }
++static NSArray<NSString *> *archives(void) {   // the layer's archive files: render, then compute
++    NSMutableArray *a = [NSMutableArray array];
++    for (NSString *f in [[NSFileManager.defaultManager contentsOfDirectoryAtPath:g_dir error:nil] sortedArrayUsingSelector:@selector(compare:)])
++        if ([f hasPrefix:@"layer-pipelines-gl-"] && [f hasSuffix:@".mtlarchive"]) [a addObject:[g_dir stringByAppendingPathComponent:f]];
++    return a;
++}
++static uint64_t hdr_count(void) {   // the pipelines the headers count, both files
++    uint64_t t = 0; for (NSString *p in archives()) { uint64_t n = 0; lpa_hdr_read([NSString stringWithContentsOfFile:[p stringByAppendingString:@".hdr"] encoding:NSUTF8StringEncoding error:nil], &n); t += n; }
++    return t;
++}
++static void clear(void) { for (NSString *p in archives()) { [NSFileManager.defaultManager removeItemAtPath:p error:nil]; [NSFileManager.defaultManager removeItemAtPath:[p stringByAppendingString:@".hdr"] error:nil]; } }
++static int thermal_v; static int fake_thermal(void) { return thermal_v; }
++
++// The steps, each a process; the parent checks what each left on disk (the exit status carries the child's failures)
++static int step(const char *s) {
++    g_lpa_manual = 1; g_lpa_thermal = fake_thermal;
++    if (!strcmp(s, "fill")) {   // a first launch: nothing to take, all built, added, written at the teardown
++        EXPECT("fill: all built", NFMT + 2, build_all(NFMT));
++        EXPECT("fill: no hit", 0, atomic_load(&g_lpa_hits));
++        lpa_tick();
++        EXPECT("fill: added (the vertex-only one left out)", NFMT + 1, atomic_load(&g_lpa_added));
++        lpa_offer(0, rpd(0)); lpa_tick();
++        EXPECT("fill: re-offer after add is deduped", NFMT + 1, atomic_load(&g_lpa_added));
++        EXPECT("fill: left out", 1, atomic_load(&g_lpa_nofrag));
++        lpa_teardown();
++    } else if (!strcmp(s, "hit")) {   // the next launch: every pipeline from the archive; one never seen built
++        EXPECT("hit: all built", NFMT + 2, build_all(NFMT));
++        EXPECT("hit: from the archive", NFMT + 1, atomic_load(&g_lpa_hits));
++        NSError *e = nil; MTLRenderPipelineDescriptor *d = rpd(0); d.colorAttachments[0].blendingEnabled = YES;
++        EXPECT("hit: a new pipeline is built", 1, lpa_render(g_dev, "gl", d, &e) != nil);
++        EXPECT("hit: and is a miss", 1, atomic_load(&g_lpa_hits) == NFMT + 1);
++        lpa_tick();   // added, written by the graceful exit's hook (the test's dm_gfx_layer_arch_hook)
++        EXPECT("hit: hooked", 1, g_hook != NULL);
++        if (g_hook) g_hook(5000, 1);
++        _exit(failed ? 1 : 0);   // as the graceful exit: no atexit
++    } else if (!strcmp(s, "atexit")) {   // added by a tick, written by atexit
++        build_all(NFMT); MTLRenderPipelineDescriptor *d = rpd(1); d.colorAttachments[0].blendingEnabled = YES; NSError *e = nil;
++        lpa_render(g_dev, "gl", d, &e); lpa_tick();
++    } else if (!strcmp(s, "heat")) {   // a new folder: Critical adds none, Serious LPA_HOT_BATCH, cool the rest
++        build_all(NFMT);
++        thermal_v = 3; lpa_tick(); EXPECT("heat: none at Critical", 0, atomic_load(&g_lpa_added));
++        thermal_v = 2; lpa_tick(); EXPECT("heat: a batch at Serious", LPA_HOT_BATCH, atomic_load(&g_lpa_added));
++        thermal_v = 0; lpa_tick(); EXPECT("heat: the rest once cool", NFMT + 1, atomic_load(&g_lpa_added));
++        lpa_teardown();
++    } else if (!strcmp(s, "count")) {   // how many the archive holds now
++        build_all(NFMT); int hits = (int)atomic_load(&g_lpa_hits); lpa_teardown();   // the teardown clears the counters
++        return hits;
++    } else if (!strcmp(s, "off")) {
++        EXPECT("off: all built", NFMT + 2, build_all(NFMT)); EXPECT("off: state", 2, atomic_load(&g_lpa_state)); lpa_teardown();
++    }
++    printf("  step %s: %d checks, %d failed\n", s, checks, failed);
++    return failed ? 1 : 0;
++}
++static int run(const char *self, const char *s, NSDictionary *env) {
++    NSMutableDictionary *m = [NSProcessInfo.processInfo.environment mutableCopy]; [m addEntriesFromDictionary:env];
++    m[@"DM_PSO_BINARY_DIR"] = g_dir; [m removeObjectForKey:@"DM_SAVE"];
++    if (!m[@"DM_PSO_ARCHIVE_NOFRAG"]) m[@"DM_PSO_ARCHIVE_NOFRAG"] = @"1";
++    NSMutableArray *ev = [NSMutableArray array]; for (NSString *k in m) [ev addObject:[NSString stringWithFormat:@"%@=%@", k, m[k]]];
++    char **envp = calloc(ev.count + 1, sizeof *envp); for (NSUInteger i = 0; i < ev.count; i++) envp[i] = strdup([ev[i] UTF8String]);
++    char *argv[] = {(char *)self, (char *)s, NULL}; pid_t pid; int st = 0;
++    if (posix_spawn(&pid, self, NULL, NULL, argv, envp)) return -1;
++    waitpid(pid, &st, 0); return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
++}
++int main(int argc, char **argv) {
++    @autoreleasepool {
++        g_dev = MTLCreateSystemDefaultDevice(); NSError *e = nil;
++        g_lib = [g_dev newLibraryWithSource:@(k_src) options:nil error:&e];
++        if (!g_lib) { printf("FAIL no library: %s\n", e.localizedDescription.UTF8String); return 1; }
++        if (argc > 1) { g_dir = @(getenv("DM_PSO_BINARY_DIR")); return step(argv[1]); }
++        char tmpl[] = "/tmp/t_layer_pso_archive.XXXXXX"; g_dir = @(mkdtemp(tmpl)); NSFileManager *fm = NSFileManager.defaultManager;
++        [@"nvn" writeToFile:[g_dir stringByAppendingPathComponent:@"pipelines-x-y.mtlarchive"] atomically:YES encoding:NSUTF8StringEncoding error:nil];   // the NVN archive's: left alone
++        [@"old" writeToFile:file(@"OtherGPU.mtlarchive") atomically:YES encoding:NSUTF8StringEncoding error:nil];   // this layer's of another GPU: deleted
++        EXPECT("fill", 0, run(argv[0], "fill", @{}));
++        EXPECT("fill: written, render and compute apart", 2, archives().count);
++        EXPECT("fill: the compute file", 1, [archives().firstObject hasSuffix:@"-compute.mtlarchive"]);   // "-" sorts before "."
++        EXPECT("fill: the header counts it", NFMT + 1, hdr_count());
++        EXPECT("fill: another GPU's file deleted", 0, [fm fileExistsAtPath:file(@"OtherGPU.mtlarchive")]);
++        EXPECT("fill: the NVN archive's file left", 1, [fm fileExistsAtPath:[g_dir stringByAppendingPathComponent:@"pipelines-x-y.mtlarchive"]]);
++        EXPECT("hit", 0, run(argv[0], "hit", @{}));
++        EXPECT("hit: the new one written by the exit hook", NFMT + 2, hdr_count());
++        EXPECT("atexit", 0, run(argv[0], "atexit", @{}));
++        EXPECT("atexit: written at exit", NFMT + 3, hdr_count());
++        // Another identity: dropped, started again
++        for (NSString *p in archives()) {
++            NSString *hp = [p stringByAppendingString:@".hdr"], *h = [NSString stringWithContentsOfFile:hp encoding:NSUTF8StringEncoding error:nil];
++            [[h stringByReplacingOccurrencesOfString:@"gpu=" withString:@"gpu=X"] writeToFile:hp atomically:YES encoding:NSUTF8StringEncoding error:nil];
++        }
++        EXPECT("identity: nothing taken", 0, run(argv[0], "count", @{}));
++        EXPECT("identity: started again", NFMT + 1, hdr_count());
++        EXPECT("caps: within, all taken", NFMT + 1, run(argv[0], "count", @{}));
++        EXPECT("caps: past the count, deleted unopened", 0, run(argv[0], "count", @{@"DM_PSO_ARCHIVE_COUNT": @"3"}));
++        EXPECT("caps: and the cap holds it at 3", 3, hdr_count());
++        clear();
++        EXPECT("nofrag=0: the vertex-only one is kept too", 0, run(argv[0], "count", @{@"DM_PSO_ARCHIVE_NOFRAG": @"0"}));
++        EXPECT("nofrag=0: kept in separate nofrag file", 3, archives().count);
++        EXPECT("nofrag=0: counted", NFMT + 2, hdr_count());
++        clear();
++        EXPECT("heat", 0, run(argv[0], "heat", @{}));
++        clear();
++        EXPECT("off", 0, run(argv[0], "off", @{@"DM_PSO_BINARY_ARCHIVE": @"0"}));
++        EXPECT("off: no file", 0, archives().count);
++        [fm removeItemAtPath:g_dir error:nil];
++        printf("t_layer_pso_archive: %d checks, %d failed\n", checks, failed);
++        return failed ? 1 : 0;
++    }
++}
+diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
+index 1472e54..52e65ec 100644
+--- a/dm/gfx/vk/hle_vk.m
++++ b/dm/gfx/vk/hle_vk.m
+@@ -43,6 +43,7 @@
+ 
+ #define VLOG(...) LOG("[vk] " __VA_ARGS__)
+ #define RED1(...) do { static int once_; if (!once_) { once_ = 1; LOG("[vk] [RED] " __VA_ARGS__); } } while (0)
++#include "../layer_pso_archive.h"   // engine-patches-next/0646: the game's pipelines kept from one launch to the next
+ static int g_log;
+ #define OLOG(...) do { if (g_log) VLOG(__VA_ARGS__); } while (0)
+ 
+@@ -1995,7 +1996,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
+             memcpy(p->sc, vs->pScissors, p->nviewport * sizeof *p->sc);
+         }
+         NSError *err = nil;
+-        p->pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
++        p->pso = lpa_render(g_dev, "vk", pd, &err);   // engine-patches-next/0646: from the pipeline archive, else built as before
+         if (!p->pso) { static int n; if (n++ < 20) LOG("[vk] [RED] cannot build the pipeline (%s): %s", keys, err.localizedDescription.UTF8String); }
+         else if ((!tess && !ab_init(p, ST_VERT, pd.vertexFunction, p->vs)) || !ab_init(p, ST_FRAG, pd.fragmentFunction, p->fs)) {
+             p->pso = nil; ab_free(p); LOG("[vk] [RED] graphics pipeline %s refused: argument-buffer initialization failed", keys);
+@@ -2028,7 +2029,7 @@ static VkPipeline cpipe_make(const VkComputePipelineCreateInfo *ci) {
+     }
+     @autoreleasepool {
+         id<MTLFunction> fn = spec_fn(shader_lib(m, si), stage_fn, st->pSpecializationInfo); NSError *err = nil;
+-        if (fn) p->cpso = [g_dev newComputePipelineStateWithFunction:fn error:&err];
++        if (fn) p->cpso = lpa_compute(g_dev, "vk", fn, &err);   // engine-patches-next/0646
+         if (!p->cpso) { LOG("[vk] [RED] cannot build the compute pipeline (%s): %s", m->key, err ? err.localizedDescription.UTF8String : "no function"); return p; }
+         NSUInteger n = p->wg.width * p->wg.height * p->wg.depth;
+         if (n > p->cpso.maxTotalThreadsPerThreadgroup) {
+diff --git a/dm/gfx/vk/hle_vk_teardown.inc b/dm/gfx/vk/hle_vk_teardown.inc
+index dc984ef..c81a282 100644
+--- a/dm/gfx/vk/hle_vk_teardown.inc
++++ b/dm/gfx/vk/hle_vk_teardown.inc
+@@ -118,6 +118,7 @@ void dm_vk_teardown(void) { @autoreleasepool {
+     g_vk_ticket_wait = vk_ticket_wait_default; g_vk_sleep_ns = vk_sleep_default;
+     g_vk_link_active = mtl_link_active; g_vk_link_wait_tick = mtl_link_wait_tick;
+     vk_rt_teardown();
++    lpa_teardown();   // engine-patches-next/0646: written, then let go (the next session opens it again)
+     g_lib = nil; lmsl_teardown();   // engine-patches/0538
+     dm_msl_trailer_teardown();
+     g_ts_set = nil; g_ts_scratch = nil; g_ts_ev = nil; g_ts_ev_val = 0; g_ts_ok = 0;
+-- 
+2.54.0 (Apple Git-157)
+

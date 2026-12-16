@@ -35,6 +35,21 @@ pub fn wanted(ctx: &Ctx, tid: &str) -> bool {
             .any(|d| is_file(&d.join("gl_capture.tsv")))
 }
 
+/// Whether this boot captures: the profile asks for it ([`wanted`]), or the app's « Shaders OpenGL gardés d'une session à l'autre (expérimental) »
+/// (`shader_gl_capture`) is on and the game's pack is an NVN library or a GL layer library (an OpenGL game: what it compiles at run time and the split did
+/// not find is translated at the next boot and added to its `gl/`). A Vulkan layer pack never: its game does not compile GLSL.
+pub fn enabled(ctx: &Ctx, tid: &str) -> bool {
+    if wanted(ctx, tid) {
+        return true;
+    }
+    if !crate::shaderpack::gl_capture_wanted(ctx) {
+        return false;
+    }
+    let pack = ctx.shader_packs.join(tid);
+    crate::tsv::map_has_rows(&pack.join("shader_map.tsv"))
+        || crate::layers::layer_of(&pack) == Some("gl")
+}
+
 /// The captured sources (`<key>.vert`, `<key>.frag`), sorted; the host's temporary files are not
 pub fn captures(dir: &Path) -> BTreeSet<String> {
     let Ok(rd) = fs::read_dir(dir) else {
@@ -94,7 +109,7 @@ pub fn missing(pack: &Path, have: &BTreeSet<String>) -> Vec<String> {
 /// (`DM_GL_CAPTURE`, unless the environment names a folder). Nothing for any other game. Returns how many shaders `gl/` was made with now.
 pub fn prepare(ctx: &Ctx) -> Option<usize> {
     let tid = ctx.title_id()?;
-    if !wanted(ctx, &tid) {
+    if !enabled(ctx, &tid) {
         return None;
     }
     let dir = capture_dir(ctx, &tid);
@@ -148,11 +163,20 @@ pub fn from_game(ctx: &Ctx, tid: &str, main_nso: &Path) -> Option<usize> {
 
 fn top_up(ctx: &Ctx, tid: &str, dir: &Path) -> Option<usize> {
     let pack = ctx.shader_packs.join(tid);
-    // the NVN library's pack only: a GL / Vulkan layer pack (crate::layers) is the split's, made from the game's files
-    if !crate::tsv::map_has_rows(&pack.join("shader_map.tsv")) {
+    // the NVN library's pack: gl/ is made from the captures alone. A GL layer pack (crate::layers, the split's, from the game's files): the captures' shaders are
+    // added to its gl/ ([`merge_into`]), never in place of it. A Vulkan layer pack: nothing.
+    let layer = if crate::tsv::map_has_rows(&pack.join("shader_map.tsv")) {
+        false
+    } else if crate::layers::layer_of(&pack) == Some("gl") {
+        true
+    } else {
         return None;
-    }
-    let have = sources_of(dir);
+    };
+    let have = if layer {
+        captures(dir)
+    } else {
+        sources_of(dir)
+    };
     let new = missing(&pack, &have);
     if new.is_empty() {
         return None;
@@ -169,7 +193,7 @@ fn top_up(ctx: &Ctx, tid: &str, dir: &Path) -> Option<usize> {
         .unwrap_or(2)
         .min(4);
     let mut roots = vec![dir.to_path_buf()];
-    if is_file(&dir.join(MAIN)) {
+    if !layer && is_file(&dir.join(MAIN)) {
         roots.push(dir.join(MAIN));
     }
     let empty: [PathBuf; 0] = [];
@@ -181,6 +205,8 @@ fn top_up(ctx: &Ctx, tid: &str, dir: &Path) -> Option<usize> {
         work: &work.join("tmp"),
         jobs,
         tools: &tools,
+        // the GL layer has no AIR path (`ibuilder_glvk::air`: Vulkan only)
+        air: false,
     };
     ctx.log(&format!(
         "gl capture: {} new OpenGL shader source(s) for {tid}: translating them into Documents/shaders/{tid}/gl",
@@ -205,6 +231,26 @@ fn top_up(ctx: &Ctx, tid: &str, dir: &Path) -> Option<usize> {
         ctx.log(&format!("gl capture: {l}"));
     }
     let list: String = have.iter().map(|n| format!("{n}\n")).collect();
+    if layer {
+        let added = merge_into(&pack.join("gl"), &out.join("gl"))
+            .and_then(|n| fs::write(pack.join(CAPTURED), &list).map(|_| n));
+        rmtree(&work);
+        return match added {
+            Ok(n) => {
+                ctx.log(&format!(
+                    "gl capture: {n} OpenGL shader(s) captured in earlier sessions added to Documents/shaders/{tid}/gl ({} source(s) kept in Documents/glcapture/{tid})",
+                    have.len()
+                ));
+                Some(n)
+            }
+            Err(e) => {
+                ctx.log(&format!(
+                    "gl capture: [RED] the captured OpenGL shaders could not be added to Documents/shaders/{tid}/gl: {e}"
+                ));
+                None
+            }
+        };
+    }
     let installed = fs::write(out.join(CAPTURED), list).and_then(|_| {
         let gl = pack.join("gl");
         rmtree(&gl);
@@ -225,9 +271,125 @@ fn top_up(ctx: &Ctx, tid: &str, dir: &Path) -> Option<usize> {
     Some(made.shaders)
 }
 
+/// Adds the rows of `new`'s `gl_shaders.tsv` whose key and stage `gl`'s table lacks, and their `msl/<key>_<v|f>.metal`, to the GL layer library `gl`: the table
+/// keeps its header (the ABI line first) and its rows, sorted by key and stage as `ibuilder_glvk::gl::build` writes them; it is replaced whole (a temporary file
+/// renamed), after the MSL files it names. Returns how many rows were added.
+pub fn merge_into(gl: &Path, new: &Path) -> std::io::Result<usize> {
+    let old = read_text(&gl.join("gl_shaders.tsv"))?;
+    let add = read_text(&new.join("gl_shaders.tsv"))?;
+    let key_of = |row: &str| -> Option<(String, String)> {
+        let mut f = row.split('\t');
+        Some((f.next()?.to_string(), f.next()?.to_string()))
+    };
+    let mut header = Vec::new();
+    let mut rows: std::collections::BTreeMap<(String, String), String> = Default::default();
+    for l in old.lines() {
+        if l.starts_with('#') {
+            header.push(l.to_string());
+        } else if let Some(k) = key_of(l) {
+            rows.insert(k, l.to_string());
+        }
+    }
+    let mut added = 0;
+    let msl = gl.join("msl");
+    for l in add.lines().filter(|l| !l.starts_with('#')) {
+        let Some(k) = key_of(l) else { continue };
+        if rows.contains_key(&k) {
+            continue;
+        }
+        let name = format!("{}_{}.metal", k.0, &k.1[..1.min(k.1.len())]);
+        let from = new.join("msl").join(&name);
+        if is_file(&from) {
+            fs::create_dir_all(&msl)?;
+            fs::copy(&from, msl.join(&name))?;
+        }
+        rows.insert(k, l.to_string());
+        added += 1;
+    }
+    if added > 0 {
+        let mut text: String = header.iter().map(|h| format!("{h}\n")).collect();
+        for r in rows.values() {
+            text.push_str(r);
+            text.push('\n');
+        }
+        let tmp = gl.join("gl_shaders.tsv.part");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, gl.join("gl_shaders.tsv"))?;
+    }
+    Ok(added)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_shaders_are_added_to_a_gl_layer_library_never_in_place_of_it() {
+        let root = tmp("merge");
+        let gl = root.join("pack/gl");
+        let new = root.join("out/gl");
+        fs::create_dir_all(gl.join("msl")).unwrap();
+        fs::create_dir_all(new.join("msl")).unwrap();
+        fs::write(
+            gl.join("gl_shaders.tsv"),
+            "# GL shader ABI 2\n# c\nbb\tfrag\to:0\tromfs/a.frag\nbb\tvert\ta:0\tromfs/a.vert\n",
+        )
+        .unwrap();
+        fs::write(gl.join("msl/bb_f.metal"), "old").unwrap();
+        fs::write(
+            new.join("gl_shaders.tsv"),
+            "# GL shader ABI 2\n# c\naa\tfrag\to:0\tcap/aa.frag\nbb\tfrag\to:1\tcap/bb.frag\n",
+        )
+        .unwrap();
+        fs::write(new.join("msl/aa_f.metal"), "aa").unwrap();
+        fs::write(new.join("msl/bb_f.metal"), "new").unwrap();
+        assert_eq!(merge_into(&gl, &new).unwrap(), 1);
+        assert_eq!(
+            read_text(&gl.join("gl_shaders.tsv")).unwrap(),
+            "# GL shader ABI 2\n# c\naa\tfrag\to:0\tcap/aa.frag\nbb\tfrag\to:0\tromfs/a.frag\nbb\tvert\ta:0\tromfs/a.vert\n"
+        );
+        assert_eq!(read_text(&gl.join("msl/aa_f.metal")).unwrap(), "aa");
+        assert_eq!(
+            read_text(&gl.join("msl/bb_f.metal")).unwrap(),
+            "old",
+            "the split's shader stays"
+        );
+        assert_eq!(merge_into(&gl, &new).unwrap(), 0, "nothing new");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_setting_captures_for_an_opengl_game_and_keeps_its_layer_library() {
+        let (root, ctx) = ctx_for("setting", false);
+        let tid = "01006CF00CF60000";
+        let pack = ctx.shader_packs.join(tid);
+        fs::create_dir_all(pack.join("gl/msl")).unwrap();
+        fs::write(
+            pack.join("gl/gl_shaders.tsv"),
+            "# GL shader ABI 2\ncc\tvert\ta:0\tromfs/c.vert\n",
+        )
+        .unwrap();
+        // off by default: nothing
+        assert_eq!(prepare(&ctx), None);
+        assert_eq!(ctx.env.get("DM_GL_CAPTURE"), None);
+        fs::create_dir_all(ctx.docs.app_settings().parent().unwrap()).unwrap();
+        fs::write(ctx.docs.app_settings(), "shader_gl_capture\t1\n").unwrap();
+        assert_eq!(prepare(&ctx), None, "first session: nothing captured yet");
+        let dir = capture_dir(&ctx, tid);
+        assert_eq!(
+            ctx.env.get("DM_GL_CAPTURE").as_deref(),
+            Some(&*dir.to_string_lossy())
+        );
+        // a capture the split already translated: nothing to add
+        fs::write(dir.join("cc.vert"), "v").unwrap();
+        assert_eq!(prepare(&ctx), None);
+        // a Vulkan layer pack: never
+        rmtree(&pack);
+        fs::create_dir_all(pack.join("vk")).unwrap();
+        fs::write(pack.join("vk/vk_shaders.tsv"), "x\n").unwrap();
+        assert!(!enabled(&ctx, tid));
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("glcapture-{name}-{}", std::process::id()));

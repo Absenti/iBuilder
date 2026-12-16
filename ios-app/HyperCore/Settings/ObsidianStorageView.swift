@@ -172,7 +172,7 @@ struct ObsidianStorageSection: View {
                         Text(cat.title)
                             .font(Theme.body(15, .medium))
                             .foregroundStyle(Theme.text)
-                        Text(cat.bytes > 0 ? byteText(cat.bytes) : "0 o")
+                        Text(byteText(max(0, cat.bytes)))
                             .font(.system(size: 12, weight: .semibold, design: .monospaced))
                             .foregroundStyle(Theme.muted)
                             .padding(.horizontal, 8)

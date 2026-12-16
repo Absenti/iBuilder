@@ -1016,6 +1016,7 @@ pub struct Translated {
     pub msl_name: String,
     pub msl: String,
     pub fields: Vec<String>,
+    pub air: Option<crate::air::AirJob>,
 }
 
 /// `translate(src, stage, key, tmp)`: `Ok(Err(why))` is the Python's returned error string, `Err` an exception it does not catch
@@ -1223,6 +1224,7 @@ pub fn translate(
         }
     }
     let bindings = explicit_sampler_bindings(&fixed)?;
+    let mut tex_counts: HashMap<String, u32> = HashMap::new();
     for t in list(&refl, "textures") {
         let tn = s_of(get(t, "name")?);
         let name = textures.get(&tn).ok_or_else(|| key_err(&tn))?;
@@ -1234,6 +1236,10 @@ pub fn translate(
             .first()
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
+        if count > 0 {
+            tex_counts.insert(name.clone(), count as u32);
+            tex_counts.insert(format!("{name}Smplr"), count as u32);
+        }
         let smp = ids
             .get(&format!("{name}Smplr"))
             .map(|&x| x as i128)
@@ -1251,10 +1257,41 @@ pub fn translate(
         ));
     }
     f.insert(0, format!("r:{}:{nargs}", if nargs != 0 { 0 } else { -1 }));
+    let air = crate::air::gl_module(&crate::air::GlAirIn {
+        words: &spv::words(&new_spv),
+        stage,
+        renamed: &renamed,
+    })
+    .ok()
+    .filter(|w| crate::air::gl_varyings_match_msl(w, stage, &m))
+    .map(|w| {
+        let mut layout: Vec<crate::air::AirArgSlot> = ids
+            .iter()
+            .filter_map(|(k, &id)| {
+                Some(crate::air::AirArgSlot {
+                    name: k.clone(),
+                    arg_id: u32::try_from(id).ok()?,
+                    n: tex_counts.get(k).copied().unwrap_or(0),
+                })
+            })
+            .collect();
+        layout.sort_by_key(|s| s.arg_id);
+        crate::air::AirJob {
+            name: format!("{key}_{}", &stage[..1]),
+            spv: spv::bytes(&w),
+            argument_buffer: true,
+            expected_argbuf0_slots: (nargs > 0).then_some(nargs as u32),
+            argbuf0_layout: (!layout.is_empty()).then_some(layout),
+            flip_vert_y: false,
+            fixup_clipspace: stage == "vert",
+            use_opname_for_user_attr: true,
+        }
+    });
     Ok(Ok(Translated {
         msl_name,
         msl: m,
         fields: game_names(&f, &renamed),
+        air,
     }))
 }
 
@@ -1264,6 +1301,7 @@ pub struct Row {
     pub stage: Option<&'static str>,
     pub fields: Vec<String>,
     pub msl: Option<(String, String)>,
+    pub air: Option<crate::air::AirJob>,
     pub at: String,
 }
 
@@ -1282,6 +1320,7 @@ pub fn one(item: &Item, tmp: &Path, tools: &dyn LayerTools) -> Result<Vec<Row>, 
                 stage: Some(st),
                 fields: t.fields,
                 msl: Some((t.msl_name, t.msl)),
+                air: t.air,
                 at: item.at.clone(),
             }),
             Err(e) => errs.push(format!("{st}: {e}")),
@@ -1293,6 +1332,7 @@ pub fn one(item: &Item, tmp: &Path, tools: &dyn LayerTools) -> Result<Vec<Row>, 
             stage: None,
             fields: errs,
             msl: None,
+            air: None,
             at: item.at.clone(),
         });
     }
@@ -1416,10 +1456,12 @@ pub fn build(
             format!("; {} failed", failed.len())
         }
     ));
+    let air: Vec<crate::air::AirJob> = kept.iter().filter_map(|r| r.air.clone()).collect();
     Ok(Layer {
         api: Api::Gl,
         table: tsv.join("\n") + "\n",
         msl,
+        air,
         log,
         shaders: kept.len(),
     })

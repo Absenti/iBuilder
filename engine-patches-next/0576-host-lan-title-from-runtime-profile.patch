@@ -1,16 +1,3 @@
-# RE-BASED 2026-12-10 on 12809b7d0fa1 (seedds/nxnative) + LNPANDY/NX2Apple 3eaf86bc (main): lan_discovery.m: on upstream's LocalCommunicationId list (lcid_set)
-# engine-patches-next only: host/lan: the LAN room is the running game's title ID (the runtime profile's), not the generic host's DM_GAME_ID of zeros (ours, from the release review).
-#
-# Upstream: none (iBuilderNX; a Mac game host is built per game, its DM_GAME_ID is right). Follows 0566 (lan_discovery.m).
-#
-# WHY: the iOS app runs every game on one generic host, built against a synthetic game_profile.h whose DM_GAME_ID is 0000000000000000. 0566's ensure_instance
-# took that as the title: every game advertised and browsed for the room "0000000000000000", so two iPhones in different games saw each other as peers.
-# The runtime profile (DM_PROFILE, hle_profile.c title_id) names the game that runs.
-#
-# WHAT IT CHANGES: dm/host/lan_discovery.m (ensure_instance): dm_profile()->id when it is set and not zeros, else DM_GAME_ID; an all-zero title is no title
-# (the session then only asks for access, as the Mac launcher does). hle_profile.h is included with game_profile.h: every host build links hle_profile.c,
-# the Mac launcher (no game_profile.h) is unchanged. Default: on. Chain identity unchanged (no shader-chain file is touched).
-#
 diff --git a/dm/host/hle_profile.c b/dm/host/hle_profile.c
 index f9c1ec9..ec872eb 100644
 --- a/dm/host/hle_profile.c

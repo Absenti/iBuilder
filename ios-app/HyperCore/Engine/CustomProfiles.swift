@@ -51,12 +51,32 @@ enum CustomProfilesStore {
         "aniso": ["auto"],
         "shader_prefetch": ["auto"],
         "low_memory": ["auto"],
+        "pso_warm_max": ["auto"],
         "thermal_cap": ["auto"],
         "present_sharp": ["auto", "0"],
         "ue_tex_pool": ["auto", "0"],
         "ue_view_distance": ["1.0"],
         "ue_lod_bias": ["0"],
+        "present_aa": ["0"],
+        "present_color": ["off"],
+        "present_filter": ["off"],
+        "mfx_temporal": ["0"],
+        "mfx_interp": ["0"],
+        "pass_trim": ["0"],
+        "tex_lossy": ["0"],
+        "lod_bias_auto": ["0"],
+        "present_dither": ["0"],
+        "tex_adaptive": ["0"],
+        "audio_mute": ["0"],
+        "virtual_nmouse": ["1"],
+        "no_bc_astc": ["auto", "all"],
+        "mem_purge_mb": ["0"],
+        "touch_size_portrait": ["auto"],
+        "touch_stick_portrait": ["auto"],
     ]
+
+    /// The render scales above 100 % (experimental): only the builds whose render-scale stub takes them (`GameSettingsFile.supersampleGames`); dropped elsewhere.
+    static let supersampleScales: Set<String> = ["1.25", "1.5", "2.0"]
 
     static func canonicalNonDefaultRows(_ rows: [String: String]) -> [String: String] {
         var out: [String: String] = [:]
@@ -140,6 +160,7 @@ enum CustomProfilesStore {
         supportsUnreal: Bool,
         supportsDynRes: Bool,
         gfxFeatures: GameGfxFeatures = .all,
+        supportsSupersample: Bool = false,
         accepted: [String: [String]]
     ) -> [String: String] {
         var out: [String: String] = [:]
@@ -153,6 +174,7 @@ enum CustomProfilesStore {
             if !supportsUnreal && unrealOnlyKeys.contains(k) { continue }
             if !supportsDynRes && ((k == "upscaler" && v == "metalfx_auto") || k == "res_trickle") { continue }
             if !gfxFeatures.supports(key: k) { continue }
+            if !supportsSupersample && k == "render_scale" && supersampleScales.contains(v) { continue }
             guard accepted[k]?.contains(v) == true else { continue }
             out[k] = v
         }
@@ -219,6 +241,7 @@ enum CustomProfilesStore {
         supportsUnreal: Bool,
         supportsDynRes: Bool,
         gfxFeatures: GameGfxFeatures = .all,
+        supportsSupersample: Bool = false,
         accepted: [String: [String]]
     ) -> Bool {
         guard profile.basePreset == basePreset else { return false }
@@ -229,6 +252,7 @@ enum CustomProfilesStore {
             supportsUnreal: supportsUnreal,
             supportsDynRes: supportsDynRes,
             gfxFeatures: gfxFeatures,
+            supportsSupersample: supportsSupersample,
             accepted: accepted
         ))
         if want.isEmpty && !canonicalNonDefaultRows(profile.rows).isEmpty {

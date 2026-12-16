@@ -29,9 +29,27 @@ enum AppSettings {
 
     static func set(_ key: String, bool value: Bool) { set(key, string: value ? "1" : "0") }
 
+    /// « Jouer vite » (`fast_boot_shaders=seen`, the essential shaders first) is the default for a build that has no explicit choice.
+    /// A stored row (`off`, `seen`, `no_effects`) is the user's choice and always wins.  The default is WRITTEN at the first build that
+    /// needs it so the Rust side (`shaderpack::fast_boot_wanted`, which keeps the cache the completing build needs) reads the same value.
+    /// The partial library is completed by the game's NEXT build (`shaders.rs`, `complete_partial`), not in the background.
+    static let fastBootDefault = "seen"
+    static var fastBootShaders: String { string("fast_boot_shaders") ?? fastBootDefault }
+    @discardableResult
+    static func resolveFastBootShaders() -> String {
+        if let v = string("fast_boot_shaders") { return v }
+        set("fast_boot_shaders", string: fastBootDefault)
+        return fastBootDefault
+    }
+
     static func set(_ key: String, string value: String) {
         let cleanKey = key.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
         let cleanVal = value.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+        // a file there but unreadable (a read error, not a missing file): rewriting it with this one key would lose every other setting
+        if FileManager.default.fileExists(atPath: url.path), (try? String(contentsOf: url, encoding: .utf8)) == nil {
+            RunJournal.app("réglage « \(cleanKey) » non enregistré : gameapp.settings.tsv illisible")
+            return
+        }
         var out = rows()
         if let i = out.firstIndex(where: { $0.0 == cleanKey }) { out[i].1 = cleanVal } else { out.append((cleanKey, cleanVal)) }
         let text = out.map { $0.0 == "#" ? $0.1 : "\($0.0)\t\($0.1)" }.joined(separator: "\n") + "\n"
@@ -44,7 +62,12 @@ enum AppSettings {
                 try FileManager.default.moveItem(at: tmp, to: url)
             }
         } catch {
-            try? text.write(to: url, atomically: true, encoding: .utf8)
+            try? FileManager.default.removeItem(at: tmp)
+            do {
+                try text.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                RunJournal.app("réglage « \(cleanKey) » non enregistré : \(error.localizedDescription)")
+            }
         }
     }
 }

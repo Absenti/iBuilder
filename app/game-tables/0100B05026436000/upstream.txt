@@ -1,0 +1,5 @@
+# Imported from the engine's repository by `ibuilder-profile upstream-import` (crates/ibuilder-profile/src/bundled.rs): the run
+# removes or replaces this folder. Delete this file to keep the folder as a hand-curated one.
+source	seedds/nxnative@2ff26768e70335345962c2d0181b210b93dbaaa9
+file	game.tsv	1106	b70ed93d7ce99a56a8ef3a7c05491db61066c1d1
+file	gl_capture.tsv	1778	0c9b19f73ad349a0ac7f9330319fe8e3170ca7c4

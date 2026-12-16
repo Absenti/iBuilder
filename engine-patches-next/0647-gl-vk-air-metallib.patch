@@ -1,0 +1,248 @@
+From 68e673a8caff7291b9a8ffbdd6ff9a08093c4bc7 Mon Sep 17 00:00:00 2001
+From: Momo <47861319+Absenti@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 20:32:08 +0100
+Subject: [PATCH] 0647: the GL and Vulkan layers' AIR libraries
+
+A game translated on the phone ships its GL / Vulkan shaders as Metal source (0538), compiled on the device at first use. The phone's AIR compiler (crates/ibuilder-glvk air.rs) now also writes <DM_MSL_DIR>/<api>/air/<name>.metallib for the functions whose MSL interface it provably reproduces (Vulkan compute and fragment shaders: same buffer / texture / sampler slots and push-constant slot, same varyings; no argument buffers, specialization constants, 1D images, read-only / write-only storage images, varying arrays or structs; not the vertex shaders nor the _d / _vp variants). layer_msl.h's lmsl_lib loads that file with newLibraryWithURL before it compiles the source and keeps it only when it holds the function; a file that does not load or lacks the function falls back to <name>.metal (g_lmsl_air_bad), never fatal. DM_LAYER_AIR=0: source only. t_vk_air (14 checks, on and off).
+---
+ dm/gfx/layer_msl.h      |  29 ++++++++++-
+ dm/gfx/tests/Makefile   |   6 +++
+ dm/gfx/tests/t_vk_air.m | 111 ++++++++++++++++++++++++++++++++++++++++
+ dm/gfx/vk/hle_vk.m      |   1 +
+ 4 files changed, 145 insertions(+), 2 deletions(-)
+ create mode 100644 dm/gfx/tests/t_vk_air.m
+
+diff --git a/dm/gfx/layer_msl.h b/dm/gfx/layer_msl.h
+index a78ce5b..202fffa 100644
+--- a/dm/gfx/layer_msl.h
++++ b/dm/gfx/layer_msl.h
+@@ -8,6 +8,9 @@
+ // (DM_MTL_OPT_SIZE=0: Default, the switch 0535 reads, read here once too). A plain [MTLCompileOptions new] with the three set: 0535's DmMslCompileOptions exists only because 0007's
+ // line cannot be edited, and a subclass of the class (a facade) would have none of its properties. The Mac's gl_shaders.py / vk_shaders.py compile with `metal -fpreserve-invariance
+ // -fwrapv` (fast math, the compiler's default); -fwrapv has no MTLCompileOptions counterpart.
++// AIR (engine-patches/0647): <DM_MSL_DIR>/<api>/air/<name>.metallib, when there, is that function precompiled by the phone's AIR compiler (crates/ibuilder-glvk air.rs: Vulkan compute and
++// fragment shaders whose MSL interface it provably reproduces: same slots, same varyings). lmsl_lib loads it with newLibraryWithURL before it compiles the source, and keeps it only
++// when it holds the function; a file that does not load or lacks the function falls back to <name>.metal (counted, never fatal). DM_LAYER_AIR=0: source only.
+ #ifndef DM_LAYER_MSL_H
+ #define DM_LAYER_MSL_H
+ #import <Foundation/Foundation.h>
+@@ -17,23 +20,31 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/stat.h>
++#include <unistd.h>
+ #include <time.h>
+ #include "../host/dm_envflag.h"
+ 
+ static char g_lmsl_dir[1024];   // <DM_MSL_DIR>/<api>/msl, set by lmsl_probe when that folder exists (source mode); empty otherwise
++static char g_lmsl_air[1024];   // <DM_MSL_DIR>/<api>/air when that folder exists and DM_LAYER_AIR is not 0; empty otherwise
+ static char g_lmsl_api[4];      // "vk" / "gl": every function name starts with it and "_", which the file name drops
+ static pthread_mutex_t g_lmsl_mu = PTHREAD_MUTEX_INITIALIZER;
+ static NSMutableDictionary<NSString *, id> *g_lmsl_libs;   // under g_lmsl_mu: name -> its id<MTLLibrary>, or NSNull (no file, or it did not compile)
+ static _Atomic uint64_t g_lmsl_compiled, g_lmsl_failed, g_lmsl_missing, g_lmsl_ns;   // libraries compiled, compiles failed, names without a file, and the compiles' total time
++static _Atomic uint64_t g_lmsl_air_loaded, g_lmsl_air_bad;   // AIR libraries used, and AIR files that did not load or lacked their function (their source was used)
+ 
+ static int lmsl_on(void) { return g_lmsl_dir[0] != 0; }
+ // Source mode: <d>/<api>/msl is a folder. Called by sh_load when <d>/<api>/<api>_shaders.metallib does not exist; returns 1 (and sets the folder) when it does
+ static int lmsl_probe(const char *d, const char *api) {
+     struct stat st; char p[sizeof g_lmsl_dir];
+-    g_lmsl_dir[0] = 0; strlcpy(g_lmsl_api, api, sizeof g_lmsl_api);
++    g_lmsl_dir[0] = 0; g_lmsl_air[0] = 0; strlcpy(g_lmsl_api, api, sizeof g_lmsl_api);
+     if (!d || !*d || (size_t)snprintf(p, sizeof p, "%s/%s/msl", d, api) >= sizeof p - 128) return 0;   // room for the longest file name lmsl_lib accepts
+     if (stat(p, &st) || !S_ISDIR(st.st_mode)) return 0;
+     strlcpy(g_lmsl_dir, p, sizeof g_lmsl_dir);
++    int bad = 0;
++    if (dm_env_flag("DM_LAYER_AIR", 1, &bad)) {   // the same length as the msl folder's path: the room checked above holds "<name>.metallib" too
++        snprintf(p, sizeof p, "%s/%s/air", d, api);
++        if (!stat(p, &st) && S_ISDIR(st.st_mode)) strlcpy(g_lmsl_air, p, sizeof g_lmsl_air);
++    }
+     return 1;
+ }
+ static int lmsl_opt_size(void) {
+@@ -55,6 +66,18 @@ static int lmsl_path(NSString *name, char *p, size_t n) {
+     for (const char *c = s + a + 1; *c; c++) if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || *c == '_')) return 0;
+     return (size_t)snprintf(p, n, "%s/%s.metal", g_lmsl_dir, s + a + 1) < n;
+ }
++// The AIR library of function name (<air>/<stem>.metallib), or nil: no AIR folder or file (nothing counted), or a file that does not load or lacks the function (g_lmsl_air_bad).
++// path is lmsl_path's "<dir>/<stem>.metal"
++static id<MTLLibrary> lmsl_air_lib(id<MTLDevice> dev, NSString *name, const char *path) {
++    if (!g_lmsl_air[0]) return nil;
++    const char *stem = strrchr(path, '/'); char p[sizeof g_lmsl_air + 128];
++    if (!stem || (size_t)snprintf(p, sizeof p, "%s%.*s.metallib", g_lmsl_air, (int)(strlen(stem) - 6), stem) >= sizeof p || access(p, R_OK)) return nil;
++    NSError *err = nil;
++    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(p)] error:&err];
++    if (lib && [lib.functionNames containsObject:name]) { atomic_fetch_add(&g_lmsl_air_loaded, 1); return lib; }
++    atomic_fetch_add(&g_lmsl_air_bad, 1);
++    return nil;
++}
+ // The library of function name, compiled from its file on the first call (concurrent first calls may both compile; the first stored is kept). nil: not source mode, no such file,
+ // or it does not compile (logged once, with Metal's message, by red: the layer's own [RED] log line, called with the name, the path and the message)
+ static id<MTLLibrary> lmsl_lib(id<MTLDevice> dev, NSString *name, void (*red)(const char *name, const char *path, const char *why)) {
+@@ -65,6 +88,7 @@ static id<MTLLibrary> lmsl_lib(id<MTLDevice> dev, NSString *name, void (*red)(co
+     if (have) return have == [NSNull null] ? nil : have;
+     char p[sizeof g_lmsl_dir + 128]; id<MTLLibrary> lib = nil;
+     if (!lmsl_path(name, p, sizeof p)) { if (red) red(name.UTF8String, "", "not a function name of the layer's library"); atomic_fetch_add(&g_lmsl_failed, 1); }
++    else if ((lib = lmsl_air_lib(dev, name, p))) {}   // engine-patches/0647: precompiled
+     else {
+         NSError *err = nil;
+         NSString *src = [NSString stringWithContentsOfFile:@(p) encoding:NSUTF8StringEncoding error:&err];
+@@ -88,8 +112,9 @@ static id<MTLLibrary> lmsl_lib(id<MTLDevice> dev, NSString *name, void (*red)(co
+ // The layer's teardown (session reset): the libraries go with the device; the folder is probed again by the next sh_load
+ static void lmsl_teardown(void) {
+     pthread_mutex_lock(&g_lmsl_mu);
+-    g_lmsl_libs = nil; g_lmsl_dir[0] = 0;
++    g_lmsl_libs = nil; g_lmsl_dir[0] = 0; g_lmsl_air[0] = 0;
+     atomic_store(&g_lmsl_compiled, 0); atomic_store(&g_lmsl_failed, 0); atomic_store(&g_lmsl_missing, 0); atomic_store(&g_lmsl_ns, 0);
++    atomic_store(&g_lmsl_air_loaded, 0); atomic_store(&g_lmsl_air_bad, 0);
+     pthread_mutex_unlock(&g_lmsl_mu);
+ }
+ #endif
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 082f81f..79fe1c4 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1289,6 +1289,12 @@ t_vk_msl_src: t_vk_msl_src.m ../vk/hle_vk.m ../layer_msl.h $(MTL_T_DEP)
+ .PHONY: check_t_vk_msl_src check_t_gl_msl_src
+ check_t_vk_msl_src: t_vk_msl_src
+ 	MTL_DEBUG_LAYER=1 ./t_vk_msl_src && MTL_DEBUG_LAYER=1 ./t_vk_msl_src off
++# engine-patches/0647: the Vulkan layer's AIR libraries (<DM_MSL_DIR>/vk/air/<name>.metallib, loaded before the Metal source; DM_LAYER_AIR=0: source only); needs `xcrun metal`
++t_vk_air: t_vk_air.m ../vk/hle_vk.m ../layer_msl.h $(MTL_T_DEP)
++	clang $(CFLAGS) -I../../third_party/vulkan-headers/include -fobjc-arc -o $@ t_vk_air.m $(MTL_T_SRC) ../nvn/nvn_mtl.m $(FW)
++.PHONY: check_t_vk_air
++check_t_vk_air: t_vk_air
++	MTL_DEBUG_LAYER=1 ./t_vk_air && MTL_DEBUG_LAYER=1 ./t_vk_air off
+ t_gl_msl_src: t_gl_msl_src.m ../gl/hle_gl.m ../gl/gl_aliases.h ../layer_msl.h ../../host/hle.c ../../host/hle.h $(MTL_T_DEP)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_gl_msl_src.m ../../host/hle.c $(MTL_T_SRC) ../nvn/nvn_mtl.m $(FW)
+ check_t_gl_msl_src: t_gl_msl_src
+diff --git a/dm/gfx/tests/t_vk_air.m b/dm/gfx/tests/t_vk_air.m
+new file mode 100644
+index 0000000..8f0099b
+--- /dev/null
++++ b/dm/gfx/tests/t_vk_air.m
+@@ -0,0 +1,111 @@
++// The Vulkan layer's AIR libraries (engine-patches/0647, dm/gfx/layer_msl.h): a DM_MSL_DIR in source mode (vk/vk_shaders.tsv, vk/msl/<name>.metal, no vk_shaders.metallib) that also
++// holds vk/air/<name>.metallib, as crates/ibuilder-glvk writes for the functions the AIR compiler makes. The module's function comes from its metallib (it draws the metallib's color,
++// not the source's); a variant without a metallib (vk_<key>_d), a row without one, a metallib that does not load and one without the function come from the source, the last two
++// counted; an AIR fragment function makes a pipeline with a source vertex function. The metallibs are built here with the Mac's `xcrun metal` (the loader reads any metallib).
++//   t_vk_air        AIR first
++//   t_vk_air off    DM_LAYER_AIR=0: every function from its source
++#include "../vk/hle_vk.m"
++int dm_guest_as_contains(uintptr_t address) { (void)address; return 0; }
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++void dm_vi_layer_crop(int c[4]) { c[0] = c[1] = c[2] = c[3] = 0; }
++int dm_opmode(void) { return 1; }
++static int checks, fails;
++#define CHECK(c, ...) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
++
++static void key_of(const uint32_t *w, size_t n, char key[17]) {
++    uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(w, (CC_LONG)n, h);
++    for (int i = 0; i < 8; i++) snprintf(key + 2 * i, 3, "%02x", h[i]);
++}
++static void put(const char *dir, NSString *name, NSString *text) {
++    [text writeToFile:[@(dir) stringByAppendingPathComponent:name] atomically:YES encoding:NSUTF8StringEncoding error:nil];
++}
++// <air>/<stem>.metallib from the Metal source text, with the Mac's compiler
++static int metallib(const char *air, const char *tmp, NSString *stem, NSString *text) {
++    put(tmp, [stem stringByAppendingString:@".metal"], text);
++    char cmd[4096];
++    snprintf(cmd, sizeof cmd, "xcrun -sdk macosx metal -o '%s/%s.metallib' '%s/%s.metal'", air, stem.UTF8String, tmp, stem.UTF8String);
++    return system(cmd) == 0;
++}
++static VkShaderModule module(const uint32_t *w, size_t n) {
++    VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = n, .pCode = w};
++    VkShaderModule m = NULL; h_vkCreateShaderModule(&g_device, &ci, NULL, &m); return m;
++}
++// the color the two functions draw into a 4x4 RGBA8 target: its first pixel
++static uint32_t draw(id<MTLFunction> v, id<MTLFunction> f) {
++    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
++    pd.vertexFunction = v; pd.fragmentFunction = f; pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
++    NSError *e = nil; id<MTLRenderPipelineState> ps = [g_dev newRenderPipelineStateWithDescriptor:pd error:&e];
++    if (!ps) { fprintf(stderr, "pipeline: %s\n", e.localizedDescription.UTF8String); return 0; }
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];
++    td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared;
++    id<MTLTexture> t = [g_dev newTextureWithDescriptor:td];
++    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new];
++    rp.colorAttachments[0].texture = t; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    id<MTLCommandBuffer> cb = [[g_dev newCommandQueue] commandBuffer];
++    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
++    [re setRenderPipelineState:ps]; [re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4]; [re endEncoding];
++    [cb commit]; [cb waitUntilCompleted];
++    uint32_t px = 0; [t getBytes:&px bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
++    return px;
++}
++
++int main(int argc, char **argv) { @autoreleasepool {
++    int off = argc > 1 && !strcmp(argv[1], "off");
++    if (off) setenv("DM_LAYER_AIR", "0", 1); else unsetenv("DM_LAYER_AIR");
++    char root[] = "/tmp/t_vk_air.XXXXXX"; if (!mkdtemp(root)) { perror("mkdtemp"); return 1; }
++    char vk[1100], msl[1100], air[1100], tmp[1100];
++    snprintf(vk, sizeof vk, "%s/vk", root); snprintf(msl, sizeof msl, "%s/vk/msl", root); snprintf(air, sizeof air, "%s/vk/air", root); snprintf(tmp, sizeof tmp, "%s/src", root);
++    mkdir(vk, 0755); mkdir(msl, 0755); mkdir(air, 0755); mkdir(tmp, 0755);
++    static const uint32_t wv[] = {0x07230203, 11}, wf[] = {0x07230203, 12}, wnoair[] = {0x07230203, 13}, wjunk[] = {0x07230203, 14}, wother[] = {0x07230203, 15};
++    char kv[17], kf[17], knoair[17], kjunk[17], kother[17];
++    key_of(wv, sizeof wv, kv); key_of(wf, sizeof wf, kf); key_of(wnoair, sizeof wnoair, knoair); key_of(wjunk, sizeof wjunk, kjunk); key_of(wother, sizeof wother, kother);
++    NSString *hdr = @"#include <metal_stdlib>\nusing namespace metal;\n";
++    put(vk, @"vk_shaders.tsv", [NSString stringWithFormat:@"# Vulkan shaders (t_vk_air)\n%s\tvert\t\n%s\tfrag\t\n%s\tfrag\t\n%s\tfrag\t\n%s\tfrag\t\n", kv, kf, knoair, kjunk, kother]);
++    put(msl, [NSString stringWithFormat:@"%s.metal", kv], [hdr stringByAppendingFormat:
++        @"struct VO { float4 p [[position, invariant]]; float x [[user(locn0)]]; };\nvertex VO vk_%s(uint v [[vertex_id]]) { VO o; o.p = float4(float(v & 1) * 2 - 1, float(v >> 1) * 2 - 1, 0, 1); o.x = 1; return o; }\n", kv]);
++    // the source draws red, the metallibs green: which one a module got shows in its pixels
++    const char *src_keys[] = {kf, knoair, kjunk, kother};
++    for (int i = 0; i < 4; i++)
++        put(msl, [NSString stringWithFormat:@"%s.metal", src_keys[i]], [hdr stringByAppendingFormat:
++            @"struct FI { float x [[user(locn0)]]; };\nfragment float4 vk_%s(FI i [[stage_in]]) { return float4(i.x, 0, 0, 1); }\n", src_keys[i]]);
++    put(msl, [NSString stringWithFormat:@"%s_d.metal", kf], [hdr stringByAppendingFormat:
++        @"struct FO { float4 c [[color(0), index(0)]]; float4 d [[color(0), index(1)]]; };\nfragment FO vk_%s_d() { FO o; o.c = float4(1); o.d = float4(0.5f); return o; }\n", kf]);
++    CHECK(metallib(air, tmp, @(kf), [hdr stringByAppendingFormat:
++        @"struct FI { float x [[user(locn0)]]; };\nfragment float4 vk_%s(FI i [[stage_in]]) { return float4(0, i.x, 0, 1); }\nkernel void vk_air_marker() {}\n", kf]), "xcrun metal makes the AIR fixture");
++    CHECK(metallib(air, tmp, @(kother), [hdr stringByAppendingString:@"fragment float4 vk_0000000000000000() { return float4(0, 1, 0, 1); }\n"]), "and one without its function");
++    put(air, [NSString stringWithFormat:@"%s.metallib", kjunk], @"not a metallib");
++
++    setenv("DM_MSL_DIR", root, 1);
++    dev_init();
++    CHECK(!g_lib && lmsl_on() && (off ? !g_lmsl_air[0] : !!strstr(g_lmsl_air, "/vk/air")), "source mode, AIR folder %s (%s)", off ? "off" : "on", g_lmsl_air);
++    CHECK(g_nsh == 5, "the table's 5 rows are read (%d)", g_nsh);
++
++    VkShaderModule mv = module(wv, sizeof wv), mf = module(wf, sizeof wf);
++    CHECK(mv && mv->fn && mf && mf->fn && mf->fn.functionType == MTLFunctionTypeFragment, "the vertex and fragment modules have their functions");
++    id<MTLLibrary> lf = lmsl_lib(g_dev, [NSString stringWithFormat:@"vk_%s", kf], NULL);
++    CHECK(lf && [lf.functionNames containsObject:@"vk_air_marker"] == !off, "the fragment's library is the %s", off ? "source's" : "metallib");
++    uint32_t px = draw(mv->fn, mf->fn);
++    CHECK(px == (off ? 0xff0000ffu : 0xff00ff00u), "an AIR fragment function after a source vertex function draws the %s color (%08x)", off ? "source's red" : "metallib's green", px);
++    CHECK(atomic_load(&g_lmsl_air_loaded) == (off ? 0u : 1u) && atomic_load(&g_lmsl_compiled) == (off ? 2u : 1u) && !atomic_load(&g_lmsl_air_bad),
++          "counted: AIR %llu, compiled %llu, bad %llu", (unsigned long long)g_lmsl_air_loaded, (unsigned long long)g_lmsl_compiled, (unsigned long long)g_lmsl_air_bad);
++
++    id<MTLFunction> fd = layer_fn([NSString stringWithFormat:@"vk_%s_d", kf]);
++    CHECK(fd && fd.functionType == MTLFunctionTypeFragment && atomic_load(&g_lmsl_compiled) == (off ? 3u : 2u), "the dual-source variant from its source: no metallib of its own");
++    VkShaderModule mn = module(wnoair, sizeof wnoair), mj = module(wjunk, sizeof wjunk), mo = module(wother, sizeof wother);
++    CHECK(mn && mn->fn && mj && mj->fn && mo && mo->fn, "a row without a metallib, a metallib that does not load, one without the function: their sources");
++    CHECK(draw(mv->fn, mj->fn) == 0xff0000ffu && draw(mv->fn, mo->fn) == 0xff0000ffu, "and they draw the source's red");
++    CHECK(atomic_load(&g_lmsl_air_bad) == (off ? 0u : 2u) && atomic_load(&g_lmsl_air_loaded) == (off ? 0u : 1u) && !atomic_load(&g_lmsl_failed),
++          "the two bad metallibs counted (%llu), the source used (failed %llu)", (unsigned long long)g_lmsl_air_bad, (unsigned long long)g_lmsl_failed);
++    VkShaderModule mf2 = module(wf, sizeof wf);
++    CHECK(mf2 && mf2->fn && atomic_load(&g_lmsl_air_loaded) == (off ? 0u : 1u), "the same module again: the cached library");
++
++    lmsl_teardown();
++    CHECK(!lmsl_on() && !g_lmsl_air[0] && !atomic_load(&g_lmsl_air_loaded) && !atomic_load(&g_lmsl_air_bad), "teardown drops the AIR folder and its counters");
++    [[NSFileManager defaultManager] removeItemAtPath:@(root) error:nil];
++    printf("t_vk_air%s: %d checks, %d failed\n", off ? " off" : "", checks, fails);
++    return fails != 0;
++}}
+diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
+index 52e65ec..88fa524 100644
+--- a/dm/gfx/vk/hle_vk.m
++++ b/dm/gfx/vk/hle_vk.m
+@@ -363,6 +363,7 @@ static void sh_load(void) {
+     } else if (lmsl_probe(d, "vk")) {   // engine-patches/0538: no metallib, <d>/vk/msl/<name>.metal (translated on the phone): each function compiled at first use (layer_fn)
+         VLOG("shaders from Metal source: %s/<name>.metal, one library per function, compiled at first use (engine-patches/0538; mathMode Relaxed, preserveInvariance, optimizationLevel %s)",
+              g_lmsl_dir, lmsl_opt_size() ? "Size" : "Default: DM_MTL_OPT_SIZE=0");
++        if (g_lmsl_air[0]) VLOG("shaders precompiled as AIR first: %s/<name>.metallib, the Metal source when a function has none (engine-patches/0647; DM_LAYER_AIR=0: source only)", g_lmsl_air);
+     } else {
+         int mapped = 0;
+         g_lib = dm_msl_trailer_new_library(g_dev, "vk/vk_shaders.metallib", &mapped, &err);
+-- 
+2.54.0 (Apple Git-157)
+

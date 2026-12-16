@@ -21,7 +21,7 @@ final class PickerLog: ObservableObject {
         if lines.count > 40 { lines.removeFirst(lines.count - 40) }
     }
 
-    var text: String { lines.isEmpty ? "rien encore" : lines.joined(separator: "\n") }
+    var text: String { lines.isEmpty ? String(localized: "rien encore") : lines.joined(separator: "\n") }
 
     private static let formatter: DateFormatter = {
         let f = DateFormatter()

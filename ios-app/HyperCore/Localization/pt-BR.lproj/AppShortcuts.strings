@@ -1,0 +1,4 @@
+/* App Shortcuts (Siri) phrases. The key is a phrase of IBuilderShortcuts (App/SiriShortcuts.swift) with ${applicationName} where the code has \(.applicationName). */
+"Optimiser le stockage dans ${applicationName}" = "Otimizar o armazenamento no ${applicationName}";
+"Préparer les shaders dans ${applicationName}" = "Preparar os shaders no ${applicationName}";
+"Vérifier l'export IPA dans ${applicationName}" = "Verificar a exportação IPA no ${applicationName}";

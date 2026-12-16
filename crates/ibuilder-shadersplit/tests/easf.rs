@@ -139,7 +139,7 @@ fn chunked(magic: &[u8; 8], d: &[u8], chunk: usize, typ: u32) -> Vec<u8> {
                 e.finish().unwrap()
             }
             6 => ruzstd::encoding::compress_to_vec(c, ruzstd::encoding::CompressionLevel::Fastest),
-            _ => lcg(c.len() as u64, 40), // an LZMA / RefPack block (never decoded)
+            _ => lcg(c.len() as u64, 40), // an LZMA / RefPack block that does not decode
         };
         while !(out.len() + 8).is_multiple_of(16) {
             out.push(0);
@@ -466,6 +466,51 @@ fn chunk_containers_decode_and_peek() {
             .unwrap_err()
             .contains("RefPack")
     );
+}
+
+/// `d` as a RefPack stream of literals only
+fn refpack(d: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x10, 0xFB];
+    out.extend_from_slice(&(d.len() as u32).to_be_bytes()[1..]);
+    let whole = d.len() & !3;
+    for c in d[..whole].chunks(112) {
+        out.push(0xE0 | (c.len() / 4 - 1) as u8);
+        out.extend_from_slice(c);
+    }
+    out.push(0xFC | (d.len() - whole) as u8);
+    out.extend_from_slice(&d[whole..]);
+    out
+}
+
+/// `d` as the 5 LZMA1 property bytes and the raw stream (the `.lzma` header without its size)
+fn lzma(d: &[u8]) -> Vec<u8> {
+    let mut whole = Vec::new();
+    lzma_rs::lzma_compress(&mut &d[..], &mut whole).unwrap();
+    whole.drain(5..13);
+    whole
+}
+
+/// A shader archive in a RefPack or LZMA container is found by the peek, not only by `chunk_decode`.
+#[test]
+fn refpack_and_lzma_containers_are_looked_into() {
+    let b = big4(&[("a", lcg(1, 101))]);
+    for (magic, typ, packed) in [(b"chunkref", 2u32, refpack(&b)), (b"chunlzma", 5, lzma(&b))] {
+        assert_ne!(packed.len(), b.len());
+        let mut c = magic.to_vec();
+        for v in [2u32, b.len() as u32, 0x1000, 1, 16] {
+            c.extend_from_slice(&v.to_be_bytes());
+        }
+        c.extend_from_slice(&[0u8; 12]);
+        c.extend_from_slice(&(packed.len() as u32).to_be_bytes());
+        c.extend_from_slice(&typ.to_be_bytes());
+        c.extend_from_slice(&packed);
+        assert_eq!(
+            easf::chunk_peek(&MemSource(&c), &Ruzstd).unwrap(),
+            easf::Peek::Archive,
+            "type {typ}"
+        );
+        assert_eq!(easf::chunk_decode(&c, &Ruzstd).unwrap(), b, "type {typ}");
+    }
 }
 
 #[test]

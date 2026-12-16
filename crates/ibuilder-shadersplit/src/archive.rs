@@ -122,7 +122,9 @@ pub fn sarc_members<'a>(d: &'a [u8], label: &str) -> Res<Vec<(String, &'a [u8])>
             r32(o + 8)? as usize,
             r32(o + 12)? as usize,
         );
-        if !(s <= e && e <= d.len() - doff) {
+        // an empty member has no bytes to lose: the last one of an archive is often placed at its aligned offset, past the end (135 course archives of
+        // Pikmin 3 Deluxe), and refusing it left every shader of the archive out
+        if s != e && !(s <= e && e <= d.len() - doff) {
             red!(
                 "{label}: SARC member {i} at {s:#x}..{e:#x} of the data lies outside its {:#x} bytes",
                 d.len() - doff
@@ -255,9 +257,52 @@ pub const PACX4_ROOTS: [(&[u8], &[u8]); 2] = [
     (b"PACx405L", b"\x00\x00\x00\x00405L"),
 ];
 
+pub const PACX402: &[u8; 8] = b"PACx402L";
+
 /// `bytes(d[:8]) in PACX4_ROOTS`
 pub fn is_pacx4(d: &[u8]) -> bool {
     PACX4_ROOTS.iter().any(|(m, _)| sl(d, 0, 8) == *m)
+}
+
+/// OLYMPIC GAMES TOKYO 2020's `NeedleShader.pac`: a PACx 402 file whose root is itself LZ4-chunked
+/// at the end of the file, with no dependency table.
+#[allow(clippy::type_complexity)]
+pub fn pacx402_outer(d: &[u8]) -> Option<(usize, usize, usize, Vec<(usize, usize)>)> {
+    if d.len() < 0x2c || sl(d, 0, 8) != PACX402 {
+        return None;
+    }
+    let size = u32le(d, 0x0c).ok()? as usize;
+    let roff = u32le(d, 0x10).ok()? as usize;
+    let rstored = u32le(d, 0x14).ok()? as usize;
+    let rlen = u32le(d, 0x18).ok()? as usize;
+    let n = u32le(d, 0x20).ok()? as usize;
+    if size != d.len()
+        || n == 0
+        || n > 0x10000
+        || 0x24 + 8 * n > roff
+        || roff.checked_add(rstored).is_none_or(|e| e > d.len())
+        || rstored == 0
+        || rlen < 0x30
+    {
+        return None;
+    }
+    let mut chunks = Vec::with_capacity(n);
+    let mut sum_c = 0usize;
+    let mut sum_u = 0usize;
+    for i in 0..n {
+        let c = u32le(d, 0x24 + 8 * i).ok()? as usize;
+        let u = u32le(d, 0x24 + 8 * i + 4).ok()? as usize;
+        if c > u {
+            return None;
+        }
+        sum_c = sum_c.checked_add(c)?;
+        sum_u = sum_u.checked_add(u)?;
+        chunks.push((c, u));
+    }
+    if sum_c != rstored || sum_u != rlen {
+        return None;
+    }
+    Some((roff, rstored, rlen, chunks))
 }
 
 fn pacx4_unchunk(
@@ -298,36 +343,50 @@ fn pacx4_unchunk(
     Ok(out)
 }
 
-/// `pacx4_parts(d, label)`: (name, bytes) of the root and of each block of a PACx 403 or 405 archive whose root names a shader type
+/// `pacx4_parts(d, label)`: (name, bytes) of the root and of each block of a PACx 402 (chunked), 403 or 405 archive whose root names a shader type
 pub fn pacx4_parts(d: &[u8], label: &str) -> Res<Vec<(String, Vec<u8>)>> {
     let magic = sl(d, 0, 8);
-    let Some(&(_, root_magic)) = PACX4_ROOTS.iter().find(|(m, _)| *m == magic) else {
+    let outer = if magic == PACX402 {
+        pacx402_outer(d)
+    } else {
+        None
+    };
+    let root_magic: &[u8] = if outer.is_some() {
+        PACX402
+    } else if let Some(&(_, rm)) = PACX4_ROOTS.iter().find(|(m, _)| *m == magic) {
+        rm
+    } else {
         red!("KeyError: {}", crate::casc::py_bytes_repr(magic)); // PACX4_ROOTS[d[:8]]
     };
     let wh = format!("{label}: PACx {}", String::from_utf8_lossy(&magic[4..7]));
     let root_version = String::from_utf8_lossy(&root_magic[4..7]).into_owned();
-    // `field(d, '<III4xII', 0x10, ...)`: the root's offset, stored length, length, then the two table lengths (760c7fe8: both headers and the root's chunk table checked before they are read)
-    let h = span(d, 0x10, 0x18, &format!("{wh} header"))?;
-    let (roff, rstored, rlen) = (
-        u32le(h, 0)? as usize,
-        u32le(h, 4)? as usize,
-        u32le(h, 8)? as usize,
-    );
-    let (deps, ctab) = (u32le(h, 0x10)? as usize, u32le(h, 0x14)? as usize);
-    let table = format!("{wh} root chunk table");
-    let nb = span(d, 0x30 + deps, 4, &table)?;
-    let n = u32le(nb, 0)? as usize;
-    if n == 0 || 4 + 8 * n > ctab {
-        red!("{wh} root chunk count {n} in a table of {ctab:#x} bytes");
-    }
-    let ct = span(d, 0x34 + deps, 8 * n, &table)?;
-    let mut chunks = Vec::new();
-    for i in 0..n {
-        chunks.push((u32le(ct, 8 * i)? as usize, u32le(ct, 8 * i + 4)? as usize));
-    }
-    if chunks.iter().map(|c| c.0).sum::<usize>() != rstored {
-        red!("{wh} root chunks do not add up to its stored length {rstored:#x}");
-    }
+    let (roff, _rstored, rlen, chunks) = if let Some(o) = outer {
+        o
+    } else {
+        // `field(d, '<III4xII', 0x10, ...)`: the root's offset, stored length, length, then the two table lengths (760c7fe8: both headers and the root's chunk table checked before they are read)
+        let h = span(d, 0x10, 0x18, &format!("{wh} header"))?;
+        let (roff, rstored, rlen) = (
+            u32le(h, 0)? as usize,
+            u32le(h, 4)? as usize,
+            u32le(h, 8)? as usize,
+        );
+        let (deps, ctab) = (u32le(h, 0x10)? as usize, u32le(h, 0x14)? as usize);
+        let table = format!("{wh} root chunk table");
+        let nb = span(d, 0x30 + deps, 4, &table)?;
+        let n = u32le(nb, 0)? as usize;
+        if n == 0 || 4 + 8 * n > ctab {
+            red!("{wh} root chunk count {n} in a table of {ctab:#x} bytes");
+        }
+        let ct = span(d, 0x34 + deps, 8 * n, &table)?;
+        let mut chunks = Vec::new();
+        for i in 0..n {
+            chunks.push((u32le(ct, 8 * i)? as usize, u32le(ct, 8 * i + 4)? as usize));
+        }
+        if chunks.iter().map(|c| c.0).sum::<usize>() != rstored {
+            red!("{wh} root chunks do not add up to its stored length {rstored:#x}");
+        }
+        (roff, rstored, rlen, chunks)
+    };
     let root = pacx4_unchunk(d, roff, &chunks, rlen, &format!("{wh} root"))?;
     if !starts(&root, root_magic) {
         red!("{wh} root is not a PACx {root_version} archive");
@@ -1538,13 +1597,14 @@ pub fn idrk_data(
     Ok(out)
 }
 
-/// `idrk_shaders(path, label, out)`: G2S containers and bare GLSLC outputs in the entries of a Koei Tecmo RDB file
-pub fn idrk_shaders(
+/// `idrk_entries_shaders`: G2S containers and bare GLSLC outputs in a slice of Koei Tecmo RDB entries
+pub fn idrk_entries_shaders(
     src: &dyn crate::source::Source,
+    entries: &[(u64, u64, u32)],
     label: &str,
     out: &mut Vec<Shader>,
 ) -> Res<()> {
-    for (a, b, flags) in idrk_entries(src)? {
+    for &(a, b, flags) in entries {
         let h = idrk_data(src, a, b, flags, Some(4))?;
         if h == b"_S2G" || h == b"_DOK" {
             out.extend(crate::glslc::glslc_shaders(
@@ -1556,6 +1616,16 @@ pub fn idrk_shaders(
         }
     }
     Ok(())
+}
+
+/// `idrk_shaders(path, label, out)`: G2S containers and bare GLSLC outputs in the entries of a Koei Tecmo RDB file
+pub fn idrk_shaders(
+    src: &dyn crate::source::Source,
+    label: &str,
+    out: &mut Vec<Shader>,
+) -> Res<()> {
+    let entries = idrk_entries(src)?;
+    idrk_entries_shaders(src, &entries, label, out)
 }
 
 /// `ipk_shaders(path, rel, out)`: the `.fxb` effect files of a UbiArt IPK archive (big-endian; version 7: a 0x38-byte header, directory then name; version 5 (e0c30043, Just Dance 2022): a
@@ -2698,5 +2768,31 @@ mod tests {
             inflate::run(&z, Wrap::Zlib, Some(11)).unwrap().out.len(),
             11
         );
+    }
+
+    #[test]
+    fn an_empty_sarc_member_may_sit_past_the_end_but_a_real_one_may_not() {
+        // two members without names: 8 bytes, then one at the aligned offset 0x40 of 8 bytes of data
+        let sarc = |s1: u32, e1: u32| {
+            let mut d = b"SARC\x14\0\xff\xfe".to_vec();
+            let doff = 0x14 + 12 + 32 + 8;
+            for v in [doff + 8, doff, 0x100] {
+                d.extend_from_slice(&u32::to_le_bytes(v));
+            }
+            d.extend_from_slice(b"SFAT\x0c\0\x02\0\x65\0\0\0");
+            for v in [1, 0, 0, 8, 2, 0, s1, e1] {
+                d.extend_from_slice(&u32::to_le_bytes(v));
+            }
+            d.extend_from_slice(b"SFNT\x08\0\0\0");
+            d.extend_from_slice(b"contents");
+            d
+        };
+        let d = sarc(0x40, 0x40);
+        let m = sarc_members(&d, "t").unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!((m[0].1, m[1].1), (&b"contents"[..], &b""[..]));
+        for (s, e) in [(0x40, 0x41), (0, 9), (4, 2)] {
+            assert!(sarc_members(&sarc(s, e), "t").is_err());
+        }
     }
 }

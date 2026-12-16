@@ -1,4 +1,4 @@
 # The shader chain the Rust stage 3 (crates/ibuilder-shader, -shaderbuild, -shadersplit) builds libraries for. First non-comment line only.
-# 1c374d88f11f = nxnative 12809b7d (LNPANDY/NX2Apple main): the port of the chain up to nxnative 12809b7d (from 100a5f2 / e35f77e5041d), verified against the engine's own Python.
+# 802d58183c87 = nxnative c0c465fa (LNPANDY/NX2Apple main 65e00769 bumped to c0c465fa): same Python finisher/ABI as 297be8ad2fb8; dmsh_xlate (built from engine) + shader_split.py updated.
 # It is ibuilder_shader::CHAIN (crates/ibuilder-shader/tests/chain_id.rs checks the two agree): the stage stamps its libraries with it and refuses, by name, a build for any other host chain.
-1c374d88f11f
+802d58183c87

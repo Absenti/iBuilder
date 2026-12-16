@@ -49,24 +49,54 @@ pub fn make_flat(patched: &Path, flat: &Path, modules: &[String]) -> Result<usiz
     Ok(linked)
 }
 
-/// The files the host needs in `flat/` for `modules` (`.patched.bin`, `.fixups.tsv`, `.gates.tsv` each) that are not there.
-fn flat_missing(flat: &Path, modules: &[String]) -> Vec<String> {
-    modules
-        .iter()
-        .flat_map(|m| [".patched.bin", ".fixups.tsv", ".gates.tsv"].map(|s| format!("{m}{s}")))
-        .filter(|n| !is_file(&flat.join(n)))
-        .collect()
+/// Whether `<module>.fixups.tsv` declares `# ARCH\t32` (arm32_xlate outputs).
+fn fixups_is_arm32(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let Some(rest) = line.strip_prefix("# ") else {
+            return false;
+        };
+        let mut parts = rest.split_whitespace();
+        parts.next() == Some("ARCH") && parts.next() == Some("32")
+    })
 }
 
-/// The modules a `flat/` holds (a `<module>.patched.bin` each), for a game whose profile names none: those of `listed` first, in its order, then the others, `main` first and
+/// The files the host needs in `flat/` for `modules` (AArch64: `.patched.bin`, `.fixups.tsv`, `.gates.tsv`;
+/// ARM32: `.bin`, `.tr.bin`, `.tr.idx`, `.fixups.tsv`) that are not there.
+fn flat_missing(flat: &Path, modules: &[String]) -> Vec<String> {
+    let mut missing = Vec::new();
+    for m in modules {
+        let exts: &[&str] = if fixups_is_arm32(&flat.join(format!("{m}.fixups.tsv"))) {
+            &[".bin", ".tr.bin", ".tr.idx", ".fixups.tsv"]
+        } else {
+            &[".patched.bin", ".fixups.tsv", ".gates.tsv"]
+        };
+        for s in exts {
+            let name = format!("{m}{s}");
+            if !is_file(&flat.join(&name)) {
+                missing.push(name);
+            }
+        }
+    }
+    missing
+}
+
+/// The modules a `flat/` holds (a `<module>.patched.bin` or `<module>.tr.bin` each), for a game whose profile names none: those of `listed` first, in its order, then the others, `main` first and
 /// the rest in name order (`chain::modules_of`'s order).
 pub fn flat_modules(flat: &Path, listed: &[String]) -> Vec<String> {
     let mut found: Vec<String> = list_names(flat)
         .into_iter()
-        .filter_map(|n| n.strip_suffix(".patched.bin").map(String::from))
+        .filter_map(|n| {
+            n.strip_suffix(".patched.bin")
+                .or_else(|| n.strip_suffix(".tr.bin"))
+                .map(String::from)
+        })
         .filter(|m| !m.is_empty())
         .collect();
     found.sort_by(|a, b| (a != "main", a).cmp(&(b != "main", b)));
+    found.dedup();
     let mut out: Vec<String> = listed
         .iter()
         .filter(|m| found.contains(m))
@@ -92,6 +122,10 @@ pub fn sign_failure_reason(rc: i32, err: &str) -> String {
 /// What the framework stamp says (`signature=`) of a framework signed AD HOC because this install had no signing identity: built for export only (Export as its own app; the
 /// installer re-signs the IPA). The app shows such a build with Export IPA and no Play, and a boot refuses it (iOS would refuse to map it from Documents).
 pub const EXPORT_ONLY_SIGNATURE: &str = "adhoc-export";
+
+/// What the framework stamp says (`signature=`) of a framework signed AD HOC under a transient JIT session (`CS_DEBUGGED`): playable while JIT is active, re-checked at boot
+/// so launching later without JIT gives a clear message instead of failing `dlopen` (C-8.1.1). `trollstore` and `mac` stay stably playable without this stamp.
+pub const RELAXED_JIT_SIGNATURE: &str = "adhoc-relaxed:jit";
 
 /// The signer's rc that means "no signing identity on this install", not "a broken one": 10 no embedded.mobileprovision, 12 no certificate in this app's Keychain, 13 the
 /// item carries no .p12. Stage 4b then signs the framework ad hoc (`Signer::sign_adhoc`) instead of failing: the game can be exported (the installer re-signs every executable
@@ -240,8 +274,17 @@ pub fn reassemble_from_flat(
         ));
     }
     if let Err(e) = fs::rename(&staged_dir, fw_dir) {
-        if had_old {
-            let _ = fs::rename(&old, fw_dir);
+        let rollback_failed = had_old && fs::rename(&old, fw_dir).is_err();
+        if rollback_failed {
+            rmtree(&staged_dir);
+            return Err(PipelineError::io(
+                format!(
+                    "move the re-assembled framework to {} (original preserved at {})",
+                    fw_dir.display(),
+                    old.display()
+                ),
+                e,
+            ));
         }
         rmtree(&staging_root);
         return Err(PipelineError::io(
@@ -347,6 +390,24 @@ fn assemble_and_sign(
             )));
         }
     }
+    if r.rc == 0
+        && cfg!(all(target_os = "ios", not(target_abi = "sim")))
+        && adhoc_mode_is_export_only(&r.mode)
+    {
+        ctx.export_only = true;
+    }
+    if r.rc == 0 && adhoc_mode_is_relaxed_jit(&r.mode) {
+        ctx.relaxed_jit = true;
+    }
+    if r.rc == 0 {
+        #[cfg(test)]
+        let _guard = crate::sys::boot::SIGNING_CERT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::sys::boot::set_has_signing_cert(Some(
+            !ctx.export_only && !r.mode.to_ascii_lowercase().contains("adhoc"),
+        ));
+    }
     let dt = t0.elapsed().as_secs_f64();
     let size = fs::metadata(out).map(|m| m.len()).unwrap_or(0);
     if r.rc != 0 {
@@ -375,8 +436,70 @@ pub(crate) fn stamp_framework(ctx: &mut Ctx) {
     }
 }
 
+/// True when a signer mode string represents an ad hoc build that cannot be loaded in-process on a
+/// stock iOS device (`export_only`). Relaxed environments (`relaxed: jit`, `relaxed: trollstore`,
+/// `relaxed: mac`) sign ad hoc with rc 0 and stay playable (`export_only = false`).
+pub(crate) fn adhoc_mode_is_export_only(mode: &str) -> bool {
+    let lower = mode.to_ascii_lowercase();
+    lower.contains("adhoc") && !lower.contains("relaxed:")
+}
+
+/// True when a signer mode string represents an ad hoc build signed under transient JIT (`relaxed: jit`).
+/// `trollstore` and `mac` are stable environments and return false here.
+pub(crate) fn adhoc_mode_is_relaxed_jit(mode: &str) -> bool {
+    let lower = mode.to_ascii_lowercase();
+    lower.contains("adhoc") && lower.contains("relaxed: jit")
+}
+
 /// A framework assembled and signed: stamped (unless its game has no shader library), and the memory given back.
 fn finish_framework(ctx: &mut Ctx) {
     stamp_framework(ctx);
     release_memory("after-sign", &*ctx.log, &*ctx.mem);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{adhoc_mode_is_export_only, adhoc_mode_is_relaxed_jit};
+
+    #[test]
+    fn adhoc_mode_is_export_only_exempts_relaxed_environments() {
+        assert!(adhoc_mode_is_export_only("adhoc(zsign, no certificate)"));
+        assert!(adhoc_mode_is_export_only(
+            "adhoc(zsign, no certificate: export only)"
+        ));
+        assert!(!adhoc_mode_is_export_only(
+            "adhoc(zsign, no certificate, relaxed: jit)"
+        ));
+        assert!(!adhoc_mode_is_export_only(
+            "adhoc(zsign, no certificate, relaxed: trollstore)"
+        ));
+        assert!(!adhoc_mode_is_export_only(
+            "adhoc(zsign, no certificate, relaxed: mac)"
+        ));
+        assert!(!adhoc_mode_is_export_only("device(zsign, in-memory .p12)"));
+    }
+
+    #[test]
+    fn adhoc_mode_is_relaxed_jit_matches_only_jit() {
+        assert!(adhoc_mode_is_relaxed_jit(
+            "adhoc(zsign, no certificate, relaxed: jit)"
+        ));
+        assert!(!adhoc_mode_is_relaxed_jit(
+            "adhoc(zsign, no certificate, relaxed: trollstore)"
+        ));
+        assert!(!adhoc_mode_is_relaxed_jit(
+            "adhoc(zsign, no certificate, relaxed: mac)"
+        ));
+        assert!(!adhoc_mode_is_relaxed_jit("adhoc(zsign, no certificate)"));
+        assert!(!adhoc_mode_is_relaxed_jit("device(zsign, in-memory .p12)"));
+    }
+
+    #[test]
+    fn jit_boot_refusal_blocks_only_when_jit_required_and_absent() {
+        assert!(crate::sys::boot::jit_boot_refusal(false, false).is_none());
+        assert!(crate::sys::boot::jit_boot_refusal(false, true).is_none());
+        assert!(crate::sys::boot::jit_boot_refusal(true, true).is_none());
+        let msg = crate::sys::boot::jit_boot_refusal(true, false).unwrap();
+        assert!(msg.contains("JIT") && msg.contains(".p12"), "{msg}");
+    }
 }
