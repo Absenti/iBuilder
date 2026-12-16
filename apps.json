@@ -19,6 +19,16 @@
       "category": "utilities",
       "versions": [
         {
+          "version": "0.2.4",
+          "buildVersion": "202612161833",
+          "date": "2026-12-16T18:35:44Z",
+          "localizedDescription": "> [!WARNING]\n> No game, firmware or key is included or downloaded. Use iBuilder only with games you own and the `prod.keys` dumped from your own console. Not affiliated with Nintendo or Apple.\n\n> [!IMPORTANT]\n> **0.2.4 fixes the app closing at launch on an iPhone.** If your 0.2.3 closes as soon as you open it, install 0.2.4 **over it, without deleting the app**: deleting it would also erase your games and saves.\n\n**The launch crash, in detail**\n- **What you saw**: on an iPhone, 0.2.3 closed less than half a second after it was opened, every time. Signing it again or installing it with another tool changed nothing.\n- **Cause**: the app prepares its Settings screen as soon as it opens. That screen had grown into one very large block of nested elements, and describing it needed more than 1.2 MB of working memory (the \"stack\"). An iPhone gives about 1 MB to the part of an app that draws the screen, so iOS closed the app.\n- **Why it was missed**: the simulator used to test the app gives 8 MB, so the same build opened normally there.\n- **Fix**: the sections of Settings and of the game page are now separate, smaller blocks (`AnyView` in SwiftUI). The app opens with less than 0.4 MB. Nothing changes on screen.\n- **Check**: the app is now also tested in the simulator with the iPhone's limit, and with half of it.\n\n**Also fixed**\n- A shader shared by two libraries could be compiled twice at the same time during a build. It cost a little time and never gave a wrong result.\n\n**Do I have to rebuild my games?**\n- **From 0.2.3**: no.\n- **From 0.2.2 or older**: yes, once (new engine and shader chain `802d58183c87`). Saves are kept.\n\n---\n\n**Coming from 0.2.2? This is what 0.2.3 brought**\n\n**Engine**\n- Engine moved to nxnative `c0c465fa` and NX2Apple `main` `65e00769`.\n- OpenGL and Vulkan games keep their compiled pipelines from one launch to the next.\n- Opt-in settings: sharper textures, display filters, frame pacing, MetalFX, GPU memory savers.\n\n**Games**\n- **32-bit games, experime…",
+          "downloadURL": "https://github.com/Absenti/iBuilder/releases/download/v0.2.4/iBuilder-0.2.4.ipa",
+          "size": 112524031,
+          "sha256": "83e11ebdb7f14495ddf553696aa4c1fddac034f0612ab0ff9cc7efc9318643a3",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.2.2",
           "buildVersion": "202612120149",
           "date": "2026-12-12T01:52:41Z",
