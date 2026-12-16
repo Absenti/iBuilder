@@ -92,7 +92,7 @@ The other compression wrappers (`crates/ibuilder-shadersplit/src/codecs.rs`) are
 (`brotli-decompressor`) and XZ (`lzma-rs`), in the table below. The LZ2K decoder is written from the specification of
 <https://github.com/LunaticInAHat/liblz2k> (The Unlicense).
 
-`Cargo.lock` pins 236 external packages. This table groups their licenses as `cargo metadata --format-version 1` reports
+`Cargo.lock` pins 235 external packages. This table groups their licenses as `cargo metadata --format-version 1` reports
 them for the whole graph (every target platform, so it includes packages the iOS build never compiles, such as `r-efi`
 for UEFI or `wasi`). Run the same command again to regenerate it; a dependency update can change it.
 
@@ -106,7 +106,7 @@ for UEFI or `wasi`). Run the same command again to regenerate it; a dependency u
 | `Apache-2.0` | 5 | pageant, russh, russh-cryptovec, russh-sftp, russh-util |
 | `MIT/Apache-2.0` (old spelling of MIT OR Apache-2.0) | 4 | curve25519-dalek-derive, ff, filetime, group |
 | `BSD-3-Clause/MIT` (old spelling of BSD-3-Clause OR MIT) | 1 | brotli-decompressor |
-| `Zlib OR Apache-2.0 OR MIT` | 3 | bytemuck, safe_arch, wide |
+| `Zlib OR Apache-2.0 OR MIT` | 2 | bytemuck, wide |
 | `Zlib` | 2 | foldhash, zlib-rs |
 | `0BSD OR MIT OR Apache-2.0` | 1 | adler2 |
 | `MIT OR Apache-2.0 OR BSD-1-Clause` | 1 | fiat-crypto |
