@@ -317,7 +317,7 @@ struct BuildView: View {
             Text(item.name)
                 .font(Theme.display(14, .bold))
                 .foregroundStyle(Theme.text)
-                .lineLimit(2)
+                .lineLimit(2, reservesSpace: true)   // a one-line title takes two lines too: the Build buttons of a row stay level
 
             Text([item.version, item.size > 0 ? byteText(item.size) : nil].compactMap { $0 }.joined(separator: " · "))
                 .font(Theme.body(11))

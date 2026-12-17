@@ -197,7 +197,7 @@
 "16 ms" = "16 ms";
 "16:10" = "16:10";
 "16:9" = "16:9";
-"16:9 : conserve toute l'image du jeu" = "16:9: mantiene tutta l'immagine del gioco";
+"Toute l'image du jeu, avec des bandes si besoin" = "Tutta l'immagine del gioco, con bande se servono";
 "19.5:9" = "19.5:9";
 "2 Go" = "2 GB";
 "2 niveaux" = "2 livelli";
@@ -492,7 +492,7 @@
 "Cadence variable" = "Cadenza variabile";
 "Cadence équilibrée, cache conservé et gouverneur thermique activés ; options expérimentales coupées." = "Cadenza bilanciata, cache conservata e regolatore termico attivi; opzioni sperimentali disattivate.";
 "Cadrage" = "Inquadratura";
-"Cadrage (ajuster / remplir)" = "Inquadratura (adatta / riempi)";
+"Cadrage (ajuster / remplir / étirer)" = "Inquadratura (adatta / riempi / allunga)";
 "Cadrage de l'image" = "Inquadratura dell'immagine";
 "Calcul de la taille du paquet…" = "Calcolo della dimensione del pacchetto…";
 "Calcul…" = "Calcolo…";
@@ -1004,7 +1004,7 @@
 "Image" = "Immagine";
 "Image %lld" = "Immagine %lld";
 "Image complète autonome copiée dans l'IPA (sans prod.keys)." = "Immagine completa autonoma copiata nell'IPA (senza prod.keys).";
-"Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement." = "Immagine più luminosa su uno schermo HDR. «Auto» converte l'immagine del gioco in HDR; «Del gioco» usa l'HDR che il gioco disegna da sé (solo i giochi che lo gestiscono). Consuma un po' più di batteria. Si applica al prossimo avvio.";
+"Image plus lumineuse sur un écran HDR. Activé par défaut. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement." = "Immagine più luminosa su uno schermo HDR. Attivo per impostazione predefinita. «Auto» converte l'immagine del gioco in HDR; «Del gioco» usa l'HDR che il gioco disegna da sé (solo i giochi che lo gestiscono). Consuma un po' più di batteria. Si applica al prossimo avvio.";
 "Images" = "Immagini";
 "Images par seconde" = "Fotogrammi al secondo";
 "Images par seconde (plafond)" = "Fotogrammi al secondo (limite)";
@@ -1540,7 +1540,8 @@
 "Planifie automatiquement la pré-compilation Metal la nuit sur secteur quand l'%@ est froid." = "Pianifica automaticamente la precompilazione Metal di notte, con alimentazione collegata, quando il %@ è freddo.";
 "Planifier la préparation des shaders" = "Pianifica la preparazione degli shader";
 "Planifié, mais la file de préparation est vide : ajoute un jeu depuis sa page." = "Pianificato, ma la coda di preparazione è vuota: aggiungi un gioco dalla sua pagina.";
-"Plein" = "Pieno";
+"Étirée" = "Allungata";
+"Étirer à l'écran" = "Estendi allo schermo";
 "Plein écran : remplit l'%@ (bords rognés)" = "Schermo intero: riempie il %@ (bordi ritagliati)";
 "Plus grand espace d'adresses" = "Spazio di indirizzi più grande";
 "Plus grand trou : EVA non" = "Buco più grande: EVA no";
@@ -2450,7 +2451,7 @@
 "Équilibré" = "Bilanciato";
 "Étape 2 terminée" = "Passaggio 2 terminato";
 "État" = "Stato";
-"Étend le ratio 16:9 natif vers un format plus large (expérimental, selon le jeu). Nécessite de reconstruire le jeu (étape 2)." = "Estende il rapporto 16:9 nativo a un formato più largo (sperimentale, dipende dal gioco). Richiede di ricostruire il gioco (passaggio 2).";
+"Le jeu montre plus de décor, à la forme choisie, au lieu du 16:9 (expérimental, selon le jeu). « Écran » prend la forme de cet iPad. Règle aussi le cadrage sur « Étirée » pour garder les bonnes proportions. Nécessite de reconstruire le jeu (étape 2)." = "Il gioco mostra più scena, nella forma scelta, invece del 16:9 (sperimentale, dipende dal gioco). «Schermo» prende la forma di questo iPad. Imposta anche l'inquadratura su «Allungata» per mantenere le proporzioni corrette. Richiede di ricostruire il gioco (passaggio 2).";
 "×0,5" = "×0,5";
 "×1 : la force voulue par le jeu." = "×1: l'intensità voluta dal gioco.";
 "×1,5" = "×1,5";
@@ -2678,3 +2679,37 @@
 "met en pause ou reprend le préchauffage des pipelines" = "mette in pausa o riprende il preriscaldamento delle pipeline";
 "couche NVN live, une fois" = "livello NVN live, una volta";
 "écrit la sauvegarde avant la suspension" = "scrive il salvataggio prima della sospensione";
+"oui, tant que le JIT est actif" = "sì, finché JIT è attivo";
+"oui, sans certificat (%@)" = "sì, senza certificato (%@)";
+"non : aucun certificat importé" = "no: nessun certificato importato";
+"non : certificat expiré" = "no: certificato scaduto";
+"non : pas le certificat qui a signé l'app" = "no: non è il certificato che ha firmato l'app";
+"non : certificat Distribution" = "no: certificato Distribution";
+"à confirmer en lançant un jeu" = "da confermare avviando un gioco";
+"Ces droits viennent du certificat qui a installé l'app. Dans LiveContainer, ce sont ceux de LiveContainer." = "Questi diritti vengono dal certificato che ha installato l'app. In LiveContainer, sono quelli di LiveContainer.";
+
+/* Library/Shelf.swift:829 */
+"« %@ » n'est plus le jeu actif : relance-le pour le préparer." = "«%@» non è più il gioco attivo: avvialo di nuovo per prepararlo.";
+
+/* System/SideStoreCertImport.swift:377 */
+"Ce fichier .p12 est invalide ou illisible : rien n'a été importé, ton certificat actuel est conservé." = "Questo file .p12 non è valido o è illeggibile: non è stato importato nulla e il certificato attuale è conservato.";
+
+/* Library/Shelf.swift:727 */
+"Écartement d'un build partiel en cours : réessaie dans un instant." = "Rimozione di un build parziale in corso: riprova tra un attimo.";
+
+/* Library/Shelf.swift:731 */
+"Un export IPA est en cours : attends sa fin avant de lancer un build." = "È in corso un'esportazione IPA: attendi che termini prima di avviare un build.";
+
+/* Library/Shelf.swift:750 */
+"Le fichier externe « %@ » est introuvable : réimporte-le ou sélectionne-le à nouveau." = "Il file esterno «%@» non è stato trovato: reimportalo o selezionalo di nuovo.";
+
+/* Library/Shelf.swift:774 */
+"La vérification des shaders du démarrage se termine encore : réessaie dans un instant." = "La verifica degli shader di avvio si sta ancora completando: riprova tra un attimo.";
+
+/* Library/Shelf.swift:778 */
+"Un export IPA est en cours : attends sa fin avant de lancer un jeu." = "È in corso un'esportazione IPA: attendi che termini prima di avviare un gioco.";
+"Toute l'image sur tout l'écran, un peu déformée" = "Tutta l'immagine su tutto lo schermo, un po' deformata";
+"« Ajustée » : toute l'image, avec des bandes noires si l'écran n'a pas sa forme. « Remplie » : tout l'écran, les bords de l'image sont coupés. « Étirée » : toute l'image sur tout l'écran, un peu déformée. Se change aussi pendant la partie." = "«Regolata»: tutta l'immagine, con bande nere se lo schermo ha un'altra forma. «Piena»: tutto lo schermo, i bordi dell'immagine sono tagliati. «Allungata»: tutta l'immagine su tutto lo schermo, un po' deformata. Si cambia anche durante la partita.";
+"lit la forme de l'image du jeu" = "legge la forma dell'immagine del gioco";
+"lit le cadrage courant" = "legge l'inquadratura attuale";
+"cadrage ajuster/remplir/étirer, en jeu" = "inquadratura adatta/riempi/allunga, in gioco";

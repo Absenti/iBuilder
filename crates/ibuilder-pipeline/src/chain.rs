@@ -429,6 +429,55 @@ fn placeholder_extract_owner(
     ))
 }
 
+/// Checks that `extract/` belongs to the game this continued run is building.
+/// Refuses continuation when `extract/` identifies a different title id than `ctx` expects (e.g. another game B was
+/// built while A's resume waited on the heat gate).
+pub fn continue_matches_extract(ctx: &Ctx, extract: &Path) -> bool {
+    let Some(ext_tid) = extract_title(extract) else {
+        return true;
+    };
+    let expected_tid = ctx
+        .cfg
+        .get_nonempty("title_id")
+        .and_then(|s| {
+            u64::from_str_radix(
+                s.trim().trim_start_matches("0x").trim_start_matches("0X"),
+                16,
+            )
+            .ok()
+        })
+        .or_else(|| title_in_name(ctx.cfg.get_or("game", "")))
+        .or_else(|| {
+            ctx.cfg
+                .get_nonempty("nsp")
+                .or_else(|| ctx.cfg.get_nonempty("nup"))
+                .and_then(|p| Path::new(p).file_name())
+                .and_then(|n| title_in_name(&n.to_string_lossy()))
+        });
+    if let Some(exp) = expected_tid
+        && (exp & !0xFFF) != (ext_tid & !0xFFF)
+    {
+        ctx.log(&format!(
+            "stage 1: continuation ignored (extract/ holds {ext_tid:016X}, expected {exp:016X})"
+        ));
+        return false;
+    }
+    if expected_tid.is_none() {
+        let game = ctx.cfg.get_or("game", "").trim();
+        let tid_hex = format!("{ext_tid:016X}");
+        let src =
+            fs::read_to_string(ctx.docs.game_dir(&tid_hex).join("source.txt")).unwrap_or_default();
+        if !game.is_empty() && !src.trim().is_empty() && !src.trim().eq_ignore_ascii_case(game) {
+            ctx.log(&format!(
+                "stage 1: continuation ignored (extract/ belongs to {}, not {game})",
+                src.trim()
+            ));
+            return false;
+        }
+    }
+    true
+}
+
 // ---- the driver ------------------------------------------------------------------------------------------------------------------------------------
 
 fn timed_stage(ctx: &mut Ctx, stage: &dyn Stage) -> Result<StageOutcome> {
@@ -558,11 +607,11 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
         .get("stage")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    if ctx.cfg.get_nonempty("nsp").is_some()
-        && !continued.is_empty()
+    let cont_ok = !continued.is_empty()
         && cont_stage >= 2
         && nup_extracted(ctx)
-    {
+        && continue_matches_extract(ctx, Path::new(&extract_out));
+    if ctx.cfg.get_nonempty("nsp").is_some() && cont_ok {
         // a continued build: the previous run read the container into extract/, nothing to read again
         ctx.log("stage 1 nsp: the container was read by the build this one continues (extract/ExeFS and RomFS.img are there): not read again");
         apply_extract_fields(ctx, Path::new(&extract_out));
@@ -580,11 +629,7 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
                 return report(ctx, RC_FAILED);
             }
         }
-    } else if ctx.cfg.get_nonempty("nup").is_some()
-        && !continued.is_empty()
-        && cont_stage >= 2
-        && nup_extracted(ctx)
-    {
+    } else if ctx.cfg.get_nonempty("nup").is_some() && cont_ok {
         ctx.log("stage 1 nup: the package was read by the build this one continues (extract/ExeFS and RomFS.img are there): not read again");
     } else if let Some(nup) = ctx.cfg.get_nonempty("nup").map(String::from)
         && nup_is_placeholder(Path::new(&nup))

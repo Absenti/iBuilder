@@ -134,6 +134,12 @@ impl<'c, W: Write> ZipWriter<'c, W> {
             Content::Dir => {
                 let mut n = name.trim_end_matches('/').to_string();
                 n.push('/');
+                if n.len() > u16::MAX as usize {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("directory entry name too long: {name}"),
+                    ));
+                }
                 self.local(n.as_bytes(), 0, 0, 0, 0, dos_time, dos_date, false)?;
                 self.entries.push(Central {
                     name: n.into_bytes(),
@@ -597,5 +603,15 @@ mod tests {
             let out2 = z2.finish().unwrap().into_inner();
             assert_eq!(out1, out2);
         }
+    }
+
+    #[test]
+    fn dir_name_at_u16_max_without_trailing_slash_is_rejected() {
+        let mut z = ZipWriter::new(Cursor::new(Vec::new()));
+        let long_name = "a".repeat(u16::MAX as usize);
+        let err = z
+            .add(&long_name, 0o040755, 0, Content::Dir, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

@@ -116,8 +116,8 @@ struct PadLibrary: View {
         // Return and Space press the selected game's main button, as iBuilderRust's key commands did; only while nothing is on top
         .background(
             Group {
-                Button("Jouer ou construire le jeu sélectionné") { primary(hero) }.keyboardShortcut(.return, modifiers: [])
-                Button("Lancer le jeu sélectionné (espace)") { primary(hero) }.keyboardShortcut(.space, modifiers: [])
+                Button("Jouer ou construire le jeu sélectionné") { guard !shown.isEmpty else { return }; primary(hero) }.keyboardShortcut(.return, modifiers: [])
+                Button("Lancer le jeu sélectionné (espace)") { guard !shown.isEmpty else { return }; primary(hero) }.keyboardShortcut(.space, modifiers: [])
             }
             .opacity(0).allowsHitTesting(false).accessibilityHidden(true))
     }

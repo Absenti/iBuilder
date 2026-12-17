@@ -12,6 +12,9 @@ enum GameTitleFormatter {
         #"(?<![A-Za-z0-9])(0[14]00[0-9A-Fa-f]{12})(?![A-Za-z0-9])"#,
     ].compactMap { try? NSRegularExpression(pattern: $0, options: []) }
 
+    /// « [1008f6008c5f001] »: an id written without its leading 0 (brackets or parentheses only).
+    private static let shortTitleIdRegex = try? NSRegularExpression(pattern: #"[\[(]([14]00[0-9A-Fa-f]{12})[\])]"#, options: [])
+
     private static let versionRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"(?<![A-Za-z0-9])v(\d+\.\d+(?:\.\d+)*)"#,
         options: [.caseInsensitive]
@@ -27,6 +30,9 @@ enum GameTitleFormatter {
                let idRange = Range(match.range(at: 1), in: name) {
                 return String(name[idRange]).uppercased()
             }
+        }
+        if let match = shortTitleIdRegex?.firstMatch(in: name, options: [], range: range), let idRange = Range(match.range(at: 1), in: name) {
+            return "0" + name[idRange].uppercased()
         }
         return nil
     }

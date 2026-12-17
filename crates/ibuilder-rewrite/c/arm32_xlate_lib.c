@@ -96,6 +96,10 @@ int ib_arm32_xlate_nso(
     }
 
     uint32_t flags = rd32(nso + 0x0C);
+    if (flags & (1u << 7)) {
+        set_err(err_buf, err_cap, "NSO0 uses ZBIC/zstd compression (decompress before ib_arm32_xlate_nso)");
+        return -1;
+    }
     uint32_t fo[3], mo[3], sz[3], csz[3];
     for (int i = 0; i < 3; i++) {
         fo[i] = rd32(nso + 0x10 + i * 0x10);

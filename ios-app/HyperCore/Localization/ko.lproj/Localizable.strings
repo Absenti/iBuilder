@@ -197,7 +197,7 @@
 "16 ms" = "16ms";
 "16:10" = "16:10";
 "16:9" = "16:9";
-"16:9 : conserve toute l'image du jeu" = "16:9: 게임 화면 전체를 유지합니다";
+"Toute l'image du jeu, avec des bandes si besoin" = "게임 화면 전체 표시(필요하면 검은 띠)";
 "19.5:9" = "19.5:9";
 "2 Go" = "2 GB";
 "2 niveaux" = "2단계";
@@ -492,7 +492,7 @@
 "Cadence variable" = "가변 프레임 속도";
 "Cadence équilibrée, cache conservé et gouverneur thermique activés ; options expérimentales coupées." = "균형 잡힌 속도, 캐시 유지, 열 관리 활성화, 실험 옵션 끔.";
 "Cadrage" = "프레이밍";
-"Cadrage (ajuster / remplir)" = "프레이밍 (맞춤 / 채움)";
+"Cadrage (ajuster / remplir / étirer)" = "프레이밍 (맞춤 / 채움 / 늘림)";
 "Cadrage de l'image" = "이미지 프레이밍";
 "Calcul de la taille du paquet…" = "패키지 크기 계산 중…";
 "Calcul…" = "계산 중…";
@@ -1004,7 +1004,7 @@
 "Image" = "화면";
 "Image %lld" = "이미지 %lld";
 "Image complète autonome copiée dans l'IPA (sans prod.keys)." = "독립형 전체 이미지가 IPA에 복사되었습니다(prod.keys 불필요).";
-"Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement." = "HDR 화면에서 더 밝은 화질을 제공합니다. ‘자동’은 게임 화면을 HDR로 변환하고, ‘게임 자체’는 게임이 직접 그리는 HDR을 사용합니다(지원하는 게임만). 배터리를 조금 더 사용합니다. 다음 실행부터 적용됩니다.";
+"Image plus lumineuse sur un écran HDR. Activé par défaut. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement." = "HDR 화면에서 더 밝은 화질을 제공합니다. 기본으로 켜져 있습니다. ‘자동’은 게임 화면을 HDR로 변환하고, ‘게임 자체’는 게임이 직접 그리는 HDR을 사용합니다(지원하는 게임만). 배터리를 조금 더 사용합니다. 다음 실행부터 적용됩니다.";
 "Images" = "이미지";
 "Images par seconde" = "초당 프레임 수";
 "Images par seconde (plafond)" = "초당 프레임 수(상한)";
@@ -1540,7 +1540,8 @@
 "Planifie automatiquement la pré-compilation Metal la nuit sur secteur quand l'%@ est froid." = "충전 중이고 %@이(가) 시원할 때 밤사이 Metal 사전 컴파일을 자동으로 예약합니다.";
 "Planifier la préparation des shaders" = "셰이더 준비 예약";
 "Planifié, mais la file de préparation est vide : ajoute un jeu depuis sa page." = "예약되었지만 준비 대기열이 비어 있습니다. 게임 페이지에서 게임을 추가하세요.";
-"Plein" = "채우기";
+"Étirée" = "늘림";
+"Étirer à l'écran" = "화면에 맞춰 늘이기";
 "Plein écran : remplit l'%@ (bords rognés)" = "전체 화면: %@을(를) 채웁니다(가장자리 잘림)";
 "Plus grand espace d'adresses" = "더 큰 주소 공간";
 "Plus grand trou : EVA non" = "가장 큰 간격: EVA 아니요";
@@ -2450,7 +2451,7 @@
 "Équilibré" = "균형";
 "Étape 2 terminée" = "2단계 완료";
 "État" = "상태";
-"Étend le ratio 16:9 natif vers un format plus large (expérimental, selon le jeu). Nécessite de reconstruire le jeu (étape 2)." = "기본 16:9 화면비를 더 넓은 형식으로 확장합니다(실험적, 게임에 따라 다름). 게임을 다시 빌드해야 합니다(2단계).";
+"Le jeu montre plus de décor, à la forme choisie, au lieu du 16:9 (expérimental, selon le jeu). « Écran » prend la forme de cet iPad. Règle aussi le cadrage sur « Étirée » pour garder les bonnes proportions. Nécessite de reconstruire le jeu (étape 2)." = "16:9 대신 선택한 화면비로 더 넓은 장면을 보여 줍니다(실험적, 게임에 따라 다름). ‘화면’은 이 iPad의 화면비를 사용합니다. 올바른 비율을 유지하도록 프레이밍도 ‘늘림’으로 설정합니다. 게임을 다시 빌드해야 합니다(2단계).";
 "×0,5" = "×0.5";
 "×1 : la force voulue par le jeu." = "×1: 게임이 요청하는 강도.";
 "×1,5" = "×1.5";
@@ -2678,3 +2679,37 @@
 "met en pause ou reprend le préchauffage des pipelines" = "파이프라인 예열을 일시 중지하거나 재개함";
 "couche NVN live, une fois" = "라이브 NVN 계층(한 번)";
 "écrit la sauvegarde avant la suspension" = "중지 전에 세이브를 기록함";
+"oui, tant que le JIT est actif" = "예 (JIT가 활성화된 동안)";
+"oui, sans certificat (%@)" = "예, 인증서 없이 (%@)";
+"non : aucun certificat importé" = "아니요: 가져온 인증서 없음";
+"non : certificat expiré" = "아니요: 인증서 만료됨";
+"non : pas le certificat qui a signé l'app" = "아니요: 앱에 서명한 인증서가 아님";
+"non : certificat Distribution" = "아니요: Distribution 인증서";
+"à confirmer en lançant un jeu" = "게임을 실행하여 확인 필요";
+"Ces droits viennent du certificat qui a installé l'app. Dans LiveContainer, ce sont ceux de LiveContainer." = "이 권한은 앱을 설치한 인증서에서 나옵니다. LiveContainer에서는 LiveContainer의 권한입니다.";
+
+/* Library/Shelf.swift:829 */
+"« %@ » n'est plus le jeu actif : relance-le pour le préparer." = "‘%@’이(가) 더 이상 활성 게임이 아닙니다. 준비하려면 다시 실행하세요.";
+
+/* System/SideStoreCertImport.swift:377 */
+"Ce fichier .p12 est invalide ou illisible : rien n'a été importé, ton certificat actuel est conservé." = "이 .p12 파일은 유효하지 않거나 읽을 수 없습니다. 아무것도 가져오지 않았으며 현재 인증서가 유지됩니다.";
+
+/* Library/Shelf.swift:727 */
+"Écartement d'un build partiel en cours : réessaie dans un instant." = "부분 빌드를 삭제하는 중입니다. 잠시 후 다시 시도하세요.";
+
+/* Library/Shelf.swift:731 */
+"Un export IPA est en cours : attends sa fin avant de lancer un build." = "IPA 내보내기가 진행 중입니다. 완료된 후 빌드를 시작하세요.";
+
+/* Library/Shelf.swift:750 */
+"Le fichier externe « %@ » est introuvable : réimporte-le ou sélectionne-le à nouveau." = "외부 파일 ‘%@’을(를) 찾을 수 없습니다. 다시 가져오거나 새로 선택하세요.";
+
+/* Library/Shelf.swift:774 */
+"La vérification des shaders du démarrage se termine encore : réessaie dans un instant." = "시작 셰이더 확인이 아직 마무리 중입니다. 잠시 후 다시 시도하세요.";
+
+/* Library/Shelf.swift:778 */
+"Un export IPA est en cours : attends sa fin avant de lancer un jeu." = "IPA 내보내기가 진행 중입니다. 완료된 후 게임을 실행하세요.";
+"Toute l'image sur tout l'écran, un peu déformée" = "전체 화면에 화면 전체를 표시(약간 왜곡됨)";
+"« Ajustée » : toute l'image, avec des bandes noires si l'écran n'a pas sa forme. « Remplie » : tout l'écran, les bords de l'image sont coupés. « Étirée » : toute l'image sur tout l'écran, un peu déformée. Se change aussi pendant la partie." = "‘맞춤’: 화면 전체를 보여 주며, 기기 화면비가 다르면 검은 띠가 생깁니다. ‘채우기’: 기기 화면을 가득 채우며 가장자리가 잘립니다. ‘늘림’: 전체 그림을 기기 화면에 가득 표시하며 약간 왜곡됩니다. 게임 중에도 바꿀 수 있습니다.";
+"lit la forme de l'image du jeu" = "게임 화면의 비율을 읽음";
+"lit le cadrage courant" = "현재 프레이밍을 읽음";
+"cadrage ajuster/remplir/étirer, en jeu" = "프레이밍 맞춤/채움/늘림, 게임 중";

@@ -56,6 +56,10 @@ private func testAutoTuneLogic() {
     fcheckEqual(A.scaleDecision(current: 0.67, thermalPeak: 0, nominalSeconds: 400, honoured: true), 0.75, "auto: a cool session steps back up")
     fcheckEqual(A.scaleDecision(current: 0.67, thermalPeak: 0, nominalSeconds: 100, honoured: true), nil, "auto: a short cool session changes nothing")
     fcheckEqual(A.scaleDecision(current: nil, thermalPeak: 0, nominalSeconds: 999, honoured: true), nil, "auto: the game's size is the ceiling")
+    for own in [0.4, 0.33] {
+        fcheckEqual(A.scaleDecision(current: own, thermalPeak: 0, nominalSeconds: 999, honoured: true), nil, "auto: \(own), chosen by the player under the ladder, is never raised")
+        fcheckEqual(A.scaleDecision(current: own, thermalPeak: 2, nominalSeconds: 0, honoured: true), nil, "auto: \(own) has no notch below it")
+    }
     fcheckEqual(A.scaleDecision(current: nil, thermalPeak: 3, nominalSeconds: 0, honoured: false), nil, "auto: no render-scale stub, no size change")
     fcheckEqual(A.scaleRowValue(1.0), "auto", "auto: 100 % is the auto row")
     fcheckEqual(A.scaleRowValue(0.67), "0.67", "auto: 67 % row")

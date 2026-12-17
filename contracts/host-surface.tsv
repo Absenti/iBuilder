@@ -26,6 +26,9 @@ dm_front_pad_create	fn	app/gameapp_shim_rust.c	build-host,gate	none	no	cree l'ec
 dm_front_pad_layout	fn	app/gameapp_shim_rust.c	build-host,gate	0207-front-pad-live-menu-actions.patch,0208-front-pad-v154-picture-layout.patch	no	place l'ecran tactile au demarrage
 dm_front_pad_layout_tv	fn	app/gameapp_shim_rust.c	build-host,gate	none	no	place l'ecran tactile, variante TV
 dm_front_set_layer	fn	crates/ibuilder-pipeline/src/sys/boot.rs	build-host,gate	none	no	la CAMetalLayer, une fois au demarrage
+dm_front_picture_aspect	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0215-front-pad-hdr-and-picture-stretch.patch	yes	lit la forme de l'image du jeu
+dm_front_picture_mode_get	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0215-front-pad-hdr-and-picture-stretch.patch	yes	lit le cadrage courant
+dm_front_picture_mode_set	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0215-front-pad-hdr-and-picture-stretch.patch	yes	cadrage ajuster/remplir/etirer, en jeu
 dm_front_set_picture_fit	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	none	yes	cadrage remplir/ajuster, en jeu
 dm_front_tv_attached	fn	app/gameapp_shim_rust.c	build-host,gate	none	no	un ecran externe est branche
 dm_game_menu	fn	app/gameapp_shim_rust.c	build-host,gate	0207-front-pad-live-menu-actions.patch	no	ouvre le menu du jeu
@@ -36,8 +39,8 @@ dm_gamepad_teardown	fn	ios-app/HyperCore/Engine/Engine.swift	none	none	no	arrete
 dm_gamepad_touch_feedback	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0207-front-pad-live-menu-actions.patch,0214-front-pad-l10n.patch	yes	retour tactile de l'ecran, en jeu
 dm_gfx_memtrim	fn	ios-app/HyperCore/Engine/DynamicScaleGovernor.swift	none	0525-nvn-memory-idle-spares-and-texture-eviction.patch	no	rend la memoire GPU (gouverneur d'echelle)
 dm_gfx_suspend	fn	ios-app/HyperCore/Engine/GameLifecycle.swift	build-host,gate	0412-nvn-prepare-head-then-background.patch,0414-nvn-device-pipeline-archive.patch	no	suspend ou reprend le rendu Metal en arriere-plan
-dm_haptics_enabled	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0214-front-pad-l10n.patch	yes	lit l'etat des vibrations
-dm_haptics_set_enabled	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0214-front-pad-l10n.patch	yes	vibrations, en jeu
+dm_haptics_enabled	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0214-front-pad-l10n.patch,0215-front-pad-hdr-and-picture-stretch.patch	yes	lit l'etat des vibrations
+dm_haptics_set_enabled	fn	ios-app/HyperCore/Engine/InGameLiveBridge.swift	none	0214-front-pad-l10n.patch,0215-front-pad-hdr-and-picture-stretch.patch	yes	vibrations, en jeu
 dm_host_probe_boot	fn	app/gameapp_shim_rust.c,crates/ibuilder-pipeline/src/sys/boot.rs,ios-app/HyperCore/Engine/GameLifecycle.swift	build-host,gate	none	no	sonde de l'hote au demarrage
 dm_host_teardown_for_shell	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	0561-host-ue-scalability-cvars.patch	no	arrete l'hote dans l'app quand le joueur quitte (sinon l'app se ferme)
 dm_lan_apply_saved_peers	fn	crates/ibuilder-pipeline/src/sys/boot.rs	none	none	no	multijoueur local, au demarrage

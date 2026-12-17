@@ -683,6 +683,23 @@ fn nso_loads_zbic_segments_and_checks_them() {
     assert!(e.contains("ZBIC") || e.contains("SHA-256"), "{e}");
 }
 
+#[test]
+fn nso_refuses_a_small_file_that_asks_for_a_huge_image() {
+    // ZBIC may expand 32768:1, so 0x9000 stored bytes pass the ratio check for a text segment of 600 MiB: refused before the image is allocated
+    let mut h = vec![0u8; 0x100 + 0x9000];
+    h[0..4].copy_from_slice(b"NSO0");
+    h[0xC..0x10].copy_from_slice(&(0x01u32 | 0x80).to_le_bytes());
+    let text = 600u32 << 20;
+    h[0x10..0x14].copy_from_slice(&0x100u32.to_le_bytes());
+    h[0x18..0x1C].copy_from_slice(&text.to_le_bytes());
+    h[0x60..0x64].copy_from_slice(&0x9000u32.to_le_bytes());
+    for i in 1..3usize {
+        h[0x14 + 0x10 * i..0x18 + 0x10 * i].copy_from_slice(&text.to_le_bytes());
+    }
+    let e = nso::load_bytes(&h, "t").unwrap_err().to_string();
+    assert!(e.contains("an NSO image may take"), "{e}");
+}
+
 // ---- upstream game profiles (src/upstream.rs, docs/UPSTREAM-PROFILES.md): no network, a fake GitHub behind the Fetcher trait ----------------
 
 mod upstream_profiles {

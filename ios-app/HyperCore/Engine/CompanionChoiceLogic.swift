@@ -48,7 +48,10 @@ enum CompanionChoiceLogic {
     static func version(in name: String) -> Version? {
         let patterns: [(String, Bool)] = [
             (#"[\[(]v(\d+)[\])]"#, true),
-            (#"(?<![A-Za-z0-9])v(\d+(?:\.\d+)*)(?![A-Za-z0-9]|\.\d)"#, false),
+            // what can only be a version comes before a bare small number, which can be part of the title (« Danganronpa V3 [v1.0.0] »)
+            (#"[\[(]v(\d+(?:\.\d+)+)(?![A-Za-z0-9]|\.\d)"#, false),
+            (#"(?<![A-Za-z0-9])v(\d+(?:\.\d+)+|\d{5,})(?![A-Za-z0-9]|\.\d)"#, false),
+            (#"(?<![A-Za-z0-9])v(\d+)(?![A-Za-z0-9]|\.\d)"#, false),
         ]
         let range = NSRange(name.startIndex..<name.endIndex, in: name)
         for (pattern, bracketed) in patterns {
@@ -141,6 +144,62 @@ enum CompanionChoiceLogic {
         (entries.filter { $0.kind == .update }.count, entries.filter { $0.kind == .dlc }.count)
     }
 
+    // MARK: an update named with its game's id
+
+    /// « Pokemon Violet [01008F6008C5E000][v3.0.0].nsp »: many update files carry the id of the game, not their own (`…800`), so the id alone reads
+    /// as a second copy of the game.  What the name says besides the id.
+    enum BaseIdName: Equatable {
+        /// « Update », « UPD », « MAJ » in the name: an update, whatever is next to it
+        case taggedUpdate
+        /// a version above the first one, and nothing that says a whole game: an update when the game itself is there too
+        case laterVersion
+        /// the game (first version, no version, a cartridge, a file that says it also holds the game or its DLC)
+        case game
+    }
+
+    private static func matches(_ text: String, _ pattern: String) -> Bool {
+        text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    static func baseIdName(_ fileName: String) -> BaseIdName {
+        let name = fileName.precomposedStringWithCanonicalMapping
+        guard ["nsp", "nsz"].contains((name as NSString).pathExtension.lowercased()),
+              !matches(name, #"(?<![A-Za-z0-9])(?:Super(?:XCI|NSP)|Base|DLCs?)(?![A-Za-z0-9])"#) else { return .game }
+        if matches(name, #"(?<![\p{L}0-9])(?:Update|UPD|MAJ|Mise [àa] jour)(?![\p{L}0-9])"#) { return .taggedUpdate }
+        // a bare small number (« Danganronpa V3 ») is part of a title, not a version
+        guard matches(name, #"[\[(]v\d+[\])]|(?<![A-Za-z0-9])v(?:\d+\.\d|\d{5,})"#), let v = version(in: name) else { return .game }
+        let later = v.raw ? v.parts[0] > 0 : Version(raw: false, parts: [1]) < v
+        return later ? .laterVersion : .game
+    }
+
+    /// The name a local entry counts under: a built game's folder (`<title id>`) by the file its `source.txt` names when that name carries the same id.
+    static func localGameName(entry: String, sourceNote: String?) -> String {
+        guard let source = sourceNote?.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces), !source.isEmpty,
+              GameTitleFormatter.titleId(in: source) == entry.uppercased() else { return entry }
+        return source
+    }
+
+    /// The title id each listed file goes by, in order: its own, except for an update named with its game's id, which gets the update's (`…800`), so that
+    /// every screen treats it as one.  A file that only has a later version needs the game beside it (`files`, or `localNames` on this device):
+    /// alone, it may be the whole game at that version and stays downloadable as such.
+    static func resolvedTitleIds(_ files: [(name: String, titleId: String?)], localNames: Set<String> = []) -> [String?] {
+        func baseId(_ tid: String?) -> String? {
+            guard let tid = tid?.uppercased(), !tid.isEmpty, UInt64(tid, radix: 16) != nil, case .base = ContentKind.of(titleId: tid) else { return nil }
+            return tid
+        }
+        var games = Set<String>()
+        let named = files.map { f in baseId(f.titleId).map { (id: $0, says: baseIdName(f.name)) } }
+        for case let n? in named where n.says == .game { games.insert(n.id) }
+        for name in localNames {
+            if let id = baseId(GameTitleFormatter.titleId(in: name)), baseIdName(name) == .game { games.insert(id) }
+        }
+        return zip(files, named).map { f, n in
+            guard let n, n.says == .taggedUpdate || (n.says == .laterVersion && games.contains(n.id)),
+                  let v = UInt64(n.id, radix: 16) else { return f.titleId }
+            return PackageMetaLogic.hex(v | 0x800)
+        }
+    }
+
     // MARK: 32-bit ARM pre-download decision
 
     /// Result of evaluating whether a remote download should start immediately or ask confirmation because the base game is 32-bit ARM
@@ -223,9 +282,9 @@ enum CompanionChoiceLogic {
     static func hasLocalOrActiveUpdate(baseTitleId: String?, localNames: Set<String>, activeTitleIds: [String?]) -> Bool {
         guard let raw = baseTitleId?.uppercased(), !raw.isEmpty, case .base = ContentKind.of(titleId: raw) else { return false }
         for name in localNames {
-            if let tid = GameTitleFormatter.titleId(in: name), case .update(let of) = ContentKind.of(titleId: tid), of == raw {
-                return true
-            }
+            guard let tid = GameTitleFormatter.titleId(in: name) else { continue }
+            if case .update(let of) = ContentKind.of(titleId: tid), of == raw { return true }
+            if tid == raw, baseIdName(name) != .game { return true }   // an update named with its game's id
         }
         for tid in activeTitleIds {
             if let tid, case .update(let of) = ContentKind.of(titleId: tid), of == raw {

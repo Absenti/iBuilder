@@ -863,6 +863,9 @@ pub fn shn_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
         if stored == size {
             return Ok(raw.to_vec());
         }
+        if size > crate::inflate::MAX_DECODED {
+            red!("{}", crate::inflate::cap_error(crate::inflate::MAX_DECODED));
+        }
         // LZ4's match-length extensions add at most 255 decoded bytes per stored byte
         if stored == 0 || size > 255 * stored {
             red!(

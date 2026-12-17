@@ -274,18 +274,43 @@ impl<'a> Xml<'a> {
     }
 
     /// The text of a leaf element up to its closing tag (empty when none).
+    /// Reads raw text directly so whitespace-only values (e.g. `<string> </string>`) are preserved,
+    /// while skipping XML comments inside the leaf without discarding surrounding text/whitespace.
     fn leaf(&mut self, name: &str) -> Result<String, Error> {
         let mut text = String::new();
         loop {
-            match self.next()? {
-                Tok::Text(t) => text.push_str(&t),
-                Tok::Close(n) if n == name => return Ok(text),
-                t => return err(format!("unexpected {t:?} inside <{name}>")),
+            let rest = &self.s[self.i..];
+            if rest.is_empty() {
+                return err(format!("unexpected end of XML inside <{name}>"));
+            }
+            if let Some(after) = rest.strip_prefix("<!--") {
+                let end = after
+                    .find("-->")
+                    .ok_or_else(|| Error("unterminated XML comment".into()))?;
+                self.i += 4 + end + 3;
+                continue;
+            }
+            if rest.starts_with('<') {
+                match self.next()? {
+                    Tok::Close(n) if n == name => return Ok(text),
+                    t => return err(format!("unexpected {t:?} inside <{name}>")),
+                }
+            } else {
+                let e = rest.find('<').unwrap_or(rest.len());
+                text.push_str(&unescape(&rest[..e])?);
+                self.i += e;
             }
         }
     }
 
     fn value(&mut self, first: Tok) -> Result<Value, Error> {
+        self.value_at(first, 0)
+    }
+
+    fn value_at(&mut self, first: Tok, depth: usize) -> Result<Value, Error> {
+        if depth > 64 {
+            return err("plist XML nesting exceeds 64 levels");
+        }
         match first {
             Tok::SelfClose(n) => match n.as_str() {
                 "true" => Ok(Value::Bool(true)),
@@ -323,7 +348,7 @@ impl<'a> Xml<'a> {
                     loop {
                         match self.next()? {
                             Tok::Close(c) if c == "array" => return Ok(Value::Array(items)),
-                            t => items.push(self.value(t)?),
+                            t => items.push(self.value_at(t, depth + 1)?),
                         }
                     }
                 }
@@ -335,7 +360,7 @@ impl<'a> Xml<'a> {
                             Tok::Open(k) if k == "key" => {
                                 let key = self.leaf("key")?;
                                 let t = self.next()?;
-                                items.push((key, self.value(t)?));
+                                items.push((key, self.value_at(t, depth + 1)?));
                             }
                             t => return err(format!("expected <key> in a <dict>, found {t:?}")),
                         }
@@ -437,7 +462,9 @@ fn parse_binary(d: &[u8]) -> Result<Value, Error> {
         n,
         table,
     };
-    r.object(top, 0)
+    let mut budget: usize = 100_000;
+    let mut byte_budget: usize = 64 * 1024 * 1024;
+    r.object(top, 0, &mut budget, &mut byte_budget)
 }
 
 struct Bin<'a> {
@@ -482,14 +509,35 @@ impl Bin<'_> {
             return err("bad length marker");
         }
         let sz = 1usize << (im & 0xF);
+        if sz > 8 {
+            return err("length integer wider than 64 bits");
+        }
         let v = be_uint(self.slice(at + 2, sz)?) as usize;
         Ok((hi, v, at + 2 + sz))
     }
 
-    fn object(&self, idx: usize, depth: usize) -> Result<Value, Error> {
+    fn charge_bytes(byte_budget: &mut usize, n: usize) -> Result<(), Error> {
+        if *byte_budget < n {
+            return err("binary plist exceeds maximum decoded byte budget");
+        }
+        *byte_budget -= n;
+        Ok(())
+    }
+
+    fn object(
+        &self,
+        idx: usize,
+        depth: usize,
+        budget: &mut usize,
+        byte_budget: &mut usize,
+    ) -> Result<Value, Error> {
         if depth > 64 {
             return err("binary plist nested too deep");
         }
+        if *budget == 0 {
+            return err("binary plist exceeds maximum object budget");
+        }
+        *budget -= 1;
         let at = self.offset(idx)?;
         let (hi, lo, start) = self.head(at)?;
         Ok(match hi {
@@ -517,15 +565,20 @@ impl Bin<'_> {
             }
             3 => {
                 let secs = f64::from_bits(be_uint(self.slice(start, 8)?));
-                Value::Date(iso_from_apple_epoch(secs))
+                Value::Date(iso_from_apple_epoch(secs)?)
             }
-            4 => Value::Data(self.slice(start, lo)?.to_vec()),
-            5 => Value::String(String::from_utf8_lossy(self.slice(start, lo)?).into_owned()),
+            4 => {
+                Self::charge_bytes(byte_budget, lo)?;
+                Value::Data(self.slice(start, lo)?.to_vec())
+            }
+            5 => {
+                Self::charge_bytes(byte_budget, lo)?;
+                Value::String(String::from_utf8_lossy(self.slice(start, lo)?).into_owned())
+            }
             6 => {
-                let b = self.slice(
-                    start,
-                    lo.checked_mul(2).ok_or_else(|| Error("overflow".into()))?,
-                )?;
+                let nbytes = lo.checked_mul(2).ok_or_else(|| Error("overflow".into()))?;
+                Self::charge_bytes(byte_budget, nbytes)?;
+                let b = self.slice(start, nbytes)?;
                 let u: Vec<u16> = b
                     .chunks(2)
                     .map(|c| u16::from_be_bytes([c[0], c[1]]))
@@ -540,7 +593,7 @@ impl Bin<'_> {
                 )?;
                 let mut items = Vec::with_capacity(lo);
                 for c in refs.chunks(self.ref_size) {
-                    items.push(self.object(be_uint(c) as usize, depth + 1)?);
+                    items.push(self.object(be_uint(c) as usize, depth + 1, budget, byte_budget)?);
                 }
                 Value::Array(items)
             }
@@ -553,11 +606,15 @@ impl Bin<'_> {
                 let (ks, vs) = refs.split_at(lo * self.ref_size);
                 let mut items = Vec::with_capacity(lo);
                 for (k, v) in ks.chunks(self.ref_size).zip(vs.chunks(self.ref_size)) {
-                    let key = match self.object(be_uint(k) as usize, depth + 1)? {
-                        Value::String(s) => s,
-                        _ => return err("dictionary key is not a string"),
-                    };
-                    items.push((key, self.object(be_uint(v) as usize, depth + 1)?));
+                    let key =
+                        match self.object(be_uint(k) as usize, depth + 1, budget, byte_budget)? {
+                            Value::String(s) => s,
+                            _ => return err("dictionary key is not a string"),
+                        };
+                    items.push((
+                        key,
+                        self.object(be_uint(v) as usize, depth + 1, budget, byte_budget)?,
+                    ));
                 }
                 Value::Dict(items)
             }
@@ -567,16 +624,25 @@ impl Bin<'_> {
 }
 
 /// Seconds since 2001-01-01T00:00:00Z as the ISO-8601 text a plist date has.
-fn iso_from_apple_epoch(secs: f64) -> String {
-    let t = secs as i64 + 978_307_200; // to the Unix epoch
+fn iso_from_apple_epoch(secs: f64) -> Result<String, Error> {
+    if !secs.is_finite() {
+        return err("non-finite plist date");
+    }
+    if secs <= (i64::MIN as f64) || secs >= ((i64::MAX - 978_307_200) as f64) {
+        return err("plist date out of range");
+    }
+    let secs_i = secs as i64;
+    let t = secs_i
+        .checked_add(978_307_200)
+        .ok_or_else(|| Error("plist date out of range".into()))?; // to the Unix epoch
     let (days, rem) = (t.div_euclid(86400), t.rem_euclid(86400));
     let (y, m, d) = civil_from_days(days);
-    format!(
+    Ok(format!(
         "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
         rem / 3600,
         rem % 3600 / 60,
         rem % 60
-    )
+    ))
 }
 
 /// Howard Hinnant's days -> civil date.
@@ -668,5 +734,64 @@ mod tests {
         assert!(Value::parse(b"<plist><dict><key>a</key></plist>").is_err());
         assert!(Value::parse(b"bplist00\x00").is_err());
         assert!(Value::parse(b"").is_err());
+    }
+
+    #[test]
+    fn xml_preserves_whitespace_only_string_and_key() {
+        let xml = b"<plist version=\"1.0\"><dict><key> </key><string>   </string><key>nl</key><string>\n</string><key>c</key><string>foo<!-- mid -->bar</string><key>cw</key><string><!-- c -->  </string></dict></plist>";
+        let v = Value::parse(xml).unwrap();
+        assert_eq!(v.get(" "), Some(&Value::String("   ".into())));
+        assert_eq!(v.get("nl"), Some(&Value::String("\n".into())));
+        assert_eq!(v.get("c"), Some(&Value::String("foobar".into())));
+        assert_eq!(v.get("cw"), Some(&Value::String("  ".into())));
+    }
+
+    fn build_bplist(objs: &[Vec<u8>]) -> Vec<u8> {
+        let mut d = b"bplist00".to_vec();
+        let mut offs = Vec::with_capacity(objs.len());
+        for o in objs {
+            offs.push(d.len());
+            d.extend_from_slice(o);
+        }
+        let table = d.len();
+        for &o in &offs {
+            d.extend_from_slice(&(o as u16).to_be_bytes());
+        }
+        let mut t = [0u8; 32];
+        t[6] = 2;
+        t[7] = 1;
+        t[8..16].copy_from_slice(&(objs.len() as u64).to_be_bytes());
+        t[16..24].copy_from_slice(&0u64.to_be_bytes());
+        t[24..32].copy_from_slice(&(table as u64).to_be_bytes());
+        d.extend_from_slice(&t);
+        d
+    }
+
+    #[test]
+    fn bplist_dag_bomb_is_stopped_by_object_budget() {
+        let mut objs = Vec::new();
+        for i in 0u8..25 {
+            objs.push(vec![0xA2, i + 1, i + 1]);
+        }
+        objs.push(vec![0x09]); // leaf true
+        let d = build_bplist(&objs);
+        assert!(Value::parse(&d).is_err());
+    }
+
+    #[test]
+    fn bplist_non_finite_date_and_wide_length_are_rejected() {
+        let inf = [vec![0x33], f64::INFINITY.to_bits().to_be_bytes().to_vec()].concat();
+        assert!(Value::parse(&build_bplist(&[inf])).is_err());
+
+        let nan = [vec![0x33], f64::NAN.to_bits().to_be_bytes().to_vec()].concat();
+        assert!(Value::parse(&build_bplist(&[nan])).is_err());
+
+        let neg_huge = [vec![0x33], (-1e20f64).to_bits().to_be_bytes().to_vec()].concat();
+        assert!(Value::parse(&build_bplist(&[neg_huge])).is_err());
+
+        // Data marker 0x4F with 16-byte extended length integer (0x14)
+        let mut wide = vec![0x4F, 0x14, 1];
+        wide.extend_from_slice(&[0u8; 15]);
+        assert!(Value::parse(&build_bplist(&[wide])).is_err());
     }
 }

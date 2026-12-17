@@ -802,8 +802,8 @@ impl<'s> Pak<'s> {
                         raw,
                         size,
                         method,
-                        encrypted: e != 0,
-                        deleted: false,
+                        encrypted: (e & 1) != 0,
+                        deleted: (e & 2) != 0,
                         block_size: bsz as i128,
                         blocks: if blocks.is_empty() {
                             vec![(head, size)]
@@ -1530,6 +1530,24 @@ impl UeJob {
     }
 }
 
+/// Numeric patch mount order matching `uestore::mount_order` (`_2_P.pak` before `_10_P.pak`).
+fn pak_mount_order(path: &str) -> (u8, u128, String) {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let lower = base.to_ascii_lowercase();
+    if let Some(stem) = lower.strip_suffix("_p.pak") {
+        let digits = stem.len() - stem.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        let n = if digits > 0 && stem[..stem.len() - digits].ends_with('_') {
+            stem[stem.len() - digits..]
+                .parse::<u128>()
+                .unwrap_or(u128::MAX)
+        } else {
+            0
+        };
+        return (1, n, path.to_string());
+    }
+    (0, 0, path.to_string())
+}
+
 fn dir_of(rel: &str) -> &str {
     rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
 }
@@ -1625,9 +1643,7 @@ pub fn legacy_jobs(
     if paks.is_empty() {
         return Ok((Vec::new(), taken));
     }
-    paks.sort_by(|a, b| {
-        (a.0.rel.ends_with("_P.pak"), &a.0.rel).cmp(&(b.0.rel.ends_with("_P.pak"), &b.0.rel))
-    });
+    paks.sort_by_key(|a| pak_mount_order(&a.0.rel));
     // (root, folder, normpath(mount + name)) -> (pak index, name, raw size)
     let mut view: HashMap<(usize, String, String), (usize, String, i128)> = HashMap::new();
     let mut pak_keys: HashMap<usize, Option<[u8; 32]>> = HashMap::new();
@@ -2282,7 +2298,7 @@ fn archive_v1(b: &[u8], what: &str) -> UeRes<Vec<(u8, Vec<u8>)>> {
     let count = r.u32()? as i128;
     r.need(37 * count)?;
     let code = r.o + 37 * count;
-    let max_decoded = 1032 * (b.len() as i128 - code);
+    let max_decoded = (1032 * (b.len() as i128 - code)).min(inflate::MAX_DECODED as i128);
     let mut total = 0i128;
     let mut out = Vec::new();
     for i in 0..count {

@@ -92,6 +92,8 @@ fn main() {
         "src/spv_to_air.h",
         "src/spv_to_air.cpp",
         "src/lib.rs",
+        "src/tess.rs",
+        "build.rs",
         CORE_GRAMMAR,
         GLSL_GRAMMAR,
     ] {

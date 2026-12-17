@@ -57,14 +57,14 @@ enum EnvFile {
     }
 
     static func read() -> [Assignment] {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        guard let text = Engine.readCappedString(at: url, maxBytes: 1_048_576) else { return [] }
         return parse(text)
     }
 
     /// The file as it is on disk, for the screen that must show exactly what it wrote.  `nil` when
     /// the file is absent (not the same thing as an empty one).
     static func rawText() -> String? {
-        try? String(contentsOf: url, encoding: .utf8)
+        Engine.readCappedString(at: url, maxBytes: 1_048_576)
     }
 
     // MARK: - Applying

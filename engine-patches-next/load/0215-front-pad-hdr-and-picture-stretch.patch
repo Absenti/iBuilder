@@ -1,0 +1,149 @@
+# HDR output on iPhone and iPad (front_layer_hdr, front_edr_poll: DM_HDR had no effect without them), and the picture's « Stretch » framing beside Fit and Fill, changed in game without touching the environment.
+
+--- a/load/front_pad.m	2026-12-17 09:44:33
++++ b/load/front_pad.m	2026-12-17 09:44:34
+@@ -19,6 +19,10 @@
+ //   the in-game menu's own items (load/front_edit.m "Edit controls", load/front_pads.m "Controllers", load/front_capture.m
+ //                         "Capture"), on the hooks paches/0012 and 0013 add to DmGamepad.m (DECISIONS 86 to 88).
+ //
++//   front_layer_hdr,      the HDR output (DM_HDR): front_ios.m's layer switch and headroom reading. nvn_mtl.m's weak defaults
++//   front_edr_poll        do nothing, which kept every game in SDR whatever the player chose.
++//   dm_front_picture_mode_set/_get  the picture's framing (0 Fit, 1 Fill, 2 Stretch), for the app's own in-game menu.
++//
+ //   dm_thermal_now,       front_ios.m's own: the phone's thermal state and Low Power Mode. hle_nvn.c's weak defaults
+ //   dm_low_power_now,     answer -1 / 0, which kept the engine's thermal cap (30 fps at "serious", DM_THERMAL_CAP) from
+ //   dm_brightness_now     ever firing: a long session heated the phone with nothing holding it back.
+@@ -130,6 +134,28 @@
+ 
+ DM_EXPORT double dm_front_picture_aspect(void) { return atomic_load(&g_aspect); }
+ 
++// The picture's framing: 0 Fit (the whole picture, with bars), 1 Fill (covers the screen, its edges cropped), 2 Stretch (the whole picture over
++// the whole screen, no bar and nothing cropped, in landscape; an iPad's 4:3 screen is the case it is for). DM_PICTURE_FIT is the start's choice;
++// a change while the game runs is kept here, never in the environment (other threads read it). The touches follow the same rectangle.
++static _Atomic int g_picture_mode = -1;
++DM_EXPORT int dm_front_picture_mode_get(void)
++{
++    int m = atomic_load(&g_picture_mode);
++    if (m >= 0) return m;
++    const char *e = getenv("DM_PICTURE_FIT");
++    m = e && !strcmp(e, "fill") ? 1 : e && !strcmp(e, "stretch") ? 2 : 0;
++    atomic_store(&g_picture_mode, m);
++    return m;
++}
++DM_EXPORT void dm_front_picture_mode_set(int mode)
++{
++    if (mode < 0 || mode > 2) return;
++    atomic_store(&g_picture_mode, mode);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [NSNotificationCenter.defaultCenter postNotificationName:@"DmFrontPictureShape" object:nil];
++    });
++}
++
+ // While the game waits for a shader its library lacked (paches/0008, "Pause the game" in the game's settings): the app's
+ // shim posts GameAppLiveShader (busy 1, then 0) from the submit thread, and a capsule over the picture says why it stopped.
+ static UILabel *g_live_note;
+@@ -184,8 +210,10 @@
+     BOOL duoPortrait = NO;
+     UIEdgeInsets gameInsets = dm_game_safe_insets(b, UIEdgeInsetsMake(top, left, bottom, right), duoPortrait);
+     DmLayout layout = dm_layout(b, gameInsets, NO, CGRectNull, aspect);
+-    const char *pfit = getenv("DM_PICTURE_FIT");   // kept for app compatibility after upstream v1.5.4 removed dm_layout_picture
+-    if (pfit && !strcmp(pfit, "fill") && aspect > 0) {
++    int pmode = dm_front_picture_mode_get();   // kept for app compatibility after upstream v1.5.4 removed dm_layout_picture
++    if (pmode == 2 && !layout.separated && width > height) {
++        layout.game = b; layout.gameClip = b;   // the app's game view covers the screen and Core Animation scales the picture to it
++    } else if (pmode == 1 && aspect > 0) {
+         CGRect box = layout.separated ? layout.gameClip : b;
+         if (box.size.width > 0 && box.size.height > 0) {
+             CGFloat w = box.size.width, h = box.size.height;
+@@ -273,18 +301,19 @@
+     }
+     UIMenu *console = [UIMenu menuWithTitle:front_l10n(@"Mode Console", @"Console Mode") image:[UIImage systemImageNamed:@"tv"] identifier:nil
+                                     options:UIMenuOptionsSingleSelection children:modes];
+-    // Picture: Fit shows the whole 16:9 picture, Fill covers the screen (edges cropped). The game view lays out again.
+-    const char *fit = getenv("DM_PICTURE_FIT");
+-    BOOL fill = fit && !strcmp(fit, "fill");
++    // Picture: Fit shows the whole picture, Fill covers the screen (edges cropped), Stretch covers it with the whole picture. The game view lays out again.
++    NSArray *frames = @[front_l10n(@"Ajuster", @"Fit"), front_l10n(@"Remplir l'écran", @"Fill screen"), front_l10n(@"Étirer à l'écran", @"Stretch to screen")];
++    static const char *const frame_rows[3] = {"fit", "fill", "stretch"};
++    NSMutableArray<UIMenuElement *> *framings = [NSMutableArray array];
++    for (int m = 0; m < 3; m++) {
++        UIAction *a = [UIAction actionWithTitle:frames[m] image:nil identifier:nil handler:^(UIAction *x) {
++            (void) x; setting_keep("picture", frame_rows[m]); dm_front_picture_mode_set(m);   // the settings sheet's own row
++        }];
++        a.state = dm_front_picture_mode_get() == m ? UIMenuElementStateOn : UIMenuElementStateOff;
++        [framings addObject:a];
++    }
+     UIMenu *picture = [UIMenu menuWithTitle:front_l10n(@"Image", @"Picture") image:[UIImage systemImageNamed:@"rectangle.expand.vertical"] identifier:nil
+-                                    options:UIMenuOptionsSingleSelection children:@[
+-        ({ UIAction *a = [UIAction actionWithTitle:front_l10n(@"Ajuster", @"Fit") image:nil identifier:nil handler:^(UIAction *x) { (void) x; setting_keep("DM_PICTURE_FIT", "fit");
+-               [NSNotificationCenter.defaultCenter postNotificationName:@"DmFrontPictureShape" object:nil]; }];
+-           a.state = fill ? UIMenuElementStateOff : UIMenuElementStateOn; a; }),
+-        ({ UIAction *a = [UIAction actionWithTitle:front_l10n(@"Remplir l'écran", @"Fill screen") image:nil identifier:nil handler:^(UIAction *x) { (void) x; setting_keep("DM_PICTURE_FIT", "fill");
+-               [NSNotificationCenter.defaultCenter postNotificationName:@"DmFrontPictureShape" object:nil]; }];
+-           a.state = fill ? UIMenuElementStateOn : UIMenuElementStateOff; a; }),
+-    ]];
++                                    options:UIMenuOptionsSingleSelection children:framings];
+     NSMutableArray<UIMenuElement *> *items = [NSMutableArray arrayWithObjects:console, picture, nil];
+     [items addObject:toggle(front_l10n(@"Vibrations du jeu", @"Game rumble"), @"iphone.radiowaves.left.and.right", dm_haptics_enabled() != 0, ^(BOOL on) {
+         dm_haptics_set_enabled(on); setting_keep("DM_RUMBLE", on ? "1" : "0"); })];
+@@ -489,6 +518,60 @@
+     else dispatch_async(dispatch_get_main_queue(), ^{ screen_hz_read(); });
+ }
+ 
++// ---- HDR output (front.h front_layer_hdr / front_edr_poll, DM_HDR) ------------------------------------------------------
++// nvn_mtl.m asks for the layer's mode from its present thread and reads the screen's headroom every 32 presents; both hop to the main thread
++// and never wait. The layer is the app's game view's (an MTKView: its own colorPixelFormat follows, or it would put its format back).
++#import "front_hdr_apple.h"
++extern void mtl_present_edr(float potential, float live) __attribute__((weak_import));   // device host only (nvn_mtl.m); absent on the simulator
++@protocol DmFrontMetalView <NSObject>
++@property (nonatomic) MTLPixelFormat colorPixelFormat;
++@end
++static _Atomic int g_hdr_want;
++
++static UIView *hdr_layer_view(void)
++{
++    CAMetalLayer *layer = (__bridge CAMetalLayer *) front_metal_layer();
++    id d = layer.delegate;
++    return [d isKindOfClass:UIView.class] ? d : nil;
++}
++
++static void edr_push(void)   // main thread: the headroom of the screen the picture is on (an external display's own)
++{
++    if (mtl_present_edr == NULL) return;
++    UIScreen *screen = hdr_layer_view().window.windowScene.screen ?: UIScreen.mainScreen;
++    mtl_present_edr((float) screen.potentialEDRHeadroom, (float) screen.currentEDRHeadroom);
++}
++
++DM_EXPORT void front_edr_poll(void)
++{
++    dispatch_async(dispatch_get_main_queue(), ^{ edr_push(); });
++}
++
++DM_EXPORT void front_layer_hdr(int mode)
++{
++    atomic_store(&g_hdr_want, mode != 0);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        int hdr = atomic_load(&g_hdr_want);
++        CAMetalLayer *layer = (__bridge CAMetalLayer *) front_metal_layer();
++        if (!layer) return;
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        UIView *view = hdr_layer_view();
++        if ([view respondsToSelector:@selector(setColorPixelFormat:)])
++            ((id<DmFrontMetalView>) view).colorPixelFormat = hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
++        front_hdr_layer_apply(layer, hdr);   // after the view's: the colour space and the extended range are the last word
++        [CATransaction commit];
++        fprintf(stderr, "[front_pad] HDR: the game's layer is %s\n", hdr ? "RGBA16Float, extended range" : "BGRA8, SDR");
++    });
++}
++
++// Pushed as the app loads the host too: a game that asks vi for the screen's HDR before its first present gets the true answer.
++__attribute__((constructor)) static void edr_at_load(void)
++{
++    if (NSThread.isMainThread) edr_push();
++    else dispatch_async(dispatch_get_main_queue(), ^{ edr_push(); });
++}
++
+ // ---- hooks the engine added after 2026-11-16 that its own iOS front end supplies (docs/DECISIONS.md trap 50) ---------
+ // Each was a generated stand-in answering 0: for front_user_select that is "user slot 0" even with no user yet.
+ #import <AVFoundation/AVFoundation.h>

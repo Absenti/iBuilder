@@ -485,7 +485,7 @@ final class ShaderPrep: ObservableObject {
         busyElsewhere = true
         guard await quiesceRun() else { return false }
         if BootRefill.shared.isBusy {
-            BootRefill.shared.skip()
+            BootRefill.shared.cancelForQuiesce()
             var waited = 0
             while BootRefill.shared.isBusy, waited < 1200 {
                 try? await Task.sleep(nanoseconds: 100_000_000)

@@ -14247,4 +14247,29 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
                 .expect("GL fragment metallib loads on GPU");
         }
     }
+
+    #[test]
+    fn build_rs_compiler_fp_lists_every_production_source() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let build_rs = std::fs::read_to_string(manifest.join("build.rs")).unwrap();
+        assert!(build_rs.contains("\"build.rs\""));
+        for entry in std::fs::read_dir(manifest.join("src")).unwrap().flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Skip test-only / oracle-only files
+            if matches!(name.as_str(), "difffuzz.rs" | "gpu_oracle.mm") {
+                continue;
+            }
+            if name.ends_with(".rs") || name.ends_with(".cpp") || name.ends_with(".h") {
+                let needle = format!("\"src/{name}\"");
+                assert!(
+                    build_rs.contains(&needle),
+                    "production source {needle} is missing from build.rs COMPILER_FP"
+                );
+            }
+        }
+    }
 }

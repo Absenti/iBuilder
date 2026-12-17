@@ -571,7 +571,7 @@ private struct PlayerGameBarOverlay: View {
     @ObservedObject private var perf = PerfMeter.shared
     @State private var openTab: PopoverTab? = .image
     @State private var consoleMode = 0
-    @State private var pictureFill = false
+    @State private var pictureMode = PictureMode.fit
     @State private var lowLatency = false
     @State private var sharpMilli = 0
     @State private var liveShaders = "pause"
@@ -817,16 +817,14 @@ private struct PlayerGameBarOverlay: View {
 
         liveRow(
             title: "Cadrage",
-            subtitle: pictureFill
-                ? "Plein écran : remplit l'\(DeviceCompat.deviceWord) (bords rognés)"
-                : "16:9 : conserve toute l'image du jeu"
+            subtitle: pictureCaption
         ) {
             pillSegment(
-                options: [(false, "16:9"), (true, String(localized: "Plein"))],
-                selection: pictureFill
-            ) { fill in
-                pictureFill = fill
-                InGameLiveBridge.setPictureFill(fill, gameID: gameID)
+                options: [(PictureMode.fit, String(localized: "Ajustée")), (.fill, String(localized: "Remplie")), (.stretch, String(localized: "Étirée"))],
+                selection: pictureMode
+            ) { mode in
+                pictureMode = mode
+                InGameLiveBridge.setPictureMode(mode, gameID: gameID)
             }
         }
         .overlay(focusRing(for: .pictureFill))
@@ -1185,9 +1183,9 @@ private struct PlayerGameBarOverlay: View {
         case .toggleConsoleMode:
             consoleMode = (consoleMode == 0) ? 1 : 0
             InGameLiveBridge.setConsoleMode(consoleMode, gameID: gameID)
-        case .togglePictureFill:
-            pictureFill.toggle()
-            InGameLiveBridge.setPictureFill(pictureFill, gameID: gameID)
+        case .stepPictureMode(let delta):
+            pictureMode = pictureMode.stepped(delta)
+            InGameLiveBridge.setPictureMode(pictureMode, gameID: gameID)
         case .toggleLowLatency:
             guard InGameLiveBridge.isLowLatencySupported else { return }
             lowLatency.toggle()
@@ -1276,6 +1274,14 @@ private struct PlayerGameBarOverlay: View {
         .background(Capsule().fill(Theme.raised))
     }
 
+    private var pictureCaption: LocalizedStringKey {
+        switch pictureMode {
+        case .fit: return "Toute l'image du jeu, avec des bandes si besoin"
+        case .fill: return "Plein écran : remplit l'\(DeviceCompat.deviceWord) (bords rognés)"
+        case .stretch: return "Toute l'image sur tout l'écran, un peu déformée"
+        }
+    }
+
     private var liveShadersCaption: LocalizedStringKey {
         switch liveShaders {
         case "skip": return "Fluide : continue de jouer, l'effet apparaît juste après"
@@ -1290,7 +1296,7 @@ private struct PlayerGameBarOverlay: View {
 
     private func syncFromEngine() {
         consoleMode = InGameLiveBridge.consoleMode(gameID: gameID)
-        pictureFill = InGameLiveBridge.pictureFill(gameID: gameID)
+        pictureMode = InGameLiveBridge.pictureMode(gameID: gameID)
         lowLatency = InGameLiveBridge.lowLatency(gameID: gameID)
         sharpMilli = InGameLiveBridge.sharpnessMilli(gameID: gameID)
         liveShaders = InGameLiveBridge.liveShaders(gameID: gameID)
@@ -1334,6 +1340,7 @@ private enum InGameMenuL10nKeys {
             String(localized: "Docké"),
             String(localized: "Ajuster"),
             String(localized: "Remplir l'écran"),
+            String(localized: "Étirer à l'écran"),
             String(localized: "Mettre le jeu en pause un instant"),
             String(localized: "Continuer à jouer (affiché juste après)"),
             String(localized: "Désactivé (affiché sans)"),

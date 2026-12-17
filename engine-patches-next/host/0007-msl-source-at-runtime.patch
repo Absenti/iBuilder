@@ -261,12 +261,12 @@ index 38b468c..fd340d1 100644
      uint64_t t0 = bp_now(); int hy = hybrid_on();
 +    if (pso_nowait_on()) {   // paches/0007: the submit thread waits for none of them (a library compiled from source takes 28-525 ms on an A17 Pro): they load in the background, as the
 +        // prefetch's at program creation do (warm_claim takes them at the next submission), and a draw that comes first asks for its own within the frame's budget
-+        for (NSUInteger i = 0; i < n; i++) { NSString *pc = keys[i]; int st = stages[i].intValue; if (!progpf_first(pc)) continue;
++        for (NSUInteger i = 0; i < n; i++) { NSString *pc = keys[i], *ck = ckeys[i]; int st = stages[i].intValue, zero = depths[i].intValue; if (!progpf_first(ck)) continue;
 +            bg_async(pp_lib_queue(), ^{ @autoreleasepool {
-+                NvShader *sh = shader_load(pc, st, 0);
++                NvShader *sh = shader_load_z(pc, st, 0, zero, gen);
 +                if (sh && hy && sh->stage == 0 && sh->has_pull && !sh->layer_out) pull_load(sh);
 +                if (!sh) return;
-+                WarmItem *item = [WarmItem new]; item->kind = 0; item->record = 1; item->key = pc; item->shader = sh; warm_enqueue(item);
++                WarmItem *item = [WarmItem new]; item->kind = 0; item->record = 1; item->key = ck; item->shader = sh; warm_enqueue(item);
 +            } }); }
 +        g_pf_ns += bp_now() - t0;
 +        return;

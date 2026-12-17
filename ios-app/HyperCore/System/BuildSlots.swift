@@ -89,21 +89,31 @@ enum BuildSlots {
     /// The game can be played or exported: it is the active one, or its slot is whole.
     nonisolated static func isPlayable(_ titleID: String) -> Bool { isActive(titleID) || hasSlot(titleID) }
 
+    /// The title id of the game whose build is paused on disk in `docs` (stamp missing + matching `<id>.work`), or nil.
+    nonisolated static func pausedOwner(in docs: URL = Engine.documents) -> String? {
+        let fm = FileManager.default
+        let stamp = docs.appendingPathComponent("gameapp.framework")
+        guard !fm.fileExists(atPath: stamp.path),
+              let o = StorageOptimizer.extractionTitle(in: docs),
+              hasWorkFolder(o, in: docs) else { return nil }
+        return o
+    }
+
     /// Why no slot may replace the active files right now, or nil.  Persisted facts only (the files), so it holds after the app was killed too.
     nonisolated static func blocker() -> String? {
         let fm = FileManager.default
         if RunJournal.running { return String(localized: "Un build est en cours : attends sa fin avant de changer de jeu.") }
         if fm.fileExists(atPath: ResumeBuild.killedURL.path) { return String(localized: "Un build interrompu attend d'être repris : reprends-le ou écarte-le avant de changer de jeu.") }
         // paused: the stamp is gone (the chain removes it when a build starts) and the work folder of the shader stage is still there
-        if !fm.fileExists(atPath: stampURL.path), let o = owner(), hasWorkFolder(o) {
+        if pausedOwner() != nil {
             return String(localized: "Le build de ce jeu est en pause : reprends-le ou écarte-le avant de changer de jeu.")
         }
         return nil
     }
 
-    nonisolated private static func hasWorkFolder(_ tid: String) -> Bool {
+    nonisolated private static func hasWorkFolder(_ tid: String, in docs: URL = Engine.documents) -> Bool {
         let fm = FileManager.default
-        let shaders = Engine.documents.appendingPathComponent("shaders")
+        let shaders = docs.appendingPathComponent("shaders")
         var places = [shaders]
         places += ((try? fm.contentsOfDirectory(at: shaders, includingPropertiesForKeys: nil)) ?? [])
         return places.contains { fm.fileExists(atPath: $0.appendingPathComponent("\(tid).work").path) }
@@ -118,6 +128,15 @@ enum BuildSlots {
     @discardableResult
     nonisolated static func captureActive() -> Bool {
         gate.lock(); defer { gate.unlock() }
+        return captureLocked()
+    }
+
+    /// Captures a freshly completed build in Documents as its slot, clearing any stale `.slot-activating` marker
+    /// left behind by a previously interrupted slot swap so the new build is never stuck as "not built".
+    @discardableResult
+    nonisolated static func captureAfterBuild() -> Bool {
+        gate.lock(); defer { gate.unlock() }
+        try? FileManager.default.removeItem(at: markerURL)
         return captureLocked()
     }
 

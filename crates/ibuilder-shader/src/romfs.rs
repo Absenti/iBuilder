@@ -129,10 +129,22 @@ pub fn write_image_file(files: Vec<(String, Vec<u8>)>, dst: &Path) -> std::io::R
         idx.extend_from_slice(&(files.len() as u64).to_le_bytes());
         idx.extend_from_slice(&[0u8; 8]);
         for ((name, _), (a, b)) in files.iter().zip(&ents) {
+            let pool_off = u32::try_from(pool.len()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "romfs name pool exceeds u32",
+                )
+            })?;
+            let name_len = u16::try_from(name.len()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "romfs entry name exceeds u16",
+                )
+            })?;
             idx.extend_from_slice(&a.to_le_bytes());
             idx.extend_from_slice(&b.to_le_bytes());
-            idx.extend_from_slice(&(pool.len() as u32).to_le_bytes());
-            idx.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            idx.extend_from_slice(&pool_off.to_le_bytes());
+            idx.extend_from_slice(&name_len.to_le_bytes());
             idx.push(1);
             idx.push(0);
             pool.extend_from_slice(name.as_bytes());

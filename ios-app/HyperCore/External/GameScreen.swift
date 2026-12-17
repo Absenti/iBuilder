@@ -84,6 +84,7 @@ final class GameScreenController: UIViewController {
         guard v.window != nil, v.bounds.width > 0, v.bounds.height > 0 else { return nil }
         let fmt = UIGraphicsImageRendererFormat()
         fmt.scale = 1
+        fmt.preferredRange = .standard   // an HDR layer too: the capture is an ordinary picture
         var drawn = false
         let img = UIGraphicsImageRenderer(bounds: v.bounds, format: fmt).image { _ in
             drawn = v.drawHierarchy(in: v.bounds, afterScreenUpdates: false)
@@ -240,10 +241,12 @@ final class GameScreenController: UIViewController {
             tvCover?.frame = b
             return
         }
-        // fill done by the app when the engine lacks dm_front_set_picture_fit: a 16:9 layer covering the screen, its edges cropped
-        // (the engine centres its 16:9 picture in whatever drawable it gets); otherwise the full screen, as before
+        // fill done by the app when the engine lacks dm_front_set_picture_fit: a layer of the picture's shape covering the screen, its edges
+        // cropped (the engine centres its picture in whatever drawable it gets); stretch: the full screen, the drawable keeping the picture's shape
         view.clipsToBounds = true
-        game.frame = PictureFitFallback.frame(in: b, fill: InGameLiveBridge.appDoesPictureFill(gameID: gameID))
+        let mode = InGameLiveBridge.appPictureMode(gameID: gameID), aspect = InGameLiveBridge.pictureAspect()
+        game.stretchedAspect = PictureFitFallback.stretches(mode, in: b) ? aspect : 0
+        game.frame = PictureFitFallback.frame(in: b, mode: mode, aspect: aspect)
         if let pad {
             let i = view.safeAreaInsets
             var rect = [Double](repeating: 0, count: 4)
@@ -292,6 +295,12 @@ final class GameScreenController: UIViewController {
     /// included), or 16:9 fitted before the host is loaded.
     func layoutPictureOnDisplay(_ b: CGRect) {
         var rect = [Double](repeating: 0, count: 4)
+        let stretched = PictureFitFallback.stretches(InGameLiveBridge.appPictureMode(gameID: gameID), in: b)
+        game.stretchedAspect = stretched ? InGameLiveBridge.pictureAspect() : 0
+        if stretched {
+            game.frame = b
+            return
+        }
         if gameapp_pad_layout(nil, Double(b.width), Double(b.height), 0, 0, 0, 0, &rect) != 0, rect[2] > 0, rect[3] > 0 {
             game.frame = CGRect(x: rect[0], y: rect[1], width: rect[2], height: rect[3])
             return

@@ -30,11 +30,11 @@ final class IncomingFileRouter: ObservableObject {
 
     /// The nominal path: registers the file, no copy.
     func handle(url: URL, openInPlace: Bool) {
+        let inInbox = url.standardizedFileURL.path.contains("/Documents/Inbox/")
         if url.lastPathComponent.lowercased().hasSuffix(".shaders.tar") {
-            importShaderPack(url: url)
+            importShaderPack(url: url, inInbox: inInbox)
             return
         }
-        let inInbox = url.standardizedFileURL.path.contains("/Documents/Inbox/")
         if Self.needsNormalization(url) {
             stageForNormalization(url: url, inInbox: inInbox)
             return
@@ -193,18 +193,19 @@ final class IncomingFileRouter: ObservableObject {
 
     /// A shader pack from AirDrop or Files: validated by name (`<16 hex digits>.shaders.tar`, so nothing can
     /// land outside Documents or replace another file), copied off the main thread, size-bounded.
-    private func importShaderPack(url: URL) {
+    private func importShaderPack(url: URL, inInbox: Bool) {
         let name = url.lastPathComponent
         guard ShaderPackTransfer.isPackFileName(name) else {
             lastResult = String(localized: "Import du pack impossible : le nom doit être « <identifiant du titre>.shaders.tar ».")
             return
         }
         let dest = Engine.documents.appendingPathComponent(String(name.dropLast(".shaders.tar".count)).uppercased() + ".shaders.tar")
-        let part = Engine.documents.appendingPathComponent(dest.lastPathComponent + ".part")
+        let part = Engine.documents.appendingPathComponent(dest.lastPathComponent + ".\(UUID().uuidString.prefix(8)).part")
         Task.detached(priority: .userInitiated) { [weak self] in
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             var message: String
+            var movedFromInbox = false
             do {
                 let fm = FileManager.default
                 let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
@@ -212,7 +213,12 @@ final class IncomingFileRouter: ObservableObject {
                     throw ShaderPackTransfer.PackError.failed(String(localized: "fichier trop gros ou illisible"))
                 }
                 try? fm.removeItem(at: part)
-                try fm.copyItem(at: url, to: part)
+                if inInbox {
+                    try fm.moveItem(at: url, to: part)
+                    movedFromInbox = true
+                } else {
+                    try fm.copyItem(at: url, to: part)
+                }
                 // an older pack is replaced in one step: it is never deleted before the new one is in place
                 if fm.fileExists(atPath: dest.path) {
                     _ = try fm.replaceItemAt(dest, withItemAt: part)
@@ -221,7 +227,11 @@ final class IncomingFileRouter: ObservableObject {
                 }
                 message = String(localized: "Pack de shaders importé : \(dest.lastPathComponent) (installé au prochain build)")
             } catch {
-                try? FileManager.default.removeItem(at: part)
+                let fm = FileManager.default
+                if movedFromInbox, fm.fileExists(atPath: part.path), !fm.fileExists(atPath: url.path) {
+                    try? fm.moveItem(at: part, to: url)
+                }
+                try? fm.removeItem(at: part)
                 message = String(localized: "Import du pack impossible : \(error.localizedDescription)")
             }
             await MainActor.run {
@@ -254,10 +264,15 @@ final class IncomingFileRouter: ObservableObject {
 
     func discardInbox() {
         guard let url = pendingInbox else { return }
-        try? FileManager.default.removeItem(at: url)
-        PickerLog.shared.add("Inbox supprimé : \(url.lastPathComponent)")
         pendingInbox = nil
-        lastResult = String(localized: "Copie supprimée")
+        do {
+            try FileManager.default.removeItem(at: url)
+            PickerLog.shared.add("Inbox supprimé : \(url.lastPathComponent)")
+            lastResult = String(localized: "Copie supprimée")
+        } catch {
+            PickerLog.shared.add("Inbox suppression échouée : \(url.lastPathComponent) (\(error.localizedDescription))")
+            lastResult = String(localized: "Suppression impossible : \(error.localizedDescription)")
+        }
     }
 
     /// The message of the last incoming file was read (RootView's alert).
@@ -298,7 +313,7 @@ enum ExternalLibrary {
     static var url: URL { Engine.documents.appendingPathComponent("library.json") }
 
     static func all() -> [ExternalGame] {
-        guard let data = try? Data(contentsOf: url) else { return [] }
+        guard let data = Engine.readCappedData(at: url, maxBytes: 4 * 1024 * 1024) else { return [] }
         let iso = JSONDecoder()
         iso.dateDecodingStrategy = .iso8601
         if let list = try? iso.decode([ExternalGame].self, from: data) {

@@ -83,7 +83,13 @@ for g in "${GATES[@]}"; do
   secs=$(( $(date +%s) - start ))
   cat "$LOGDIR/$g.log"
   if [ "$rc" -eq 0 ]; then
-    STATUS+=("PASS"); DETAIL+=("${secs}s")
+    if grep -qE '^SKIP ' "$LOGDIR/$g.log"; then
+      STATUS+=("SKIP"); DETAIL+=("${secs}s")
+    else
+      STATUS+=("PASS"); DETAIL+=("${secs}s")
+    fi
+  elif [ "$rc" -eq 77 ]; then
+    STATUS+=("SKIP"); DETAIL+=("${secs}s")
   else
     STATUS+=("FAIL"); DETAIL+=("exit $rc, ${secs}s"); FAILED=1
   fi

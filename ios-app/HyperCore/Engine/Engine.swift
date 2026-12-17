@@ -23,11 +23,25 @@ enum Engine {
     static var keysURL: URL { documents.appendingPathComponent("prod.keys") }
     static var keysPresent: Bool { fm.fileExists(atPath: keysURL.path) }
 
+    /// Reads a file from disk only when its size is within `maxBytes`, guarding against giant hand-placed files.
+    nonisolated static func readCappedData(at url: URL, maxBytes: Int = 2 * 1024 * 1024) -> Data? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let sz = (attrs[.size] as? NSNumber)?.int64Value,
+              sz >= 0 && sz <= Int64(maxBytes) else { return nil }
+        return try? Data(contentsOf: url)
+    }
+
+    /// Reads a UTF-8 text file only when its size is within `maxBytes`.
+    nonisolated static func readCappedString(at url: URL, maxBytes: Int = 2 * 1024 * 1024) -> String? {
+        guard let data = readCappedData(at: url, maxBytes: maxBytes) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
     /// `prod.keys` as far as the UI needs it: how many keys the file holds and its size.  The parsing
     /// that matters (case-insensitive names, generation derivation) lives in `crates/hc-keys`; this is
     /// only a status line, so it counts the `name = hex` lines and says nothing about them.
     static var keyCount: Int {
-        guard let text = try? String(contentsOf: keysURL, encoding: .utf8) else { return 0 }
+        guard let text = readCappedString(at: keysURL, maxBytes: 262_144) else { return 0 }
         return text.split(separator: "\n").reduce(into: 0) { count, line in
             let body = line.split(separator: "#", maxSplits: 1).first ?? ""
             guard let (name, value) = body.split(separator: "=", maxSplits: 1).first.map({ ($0, body) }),

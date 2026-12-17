@@ -73,15 +73,16 @@ ZSIGN_TAG="v1.1.3"
 ZSIGN_SHA="a18493f399208dde3293efd753642cdda05e0506c3b05270ad6eb893d0a061af"
 # .patched holds the sha256 of the patch it was built with: a changed app/patches/zsign-inapp.patch re-extracts and re-patches
 ZSIGN_PATCH_SHA="$(shasum -a 256 "$ROOT/app/patches/zsign-inapp.patch" | cut -d' ' -f1)"
-if [ "$(cat "$DEPS/zsign/.patched" 2>/dev/null)" != "$ZSIGN_PATCH_SHA" ]; then
+ZSIGN_STAMP="$ZSIGN_TAG $ZSIGN_PATCH_SHA"
+if [ "$(cat "$DEPS/zsign/.patched" 2>/dev/null)" != "$ZSIGN_STAMP" ]; then
   say "1. zsign $ZSIGN_TAG"
   fetch_pinned "zsign-$ZSIGN_TAG.tar.gz" "https://github.com/zhlynn/zsign/archive/refs/tags/$ZSIGN_TAG.tar.gz" "$ZSIGN_SHA"
   rm -rf "$DEPS/zsign.tmp"; mkdir -p "$DEPS/zsign.tmp"
   tar -xzf "$DL/zsign-$ZSIGN_TAG.tar.gz" -C "$DEPS/zsign.tmp"
   mv "$DEPS/zsign.tmp/zsign-${ZSIGN_TAG#v}" "$DEPS/zsign.tmp/src-root"
-  ( cd "$DEPS/zsign.tmp/src-root" && patch -p1 --forward --no-backup-if-mismatch < "$ROOT/app/patches/zsign-inapp.patch" ) \
+  ( cd "$DEPS/zsign.tmp/src-root" && patch -p1 --batch --forward --no-backup-if-mismatch < "$ROOT/app/patches/zsign-inapp.patch" ) \
     || die "failed to apply app/patches/zsign-inapp.patch"
-  printf '%s\n' "$ZSIGN_PATCH_SHA" > "$DEPS/zsign.tmp/src-root/.patched"
+  printf '%s\n' "$ZSIGN_STAMP" > "$DEPS/zsign.tmp/src-root/.patched"
   rm -rf "$DEPS/zsign"; mv "$DEPS/zsign.tmp/src-root" "$DEPS/zsign"; rm -rf "$DEPS/zsign.tmp"
 else
   say "1. zsign $ZSIGN_TAG (already present)"
@@ -90,30 +91,34 @@ fi
 # ---- 2. OpenSSL.xcframework (3.6.5000)
 OSSL_TAG="3.6.5000"
 OSSL_SHA="f50188506490c643715489217d32e458d06cee5579399ff616f0ce2038169fea"
-if [ ! -f "$DEPS/OpenSSL.xcframework/ios-arm64/OpenSSL.framework/OpenSSL" ]; then
+if [ -f "$DEPS/OpenSSL.xcframework/ios-arm64/OpenSSL.framework/OpenSSL" ] && { [ ! -f "$DEPS/OpenSSL.xcframework/.version" ] || [ "$(cat "$DEPS/OpenSSL.xcframework/.version" 2>/dev/null)" = "$OSSL_TAG" ]; }; then
+  [ -f "$DEPS/OpenSSL.xcframework/.version" ] || printf '%s\n' "$OSSL_TAG" > "$DEPS/OpenSSL.xcframework/.version"
+  say "2. OpenSSL.xcframework $OSSL_TAG (already present)"
+else
   say "2. OpenSSL.xcframework $OSSL_TAG"
   fetch_pinned "OpenSSL-$OSSL_TAG.xcframework.zip" \
     "https://github.com/krzyzanowskim/OpenSSL/releases/download/$OSSL_TAG/OpenSSL.xcframework.zip" "$OSSL_SHA"
   rm -rf "$DEPS/ossl.tmp"; mkdir -p "$DEPS/ossl.tmp"
   unzip -q "$DL/OpenSSL-$OSSL_TAG.xcframework.zip" -d "$DEPS/ossl.tmp"
   [ -d "$DEPS/ossl.tmp/OpenSSL.xcframework" ] || die "OpenSSL.xcframework not found in zip"
+  printf '%s\n' "$OSSL_TAG" > "$DEPS/ossl.tmp/OpenSSL.xcframework/.version"
   rm -rf "$DEPS/OpenSSL.xcframework"; mv "$DEPS/ossl.tmp/OpenSSL.xcframework" "$DEPS/OpenSSL.xcframework"
   rm -rf "$DEPS/ossl.tmp"
-else
-  say "2. OpenSSL.xcframework $OSSL_TAG (already present)"
 fi
 
 # ---- 3. zstd v1.5.7
 ZSTD_TAG="v1.5.7"
 ZSTD_SHA="37d7284556b20954e56e1ca85b80226768902e2edabd3b649e9e72c0c9012ee3"
-if [ ! -f "$DEPS/zstd/lib/zstd.h" ]; then
+if [ -f "$DEPS/zstd/lib/zstd.h" ] && { [ ! -f "$DEPS/zstd/.version" ] || [ "$(cat "$DEPS/zstd/.version" 2>/dev/null)" = "$ZSTD_TAG" ]; }; then
+  [ -f "$DEPS/zstd/.version" ] || printf '%s\n' "$ZSTD_TAG" > "$DEPS/zstd/.version"
+  say "3. zstd $ZSTD_TAG (already present)"
+else
   say "3. zstd $ZSTD_TAG"
   fetch_pinned "zstd-$ZSTD_TAG.tar.gz" "https://github.com/facebook/zstd/archive/refs/tags/$ZSTD_TAG.tar.gz" "$ZSTD_SHA"
   rm -rf "$DEPS/zstd.tmp"; mkdir -p "$DEPS/zstd.tmp"
   tar -xzf "$DL/zstd-$ZSTD_TAG.tar.gz" -C "$DEPS/zstd.tmp"
+  printf '%s\n' "$ZSTD_TAG" > "$DEPS/zstd.tmp/zstd-${ZSTD_TAG#v}/.version"
   rm -rf "$DEPS/zstd"; mv "$DEPS/zstd.tmp/zstd-${ZSTD_TAG#v}" "$DEPS/zstd"; rm -rf "$DEPS/zstd.tmp"
-else
-  say "3. zstd $ZSTD_TAG (already present)"
 fi
 
 # ---- 4 & 5. SPIRV-Cross + glslang static libraries
@@ -232,6 +237,8 @@ for rel in json.load(sys.stdin):
       if [ -n "$WANT_IPA_SHA" ]; then
         got="$(shasum -a 256 "$IPA_FILE" | cut -d' ' -f1)"
         [ "$got" = "$WANT_IPA_SHA" ] || die "sha256 mismatch for $(basename "$IPA_FILE"): got $got, want $WANT_IPA_SHA"
+      elif [ "${CI:-}" = true ]; then
+        die "missing sha256 for $(basename "$IPA_FILE") in CI (set HOST_IPA_SHA256 or ensure .sha256 asset is reachable)"
       fi
       TMP_IPA="$(mktemp -d "${TMPDIR:-/tmp}/ibuilder-ipa.XXXXXX")"
       trap 'rm -rf "${TMP_IPA:-}"' EXIT

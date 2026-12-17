@@ -59,37 +59,46 @@ final class BuildQueue: ObservableObject {
 
     // MARK: Editing
 
-    func contains(_ name: String) -> Bool { items.contains { $0.name == name } }
+    func contains(_ name: String) -> Bool { items.contains { ChainRunner.sameContainer($0.name, name) } }
 
     /// Says what happened; the Build tab shows it.
     @discardableResult
     func add(name: String, display: String, rebuild: Bool = false, buildingNow: Bool) -> String {
         if buildingNow { return String(localized: "\(display) est en cours de build.") }
-        if contains(name) { return String(localized: "\(display) est déjà dans la file.") }
+        if let idx = items.firstIndex(where: { ChainRunner.sameContainer($0.name, name) }) {
+            if items[idx].state == .failed {
+                items[idx].state = .queued
+                items[idx].note = ""
+                items[idx].rebuild = rebuild
+                save()
+                return String(localized: "\(display) attend dans la file : il démarre après le build en cours.")
+            }
+            return String(localized: "\(display) est déjà dans la file.")
+        }
         items.append(Item(name: name, state: .queued, note: "", rebuild: rebuild))
         save()
         return String(localized: "\(display) attend dans la file : il démarre après le build en cours.")
     }
 
     func remove(_ name: String) {
-        items.removeAll { $0.name == name }
+        items.removeAll { ChainRunner.sameContainer($0.name, name) }
         save()
     }
 
     func canMoveUp(_ name: String) -> Bool {
-        guard let idx = items.firstIndex(where: { $0.name == name && $0.state == .queued }) else { return false }
+        guard let idx = items.firstIndex(where: { ChainRunner.sameContainer($0.name, name) && $0.state == .queued }) else { return false }
         return items[..<idx].contains { $0.state == .queued }
     }
 
     func moveUp(_ name: String) {
-        guard let idx = items.firstIndex(where: { $0.name == name && $0.state == .queued }),
+        guard let idx = items.firstIndex(where: { ChainRunner.sameContainer($0.name, name) && $0.state == .queued }),
               let prev = items[..<idx].lastIndex(where: { $0.state == .queued }) else { return }
         items.swapAt(idx, prev)
         save()
     }
 
     func moveToFront(_ name: String) {
-        guard let idx = items.firstIndex(where: { $0.name == name && $0.state == .queued }),
+        guard let idx = items.firstIndex(where: { ChainRunner.sameContainer($0.name, name) && $0.state == .queued }),
               let first = items.firstIndex(where: { $0.state == .queued }),
               idx > first else { return }
         let item = items.remove(at: idx)
@@ -103,14 +112,14 @@ final class BuildQueue: ObservableObject {
     var queuedCount: Int { items.filter { $0.state == .queued }.count }
 
     func mark(_ name: String, _ state: State, note: String = "") {
-        guard let i = items.firstIndex(where: { $0.name == name }) else { return }
+        guard let i = items.firstIndex(where: { ChainRunner.sameContainer($0.name, name) }) else { return }
         items[i].state = state
         items[i].note = note
         save()
     }
 
     func resumeIfPaused(_ name: String) {
-        guard let i = items.firstIndex(where: { $0.name == name && $0.state == .paused }) else { return }
+        guard let i = items.firstIndex(where: { ChainRunner.sameContainer($0.name, name) && $0.state == .paused }) else { return }
         items[i].state = .running
         items[i].note = ""
         save()
@@ -128,26 +137,36 @@ final class BuildQueue: ObservableObject {
             BackgroundBuild.shared.releaseQueuedTask()
             return false
         }
+        // an export or a discard holds Documents: the chain would refuse, and the game is not at fault. It stays queued and starts when that ends
+        if ChainRunner.startBlocker != nil {
+            retryWhenFree(library: library, chain: chain)
+            return true
+        }
         // a hot phone: the next game starts by itself once it has cooled down (« Contrôle de chaleur »)
         if BuildHeat.shouldAsk(BuildHeat.state) {
             let what = (item.name as NSString).deletingPathExtension
             if !HeatGate.shared.waiters.contains(where: { $0.what == what }) {
                 HeatGate.shared.whenCool(what, cancelled: { [weak self] in self?.stop() }) { [weak self] in
-                    self?.startNext(library: library, chain: chain)
+                    guard let self, self.autostart else { return }
+                    self.startNext(library: library, chain: chain)
                 }
             }
             return true
         }
-        guard let entry = library.imports.first(where: { URL(fileURLWithPath: $0.id).lastPathComponent == item.name }) else {
-            if let ext = library.externals.first(where: { "\($0.name).\($0.kind.lowercased())" == item.name || $0.name == item.name }) {
+        guard let entry = library.imports.first(where: { ChainRunner.sameContainer(URL(fileURLWithPath: $0.id).lastPathComponent, item.name) }) else {
+            if let ext = library.externals.first(where: { ChainRunner.sameContainer("\($0.name).\($0.kind.lowercased())", item.name) || ChainRunner.sameContainer($0.name, item.name) }) {
                 mark(item.name, .running)
                 let tid = Shelf.tid(of: ext)
                 let game = library.games.first { tid != nil && $0.id.caseInsensitiveCompare(tid!) == .orderedSame }
                 let upd = Shelf.updateFile(forTitleId: tid, library: library)
                 let extUpd = upd == nil ? Shelf.externalUpdate(for: tid, library: library) : nil
-                chain.start(game: game, container: nil, update: upd, external: ext, titleId: tid,
-                            externalUpdate: extUpd,
-                            externalDLCs: Shelf.externalDLCs(for: tid, library: library))
+                let started = chain.start(game: game, container: nil, update: upd, external: ext, titleId: tid,
+                                          externalUpdate: extUpd,
+                                          externalDLCs: Shelf.externalDLCs(for: tid, library: library))
+                if !started {
+                    mark(item.name, .failed, note: String(localized: "le fichier du jeu n'est plus dans iBuilderNX"))
+                    return startNext(library: library, chain: chain)
+                }
                 return true
             }
             mark(item.name, .failed, note: String(localized: "le fichier du jeu n'est plus dans iBuilderNX"))
@@ -158,9 +177,28 @@ final class BuildQueue: ObservableObject {
         let game = library.games.first { tid != nil && $0.id.caseInsensitiveCompare(tid!) == .orderedSame }
         let upd = Shelf.updateFile(for: entry, library: library)
         let extUpd = upd == nil ? Shelf.externalUpdate(for: tid, library: library) : nil
-        chain.start(game: game, container: URL(fileURLWithPath: entry.id), update: upd, titleId: tid,
-                    externalUpdate: extUpd, externalDLCs: Shelf.externalDLCs(for: tid, library: library))
+        let started = chain.start(game: game, container: URL(fileURLWithPath: entry.id), update: upd, titleId: tid,
+                                  externalUpdate: extUpd, externalDLCs: Shelf.externalDLCs(for: tid, library: library))
+        if !started {
+            mark(item.name, .failed, note: String(localized: "voir le log"))
+            return false
+        }
         return true
+    }
+
+    private var retrying = false
+
+    /// One wait at a time; « Arrêter la file » ends it.
+    private func retryWhenFree(library: LibraryStore, chain: ChainRunner) {
+        guard !retrying else { return }
+        retrying = true
+        RunJournal.app("file : un export ou un écartement est en cours, le jeu suivant attend sa fin")
+        Task { [weak self] in
+            while self?.autostart == true, ChainRunner.startBlocker != nil { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+            guard let self else { return }
+            self.retrying = false
+            if self.autostart { self.startNext(library: library, chain: chain) }
+        }
     }
 
     func start(library: LibraryStore, chain: ChainRunner) {
@@ -183,7 +221,9 @@ final class BuildQueue: ObservableObject {
         if !chain.running { stopHeat() }
         let inForeground = UIApplication.shared.applicationState == .active
         let decision = BuildQueueEndLogic.decide(rc: rc, autoResumes: autoResumes, inForeground: inForeground)
-        if let container, let item = items.first(where: { $0.name == container && ($0.state == .running || $0.state == .paused) }) {
+        if let container, let item = items.first(where: {
+            ChainRunner.sameContainer($0.name, container) && (rc == 0 || $0.state == .running || $0.state == .paused)
+        }) {
             switch decision.item {
             case .remove:
                 remove(item.name)

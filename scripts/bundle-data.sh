@@ -25,7 +25,14 @@ if [ "$ENGINE_NEXT" = 1 ]; then
   [ -d "$OLD_ENGINE/dm" ] || OLD_ENGINE=""
   printf '  engine NEXT: tables, host sources and chain from %s\n' "$ENGINE" >&2
 fi
-[ -d "$ENGINE/dm" ] || { echo "bundle-data.sh: no engine tree (run scripts/fetch-deps.sh or set IBUILDER_ENGINE_DM) -- game tables left out" >&2; exit 0; }
+if [ ! -d "$ENGINE/dm" ]; then
+  if [ "${ALLOW_NO_ENGINE:-0}" = 1 ]; then
+    echo "bundle-data.sh: no engine tree (ALLOW_NO_ENGINE=1) -- game tables left out" >&2
+    exit 0
+  fi
+  echo "bundle-data.sh: no engine tree (run scripts/fetch-deps.sh, set IBUILDER_ENGINE_DM, or pass ALLOW_NO_ENGINE=1)" >&2
+  exit 1
+fi
 
 say() { printf '  %s\n' "$*" >&2; }
 mkdir -p "$APP/dm/games" "$APP/dm/host" "$APP/dm/gfx/nvn" "$APP/dm/gfx/vk"

@@ -83,6 +83,9 @@ fn lz4f_code(e: &std::io::Error) -> &'static str {
 /// `RuntimeError` carries (`LZ4F_decompress failed with code: ERROR_...`; the code is lz4_flex's reason in LZ4F's words, which may name a different check than LZ4F would first make)
 pub fn lz4_frame(d: &[u8], max_length: usize) -> Result<Lz4Frame, String> {
     use std::io::Read;
+    if max_length > crate::inflate::MAX_DECODED {
+        return Err(crate::inflate::cap_error(crate::inflate::MAX_DECODED));
+    }
     let fail = |code: &str| format!("LZ4F_decompress failed with code: {code}");
     let end = lz4_frame_end(d).map_err(fail)?;
     let mut out = Vec::new();

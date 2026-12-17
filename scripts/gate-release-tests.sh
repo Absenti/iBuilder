@@ -31,9 +31,13 @@ secs=$(( $(date +%s) - start ))
 NBIN=$(grep -cE '^test result:' "$LOG")
 NPASS=$(grep -oE '[0-9]+ passed' "$LOG" | awk '{s+=$1} END {print s+0}')
 NFAIL=$(grep -oE '[0-9]+ failed' "$LOG" | awk '{s+=$1} END {print s+0}')
-if [ "$rc" -eq 0 ]; then
+if [ "$rc" -eq 0 ] && [ "$NBIN" -gt 0 ] && [ "$NPASS" -gt 0 ]; then
   echo "PASS release-tests: ${#CRATES[@]} crates, $NBIN test binaries, $NPASS passed with release arithmetic (${secs}s)"
   exit 0
+fi
+if [ "$rc" -eq 0 ]; then
+  echo "FAIL release-tests: cargo returned 0 but ran $NBIN test binaries / $NPASS passed (${secs}s)"
+  exit 1
 fi
 echo "FAIL release-tests: exit $rc, $NFAIL failed (${secs}s)"
 grep -E '^test .* FAILED$|^---- .* stdout ----|^error(\[|:)|panicked at' "$LOG" | head -30 | sed 's/^/  /'

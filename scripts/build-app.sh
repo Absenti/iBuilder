@@ -63,7 +63,8 @@ note_input() {  # name path description
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$path" "$size" "$sha" "$mt" "$st" "$why" >> "$INPUTS"
   printf '  %-14s %s  (%s bytes, %s)  pin: %s\n' "$name" "$path" "$size" "$mt" "$st" >&2
   case "$st" in DIFFERS*) printf '\033[33m  WARNING: %s is not what app/inputs.tsv pins; the MANIFEST records what was used\033[0m\n' "$name" >&2
-                [ "${PIN_STRICT:-0}" = 1 ] && die "PIN_STRICT=1 and $name differs from its pin" ;; esac
+                # opt-in, on GitHub too: the archives built on the machine (spvc, glslang) and the patched zsign never match a pin taken with another Xcode
+                if [ "${PIN_STRICT:-0}" = 1 ]; then die "PIN_STRICT=1 and $name differs from its pin"; fi ;; esac
 }
 command -v xcrun >/dev/null && [ -d "$SDK" ] || die "no $SDKNAME SDK (Xcode)"
 for f in "$ROOT/app/gameapp_shim_rust.c" "$ROOT/crates/ibuilder-ffi/include/ibuilder.h" "$SHIM_HEADER"; do [ -f "$f" ] || die "missing $f"; done
@@ -139,11 +140,11 @@ grep -q '^_gameapp_stdzstd_new$' "$WD/shim-exports.txt" && grep -q '^_gameapp_ns
 # ---------------------------------------------------------------- 2. hand the shim to the app build
 #   build/shim/<kind>/{libgameappshim_rust.a,libspvc.a,libglslang.a,OpenSSL.framework,manifest.txt}
 DEST="$ROOT/build/shim/$KIND"
-rm -rf "$DEST"; mkdir -p "$DEST"
-cp "$LIBSHIM" "$DEST/libgameappshim_rust.a"   # -lgameappshim_rust needs the underscore
-cp "$SPVC_LIB" "$DEST/libspvc.a"
-cp "$GLSLANG_LIB" "$DEST/libglslang.a"
-cp -R "$OSSL_FW" "$DEST/OpenSSL.framework"
+rm -rf "$DEST"; mkdir -p "$DEST" || die "cannot create $DEST"
+cp "$LIBSHIM" "$DEST/libgameappshim_rust.a" || die "failed to copy libgameappshim_rust.a"   # -lgameappshim_rust needs the underscore
+cp "$SPVC_LIB" "$DEST/libspvc.a" || die "failed to copy libspvc.a"
+cp "$GLSLANG_LIB" "$DEST/libglslang.a" || die "failed to copy libglslang.a"
+cp -R "$OSSL_FW" "$DEST/OpenSSL.framework" || die "failed to copy OpenSSL.framework"
 install_name_tool -id @rpath/OpenSSL.framework/OpenSSL "$DEST/OpenSSL.framework/OpenSSL" 2>/dev/null || true
 {
   echo "shim             $DEST/libgameappshim_rust.a  $(shasum -a 256 "$DEST/libgameappshim_rust.a" | cut -d' ' -f1)"

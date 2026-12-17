@@ -465,6 +465,18 @@ pub const EMZ: &[u8] = b"#EMZ";
 
 /// `nested_zstd(d, label, limit)`: one or more concatenated zstd frames, decoded within a byte budget (each frame starts with the magic: a skippable frame or trailing bytes are an error)
 pub fn nested_zstd(cx: &Ctx<'_>, d: &[u8], label: &str, limit: i64) -> Res<Vec<u8>> {
+    nested_zstd_capped(cx, d, label, limit, crate::inflate::MAX_DECODED)
+}
+
+/// [`nested_zstd`] with the memory cap as a parameter (the tests use a small one). `limit` is a budget derived from the stored size (256 times it), so it passes the cap for any member over
+/// 4 MiB: that alone is no reason to refuse it, only a frame that declares or decodes to more than the cap is.
+pub fn nested_zstd_capped(
+    cx: &Ctx<'_>,
+    d: &[u8],
+    label: &str,
+    limit: i64,
+    cap: usize,
+) -> Res<Vec<u8>> {
     let expand = || {
         Failure::Red(format!(
             "{label}: zstd archive members expand to more than {NEST} times the file"
@@ -491,17 +503,23 @@ pub fn nested_zstd(cx: &Ctx<'_>, d: &[u8], label: &str, limit: i64) -> Res<Vec<u
         {
             return Err(expand());
         }
-        // `max_length=rem + 1`: below zero nothing can fit
+        // below zero nothing can fit
         if rem < 0 {
             return Err(expand());
         }
+        // what memory still allows over every frame; one byte more than the smaller limit is asked for, to tell "fits exactly" from "passes it"
+        let room = cap.saturating_sub(out.len());
+        if zstd::frame_size(view).is_some_and(|declared| declared > room as u64) {
+            red!("{label}: {}", crate::inflate::cap_error(cap));
+        }
+        let most = (rem as u64).min(room as u64) as usize;
         // the frame's stored length from its block headers; a frame that runs past the data is not whole (`not dec.eof`)
         let Some(n) = zstd::frame_len(view, 0).filter(|&n| n <= view.len()) else {
             red!("{label}: incomplete or trailing data in a nested zstd frame");
         };
         let chunk = cx
             .zstd
-            .decompress(&view[..n], dict, Some(rem as usize + 1))
+            .decompress(&view[..n], dict, Some(most + 1))
             .map_err(|e| {
                 if e.starts_with("zstd dictionary") {
                     Failure::Red(format!("{label}: invalid zstd dictionary {did} ({e})"))
@@ -511,6 +529,9 @@ pub fn nested_zstd(cx: &Ctx<'_>, d: &[u8], label: &str, limit: i64) -> Res<Vec<u
             })?;
         if chunk.len() as i64 > rem {
             return Err(expand());
+        }
+        if chunk.len() > room {
+            red!("{label}: {}", crate::inflate::cap_error(cap));
         }
         rem -= chunk.len() as i64;
         out.extend_from_slice(&chunk);
@@ -1079,6 +1100,7 @@ pub fn bnd2_resources(d: &[u8], label: &str) -> Res<Vec<Bnd2Resource>> {
         .collect::<Res<_>>()?;
     let flags = u32le(d, 0x18 + 4 * blocks)? as usize;
     let mut out = Vec::new();
+    let mut total_out = 0usize;
     for i in 0..cnt {
         let e = eoff + i * entry;
         let rid = u64le(d, e)?;
@@ -1105,6 +1127,9 @@ pub fn bnd2_resources(d: &[u8], label: &str) -> Res<Vec<Bnd2Resource>> {
             }
             let mut raw = span(d, start, n, &wh)?.to_vec();
             if flags & 1 != 0 {
+                if total_out.saturating_add(expected) > crate::inflate::MAX_DECODED {
+                    red!("{}", crate::inflate::cap_error(crate::inflate::MAX_DECODED));
+                }
                 let z = zlibx::decompress(&raw, Some(expected + 1))
                     .map_err(|e| Failure::Red(format!("{wh}: damaged zlib stream ({e})")))?;
                 if !z.eof || z.out.len() != expected {
@@ -1115,6 +1140,10 @@ pub fn bnd2_resources(d: &[u8], label: &str) -> Res<Vec<Bnd2Resource>> {
                 raw = z.out;
             } else if raw.len() != expected {
                 red!("{wh}: stored size differs from declared size {expected}");
+            }
+            total_out = total_out.saturating_add(raw.len());
+            if total_out > crate::inflate::MAX_DECODED {
+                red!("{}", crate::inflate::cap_error(crate::inflate::MAX_DECODED));
             }
             out.push((rid, typ, k, raw));
         }
@@ -2200,6 +2229,15 @@ pub fn ue3_chunk_start(d: &[u8]) -> Option<usize> {
 }
 
 fn lz4_block_exact(blk: &[u8], raw: usize) -> Result<Vec<u8>, String> {
+    if raw > crate::inflate::MAX_DECODED {
+        return Err(crate::inflate::cap_error(crate::inflate::MAX_DECODED));
+    }
+    if (raw as u128) > 255u128 * (blk.len() as u128) {
+        return Err(format!(
+            "LZ4BlockError: impossible length {raw:#x} for {:#x} stored bytes",
+            blk.len()
+        ));
+    }
     let mut out = vec![0u8; raw];
     match lz4_flex::block::decompress_into(blk, &mut out) {
         Ok(n) => {
