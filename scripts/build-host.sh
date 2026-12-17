@@ -55,7 +55,8 @@ tree_fingerprint() { ( cd "$1" && find . -type f ! -name .DS_Store ! -name '*.py
 # game's x0 / x1 sections and one rw segment per module there. Nothing else reads these addresses: the engine's loader finds the game's pieces by section name (getsectiondata), the guest's
 # address space is a block the app reserves at launch (DM_AS_AT), outside the image. So a host is acceptable when, from `otool -l`:
 #   - __DATA_CONST and __DATA sit high (>= 0x10000000) on a 16 KiB page, and no two segments overlap (the linker checks only the custom ones against each other);
-#   - the gap [__TEXT end, lowest high segment) is at least HOST_GAP_MIN (default 0x40000000, 1 GiB: the largest framework built so far is 195 MB; the assembler checks the real game against the real gap);
+#   - the gap [__TEXT end, lowest high segment) is at least HOST_GAP_MIN (default 0x40000000, 1 GiB: the largest framework built so far is 195 MB, the next host sets 640 MiB; the assembler checks the real game against the real gap);
+#   - that gap is at most HOST_GAP_MAX (default 2 GiB; the next host: 800 MiB, scripts/lib-engine-next.sh): dyld takes the whole span, the empty part included;
 #   - __DATA_CONST ends at least HOST_DC_MARGIN (default 0) below __DATA when it is the lower of the two: the next host's __DATA_CONST grew from 0x10000 to 0x14000 bytes and no longer fit the 64 KiB the
 #     shipped address left, so a layout with no margin stops here before the next growth does (the switch sets 0x10000: scripts/lib-engine-next.sh).
 check_layout() {   # <dylib> <kind>
@@ -81,6 +82,7 @@ check_layout() {   # <dylib> <kind>
   min_high=$dc_a; [ $dd_a -lt $min_high ] && min_high=$dd_a
   gap=$((min_high - text_end))
   [ $gap -ge $((${HOST_GAP_MIN:-0x40000000})) ] || die "$kind: the gap for the game is $(printf '%#x' $gap) bytes ([$(printf '%#x' $text_end), $(printf '%#x' $min_high))), under HOST_GAP_MIN $((${HOST_GAP_MIN:-0x40000000}))"
+  [ $gap -le $((${HOST_GAP_MAX:-0x80000000})) ] || die "$kind: the gap for the game is $(printf '%#x' $gap) bytes, over HOST_GAP_MAX $(printf '%#x' $((${HOST_GAP_MAX:-0x80000000}))): dyld takes the whole span and the guest's block no longer fits beside it on an iPhone without the memory entitlements"
   if [ $dc_a -lt $dd_a ]; then
     local room=$((dd_a - dc_e)) need=$((${HOST_DC_MARGIN:-0}))
     [ $room -ge $need ] || die "$kind: __DATA_CONST ends at $(printf '%#x' $dc_e), $(printf '%#x' $room) bytes below __DATA at $(printf '%#x' $dd_a); the margin required is $(printf '%#x' $need) (HOST_DC_MARGIN). Lower DM_DATA_CONST_ADDR (a 16 KiB multiple) and rebuild"
@@ -127,7 +129,7 @@ rm -rf "$ENGINE/.git"; find "$ENGINE" -name __pycache__ -type d -prune -exec rm 
 APPLIED="$HOST_WORK/applied-patches.tsv"; : > "$APPLIED"
 for p in "$PATCH_DIR"/0[456]*.patch; do
   n="$(basename "$p")"
-  if ( cd "$ENGINE" && patch -p1 --forward --no-backup-if-mismatch < "$p" ) > "$HOST_WORK/logs/apply-$n.log" 2>&1; then
+  if ( cd "$ENGINE" && patch -p1 --batch --forward --no-backup-if-mismatch < "$p" ) > "$HOST_WORK/logs/apply-$n.log" 2>&1; then
     printf '%s\t%s\t%s files\n' "$n" "$(sha "$p")" "$(grep -c '^patching file' "$HOST_WORK/logs/apply-$n.log")" >> "$APPLIED"
     say "   applied $n ($(grep -c '^patching file' "$HOST_WORK/logs/apply-$n.log") files; fuzz/offset lines: $(grep -ciE 'fuzz|offset' "$HOST_WORK/logs/apply-$n.log"))"
   else
@@ -138,7 +140,7 @@ done
 [ -z "$(find "$ENGINE" \( -name '*.rej' -o -name '*.orig' \) | head -1)" ] || die "rejected hunks left behind"
 P06="$W/paches/0006-guest-as-at.patch"
 [ -z "$HOST_PACHES_DIR" ] || { [ -f "$HOST_PACHES_DIR/0006-guest-as-at.patch" ] || die "HOST_PACHES_DIR=$HOST_PACHES_DIR has no 0006-guest-as-at.patch"; P06="$HOST_PACHES_DIR/0006-guest-as-at.patch"; }
-( cd "$ENGINE" && patch -p1 --forward --no-backup-if-mismatch < "$P06" ) > "$HOST_WORK/logs/apply-0006.log" 2>&1 || { cat "$HOST_WORK/logs/apply-0006.log" >&2; die "paches/0006 does not apply"; }
+( cd "$ENGINE" && patch -p1 --batch --forward --no-backup-if-mismatch < "$P06" ) > "$HOST_WORK/logs/apply-0006.log" 2>&1 || { cat "$HOST_WORK/logs/apply-0006.log" >&2; die "paches/0006 does not apply"; }
 grep -q DM_AS_AT "$ENGINE/dm/host/hle_svc.c" || die "paches/0006 applied but DM_AS_AT is not in hle_svc.c"
 say "   applied paches/0006-guest-as-at.patch (hle_svc.c: DM_AS_AT)"
 
@@ -159,7 +161,7 @@ mkdir -p "$MIR/paches" "$MIR/out-video"
 cp -R "$W/tools" "$MIR/tools"; cp -R "$W/load" "$MIR/load"
 if [ -n "$HOST_PACHES_DIR" ] && ls "$ROOT/engine-patches-next/load"/*.patch >/dev/null 2>&1; then
   for p in "$ROOT/engine-patches-next/load"/*.patch; do
-    ( cd "$MIR" && patch -p1 --forward --no-backup-if-mismatch < "$p" ) > "$HOST_WORK/logs/apply-load-$(basename "$p").log" 2>&1 || { cat "$HOST_WORK/logs/apply-load-$(basename "$p").log" >&2; die "load patch $(basename "$p") does not apply"; }
+    ( cd "$MIR" && patch -p1 --batch --forward --no-backup-if-mismatch < "$p" ) > "$HOST_WORK/logs/apply-load-$(basename "$p").log" 2>&1 || { cat "$HOST_WORK/logs/apply-load-$(basename "$p").log" >&2; die "load patch $(basename "$p") does not apply"; }
     say "   applied load patch $(basename "$p")"
   done
 fi
@@ -363,6 +365,11 @@ STAMP="$(dirname "$BASE_ENGINE")/stamp.txt"
   for p in 0007-msl-source-at-runtime 0008-live-shaders 0009-pso-archive 0012-touch-layout-hook 0013-controllers-players-remap; do echo "  paches/$p.patch  $(sha "${HOST_PACHES_DIR:-$W/paches}/$p.patch")$( [ -n "$HOST_PACHES_DIR" ] && echo "  (re-cut, $HOST_PACHES_DIR)" )"; done
   # engine-patches-next/host/0014 ...: applied to the same copy of nvn_mtl.m after 0009 (engine-patches-next/load/0210)
   [ -z "$HOST_PACHES_DIR" ] || for p in "$HOST_PACHES_DIR"/00[1-9][0-9]-*.patch; do n="$(basename "$p")"; [ -f "$p" ] && [ "${n%%-*}" -ge 14 ] && echo "  paches/$n  $(sha "$p")  (engine-patches-next/host, nvn_mtl.m after 0009)"; done
+  if [ "$ENGINE_NEXT" = 1 ]; then
+    echo "== load/ and base/ patches (sha256)"
+    for p in "$ROOT/engine-patches-next/load"/*.patch; do [ -f "$p" ] && echo "  load/$(basename "$p")  $(sha "$p")"; done
+    for p in "$ROOT/engine-patches-next/base"/*.patch; do [ -f "$p" ] && echo "  base/$(basename "$p")  $(sha "$p")"; done
+  fi
   echo
   echo "== recipe files (sha256) -- copies of these are run from $MIR"
   for f in load/prebuild_loadable.sh tools/build_host_ios.sh tools/host_probe_entry.c tools/front_stub.c tools/fix_tlv.py load/glue_front_standin.m load/front_pad.m load/front_pads.m load/front_edit.m load/front_capture.m load/front_tv.m; do echo "  $f  $(sha "$W/$f")"; done

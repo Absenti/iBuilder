@@ -465,9 +465,9 @@ int nxpocket_zsign_sign_memory_cancellable(const unsigned char *p12, int p12Leng
         fail(error, errorLength, "zsign refused the certificate or the provisioning profile");
         return 1;
     }
-    // No entitlements buffer with a profile means the profile's own go into the framework (probe 5C, DeviceSigner's .appProfile).
-    // Without a profile (e.g. LiveContainer), a framework carries no profile entitlements: leave m_bDylibEntitlements false.
-    asset.m_bDylibEntitlements = (entitlements == NULL || entitlementsLength <= 0) && !provData.empty() && !asset.m_strEntitleData.empty();
+    // The framework carries what the caller gave, else the profile's own (probe 5C): stock zsign would write an empty dict into a dylib. An explicit empty
+    // dict still means "no rights"; with neither a buffer nor a profile there is nothing to write.
+    asset.m_bDylibEntitlements = !asset.m_strEntitleData.empty();
 
     const std::string framework(frameworkPath);
     const std::string binary = framework + "/" + executableName;

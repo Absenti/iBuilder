@@ -31,7 +31,16 @@ final class BootRefill: ObservableObject {
 
     /// True from the moment `run(game:)` is entered (before any `await`) until it returns.
     private var inFlight = false
-    var isBusy: Bool { active || inFlight }
+    /// Tracks background compile workers independently of the 3s UI skip timeout, so `quiesceForEnvironmentChange()`
+    /// never calls `setenv`/`unsetenv` while a Metal compile worker is still running.
+    private let workersLock = NSLock()
+    nonisolated(unsafe) private var activeWorkerBatches = 0
+    var hasRunningWorkers: Bool {
+        workersLock.lock()
+        defer { workersLock.unlock() }
+        return activeWorkerBatches > 0
+    }
+    var isBusy: Bool { active || inFlight || hasRunningWorkers }
 
     nonisolated static let skipTimeout: TimeInterval = 3
 
@@ -46,9 +55,14 @@ final class BootRefill: ObservableObject {
         onSkipTimeout?()
     }
 
+    /// Signals workers to stop while keeping the 3s UI timeout armed; callers wait on `isBusy` until workers exit.
+    func cancelForQuiesce() {
+        skip()
+    }
+
     /// Runs the refill for `game` when it applies, and returns when it is over, skipped or not needed: the caller starts the game after it.
     func run(game: GameEntry) async {
-        guard !ExportedGame.isPlayer, !inFlight, !active else { return }
+        guard !ExportedGame.isPlayer, !inFlight, !active, !hasRunningWorkers else { return }
         inFlight = true
         skipping = false
         defer { inFlight = false; skipping = false }
@@ -65,7 +79,8 @@ final class BootRefill: ObservableObject {
         guard !skipping, !entries.isEmpty, !ShaderPrep.shared.busyElsewhere else { return }
         // the queue's run stops first: it would compete for the compiler, and the engine's environment is written right after this
         guard await ShaderPrep.shared.beginRefill() else { return }
-        defer { ShaderPrep.shared.endRefill() }
+        var handedOffToWorkers = false
+        defer { if !handedOffToWorkers { ShaderPrep.shared.endRefill() } }
         guard !skipping else { return }
         let flag = Flag()
         skipFlag = flag
@@ -74,6 +89,10 @@ final class BootRefill: ObservableObject {
         active = true
         defer { active = false; skipFlag = nil; onSkipTimeout = nil }
         let sizeLevel = size != 0
+        workersLock.lock()
+        activeWorkerBatches += 1
+        workersLock.unlock()
+        handedOffToWorkers = true
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             let resumed = Flag()
             let resume: @Sendable () -> Void = {
@@ -89,7 +108,13 @@ final class BootRefill: ObservableObject {
             }
             Self.compile(entries, sizeLevel: sizeLevel, flag: flag,
                          progress: { n in Task { @MainActor in BootRefill.shared.done = max(BootRefill.shared.done, n) } },
-                         finished: resume)
+                         finished: {
+                             self.workersLock.lock()
+                             self.activeWorkerBatches = max(0, self.activeWorkerBatches - 1)
+                             self.workersLock.unlock()
+                             Task { @MainActor in ShaderPrep.shared.endRefill() }
+                             resume()
+                         })
         }
     }
 

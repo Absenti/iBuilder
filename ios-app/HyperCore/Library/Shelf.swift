@@ -491,19 +491,22 @@ final class Shelf: ObservableObject {
             if totalDLC > 0 { parts.append("\(totalDLC) DLC") }
             return parts.isEmpty ? nil : parts.joined(separator: " · ")
         }
-        /// the import of a built game: its source.txt first, then the same title id, then the same name
+        /// the import of a built game: its source.txt first, then the same title id, then the same name (only when title id is unknown)
         func importFor(_ g: GameEntry) -> ImportEntry? {
             for want in [2, 1] {
                 if let e = baseImports.first(where: { fastTie($0, to: g) == want }) { return e }
             }
-            return baseImports.first { $0.name.caseInsensitiveCompare(g.name) == .orderedSame }
+            return baseImports.first { Self.tid(of: $0) == nil && $0.name.caseInsensitiveCompare(g.name) == .orderedSame }
         }
         func fileOf(_ e: ImportEntry) -> String { fileByImportId[e.id] ?? URL(fileURLWithPath: e.id).lastPathComponent }
-        /// a built game opened in place (no import): its bookmark, by title id, then by name. Without it the built game had no container: « Build » after an
+        /// a built game opened in place (no import): its bookmark, by title id, then by name (only when title id is unknown). Without it the built game had no container: « Build » after an
         /// engine update did nothing, « Reconstruire » was greyed out (the bookmark's own row is left out, its title id being a built game's)
         func externalFor(_ g: GameEntry) -> ExternalGame? {
             if let e = baseExternals.first(where: { Self.tid(of: $0)?.caseInsensitiveCompare(g.id) == .orderedSame }) { return e }
-            return baseExternals.first { Self.clean($0.name).caseInsensitiveCompare(g.name) == .orderedSame || $0.name.caseInsensitiveCompare(g.name) == .orderedSame }
+            return baseExternals.first {
+                Self.tid(of: $0) == nil
+                    && (Self.clean($0.name).caseInsensitiveCompare(g.name) == .orderedSame || $0.name.caseInsensitiveCompare(g.name) == .orderedSame)
+            }
         }
         /// a built game whose local file was removed, when a base copy still sits on a NAS source:
         /// attached to the built item so the game sheet can offer « Télécharger depuis la NAS » instead of only a greyed « Reconstruire »
@@ -569,18 +572,18 @@ final class Shelf: ObservableObject {
             item.engineNote = g.built && !g.inSlot && fw.state == .fresh ? fw.freshNote : nil
             item.previousEngineNote = g.built && !stale ? previousNote : nil
             item.previousEngineOtherChain = item.previousEngineNote != nil && previousOtherChain
-            if let entry, let cur = chain.currentContainer, cur == fileOf(entry) {
+            if let entry, let cur = chain.currentContainer, ChainRunner.sameContainer(cur, fileOf(entry)) {
                 if chain.buildRunning { item.state = .building; item.progress = chain.stageFraction }
-                else if chain.pausedContainer == cur { item.state = .paused }
+                else if ChainRunner.sameContainer(chain.pausedContainer, cur) { item.state = .paused }
             }
             if entry == nil, let ext = externalFor(g) {
                 item.external = ext
                 if item.kind.isEmpty { item.kind = ext.kind }
                 if item.size == 0 { item.size = ext.size }
                 let extFile = ext.name + "." + ext.kind.lowercased()
-                if chain.currentContainer == extFile {
+                if ChainRunner.sameContainer(chain.currentContainer, extFile) {
                     if chain.buildRunning { item.state = .building; item.progress = chain.stageFraction }
-                    else if chain.pausedContainer == extFile { item.state = .paused }
+                    else if ChainRunner.sameContainer(chain.pausedContainer, extFile) { item.state = .paused }
                 }
             }
             if entry == nil, item.external == nil, let rem = remoteFor(g) {
@@ -604,9 +607,9 @@ final class Shelf: ObservableObject {
                                  // the name's « v1.2.0 », else what the file's meta says it is (« Jeu de base », « Mise à jour v3 », « DLC »)
                                  version: GameTitleFormatter.extractVersion(fileOf(e)) ?? e.meta.flatMap(PackageMetaLogic.label),
                                  importEntry: e, extras: extras(tid))
-            if let cur = chain.currentContainer, cur == fileOf(e) {
+            if let cur = chain.currentContainer, ChainRunner.sameContainer(cur, fileOf(e)) {
                 if chain.buildRunning { item.state = .building; item.progress = chain.stageFraction }
-                else if chain.pausedContainer == cur { item.state = .paused }
+                else if ChainRunner.sameContainer(chain.pausedContainer, cur) { item.state = .paused }
             }
             out.append(item)
         }
@@ -623,9 +626,9 @@ final class Shelf: ObservableObject {
                                  state: .notBuilt, version: GameTitleFormatter.extractVersion(ext.name),
                                  external: ext, extras: extras(extTid))
             let extContainer = ext.name + "." + ext.kind.lowercased()
-            if let cur = chain.currentContainer, cur == extContainer {
+            if let cur = chain.currentContainer, ChainRunner.sameContainer(cur, extContainer) {
                 if chain.buildRunning { item.state = .building; item.progress = chain.stageFraction }
-                else if chain.pausedContainer == cur { item.state = .paused }
+                else if ChainRunner.sameContainer(chain.pausedContainer, cur) { item.state = .paused }
             }
             out.append(item)
         }
@@ -719,25 +722,37 @@ final class Shelf: ObservableObject {
     }
 
     private func startNow(_ item: ShelfItem, library: LibraryStore, chain: ChainRunner, queue: BuildQueue) {
-        guard !chain.running else { return }
-        if item.importEntry != nil || item.external != nil, let file = item.fileName ?? item.external.map({ $0.name + "." + $0.kind.lowercased() }) {
-            queue.resumeIfPaused(file)   // a paused queue item (Reprendre): running again only now that it starts
+        if chain.running {
+            enqueue(item, library: library, chain: chain, queue: queue)
+            return
         }
+        if let why = ChainRunner.startBlocker { notice = why; return }
+        let file = item.fileName ?? item.external.map({ $0.name + "." + $0.kind.lowercased() })
         let tid = item.game?.id ?? item.titleId
+        let started: Bool
         if let e = item.importEntry {
             let upd = Self.updateFile(for: e, library: library)
             let extUpd = upd == nil ? Self.externalUpdate(for: tid, library: library) : nil
             let extDLCs = Self.externalDLCs(for: tid, library: library)
-            chain.start(game: item.game, container: URL(fileURLWithPath: e.id), update: upd, titleId: tid, externalUpdate: extUpd, externalDLCs: extDLCs)
+            started = chain.start(game: item.game, container: URL(fileURLWithPath: e.id), update: upd, titleId: tid, externalUpdate: extUpd, externalDLCs: extDLCs)
         } else if let ext = item.external {
             let upd = Self.updateFile(forTitleId: tid, library: library)
             let extUpd = upd == nil ? Self.externalUpdate(for: tid, library: library) : nil
             let extDLCs = Self.externalDLCs(for: tid, library: library)
-            chain.start(game: item.game, container: nil, update: upd, external: ext, titleId: tid, externalUpdate: extUpd, externalDLCs: extDLCs)
+            started = chain.start(game: item.game, container: nil, update: upd, external: ext, titleId: tid, externalUpdate: extUpd, externalDLCs: extDLCs)
+            if !started {
+                if let file { queue.mark(file, .failed, note: String(localized: "le fichier du jeu n'est plus dans iBuilderNX")) }
+                notice = String(localized: "Le fichier externe « \(item.name) » est introuvable : réimporte-le ou sélectionne-le à nouveau.")
+                return
+            }
         } else {
             // nothing to build from: no heat watch left running for a run that never started, and the person is told why
             notice = EngineRebuildBannerLogic.sourceMissing(hasSource: false)
             return
+        }
+        guard started else { return }
+        if item.importEntry != nil || item.external != nil, let file {
+            queue.resumeIfPaused(file)   // a paused queue item (Reprendre): running again only now that it started
         }
         queue.startHeat()
     }
@@ -749,7 +764,7 @@ final class Shelf: ObservableObject {
             return
         }
         var line = queue.add(name: file, display: item.name, rebuild: item.state == .built,
-                             buildingNow: chain.buildRunning && chain.currentContainer == file)
+                             buildingNow: chain.buildRunning && ChainRunner.sameContainer(chain.currentContainer, file))
         // a rebuild of a game whose engine is this version's is the player's call: say that nothing forces it
         if item.state == .built, item.engineNote != nil, let tid = item.titleId, !Mods.rebuildNeeded(titleId: tid) {
             line += " " + String(localized: "Rien ne l'y oblige : son moteur est celui de cette version.")
@@ -768,9 +783,22 @@ final class Shelf: ObservableObject {
 
     func play(_ item: ShelfItem) {
         if let why = DeviceCompat.blockReason { notice = why; return }
-        guard let g = item.game, g.built, item.state == .built, preparing == nil, !BootRefill.shared.isBusy, !startingPlay else { return }
+        if BootRefill.shared.isBusy {
+            notice = String(localized: "La vérification des shaders du démarrage se termine encore : réessaie dans un instant.")
+            return
+        }
+        if IPAExport.isExporting {
+            notice = String(localized: "Un export IPA est en cours : attends sa fin avant de lancer un jeu.")
+            return
+        }
+        guard let g = item.game, g.built, item.state == .built, preparing == nil, !startingPlay else { return }
         // signed ad hoc for export only (no .p12 at build time): the boot would refuse it, so say what to do instead (FrameworkCheck.exportOnly)
-        if !ExportedGame.isPlayer && FrameworkCheck.exportOnly(titleID: g.id) { notice = FrameworkCheck.exportOnlyReason; return }
+        if !ExportedGame.isPlayer && FrameworkCheck.exportOnly(titleID: g.id) {
+            var len = 0
+            let hasIdentity = gameapp_identity_status(&len) == 1
+            notice = FrameworkCheck.exportOnlyReason(hasIdentity: hasIdentity)
+            return
+        }
         startingPlay = true
         let go = { [weak self] in
             guard let self else { return }
@@ -819,8 +847,24 @@ final class Shelf: ObservableObject {
             // « Ce jeu ne dessinera rien »: a game whose build found no shader asks once before it plays (System/DrawNothing.swift)
             DrawNothing.guardPlay(g) {
                 HeatGate.shared.gate(g.name) { [weak self] in
+                    guard let self else { return }
+                    guard !ShaderPrep.shared.busyElsewhere else {
+                        RunJournal.app("play refused after heat gate: a build or a game is already running (\(g.name))")
+                        self.notice = String(localized: "« \(g.name) » ne démarre pas : un build ou un jeu est déjà en cours.")
+                        return
+                    }
+                    if IPAExport.isExporting {
+                        RunJournal.app("play refused after heat gate: an IPA export is running (\(g.name))")
+                        self.notice = String(localized: "Un export IPA est en cours : attends sa fin avant de lancer un jeu.")
+                        return
+                    }
+                    if !ExportedGame.isPlayer && BuildSlots.needsActivation(g.id) {
+                        RunJournal.app("play refused after heat gate: active game changed during cooldown (\(g.name))")
+                        self.notice = String(localized: "« \(g.name) » n'est plus le jeu actif : relance-le pour le préparer.")
+                        return
+                    }
                     UIPrefs.recordPlayed(g.id)
-                    self?.playing = g
+                    self.playing = g
                 }
             }
         }
@@ -893,6 +937,19 @@ final class Shelf: ObservableObject {
         }
         if let e = item.importEntry, remove(URL(fileURLWithPath: e.id), String(localized: "fichier")) { removed.append(String(localized: "fichier")) }
         if let ext = item.external { library.removeExternal(ext) }
+        // If this game owned a paused/partial build in Documents, clean it up so `BuildSlots.blocker()` does not block all other games.
+        let tid = (item.game?.id ?? item.titleId)?.uppercased()
+        if item.state == .paused || (tid != nil && (BuildSlots.pausedOwner() == tid || (BuildSlots.owner() == tid && !BuildSlots.activeIsWhole()))) {
+            let p = PartialBuild.plan(for: item)
+            for f in p.folders { try? fm.removeItem(at: f) }
+            for f in p.files { try? fm.removeItem(at: f) }
+            try? fm.removeItem(at: Engine.documents.appendingPathComponent("gameapp.continue"))
+            if item.state == .paused { chain.forgetPause() }
+            if let file = item.fileName ?? item.external.map({ $0.name + "." + $0.kind.lowercased() }),
+               ResumeBuild.shared.note?.game.caseInsensitiveCompare(file) == .orderedSame {
+                ResumeBuild.shared.dismiss()
+            }
+        }
         if failed.isEmpty {
             notice = String(localized: "« \(item.name) » supprimé (\(removed.joined(separator: ", "))).")
         } else {

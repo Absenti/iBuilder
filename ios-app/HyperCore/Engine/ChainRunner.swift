@@ -324,11 +324,33 @@ final class ChainRunner: ObservableObject {
 
     // MARK: - Running
 
+    /// Case-insensitive comparison for container filenames (`JEU.NSP` vs `jeu.nsp`).
+    nonisolated static func sameContainer(_ a: String?, _ b: String?) -> Bool {
+        guard let a, let b else { return false }
+        return a.caseInsensitiveCompare(b) == .orderedSame
+    }
+
+    /// Why a build may not start for now although none runs (both end by themselves), or nil.  `start` refuses then: ask before it when the person must be told.
+    static var startBlocker: String? {
+        if PartialBuild.isDiscarding { return String(localized: "Écartement d'un build partiel en cours : réessaie dans un instant.") }
+        if IPAExport.isExporting { return String(localized: "Un export IPA est en cours : attends sa fin avant de lancer un build.") }
+        return nil
+    }
+
     /// `external` is a game opened in place: its bookmark is resolved and its security scope is held
     /// for the whole run (the chain reads the container; nothing is copied).
-    func start(game: GameEntry?, container: URL?, update: URL? = nil, external: ExternalGame? = nil, titleId: String? = nil, externalUpdate: ExternalGame? = nil, externalDLCs: [ExternalGame] = []) {
-        guard !running else { return }
-        lastStartParams = (game, container, update, external, titleId, externalUpdate, externalDLCs)
+    /// Returns `false` if the build cannot start (already running, export/discard in flight, or external file unresolvable).
+    @discardableResult
+    func start(game: GameEntry?, container: URL?, update: URL? = nil, external: ExternalGame? = nil, titleId: String? = nil, externalUpdate: ExternalGame? = nil, externalDLCs: [ExternalGame] = []) -> Bool {
+        guard !running else { return false }
+        if let why = Self.startBlocker {
+            RunJournal.app("build refusé : \(why)")
+            return false
+        }
+        func releaseScopes() {
+            for scope in heldScopes { scope.stopAccessingSecurityScopedResource() }
+            heldScopes.removeAll()
+        }
         func resolve(_ ext: ExternalGame) -> URL? {
             var stale = false
             if let url = try? URL(resolvingBookmarkData: ext.bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
@@ -340,10 +362,26 @@ final class ChainRunner: ObservableObject {
                 return nil
             }
         }
-        let runURL = external.flatMap(resolve) ?? container
+        let runURL: URL?
+        if let external {
+            guard let resolved = resolve(external) else {
+                releaseScopes()
+                RunJournal.app("build refusé : le fichier externe « \(external.name) » est introuvable")
+                return false
+            }
+            runURL = resolved
+        } else {
+            runURL = container
+        }
+        guard runURL != nil else {
+            releaseScopes()
+            return false
+        }
+        lastStartParams = (game, container, update, external, titleId, externalUpdate, externalDLCs)
         let resolvedUpdate = update ?? externalUpdate.flatMap(resolve)
         let resolvedDLCs = externalDLCs.compactMap(resolve)
         startInner(game: game, container: runURL, update: resolvedUpdate, titleId: titleId ?? external?.titleId, extraDLCs: resolvedDLCs)
+        return true
     }
 
     private var heldScopes: [URL] = []
@@ -486,7 +524,7 @@ final class ChainRunner: ObservableObject {
         let effectiveUpdateURL = selectedUpdate.map { URL(fileURLWithPath: $0.path) } ?? update
         // Host-consumed pre-launch env vars (DM_*/MTL_*): set here strictly before ibuilder_run_chain / boot,
         // after ShaderPrep has quiesced, and never mutated once a game is running.
-        setAccelerators(word: game?.flags ?? 0, gameID: game?.id)
+        setAccelerators(word: game?.flags ?? 0, gameID: game?.id, consumePrecompile: false)
         let config = writeConfig(game: game, container: container, update: effectiveUpdateURL, titleId: effectiveID, extraDLCs: extraDLCs,
                                  containerMetas: inputs.containerMetas)
         if let container {
@@ -501,8 +539,9 @@ final class ChainRunner: ObservableObject {
         }
         // The marker + the screen assertion: the next launch can say why this run stopped, and iOS
         // is asked to keep the process alive while it builds.
-        // the marker names the container's FILE (what `gameapp.config`'s `game=` says): the resume after a kill looks it up
-        RunJournal.begin(game: container?.lastPathComponent ?? game?.name)
+        // the marker names the container's FILE (what `gameapp.config`'s `game=` says) and its content identity (base, update, DLCs)
+        let contentId = ResumeBuild.contentIdentity(fromConfig: config)
+        RunJournal.begin(game: container?.lastPathComponent ?? game?.name, content: contentId)
         session.hold("build")
         // iOS 26: the build goes on in the background with the system's progress UI; elsewhere this says so in the journal and changes nothing
         BackgroundBuild.shared.begin(
@@ -613,7 +652,7 @@ final class ChainRunner: ObservableObject {
             _ = ibuilder_chain_status(handle, &status, 1024)
             ibuilder_destroy(handle)
             // A build that finished is kept as its game's slot BEFORE the run is declared over, so that the next build of the queue cannot start while the files are being cloned.
-            if rc == 0 { BuildSlots.captureActive() }
+            if rc == 0 { BuildSlots.captureAfterBuild() }
             let builtTid = rc == 0 ? BuildSlots.owner()?.uppercased() : nil
 
             let statusText = String(cString: status)
@@ -845,14 +884,16 @@ final class ChainRunner: ObservableObject {
                                       extra: nil, ranJournal: false)
                 return
             }
-            RunJournal.begin(game: nil)
-            self.session.hold("re-signature")
             Task.detached(priority: .userInitiated) {
                 if case .failed(let why) = BuildSlots.activate(titleID: tid) {
                     await MainActor.run {
-                        self.finishReassemble(rc: 1, text: String(localized: "échec re-signature"), result: why, extra: nil, ranJournal: true)
+                        self.finishReassemble(rc: 1, text: String(localized: "échec re-signature"), result: why, extra: nil, ranJournal: false)
                     }
                     return
+                }
+                await MainActor.run {
+                    RunJournal.begin(game: nil)
+                    self.session.hold("re-signature")   // released by finishReassemble(ranJournal: true): never before the activation, whose failure ends with ranJournal false
                 }
                 let fm = FileManager.default
                 let fwDir = docsURL.appendingPathComponent("DmGameProbe.framework", isDirectory: true)
@@ -951,9 +992,9 @@ final class ChainRunner: ObservableObject {
 
     /// Sets exactly the switches the flags name — and says, in the run log, which flags wait for an
     /// engine switch and which were decided against (with the reason).  No "bientôt" anywhere.
-    private func setAccelerators(word: UInt32, gameID: String?) {
+    private func setAccelerators(word: UInt32, gameID: String?, consumePrecompile: Bool = false) {
         var (env, skipped) = Engine.acceleratorEnvForRun(word: word, gameID: gameID)
-        if let gid = gameID, !gid.isEmpty {
+        if consumePrecompile, let gid = gameID, !gid.isEmpty {
             let gpuPre = GpuArchivePrepLogic.consumeArmedPrecompile(gameDir: Engine.gameDir(gid))
             if !gpuPre.isEmpty {
                 let preKeys = Set(gpuPre.map(\.0))
@@ -963,6 +1004,7 @@ final class ChainRunner: ObservableObject {
                 RunJournal.app("archive GPU (\(gid)) : pré-compilation complète activée pour ce lancement")
             }
         }
+        env.append(contentsOf: playDefaults(gameID: gameID, taken: Set(env.map(\.0))))
         let nextKeys = Set(env.map(\.0))
         for stale in activeAcceleratorKeys where !nextKeys.contains(stale) {
             unsetenv(stale)
@@ -983,6 +1025,15 @@ final class ChainRunner: ObservableObject {
         if !closed.isEmpty {
             lines.append("écarté : " + closed.map { "\($0.name) — \($0.reason)" }.joined(separator: " · "))
         }
+    }
+
+    /// HDR (on unless the player turned it off) and the shape of the picture for the window the game is in (an iPad's 4:3, a TV's 16:9): `env.txt` and the switches already
+    /// decided win.
+    private func playDefaults(gameID: String?, taken: Set<String>) -> [(String, String)] {
+        guard let gid = gameID, !gid.isEmpty else { return [] }
+        let named = taken.union(EnvFile.read().map(\.name))
+        let window = (GameLayerRegistry.layer?.delegate as? UIView)?.window?.bounds.size ?? UIScreen.main.bounds.size
+        return GameSettingsFile.playDefaults(gid, window: window).filter { !named.contains($0.0) }
     }
 
     /// The config the last build wrote, brought to this app and to the game being played before the boot reads it (`PlayConfigLogic`): the app's identity and chain (an app
@@ -1013,7 +1064,7 @@ final class ChainRunner: ObservableObject {
         clearPendingLines()
         lines = []
         // After the reset above: the run log must open on the switches, never on a stale list.
-        setAccelerators(word: playWord, gameID: lastRunGameID)
+        setAccelerators(word: playWord, gameID: lastRunGameID, consumePrecompile: true)
         for (name, value) in InGameMenuLocalization.environmentPairs() {
             setenv(name, value, 1)
         }

@@ -84,7 +84,7 @@ check "no save folder in the archive" "[ \"\$(unzip -Z1 \"\$IPA\" | grep -Ec '/g
 check "no dotfiles or sessions.json in exported game folder" "[ \"\$(unzip -Z1 \"\$IPA\" | grep -Ec '/games/[^/]+/(\\.|sessions\\.json$)')\" = 0 ]"
 check "no embedded.mobileprovision (an installer brings its own)" "[ ! -e \"\$APP/embedded.mobileprovision\" ]"
 check "no stale _CodeSignature in a nested bundle" "[ -z \"\$(/usr/bin/find \"\$APP/Frameworks\" -name _CodeSignature)\" ]"
-if /usr/bin/find "$APP" \( -name '*.dll' -o -name 'libmonosgen*' -o -name 'libcoreclr*' -o -name '*.pdb' \) | grep -q .; then
+if [ -n "$(/usr/bin/find "$APP" \( -name '*.dll' -o -name 'libmonosgen*' -o -name 'libcoreclr*' -o -name '*.pdb' \) -print -quit)" ]; then
   bad "no .NET / Mono runtime or managed assembly in the bundle"
 else
   ok "no .NET / Mono runtime or managed assembly in the bundle"

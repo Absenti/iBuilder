@@ -114,6 +114,7 @@ jobs:
       NX2APPLE_REF: ${{ needs.check.outputs.nx2apple_ref }}
       NX2APPLE_TAG: ${{ needs.check.outputs.nx2apple_tag }}
       NXNATIVE_SEEN: ${{ needs.check.outputs.nxnative_ref }}
+      NXNATIVE_REF: ""
       SOURCE_REPO: ${{ github.repository }}
       # where the engine inputs live on the runner, and what goes into scripts/local.env (the secret wins when it is set)
       LOCAL_ENV_PATH: ${{ vars.ENGINE_LOCAL_ENV_PATH }}

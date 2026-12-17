@@ -69,11 +69,11 @@ int nxpocket_zsign_sign_cancellable(const char *p12Path, const char *passphrase,
  *
  * p12/p12Length               the .p12 bytes (certificate + key), out of the Keychain.
  * passphrase                  the password that opens it.
- * provision/provisionLength   the app's embedded.mobileprovision bytes, in memory; optional (NULL/0) when signing a
- *                             framework without a profile (e.g. under LiveContainer), in which case TeamId comes from
- *                             the certificate's Subject OU and no profile entitlements are embedded.
- * entitlements/…Length        a plist whose dict replaces the profile's entitlements; NULL/0 writes the profile's own
- *                             when a profile is given (probe 5C), which needs patches/zsign/0001-dylib-entitlements.patch.
+ * provision/provisionLength   the app's embedded.mobileprovision bytes, in memory; optional (NULL/0), in which case
+ *                             TeamId comes from the certificate's Subject OU and only `entitlements` can give rights.
+ * entitlements/…Length        a plist whose dict is written into the framework instead of the profile's entitlements (an
+ *                             empty dict: no rights), with or without a profile; NULL/0 writes the profile's own
+ *                             when a profile is given (probe 5C). Needs patches/zsign/0001-dylib-entitlements.patch.
  * frameworkPath, executableName, identifier, error   as nxpocket_zsign_sign.
  *
  * Returns 0 on success, non-zero on failure.

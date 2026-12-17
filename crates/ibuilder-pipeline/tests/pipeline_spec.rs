@@ -728,6 +728,121 @@ fn heap_check_without_signal_does_not_copy_bundled_game_tsv_to_derived() {
     assert!(fx.p(&format!("profile-derived/{SP}/game.tsv")).is_file());
 }
 
+const CAP_TABLE: &str = "mem_reserve\t0x140000000\nmem_alias\t0x118000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nsys_resource\t0x1000000\n";
+
+/// A game the bundle knows, with a guest log whose last run printed `mem`.
+fn cap_fixture(mem: &str) -> (Fx, Arc<RecordingProfile>) {
+    let mut fx = Fx::new();
+    let prof = Arc::new(RecordingProfile::default());
+    fx.ctx.adapters.profile = prof.clone();
+    write(
+        fx.ctx.bundle.join(format!("dm/games/{SP}/game.tsv")),
+        format!("title_id\t{SP}\n{CAP_TABLE}"),
+    );
+    fx.profile(&format!("title_id\t{SP}\n"));
+    write(
+        fx.p("gameapp.guest.log"),
+        format!(
+            "[dm] build: commit not recorded, shader chain x, profile {SP}\n[dm] >>> nninitStartup\n{mem}"
+        ),
+    );
+    (fx, prof)
+}
+
+#[test]
+fn heap_check_compares_the_alias_region_the_run_had() {
+    // 12 GB used of the 48 GB this boot had (Pokémon Violet): not full, whatever the profile's 4.375 GB
+    let (fx, _) = cap_fixture(
+        "[dm] [mem] alias region mapped up to +4.30 GB (alias region 48.00 GB)\n[dm] [mem] alias region mapped up to +12.06 GB (alias region 48.00 GB)\n",
+    );
+    assert!(apply_heap_check(&fx.ctx).is_empty());
+    assert!(!fx.p(&format!("profile-derived/{SP}")).exists());
+    // really full, at the profile's size, at a larger one, and on a line that does not say the size
+    for mem in [
+        "[dm] [mem] alias region mapped up to +4.26 GB (alias region 4.38 GB)\n",
+        "[dm] [mem] alias region mapped up to +47.90 GB (alias region 48.00 GB)\n",
+        "[dm] [mem] alias region mapped up to +4.26 GB\n",
+    ] {
+        let (fx, _) = cap_fixture(mem);
+        let got = apply_heap_check(&fx.ctx);
+        assert_eq!(
+            got.get("stdalloc_cap").map(String::as_str),
+            Some("0x40000000"),
+            "{mem}"
+        );
+        // and a good cap stays on the next boot
+        assert!(apply_heap_check(&fx.ctx).is_empty());
+        let t = fs::read_to_string(fx.p(&format!("profile-derived/{SP}/game.tsv"))).unwrap();
+        assert!(t.contains("\nstdalloc_cap\t0x40000000\n"), "{mem}");
+    }
+}
+
+#[test]
+fn a_stdalloc_cap_set_by_the_old_comparison_is_taken_back() {
+    let note = |top: &str, of: &str| {
+        format!(
+            "# heap check (this device): stdalloc_cap 0x40000000: no heap set and the alias region used up to +{top} GB of {of} GB in the heap check: 1 GB of address space\n"
+        )
+    };
+    let other =
+        "# heap check (this device): depth_mode zero: the game calls it\ndepth_mode\tzero\n";
+    let capped = "[dm] [mem] alias region mapped up to +1.06 GB (alias region 48.00 GB)\n";
+    let small = "[dm] [mem] alias region mapped up to +1.06 GB (alias region 4.38 GB)\n";
+    let base = format!("title_id\t{SP}\n{CAP_TABLE}");
+    let run = |mem: &str, table: &str, fail: bool| {
+        let (mut fx, prof) = cap_fixture(mem);
+        if fail {
+            fx.ctx.adapters.profile = Arc::new(RecordingProfile {
+                fail_render: true,
+                ..Default::default()
+            });
+        }
+        let gtsv = fx.p(&format!("profile-derived/{SP}/game.tsv"));
+        write(&gtsv, table);
+        apply_heap_check(&fx.ctx);
+        let renders = prof.renders.lock().unwrap().len();
+        (fs::read_to_string(&gtsv).ok(), renders)
+    };
+    let row = "stdalloc_cap\t0x40000000\n";
+
+    // the note alone proves it (small region last time), or the last run's larger region does: the copy is the bundled table again, so it goes
+    for (mem, n) in [
+        (small, note("12.06", "4.38")),
+        (capped, note("12.06", "4.38")),
+        (capped, note("4.30", "4.38")),
+        ("", note("12.06", "4.38")),
+    ] {
+        let (t, renders) = run(mem, &format!("{base}{n}{row}"), false);
+        assert_eq!(t, None, "{mem}{n}");
+        assert_eq!(renders, 1);
+    }
+    // the device's other keys stay
+    let (t, _) = run(
+        capped,
+        &format!("{base}{other}{}{row}", note("12.06", "4.38")),
+        false,
+    );
+    assert_eq!(t, Some(format!("{base}{other}")));
+    // a right cap, one set by hand (no note, or another value), and a failed render: the table is left as it was
+    for (mem, table, fail) in [
+        (small, format!("{base}{}{row}", note("4.30", "4.38")), false),
+        (capped, format!("{base}{row}"), false),
+        (
+            capped,
+            format!("{base}{}stdalloc_cap\t0x80000000\n", note("12.06", "4.38")),
+            false,
+        ),
+        (
+            capped,
+            format!("{base}{}{row}", note("12.06", "4.38")),
+            true,
+        ),
+    ] {
+        let (t, _) = run(mem, &table, fail);
+        assert_eq!(t, Some(table));
+    }
+}
+
 #[test]
 fn orphan_derived_game_tsv_identical_to_bundle_is_pruned_at_boot() {
     use ibuilder_pipeline::boot::prepare_boot;
@@ -855,6 +970,17 @@ fn the_players_settings_become_the_engines_switches_before_the_boot() {
         apply_game_settings(&fx.ctx).is_empty(),
         "auto leaves the profile's choice"
     );
+    write(
+        fx.p(&format!("games/{TID}/settings.tsv")),
+        "picture\tstretch\n",
+    );
+    assert_eq!(
+        apply_game_settings(&fx.ctx)
+            .get("DM_PICTURE_FIT")
+            .map(String::as_str),
+        Some("stretch")
+    );
+    fx.env.remove("DM_PICTURE_FIT");
     fx.env.set("DM_FPS_TARGET", "60");
     write(fx.p(&format!("games/{TID}/settings.tsv")), "fps\t30\n");
     assert!(apply_game_settings(&fx.ctx).is_empty());

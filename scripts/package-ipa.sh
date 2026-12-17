@@ -71,9 +71,12 @@ if [ "$ENGINE_NEXT" = 1 ]; then
   if [ -z "${IBUILDER_ENGINE_NEXT_DM:-}" ] && [ ! -f "$(dirname "$NEXT_ENGINE_TREE")/.complete" ]; then
     echo "package-ipa.sh: $NEXT_ENGINE_TREE is not from a finished scripts/build-host.sh run (no $(dirname "$NEXT_ENGINE_TREE")/.complete): run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh $KIND first" >&2; exit 2
   fi
-  # ... and built from the patches in this checkout: every engine-patches-next/0[456]* and host/* patch, with its sha256, is in the host's HOST-MANIFEST.txt
+  # ... and built from the patches in this checkout: every engine-patches-next/0[456]*, host/*, load/*, and base/* patch, with its sha256, is in the host's HOST-MANIFEST.txt
   NEXT_MANIFEST="$HOSTDIR/HOST-MANIFEST.txt"
   [ -f "$NEXT_MANIFEST" ] || { echo "package-ipa.sh: no $NEXT_MANIFEST: run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh $KIND first" >&2; exit 2; }
+  if grep -qE "^  ${KIND}[[:space:]].*NOT built by this run" "$NEXT_MANIFEST"; then
+    echo "package-ipa.sh: $HOSTSRC is marked 'NOT built by this run' in $NEXT_MANIFEST: run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh $KIND first" >&2; exit 2
+  fi
   STALE=""
   for p in "${ENGINE_PATCH_DIR:-$ROOT/engine-patches-next}"/0[456]*.patch; do
     [ -f "$p" ] || continue
@@ -82,6 +85,17 @@ if [ "$ENGINE_NEXT" = 1 ]; then
   for p in "${HOST_PACHES_DIR:-$ROOT/engine-patches-next/host}"/00[0-9][0-9]-*.patch; do
     [ -f "$p" ] || continue
     grep -qF "  paches/$(basename "$p")  $(shasum -a 256 "$p" | cut -d' ' -f1)" "$NEXT_MANIFEST" || STALE="$STALE $(basename "$p")"
+  done
+  for sub in load base; do
+    # .patch only: the manifest also lists the recipe's own load/ files, in an older one too
+    if grep -qE "^  $sub/[^ ]+\.patch  " "$NEXT_MANIFEST"; then
+      for p in "$ROOT/engine-patches-next/$sub"/*.patch; do
+        [ -f "$p" ] || continue
+        grep -qF "  $sub/$(basename "$p")  $(shasum -a 256 "$p" | cut -d' ' -f1)" "$NEXT_MANIFEST" || STALE="$STALE $sub/$(basename "$p")"
+      done
+    else
+      say "WARNING: $NEXT_MANIFEST has no $sub/ patch entries (older manifest): skipping $sub/ freshness check"
+    fi
   done
   if [ -n "$STALE" ]; then
     echo "package-ipa.sh: the next host was not built from this checkout's patches (new or changed since:$STALE): run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh $KIND first" >&2; exit 2
@@ -143,17 +157,25 @@ shim_sources_hash() {
       "$ROOT/app/patches/zsign-inapp.patch" \
       "$ROOT/ios-app/HyperCore/Support/gameapp_shim.h" \
       "$ROOT/crates/ibuilder-ffi/include/ibuilder.h" \
+      "$ROOT/scripts/build-app.sh" \
+      "${ZSIGN_SRC:-${DEPS_DIR:-$ROOT/target/deps}/zsign}/.patched" \
+      "${DEPS_DIR:-$ROOT/target/deps}/OpenSSL.xcframework/.version" \
+      "${DEPS_DIR:-$ROOT/target/deps}/zstd/.version" \
       "$spvc_lib"; do
       if [ -f "$f" ]; then shasum -a 256 "$f"; else printf 'missing %s\n' "$f"; fi
     done
-    find "$ROOT/app/c" -maxdepth 1 -type f ! -name '.*' | LC_ALL=C sort | while IFS= read -r f; do
-      shasum -a 256 "$f"
+    for d in \
+      "$ROOT/app/c" \
+      "$spvc_dir/include" \
+      "${ZSIGN_SRC:-${DEPS_DIR:-$ROOT/target/deps}/zsign}/src" \
+      "${ZSTD_SRC:-$ROOT/target/deps/zstd/lib}" \
+      "${GLSLANG_OUT:-$ROOT/target/glslang}"; do
+      if [ -d "$d" ]; then
+        find "$d" -maxdepth 2 -type f ! -name '.*' | LC_ALL=C sort | while IFS= read -r f; do
+          shasum -a 256 "$f"
+        done
+      fi
     done
-    if [ -d "$spvc_dir/include" ]; then
-      find "$spvc_dir/include" -maxdepth 1 -type f ! -name '.*' | LC_ALL=C sort | while IFS= read -r f; do
-        shasum -a 256 "$f"
-      done
-    fi
   } | shasum -a 256 | cut -d' ' -f1
 }
 SHIM_HASH="$(shim_sources_hash)"
@@ -166,24 +188,10 @@ ln -sfn "$SHIM_DIR" "$ROOT/build/shim/current"
 say "2b. shader bridge ($RID)"
 FW="$ROOT/dist/frameworks/$PLATFORM/RyujinxShaderBridge.framework"
 FW_STAMP="$ROOT/dist/frameworks/$PLATFORM/.bridge-stamp"
-FW_CHAIN="$( { grep -o 'DMSH_CHAIN "[0-9a-f]*"' "$ENGINE_DIR/dm/gfx/nvn/dmsh_chain.h" 2>/dev/null || true; } | cut -d'"' -f2)"
-bridge_sources_hash() {
-  {
-    if [ -f "$ROOT/shader-bridge/RyujinxShaderBridge.csproj" ]; then
-      shasum -a 256 "$ROOT/shader-bridge/RyujinxShaderBridge.csproj"
-    fi
-    if [ -d "$ROOT/shader-bridge/src" ]; then
-      find "$ROOT/shader-bridge/src" -type f ! -name '.*' | LC_ALL=C sort | while IFS= read -r f; do
-        shasum -a 256 "$f"
-      done
-    fi
-  } | shasum -a 256 | cut -d' ' -f1
-}
-FW_HASH="$(bridge_sources_hash)"
-FW_WANT="engine_next=${ENGINE_NEXT} chain=${FW_CHAIN:-unknown} src=${FW_HASH}"
+. "$ROOT/scripts/lib-bridge-stamp.sh"
+FW_WANT="$(bridge_stamp "$ROOT" "$ENGINE_DIR" "$ENGINE_NEXT")"
 if [ ! -d "$FW" ] || [ ! -f "$FW_STAMP" ] || [ "$(cat "$FW_STAMP" 2>/dev/null)" != "$FW_WANT" ]; then
   IBUILDER_ENGINE_DM="$ENGINE_DIR" "$ROOT/scripts/build-shader-bridge.sh" "$KIND"
-  printf '%s\n' "$FW_WANT" > "$FW_STAMP"
 fi
 
 # XcodeGen resolves the framework path at generation time: one project.yml, one symlink.
@@ -202,7 +210,11 @@ say "3. xcodegen (no .pbxproj in the tree)"
 # in the same minute, still go up.  Recorded only once the build has succeeded.
 LASTFILE="$ROOT/dist/.last-bundle-version-$KIND"
 mkdir -p "$ROOT/dist"
-LAST="$(tr -dc '0-9' < "$LASTFILE" 2>/dev/null || true)"; LAST="${LAST:-0}"
+LAST="0"
+if [ -f "$LASTFILE" ]; then
+  LAST="$(tr -dc '0-9' < "$LASTFILE" 2>/dev/null || true)"
+  LAST="${LAST:-0}"
+fi
 BUNDLE_VERSION="$(date -u +%Y%m%d%H%M)"
 if [ "$BUNDLE_VERSION" -le "$LAST" ]; then BUNDLE_VERSION=$((LAST + 1)); fi
 say "   CFBundleVersion $BUNDLE_VERSION (previous: $LAST)"

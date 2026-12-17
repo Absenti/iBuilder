@@ -321,18 +321,19 @@ impl Client {
             )));
         }
 
-        let mut resumed_from = match fs::metadata(&part_path) {
-            Ok(m) => m.len(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        let part_len = match fs::metadata(&part_path) {
+            Ok(m) => Some(m.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(Error::Io(e)),
         };
+        let mut resumed_from = part_len.unwrap_or(0);
         if resumed_from > entry.size {
             fs::OpenOptions::new()
                 .write(true)
                 .open(&part_path)?
                 .set_len(0)?;
             resumed_from = 0;
-        } else if resumed_from == entry.size {
+        } else if part_len == Some(entry.size) {
             // A complete part from a previous run: verify it instead of trusting its length.
             let sha = sha256_file_with_cancel(&part_path, cancel)?;
             if sha_matches(entry.sha256, sha) {
@@ -1234,6 +1235,44 @@ mod tests {
         let err = client.download_entry(&entry, &dir, &set).unwrap_err();
         assert!(matches!(err, Error::Cancelled), "{err:?}");
         assert!(tid_dir.join("game.nsp.part").is_file(), "the part stays");
+        drop(client);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_byte_entry_does_not_fail_with_not_found_when_part_missing() {
+        let dir = std::env::temp_dir().join(format!("lan-zero-byte-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = GameEntry {
+            title_id: "0100BBBBBBBBBBBB".into(),
+            name: "empty".into(),
+            version: "1".into(),
+            size: 0,
+            sha256: Some([
+                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
+                0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
+                0x78, 0x52, 0xb8, 0x55,
+            ]),
+            payload_name: "empty.nsp".into(),
+        };
+        let (addr, server) = silent_server();
+        let mut client = Client {
+            stream: TcpStream::connect(addr).unwrap(),
+            server: Hello {
+                name: "test".into(),
+                version: "1".into(),
+                caps: 0,
+            },
+            opts: ClientOptions::default(),
+        };
+        let report = client
+            .download_entry(&entry, &dir, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(report.size, 0);
+        assert!(report.path.is_file());
+        assert_eq!(fs::metadata(&report.path).unwrap().len(), 0);
         drop(client);
         let _ = server.join();
         let _ = fs::remove_dir_all(&dir);

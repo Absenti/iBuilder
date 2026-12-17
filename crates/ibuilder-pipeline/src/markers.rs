@@ -240,6 +240,38 @@ pub fn note_killed_run(ctx: &Ctx) -> BTreeMap<String, String> {
     note
 }
 
+/// Stable identity of the container inputs (base file, optional update basename, sorted DLC basenames) so a
+/// continuation note is ignored when an update or DLC was added/removed between stop and resume.
+pub fn content_identity(ctx: &Ctx) -> String {
+    let base = ctx.cfg.get_or("game", "").trim();
+    let upd = ctx
+        .cfg
+        .get_nonempty("nsp_update")
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "-".into());
+    let mut dlcs: Vec<String> = ctx
+        .cfg
+        .get_or("nsp_dlc", "")
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|p| {
+            std::path::Path::new(p)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .collect();
+    dlcs.sort();
+    dlcs.dedup();
+    let dlc = if dlcs.is_empty() {
+        "-".into()
+    } else {
+        dlcs.join(",")
+    };
+    format!("base={base}|upd={upd}|dlc={dlc}")
+}
+
 /// `take_continue`: the build this one continues (`Documents/gameapp.continue.run`: the app renamed gameapp.continue, or gameapp.killed's Resume wrote it), taken away so
 /// it is used once. Empty for a build that continues nothing, and for a note another game left (game A stopped for its shaders, then game B was started:
 /// B's build would skip reading its container and build A's `extract/` under B's name).
@@ -261,6 +293,15 @@ pub fn take_continue(ctx: &Ctx) -> BTreeMap<String, String> {
             "a continue note of another game ({other}) is ignored: this build ({game}) reads its own container"
         ));
         return BTreeMap::new();
+    }
+    if let Some(prev_content) = note.get("content").filter(|c| !c.is_empty()) {
+        let cur_content = content_identity(ctx);
+        if *prev_content != cur_content {
+            ctx.log(&format!(
+                "a continue note has different inputs ({prev_content} vs {cur_content}): ignored, reading container again"
+            ));
+            return BTreeMap::new();
+        }
     }
     if !note.is_empty() {
         ctx.log(&format!(
@@ -329,10 +370,11 @@ pub fn restart_for_shaders(ctx: &Ctx, rewrote_here: bool, launch_available: u64)
         return false;
     }
     let text = format!(
-        "game={}\nstage=3\nwhy=memory between the rewrite and the shaders\nat={}\nleft_mib={}\n",
+        "game={}\nstage=3\nwhy=memory between the rewrite and the shaders\nat={}\nleft_mib={}\ncontent={}\n",
         ctx.cfg.get_or("game", ""),
         utc_now_iso(),
-        left / MIB
+        left / MIB,
+        content_identity(ctx)
     );
     if let Err(e) = crate::util::write_atomic(&ctx.docs.continue_file(), text.as_bytes()) {
         ctx.log(&format!("stage 3 shaders: the restart request could not be written ({e}): stage 3 runs in this process"));

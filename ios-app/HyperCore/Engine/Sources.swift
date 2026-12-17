@@ -147,9 +147,14 @@ enum GameImport {
             progress(n, n)
         }
         if cancel.isSet { try? fm.removeItem(at: part); throw SourceError(text: SourceError.cancelledText) }
-        // the old file goes only now
-        try? fm.removeItem(at: dest)
-        do { try fm.moveItem(at: part, to: dest) } catch {
+        // the old file goes only now, atomically so a failed replace never loses the existing file
+        do {
+            if fm.fileExists(atPath: dest.path) {
+                _ = try fm.replaceItemAt(dest, withItemAt: part)
+            } else {
+                try fm.moveItem(at: part, to: dest)
+            }
+        } catch {
             try? fm.removeItem(at: part)
             throw error
         }
@@ -408,7 +413,45 @@ final class SourceStore: ObservableObject {
         if let data = try? Data(contentsOf: Self.storeURL), let p = try? JSONDecoder().decode(Persisted.self, from: data) {
             sources = p.sources
             files = p.files
+            resolveTitleIds()
         }
+    }
+
+    /// The names `resolveTitleIds` last read on this device (`noteLocalGames` brings newer ones); nil before the first read.
+    private var localGameNames: Set<String>?
+
+    /// The game files of this device and the games built here.  A built game goes by the file it was built from (`source.txt`): a NAS file it came
+    /// from is that game, not an update of it; with no such note, by its folder's id.  Blocking, small reads.
+    nonisolated static func readLocalGameNames() -> Set<String> {
+        let fm = FileManager.default
+        var names = Set<String>()
+        for dir in localFileDirs {
+            for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
+                let source = (name as NSString).pathExtension.isEmpty
+                    ? try? String(contentsOf: dir.appendingPathComponent(name).appendingPathComponent("source.txt"), encoding: .utf8) : nil
+                names.insert(CompanionChoiceLogic.localGameName(entry: name, sourceNote: source))
+            }
+        }
+        return names
+    }
+
+    /// The Library was read again (`LibraryStore.refresh`): a game imported since the NAS was listed makes the update beside it one at once.
+    func noteLocalGames(_ names: Set<String>) {
+        guard names != localGameNames else { return }
+        localGameNames = names
+        resolveTitleIds()
+    }
+
+    /// Gives each listed file the id it goes by (`CompanionChoiceLogic.resolvedTitleIds`): an update named with its game's id is an update everywhere
+    /// (Library, « Mises à jour et DLC », « Depuis le NAS »).  Read again from the names each time the lists change; a LAN server's ids are its own.
+    private func resolveTitleIds() {
+        let named = files.map { f in (name: f.name, titleId: f.payload == nil ? FolderScan.titleId(in: f.name) : f.titleId) }
+        let local = localGameNames ?? Self.readLocalGameNames()
+        localGameNames = local
+        let ids = CompanionChoiceLogic.resolvedTitleIds(named, localNames: local)
+        var next = files
+        for (i, id) in ids.enumerated() where next[i].payload == nil { next[i].titleId = id }
+        if next != files { files = next }
     }
 
     private func save() {
@@ -528,6 +571,7 @@ final class SourceStore: ObservableObject {
         sources[i].sftp?.hostKeyAlgorithm = ""
         sources[i].error = String(localized: "clé du serveur oubliée : vérifie le serveur de nouveau")
         files.removeAll { $0.sourceId == id }
+        resolveTitleIds()
         save()
     }
 
@@ -552,6 +596,7 @@ final class SourceStore: ObservableObject {
         try? FileManager.default.removeItem(at: sftpTmp)
         sources.removeAll { $0.id == id }
         files.removeAll { $0.sourceId == id }
+        resolveTitleIds()
         save()
         updateDownloadKeepAlive()
     }
@@ -590,6 +635,7 @@ final class SourceStore: ObservableObject {
                 if failure == nil {
                     self.files.removeAll { $0.sourceId == src.id }
                     self.files.append(contentsOf: found)
+                    self.resolveTitleIds()
                     self.sources[i].refreshed = Date()
                     self.sources[i].count = found.count
                 }
@@ -634,6 +680,7 @@ final class SourceStore: ObservableObject {
                     if failure == nil {
                         self.files.removeAll { $0.sourceId == id }
                         self.files.append(contentsOf: found)
+                        self.resolveTitleIds()
                         self.sources[i].refreshed = Date()
                         self.sources[i].count = found.count
                     }
@@ -1155,9 +1202,13 @@ final class SourceStore: ObservableObject {
         if rc != 0 { throw SourceError(text: String(localized: "\(Engine.lastError()) (la reprise est possible : relance le téléchargement)")) }
         let finished = URL(fileURLWithPath: String(cString: out))
         let dest = Engine.gamesDir.appendingPathComponent(file.name)
-        try? FileManager.default.createDirectory(at: Engine.gamesDir, withIntermediateDirectories: true)
-        try? FileManager.default.removeItem(at: dest)
-        try FileManager.default.moveItem(at: finished, to: dest)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: Engine.gamesDir, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: dest.path) {
+            _ = try fm.replaceItemAt(dest, withItemAt: finished)
+        } else {
+            try fm.moveItem(at: finished, to: dest)
+        }
     }
 
     /// The part lives in `tmp/sftp/<source>/` so a cut connection (or a cancel) is continued by the next download of that file;
@@ -1176,9 +1227,13 @@ final class SourceStore: ObservableObject {
         if rc == SFTP.cancelled { throw SourceError(text: SourceError.cancelledText) }
         if rc != 0 { throw SourceError(text: String(localized: "\(Engine.lastError()) (la reprise est possible : relance le téléchargement)")) }
         let dest = Engine.gamesDir.appendingPathComponent(file.name)
-        try? FileManager.default.createDirectory(at: Engine.gamesDir, withIntermediateDirectories: true)
-        try? FileManager.default.removeItem(at: dest)
-        try FileManager.default.moveItem(at: part, to: dest)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: Engine.gamesDir, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: dest.path) {
+            _ = try fm.replaceItemAt(dest, withItemAt: part)
+        } else {
+            try fm.moveItem(at: part, to: dest)
+        }
     }
 
     /// A file that landed in games/ with no title id in its name nor from its source: only its content metas can say

@@ -25,6 +25,7 @@ final class ResumeBuild: ObservableObject {
         let stageLine: String
         let mem: String
         let started: String
+        let content: String
 
         @MainActor var display: String { Shelf.clean((game as NSString).deletingPathExtension) }
         var isNup: Bool { game.lowercased().hasSuffix(".nup") }
@@ -73,10 +74,28 @@ final class ResumeBuild: ObservableObject {
         if stage >= 5 { drop(); return nil }   // the boot: a game's end, not a build's
 
         let mem = lastLine(containing: "[mem:", in: Engine.documents.appendingPathComponent("pipeline.stages.log"))
-        let text = "game=\(game)\nstagen=\(stage)\nstage=\(line)\nmem=\(mem)\nstarted=\(started)\n"
+        let content = value("content", in: markerText)
+        var text = "game=\(game)\nstagen=\(stage)\nstage=\(line)\nmem=\(mem)\nstarted=\(started)\n"
+        if !content.isEmpty { text += "content=\(content)\n" }
         guard (try? text.write(to: killedURL, atomically: true, encoding: .utf8)) != nil else { return nil }
         RunJournal.app("iBuilderNX propose de reprendre le build de \(game) (Documents/gameapp.killed)")
-        return Note(game: game, stage: stage, stageLine: line, mem: mem, started: started)
+        return Note(game: game, stage: stage, stageLine: line, mem: mem, started: started, content: content)
+    }
+
+    /// Computes the same `base=...|upd=...|dlc=...` identity as `ibuilder_pipeline::markers::content_identity`
+    /// from a `gameapp.config` file, so resuming after an update/DLC change ignores a stale continuation.
+    nonisolated static func contentIdentity(fromConfig configURL: URL) -> String {
+        guard let text = try? String(contentsOf: configURL, encoding: .utf8) else { return "" }
+        let base = value("game", in: text)
+        let updRaw = value("nsp_update", in: text)
+        let upd = updRaw.isEmpty ? "-" : URL(fileURLWithPath: updRaw).lastPathComponent
+        let dlcRaw = value("nsp_dlc", in: text)
+        let dlcs = Array(Set(dlcRaw.split(separator: "|")
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .map { URL(fileURLWithPath: $0).lastPathComponent })).sorted()
+        let dlc = dlcs.isEmpty ? "-" : dlcs.joined(separator: ",")
+        return "base=\(base)|upd=\(upd)|dlc=\(dlc)"
     }
 
     nonisolated private static func startDate(_ started: String) -> Date? {
@@ -115,7 +134,8 @@ final class ResumeBuild: ObservableObject {
         let game = Self.value("game", in: text)
         guard !game.isEmpty else { try? FileManager.default.removeItem(at: Self.killedURL); note = nil; return }
         note = Note(game: game, stage: Int(Self.value("stagen", in: text)) ?? 0, stageLine: Self.value("stage", in: text),
-                    mem: Self.value("mem", in: text), started: Self.value("started", in: text))
+                    mem: Self.value("mem", in: text), started: Self.value("started", in: text),
+                    content: Self.value("content", in: text))
     }
 
     func isResumable(_ library: LibraryStore) -> Bool {
@@ -124,8 +144,8 @@ final class ResumeBuild: ObservableObject {
     }
 
     private static func container(of game: String, library: LibraryStore) -> (entry: ImportEntry?, external: ExternalGame?)? {
-        if let e = library.imports.first(where: { URL(fileURLWithPath: $0.id).lastPathComponent == game }) { return (e, nil) }
-        if let x = library.externals.first(where: { "\($0.name).\($0.kind.lowercased())" == game || $0.name == game }) { return (nil, x) }
+        if let e = library.imports.first(where: { ChainRunner.sameContainer(URL(fileURLWithPath: $0.id).lastPathComponent, game) }) { return (e, nil) }
+        if let x = library.externals.first(where: { ChainRunner.sameContainer("\($0.name).\($0.kind.lowercased())", game) || ChainRunner.sameContainer($0.name, game) }) { return (nil, x) }
         return nil
     }
 
@@ -165,22 +185,36 @@ final class ResumeBuild: ObservableObject {
             dismiss()
             return
         }
-        let fm = FileManager.default
-        if note.continues {
-            // the chain reads this once (`take_continue`); a pending boot request would make it only boot
-            let text = "game=\(note.game)\nstage=\(note.stage)\nwhy=killed\n"
-            if (try? text.write(to: Self.continueRunURL, atomically: true, encoding: .utf8)) == nil {
-                RunJournal.app("reprise : la continuation n'a pas pu être écrite, le build repart du début")
-            }
-            // Do NOT delete Documents/gameapp.continue here: `ibuilder_run_chain` (`take_continue`) consumes it.
-            try? fm.removeItem(at: Engine.documents.appendingPathComponent("gameapp.boot-only"))
-        } else {
-            try? fm.removeItem(at: Engine.documents.appendingPathComponent("gameapp.continue"))
-        }
-        RunJournal.app("reprise du build de \(note.game) (\(note.continues ? "depuis l'étape \(note.stage)" : "depuis le début"), tué par la mémoire)")
         // the chain's own `note_killed_run` removes gameapp.killed and says in its log what the killed run had reached
         HeatGate.shared.gate(note.display) { [weak self] in
             guard !chain.running else { return }
+            // refused for now: the note stays, so that « Reprendre » can be tapped again, and no continuation is written for a run that does not start
+            if let why = ChainRunner.startBlocker {
+                TopPresenter.alert(title: String(localized: "Reprendre \(note.display) ?"), message: why,
+                                   actions: [.init(title: "OK", kind: .cancel)], id: "resume-blocked-alert")
+                return
+            }
+            let fm = FileManager.default
+            // Re-read gameapp.killed inside the HeatGate closure: another build or « Écarter » may have cleared or replaced it while waiting.
+            guard let killedText = try? String(contentsOf: Self.killedURL, encoding: .utf8),
+                  Self.value("game", in: killedText).caseInsensitiveCompare(note.game) == .orderedSame else {
+                RunJournal.app("reprise de \(note.game) annulée : la note a été écartée ou remplacée pendant l'attente")
+                self?.note = nil
+                return
+            }
+            if note.continues {
+                // the chain reads this once (`take_continue`); a pending boot request would make it only boot
+                var text = "game=\(note.game)\nstage=\(note.stage)\nwhy=killed\n"
+                if !note.content.isEmpty { text += "content=\(note.content)\n" }
+                if (try? text.write(to: Self.continueRunURL, atomically: true, encoding: .utf8)) == nil {
+                    RunJournal.app("reprise : la continuation n'a pas pu être écrite, le build repart du début")
+                }
+                // Do NOT delete Documents/gameapp.continue here: `ibuilder_run_chain` (`take_continue`) consumes it.
+                try? fm.removeItem(at: Engine.documents.appendingPathComponent("gameapp.boot-only"))
+            } else {
+                try? fm.removeItem(at: Engine.documents.appendingPathComponent("gameapp.continue"))
+            }
+            RunJournal.app("reprise du build de \(note.game) (\(note.continues ? "depuis l'étape \(note.stage)" : "depuis le début"), tué par la mémoire)")
             // the same inputs as the build that was killed (Shelf.startNow / BuildQueue.startNext): the title id (else the file name's), the update
             // (an imported one, else one opened in place) and the DLCs opened in place; without them the resume built another game version
             if let e = found.entry {

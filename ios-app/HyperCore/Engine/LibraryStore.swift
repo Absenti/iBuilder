@@ -85,6 +85,7 @@ final class LibraryStore: ObservableObject {
             let scannedGames = Self.scanGamesOffMain()
             let scannedImports = Self.scanImportsOffMain()
             let scannedExternals = ExternalLibrary.all()
+            let localNames = ExportedGame.isPlayer ? nil : SourceStore.readLocalGameNames()
             await MainActor.run {
                 guard let self, self.refreshGeneration == gen else { return }
                 self.freeBytes = free
@@ -92,6 +93,7 @@ final class LibraryStore: ObservableObject {
                 self.imports = scannedImports
                 self.externals = scannedExternals
                 self.hasLoaded = true
+                if let localNames { SourceStore.shared.noteLocalGames(localNames) }
             }
         }
     }

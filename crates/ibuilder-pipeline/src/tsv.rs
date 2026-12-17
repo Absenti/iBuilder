@@ -152,7 +152,27 @@ pub fn last_guest_run(guest_log: &Path, tid: &str) -> String {
     });
     match found {
         Ok(Some((i, line_start))) => crate::util::read_text_from(guest_log, line_start)
-            .map(|t| t.get(i..).unwrap_or("").to_string())
+            .map(|t| {
+                let s = t.get(i..).unwrap_or("");
+                // Cut before any subsequent guest boot (`[dm] build: ` or `GUEST_RUN_BANNER`) so signals from
+                // a later game B are never attributed to game A.
+                let Some(first_nl) = s.find('\n') else {
+                    return s.to_string();
+                };
+                let rest = &s[first_nl + 1..];
+                let mut cut = rest.len();
+                let mut pos = 0usize;
+                for line in rest.split_inclusive('\n') {
+                    if line.contains("[dm] build: ")
+                        || line.contains(crate::markers::GUEST_RUN_BANNER)
+                    {
+                        cut = pos;
+                        break;
+                    }
+                    pos += line.len();
+                }
+                s[..first_nl + 1 + cut].to_string()
+            })
             .unwrap_or_default(),
         _ => String::new(),
     }
@@ -235,7 +255,26 @@ mod tests {
                 }
                 pos += line.len();
             }
-            last.map(|i| text[i..].to_string()).unwrap_or_default()
+            last.map(|i| {
+                let s = &text[i..];
+                let Some(first_nl) = s.find('\n') else {
+                    return s.to_string();
+                };
+                let rest = &s[first_nl + 1..];
+                let mut cut = rest.len();
+                let mut rpos = 0usize;
+                for line in rest.split_inclusive('\n') {
+                    if line.contains("[dm] build: ")
+                        || line.contains(crate::markers::GUEST_RUN_BANNER)
+                    {
+                        cut = rpos;
+                        break;
+                    }
+                    rpos += line.len();
+                }
+                s[..first_nl + 1 + cut].to_string()
+            })
+            .unwrap_or_default()
         }
         let d = TempDir::new("guestrun");
         let p = d.join("gameapp.guest.log");
@@ -344,5 +383,19 @@ mod tests {
         assert!(g.get("nope").is_err());
         assert_eq!(g.get_or("nope", "d"), "d");
         assert_eq!(g.int("mem_reserve").unwrap(), 0x1_4000_0000);
+    }
+
+    #[test]
+    fn last_guest_run_stops_before_subsequent_game_boot() {
+        let d = TempDir::new("last-guest-cut");
+        let log = d.join("guest.log");
+        write(
+            &log,
+            "[dm] build: 1 profile 0100AAAA00000000\nline-a\n==== guest output, pid 2 ====\n[dm] build: 1 profile 0100BBBB00000000\nline-b\n",
+        );
+        let got = last_guest_run(&log, "0100AAAA00000000");
+        assert!(got.contains("line-a"), "{got}");
+        assert!(!got.contains("line-b"), "{got}");
+        assert!(!got.contains("0100BBBB00000000"), "{got}");
     }
 }

@@ -261,6 +261,22 @@ private func testSigningInspector() {
     )
     check(missingEnt.hasMismatch && missingEnt.isExpiringSoon && !missingEnt.isExpired, "mismatch & expiring soon")
     checkEqual(missingEnt.increasedMemorySummary, "non (absent du profil)", "increasedMemorySummary false")
+
+    // the kernel's answer wins over the executable's file (LiveContainer: the file asks for rights the host does not have)
+    checkEqual(missingEnt.increasedMemory(file: 1), false, "kernel says no, the file says yes: no")
+    checkEqual(missingEnt.extendedAddressing(file: 1), true, "nothing from the kernel: the file's answer")
+    check(missingEnt.extendedAddressing(file: -1) == nil, "nothing readable: unknown")
+    checkEqual(missingEnt.extendedAddressingSummary, "illisible", "extendedAddressingSummary unknown")
+
+    // « Play in iBuilder »
+    func play(_ h: CertTeamCheck.CertHealth, _ env: String = "") -> Bool? { CertTeamCheck.playInApp(health: h, relaxedEnv: env).can }
+    checkEqual(play(.valid(team: "T")), true, "a valid certificate plays in the app")
+    for h in [CertTeamCheck.CertHealth.missing, .expired, .distribution, .wrongTeam(cert: "A", app: "B")] {
+        checkEqual(play(h), false, "\(h) does not play in the app")
+        checkEqual(play(h, "jit"), true, "\(h) plays with JIT")
+    }
+    check(play(.presentUnknown) == nil, "an unverifiable certificate is not promised")
+    check(CertTeamCheck.playInApp(health: .missing, relaxedEnv: "trollstore").label.contains("TrollStore"), "the label names TrollStore")
 }
 
 // MARK: - CertTeamCheck Tests
@@ -2243,13 +2259,24 @@ func testHostCapabilities() {
     checkEqual(symbols.filter { HostCapabilities.noteText($0) == nil }, [], "capabilities: every contract symbol has a note in the app")
     // fill: a 16:9 layer covering the screen, centred; fit: the screen itself
     let phone = CGRect(x: 0, y: 0, width: 2532, height: 1170)
-    checkEqual(PictureFitFallback.frame(in: phone, fill: false), phone, "fit: the bounds")
-    let f = PictureFitFallback.frame(in: phone, fill: true)
+    checkEqual(PictureFitFallback.frame(in: phone, mode: .fit), phone, "fit: the bounds")
+    let f = PictureFitFallback.frame(in: phone, mode: .fill)
     check(abs(f.width - 2532) < 0.01 && abs(f.height - 2532 * 9 / 16) < 0.01 && abs(f.midY - 585) < 0.01, "fill on a wide screen: full width, taller (\(f))")
     let ipad = CGRect(x: 0, y: 0, width: 1024, height: 768)
-    let g = PictureFitFallback.frame(in: ipad, fill: true)
+    let g = PictureFitFallback.frame(in: ipad, mode: .fill)
     check(abs(g.height - 768) < 0.01 && abs(g.width - 768 * 16 / 9) < 0.01 && abs(g.midX - 512) < 0.01, "fill on a 4:3 screen: full height, wider (\(g))")
-    checkEqual(PictureFitFallback.frame(in: .zero, fill: true), .zero, "fill: empty bounds unchanged")
+    checkEqual(PictureFitFallback.frame(in: .zero, mode: .fill), .zero, "fill: empty bounds unchanged")
+    checkEqual(PictureFitFallback.frame(in: ipad, mode: .fill, aspect: 4.0 / 3.0), ipad, "fill: a game that draws 4:3 is not cropped on a 4:3 screen")
+    // stretch: the whole screen, its drawable keeping the picture's shape; in landscape only
+    checkEqual(PictureFitFallback.frame(in: ipad, mode: .stretch), ipad, "stretch: the bounds")
+    check(PictureFitFallback.stretches(.stretch, in: ipad) && !PictureFitFallback.stretches(.fill, in: ipad), "stretch: only when chosen")
+    check(!PictureFitFallback.stretches(.stretch, in: CGRect(x: 0, y: 0, width: 768, height: 1024)), "stretch: not upright")
+    checkEqual(PictureFitFallback.drawableSize(CGSize(width: 2048, height: 1536), aspect: 16.0 / 9.0), CGSize(width: 2048, height: 1152), "stretch on 4:3: no bar in the drawable")
+    checkEqual(PictureFitFallback.drawableSize(CGSize(width: 2532, height: 1170), aspect: 16.0 / 9.0), CGSize(width: 2080, height: 1170), "stretch on a phone")
+    checkEqual(PictureFitFallback.drawableSize(CGSize(width: 2048, height: 1536), aspect: 0), CGSize(width: 2048, height: 1536), "no stretch: the view's own size")
+    checkEqual(PictureMode.allCases.map(\.row), ["fit", "fill", "stretch"], "picture rows")
+    check(PictureMode(row: "stretch") == .stretch && PictureMode(row: "x") == nil, "picture row read back")
+    check(PictureMode.stretch.stepped(1) == .fit && PictureMode.fit.stepped(-1) == .stretch, "a controller goes round the three")
 }
 
 func testDecisionJournalAndCompatCard() {
@@ -2881,9 +2908,25 @@ func testLanguageChoice() {
     let hdrGame = #"{"settings":[{"env":"DM_HDR","options":[["0","Off"],["1","BT.2446"],["2","Game's HDR"]],"default":"0"}]}"#
     checkEqual(H.modes(launcherJSON: hdrSDR.data(using: .utf8)), ["0", "1"], "a game that never asks vi: no « du jeu »")
     checkEqual(H.modes(launcherJSON: hdrGame.data(using: .utf8)), ["0", "1", "2"], "a game importing QueryDisplayHdrStatus: « du jeu »")
-    checkEqual(H.effective(chosen: "2", modes: ["0", "1"]), "0", "a mode the game does not offer: Off")
+    checkEqual(H.effective(chosen: "2", modes: ["0", "1"]), "1", "a mode the game does not offer: the default")
+    checkEqual(H.effective(chosen: "0", modes: ["0", "1", "2"]), "0", "turned off by the player: stays off")
     checkEqual(H.effective(chosen: "1", modes: ["0", "1"]), "1", "an offered mode")
-    checkEqual(H.effective(chosen: nil, modes: ["0", "1", "2"]), "0", "nothing chosen: Off (the engine's default)")
+    checkEqual(H.effective(chosen: nil, modes: ["0", "1", "2"]), "2", "nothing chosen: the game's own HDR")
+    checkEqual(H.effective(chosen: nil, modes: ["0", "1"]), "1", "nothing chosen, no HDR of its own: the tone map")
+
+    typealias S = ScreenShapeLogic
+    let shape = LauncherRow(env: S.key, kind: "choice", values: ["auto", "portrait-full", "1.43", "0"], min: nil, max: nil, defaultValue: "auto")
+    let pad = CGSize(width: 1376, height: 1032), tall = CGSize(width: 1032, height: 1376), phoneUp = CGSize(width: 402, height: 874)
+    checkEqual(S.engineValue(chosen: nil, row: nil, window: pad), nil, "a game without the row: nothing set")
+    checkEqual(S.engineValue(chosen: nil, row: shape, window: pad), "1.333", "an iPad: its own shape")
+    checkEqual(S.engineValue(chosen: nil, row: shape, window: tall), "1.333", "an iPad held upright: the same")
+    checkEqual(S.engineValue(chosen: nil, row: shape, window: CGSize(width: 874, height: 402)), "0", "a phone: 16:9")
+    checkEqual(S.engineValue(chosen: "portrait-full", row: shape, window: phoneUp), "1.333", "a phone upright: 4:3")
+    checkEqual(S.engineValue(chosen: "1.43", row: shape, window: pad), "1.43", "a listed shape is kept")
+    checkEqual(S.engineValue(chosen: "0", row: shape, window: pad), "0", "16:9 chosen: kept")
+    checkEqual(S.widescreenValue(screen: CGSize(width: 2064, height: 2752)), "2752:2064", "wider format: the iPad's own ratio")
+    checkEqual(S.widescreenValue(screen: CGSize(width: 1206, height: 2622)), nil, "no such choice on a phone")
+    check(S.isScreenRatio("2752:2064") && !S.isScreenRatio("a:b") && !S.isScreenRatio("2752") && !S.isScreenRatio("0000:2064"), "a ratio in pixels")
     check(!H.screenSupportsHDR(potentialHeadroom: 1.0) && H.screenSupportsHDR(potentialHeadroom: 8.0), "an LCD screen (headroom 1): no HDR row")
     check(!G.valid("") && !G.valid("a\tb") && !G.valid("a\nb") && G.valid("zh-Hans") && G.valid("es-419"), "switch values: no tab, no line break")
 
@@ -4139,7 +4182,7 @@ private func testEnvironmentOrderingAndInGameLiveSettings() {
     let expectedLiveSetters = [
         "static func setCounterMode(",
         "static func setConsoleMode(",
-        "static func setPictureFill(",
+        "static func setPictureMode(",
         "static func setLowLatency(",
         "static func setSharpnessMilli(",
         "static func setLiveShaders(",
@@ -4177,6 +4220,17 @@ private func testEnvironmentOrderingAndInGameLiveSettings() {
         check(setAccelIdx < bootCallIdx, "bootNow sets host accelerators strictly before gameapp_run_chain")
     } else {
         check(false, "bootNow ordering markers found in ChainRunner.swift")
+    }
+
+    // the session is held only once the game is activated: the failure path before that ends with ranJournal false, which does not release it (the app then kept the screen awake)
+    for (start, reason) in [("func reassembleHost(", "réassemblage"), ("func resignFramework(", "re-signature")] {
+        if let from = chainSrc.range(of: start)?.lowerBound,
+           let activate = chainSrc.range(of: "BuildSlots.activate(titleID: tid)", range: from..<chainSrc.endIndex)?.lowerBound,
+           let hold = chainSrc.range(of: "session.hold(\"\(reason)\")", range: from..<chainSrc.endIndex)?.lowerBound {
+            check(activate < hold, "\(start)…) holds the session only after the game is activated")
+        } else {
+            check(false, "\(start)…) activation and hold found in ChainRunner.swift")
+        }
     }
 }
 
@@ -4412,7 +4466,7 @@ private func testBuiltGameOpenedInPlaceKeepsItsContainer() {
           && snapBuild.contains("snap.updateAvailableByGameId.insert(gid)"),
           "a built external game detects available imported updates")
     let unbuiltExt = hyperCoreSourceSlice("Library/Shelf.swift", from: "for ext in baseExternals {", to: "// only in a source")
-    check(unbuiltExt.contains("item.progress = chain.stageFraction") && unbuiltExt.contains("else if chain.pausedContainer == cur { item.state = .paused }"),
+    check(unbuiltExt.contains("item.progress = chain.stageFraction") && unbuiltExt.contains("else if ChainRunner.sameContainer(chain.pausedContainer, cur) { item.state = .paused }"),
           "an unbuilt external game shows progress while building and paused state when paused")
     let start = hyperCoreSourceSlice("Library/Shelf.swift", from: "private func startNow(_ item: ShelfItem", to: "func enqueue(_ item: ShelfItem")
     check(start.contains("let upd = Self.updateFile(forTitleId: tid, library: library)") && start.contains("chain.start(game: item.game, container: nil, update: upd, external: ext"),
@@ -4428,8 +4482,8 @@ private func testBuiltGameOpenedInPlaceKeepsItsContainer() {
     let queueExt = hyperCoreSourceSlice("Engine/BuildQueue.swift", from: "if let ext = library.externals.first", to: "mark(item.name, .failed")
     check(queueExt.contains("let tid = Shelf.tid(of: ext)") && queueExt.contains("Shelf.updateFile(forTitleId: tid, library: library)"),
           "BuildQueue resolves titleId from file name and imported updates for external games")
-    let partial = hyperCoreSourceSlice("System/PartialBuild.swift", from: "// the paused record goes", to: "library.refresh()")
-    check(partial.contains("if let file, ResumeBuild.shared.note?.game == file { ResumeBuild.shared.dismiss() }"),
+    let partial = hyperCoreSourceSlice("System/PartialBuild.swift", from: "// Clear pause state, resume note, and queue entry BEFORE", to: "library.refresh()")
+    check(partial.contains("if let file, ChainRunner.sameContainer(ResumeBuild.shared.note?.game, file) { ResumeBuild.shared.dismiss() }"),
           "PartialBuild dismisses ResumeBanner for external games too")
 }
 
@@ -4473,6 +4527,23 @@ private func testResumeMarksTheQueueItemOnlyWhenItStarts() {
     check(!resume.contains("queue.resumeIfPaused("), "resume no longer marks the item before the heat alert")
     let start = hyperCoreSourceSlice("Library/Shelf.swift", from: "private func startNow(_ item: ShelfItem", to: "func enqueue(_ item: ShelfItem")
     check(start.contains("queue.resumeIfPaused(file)"), "the item is running again once the build really starts")
+}
+
+private func testRefusedStartIsNotAFailedBuild() {
+    // an IPA export or a discard makes ChainRunner.start refuse: the queue's game is not at fault and must wait, not be marked failed
+    let next = hyperCoreSourceSlice("Engine/BuildQueue.swift", from: "func startNext(", to: "func start(library:")
+    if let wait = next.range(of: "if ChainRunner.startBlocker != nil {"), let run = next.range(of: "mark(item.name, .running)") {
+        check(wait.lowerBound < run.lowerBound, "the queue waits before it marks the game running")
+    } else {
+        check(false, "the queue waits while a start is refused")
+    }
+    check(next.contains("if self.autostart { self.startNext("), "stopping the queue ends the wait")
+    let resume = hyperCoreSourceSlice("System/ResumeBuild.swift", from: "HeatGate.shared.gate(note.display)", to: "queue.startHeat()")
+    if let ask = resume.range(of: "if let why = ChainRunner.startBlocker {"), let write = resume.range(of: "Self.continueRunURL") {
+        check(ask.lowerBound < write.lowerBound, "a refused resume writes no continuation and keeps its note")
+    } else {
+        check(false, "a resume checks that a build may start")
+    }
 }
 
 private func testKilledBuildResumesWithTheSameInputs() {
@@ -5010,6 +5081,48 @@ private func testCompanionChoiceOfferable() {
     check(L.offerable(baseTitleId: "0100ABCDEF012000", candidates: files, localNames: allHere, busyIds: []).isEmpty, "everything here: nothing offered")
     let n = L.counts(fromAnySource)
     check(n.updates == 1 && n.dlcs == 2, "the hint counts 1 update and 2 DLCs")
+}
+
+/// An update whose file name carries the game's id (Pokémon Violet 3.0.0 on a NAS) is offered as an update; a lone later version stays a game.
+private func testUpdateNamedWithItsGamesId() {
+    typealias L = CompanionChoiceLogic
+    let violet = "01008F6008C5E000"
+    let names = ["Pokemon Violet [01008F6008C5E000][v0].nsp", "Pokemon Violet [01008F6008C5E000][v3.0.0].nsp", "Pokémon Violet[DLC][1008f6008c5f001].nsp"]
+    func resolve(_ names: [String], local: Set<String> = []) -> [String?] {
+        L.resolvedTitleIds(names.map { ($0, GameTitleFormatter.titleId(in: $0)) }, localNames: local)
+    }
+    let ids = resolve(names)
+    checkEqual(ids, [violet, "01008F6008C5E800", "01008F6008C5F001"], "game, update named with the game's id, DLC id without its leading 0")
+    let files = zip(names, ids).map { L.Candidate(id: $0, sourceId: "nas", name: $0, display: $0, titleId: $1, size: 1) }
+    let offered = L.offerable(baseTitleId: violet, candidates: files, localNames: [names[0]], busyIds: [])
+    checkEqual(offered.map(\.kind), [.update, .dlc], "the 3.0.0 update and the DLC are offered")
+    checkEqual(L.defaultSelection(offered), [names[1], names[2]], "both are checked")
+
+    checkEqual(resolve([names[1]]), [violet], "a later version alone may be the whole game: left as it is")
+    checkEqual(resolve([names[1]], local: [names[0]]), ["01008F6008C5E800"], "the game is on the device: the NAS file is its update")
+    checkEqual(resolve([names[1]], local: [names[1]]), [violet], "its own copy on the device is not the game beside it")
+    checkEqual(resolve(["Game [0100ABCDEF012000].xci", "Game [0100ABCDEF012000][v196608].nsz"]), ["0100ABCDEF012000", "0100ABCDEF012800"], "a title version counts too")
+    checkEqual(resolve(["Game Update 1.2 [0100ABCDEF012000].nsp"]), ["0100ABCDEF012800"], "« Update » in the name is enough")
+    let whole = ["Game [0100ABCDEF012000][v0].nsp", "Game (v4.0.0 & DLC) [0100ABCDEF012000].nsp", "Game [0100ABCDEF012000][v4.0.0].xci",
+                 "Game [0100ABCDEF012000][Base + Update].nsp", "Game V3 [0100ABCDEF012000].nsp", "Game [0100ABCDEF012000][v1.0.0].nsp"]
+    checkEqual(resolve(whole), whole.map { _ in "0100ABCDEF012000" }, "whole games are never taken for updates")
+    // a title that ends with « V3 »: its version is the one in brackets, or the dotted one
+    let v3 = ["Danganronpa V3 [0100ABCDEF012000][v1.0.0].nsp", "Danganronpa V3 v1.0.0 [0100ABCDEF012000].nsp", "Danganronpa V3 [0100ABCDEF012000].xci"]
+    checkEqual(resolve(v3), v3.map { _ in "0100ABCDEF012000" }, "« V3 » in a title is not a version")
+    checkEqual(resolve([v3[0], "Danganronpa V3 [0100ABCDEF012000][v1.0.1].nsp"]), ["0100ABCDEF012000", "0100ABCDEF012800"], "its real update still is one")
+    checkEqual(L.version(in: v3[1]), L.Version(raw: false, parts: [1, 0, 0]), "the dotted version wins over « V3 »")
+    checkEqual(L.version(in: "Danganronpa V3 v131072.nsp"), L.Version(raw: true, parts: [131072]), "so does a title version")
+    // a game built here: by the file it came from, else by its folder's id
+    let built = L.localGameName(entry: violet, sourceNote: names[1] + "\n")
+    checkEqual(resolve([names[1]], local: [built]), [violet], "the NAS file a built game came from is that game, not its update")
+    checkEqual(resolve([names[1]], local: [L.localGameName(entry: violet, sourceNote: names[0])]), ["01008F6008C5E800"], "built from the first version: an update")
+    checkEqual(L.localGameName(entry: violet, sourceNote: nil), violet, "no source note: the folder's id")
+    checkEqual(L.localGameName(entry: violet, sourceNote: "Violet.nsp"), violet, "a source with no id: the folder's id")
+    let refresh = hyperCoreSourceSlice("Engine/LibraryStore.swift", from: "func refresh() {", to: "// MARK: - Scanning")
+    check(refresh.contains("SourceStore.shared.noteLocalGames(localNames)"), "an import or a deletion reads the NAS files' ids again")
+    checkEqual(resolve(["No id v2.0.0.nsp", "Game [0100ABCDEF012800][v65536].nsp"]), [nil, "0100ABCDEF012800"], "no id, or the right one: unchanged")
+    check(L.hasLocalOrActiveUpdate(baseTitleId: violet, localNames: [names[1]], activeTitleIds: []), "the downloaded 3.0.0 counts as a local update")
+    check(!L.hasLocalOrActiveUpdate(baseTitleId: violet, localNames: [names[0]], activeTitleIds: []), "the game itself does not")
 }
 
 /// Demande du propriétaire: the store asks before it queues companions, the root presents the choice in every layout, the failed ones are offered
@@ -5627,6 +5740,7 @@ enum HyperCoreLogicTests {
         testAutoSavePickerStaysWithAnUnusableSource()
         testSaveSyncCheckKeepsItsBannerWhenTheNASIsUnreachable()
         testResumeMarksTheQueueItemOnlyWhenItStarts()
+        testRefusedStartIsNotAFailedBuild()
         testKilledBuildResumesWithTheSameInputs()
         testBackgroundBuildQueueHandoffAndForegroundResubmit()
         testQuitSilencesGameLifecycle()
@@ -5647,6 +5761,7 @@ enum HyperCoreLogicTests {
         testUpstreamProfileCacheClearWaitsForIdle()
         testCompanionChoiceDefaultsAndTotal()
         testCompanionChoiceOfferable()
+        testUpdateNamedWithItsGamesId()
         testCompanionChoiceWiring()
         testArm32DownloadDecisionAllScenarios()
         testPlayConfigRefresh()

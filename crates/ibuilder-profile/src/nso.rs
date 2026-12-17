@@ -212,6 +212,13 @@ pub fn load<R: ReadAt + ?Sized>(src: &R, name: &str) -> Result<Module> {
             "{name}: the segments span {end:#x} bytes, more than a file of {len:#x} bytes can fill (a gap of zeros between them)"
         ));
     }
+    // the ratio above still lets a small file ask for 2 GiB (ZBIC, 32768:1): the same limit as the rest of the toolchain, before the allocation
+    if end > ibuilder_nso::MAX_IMAGE_SIZE {
+        return fmt_err(format!(
+            "{name}: the segments span {end:#x} bytes, more than the {:#x} an NSO image may take",
+            ibuilder_nso::MAX_IMAGE_SIZE
+        ));
+    }
     let mut img = vec![0u8; end as usize];
     for i in 0..3 {
         let (fo, mo, sz) = stored[i];

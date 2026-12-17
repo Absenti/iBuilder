@@ -80,12 +80,26 @@ impl Arm32Report {
     }
 }
 
-/// Decompress only `.text` from an NSO0 so `arm32_thumb` can scan for Thumb roots without
-/// duplicating the full image decompression.
-fn extract_nso_text(nso: &[u8], module: &str) -> Res<Vec<u8>> {
-    let parsed = ibuilder_nso::load(nso, module)?;
-    let end = (parsed.text_end() as usize).min(parsed.image.len());
-    Ok(parsed.image[..end].to_vec())
+/// Materialize an uncompressed NSO0 buffer from `nso_bytes` and its already-decompressed
+/// `parsed.image` when the input uses ZBIC/zstd compression (flag bit 7), which the C
+/// translator's embedded LZ4-only decompressor does not decode.
+fn unpack_zbic_nso(nso_bytes: &[u8], parsed: &ibuilder_nso::Module) -> Res<Vec<u8>> {
+    let mut out = Vec::with_capacity(0x100 + parsed.image.len());
+    out.extend_from_slice(&nso_bytes[..0x100]);
+    let flags = u32::from_le_bytes(out[0x0C..0x10].try_into().unwrap());
+    let new_flags = flags & !((1u32 << 0) | (1u32 << 1) | (1u32 << 2) | (1u32 << 7));
+    out[0x0C..0x10].copy_from_slice(&new_flags.to_le_bytes());
+    for i in 0..3 {
+        let mo = u32::from_le_bytes(out[0x14 + i * 0x10..0x18 + i * 0x10].try_into().unwrap());
+        let sz = u32::from_le_bytes(out[0x18 + i * 0x10..0x1C + i * 0x10].try_into().unwrap());
+        let fo = 0x100u32
+            .checked_add(mo)
+            .ok_or_else(|| Fail::new("arm32_xlate: ZBIC segment offset overflow"))?;
+        out[0x10 + i * 0x10..0x14 + i * 0x10].copy_from_slice(&fo.to_le_bytes());
+        out[0x60 + i * 4..0x64 + i * 4].copy_from_slice(&sz.to_le_bytes());
+    }
+    out.extend_from_slice(&parsed.image);
+    Ok(out)
 }
 
 /// Translate a 32-bit Switch NSO (`nso_bytes`) to `<out_dir>/<module>.{bin,tr.bin,tr.idx,fixups.tsv}`.
@@ -93,9 +107,19 @@ pub fn translate_nso(nso_bytes: &[u8], out_dir: &Path, module: &str) -> Res<Arm3
     if nso_bytes.len() < 0x100 || &nso_bytes[..4] != b"NSO0" {
         return Err(Fail::new(format!("arm32_xlate: {module} is not an NSO0")));
     }
-    let text = extract_nso_text(nso_bytes, module)?;
-    let thumb_buf = arm32_thumb::lower_thumb_records(&text)
+    let parsed = ibuilder_nso::load(nso_bytes, module)?;
+    let end = (parsed.text_end() as usize).min(parsed.image.len());
+    let text = &parsed.image[..end];
+    let thumb_buf = arm32_thumb::lower_thumb_records(text)
         .map_err(|e| Fail::new(format!("arm32_thumb ({module}): {e}")))?;
+
+    let flags = u32::from_le_bytes(nso_bytes[0x0C..0x10].try_into().unwrap());
+    let unpacked_buf = if (flags & (1u32 << 7)) != 0 {
+        Some(unpack_zbic_nso(nso_bytes, &parsed)?)
+    } else {
+        None
+    };
+    let nso_for_c: &[u8] = unpacked_buf.as_deref().unwrap_or(nso_bytes);
 
     let prefix = out_dir.join(module);
     let prefix_c = CString::new(prefix.to_string_lossy().as_bytes())
@@ -112,8 +136,8 @@ pub fn translate_nso(nso_bytes: &[u8], out_dir: &Path, module: &str) -> Res<Arm3
         let _guard = XLATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             ib_arm32_xlate_nso(
-                nso_bytes.as_ptr(),
-                nso_bytes.len(),
+                nso_for_c.as_ptr(),
+                nso_for_c.len(),
                 prefix_c.as_ptr(),
                 if thumb_buf.is_empty() {
                     std::ptr::null()

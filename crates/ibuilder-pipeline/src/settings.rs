@@ -26,6 +26,7 @@ pub fn game_setting(key: &str, value: &str) -> Option<(&'static str, String)> {
         ("fps", "60") => hit("DM_FPS_TARGET", "60"),
         ("picture", "fill") => hit("DM_PICTURE_FIT", "fill"),
         ("picture", "fit") => hit("DM_PICTURE_FIT", "fit"),
+        ("picture", "stretch") => hit("DM_PICTURE_FIT", "stretch"),
         ("show_fps", "1") => hit("DM_SHOW_FPS", "1"),
         ("show_fps", "0") => hit("DM_SHOW_FPS", "0"),
         ("upscaler", "off") => hit("DM_PRESENT_UPSCALE", "off"),
@@ -429,7 +430,7 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
 pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 64] = [
     ("mode", &["handheld", "docked"]),
     ("fps", &["30", "40", "60"]),
-    ("picture", &["fill", "fit"]),
+    ("picture", &["fill", "fit", "stretch"]),
     ("show_fps", &["1", "0"]),
     ("upscaler", &["off", "metalfx_quality", "metalfx_balanced", "metalfx_performance", "metalfx_auto", "metalfx_game", "metalfx_temporal"]),
     ("render_scale", &["1.0", "0.75", "0.67", "0.65", "0.59", "0.5", "0.4", "0.33", "1.25", "1.5", "2.0"]),

@@ -99,7 +99,7 @@ enum StorageOptimizer {
     /// The title id of the build `extract/` and `profile.tsv` belong to.
     nonisolated static func extractionTitle(in docs: URL) -> String? {
         let url = docs.appendingPathComponent("profile.tsv")
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        guard let text = Engine.readCappedString(at: url, maxBytes: 1_048_576) else { return nil }
         guard let line = text.split(separator: "\n").first(where: { $0.hasPrefix("title_id\t") }) else { return nil }
         return line.split(separator: "\t").dropFirst().first.map { String($0).uppercased() }
     }
@@ -252,12 +252,16 @@ enum StorageOptimizer {
         let freed = await Task.detached(priority: .utility) { () -> Int64 in
             let fm = FileManager.default
             var n: Int64 = 0
-            for f in folders { n += size(f); try? fm.removeItem(at: f) }
+            for f in folders {
+                let sz = size(f)
+                if (try? fm.removeItem(at: f)) != nil { n += sz }
+            }
             for f in files {
                 let p = f.path
                 if f.pathExtension.lowercased() == "part", p.contains("/tmp/sftp/") || p.contains("/tmp/lan/"),
                    transfersRunning || Date().timeIntervalSince(newestModification(f)) < 3600 { continue }
-                n += size(f); try? fm.removeItem(at: f)
+                let sz = size(f)
+                if (try? fm.removeItem(at: f)) != nil { n += sz }
             }
             return n
         }.value

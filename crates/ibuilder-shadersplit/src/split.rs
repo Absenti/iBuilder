@@ -729,38 +729,61 @@ pub fn split(
     let memo = match opts.memo_dir {
         Some(d) => {
             let m = JobMemo::open(d).map_err(io)?;
+            let file_content_tag = |p: &Path| -> (u64, u64) {
+                use sha2::{Digest, Sha256};
+                const FOUR: u64 = 4 * 1024 * 1024;
+                let Ok(meta) = fs::metadata(p) else {
+                    return (0, 0);
+                };
+                let len = meta.len();
+                let Ok(mut f) = fs::File::open(p) else {
+                    return (len, 0);
+                };
+                let mut h = Sha256::new();
+                let mut buf = vec![0u8; (len.min(FOUR)) as usize];
+                let mut read_chunk = |f: &mut fs::File, h: &mut Sha256| {
+                    let mut got = 0usize;
+                    while got < buf.len() {
+                        match std::io::Read::read(f, &mut buf[got..]) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => got += n,
+                        }
+                    }
+                    h.update(&buf[..got]);
+                };
+                read_chunk(&mut f, &mut h);
+                if len > 2 * FOUR {
+                    let _ = std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(len - FOUR));
+                }
+                if len > FOUR {
+                    read_chunk(&mut f, &mut h);
+                }
+                let digest = h.finalize();
+                let sig = u64::from_le_bytes(digest[..8].try_into().unwrap());
+                (len, sig)
+            };
             let mut fp_inputs: Vec<(String, u64, u64)> = Vec::new();
             for (i, (romfs, mainnso)) in opts.versions.iter().enumerate() {
                 for (tag, p) in [
                     (format!("v{i}:romfs"), *romfs),
                     (format!("v{i}:main"), *mainnso),
                 ] {
-                    let meta = fs::metadata(p).ok();
-                    let len = meta.as_ref().map(|x| x.len()).unwrap_or(0);
-                    let mtime = meta
-                        .as_ref()
-                        .and_then(|x| x.modified().ok())
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
+                    let (len, sig) = file_content_tag(p);
                     // the file's name, not its absolute path: the app's container path changes with a reinstall, and the memo of the same files must stay (review C-4)
                     let name = p
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    fp_inputs.push((format!("{tag}:{name}"), len, mtime));
+                    fp_inputs.push((format!("{tag}:{name}"), len, sig));
                 }
             }
             for (i, d_root) in opts.dlc.iter().enumerate() {
-                let meta = fs::metadata(d_root).ok();
-                let len = meta.as_ref().map(|x| x.len()).unwrap_or(0);
-                let mtime = meta
-                    .as_ref()
-                    .and_then(|x| x.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                fp_inputs.push((format!("dlc{i}:{}", d_root.display()), len, mtime));
+                let (len, sig) = file_content_tag(d_root);
+                let name = d_root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                fp_inputs.push((format!("dlc{i}:{name}"), len, sig));
             }
             let fp_refs: Vec<(&str, u64, u64)> = fp_inputs
                 .iter()

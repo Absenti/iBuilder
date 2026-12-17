@@ -103,7 +103,7 @@ struct BuildScreen: View {
             ? [String(localized: "Profil"), String(localized: "Réécriture"), String(localized: "Shaders"), String(localized: "Signature")]
             : [String(localized: "Lecture"), String(localized: "Réécriture"), String(localized: "Shaders"), String(localized: "Signature"), String(localized: "Jeu")]
     }
-    private var paused: Bool { !chain.running && chain.pausedContainer != nil && chain.pausedContainer == chain.currentContainer }
+    private var paused: Bool { !chain.running && chain.pausedContainer != nil && ChainRunner.sameContainer(chain.pausedContainer, chain.currentContainer) }
     /// The outcome of the last BUILD: a hot re-assembly's `lastRC` says nothing about it.
     private var lastBuildRC: Int32? { chain.lastRunWasReassembly ? nil : chain.lastRC }
     private var continuing: Bool { !chain.running && lastBuildRC == 75 }
@@ -329,8 +329,8 @@ struct BuildScreen: View {
                 Text(clockNote(left: left, rate: est.ratePerSec, elapsed: elapsed, now: now)).font(Theme.body(12)).foregroundStyle(Theme.muted).lineLimit(2)
             }
             card("Mémoire") {
-                check(haveInfo && info.increased_memory == 1, "RAM débloquée", "RAM non débloquée")
-                check(haveInfo && info.extended == 1, "Adressage étendu", "Adressage non étendu")
+                check(SigningInspector.current.increasedMemory(file: haveInfo ? info.increased_memory : -1) == true, "RAM débloquée", "RAM non débloquée")
+                check(SigningInspector.current.extendedAddressing(file: haveInfo ? info.extended : -1) == true, "Adressage étendu", "Adressage non étendu")
                 Text(chain.running ? Engine.memoryLine : "").font(.system(size: 10, design: .monospaced)).foregroundStyle(Theme.muted).lineLimit(3)
                     .accessibilityIdentifier("build-memory-line")
             }

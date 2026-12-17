@@ -149,7 +149,7 @@
 "10 dernières minutes, un zip" = "last 10 minutes, one zip";
 "16 ms" = "16 ms";
 "16:10" = "16:10";
-"16:9 : conserve toute l'image du jeu" = "16:9: keeps the full game picture";
+"Toute l'image du jeu, avec des bandes si besoin" = "The whole game picture, with bars if needed";
 "19.5:9" = "19.5:9";
 "2 niveaux" = "2 levels";
 "21:9" = "21:9";
@@ -1008,7 +1008,8 @@
 "Plafond mémoire" = "Memory ceiling";
 "Planifier la préparation des shaders" = "Schedule shader preparation";
 "Planifié, mais la file de préparation est vide : ajoute un jeu depuis sa page." = "Scheduled, but the preparation queue is empty: add a game from its page.";
-"Plein" = "Fill";
+"Étirée" = "Stretched";
+"Étirer à l'écran" = "Stretch to screen";
 "Plus grand espace d'adresses" = "Larger address space";
 "Plus grand trou : EVA non" = "Largest gap: EVA no";
 "Plus grand trou : EVA oui" = "Largest gap: EVA yes";
@@ -1687,7 +1688,7 @@
 "Équilibré" = "Balanced";
 "Étape 2 terminée" = "Stage 2 finished";
 "État" = "Status";
-"Étend le ratio 16:9 natif vers un format plus large (expérimental, selon le jeu). Nécessite de reconstruire le jeu (étape 2)." = "Extends the native 16:9 aspect ratio to a wider format (experimental, game-dependent). Requires rebuilding the game (stage 2).";
+"Le jeu montre plus de décor, à la forme choisie, au lieu du 16:9 (expérimental, selon le jeu). « Écran » prend la forme de cet iPad. Règle aussi le cadrage sur « Étirée » pour garder les bonnes proportions. Nécessite de reconstruire le jeu (étape 2)." = "The game shows more of the scene, in the chosen shape, instead of 16:9 (experimental, game-dependent). « Screen » takes the shape of this iPad. Also sets the framing to « Stretched » to keep the right proportions. Requires rebuilding the game (stage 2).";
 "à continuer" = "to continue";
 "à câbler" = "to wire";
 "à câbler : %@" = "to wire: %@";
@@ -2034,7 +2035,7 @@
 "Aucun moteur installé n'est actif." = "No installed engine is active.";
 "Aucune décision enregistrée pour l'instant." = "No decision recorded yet.";
 "Aucune partie mesurée sur cet appareil." = "No session measured on this device.";
-"Cadrage (ajuster / remplir)" = "Framing (fit / fill)";
+"Cadrage (ajuster / remplir / étirer)" = "Framing (fit / fill / stretch)";
 "Ce que le moteur exporte, lu dans son fichier sans le lancer. « Exportée » veut dire présente dans ce moteur, pas qu'elle fonctionne." = "What the engine exports, read from its file without running it. “Exported” means present in this engine, not that it works.";
 "Choix du moteur" = "Engine choice";
 "Copier le rapport" = "Copy the report";
@@ -2245,7 +2246,7 @@
 /* « HDR » and « Langue du jeu » rows of the game sheet */
 "Ce jeu n'existe qu'en une seule langue : il n'y a rien à choisir." = "This game ships in a single language: there is nothing to choose.";
 "HDR" = "HDR";
-"Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement." = "A brighter picture on an HDR screen. « Auto » converts the game's picture to HDR; « Game's » uses the HDR the game draws itself (only games that support it). Uses a little more battery. Applies at the next launch.";
+"Image plus lumineuse sur un écran HDR. Activé par défaut. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement." = "A brighter picture on an HDR screen. On by default. « Auto » converts the game's picture to HDR; « Game's » uses the HDR the game draws itself (only games that support it). Uses a little more battery. Applies at the next launch.";
 "Le choix apparaît après la construction du jeu : la liste des langues est lue dans ses fichiers." = "The choice appears once the game is built: the list of languages is read from its files.";
 "0,2" = "0.2";
 "0,35" = "0.35";
@@ -2693,3 +2694,37 @@
 "met en pause ou reprend le préchauffage des pipelines" = "pauses or resumes pipeline prewarming";
 "couche NVN live, une fois" = "live NVN layer, once";
 "écrit la sauvegarde avant la suspension" = "writes the save before suspension";
+"oui, tant que le JIT est actif" = "yes, while JIT is active";
+"oui, sans certificat (%@)" = "yes, without a certificate (%@)";
+"non : aucun certificat importé" = "no: no certificate imported";
+"non : certificat expiré" = "no: certificate expired";
+"non : pas le certificat qui a signé l'app" = "no: not the certificate that signed the app";
+"non : certificat Distribution" = "no: Distribution certificate";
+"à confirmer en lançant un jeu" = "to confirm by launching a game";
+"Ces droits viennent du certificat qui a installé l'app. Dans LiveContainer, ce sont ceux de LiveContainer." = "These rights come from the certificate that installed the app. In LiveContainer, they are LiveContainer's.";
+
+/* Library/Shelf.swift:829 */
+"« %@ » n'est plus le jeu actif : relance-le pour le préparer." = "“%@” is no longer the active game: launch it again to prepare it.";
+
+/* System/SideStoreCertImport.swift:377 */
+"Ce fichier .p12 est invalide ou illisible : rien n'a été importé, ton certificat actuel est conservé." = "This .p12 file is invalid or unreadable: nothing was imported, and your current certificate is kept.";
+
+/* Library/Shelf.swift:727 */
+"Écartement d'un build partiel en cours : réessaie dans un instant." = "Discarding a partial build: try again in a moment.";
+
+/* Library/Shelf.swift:731 */
+"Un export IPA est en cours : attends sa fin avant de lancer un build." = "An IPA export is in progress: wait for it to finish before starting a build.";
+
+/* Library/Shelf.swift:750 */
+"Le fichier externe « %@ » est introuvable : réimporte-le ou sélectionne-le à nouveau." = "The external file “%@” could not be found: re-import it or pick it again.";
+
+/* Library/Shelf.swift:774 */
+"La vérification des shaders du démarrage se termine encore : réessaie dans un instant." = "Startup shader verification is still finishing: try again in a moment.";
+
+/* Library/Shelf.swift:778 */
+"Un export IPA est en cours : attends sa fin avant de lancer un jeu." = "An IPA export is in progress: wait for it to finish before launching a game.";
+"Toute l'image sur tout l'écran, un peu déformée" = "The whole picture on the whole screen, slightly distorted";
+"« Ajustée » : toute l'image, avec des bandes noires si l'écran n'a pas sa forme. « Remplie » : tout l'écran, les bords de l'image sont coupés. « Étirée » : toute l'image sur tout l'écran, un peu déformée. Se change aussi pendant la partie." = "« Fit »: the whole picture, with black bars if the screen has another shape. « Fill »: the whole screen, the picture's edges are cut off. « Stretched »: the whole picture on the whole screen, slightly distorted. Can also be changed while playing.";
+"lit la forme de l'image du jeu" = "reads the shape of the game's picture";
+"lit le cadrage courant" = "reads the current framing";
+"cadrage ajuster/remplir/étirer, en jeu" = "fit/fill/stretch framing, in game";

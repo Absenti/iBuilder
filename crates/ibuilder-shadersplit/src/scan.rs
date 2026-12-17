@@ -1478,7 +1478,7 @@ fn scan_file_in(cx: &Ctx<'_>, f: &FileRef) -> Res<FileResult> {
     // a big file nothing at its start opens is searched in chunks: it is read whole only when a container magic is in it. A Unity serialized file of any size is read the same way
     // (through its tables and the objects of the classes asked for): the same readers run on the same bytes, without holding the whole file for each of the threads
     if !zstd_head
-        && plain_start(&head, rel)
+        && plain_start(&src.read(0, 256).unwrap_or_else(|_| head.clone()), rel)
         && (big || is_plain_serialized(&src, &head))
         && !is_shadercache_nx_src(&src)
     {
@@ -1524,7 +1524,7 @@ fn plain_start(head: &[u8], rel: &str) -> bool {
         || crate::codecs::signed(head)
         || crate::codecs::named(rel)
         || h(0, 3) == b"XNB"
-        || h(0, 8) == b"UnityFS\0")
+        || head.windows(8).any(|w| w == b"UnityFS\0"))
 }
 
 /// `ue3_shared_cache(d, path, rel)` (ba15f55d): the UNIS records of `GlobalShaderCache-<platform>.bin` and `RefShaderCache-<platform>.upk` beside `UniShaderBuffer-<platform>.upk`, each
@@ -1585,6 +1585,75 @@ fn is_plain_serialized(src: &dyn Source, head: &[u8]) -> bool {
             .unwrap_or(false)
 }
 
+/// Header-only check matching `nvn::roulibr_table` without loading a large file into memory.
+fn roulibr_table_head(hdr: &[u8], file_len: u64) -> bool {
+    if hdr.len() < 0x20 || file_len < 0x20 {
+        return false;
+    }
+    let cnt = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+    let one = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+    let tl = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+    if one != 1
+        || cnt == 0
+        || cnt > 64
+        || tl != 16 + 16 * cnt
+        || (tl as u64) > file_len
+        || tl > hdr.len()
+    {
+        return false;
+    }
+    for i in 0..cnt {
+        let base = 16 + 16 * i;
+        let c = u32::from_le_bytes(hdr[base..base + 4].try_into().unwrap()) as u64;
+        let cl = u32::from_le_bytes(hdr[base + 4..base + 8].try_into().unwrap()) as u64;
+        let kl = u32::from_le_bytes(hdr[base + 8..base + 12].try_into().unwrap()) as u64;
+        let z = u32::from_le_bytes(hdr[base + 12..base + 16].try_into().unwrap());
+        if z != 0
+            || (c & 3) != 0
+            || c < tl as u64
+            || c.checked_add(0x48).is_none_or(|e| e > file_len)
+            || c.checked_add(cl)
+                .and_then(|e| e.checked_add(kl))
+                .is_none_or(|e| e > file_len)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Header + positioned magic check matching `nvn::nvn_loose_spans` without loading a large file into memory.
+fn nvn_loose_head(h48: &[u8], src: &dyn Source) -> bool {
+    let file_len = src.len();
+    if h48.len() < 0x14 || file_len < 0x14 {
+        return false;
+    }
+    let cn = u32::from_le_bytes(h48[0..4].try_into().unwrap()) as u64;
+    let co = u32::from_le_bytes(h48[4..8].try_into().unwrap()) as u64;
+    let kn = u32::from_le_bytes(h48[8..12].try_into().unwrap()) as u64;
+    let ko = u32::from_le_bytes(h48[12..16].try_into().unwrap()) as u64;
+    let (Some(c_end), Some(k_end)) = (co.checked_add(cn), ko.checked_add(kn)) else {
+        return false;
+    };
+    if cn < 0x760
+        || kn < 4
+        || co < 0x10
+        || ko < 0x10
+        || c_end > file_len
+        || k_end > file_len
+        || !(c_end <= ko || k_end <= co)
+    {
+        return false;
+    }
+    let Ok(cm) = src.read(co, 4) else {
+        return false;
+    };
+    let Ok(km) = src.read(ko, 4) else {
+        return false;
+    };
+    cm == CTL_MAGIC && (km == GFX_MAGIC || km == crate::ctl::CS_MAGIC)
+}
+
 /// The tail of `scan_file_in` for a big file whose start is plain: a Unity serialized file is read through its tables, anything else is searched for the container magics first
 fn scan_plain_big(
     cx: &Ctx<'_>,
@@ -1621,9 +1690,9 @@ fn scan_plain_big(
             Err(e) => Err(e),
         };
     }
-    // BNSH, BAHS, a GLSLC output, MGFX, Needle, Ninty_NX, NVNsh, and 'Yaz0' for a SARC
+    // BNSH, BAHS, a GLSLC output, MGFX, Needle, Ninty_NX, NVNsh, and 'Yaz0' / zstd / CTL_MAGIC for a SARC
     let sumo = sumo_nx();
-    let ns: [&[u8]; 10] = [
+    let ns: [&[u8]; 11] = [
         b"BNSH\0\0\0\0",
         b"BAHS",
         &GLSLC_MAGIC,
@@ -1634,19 +1703,27 @@ fn scan_plain_big(
         crate::nsgz::NSGZ,
         b"Yaz0",
         &ZSTD_MAGIC,
+        &CTL_MAGIC,
     ];
     let seen = contains_each(src, &ns).map_err(ioerr)?;
     let pre = |a: usize| sl(head, 0, a);
+    let is_roulibr = src
+        .read(0, 16 + 16 * 64)
+        .ok()
+        .is_some_and(|hdr| roulibr_table_head(&hdr, src.len()));
+    let is_nvn_loose = nvn_loose_head(&h48, src);
     let by_head = pre(4) == b"MSHD"
         || pre(4) == b"NDSR"
         || (pre(4) == b"NARC" && sl(head, 4, 6) == b"\xfe\xff")
         || pre(4) == b"NDVE"
+        || is_roulibr
+        || is_nvn_loose
         || is_pacx4(head)
         || pre(8) == crate::archive::PACX402
         || pre(8) == SUMO_MUX
         || pre(12) == crate::forge::ANVIL_CODE;
-    // a SARC may hold Yaz0 or zstd members (6b352934)
-    let sarc_yaz = pre(4) == b"SARC" && (seen[8] || seen[9]);
+    // a SARC may hold Yaz0, zstd, or CTL_MAGIC members (6b352934 / Rouleau)
+    let sarc_yaz = pre(4) == b"SARC" && (seen[8] || seen[9] || seen[10]);
     if !(seen[..8].iter().any(|&b| b) || by_head || sarc_yaz) {
         return Ok(FileResult::empty(rel));
     }

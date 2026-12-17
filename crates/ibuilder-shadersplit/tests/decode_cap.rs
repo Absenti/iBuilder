@@ -4,8 +4,8 @@
 
 use ibuilder_shadersplit::Failure;
 use ibuilder_shadersplit::archive::{
-    SNOWDROP_ZLIB_MAX_RAW, lz4_frame_capped, snowdrop_shaders, snowdrop_zlib_capped, unsized_frame,
-    xnb_decompress,
+    SNOWDROP_ZLIB_MAX_RAW, lz4_frame_capped, nested_zstd, nested_zstd_capped, snowdrop_shaders,
+    snowdrop_zlib_capped, unsized_frame, xnb_decompress,
 };
 use ibuilder_shadersplit::ctl::KeyRules;
 use ibuilder_shadersplit::inflate::{self, MAX_DECODED, Wrap, cap_error};
@@ -77,13 +77,19 @@ fn a_zlib_bomb_stops_at_the_cap_and_nothing_under_it_changes() {
     // a truncated stream is still `Ok` with `eof == false` under the cap, as in Python
     let cut = inflate::run_capped(&c[..c.len() - 3], Wrap::Zlib, None, 8 << 20).unwrap();
     assert!(!cut.eof);
-    // an explicit `max_out` is the caller's own limit, not the cap: it still stops where it was asked to
+    // an explicit `max_out` under the cap still stops where it was asked to
     assert_eq!(
-        inflate::run_capped(&c, Wrap::Zlib, Some(100), 10)
+        inflate::run_capped(&c, Wrap::Zlib, Some(100), 200)
             .unwrap()
             .out
             .len(),
         100
+    );
+    // an explicit `max_out` above the cap cannot bypass the cap
+    assert!(
+        inflate::run_capped(&c, Wrap::Zlib, Some(100), 10)
+            .unwrap_err()
+            .contains("10 bytes")
     );
     // zlib_decompress goes through the same cap
     assert_eq!(inflate::zlib_decompress(&c).unwrap().len(), 4 << 20);
@@ -298,4 +304,50 @@ fn a_size_prefixed_lz4_frame_under_the_cap_is_decoded_as_before() {
         with_cx(|cx| unsized_frame(cx, &d, "/x.cmp").map(|c| c.into_owned())).unwrap(),
         want
     );
+}
+
+// ---- nested zstd members and Saber caches: a budget derived from the stored size is not a decoded size -------------------------------------------------------------------------------
+
+/// `n` bytes no codec makes smaller
+fn noise(n: usize) -> Vec<u8> {
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    let mut v = Vec::with_capacity(n + 8);
+    while v.len() < n {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        v.extend_from_slice(&s.to_le_bytes());
+    }
+    v.truncate(n);
+    v
+}
+
+#[test]
+fn a_zstd_member_over_4_mib_stored_is_decoded() {
+    // what `scan` passes for a 5 MiB member: 256 times its stored bytes, 1.25 GiB, over the 1 GiB cap though the member decodes to 5 MiB
+    let want = noise(5 << 20);
+    let f = zstd::encode_all(&want[..], 1).unwrap();
+    let limit = 256 * f.len() as i64;
+    assert!(limit > MAX_DECODED as i64);
+    let got = with_cx(|cx| nested_zstd(cx, &f, "/big", limit)).unwrap();
+    assert!(got == want, "{} bytes", got.len());
+}
+
+#[test]
+fn nested_zstd_still_stops_at_the_cap_and_at_its_budget() {
+    let f = zstd_rle(16); // 2 MiB, no declared size
+    let run = |d: &[u8], limit: i64, cap: usize| {
+        with_cx(|cx| nested_zstd_capped(cx, d, "/m", limit, cap).map(|v| v.len()))
+    };
+    assert_eq!(run(&f, i64::MAX, 2 << 20).unwrap(), 2 << 20);
+    assert!(red(run(&f, i64::MAX, (2 << 20) - 1).unwrap_err()).contains("2097151"));
+    // the cap is over every frame of the member, not per frame
+    let two = [f.clone(), f.clone()].concat();
+    assert_eq!(run(&two, i64::MAX, 4 << 20).unwrap(), 4 << 20);
+    assert!(red(run(&two, i64::MAX, 3 << 20).unwrap_err()).contains("3145728"));
+    // a frame that declares more than the cap is refused before it is decoded
+    let declared = zstd::bulk::compress(&vec![0u8; 2 << 20], 1).unwrap();
+    assert!(red(run(&declared, i64::MAX, 1 << 20).unwrap_err()).contains("1048576"));
+    // the archive's own budget keeps its own text
+    assert!(red(run(&f, 1 << 20, MAX_DECODED).unwrap_err()).contains("times the file"));
 }

@@ -231,13 +231,16 @@ class IdTable {
   }
 
   size_t count(uint32_t id) const {
-    if (dense_) return (id < has_.size() && has_[id]) ? 1 : 0;
+    if (dense_ && id < has_.size()) return has_[id] ? 1 : 0;
     return sparse_.count(id);
   }
 
   T &operator[](uint32_t id) {
     if (dense_ && id < has_.size()) {
-      has_[id] = 1;
+      if (!has_[id]) {
+        has_[id] = 1;
+        vec_[id] = T{};
+      }
       return vec_[id];
     }
     return sparse_[id];
@@ -297,6 +300,7 @@ class IdTable {
 
   const T &at(uint32_t id) const {
     if (dense_ && id < has_.size()) {
+      if (!has_[id]) throw std::out_of_range("IdTable::at");
       return vec_[id];
     }
     return sparse_.at(id);
@@ -304,6 +308,7 @@ class IdTable {
 
   T &at(uint32_t id) {
     if (dense_ && id < has_.size()) {
+      if (!has_[id]) throw std::out_of_range("IdTable::at");
       return vec_[id];
     }
     return sparse_.at(id);

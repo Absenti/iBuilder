@@ -27,6 +27,8 @@ pub const LZ4_MAX_RATIO: u64 = 255;
 pub const ZSTD_MAX_RATIO: u64 = 32768;
 /// Slack on top of `ZSTD_MAX_RATIO` for the frame header and the last block.
 const ZSTD_SLACK: u64 = 128 << 10;
+/// Absolute cap on the decompressed NSO image size (independent of the ZBIC worst-case ratio).
+pub const MAX_IMAGE_SIZE: u64 = 512 << 20;
 /// Horizon reads segment sizes as s32
 pub const SIZE_MAX: u32 = 0x7FFF_FFFF;
 const NSO_ZSTD: u32 = 1 << 7;
@@ -210,6 +212,11 @@ pub fn load(d: &[u8], name: &str) -> Result<Module> {
             seg_bound
         };
         bound = bound.saturating_add(aligned);
+    }
+    if end > MAX_IMAGE_SIZE {
+        err!(
+            "{name}: the segments span {end:#x} bytes, exceeding the {MAX_IMAGE_SIZE:#x}-byte NSO image cap"
+        );
     }
     if end > bound {
         err!(

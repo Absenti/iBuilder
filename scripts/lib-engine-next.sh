@@ -17,7 +17,10 @@
 #   HOST_PACHES_DIR             engine-patches-next/host (paches/0006 .. 0013 re-cut; 0014 and up: iBuilderNX, nvn_mtl.m after 0009, engine-patches-next/load/0210)
 #   EXPECT_CHAIN                802d58183c87, the pin's shader chain (1c374d88f11f on 3eaf86bc)
 #   HOST_WORK / HOST_OUT        target/host-work-next / dist/host-next
-#   DM_DATA_CONST_ADDR          0x7ffc0000: the host's __DATA_CONST, 0x14000 bytes, with 0x2c000 of room below __DATA (0x80000000); build-host.sh checks the layout
+#   DM_DATA_ADDR                0x30000000: the host's __DATA. dyld takes the image's whole span in ONE piece, the unused gap included, and an iPhone app without the memory entitlements (LiveContainer)
+#                               has one 6.00 GB hole for the image AND the guest's 5 GB block: at the recipe's 0x80000000 the image took 2.04 GB and 3.96 GB were left ("reserve guest AS", 2026-12-16)
+#   DM_DATA_CONST_ADDR          0x2ff80000: the host's __DATA_CONST, right below __DATA; build-host.sh checks the layout
+#   HOST_GAP_MIN / HOST_GAP_MAX the gap left for the game: 640 MB at least (the largest framework built so far is 195 MB), 800 MB at most (over it the 5 GB block no longer fits beside the image)
 #   HOST_DC_MARGIN              the room that must stay free between __DATA_CONST's end and __DATA (0x10000)
 #   HOST_MARKERS_SKIP           the switches of patches that are not in the next series (DM_NO_BC_GPU: engine-patches/0510, replaced by NX2Apple 0081)
 #   HOST_EXPORTS_ALLOW_LOST     the internal exports of the shipped host that the next one no longer has (none used by the app, load/ or contracts/)
@@ -41,7 +44,10 @@ if [ "$ENGINE_NEXT" = 1 ]; then
   export EXPECT_CHAIN="${EXPECT_CHAIN:-802d58183c87}"
   export HOST_WORK="${HOST_WORK:-$ROOT/target/host-work-next}"
   export HOST_OUT="${HOST_OUT:-$ROOT/dist/host-next}"
-  export DM_DATA_CONST_ADDR="${DM_DATA_CONST_ADDR:-0x7ffc0000}"
+  export DM_DATA_ADDR="${DM_DATA_ADDR:-0x30000000}"
+  export DM_DATA_CONST_ADDR="${DM_DATA_CONST_ADDR:-0x2ff80000}"
+  export HOST_GAP_MIN="${HOST_GAP_MIN:-0x28000000}"
+  export HOST_GAP_MAX="${HOST_GAP_MAX:-0x32000000}"
   export HOST_DC_MARGIN="${HOST_DC_MARGIN:-0x10000}"
   export HOST_MARKERS_SKIP="${HOST_MARKERS_SKIP:-DM_NO_BC_GPU}"
   export HOST_ENV_CHECK="${HOST_ENV_CHECK:-1}"

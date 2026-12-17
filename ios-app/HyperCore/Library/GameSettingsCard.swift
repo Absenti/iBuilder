@@ -13,7 +13,7 @@ enum GameSettingsFile {
         "DM_PRESET": ["standard", "memory", "performance_8gb", "quality_40", "turbo_fps", "coolboost"],
         "mode": ["auto", "handheld", "docked"],
         "fps": ["auto", "30", "40", "60"],
-        "picture": ["fit", "fill"],
+        "picture": ["fit", "fill", "stretch"],
         "show_fps": ["0", "1"],
         // `metalfx_game`: MetalFX's spatial scaler IN PLACE OF the game's own upscaler (not temporal: the old
         // `metalfx_temporal` key means the same and stays readable, the sheet no longer writes it)
@@ -106,7 +106,10 @@ enum GameSettingsFile {
         "auto_tune": ["0", "1"],
     ]
 
-    static func accepts(key: String, value: String) -> Bool { accepted[key]?.contains(value) ?? false }
+    static func accepts(key: String, value: String) -> Bool {
+        if key == "widescreen_aspect", ScreenShapeLogic.isScreenRatio(value) { return true }   // « Écran »: this device's own ratio
+        return accepted[key]?.contains(value) ?? false
+    }
 
     /// The games whose profile starts at « Mémoire » (`PRESET_MEMORY_GAMES` of settings.rs: Ocarina of Time, killed for its memory on an iPhone 15 Pro).
     private static let memoryProfileGames: Set<String> = ["0400486024DEC000"]
@@ -183,13 +186,44 @@ enum GameSettingsFile {
     /// An older name of a row: still read (the core still reads it), removed when the row is written under its current name (the first one found wins in the core).
     private static let legacyKeys = ["DM_LIVE_SHADERS": "live_shaders"]
 
+    private static let cacheLock = NSLock()
+    private static var rowsCache: [String: (mtime: Date?, size: Int64, rows: [(String, String)])] = [:]
+
+    private static func invalidateRowsCache(_ id: String) {
+        let path = url(id).path
+        cacheLock.lock()
+        rowsCache.removeValue(forKey: path)
+        cacheLock.unlock()
+    }
+
     private static func rows(_ id: String) -> [(String, String)] {
-        guard let text = try? String(contentsOf: url(id), encoding: .utf8) else { return [] }
+        let u = url(id)
+        let path = u.path
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let sz = (attrs[.size] as? NSNumber)?.int64Value,
+              sz >= 0 && sz <= 1_048_576 else {
+            cacheLock.lock()
+            rowsCache.removeValue(forKey: path)
+            cacheLock.unlock()
+            return []
+        }
+        let mtime = attrs[.modificationDate] as? Date
+        cacheLock.lock()
+        if let hit = rowsCache[path], hit.size == sz, hit.mtime == mtime {
+            let r = hit.rows
+            cacheLock.unlock()
+            return r
+        }
+        cacheLock.unlock()
+        guard let text = Engine.readCappedString(at: u, maxBytes: 1_048_576) else { return [] }
         var out: [(String, String)] = []
         for line in text.split(separator: "\n") where !line.hasPrefix("#") {
             let f = line.split(separator: "\t", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
             if f.count == 2 { out.append((f[0], f[1])) }
         }
+        cacheLock.lock()
+        rowsCache[path] = (mtime: mtime, size: sz, rows: out)
+        cacheLock.unlock()
         return out
     }
 
@@ -208,14 +242,21 @@ enum GameSettingsFile {
     /// The rows a profile sets for this game, from the core (`ibuilder_preset_rows`: the one table of the profiles, no copy in Swift).  Empty for « standard ».
     static func presetRows(_ preset: String, for id: String) -> [String: String] {
         let key = preset + "|" + id.uppercased()
-        if let c = presetRowsCache[key] { return c }
+        cacheLock.lock()
+        if let c = presetRowsCache[key] {
+            cacheLock.unlock()
+            return c
+        }
+        cacheLock.unlock()
         let text = Engine.text { buf, cap in preset.withCString { p in id.uppercased().withCString { t in ibuilder_preset_rows(p, t, buf, cap) } } }
         var out: [String: String] = [:]
         for line in text.split(separator: "\n") {
             let f = line.split(separator: "\t", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
             if f.count == 2, !f[0].isEmpty { out[f[0]] = f[1] }
         }
+        cacheLock.lock()
         presetRowsCache[key] = out
+        cacheLock.unlock()
         return out
     }
 
@@ -253,7 +294,7 @@ enum GameSettingsFile {
             return nil
         }
         if key == GameHDRLogic.key {
-            // a mode the game no longer offers (or a hand-edited value) shows as Off: what the boot then does (apply_game_settings drops it)
+            // a mode the game no longer offers (or a hand-edited value) shows as the default: what the boot then does (`playDefaults`)
             guard let v = value(id, key) else { return nil }
             return (GameHDRLogic.effective(chosen: v, modes: hdrModes(id)), false)
         }
@@ -274,6 +315,7 @@ enum GameSettingsFile {
         guard kept.count != all.count else { return true }
         do {
             try kept.map { "\($0.0)\t\($0.1)" }.joined(separator: "\n").appending(kept.isEmpty ? "" : "\n").write(to: url(id), atomically: true, encoding: .utf8)
+            invalidateRowsCache(id)
             return true
         } catch {
             return false
@@ -291,6 +333,7 @@ enum GameSettingsFile {
         do {
             try FileManager.default.createDirectory(at: Engine.gameDir(id), withIntermediateDirectories: true)
             try all.map { "\($0.0)\t\($0.1)" }.joined(separator: "\n").appending("\n").write(to: url(id), atomically: true, encoding: .utf8)
+            invalidateRowsCache(id)
             return true
         } catch {
             return false
@@ -305,7 +348,7 @@ enum GameSettingsFile {
                                     + SessionHistory.cosmeticKeys.sorted()
 
     private static func launcherJSON(_ id: String) -> Data? {
-        try? Data(contentsOf: Engine.gameDir(id).appendingPathComponent("launcher.json"))
+        Engine.readCappedData(at: Engine.gameDir(id).appendingPathComponent("launcher.json"), maxBytes: 4 * 1024 * 1024)
     }
 
     /// The rows of the game's launcher.json by switch (`LauncherRowLogic`): the engine settings this game offers on this device; none before the first build.
@@ -326,6 +369,17 @@ enum GameSettingsFile {
     /// The HDR modes this game offers (`GameHDRLogic.modes`): « du jeu » only when its launcher.json lists it.
     static func hdrModes(_ id: String) -> [String] {
         GameHDRLogic.modes(launcherJSON: launcherJSON(id))
+    }
+
+    /// The HDR mode and the picture's shape this game boots with, as the engine's switches: the player's rows, else what the sheet shows as the default (HDR on, the screen's
+    /// shape).  The caller drops those `env.txt` names.
+    static func playDefaults(_ id: String, window: CGSize) -> [(String, String)] {
+        var out = [(GameHDRLogic.key, effective(id, GameHDRLogic.key)?.value ?? GameHDRLogic.defaultMode(modes: hdrModes(id)))]
+        let row = LauncherRowLogic.rows(launcherJSON: launcherJSON(id))[ScreenShapeLogic.key]
+        if let shape = ScreenShapeLogic.engineValue(chosen: effective(id, ScreenShapeLogic.key)?.value, row: row, window: window) {
+            out.append((ScreenShapeLogic.key, shape))
+        }
+        return out
     }
 
     /// The screen shows HDR (EDR headroom above 1): elsewhere the engine keeps the SDR present, so the row is not offered.
@@ -370,6 +424,7 @@ enum GameSettingsFile {
         do {
             try FileManager.default.createDirectory(at: Engine.gameDir(id), withIntermediateDirectories: true)
             try (lines.joined(separator: "\n") + "\n").write(to: url(id), atomically: true, encoding: .utf8)
+            invalidateRowsCache(id)
             return true
         } catch {
             return false
@@ -942,6 +997,27 @@ struct GameSettingsCard: View {
         refresh += 1
     }
 
+    /// « Format large »: the listed formats and, on an iPad, the screen's own, unless the game follows the screen by itself (« Forme de l'image »).
+    private var widescreenOptions: [(String, LocalizedStringKey)] {
+        var out: [(String, LocalizedStringKey)] = [("off", "Non")]
+        if GameSettingsFile.launcherRows(id)[ScreenShapeLogic.key] == nil,
+           let ratio = ScreenShapeLogic.widescreenValue(screen: UIScreen.main.nativeBounds.size) {
+            out.append((ratio, "Écran"))
+        }
+        out += [("16:10", "16:10"), ("19.5:9", "19.5:9"), ("21:9", "21:9")]
+        return out
+    }
+
+    /// The game still draws in a 16:9 image: its proportions are right once that image is stretched to the screen; without the wider format the stretch goes.
+    private func widescreenChosen() {
+        if let v = GameSettingsFile.value(id, "widescreen_aspect"), v != "off" {
+            GameSettingsFile.set(id, "picture", "stretch")
+        } else if GameSettingsFile.value(id, "picture") == "stretch" {
+            GameSettingsFile.remove(id, keys: ["picture"])
+        }
+        refresh += 1
+    }
+
     /// The rows shown first, without opening anything.
     @ViewBuilder private func essentialRows(_ lr: [String: LauncherRow]) -> some View {
         found("Langue du jeu", key: GameLanguageLogic.key) { GameLanguagePicker(id: id) }
@@ -965,11 +1041,12 @@ struct GameSettingsCard: View {
                       env: "DM_DISPLAY_RES", rows: lr, [("auto", "Auto"), ("720", "720p"), ("1080", "1080p"), ("1440", "1440p"), ("2160", "4K")])
         }
         if GameSettingsFile.screenSupportsHDR {
-            row("HDR", caption: "Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement.",
-                key: GameHDRLogic.key, fallback: GameHDRLogic.off,
+            row("HDR", caption: "Image plus lumineuse sur un écran HDR. Activé par défaut. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement.",
+                key: GameHDRLogic.key, fallback: GameHDRLogic.defaultMode(modes: GameSettingsFile.hdrModes(id)),
                 hdrOptions)
         }
-        row("Cadrage de l'image", caption: inGame(.pictureFit), key: "picture", fallback: "fit", [("fit", "Ajustée"), ("fill", "Remplie")])
+        row("Cadrage de l'image", caption: "« Ajustée » : toute l'image, avec des bandes noires si l'écran n'a pas sa forme. « Remplie » : tout l'écran, les bords de l'image sont coupés. « Étirée » : toute l'image sur tout l'écran, un peu déformée. Se change aussi pendant la partie.",
+            key: "picture", fallback: "fit", [("fit", "Ajustée"), ("fill", "Remplie"), ("stretch", "Étirée")])
         engineRow("Forme de l'image", caption: "Le jeu dessine une image à la forme de l'écran au lieu du 16:9. Plus haute : plus de pixels, un peu plus de GPU et de chaleur. « Portrait plein » étend l'image en portrait jusqu'en haut de l'écran.",
                   env: "DM_SCREEN_ASPECT", rows: lr,
                   [("auto", "Écran"), ("portrait-full", "Portrait plein"), ("1.43", "1,43:1"), ("0", "16:9")])
@@ -1264,7 +1341,7 @@ struct GameSettingsCard: View {
         subHeader("Qualité & 3D")
         row("Taille de la 3D", caption: "Fixe la taille du rendu 3D, avec ou sans MetalFX (un mode MetalFX la fixe déjà, et ce réglage l'emporte s'il est posé après). Pour les jeux qui acceptent une taille de rendu.",
             key: "render_scale", fallback: "auto", after: { refresh += 1 },
-            [("auto", "Auto"), ("0.75", "75 %"), ("0.67", "67 %"), ("0.5", "50 %"), ("0.4", "40 %"), ("0.33", "33 %")])
+            [("auto", "Auto"), ("1.0", "100 %"), ("0.75", "75 %"), ("0.67", "67 %"), ("0.5", "50 %"), ("0.4", "40 %"), ("0.33", "33 %")])
         if GameSettingsFile.supportsSwitch2(id) {
             row("Échelle graphique Switch 2", caption: "Réduit le budget GPU natif des jeux Switch 2 (80 % ou Éco) : moins de bande passante mémoire et de chauffe.",
                 key: "gfx_scale", fallback: "0", [("0", "100 %"), ("1", "80 %"), ("2", "Éco")])
@@ -1378,9 +1455,9 @@ struct GameSettingsCard: View {
             key: "framegen", fallback: "off", [("off", "Aucune"), ("on", "2× Qualité"), ("perf", "2× Perf."), ("ultra", "2× Ultra")])
         if !ExportedGame.isPlayer {
             row("Format large (Widescreen)",
-                caption: "Étend le ratio 16:9 natif vers un format plus large (expérimental, selon le jeu). Nécessite de reconstruire le jeu (étape 2).",
-                key: "widescreen_aspect", fallback: "off",
-                [("off", "Non"), ("16:10", "16:10"), ("19.5:9", "19.5:9"), ("21:9", "21:9")])
+                caption: "Le jeu montre plus de décor, à la forme choisie, au lieu du 16:9 (expérimental, selon le jeu). « Écran » prend la forme de cet iPad. Règle aussi le cadrage sur « Étirée » pour garder les bonnes proportions. Nécessite de reconstruire le jeu (étape 2).",
+                key: "widescreen_aspect", fallback: "off", after: widescreenChosen,
+                widescreenOptions)
         }
         row("Pipelines Metal 4 (expérimental)", caption: "« Bases » active les bases Metal 4 (~4 µs) et l'archive disque illimitée sans reconstruire le jeu. « Complet » ajoute les shaders hybrides anti-stutter (nécessite l'option build « Shaders hybrides Metal 4 »). Empreinte RAM plus élevée : risque d'arrêt Jetsam sur les gros jeux.",
             key: "pso_mtl4", fallback: "auto", [("auto", "Auto"), ("bases", "Bases"), ("full", "Complet"), ("off", "Non")])

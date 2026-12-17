@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -17,6 +18,7 @@ enum SigningInspector {
         let hasIncreasedMemoryLimit: Bool?
         let provisioningExpiration: Date?
         let provisioningTeamID: String?
+        var hasExtendedAddressing: Bool? = nil
 
         /// `TEAM.*` — a wildcard profile names no app in particular, so there is nothing to compare.
         var isWildcard: Bool {
@@ -56,8 +58,16 @@ enum SigningInspector {
                 : String(localized: "\(wholeDays) jours restants")
         }
 
-        var increasedMemorySummary: String {
-            switch hasIncreasedMemoryLimit {
+        var increasedMemorySummary: String { Self.entitlementSummary(hasIncreasedMemoryLimit) }
+        var extendedAddressingSummary: String { Self.entitlementSummary(hasExtendedAddressing) }
+
+        /// What the kernel granted this process; `file` (the executable's own signature: 1, 0, -1) only where csops says nothing. In LiveContainer the two
+        /// differ: the file is iBuilderNX's or the exported game's, the rights are LiveContainer's.
+        func increasedMemory(file: Int32) -> Bool? { hasIncreasedMemoryLimit ?? (file < 0 ? nil : file == 1) }
+        func extendedAddressing(file: Int32) -> Bool? { hasExtendedAddressing ?? (file < 0 ? nil : file == 1) }
+
+        static func entitlementSummary(_ granted: Bool?) -> String {
+            switch granted {
             case .some(true): return String(localized: "oui")
             case .some(false): return String(localized: "non (absent du profil)")
             case .none: return String(localized: "illisible")
@@ -87,11 +97,13 @@ enum SigningInspector {
         var entitled: String?
         var team: String?
         var increasedMemory: Bool?
+        var extendedAddressing: Bool?
         if let blob, let plist = try? PropertyListSerialization.propertyList(from: blob, options: [], format: nil),
            let dict = plist as? [String: Any] {
             entitled = dict["application-identifier"] as? String
             team = dict["com.apple.developer.team-identifier"] as? String
             increasedMemory = (dict["com.apple.developer.kernel.increased-memory-limit"] as? Bool) ?? false
+            extendedAddressing = (dict["com.apple.developer.kernel.extended-virtual-addressing"] as? Bool) ?? false
         }
         let provData = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")
             .flatMap { try? Data(contentsOf: $0) }
@@ -103,7 +115,8 @@ enum SigningInspector {
             codeDirectoryIdentity: identityString(),
             hasIncreasedMemoryLimit: increasedMemory,
             provisioningExpiration: prov.expiration,
-            provisioningTeamID: prov.teamID
+            provisioningTeamID: prov.teamID,
+            hasExtendedAddressing: extendedAddressing
         )
     }
 
@@ -307,6 +320,30 @@ enum CertTeamCheck {
         inspectPKCS12(data, passphrase: passphrase) == .wrongPassword
     }
 
+    /// Validates a `.p12` before overwriting the stored certificate.
+    /// Rejects `.wrongPassword` and OpenSSL `.invalid` (`rc > 0`, which zsign would also reject),
+    /// while keeping acceptance when the OpenSSL shim is absent (`rc < 0`, e.g. unit-test harness)
+    /// unless `SecPKCS12Import` explicitly reports `errSecAuthFailed`.
+    static func rejectForStore(_ data: Data, passphrase: String) -> PKCS12InspectResult? {
+        guard !data.isEmpty else { return .invalid }
+        var derBuf = [UInt8](repeating: 0, count: 64 * 1024)
+        var derLen: Int32 = 0
+        var errBuf = [CChar](repeating: 0, count: 256)
+        let rc: Int32 = data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+            return passphrase.withCString { pass in
+                nxpocket_p12_certificate(base, Int32(data.count), pass, &derBuf, Int32(derBuf.count), &derLen, &errBuf, Int32(errBuf.count))
+            }
+        }
+        if rc == 0 { return nil }
+        if rc == 1 { return .wrongPassword }
+        if rc > 0 { return .invalid }
+        var items: CFArray?
+        let options: NSDictionary = [kSecImportExportPassphrase as String: passphrase]
+        let status = SecPKCS12Import(data as CFData, options, &items)
+        return status == errSecAuthFailed ? .wrongPassword : nil
+    }
+
     /// Extracts public certificate metadata (OU/Team ID, CN, `notAfter`) from a PKCS#12 blob via
     /// OpenSSL (`nxpocket_p12_certificate`, supporting SideStore MAC-less exports) or `SecPKCS12Import`.
     static func certificateDetails(fromPKCS12 data: Data, passphrase: String) -> CertDetails? {
@@ -331,6 +368,15 @@ enum CertTeamCheck {
         } else {
             defaults.removeObject(forKey: metadataDefaultsKey)
         }
+    }
+
+    /// The certificate in one log line: team, the app's team, expiry, first bytes of the public certificate's SHA-256. Nothing secret, no name.
+    static func logFacts(forPKCS12 data: Data, passphrase: String, appTeamID: String? = SigningInspector.current.teamIdentifier) -> String {
+        guard case .ok(let der) = inspectPKCS12(data, passphrase: passphrase) else { return "certificat non vérifiable" }
+        let details = certificateDetails(fromCertificateDER: der)
+        let print = SHA256.hash(data: der).prefix(4).map { String(format: "%02x", $0) }.joined()
+        let expiry = details?.notAfter.map { ISO8601DateFormatter().string(from: $0) } ?? "?"
+        return "équipe \(details?.teamID ?? "?") (app : \(appTeamID ?? "?")), expire \(expiry), empreinte \(print)"
     }
 
     static func loadMetadata(defaults: UserDefaults = .standard) -> CertDetails? {
@@ -369,6 +415,25 @@ enum CertTeamCheck {
             return (.presentUnknown, String(localized: "présent (équipe \(certTeam), équipe de l'app inconnue)"))
         }
         return (.presentUnknown, String(localized: "présent (équipe non vérifiable)"))
+    }
+
+    /// « Play in iBuilder »: can this app start a built game itself with the imported certificate? `nil` when it cannot be told before trying.
+    /// `relaxedEnv` is `gameapp_relaxed_signing_env()`: with JIT, TrollStore or on a Mac a game starts without a certificate.
+    static func playInApp(health: CertHealth, relaxedEnv: String) -> (can: Bool?, label: String) {
+        if case .valid = health { return (true, String(localized: "oui")) }
+        switch relaxedEnv {
+        case "": break
+        case "jit": return (true, String(localized: "oui, tant que le JIT est actif"))
+        default: return (true, String(localized: "oui, sans certificat (\(relaxedEnv == "mac" ? "Mac" : "TrollStore"))"))
+        }
+        switch health {
+        case .valid: return (true, String(localized: "oui"))
+        case .missing: return (false, String(localized: "non : aucun certificat importé"))
+        case .expired: return (false, String(localized: "non : certificat expiré"))
+        case .wrongTeam: return (false, String(localized: "non : pas le certificat qui a signé l'app"))
+        case .distribution: return (false, String(localized: "non : certificat Distribution"))
+        case .presentUnknown: return (nil, String(localized: "à confirmer en lançant un jeu"))
+        }
     }
 
     /// Pure DER parser: extracts `subject` OU (OID `2.5.4.11`), `subject` CN (OID `2.5.4.3`), and
