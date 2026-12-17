@@ -234,6 +234,7 @@ final class GameScreenController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         let b = view.bounds
+        game.transform = .identity   // a frame is only valid on an untransformed view
         if onDisplay {
             // the picture is on the display: the pad takes the whole phone screen (load/front_tv.m, the engine's onTV layout)
             if let pad { _ = gameapp_pad_layout_tv(Unmanaged.passUnretained(pad).toOpaque(), Double(b.width), Double(b.height)) }
@@ -244,6 +245,11 @@ final class GameScreenController: UIViewController {
         // (the engine centres its 16:9 picture in whatever drawable it gets); otherwise the full screen, as before
         view.clipsToBounds = true
         game.frame = PictureFitFallback.frame(in: b, fill: InGameLiveBridge.appDoesPictureFill(gameID: gameID))
+        // stretch: the engine fits a 16:9 picture inside the view, so scale the view until that picture covers the screen
+        if UserDefaults.standard.bool(forKey: "stretch_picture"), !InGameLiveBridge.pictureFill(gameID: gameID), b.width > 0, b.height > 0 {
+            let w = min(b.width, b.height * 16 / 9)
+            game.transform = CGAffineTransform(scaleX: b.width / w, y: b.height / (w * 9 / 16))
+        }
         if let pad {
             let i = view.safeAreaInsets
             var rect = [Double](repeating: 0, count: 4)
@@ -266,6 +272,7 @@ final class GameScreenController: UIViewController {
     func movePictureTo(_ host: UIView, maxPixels: CGFloat) {
         onDisplay = true
         model?.onDisplay = true
+        game.transform = .identity
         game.maxPixelWidth = maxPixels
         game.removeFromSuperview()
         host.addSubview(game)
