@@ -6,23 +6,24 @@ in one block in a 15.4 GiB gap, since only 2 GiB had to stay free beside it.
 NVN's virtual pools (1 GiB each on iOS), Metal and the video decoder come later
 and had 4.5 GiB for all of them.
 
-On iOS an image over 1 GiB must now leave 8 GiB free, and more than its own
+On iOS an image over 4 GiB must now leave 8 GiB free, and more than its own
 size plus 2 GiB. Otherwise its libraries are loaded one by one, the path that
 was already there for a tight task map: each one the game uses is copied, which
 takes some memory, and the rest of the image takes no address space at all.
-Images up to 1 GiB and macOS keep the 2 GiB reserve.
+Images up to 4 GiB and macOS keep the 2 GiB reserve, so nothing changes for them
+on any device (t_library_data sweeps sizes and gaps against the old rule).
 
 t_library_data checks the decision with the sizes of that report.
 ---
- dm/gfx/nvn/nvn_mtl.m          | 19 +++++++++++++++----
- dm/gfx/tests/t_library_data.m | 14 ++++++++++++++
- 2 files changed, 29 insertions(+), 4 deletions(-)
+ dm/gfx/nvn/nvn_mtl.m          | 20 ++++++++++++++++----
+ dm/gfx/tests/t_library_data.m | 19 +++++++++++++++++++
+ 2 files changed, 35 insertions(+), 4 deletions(-)
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 271e11f..c6f92bc 100644
+index 271e11f..fdeaa66 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -13518,10 +13518,21 @@ static int msl_path_in_dir(NSString *path, NSString *dir) {
+@@ -13518,10 +13518,22 @@ static int msl_path_in_dir(NSString *path, NSString *dir) {
  static const img_ent *msl_image_file(NSString *path, romfs_img **img) {
      return msl_image_file_slot(path, img, NULL);
  }
@@ -32,11 +33,12 @@ index 271e11f..c6f92bc 100644
  // copying ~1.3-1.5 GB of libraries into dirty malloc on iOS. Deferred to the first library load (after pso4_init admits pipeline archives); falls back cleanly to per-entry mapping
  // when DM_MSL_LIB_COPY=1, when address space is tight (e.g. unentitled 6 GiB task map), or if mmap fails.
 +// 0652: what must stay free beside the mapping. On iOS the guest's alias region already takes most of the ~64 GiB task map, and NVN's virtual pools (1 GiB each), Metal and the video
-+// decoder still come after this: Resident Evil 4's 10.9 GiB image left 4.5 GiB of a 15.4 GiB gap and the fifth pool failed with ENOMEM. An image over 1 GiB there must leave 8 GiB, and
-+// more than its own size, or its libraries are loaded one by one (only those the game uses take memory). Smaller images and macOS keep 2 GiB.
++// decoder still come after this: Resident Evil 4's 10.9 GiB image left 4.5 GiB of a 15.4 GiB gap and the fifth pool failed with ENOMEM. An image over 4 GiB there must leave 8 GiB, and
++// more than its own size, or its libraries are loaded one by one (only those the game uses take memory). Up to 4 GiB, and on macOS, the reserve stays 2 GiB: an ordinary image
++// keeps its reclaimable pages on every device, small task maps included, where copies would be dirty memory.
 +static uint64_t msl_image_whole_reserve(uint64_t map_bytes, int ios) {
 +    const uint64_t gib = 1ull << 30;
-+    if (!ios || map_bytes <= gib) return 2 * gib;
++    if (!ios || map_bytes <= 4 * gib) return 2 * gib;
 +    return map_bytes > UINT64_MAX - 2 * gib ? UINT64_MAX : MAX(8 * gib, map_bytes + 2 * gib);
 +}
 +static int msl_image_whole_fits(uint64_t map_bytes, uint64_t largest, int ios) {
@@ -45,7 +47,7 @@ index 271e11f..c6f92bc 100644
  static int msl_image_whole_init_slot(int slot, const romfs_img *img) {
      msl_img_slot_t *sl = &g_msl_slots[slot];
      pthread_mutex_lock(&sl->lock);
-@@ -13533,9 +13544,9 @@ static int msl_image_whole_init_slot(int slot, const romfs_img *img) {
+@@ -13533,9 +13545,9 @@ static int msl_image_whole_init_slot(int slot, const romfs_img *img) {
          uint64_t len = (uint64_t)fst.st_size, pg = (uint64_t)getpagesize();
          uint64_t map_bytes = len <= UINT64_MAX - (pg - 1) ? (len + pg - 1) / pg * pg : 0;
          uint64_t free_va = 0, largest = 0;
@@ -57,7 +59,7 @@ index 271e11f..c6f92bc 100644
              void *p = mmap(NULL, (size_t)len, PROT_READ, MAP_SHARED, img->fd, 0);
              if (p != MAP_FAILED) {
                  size_t mlen = (size_t)len;
-@@ -14069,7 +14080,7 @@ + (instancetype)new {
+@@ -14069,7 +14081,7 @@ + (instancetype)new {
  @end
  #define MTLCompileOptions DmMslCompileOptions   // engine-patches/0535: up to the #undef after lib_from_file (paches/0007's src_compile)
  // Metal retains a library's input data while its functions live. Borrowing one file mapping per library kept tens of thousands of separate VM regions in #2965's restricted iOS task
@@ -67,10 +69,10 @@ index 271e11f..c6f92bc 100644
  // give Metal owned bytes and unmap immediately; on macOS, borrow the per-file mapping and unmap in the destructor. DM_MSL_LIB_COPY=1 forces owned copies everywhere (no whole-image
  // mapping or borrowing); =0 borrows loose files on iOS too.
 diff --git a/dm/gfx/tests/t_library_data.m b/dm/gfx/tests/t_library_data.m
-index 20723c8..d4cb7a9 100644
+index 20723c8..7a1bb81 100644
 --- a/dm/gfx/tests/t_library_data.m
 +++ b/dm/gfx/tests/t_library_data.m
-@@ -205,6 +205,20 @@ int main(void) { @autoreleasepool {
+@@ -205,6 +205,25 @@ int main(void) { @autoreleasepool {
      EXPECT("whole image mapping released once all subranges are released", 0, live_maps);
      EXPECT("whole image mapping bytes released", 0, live_bytes);
  
@@ -80,10 +82,15 @@ index 20723c8..d4cb7a9 100644
 +    EXPECT("iOS: the RE4 image in a 14930 MiB gap is not mapped whole", 0, msl_image_whole_fits(re4, 14930 * mib, 1));
 +    EXPECT("iOS: the RE4 image with an ample gap is mapped whole", 1, msl_image_whole_fits(re4, 40960 * mib, 1));
 +    EXPECT("macOS: the RE4 image in a 15744 MiB gap is mapped whole as before", 1, msl_image_whole_fits(re4, 15744 * mib, 0));
-+    EXPECT("iOS: a 1 GiB image keeps the 2 GiB reserve", 1, msl_image_whole_fits(1024 * mib, 3072 * mib, 1));
-+    EXPECT("iOS: a 1 GiB image without 2 GiB beside it is not mapped whole", 0, msl_image_whole_fits(1024 * mib, 3071 * mib, 1));
-+    EXPECT("iOS: a 3 GiB image leaves 8 GiB", 1, msl_image_whole_fits(3072 * mib, 11264 * mib, 1));
-+    EXPECT("iOS: a 3 GiB image that leaves less than 8 GiB is not mapped whole", 0, msl_image_whole_fits(3072 * mib, 11263 * mib, 1));
++    EXPECT("iOS: the RE4 image with a 40 GiB alias region (23936 MiB gap) is not mapped whole", 0, msl_image_whole_fits(re4, 23936 * mib, 1));
++    for (uint64_t sz = 64; sz <= 4096; sz += 64) for (uint64_t gap = 1024; gap <= 65536; gap += 512) {   // up to 4 GiB iOS decides exactly as before 0652, whatever the room
++        if (msl_image_whole_fits(sz * mib, gap * mib, 1) != (sz + 2048 <= gap)) { EXPECT("iOS: an image up to 4 GiB keeps the 2 GiB reserve", sz + 2048 <= gap, !(sz + 2048 <= gap)); }
++    }
++    for (uint64_t sz = 64; sz <= 16384; sz += 64) for (uint64_t gap = 1024; gap <= 65536; gap += 512) {   // macOS: unchanged at every size
++        if (msl_image_whole_fits(sz * mib, gap * mib, 0) != (sz + 2048 <= gap)) { EXPECT("macOS keeps the 2 GiB reserve", sz + 2048 <= gap, !(sz + 2048 <= gap)); }
++    }
++    EXPECT("iOS: a 5 GiB image leaves 8 GiB", 1, msl_image_whole_fits(5120 * mib, 13312 * mib, 1));
++    EXPECT("iOS: a 5 GiB image that leaves less than 8 GiB is not mapped whole", 0, msl_image_whole_fits(5120 * mib, 13311 * mib, 1));
 +    EXPECT("an image larger than the gap does not fit", 0, msl_image_whole_fits(re4, 8192 * mib, 0));
 +    EXPECT("an empty image does not fit", 0, msl_image_whole_fits(0, 8192 * mib, 1));
 +    EXPECT("a size near the top of the range does not wrap", 0, msl_image_whole_fits(UINT64_MAX - mib, UINT64_MAX, 1));
