@@ -19,6 +19,16 @@
       "category": "utilities",
       "versions": [
         {
+          "version": "0.2.5",
+          "buildVersion": "202612171115",
+          "date": "2026-12-17T11:46:52Z",
+          "localizedDescription": "> [!WARNING]\n> No game, firmware or key is included or downloaded. Use iBuilder only with games you own and the `prod.keys` dumped from your own console. Not affiliated with Nintendo or Apple.\n\n**New**\n- **HDR on by default**: every game uses HDR on a screen that has it. You can turn it off for each game, and a game where you had already turned it off stays that way.\n- **iPad, the whole screen**: choose how the picture fits (fitted, filled or stretched), and a wide format that follows the shape of your screen.\n- **Updates and DLC on a NAS are found more often**: also when the file carries the id of the game itself, or an id without its first 0. They show as soon as the game is imported, without a refresh.\n\n**Fixed**\n- **Large games that stopped at their second launch**: after a first run, the app could wrongly limit a large game to 1 GB of address space, and the game then crashed at startup. Seen with Pokémon Violet on iOS 27. The app no longer does this, and removes the limit it had set by mistake.\n- **Build queue and resume**: many fixes for paused, resumed and deleted builds.\n- **Certificate import**: an invalid certificate is refused with a clear message.\n- Many fixes in export, NSZ and NAS reading, shader reading, and 32-bit games (still experimental).\n- Build buttons stay level on iPad.\n\n**Do I have to rebuild my games?**\n- **From 0.2.3 or 0.2.4**: no, a game already built should still start with the engine it was built with. Rebuild it to get HDR and the new iPad picture options. The shader chain is the same (`802d58183c87`).\n- **Games exported as their own app**: export and install them again to get the fixes. They carry their own copy of the code.\n- **From 0.2.2 or older**: yes, once. Saves are kept.\n\nInstall it **over the current app, without deleting it**: deleting the app would also erase your games and saves.\n\n**Known limits**\n- This build was opened in the simulator, also with the memory limit of an iPhone's main thread. It was not confirmed on a phys…",
+          "downloadURL": "https://github.com/Absenti/iBuilder/releases/download/v0.2.5/iBuilder-0.2.5.ipa",
+          "size": 112600837,
+          "sha256": "8ab133a155b3852aa31a59f663a15965028da1c5c7fcfc2b776f4dce12f8f367",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.2.4",
           "buildVersion": "202612161833",
           "date": "2026-12-16T18:35:44Z",
@@ -106,16 +116,6 @@
           "downloadURL": "https://github.com/Absenti/iBuilder/releases/download/v0.1.1/GameApp-rust-20261122-112359-ruste60b40aa.ipa",
           "size": 40842032,
           "sha256": "26df6758bd5580187771769967cf0fa83dac20a8b90dec7b948f8a33b79f0cf1",
-          "minOSVersion": "26.0"
-        },
-        {
-          "version": "0.1.0",
-          "buildVersion": "1",
-          "date": "2026-11-22T11:21:28Z",
-          "localizedDescription": "First public release. No game, firmware or key included: use only games you own and keys from your own console.",
-          "downloadURL": "https://github.com/Absenti/iBuilder/releases/download/v0.1.0/GameApp-rust-20261122-110304-ruste60b40aa.ipa",
-          "size": 40825776,
-          "sha256": "9488428539047632f0f5780ab2230b7d94332f3d0badb41b675f3a0309bfda6b",
           "minOSVersion": "26.0"
         }
       ],
