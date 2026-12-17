@@ -78,6 +78,15 @@ struct PlayerView: View {
         a11yPrefs.reduceOverlayMotion ? nil : .snappy(duration: 0.2)
     }
 
+    @State private var triggerFaded = false
+
+    /// Follows the game's « In-game menu button » setting. 0.011 is invisible but still tappable.
+    private var triggerOpacity: Double {
+        let mode = getenv("DM_MENU_BUTTON").map { String(cString: $0) } ?? "dim"
+        if mode == "off" || (mode == "fade" && triggerFaded) { return 0.011 }
+        return 0.62
+    }
+
     var body: some View {
         ZStack {
             // the game's surface with the engine's touch gamepad over it and the way to an external display (External/GameScreen.swift)
@@ -137,10 +146,17 @@ struct PlayerView: View {
                                     .frame(width: 44, height: 24)
                                     .background(.ultraThinMaterial, in: Capsule())
                                     .overlay(Capsule().strokeBorder(Theme.line))
-                                    .opacity(0.62)
+                                    .opacity(triggerOpacity)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("player-drawer-trigger")
+                            .task {
+                                triggerFaded = false
+                                try? await Task.sleep(for: .seconds(3))
+                                guard !Task.isCancelled else { return }
+                                withAnimation(.easeOut(duration: 0.4)) { triggerFaded = true }
+                            }
                             .padding(.top, max(6, geo.safeAreaInsets.top))
                             Spacer()
                         }
@@ -572,6 +588,7 @@ private struct PlayerGameBarOverlay: View {
     @State private var openTab: PopoverTab? = .image
     @State private var consoleMode = 0
     @State private var pictureFill = false
+    @AppStorage("stretch_picture") private var stretchPicture = false
     @State private var lowLatency = false
     @State private var sharpMilli = 0
     @State private var liveShaders = "pause"
@@ -817,14 +834,16 @@ private struct PlayerGameBarOverlay: View {
 
         liveRow(
             title: "Cadrage",
-            subtitle: pictureFill
+            subtitle: stretchPicture ? "Stretch: fills the whole screen (distorted, nothing cropped)" : pictureFill
                 ? "Plein écran : remplit l'\(DeviceCompat.deviceWord) (bords rognés)"
                 : "16:9 : conserve toute l'image du jeu"
         ) {
             pillSegment(
-                options: [(false, "16:9"), (true, String(localized: "Plein"))],
-                selection: pictureFill
-            ) { fill in
+                options: [(0, "16:9"), (1, String(localized: "Plein")), (2, "Stretch")],
+                selection: stretchPicture ? 2 : (pictureFill ? 1 : 0)
+            ) { choice in
+                let fill = choice == 1
+                stretchPicture = choice == 2
                 pictureFill = fill
                 InGameLiveBridge.setPictureFill(fill, gameID: gameID)
             }
@@ -1186,6 +1205,7 @@ private struct PlayerGameBarOverlay: View {
             consoleMode = (consoleMode == 0) ? 1 : 0
             InGameLiveBridge.setConsoleMode(consoleMode, gameID: gameID)
         case .togglePictureFill:
+            stretchPicture = false
             pictureFill.toggle()
             InGameLiveBridge.setPictureFill(pictureFill, gameID: gameID)
         case .toggleLowLatency:
