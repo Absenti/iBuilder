@@ -1871,6 +1871,80 @@ fn a_game_that_ran_out_of_addresses_keeps_the_profiles_alias_region() {
     assert!(set_alias_size(&fx.ctx).is_some());
 }
 
+#[test]
+fn a_game_out_of_addresses_keeps_the_alias_region_it_uses() {
+    // GitHub issue #56, Resident Evil 4: a 32 GB region at startup, mapped up to +39.07 GB; out of addresses with 48 GB, then no boot at all with the engine's 16 GB
+    const T: &str = "0400569027BF4000";
+    const OLD: &str = "the last boot ran out of addresses with an alias region larger than the profile's: the next boots keep the profile's (delete this file to try the larger one again)\n";
+    let mut fx = Fx::new();
+    fx.profile(&format!(
+        "title_id\t{T}\nmem_reserve\t0x140000000\nmem_alias\t0x118000000\n"
+    ));
+    fx.mem.set_address_space(space(64 * G, 64 * G, false));
+    let start = |alias: u64| {
+        format!(
+            "[dm] build: x, profile {T}\n[dm] guest AS 0x7000000000 +0xc28000000  heap 0x7010000000 +0x8000000 alias 0x7028000000 +{alias:#x} (48.00 GB) stack 0x7018000000 +0x10000000 (0.25 GB)\n"
+        )
+    };
+    let used = "[dm] [mem] address region 32.00 GB at alias +0.07 GB, returning to main+0x9d6a014\n[dm] [mem] alias region mapped up to +39.07 GB (alias region 48.00 GB)\n";
+    let crash = |largest: &str| {
+        format!(
+            "[dm] CRASH sig=6 addr=__pthread_kill+0x8\n[dm] address space: 507.98 GB in 29437 regions between 0x100ed0000 and 0x8000000000 (507.99 GB); largest free {largest} at 0x7fb8110000, then 256.0 KB and 16.0 KB; threads 87\n"
+        )
+    };
+    let good = start(48 * G) + used;
+    let out = start(48 * G) + &crash("256.0 KB");
+    let locked = start(16 * G) + &crash("45.62 GB");
+    let keep = fx.p(&format!("games/{T}/alias-keep"));
+    let log = fx.p("gameapp.guest.log");
+    let boot = |fx: &Fx| {
+        fx.env.remove("DM_ALIAS_SIZE");
+        set_alias_size(&fx.ctx)
+    };
+    let forty = Some(40 * G as i128);
+
+    // the run that crashed had not got as far as an earlier one: the game keeps what it used in any of them
+    write(&log, good.clone() + &out);
+    assert_eq!(boot(&fx), forty, "{:?}", fx.log.lines());
+    assert!(is_file(&keep));
+    // a good run, and another crash out of addresses, with that size: it stays
+    write(&log, start(40 * G) + used);
+    assert_eq!(boot(&fx), forty);
+    write(&log, start(40 * G) + used + &crash("256.0 KB"));
+    assert_eq!(boot(&fx), forty);
+    assert!(is_file(&keep));
+    // never more than the address space has
+    fx.mem.set_address_space(space(48 * G, 48 * G, false));
+    assert!(boot(&fx).is_some_and(|v| v < 40 * G as i128));
+    fx.mem.set_address_space(space(64 * G, 64 * G, false));
+    // a crash with addresses left may be the size: forgotten, no lockout
+    write(&log, start(40 * G) + &crash("20.00 GB"));
+    assert_eq!(boot(&fx), Some(48 * G as i128));
+    assert!(!is_file(&keep));
+
+    // the file 0.2.5 left, after three crashes at startup: the earlier runs are still in the log
+    write(&keep, OLD);
+    write(&log, good + &out + &locked + &locked + &locked);
+    assert_eq!(boot(&fx), forty, "{:?}", fx.log.lines());
+    // or they are not: the larger region again
+    write(&keep, OLD);
+    write(&log, &locked);
+    assert_eq!(boot(&fx), Some(48 * G as i128));
+    assert!(!is_file(&keep));
+    // a game that uses all of it has nothing to give back: it must still start
+    write(
+        &log,
+        start(48 * G)
+            + "[dm] [mem] alias region mapped up to +47.90 GB (alias region 48.00 GB)\n"
+            + &crash("1.0 MB"),
+    );
+    assert_eq!(boot(&fx), Some(48 * G as i128));
+    assert!(!is_file(&keep));
+    // a file the player wrote keeps the profile's, whatever the log says
+    write(&keep, "mine\n");
+    assert!(boot(&fx).is_none() && is_file(&keep));
+}
+
 // ---- a library split by another version of the split is built again; the DLC set ------------------------------------------------------------------------------------------------------
 
 #[test]

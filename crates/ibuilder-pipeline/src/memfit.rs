@@ -544,9 +544,11 @@ pub fn assess_game(docs: &Docs, bundle: &Path, tid: &str, mem: &dyn MemSource) -
         docs,
         (!tid.is_empty()).then_some(tid.as_str()),
     ));
-    // set_alias_size leaves these titles at the profile's alias region: predict that one
-    if ov.alias_size.is_none() && crate::profile::keeps_profile_alias(docs, &tid) {
-        ov.alias_size = game.as_ref().map(|g| g.mem_alias).filter(|&a| a > 0);
+    // set_alias_size keeps these games at a smaller alias region: predict that one
+    if ov.alias_size.is_none()
+        && let Some(a) = game.as_ref().map(|g| g.mem_alias).filter(|&a| a > 0)
+    {
+        ov.alias_size = crate::profile::kept_alias(docs, &tid, a as i128).map(|k| k as u64);
     }
     assess(&dev, game.as_ref(), &ov, title_note(&tid))
 }
