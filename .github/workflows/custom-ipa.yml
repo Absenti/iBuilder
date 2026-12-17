@@ -1,0 +1,73 @@
+name: Custom IPA
+
+# Rebuilds only the app program and puts it inside the official 0.2.4 IPA,
+# which already contains the engine.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.100.0"
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          xcodebuild -version
+          brew install xcodegen ldid
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-ios --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Download the official IPA
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o base.ipa https://github.com/Absenti/iBuilder/releases/download/v0.2.4/iBuilder-0.2.4.ipa
+          echo "83e11ebdb7f14495ddf553696aa4c1fddac034f0612ab0ff9cc7efc9318643a3  base.ipa" | shasum -a 256 -c
+          unzip -q base.ipa -d ipa
+          mkdir -p dist/frameworks/device
+          cp -R ipa/Payload/HyperCore.app/Frameworks/RyujinxShaderBridge.framework dist/frameworks/device/
+
+      - name: Dependencies
+        run: scripts/fetch-deps.sh device --app-only
+
+      - name: Rust core and C shim
+        run: |
+          set -euo pipefail
+          TARGETS=aarch64-apple-ios scripts/build-ios-ffi.sh "$PWD/target/app-work/device/ffi"
+          mkdir -p build/lib/iphoneos
+          cp target/app-work/device/ffi/libibuilder_ffi-ios.a build/lib/iphoneos/libibuilder_ffi.a
+          scripts/build-app.sh device
+          ln -sfn "$PWD/build/shim/device" build/shim/current
+
+      - name: Build the app
+        run: |
+          set -euo pipefail
+          ln -sfn "$PWD/dist/frameworks/device" ios-app/Frameworks
+          (cd ios-app && xcodegen generate --quiet)
+          xcodebuild -project ios-app/HyperCore.xcodeproj -scheme HyperCore -configuration Release \
+            -sdk iphoneos -destination "generic/platform=iOS" -derivedDataPath build/dd \
+            IBUILDER_SHIM_KIND=device CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            > xcodebuild.log 2>&1 || { grep -E "error:|Undefined symbols|ld: " xcodebuild.log | head -30; exit 1; }
+
+      - name: Put it in the IPA
+        run: |
+          set -euo pipefail
+          cp build/dd/Build/Products/Release-iphoneos/HyperCore.app/HyperCore ipa/Payload/HyperCore.app/HyperCore
+          sed '/DOCTYPE/d' ios-app/HyperCore/Support/HyperCore.entitlements | tr -d '\n\t' > ent.plist
+          ldid -Sent.plist ipa/Payload/HyperCore.app/HyperCore
+          (cd ipa && zip -qry ../iBuilder-custom.ipa Payload)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iBuilder-custom
+          path: iBuilder-custom.ipa
