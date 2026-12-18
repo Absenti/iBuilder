@@ -294,3 +294,133 @@ enum CompanionChoiceLogic {
         return false
     }
 }
+
+/// Which base-game files from NAS / cloud / LAN sources appear in the Library, how multiple versions of the same
+/// game are labeled so the user can tell them apart, and which remote copy backs a built game whose local file was removed.
+/// Pure: compiled and tested in `scripts/gate-swift-tests.sh`.
+enum RemoteBaseShelfLogic {
+    struct RemoteBase: Equatable {
+        let id: String
+        let name: String
+        let titleId: String?
+        let isDownloading: Bool
+    }
+
+    struct LocalGame: Equatable {
+        let titleId: String
+        /// File name if known (import filename or built `source.txt`).
+        let sourceName: String?
+        /// Dotted version if known (e.g. `"v1.4.1"`).
+        let version: String?
+    }
+
+    private static let integerVersionRegex = try? NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9])v(\d+)(?![A-Za-z0-9])"#,
+        options: [.caseInsensitive]
+    )
+
+    /// Returns the IDs of remote base files that should be shown in the Library's cloud/NAS list.
+    ///
+    /// - Downloading items are always shown.
+    /// - Identical file names (case-insensitive) are deduplicated and hidden when already present locally or built.
+    /// - Multiple distinct base files sharing the same `titleId` on the NAS (for example `[v0].nsp` and `(v1.4.1) SuperXCI.xci`)
+    ///   are all shown instead of collapsing to the first one.
+    /// - When a game is already local/built and only a single remote base file exists for its `titleId`, it is hidden
+    ///   unless it carries a different dotted version (so removing a local dump after building does not create a duplicate card).
+    static func visibleRemoteBaseIds(
+        remotes: [RemoteBase],
+        localNames: Set<String>,
+        localGames: [LocalGame]
+    ) -> Set<String> {
+        let localNamesLower = Set(localNames.map { $0.lowercased() })
+        let builtSourceNamesLower = Set(
+            localGames.compactMap { $0.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        let localTids = Set(localGames.map { $0.titleId.uppercased() }.filter { !$0.isEmpty })
+        var localDottedVersionsByTid: [String: Set<String>] = [:]
+        for g in localGames {
+            let tid = g.titleId.uppercased()
+            guard !tid.isEmpty else { continue }
+            if let v = g.version?.lowercased(), !v.isEmpty {
+                localDottedVersionsByTid[tid, default: []].insert(v)
+            }
+            if let src = g.sourceName, let v = GameTitleFormatter.extractVersion(src)?.lowercased() {
+                localDottedVersionsByTid[tid, default: []].insert(v)
+            }
+        }
+        var distinctRemoteNamesByTid: [String: Set<String>] = [:]
+        for r in remotes {
+            guard let t = r.titleId?.uppercased(), !t.isEmpty else { continue }
+            distinctRemoteNamesByTid[t, default: []].insert(r.name.lowercased())
+        }
+
+        var seenRemoteNames = Set<String>()
+        var visible = Set<String>()
+        for r in remotes {
+            if r.isDownloading {
+                visible.insert(r.id)
+                continue
+            }
+            let lowerName = r.name.lowercased()
+            if localNamesLower.contains(lowerName) || builtSourceNamesLower.contains(lowerName) { continue }
+            if !seenRemoteNames.insert(lowerName).inserted { continue }
+
+            if let t = r.titleId?.uppercased(), !t.isEmpty, localTids.contains(t) {
+                let remoteCount = distinctRemoteNamesByTid[t]?.count ?? 0
+                if remoteCount <= 1 {
+                    let remoteDotted = GameTitleFormatter.extractVersion(r.name)?.lowercased()
+                    guard let rv = remoteDotted, !(localDottedVersionsByTid[t]?.contains(rv) ?? false) else {
+                        continue
+                    }
+                }
+            }
+            visible.insert(r.id)
+        }
+        return visible
+    }
+
+    /// Version/variant label for a NAS base file.
+    /// Keeps `GameTitleFormatter.extractVersion` when present (`v1.4.1`). When several distinct versions of the same
+    /// game exist on the NAS, falls back to integer tags (`v0`) or file format (`NSP` / `XCI`) so cards are distinguishable.
+    static func versionLabel(forFileName name: String, multipleForTitle: Bool) -> String? {
+        if let dotted = GameTitleFormatter.extractVersion(name) { return dotted }
+        guard multipleForTitle else { return nil }
+        if let regex = integerVersionRegex {
+            let range = NSRange(name.startIndex..<name.endIndex, in: name)
+            if let m = regex.firstMatch(in: name, options: [], range: range),
+               let r = Range(m.range(at: 1), in: name) {
+                return "v" + name[r]
+            }
+        }
+        let ext = (name as NSString).pathExtension.uppercased()
+        return ext.isEmpty ? nil : ext
+    }
+
+    /// Picks the best NAS fallback for a built game whose local file was removed:
+    /// exact `source.txt` filename match first, else highest version (dotted > raw > untagged), else by name.
+    static func preferredFallback(candidates: [RemoteBase], builtSourceName: String?) -> String? {
+        guard !candidates.isEmpty else { return nil }
+        if let src = builtSourceName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !src.isEmpty,
+           let exact = candidates.first(where: { $0.name.lowercased() == src }) {
+            return exact.id
+        }
+        return candidates.min { a, b in
+            let va = CompanionChoiceLogic.version(in: a.name)
+            let vb = CompanionChoiceLogic.version(in: b.name)
+            switch (va, vb) {
+            case let (x?, y?) where x.raw != y.raw:
+                // Dotted release versions (e.g. SuperXCI v1.4.1) rank ahead of raw base tags (e.g. [v0]).
+                return !x.raw
+            case let (x?, y?) where x != y:
+                return x > y
+            case (.some, nil):
+                return true
+            case (nil, .some):
+                return false
+            default:
+                return a.name.localizedStandardCompare(b.name) == .orderedAscending
+            }
+        }?.id
+    }
+}

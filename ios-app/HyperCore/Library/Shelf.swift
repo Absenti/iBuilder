@@ -510,20 +510,28 @@ final class Shelf: ObservableObject {
         }
         /// a built game whose local file was removed, when a base copy still sits on a NAS source:
         /// attached to the built item so the game sheet can offer « Télécharger depuis la NAS » instead of only a greyed « Reconstruire »
-        var baseRemoteByTid: [String: RemoteFile] = [:]
+        var baseRemotesByTid: [String: [RemoteFile]] = [:]
         var untitledBaseRemotes: [RemoteFile] = []
         for r in sources.files {
             let rTid = (r.titleId ?? FolderScan.titleId(in: r.name))?.uppercased()
             if case .base = ContentKind.of(titleId: rTid) {
                 if let rTid {
-                    if baseRemoteByTid[rTid] == nil { baseRemoteByTid[rTid] = r }
+                    baseRemotesByTid[rTid, default: []].append(r)
                 } else {
                     untitledBaseRemotes.append(r)
                 }
             }
         }
         func remoteFor(_ g: GameEntry) -> RemoteFile? {
-            if let r = baseRemoteByTid[g.id.uppercased()] { return r }
+            let gid = g.id.uppercased()
+            if let list = baseRemotesByTid[gid], !list.isEmpty {
+                let candidates = list.map { RemoteBaseShelfLogic.RemoteBase(id: $0.id, name: $0.name, titleId: gid, isDownloading: false) }
+                if let picked = RemoteBaseShelfLogic.preferredFallback(candidates: candidates, builtSourceName: sourceByGameId[g.id]),
+                   let match = list.first(where: { $0.id == picked }) {
+                    return match
+                }
+                return list.first
+            }
             // by name only for a file whose title ID is unknown: one with another ID is another game (another region's release), not this one
             return untitledBaseRemotes.first {
                 Self.clean($0.display).caseInsensitiveCompare(g.name) == .orderedSame
@@ -634,9 +642,29 @@ final class Shelf: ObservableObject {
         }
         // only in a source
         let localNames = Set(library.imports.map { fileOf($0).lowercased() })
-        let localTids = Set(out.compactMap { $0.titleId?.uppercased() })
-        var seenRemoteNames = Set<String>()
-        var seenRemoteTids = Set<String>()
+        let localGames: [RemoteBaseShelfLogic.LocalGame] = out.compactMap { item in
+            guard let tid = item.titleId?.uppercased(), !tid.isEmpty else { return nil }
+            let src = item.importEntry.map(fileOf)
+                ?? item.game.flatMap { sourceByGameId[$0.id] }
+                ?? item.external.map { $0.name + "." + $0.kind.lowercased() }
+            return RemoteBaseShelfLogic.LocalGame(titleId: tid, sourceName: src, version: item.version)
+        }
+        var remoteBases: [RemoteBaseShelfLogic.RemoteBase] = []
+        var distinctRemoteNamesByTid: [String: Set<String>] = [:]
+        for r in sources.files {
+            let rTid = (r.titleId ?? FolderScan.titleId(in: r.name))?.uppercased()
+            if case .base = ContentKind.of(titleId: rTid) {
+                remoteBases.append(.init(id: r.id, name: r.name, titleId: rTid, isDownloading: sources.downloads[r.id] != nil))
+                if let rTid, !rTid.isEmpty {
+                    distinctRemoteNamesByTid[rTid, default: []].insert(r.name.lowercased())
+                }
+            }
+        }
+        let visibleRemoteBaseIds = RemoteBaseShelfLogic.visibleRemoteBaseIds(
+            remotes: remoteBases,
+            localNames: localNames,
+            localGames: localGames
+        )
         // every update / DLC of a source by the base game it belongs to, built once (`FolderScan.companionFiles` per file walked every file
         // for each one: quadratic, at every render of the Library)
         var companionsByBase: [String: [RemoteFile]] = [:]
@@ -654,9 +682,7 @@ final class Shelf: ObservableObject {
             if case .base = rKind { isCompanion = false } else { isCompanion = true }
             if state == nil {
                 if isCompanion { continue }   // an update / DLC is fetched with its game
-                let lowerName = r.name.lowercased()
-                if localNames.contains(lowerName) || !seenRemoteNames.insert(lowerName).inserted { continue }
-                if let t = rTid, !t.isEmpty, localTids.contains(t) || !seenRemoteTids.insert(t).inserted { continue }
+                if !visibleRemoteBaseIds.contains(r.id) { continue }
             }
             let companionExtras: String? = isCompanion ? nil : {
                 // the same files as `FolderScan.companionFiles(for: r, in: sources.files)`, from the index
@@ -676,9 +702,11 @@ final class Shelf: ObservableObject {
                 if dlcCount > 0 { parts.append("\(dlcCount) DLC") }
                 return parts.isEmpty ? nil : parts.joined(separator: " · ")
             }()
+            let multipleVersionsOnSource = rTid.map { (distinctRemoteNamesByTid[$0]?.count ?? 0) > 1 } ?? false
             var item = ShelfItem(id: "r:" + r.id, name: Self.clean(r.display), titleId: rTid, kind: (r.name as NSString).pathExtension.uppercased(),
                                  size: r.size, icon: RemoteCovers.shared.icon(for: r), state: state == nil ? .cloudOnly : .downloading,
-                                 whereText: sources.whereText(r), version: GameTitleFormatter.extractVersion(r.name),
+                                 whereText: sources.whereText(r),
+                                 version: RemoteBaseShelfLogic.versionLabel(forFileName: r.name, multipleForTitle: multipleVersionsOnSource),
                                  downloadState: state, remote: r, extras: companionExtras, isCompanion: isCompanion)
             if let st = state {
                 item.progress = st.fraction
@@ -688,7 +716,14 @@ final class Shelf: ObservableObject {
         }
         let final = out
             .filter { !hidden.contains($0.titleId ?? $0.name) || $0.state == .building }
-            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            .sorted {
+                let cmp = $0.name.localizedCaseInsensitiveCompare($1.name)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                let va = $0.version ?? ""
+                let vb = $1.version ?? ""
+                if va != vb { return va.localizedStandardCompare(vb) == .orderedDescending }
+                return $0.id < $1.id
+            }
         cachedItemsKey = cacheKey
         cachedItems = final
         return final
