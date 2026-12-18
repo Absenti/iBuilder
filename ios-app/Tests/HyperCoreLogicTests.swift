@@ -5640,6 +5640,98 @@ func testTouchLayoutLogic() {
     check(turned.size == CGSize(width: 852, height: 393) && turned.insets == T.Insets(top: 0, left: 59, bottom: 21, right: 59), "touch layout: the phone turned")
 }
 
+/// Multiple base versions of the same game on a NAS (for example `[v0].nsp` and `(v1.4.1) SuperXCI.xci`) must all appear
+/// so the user can choose which version to download, without duplicating identical files or re-listing an already-built single copy.
+private func testRemoteBaseMultipleVersionsOnNAS() {
+    let tid = "0100000000010000"
+    let v0 = RemoteBaseShelfLogic.RemoteBase(
+        id: "nas|/Super Mario Odyssey [0100000000010000][v0].nsp",
+        name: "Super Mario Odyssey [0100000000010000][v0].nsp",
+        titleId: tid,
+        isDownloading: false
+    )
+    let v141 = RemoteBaseShelfLogic.RemoteBase(
+        id: "nas|/Super.Mario.Odyssey_(v1.4.1)_(EU)_SuperXCI-NX.xci",
+        name: "Super.Mario.Odyssey_(v1.4.1)_(EU)_SuperXCI-NX.xci",
+        titleId: tid,
+        isDownloading: false
+    )
+    let v0Mirror = RemoteBaseShelfLogic.RemoteBase(
+        id: "smb|/Super Mario Odyssey [0100000000010000][v0].nsp",
+        name: "Super Mario Odyssey [0100000000010000][v0].nsp",
+        titleId: tid,
+        isDownloading: false
+    )
+
+    // 1. Neither version is local yet: both v0 and v1.4.1 appear, while the mirror with the same filename is deduplicated.
+    let allVisible = RemoteBaseShelfLogic.visibleRemoteBaseIds(
+        remotes: [v0, v141, v0Mirror],
+        localNames: [],
+        localGames: []
+    )
+    check(allVisible.contains(v0.id), "v0.nsp is visible on NAS when nothing is local")
+    check(allVisible.contains(v141.id), "v1.4.1 SuperXCI is also visible on NAS (not hidden by v0's titleId)")
+    check(!allVisible.contains(v0Mirror.id), "identical filename on a second NAS source is still deduplicated")
+
+    // 2. v0 is already downloaded locally: v0 is hidden, v1.4.1 remains visible.
+    let withLocalV0 = RemoteBaseShelfLogic.visibleRemoteBaseIds(
+        remotes: [v0, v141],
+        localNames: [v0.name],
+        localGames: [.init(titleId: tid, sourceName: v0.name, version: nil)]
+    )
+    check(!withLocalV0.contains(v0.id), "downloaded v0.nsp is hidden from cloud list")
+    check(withLocalV0.contains(v141.id), "v1.4.1 SuperXCI stays visible on NAS even when v0 is local")
+
+    // 3. v0 was built (source.txt = v0.nsp) and local dump was removed: v0 is hidden, v1.4.1 stays visible.
+    let withBuiltV0 = RemoteBaseShelfLogic.visibleRemoteBaseIds(
+        remotes: [v0, v141],
+        localNames: [],
+        localGames: [.init(titleId: tid, sourceName: v0.name, version: nil)]
+    )
+    check(!withBuiltV0.contains(v0.id), "built game's own source.txt file is not duplicated as cloudOnly")
+    check(withBuiltV0.contains(v141.id), "other NAS version stays visible alongside built v0")
+
+    // 4. Single NAS file for a game already built locally (no newer dotted version): hidden to avoid duplicate card.
+    let singleBuilt = RemoteBaseShelfLogic.visibleRemoteBaseIds(
+        remotes: [v0],
+        localNames: [],
+        localGames: [.init(titleId: tid, sourceName: "smo_local.nsp", version: nil)]
+    )
+    check(singleBuilt.isEmpty, "single unversioned NAS copy of an already-built game is hidden")
+
+    // 5. Single NAS file carrying a newer dotted version (v1.4.1) when local built game is v0: visible.
+    let singleNewer = RemoteBaseShelfLogic.visibleRemoteBaseIds(
+        remotes: [v141],
+        localNames: [],
+        localGames: [.init(titleId: tid, sourceName: v0.name, version: nil)]
+    )
+    check(singleNewer == [v141.id], "single NAS copy with a distinct dotted version (v1.4.1) is shown when local is v0")
+
+    // 6. Version labels distinguish multiple NAS versions without altering single-file behavior.
+    checkEqual(RemoteBaseShelfLogic.versionLabel(forFileName: v141.name, multipleForTitle: true), "v1.4.1", "dotted version extracted for SuperXCI")
+    checkEqual(RemoteBaseShelfLogic.versionLabel(forFileName: v0.name, multipleForTitle: true), "v0", "v0 fallback label shown when multiple NAS versions exist")
+    checkEqual(RemoteBaseShelfLogic.versionLabel(forFileName: v0.name, multipleForTitle: false), nil, "single v0 file keeps nil label as before")
+    checkEqual(RemoteBaseShelfLogic.versionLabel(forFileName: "Mario Odyssey.xci", multipleForTitle: true), "XCI", "untagged file falls back to format extension when multiple exist")
+
+    // 7. Fallback selection for a built game whose local file was removed.
+    checkEqual(
+        RemoteBaseShelfLogic.preferredFallback(candidates: [v0, v141], builtSourceName: v0.name),
+        v0.id,
+        "fallback matches built game's source.txt first"
+    )
+    checkEqual(
+        RemoteBaseShelfLogic.preferredFallback(candidates: [v0, v141], builtSourceName: nil),
+        v141.id,
+        "fallback prefers v1.4.1 over v0 when source.txt is unknown"
+    )
+
+    // 8. Shelf.swift wiring check.
+    let shelfRemote = hyperCoreSourceSlice("Library/Shelf.swift", from: "// only in a source", to: "let final = out")
+    check(shelfRemote.contains("RemoteBaseShelfLogic.visibleRemoteBaseIds("), "Shelf.swift delegates remote visibility to RemoteBaseShelfLogic")
+    check(shelfRemote.contains("RemoteBaseShelfLogic.versionLabel("), "Shelf.swift labels multi-version NAS files via RemoteBaseShelfLogic")
+    check(!shelfRemote.contains("seenRemoteTids"), "Shelf.swift no longer drops extra NAS versions via seenRemoteTids")
+}
+
 @main
 enum HyperCoreLogicTests {
     @MainActor
@@ -5773,6 +5865,7 @@ enum HyperCoreLogicTests {
         testCompanionChoiceReviewBugFixes()
         testDeletedGameIsNotShownAsReadyToBuild()
         testTouchLayoutLogic()
+        testRemoteBaseMultipleVersionsOnNAS()
         runFeatureLogicTests { cond, msg in check(cond, msg) }
         if failedChecks > 0 {
             fputs("FAIL swift-tests: \(passedChecks) passed, \(failedChecks) failed\n", stderr)

@@ -94,8 +94,14 @@ struct BuildView: View {
         .task { resume.load(library: library) }
         .task {
             let args = ProcessInfo.processInfo.arguments
-            if args.contains("-runChain"), !chain.running, let e = library.imports.first {
-                chain.start(game: nil, container: URL(fileURLWithPath: e.id))
+            if args.contains("-runChain") {
+                // the library scan runs off the main thread: wait for its first result (15 s at most) instead of reading an empty list
+                for _ in 0..<30 where !library.hasLoaded {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+                if !chain.running, let e = library.imports.first {
+                    chain.start(game: nil, container: URL(fileURLWithPath: e.id))
+                }
             }
             if let i = args.firstIndex(of: "-demoBuild"), i + 1 < args.count {
                 if library.imports.isEmpty {

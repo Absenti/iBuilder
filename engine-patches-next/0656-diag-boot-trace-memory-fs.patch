@@ -1,0 +1,112 @@
+Subject: [PATCH] 0656: diagnostic logs for early game crashes (boot trace, failed memory calls, short reads)
+
+Super Mario Odyssey crashes on an iPhone 15 Pro shortly after boot: the
+game's own heap (sead::ExpHeap) runs out in ResourceMgr::tryLoad and a
+string pointer comes back as -1. The simulator does not reproduce it, so
+the device log needs more detail:
+
+- main.c: for the first DM_DIAG_BOOT seconds (default 60, 0 turns it off)
+  the existing DM_SVC and DM_FS traces are on, so memory calls and file
+  opens during boot are recorded; a line marks the end of the window.
+- hle_svc.c: svc_dispatch wraps the old dispatcher and logs memory and
+  thread calls that fail (SetHeapSize, MapMemory, query, process info...),
+  with their arguments and the current heap size, at most 100 lines; the
+  SetHeapSize LimitReached retry loop is logged only 3 times.
+- hle_svc.c: guest_release logs each range given back to the host (file
+  backed guest memory and hole punch state), at most 400 lines, while the
+  memory trace is on.
+- hle_fs.c: ReadFile logs reads that fail or return fewer bytes than asked,
+  at most 64 lines.
+---
+diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
+--- a/dm/host/hle_fs.c
++++ b/dm/host/hle_fs.c
+@@ -2145,6 +2145,11 @@
+     } else {
+         rr = read_at(fd, src_img, base + off, buf, sz, &got, &reprep);
+     }
++    if (rr != RES_OK || got < sz) {   // 0656: a failed or short read handed to the game (DirectArchive reads go through the app's fs seam)
++        static _Atomic int n; if (atomic_fetch_add(&n, 1) < 64)
++            LOG("[diag] [RED] fs ReadFile %s: handle %#llx offset %#llx asked %#zx got %#zx into %p, result %#x%s", rr != RES_OK ? "failed" : "short", (unsigned long long)h, (long long)off, sz, got, buf, (unsigned)rr,
++                src_img ? " (DirectArchive)" : "");
++    }
+     if (rr != RES_OK) return rr;
+     *out = got;
+     if (g_fslog) { pthread_mutex_lock(&g_fslog_lock);
+diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
+--- a/dm/host/hle_svc.c
++++ b/dm/host/hle_svc.c
+@@ -987,6 +987,10 @@
+ // alias: the range lies in the alias region, where the game maps and unmaps the same ranges every frame (Zelda: about 0.5 GB a second): punching those at once would make every page fault
+ // in again from a hole; they are only marked (g_alias_rel), and guest_file_sweep punches those still given back after a whole sweep interval. The heap's are punched at once
+ static int guest_release(uintptr_t lo, uintptr_t hi, int alias) {
++    if (g_flag.svc && !alias) {   // 0656: the heap / mapped ranges given back (alias ranges come every frame in some games: left out)
++        static _Atomic int n; if (atomic_fetch_add(&n, 1) < 400)
++            LOG("[diag] guest_release %#lx+%#lx (guest +%#lx) files %d punch %d", (unsigned long)lo, (unsigned long)(hi - lo), (unsigned long)(lo - (uintptr_t)g_as), g_gf_n, g_gf_punch);
++    }
+     if (g_gf_n) {
+         if (mprotect((void *)lo, hi - lo, PROT_NONE)) die("guest_release mprotect %#lx+%#lx errno=%d", (unsigned long)lo, (unsigned long)(hi - lo), errno);
+         if (g_gf_punch && !alias) guest_file_punch(lo, hi);
+@@ -1499,7 +1503,7 @@
+ __attribute__((weak)) int dm_host_has_shell_quit(void) { return 0; }
+ __attribute__((weak)) void dm_teardown_park_self(void) { _exit(0); }
+ 
+-uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
++static uint64_t svc_dispatch_inner(int num, uint64_t *regs, uint64_t orig_addr) {
+     { void hlecount_svc(int); hlecount_svc(num); }   // DM_HLECOUNT: svc counts by number
+     mem_init();
+     if (svc_thread(num, regs)) return regs[0];
+@@ -1918,4 +1922,23 @@
+         regs[0] = 0; return 0;
+     }
+ }
++// 0656 (diagnostic build): a memory call that fails is logged with its arguments, whatever DM_SVC says (at most 100 lines a run), since a game that gets an error there often
++// stops later in its own allocator, far from the cause: SetHeapSize, SetMemoryPermission / Attribute, Map / UnmapMemory, shared and transfer memory, GetInfo, Map / UnmapPhysicalMemory
++uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
++    uint64_t a0 = regs[0], a1 = regs[1], a2 = regs[2], a3 = regs[3];
++    uint64_t r = svc_dispatch_inner(num, regs, orig_addr);
++    switch (num) {
++    case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x13: case 0x14: case 0x15: case 0x29: case 0x2C: case 0x2D:
++        if ((uint32_t)regs[0]) {
++            static _Atomic int n, nlimit;   // SetHeapSize LimitReached: games retry in 2 MB steps (Mario), only the first 3
++            if (num == 0x01 && (uint32_t)regs[0] == 0x10801 && atomic_fetch_add(&nlimit, 1) >= 3) break;
++            if (atomic_fetch_add(&n, 1) < 100)
++                LOG("[diag] [RED] svc %#x failed: result %#x (args %#llx %#llx %#llx %#llx; heap %#zx of %#zx)", num, (uint32_t)regs[0], (unsigned long long)a0, (unsigned long long)a1,
++                    (unsigned long long)a2, (unsigned long long)a3, (size_t)atomic_load(&g_heap_cur), (size_t)g_heap_cap);
++        }
++        break;
++    default: break;
++    }
++    return r;
++}
+ #include "hle_svc_teardown.inc"
+diff --git a/dm/host/main.c b/dm/host/main.c
+--- a/dm/host/main.c
++++ b/dm/host/main.c
+@@ -72,10 +72,26 @@
+ 
+ struct dm_flags g_flag;
+ uint64_t g_t0_ns;
++static void *diag_boot_off(void *arg) {   // 0656: ends the boot trace window
++    sleep((unsigned)(intptr_t)arg);
++    g_flag.svc = !!getenv("DM_SVC"); g_flag.fs = !!getenv("DM_FS");
++    LOG("[diag] boot trace off after %ld s", (long)(intptr_t)arg);
++    return NULL;
++}
+ static void flags_init(void) {
+     g_flag.thr = !!getenv("DM_THR"); g_flag.svc = !!getenv("DM_SVC"); g_flag.fs = !!getenv("DM_FS");
+     g_flag.dbg = !!getenv("DM_DBG"); g_flag.imports = !!getenv("DM_IMPORTS");
+     g_flag.bootprof = !!getenv("DM_BOOTPROF");
++    // Diagnostic build (0656): the memory (DM_SVC) and file (DM_FS) traces run for the first DM_DIAG_BOOT seconds of every boot (default 60, 0 = off), then go back to what
++    // the environment says, so a crash before or just after the first frame (Super Mario Odyssey on an iPhone 15 Pro) comes with the game's memory calls and file opens
++    const char *db = getenv("DM_DIAG_BOOT");
++    long secs = db && *db ? strtol(db, NULL, 10) : 60;
++    if (secs > 0 && !(g_flag.svc && g_flag.fs)) {
++        g_flag.svc = 1; g_flag.fs = 1;
++        LOG("[diag] boot trace on for %ld s: memory calls (DM_SVC) and file opens (DM_FS) are logged (DM_DIAG_BOOT=0 turns it off)", secs);
++        pthread_t t;
++        if (!pthread_create(&t, NULL, diag_boot_off, (void *)(intptr_t)secs)) pthread_detach(t);
++    }
+ }
+ 
+ // Zero point of the boot timeline = process creation time (p_starttime from sysctl KERN_PROC_PID, wall clock) converted to the now_ns monotonic time base; same definition on Mac / iOS
