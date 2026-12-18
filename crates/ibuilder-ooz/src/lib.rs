@@ -31,8 +31,10 @@ mod ooz;
 pub use crate::ooz::error::OozError;
 pub use crate::ooz::Extractor;
 
+#[cfg(all(feature = "x86_sse", any(target_arch = "x86", target_arch = "x86_64")))]
+pub use crate::decoder::huffman::reverse_x86;
 #[cfg(feature = "x86_sse")]
-pub use crate::decoder::huffman::{reverse_naive, reverse_portable, reverse_x86};
+pub use crate::decoder::huffman::{reverse_naive, reverse_portable};
 
 #[cfg(test)]
 mod tests {

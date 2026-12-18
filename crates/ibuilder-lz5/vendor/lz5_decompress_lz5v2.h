@@ -60,13 +60,15 @@ FORCE_INLINE int LZ5_decompress_LZ5v2(
         if (token >= 32)
         {
             if ((length=(token & MAX_SHORT_LITLEN)) == MAX_SHORT_LITLEN) {
-                if (unlikely(ctx->literalsPtr > iend - 1)) { LZ5_LOG_DECOMPRESS_LZ5v2("1"); goto _output_error; } 
+                if (unlikely(ctx->literalsPtr >= iend)) { LZ5_LOG_DECOMPRESS_LZ5v2("1"); goto _output_error; } 
                 length = *ctx->literalsPtr;
                 if unlikely(length >= 254) {
                     if (length == 254) {
+                        if (unlikely((size_t)(iend - ctx->literalsPtr) < 3)) { LZ5_LOG_DECOMPRESS_LZ5v2("1a"); goto _output_error; }
                         length = MEM_readLE16(ctx->literalsPtr+1);
                         ctx->literalsPtr += 2;
                     } else {
+                        if (unlikely((size_t)(iend - ctx->literalsPtr) < 4)) { LZ5_LOG_DECOMPRESS_LZ5v2("1b"); goto _output_error; }
                         length = MEM_readLE24(ctx->literalsPtr+1);
                         ctx->literalsPtr += 3;
                     }
@@ -79,7 +81,7 @@ FORCE_INLINE int LZ5_decompress_LZ5v2(
 
             /* copy literals */
             cpy = op + length;
-            if (unlikely(cpy > oend - WILDCOPYLENGTH || ctx->literalsPtr > iend - WILDCOPYLENGTH)) { LZ5_LOG_DECOMPRESS_LZ5v2("offset outside buffers\n"); goto _output_error; }   /* Error : offset outside buffers */
+            if (unlikely(cpy > oend - WILDCOPYLENGTH || length > (size_t)(iend - ctx->literalsPtr) || (size_t)(iend - ctx->literalsPtr) - length < WILDCOPYLENGTH)) { LZ5_LOG_DECOMPRESS_LZ5v2("offset outside buffers\n"); goto _output_error; }   /* Error : offset outside buffers */
     #if 1
             LZ5_wildCopy16(op, ctx->literalsPtr, cpy);
             op = cpy;
@@ -113,13 +115,15 @@ FORCE_INLINE int LZ5_decompress_LZ5v2(
             /* get matchlength */
             length = (token >> RUN_BITS_LZ5v2) & MAX_SHORT_MATCHLEN;
             if (length == MAX_SHORT_MATCHLEN) {
-                if (unlikely(ctx->literalsPtr > iend - 1)) { LZ5_LOG_DECOMPRESS_LZ5v2("6"); goto _output_error; } 
+                if (unlikely(ctx->literalsPtr >= iend)) { LZ5_LOG_DECOMPRESS_LZ5v2("6"); goto _output_error; } 
                 length = *ctx->literalsPtr;
                 if unlikely(length >= 254) {
                     if (length == 254) {
+                        if (unlikely((size_t)(iend - ctx->literalsPtr) < 3)) { LZ5_LOG_DECOMPRESS_LZ5v2("6a"); goto _output_error; }
                         length = MEM_readLE16(ctx->literalsPtr+1);
                         ctx->literalsPtr += 2;
                     } else {
+                        if (unlikely((size_t)(iend - ctx->literalsPtr) < 4)) { LZ5_LOG_DECOMPRESS_LZ5v2("6b"); goto _output_error; }
                         length = MEM_readLE24(ctx->literalsPtr+1);
                         ctx->literalsPtr += 3;
                     }
@@ -142,13 +146,15 @@ FORCE_INLINE int LZ5_decompress_LZ5v2(
         }
         else 
         { 
-            if (unlikely(ctx->literalsPtr > iend - 1)) { LZ5_LOG_DECOMPRESS_LZ5v2("9"); goto _output_error; } 
+            if (unlikely(ctx->literalsPtr >= iend)) { LZ5_LOG_DECOMPRESS_LZ5v2("9"); goto _output_error; } 
             length = *ctx->literalsPtr;
             if unlikely(length >= 254) {
                 if (length == 254) {
+                    if (unlikely((size_t)(iend - ctx->literalsPtr) < 3)) { LZ5_LOG_DECOMPRESS_LZ5v2("9a"); goto _output_error; }
                     length = MEM_readLE16(ctx->literalsPtr+1);
                     ctx->literalsPtr += 2;
                 } else {
+                    if (unlikely((size_t)(iend - ctx->literalsPtr) < 4)) { LZ5_LOG_DECOMPRESS_LZ5v2("9b"); goto _output_error; }
                     length = MEM_readLE24(ctx->literalsPtr+1);
                     ctx->literalsPtr += 3;
                 }

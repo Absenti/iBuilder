@@ -485,11 +485,16 @@ fn worker(
         let Ok(b) = job else { break };
         let start = b * block;
         let n = block.min(len.saturating_sub(start)) as usize;
-        let mut buf = vec![0u8; n];
-        let r = stream
-            .read_at(start, &mut buf)
-            .map(|_| buf)
-            .map_err(|e| e.to_string());
+        let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut buf = vec![0u8; n];
+            stream
+                .read_at(start, &mut buf)
+                .map(|_| buf)
+                .map_err(|e| e.to_string())
+        })) {
+            Ok(res) => res,
+            Err(_) => Err("worker panicked while decoding block".to_string()),
+        };
         shared.counters.decoded.fetch_add(1, Ordering::Relaxed);
         shared.insert(b, r);
     }
