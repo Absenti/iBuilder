@@ -1357,10 +1357,11 @@ fn end_to_end_with_the_real_ios_host() {
     let img = inspect(&bytes).unwrap();
     // facts read from the dylib itself
     assert_eq!(img.platform_name(), Some("ios"));
-    assert_eq!(
-        img.chain.as_deref(),
-        Some("6c53446391cc"),
-        "the shipped host's chain"
+    // the chain is the dylib's own (a local host is rebuilt on whatever chain the engine is at): a 12-hex-digit id, which the app below carries
+    let chain = img.chain.clone().expect("the host's shader chain");
+    assert!(
+        chain.len() == 12 && chain.bytes().all(|b| b.is_ascii_hexdigit()),
+        "the host's chain: {chain}"
     );
     assert!(
         img.exports.contains("dm_host_probe_boot") && img.exports.len() > 3000,
@@ -1369,7 +1370,7 @@ fn end_to_end_with_the_real_ios_host() {
     );
 
     let w = World::new("real");
-    let app = AppContract::new("6c53446391cc", 202_611_291_200, Platform::Ios);
+    let app = AppContract::new(&chain, 202_611_291_200, Platform::Ios);
     let missing: Vec<String> = app
         .required
         .iter()
@@ -1381,7 +1382,7 @@ fn end_to_end_with_the_real_ios_host() {
         (app.clone(), app.required.clone())
     } else {
         let host = bytes.clone();
-        let m = manifest_for(&host, "6c53446391cc", "ios", app.required.clone(), 1);
+        let m = manifest_for(&host, &chain, "ios", app.required.clone(), 1);
         let p = w.make_pack("incomplete.ibhost", &host, &m);
         let r = w.store().install(&InstallRequest {
             pack: &p,
@@ -1404,7 +1405,7 @@ fn end_to_end_with_the_real_ios_host() {
         (c, syms)
     };
 
-    let m = manifest_for(&bytes, "6c53446391cc", "ios", symbols, 7);
+    let m = manifest_for(&bytes, &chain, "ios", symbols, 7);
     let p = w.make_pack("real.ibhost", &bytes, &m);
     // verification + gate in the library, then the install signs the real Mach-O in place
     let r = w
