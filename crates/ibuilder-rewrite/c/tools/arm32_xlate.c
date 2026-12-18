@@ -38,22 +38,33 @@ typedef struct {
     uint32_t text_size;
     uint32_t cur_off;      // current guest .text byte offset
     uint32_t n_lowered, n_fallback;
+    int oom;
 } emit_t;
 
 static void emit(emit_t *e, uint32_t insn) {
+    if (e->oom) return;
     if (e->len == e->cap) {
-        e->cap = e->cap ? e->cap * 2 : 65536;
-        e->code = realloc(e->code, e->cap * sizeof(uint32_t));
-        if (!e->code) { fprintf(stderr, "arm32_xlate: out of memory\n"); exit(1); }
+        size_t ncap = e->cap ? e->cap * 2 : 65536;
+        uint32_t *ncode = realloc(e->code, ncap * sizeof(uint32_t));
+        if (!ncode) { fprintf(stderr, "arm32_xlate: out of memory\n"); e->oom = 1; return; }
+        e->code = ncode;
+        e->cap = ncap;
     }
     e->code[e->len++] = insn;
 }
 
+static inline void patch_insn(emit_t *e, size_t idx, uint32_t insn) {
+    if (!e->oom && idx < e->len) e->code[idx] = insn;
+}
+
 static void add_fixup(emit_t *e, uint32_t tr_idx, uint32_t guest_target) {
+    if (e->oom) return;
     if (e->nfix == e->fixcap) {
-        e->fixcap = e->fixcap ? e->fixcap * 2 : 16384;
-        e->fix = realloc(e->fix, e->fixcap * sizeof(br_fixup_t));
-        if (!e->fix) { fprintf(stderr, "arm32_xlate: out of memory\n"); exit(1); }
+        size_t ncap = e->fixcap ? e->fixcap * 2 : 16384;
+        br_fixup_t *nfix = realloc(e->fix, ncap * sizeof(br_fixup_t));
+        if (!nfix) { fprintf(stderr, "arm32_xlate: out of memory\n"); e->oom = 1; return; }
+        e->fix = nfix;
+        e->fixcap = ncap;
     }
     e->fix[e->nfix++] = (br_fixup_t){ tr_idx, guest_target };
 }
@@ -375,14 +386,14 @@ static void emit_shift_reg(emit_t *e, int rm, int shift_type, int is_reg_shift, 
         }
         emit(e, a64_shiftv(0, 0, REG_X16, REG_X16, REG_X15)); // lslv
         size_t br_done1 = e->len; emit(e, 0);
-        e->code[br_ge32] = a64_bcond(2 /*hs*/, (int32_t)(e->len - br_ge32));
+        patch_insn(e, br_ge32, a64_bcond(2 /*hs*/, (int32_t)(e->len - br_ge32)));
         if (want_carry) {
             // eq -> carry = w16[0], hi -> carry = 0
             emit(e, a64_csel(0, REG_X17, REG_X16, REG_ZR, 0 /*eq*/));
             emit(e, a64_bfm(0, REG_X25, REG_X17, 3, 0));
         }
         emit(e, a64_movz_w(REG_X16, 0, 0));
-        e->code[br_done1] = a64_b((int32_t)(e->len - br_done1));
+        patch_insn(e, br_done1, a64_b((int32_t)(e->len - br_done1)));
     } else if (shift_type == 1) { // LSR Rs
         emit(e, a64_sub_imm(0, 1, REG_ZR, REG_X15, 32, 0));
         size_t br_ge32 = e->len; emit(e, 0);
@@ -393,14 +404,14 @@ static void emit_shift_reg(emit_t *e, int rm, int shift_type, int is_reg_shift, 
         }
         emit(e, a64_shiftv(0, 1, REG_X16, REG_X16, REG_X15));
         size_t br_done1 = e->len; emit(e, 0);
-        e->code[br_ge32] = a64_bcond(2 /*hs*/, (int32_t)(e->len - br_ge32));
+        patch_insn(e, br_ge32, a64_bcond(2 /*hs*/, (int32_t)(e->len - br_ge32)));
         if (want_carry) {
             emit(e, a64_ubfm(0, REG_X17, REG_X16, 31, 31));
             emit(e, a64_csel(0, REG_X17, REG_X17, REG_ZR, 0 /*eq*/));
             emit(e, a64_bfm(0, REG_X25, REG_X17, 3, 0));
         }
         emit(e, a64_movz_w(REG_X16, 0, 0));
-        e->code[br_done1] = a64_b((int32_t)(e->len - br_done1));
+        patch_insn(e, br_done1, a64_b((int32_t)(e->len - br_done1)));
     } else if (shift_type == 2) { // ASR Rs
         emit(e, a64_sub_imm(0, 1, REG_ZR, REG_X15, 32, 0));
         size_t br_ge32 = e->len; emit(e, 0);
@@ -411,13 +422,13 @@ static void emit_shift_reg(emit_t *e, int rm, int shift_type, int is_reg_shift, 
         }
         emit(e, a64_shiftv(0, 2, REG_X16, REG_X16, REG_X15));
         size_t br_done1 = e->len; emit(e, 0);
-        e->code[br_ge32] = a64_bcond(2 /*hs*/, (int32_t)(e->len - br_ge32));
+        patch_insn(e, br_ge32, a64_bcond(2 /*hs*/, (int32_t)(e->len - br_ge32)));
         if (want_carry) {
             emit(e, a64_ubfm(0, REG_X17, REG_X16, 31, 31));
             emit(e, a64_bfm(0, REG_X25, REG_X17, 3, 0));
         }
         emit(e, a64_sbfm(0, REG_X16, REG_X16, 31, 31));
-        e->code[br_done1] = a64_b((int32_t)(e->len - br_done1));
+        patch_insn(e, br_done1, a64_b((int32_t)(e->len - br_done1)));
     } else { // ROR Rs (Rs > 0: AArch64 rorv masks mod 32, exact for result; carry = result[31]!)
         emit(e, a64_shiftv(0, 3, REG_X16, REG_X16, REG_X15));
         if (want_carry) {
@@ -425,7 +436,7 @@ static void emit_shift_reg(emit_t *e, int rm, int shift_type, int is_reg_shift, 
             emit(e, a64_bfm(0, REG_X25, REG_X17, 3, 0));
         }
     }
-    e->code[br_zero] = a64_cbz(0, REG_X15, (int32_t)(e->len - br_zero));
+    patch_insn(e, br_zero, a64_cbz(0, REG_X15, (int32_t)(e->len - br_zero)));
     if (!saved_nzcv) emit(e, a64_msr_nzcv(REG_X25));
 }
 
@@ -1054,8 +1065,8 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
             if (!Q) emit_store_d(e, vd, res_v); \
         } while (0)
 
-        // Modified immediate VMOV/VMVN/VORR/VBIC: bit23=1, bit4=1, (w>>19)&7 == 0 (i.e. bits 21:19 == 0)
-        if (bit23 == 1 && bit4 == 1 && ((w >> 19) & 7u) == 0) {
+        // Modified immediate VMOV/VMVN/VORR/VBIC: bit23=1, bit4=1, bits 21:19 == 0, bit7 == 0 (bit7=1 is 64-bit shift VSHL/VSHR)
+        if (bit23 == 1 && bit4 == 1 && ((w >> 19) & 7u) == 0 && ((w >> 7) & 1u) == 0) {
             uint32_t cmode = (w >> 8) & 0xFu;
             uint32_t op = (w >> 5) & 1u;
             uint32_t imm8 = ((uint32_t)U << 7) | (((w >> 16) & 7u) << 4) | (w & 0xFu);
@@ -2132,7 +2143,7 @@ static void translate_insn(emit_t *e, uint32_t w) {
 
     if (has_cond) {
         int32_t skip = (int32_t)(e->len - cond_br);
-        e->code[cond_br] = a64_bcond((int)(cond ^ 1), skip);
+        patch_insn(e, cond_br, a64_bcond((int)(cond ^ 1), skip));
     }
 }
 
@@ -2192,9 +2203,11 @@ static int translate_thumb(emit_t *e, thumb_entry **index, size_t *count) {
         if ((pc & 1) || pc >= e->text_size || (*count && (pc | 1) < (*index)[*count-1].pc)) return -1;
         if (!*count || (*index)[*count-1].pc != (pc | 1)) {
             if (*count == cap) {
-                cap = cap ? cap * 2 : 256;
-                *index = realloc(*index, cap * sizeof(thumb_entry));
-                if (!*index) return -1;
+                size_t ncap = cap ? cap * 2 : 256;
+                thumb_entry *nidx = realloc(*index, ncap * sizeof(thumb_entry));
+                if (!nidx) return -1;
+                *index = nidx;
+                cap = ncap;
             }
             (*index)[(*count)++] = (thumb_entry){pc | 1, (uint32_t)e->len * 4};
         }
@@ -2275,7 +2288,7 @@ static int translate_text(int thumb, const uint8_t *text, uint32_t text_size, co
     e.text_size = text_size;
 
     // Pass 1: translate every 4-byte word in .text
-    for (uint32_t i = 0; i < nwords; i++) {
+    for (uint32_t i = 0; i < nwords && !e.oom; i++) {
         e.cur_off = i * 4;
         tr_off[i] = (uint32_t)(e.len * 4);
         translate_insn(&e, rd32(text + i * 4));
@@ -2292,7 +2305,12 @@ static int translate_text(int thumb, const uint8_t *text, uint32_t text_size, co
 
     thumb_entry *index = NULL;
     size_t count = 0;
-    if (thumb && translate_thumb(&e, &index, &count)) return -1;
+    FILE *fi = NULL;
+    int rc = -1;
+
+    if (e.oom) goto cleanup;
+    if (thumb && translate_thumb(&e, &index, &count)) goto cleanup;
+    if (e.oom) goto cleanup;
 
     // Pass 2: patch intra-module direct B placeholders
     for (size_t k = 0; k < e.nfix; k++) {
@@ -2300,14 +2318,22 @@ static int translate_text(int thumb, const uint8_t *text, uint32_t text_size, co
         uint32_t dst = e.fix[k].guest_target, dst_byte;
         if (dst & 1) {
             thumb_entry key = {dst, 0};
-            thumb_entry *entry = bsearch(&key, index, count, sizeof *index, thumb_compare);
-            if (!entry) { fprintf(stderr, "missing Thumb destination %#x\n", dst); return -1; }
+            thumb_entry *entry = (count > 0 && index != NULL)
+                ? bsearch(&key, index, count, sizeof *index, thumb_compare)
+                : NULL;
+            if (!entry) { fprintf(stderr, "missing Thumb destination %#x\n", dst); goto cleanup; }
             dst_byte = entry->offset;
-        } else dst_byte = tr_off[dst >> 2];
+        } else {
+            if ((dst >> 2) >= nwords) {
+                fprintf(stderr, "arm32_xlate: direct branch destination %#x out of range\n", dst);
+                goto cleanup;
+            }
+            dst_byte = tr_off[dst >> 2];
+        }
         int64_t delta_insns = ((int64_t)dst_byte / 4) - (int64_t)src_idx;
         if (delta_insns < -(1 << 25) || delta_insns >= (1 << 25)) {
             fprintf(stderr, "arm32_xlate: direct branch delta %lld out of range\n", (long long)delta_insns);
-            return -1;
+            goto cleanup;
         }
         e.code[src_idx] = a64_b((int32_t)delta_insns);
     }
@@ -2315,25 +2341,38 @@ static int translate_text(int thumb, const uint8_t *text, uint32_t text_size, co
     // Pad translated code to 16 KiB boundary
     size_t code_bytes = e.len * 4;
     size_t padded = (code_bytes + 0x3FFFu) & ~0x3FFFull;
-    while (e.len * 4 < padded) emit(&e, a64_nop());
+    while (e.len * 4 < padded && !e.oom) emit(&e, a64_nop());
+    if (e.oom) goto cleanup;
 
-    if (write_all(tr_path, e.code, padded)) return -1;
+    if (write_all(tr_path, e.code, padded)) goto cleanup;
 
     // Write .tr.idx: 16-byte header { magic, version, text_size, tr_code_size } + tr_off[nwords]
     uint32_t hdr[4] = { ARM32_TR_MAGIC, ARM32_TR_VERSION, text_size, (uint32_t)padded };
-    FILE *fi = fopen(idx_path, "wb");
-    if (!fi) return -1;
-    fwrite(hdr, sizeof(uint32_t), 4, fi);
-    fwrite(tr_off, sizeof(uint32_t), nwords, fi);
-    if (count) fwrite(index, sizeof *index, count, fi);
-    free(index);
-    fclose(fi);
+    fi = fopen(idx_path, "wb");
+    if (!fi) goto cleanup;
+    if (fwrite(hdr, sizeof(uint32_t), 4, fi) != 4 ||
+        (nwords > 0 && fwrite(tr_off, sizeof(uint32_t), nwords, fi) != nwords) ||
+        (count > 0 && fwrite(index, sizeof *index, count, fi) != count)) {
+        goto cleanup;
+    }
+    if (fclose(fi) != 0) {
+        fi = NULL;
+        goto cleanup;
+    }
+    fi = NULL;
 
     if (out_tr_size) *out_tr_size = (uint32_t)padded;
     if (out_lowered) *out_lowered = e.n_lowered;
     if (out_fb) *out_fb = e.n_fallback;
-    free(tr_off); free(e.code); free(e.fix);
-    return 0;
+    rc = 0;
+
+cleanup:
+    if (fi) fclose(fi);
+    free(index);
+    free(tr_off);
+    free(e.code);
+    free(e.fix);
+    return rc;
 }
 
 int main(int argc, char **argv) {

@@ -329,7 +329,7 @@ pub fn unpack(
                 "{file} : membre chiffré (mot de passe), non pris en charge"
             ));
         }
-        if unsafe { (l.entry_size_is_set)(e) } != 0 {
+        let expected_size = if unsafe { (l.entry_size_is_set)(e) } != 0 {
             let size = unsafe { (l.entry_size)(e) }.max(0) as u64;
             if let Some(free) = free_bytes(dest)
                 && size + MARGIN > free
@@ -341,7 +341,10 @@ pub fn unpack(
                     free >> 30
                 ));
             }
-        }
+            Some(size)
+        } else {
+            None
+        };
         let out = free_name(dest, &file);
         let mut part_name = out.as_os_str().to_owned();
         part_name.push(".part");
@@ -363,6 +366,7 @@ pub fn unpack(
             cleanup_made(made);
             msg
         };
+        let mut written: u64 = 0;
         loop {
             // SAFETY: `buf` is valid for its length; libarchive writes at most that many bytes.
             let n = unsafe { (l.read_data)(r.a, buf.as_mut_ptr() as *mut c_void, buf.len()) };
@@ -375,12 +379,17 @@ pub fn unpack(
             if let Err(e) = f.write_all(&buf[..n as usize]) {
                 return Err(fail(format!("{file} : {e}"), &made));
             }
+            written += n as u64;
             // the compressed side is what `total` measures: a member's share of it is unknown, the bar moves by output
             done = (done + n as u64).min(total.max(1));
             if !progress(done, total.max(1)) {
                 drop(f);
                 return Err(fail(CANCELLED.into(), &made));
             }
+        }
+        if let Err(msg) = check_entry_size(&file, expected_size, written) {
+            drop(f);
+            return Err(fail(msg, &made));
         }
         if let Err(e) = f.sync_all() {
             return Err(fail(format!("{file} : {e}"), &made));
@@ -398,6 +407,19 @@ pub fn unpack(
 }
 
 const CANCELLED: &str = "annulé";
+
+/// Refuses a truncated archive entry when libarchive knows its expected size (e.g. a multi-volume RAR missing its
+/// trailing volume, where `archive_read_data` returns `0` before the member finishes).
+fn check_entry_size(file: &str, expected: Option<u64>, written: u64) -> Result<(), String> {
+    if let Some(exp) = expected
+        && written != exp
+    {
+        return Err(format!(
+            "{file} : archive incomplète ({written} octets extraits sur {exp}, volume manquant ou fichier tronqué)"
+        ));
+    }
+    Ok(())
+}
 
 /// What `path` needs, carried out: the files made (empty: nothing to do) and the sources they replace (every volume, every
 /// part, or the split folder itself), which the caller may remove once it accepts the output.
@@ -748,5 +770,13 @@ mod tests {
             assert!(e.contains("aucun jeu"), "{e}");
         }
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn check_entry_size_refuses_truncated_member() {
+        assert!(check_entry_size("game.nsp", Some(102_400), 102_400).is_ok());
+        assert!(check_entry_size("game.nsp", None, 80_000).is_ok());
+        let err = check_entry_size("game.nsp", Some(102_400), 80_000).unwrap_err();
+        assert!(err.contains("80000") && err.contains("102400"), "{err}");
     }
 }

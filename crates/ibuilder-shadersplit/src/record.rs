@@ -684,7 +684,7 @@ fn casc_name(lower: &str) -> bool {
 /// What a top-level file is to the split: `Ok(families)` the readers that take it, `Err((ext, magic))` none (an unknown kind)
 pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>, (String, String)> {
     let len = src.len();
-    let head = src.read(0, 0x60).unwrap_or_default();
+    let head = src.read(0, 0x100).unwrap_or_default();
     let h = |a: usize, b: usize| head.get(a..b.min(head.len())).unwrap_or(&[]);
     let lower = rel.to_ascii_lowercase();
     let mut out: Vec<&'static str> = Vec::new();
@@ -850,7 +850,7 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
         || h(8, 12) == crate::ctl::GFX_MAGIC.as_slice()
     {
         out.push("phyre");
-    } else if h(0, 8) == b"UnityFS\0"
+    } else if head.windows(8).any(|w| w == b"UnityFS\0")
         || (h(8, 11) == [0, 0, 0] && crate::unity::is_serialized(h(0, 48), len))
     {
         out.push("unity");

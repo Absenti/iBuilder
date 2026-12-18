@@ -428,3 +428,104 @@ fn ios_seen_shaders_profile_flag_enables_fast_boot_unless_explicitly_off() {
         "explicit app setting fast_boot_shaders=off overrides profile default"
     );
 }
+
+/// What an app relaunch leaves of the process-wide switches: all off, until a build reads the settings again
+fn relaunch() {
+    use ibuilder_pipeline::shaderpack::*;
+    set_msl_minify(false);
+    set_lib_dedup(false);
+    set_fp16_relax(false);
+    set_struct_dedup(false);
+}
+
+#[test]
+fn a_pack_built_with_shader_options_is_not_stale_after_a_relaunch() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    for settings in [
+        "",
+        "shader_minify\t1\nshader_dedup\t1\n",
+        "shader_fp16_relax\t1\nshader_struct_dedup\t1\n",
+        "shader_single_file_cas\t0\n",
+    ] {
+        let mut fx = fixture();
+        write(fx.ctx.docs.app_settings(), settings);
+        with_stub(&mut fx, false);
+        build_shaders_on_device(&mut fx.ctx).expect("a library");
+        relaunch();
+        assert!(!shaders_will_build(&fx.ctx), "{settings:?}");
+        fx.log.clear();
+        let again = with_stub(&mut fx, false);
+        build_shaders_on_device(&mut fx.ctx).expect("the library that is there");
+        assert_eq!(
+            again.builds.load(Ordering::SeqCst),
+            0,
+            "{settings:?}: {:?}",
+            fx.log.lines()
+        );
+    }
+}
+
+#[test]
+fn a_shader_option_turned_on_or_off_builds_the_pack_again_once() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    for (key, row) in [
+        ("shader_minify", "msl_minify"),
+        ("shader_dedup", "lib_dedup"),
+        ("shader_fp16_relax", "fp16_relax"),
+        ("shader_struct_dedup", "struct_dedup"),
+    ] {
+        let mut fx = fixture();
+        with_stub(&mut fx, false);
+        build_shaders_on_device(&mut fx.ctx).expect("a library");
+        for on in [true, false] {
+            write(
+                fx.ctx.docs.app_settings(),
+                format!("{key}\t{}\n", u8::from(on)),
+            );
+            relaunch();
+            assert!(shaders_will_build(&fx.ctx), "{key} {on}");
+            fx.log.clear();
+            let stub = with_stub(&mut fx, false);
+            build_shaders_on_device(&mut fx.ctx).expect("a library");
+            assert_eq!(stub.builds.load(Ordering::SeqCst), 1, "{key} {on}");
+            assert!(
+                fx.log.contains(&format!("{row} changed")),
+                "{:?}",
+                fx.log.lines()
+            );
+            assert_eq!(pack_txt(&fx).contains(&format!("{row}\t1\n")), on);
+            assert!(!shaders_will_build(&fx.ctx), "{key} {on}: once");
+        }
+    }
+    relaunch();
+}
+
+/// A GL / Vulkan layer library does not record these options: turning one on must not set it aside at every run
+#[test]
+fn a_layer_pack_is_not_stale_for_the_shader_options() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let mut fx = fixture();
+    write(
+        fx.ctx.docs.app_settings(),
+        "shader_minify\t1\nshader_fp16_relax\t1\n",
+    );
+    relaunch();
+    let stub = with_stub(&mut fx, false);
+    let pack = fx.p(&format!("shaders/{STID}"));
+    write(pack.join("vk/vk_shaders.tsv"), "#\n");
+    write(
+        pack.join("pack.txt"),
+        format!(
+            "game\t{STID}\nchain\t{CHAIN}\nmade\ton this device, 2026\nsplit\tstubsplit\ndlc\t-\nair_emit\t1\nlayer\tvk {}\n",
+            stub.layer_version()
+        ),
+    );
+    assert!(!shaders_will_build(&fx.ctx));
+    build_shaders_on_device(&mut fx.ctx).expect("the layer library that is there");
+    assert_eq!(stub.builds.load(Ordering::SeqCst), 0);
+    assert!(
+        fx.log.contains("already holds its vk layer library"),
+        "{:?}",
+        fx.log.lines()
+    );
+}

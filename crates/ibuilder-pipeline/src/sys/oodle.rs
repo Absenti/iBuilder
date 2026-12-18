@@ -206,7 +206,7 @@ type CloseFn = unsafe extern "C" fn();
 
 pub struct InProcessOodleProvider;
 
-struct InProcessSession {
+struct SessionInner {
     handle: *mut c_void,
     decode_fn: DecodeFn,
     close_fn: CloseFn,
@@ -214,10 +214,10 @@ struct InProcessSession {
 
 // SAFETY: `handle`, `decode_fn`, and `close_fn` are process-wide C symbols inside the loaded framework;
 // `dm_oodle_decode` and `dm_oodle_close` are internally mutex-protected in `hle_oodle.c`.
-unsafe impl Send for InProcessSession {}
-unsafe impl Sync for InProcessSession {}
+unsafe impl Send for SessionInner {}
+unsafe impl Sync for SessionInner {}
 
-impl Drop for InProcessSession {
+impl Drop for SessionInner {
     fn drop(&mut self) {
         // SAFETY: `close_fn` was resolved from `self.handle` before returning the session.
         unsafe {
@@ -230,9 +230,15 @@ impl Drop for InProcessSession {
     }
 }
 
+struct InProcessSession {
+    inner: Arc<SessionInner>,
+}
+
 impl OodleSession for InProcessSession {
     fn decode_fn(&self) -> OodleDecodeFn {
-        let decode_fn = self.decode_fn;
+        // Keep `SessionInner` alive until every returned closure is dropped so `dm_oodle_close`
+        // and `dlclose` cannot run while a decode closure is still reachable.
+        let inner = Arc::clone(&self.inner);
         Arc::new(move |comp: &[u8], raw_len: usize, legacy_lzna: bool| {
             // the decoded size is a word of the game's archive: a damaged one is refused before it is reserved (iOS ends the process on a
             // reservation of gigabytes), at the cap the splitter's own decoders keep (ibuilder_shadersplit::inflate::MAX_DECODED)
@@ -255,9 +261,9 @@ impl OodleSession for InProcessSession {
                 out.as_mut_ptr() as *mut c_void
             };
             // SAFETY: `comp_ptr` is valid for `comp.len()` bytes, `out_ptr` is valid for `raw_len` bytes,
-            // and the session stays open for the lifetime of the split.
+            // and `inner` keeps the session open and the dylib loaded for the lifetime of this closure.
             let got = unsafe {
-                decode_fn(
+                (inner.decode_fn)(
                     comp_ptr,
                     comp.len() as i64,
                     out_ptr,
@@ -432,9 +438,11 @@ impl OodleProvider for InProcessOodleProvider {
 
         log.line("stage 3 shaders: in-process Oodle decoder opened from signed framework");
         Ok(Box::new(InProcessSession {
-            handle,
-            decode_fn,
-            close_fn,
+            inner: Arc::new(SessionInner {
+                handle,
+                decode_fn,
+                close_fn,
+            }),
         }))
     }
 }
@@ -455,26 +463,68 @@ mod tests {
         FAKE_DECODE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         raw
     }
-    unsafe extern "C" fn fake_close() {}
-
     /// A damaged archive word asking for gigabytes is refused before anything is reserved; a size under the cap is decoded.
     #[test]
     fn a_decoded_size_past_the_cap_is_refused_before_it_is_reserved() {
+        static CAP_DECODE_CALLS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        unsafe extern "C" fn cap_decode(
+            _: *const libc::c_void,
+            _: i64,
+            _: *mut libc::c_void,
+            dst_len: i64,
+            _: i32,
+        ) -> i64 {
+            CAP_DECODE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            dst_len
+        }
+        unsafe extern "C" fn cap_close() {}
         let s = InProcessSession {
-            handle: std::ptr::null_mut(),
-            decode_fn: fake_decode,
-            close_fn: fake_close,
+            inner: Arc::new(SessionInner {
+                handle: std::ptr::null_mut(),
+                decode_fn: cap_decode,
+                close_fn: cap_close,
+            }),
         };
         let dec = s.decode_fn();
-        let before = FAKE_DECODE_CALLS.load(std::sync::atomic::Ordering::SeqCst);
         let err = dec(&[1, 2, 3], MAX_OODLE_DECODED + 1, false).unwrap_err();
         assert!(err.contains("passes 1024 MiB"), "{err}");
         assert_eq!(
-            FAKE_DECODE_CALLS.load(std::sync::atomic::Ordering::SeqCst),
-            before,
+            CAP_DECODE_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
             "the decoder is not called"
         );
         assert_eq!(dec(&[1, 2, 3], 16, false).unwrap().len(), 16);
+    }
+
+    #[test]
+    fn decode_closure_keeps_session_open_after_session_drop() {
+        static DROP_CLOSE_CALLS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        unsafe extern "C" fn drop_close() {
+            DROP_CLOSE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let s = InProcessSession {
+            inner: Arc::new(SessionInner {
+                handle: std::ptr::null_mut(),
+                decode_fn: fake_decode,
+                close_fn: drop_close,
+            }),
+        };
+        let dec = s.decode_fn();
+        drop(s);
+        assert_eq!(
+            DROP_CLOSE_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "close_fn must not run while a decode closure is still alive"
+        );
+        assert_eq!(dec(&[1, 2, 3], 8, false).unwrap().len(), 8);
+        drop(dec);
+        assert_eq!(
+            DROP_CLOSE_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "close_fn must run once the last decode closure drops"
+        );
     }
 
     #[test]

@@ -634,10 +634,16 @@ pub unsafe extern "C" fn ibuilder_export_ipa(
             Err(m) => return fail(m),
         };
         opts.containers = needs.containers;
+        if opts.tid.len() != 16 || !opts.tid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            set_error(format!("title_id invalide : {:?}", opts.tid));
+            return E_BAD_ARG;
+        }
         // the add-ons written whole, in a folder beside the IPA removed once the export ends (done, failed or cancelled)
+        static AOC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let aoc_seq = AOC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let aoc_dir = opts
             .out
-            .join(format!(".aoc-{}-{}", opts.tid, std::process::id()));
+            .join(format!(".aoc-{}-{}", std::process::id(), aoc_seq));
         struct RemoveDir(PathBuf);
         impl Drop for RemoveDir {
             fn drop(&mut self) {

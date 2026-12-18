@@ -538,12 +538,112 @@ fn stale_air_emit(ctx: &Ctx, pack: &Path) -> Option<String> {
     None
 }
 
+/// Whether an on-device pack was built with other shader options than the settings ask for now. The settings are read through `*_wanted(ctx)`, as the build itself reads them: the
+/// process-wide switches of `shaderpack` are all off until a build sets them, so a comparison with those called every pack built with an option stale after a relaunch, and missed an option
+/// the player had just turned on. Not compared: `single_file_cas` (how the translation cache is stored, not what the library holds).
+/// Never invalidated: imported Mac packs (`made` does not start with `"on this device"`), and the GL / Vulkan layer packs, whose `pack.txt` does not record these options.
+fn stale_build_options(ctx: &Ctx, pack: &Path) -> Option<String> {
+    let rows = pack_rows(&read_text(&pack.join("pack.txt")).ok()?);
+    if !rows
+        .get("made")
+        .is_some_and(|m| m.starts_with("on this device"))
+    {
+        return None;
+    }
+    if crate::layers::layer_of(pack).is_some() {
+        return None;
+    }
+    for (row, wanted) in [
+        ("msl_minify", crate::shaderpack::msl_minify_wanted(ctx)),
+        ("lib_dedup", crate::shaderpack::lib_dedup_wanted(ctx)),
+        ("fp16_relax", crate::shaderpack::fp16_relax_wanted(ctx)),
+        ("struct_dedup", crate::shaderpack::struct_dedup_wanted(ctx)),
+    ] {
+        let had = rows.get(row).map(String::as_str) == Some("1");
+        if had != wanted {
+            return Some(format!(
+                "{row} changed ({} -> {})",
+                if had { "on" } else { "off" },
+                if wanted { "on" } else { "off" }
+            ));
+        }
+    }
+    None
+}
+
 /// `shaders_will_build`: whether stage 3 (`do_shaders`) would translate this game's shaders (no side effects on the app's data): it has no library of this host's chain yet, is not marked as
 /// holding none, and its inputs are there. The pack judged is the one `build_shaders_with_mode` judges, after its first two steps: `recover_pack` (an `<id>.old` with no `<id>` is
 /// put back) and `install_shader_packs` (a waiting tar of this id replaces the pack: judged from its skeleton, [`crate::shaderpack::pending_install_view`]).
 /// `tests/contract_equivalence.rs` compares it with `do_shaders` over random states.
 fn is_valid_title_id(tid: &str) -> bool {
     tid.len() == 16 && tid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Current fingerprints (`file_fingerprint`) of the game's RomFS.img and main NSO from `ctx`.
+/// Either is `"-"` when the file is absent or unreadable.
+fn input_fingerprints(ctx: &Ctx) -> (String, String) {
+    let romfs = PathBuf::from(ctx.cfg.get_or("romfs", ""));
+    let main_nso = Path::new(ctx.cfg.get_or("exe_dir", "")).join("main");
+    (file_fingerprint(&romfs), file_fingerprint(&main_nso))
+}
+
+/// Whether `pack.txt` records `romfs_fp` or `main_fp` that differ from the current game files (e.g. after a game update).
+/// A pack without those rows is kept; a missing current file (`"-"`) is not compared.
+fn stale_inputs(ctx: &Ctx, pack: &Path) -> Option<String> {
+    let rows = pack_rows(&read_text(&pack.join("pack.txt")).ok()?);
+    let (romfs_now, main_now) = input_fingerprints(ctx);
+    for (k, now) in [("romfs_fp", &romfs_now), ("main_fp", &main_now)] {
+        if now == "-" {
+            continue;
+        }
+        if let Some(had) = rows.get(k)
+            && had != "-"
+            && had != now
+        {
+            return Some(format!("{k} changed ({had} -> {now})"));
+        }
+    }
+    None
+}
+
+/// Whether a `.none` marker records `romfs_fp` or `main_fp` that differ from the current game files.
+/// A marker without those lines is kept; a missing current file (`"-"`) is not compared.
+fn none_marker_stale_inputs(ctx: &Ctx, text: &str) -> Option<String> {
+    let (romfs_now, main_now) = input_fingerprints(ctx);
+    for line in text.lines() {
+        let Some((k, had)) = line.split_once(' ') else {
+            continue;
+        };
+        let now = match k {
+            "romfs_fp" => &romfs_now,
+            "main_fp" => &main_now,
+            _ => continue,
+        };
+        if now != "-" && had != "-" && had != now {
+            return Some(format!("{k} changed ({had} -> {now})"));
+        }
+    }
+    None
+}
+
+/// Returns `true` when another game has an active paused work folder (`<other>.work/resume.json`, without `kept.split`)
+/// under `shader_packs`, so finishing this build does not wipe the shared shader cache that paused build still needs.
+fn other_paused_work_exists(shader_packs: &Path, own_tid: &str) -> bool {
+    let own = format!("{own_tid}.work");
+    let Ok(rd) = fs::read_dir(shader_packs) else {
+        return false;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".work") || name.eq_ignore_ascii_case(&own) {
+            continue;
+        }
+        let p = e.path();
+        if p.is_dir() && is_file(&p.join(ShaderResume::FILE)) && !is_file(&p.join("kept.split")) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn shaders_will_build(ctx: &Ctx) -> bool {
@@ -574,15 +674,18 @@ pub fn shaders_will_build(ctx: &Ctx) -> bool {
         if !matches!(marker_verdict(ctx, &tid, &t), SplitVerdict::Stale(_))
             && (dlc_sig == "-" || t.contains(&format!("dlc {dlc_sig}\n")))
             && !crate::layers::none_marker_misses_layers(&t, &layer_version(ctx))
+            && none_marker_stale_inputs(ctx, &t).is_none()
         // GL / Vulkan (crate::layers)
         {
             return false;
         }
     }
-    // the build's three checks that set the whole pack aside (`set_aside_library` removes it, a GL / Vulkan layer library included) before it looks for a library
+    // the build's checks that set the whole pack aside (`set_aside_library` removes it, a GL / Vulkan layer library included) before it looks for a library
     let stale = matches!(pack_verdict(ctx, &tid, &pack), Some(SplitVerdict::Stale(_)))
         || stale_dlc(&pack, &dlc_sig).is_some()
-        || stale_air_emit(ctx, &pack).is_some();
+        || stale_inputs(ctx, &pack).is_some()
+        || stale_air_emit(ctx, &pack).is_some()
+        || stale_build_options(ctx, &pack).is_some();
     if !stale && crate::layers::current(&pack, &layer_version(ctx)).is_some() {
         return false; // GL / Vulkan (crate::layers)
     }
@@ -1087,6 +1190,15 @@ fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> 
             let _ = fs::remove_file(&none_marker);
         }
     }
+    if can_rebuild && is_file(&none_marker) {
+        let t = read_text(&none_marker).unwrap_or_default();
+        if let Some(why) = none_marker_stale_inputs(ctx, &t) {
+            ctx.log(&format!(
+                "stage 3 shaders: {tid} held no shader before an update ({why}) -- split again"
+            ));
+            let _ = fs::remove_file(&none_marker);
+        }
+    }
     if is_file(&none_marker) {
         let t = read_text(&none_marker).unwrap_or_default();
         ctx.log(&format!(
@@ -1121,6 +1233,10 @@ fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> 
             ctx.log(&format!("stage 3 shaders: Documents/shaders/{tid} was split with DLC {had}, installed now {want}: split again so the DLC's own shaders are translated too"));
             kept_aside(ctx, set_aside_library(&pack, &work, &chain));
         }
+        if let Some(why) = stale_inputs(ctx, &pack) {
+            ctx.log(&format!("stage 3 shaders: Documents/shaders/{tid} is stale for updated game files ({why}): rebuilding"));
+            kept_aside(ctx, set_aside_library(&pack, &work, &chain));
+        }
         if let Some(why) = stale_air_emit(ctx, &pack) {
             let into = if crate::shaderpack::air_emit_wanted(ctx) {
                 "into .metallib"
@@ -1128,6 +1244,10 @@ fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> 
                 "as .metal"
             };
             ctx.log(&format!("stage 3 shaders: Documents/shaders/{tid} is stale for AIR ({why}): rebuilding {into}"));
+            kept_aside(ctx, set_aside_library(&pack, &work, &chain));
+        }
+        if let Some(why) = stale_build_options(ctx, &pack) {
+            ctx.log(&format!("stage 3 shaders: Documents/shaders/{tid} is stale for build options ({why}): rebuilding"));
             kept_aside(ctx, set_aside_library(&pack, &work, &chain));
         }
     }
@@ -1582,12 +1702,20 @@ fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> 
         }
         ctx.log("stage 3 shaders: the game ships no shader this split reads (it may compile them at run time: a Mac capture is needed for such a game) -- nothing built");
         rmtree(&work); // the previous library with it
+        let romfs_fp = file_fingerprint(&romfs);
+        let main_fp = file_fingerprint(&main_nso);
         let mut marker = format!(
             "the split found 0 shaders in RomFS.img and main\ndlc {dlc_sig}\nsplit {}\n",
             split_version(ctx)
         );
         for (k, v) in &record {
             marker.push_str(&format!("{k} {v}\n"));
+        }
+        if romfs_fp != "-" {
+            marker.push_str(&format!("romfs_fp {romfs_fp}\n"));
+        }
+        if main_fp != "-" {
+            marker.push_str(&format!("main_fp {main_fp}\n"));
         }
         marker.push_str(&crate::layers::none_line(&layer_version(ctx))); // GL / Vulkan (crate::layers): which layer version tried too
         if let Err(e) = write_atomic(&none_marker, marker.as_bytes()) {
@@ -1853,10 +1981,18 @@ fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> 
         if is_partial && is_file(&built.join("shader_map.tsv")) {
             fs::copy(built.join("shader_map.tsv"), tmp.join("shader_map.tsv"))?;
         }
+        let romfs_fp = file_fingerprint(&romfs);
+        let main_fp = file_fingerprint(&main_nso);
         let mut txt = format!(
             "game\t{tid}\nchain\t{chain}\nmade\ton this device, {}\nshaders\t{n}\nsplit\t{split_ver}\ndlc\t{dlc_sig}\n",
             utc_now_iso()
         );
+        if romfs_fp != "-" {
+            txt.push_str(&format!("romfs_fp\t{romfs_fp}\n"));
+        }
+        if main_fp != "-" {
+            txt.push_str(&format!("main_fp\t{main_fp}\n"));
+        }
         if let Some(rows) = &fast_boot_rows {
             txt.push_str("partial\t1\n");
             for k in ["mode", "built", "total"] {
@@ -1957,20 +2093,26 @@ fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> 
     // Ocarina of Time, all under Documents. The app walks Documents to show its sizes and to draw its screens (device log, 2026-11-19: "launch: view built in" went from 173 ms to 2-3 s once two
     // games were built), so every walk of the phone's folders paid for them. `shader_cache_keep=1` keeps it (another game on the same chain would restore shared shaders from it).
     if !cache_keep_effective(ctx) {
-        // the single-file cache (`shader_single_file_cas`) is the same cache: it goes too when the cache is not kept
-        for ext in ["pack", "idx", "pack.tmp"] {
-            let _ = fs::remove_file(cas.join(format!("cas-{chain}.{ext}")));
-        }
-        let dir = chain_cache;
-        if dir.is_dir() {
-            rmtree(&dir);
-            if chain_cache_bytes > 0 {
-                ctx.log(&format!("shader cache: {} removed after the build ({} freed, many small files): shader_cache_keep=1 keeps it", dir.display(), gib_text(chain_cache_bytes as f64)));
-            } else {
-                ctx.log(&format!(
-                    "shader cache: {} removed after the build: shader_cache_keep=1 keeps it",
-                    dir.display()
-                ));
+        if other_paused_work_exists(&ctx.shader_packs, &tid) {
+            ctx.log(&format!(
+                "shader cache: kept for another paused build on chain {chain}"
+            ));
+        } else {
+            // the single-file cache (`shader_single_file_cas`) is the same cache: it goes too when the cache is not kept
+            for ext in ["pack", "idx", "pack.tmp"] {
+                let _ = fs::remove_file(cas.join(format!("cas-{chain}.{ext}")));
+            }
+            let dir = chain_cache;
+            if dir.is_dir() {
+                rmtree(&dir);
+                if chain_cache_bytes > 0 {
+                    ctx.log(&format!("shader cache: {} removed after the build ({} freed, many small files): shader_cache_keep=1 keeps it", dir.display(), gib_text(chain_cache_bytes as f64)));
+                } else {
+                    ctx.log(&format!(
+                        "shader cache: {} removed after the build: shader_cache_keep=1 keeps it",
+                        dir.display()
+                    ));
+                }
             }
         }
     } else {
@@ -3074,5 +3216,49 @@ mod tests {
             Some((120, 35, Some("stage:gs=20, refl:entry_discard=15".into())))
         );
         assert_eq!(parse_air_emit_line("something else"), None);
+    }
+
+    #[test]
+    fn stale_inputs_and_none_marker_detect_game_update() {
+        let d = crate::testutil::TempDir::new("stale-inputs");
+        let romfs = d.path().join("RomFS.img");
+        let exe_dir = d.path().join("exefs");
+        fs::create_dir_all(&exe_dir).unwrap();
+        let main = exe_dir.join("main");
+        fs::write(&romfs, b"romfs-v1").unwrap();
+        fs::write(&main, b"main-v1").unwrap();
+
+        let mut ctx = Ctx::builder(d.path()).build();
+        ctx.cfg.set("romfs", romfs.to_str().unwrap());
+        ctx.cfg.set("exe_dir", exe_dir.to_str().unwrap());
+
+        let rfp1 = file_fingerprint(&romfs);
+        let mfp1 = file_fingerprint(&main);
+
+        let pack = d.path().join("pack");
+        fs::create_dir_all(&pack).unwrap();
+        // Pack without romfs_fp/main_fp is kept
+        crate::testutil::write(pack.join("pack.txt"), "made\ton this device, 2026\n");
+        assert!(stale_inputs(&ctx, &pack).is_none());
+
+        // Pack with matching fingerprints is kept
+        crate::testutil::write(
+            pack.join("pack.txt"),
+            format!("made\ton this device, 2026\nromfs_fp\t{rfp1}\nmain_fp\t{mfp1}\n"),
+        );
+        assert!(stale_inputs(&ctx, &pack).is_none());
+
+        let marker = format!("dlc -\nsplit 1\nromfs_fp {rfp1}\nmain_fp {mfp1}\n");
+        assert!(none_marker_stale_inputs(&ctx, &marker).is_none());
+
+        // After a game update changes RomFS, both pack and .none marker are stale
+        fs::write(&romfs, b"romfs-v2-updated").unwrap();
+        assert!(stale_inputs(&ctx, &pack).is_some());
+        assert!(none_marker_stale_inputs(&ctx, &marker).is_some());
+
+        // Missing file is not compared (stays non-stale)
+        fs::remove_file(&romfs).unwrap();
+        assert!(stale_inputs(&ctx, &pack).is_none());
+        assert!(none_marker_stale_inputs(&ctx, &marker).is_none());
     }
 }

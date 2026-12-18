@@ -79,11 +79,17 @@ if [ -n "$ERRORS" ]; then
 fi
 NSWIFT=$(find "$ROOT/ios-app/HyperCore" -name '*.swift' | wc -l | tr -d ' ')
 if [ "$rc" -ne 0 ]; then
-  # no Swift error: what failed is the link or the embed (libraries built by package-ipa.sh are absent), not the sources
+  # no Swift error: check that the only failure is missing linked/embedded artifacts from package-ipa.sh, not a C/bridging-header/module compile error
   if ! grep -qE 'SwiftCompile|CompileSwiftSources|SwiftDriver' "$LOG"; then
     echo "FAIL swift-compile: xcodebuild stopped (exit $rc) before compiling any Swift file"
     grep -E 'error:' "$LOG" | sort -u | head -10 | sed 's/^/  /'
     exit 2
+  fi
+  OTHER_ERR="$(grep -E '(^| )error:' "$LOG" | grep -Ev 'library .* not found|framework .* not found|Undefined symbols|linker command failed|No such file or directory.*(\.a|\.dylib|\.framework)|RyujinxShaderBridge|libibuilder_ffi|libgameappshim' | sort -u)"
+  if [ -n "$OTHER_ERR" ]; then
+    echo "FAIL swift-compile: non-link compile error(s) for the iOS Simulator SDK (${secs}s)"
+    printf '%s\n' "$OTHER_ERR" | head -20 | sed 's/^/  /'
+    exit 1
   fi
   echo "PASS swift-compile: $NSWIFT Swift files compile for the iOS Simulator SDK (${secs}s; the link was not checked: it needs the libraries scripts/package-ipa.sh builds)"
 else

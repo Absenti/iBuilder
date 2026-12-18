@@ -163,6 +163,9 @@ pub fn liquid_shaders(
         if head.as_slice() != SHADER_MAGIC {
             continue;
         }
+        if length > crate::inflate::MAX_DECODED as u64 {
+            red!("{}", crate::inflate::cap_error(crate::inflate::MAX_DECODED));
+        }
         let mut data = dat_src.read(offset, stored as usize).map_err(ioerr)?;
         if packed != 0 {
             data = nested_zstd(cx, &data, &where_str, length as i64)?;

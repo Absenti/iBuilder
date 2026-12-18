@@ -21,7 +21,7 @@ enum InGameLiveBridge {
     private static let stateLock = NSLock()
     private static var counterModes: [String: ScreenCounterMode] = [:]
     private static var consoleModes: [String: Int] = [:]
-    private static var pictureFills: [String: Bool] = [:]
+    private static var pictureModes: [String: PictureMode] = [:]
     private static var lowLatencies: [String: Bool] = [:]
     private static var sharpnessMillis: [String: Int] = [:]
     private static var liveShaderModes: [String: String] = [:]
@@ -103,28 +103,41 @@ enum InGameLiveBridge {
         }
     }
 
-    // MARK: - Picture fit/fill
+    // MARK: - Picture fit / fill / stretch
 
-    static func pictureFill(gameID: String?) -> Bool {
+    static func pictureMode(gameID: String?) -> PictureMode {
+        // the engine's own state first: the gear's menu changes it too
+        if hostSym("dm_front_set_layer", as: UnsafeRawPointer.self) != nil,
+           let get = hostSym("dm_front_picture_mode_get", as: (@convention(c) () -> Int32).self), let m = PictureMode(rawValue: get()) {
+            return m
+        }
         stateLock.lock()
-        let override = pictureFills[key(for: gameID)]
+        let override = pictureModes[key(for: gameID)]
         stateLock.unlock()
         if let override { return override }
         if let env = getenv("DM_PICTURE_FIT") {
-            return String(cString: env) == "fill"
+            return PictureMode(row: String(cString: env)) ?? .fit
         }
         if let gid = gameID, !gid.isEmpty, let v = GameSettingsFile.effective(gid, "picture")?.value {
-            return v == "fill"
+            return PictureMode(row: v) ?? .fit
         }
-        return false
+        return .fit
     }
 
-    /// The engine running now lacks `dm_front_set_picture_fit` and the player wants fill: the app sizes the game's layer itself
-    /// (`PictureFitFallback`).  False before an engine is loaded (nothing to size) and whenever the engine does it.
-    static func appDoesPictureFill(gameID: String?) -> Bool {
-        guard hostSym("dm_front_set_layer", as: UnsafeRawPointer.self) != nil else { return false }
-        guard hostSym("dm_front_set_picture_fit", as: UnsafeRawPointer.self) == nil else { return false }
-        return pictureFill(gameID: gameID)
+    /// The framing the app does itself, by sizing the game's layer (`PictureFitFallback`).  Fit before an engine is loaded (nothing to size) and
+    /// whenever the engine does it (`dm_front_set_picture_fit`).
+    static func appPictureMode(gameID: String?) -> PictureMode {
+        guard hostSym("dm_front_set_layer", as: UnsafeRawPointer.self) != nil else { return .fit }
+        guard hostSym("dm_front_set_picture_fit", as: UnsafeRawPointer.self) == nil else { return .fit }
+        return pictureMode(gameID: gameID)
+    }
+
+    /// The shape (width / height) of the image the game presents now: 16:9 unless the game draws another one (« Forme de l'image »).
+    static func pictureAspect() -> CGFloat {
+        guard let a = hostSym("dm_front_picture_aspect", as: (@convention(c) () -> Double).self)?(), a.isFinite, a > 0.3, a < 5 else {
+            return PictureFitFallback.defaultAspect
+        }
+        return CGFloat(a)
     }
 
     /// How a setting changes with the engine running now (or the one last examined): the label of the in-game menu and of the game's sheet.
@@ -132,14 +145,14 @@ enum InGameLiveBridge {
         HostCapabilities.availability(setting, exported: HostSurfaceProbe.exportedForLabels())
     }
 
-    static func setPictureFill(_ fill: Bool, gameID: String?) {
-        let v = fill ? "fill" : "fit"
+    static func setPictureMode(_ mode: PictureMode, gameID: String?) {
         stateLock.lock()
-        pictureFills[key(for: gameID)] = fill
+        pictureModes[key(for: gameID)] = mode
         stateLock.unlock()
-        hostSym("dm_front_set_picture_fit", as: (@convention(c) (Int32) -> Void).self)?(fill ? 1 : 0)
+        hostSym("dm_front_picture_mode_set", as: (@convention(c) (Int32) -> Void).self)?(mode.rawValue)   // the touches follow the picture
+        hostSym("dm_front_set_picture_fit", as: (@convention(c) (Int32) -> Void).self)?(mode == .fill ? 1 : 0)
         if let gid = gameID, !gid.isEmpty {
-            _ = GameSettingsFile.set(gid, "picture", v)
+            _ = GameSettingsFile.set(gid, "picture", mode.row)
         }
         NotificationCenter.default.post(name: Notification.Name("DmFrontPictureShape"), object: nil)
     }

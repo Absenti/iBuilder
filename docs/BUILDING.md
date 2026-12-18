@@ -38,7 +38,7 @@ Without `--app-only`, `fetch-deps.sh` also prepares the previous engine (`IBUILD
 
 `.github/workflows/build-ipa.yml` builds the release IPA on a macOS runner: `gh workflow run build-ipa.yml -f tag=v<version>` (or push the tag). It builds the app half from source (`scripts/fetch-deps.sh device --app-only`, then `scripts/package-ipa.sh device`), takes the prebuilt engine half (host dylib, shader bridge, engine tables and host sources, fonts) from the archive pinned in `sidestore/engine-inputs.env` (`scripts/fetch-engine-inputs.sh`), names the result `iBuilder-<version>.ipa` + `.sha256`, attaches both to the release (a draft's notes are kept), publishes it and starts `release.yml`. `MARKETING_VERSION` in `ios-app/project.yml` must equal the tag's version.
 
-Today the runner's newest Xcode (26.6) does not compile the app, so this workflow fails at `package-ipa.sh`. 0.2.2 to 0.2.4 were built on the maintainer's Mac with Xcode 27 and attached by hand: see [Releasing](#releasing-and-the-sidestore--altstore-source), "By hand".
+Today the runner's newest Xcode (26.6) does not compile the app, so this workflow fails at `package-ipa.sh`. 0.2.2 to 0.2.5 were built on the maintainer's Mac with Xcode 27 and attached by hand: see [Releasing](#releasing-and-the-sidestore--altstore-source), "By hand".
 
 When the engine host is rebuilt: `scripts/make-engine-inputs.sh`, upload the archive to a new `engine-inputs-*` pre-release, and update the three lines of `sidestore/engine-inputs.env` in a pull request.
 
@@ -175,8 +175,10 @@ What stops a build, by name:
 
 * **the series is not the shipped one's twin**: `scripts/check-next-series.sh` compares `engine-patches/` with `engine-patches-next/SHIPPED.sha256` (the sha256 of every shipped patch when the next series was cut). A patch that changed, or one
   added since, has to be re-cut into `engine-patches-next/` (or marked dropped in `PORTING.tsv`), and then `scripts/check-next-series.sh --record`. `IBUILDER_NEXT_DRIFT_OK=1` builds anyway and says what drifted;
-* **the host's segment layout** (`check_layout` in `build-host.sh`, both modes): `__DATA_CONST` and `__DATA` high on a 16 KiB page, no two segments overlapping, a gap of at least 1 GiB for the game below them, and (`HOST_DC_MARGIN`,
-  `0x10000` with the switch) room between `__DATA_CONST` and `__DATA`. The next host's `__DATA_CONST` is `0x14000` bytes, linked at `0x7ffc0000` (`DM_DATA_CONST_ADDR`), which leaves `0x2c000` below `__DATA` at `0x80000000`.
+* **the host's segment layout** (`check_layout` in `build-host.sh`, both modes): `__DATA_CONST` and `__DATA` high on a 16 KiB page, no two segments overlapping, a gap for the game below them of at least `HOST_GAP_MIN` and at most `HOST_GAP_MAX` (640 and 800 MiB with the switch), and (`HOST_DC_MARGIN`,
+  `0x10000` with the switch) room between `__DATA_CONST` and `__DATA`. The next host's `__DATA_CONST` is `0x30000` bytes, linked at `0x2ff80000` (`DM_DATA_CONST_ADDR`), below `__DATA` at `0x30000000` (`DM_DATA_ADDR`).
+  The gap has a ceiling because dyld takes the image's whole span in one piece: at the former `0x80000000` the framework took 2.04 GB of the one 6.00 GB hole an iPhone app without the memory entitlements has
+  (LiveContainer), and the guest's 5 GB block no longer fitted beside it (`reserve guest AS`, 2026-12-16).
   The assembler (`ibuilder-macho`) reads the gap from the host and refuses overlaps, a game that reaches the high segments, and a host that overlaps itself; its tests cover the next host's layout;
 * **a switch the app sets that the new host no longer reads** (`HOST_ENV_CHECK=1`, the switch sets it): every `DM_*` name in `crates/`, `ios-app/`, `app/` that the old host read must be in the new one; `HOST_ENV_ALLOW_LOST` names the ones given up on purpose;
 * **an export lost** (`HOST_EXPORTS_ALLOW_LOST` names the nine internal ones that went), a symbol the app resolves (`host_symbol`, the shim) not exported, a missing marker of a patch of the series;
@@ -234,7 +236,7 @@ To release:
    release) and opens a pull request `release/apps-json-<tag>` that changes `apps.json` only.
 4. Review and merge it. Merging publishes the update: the clients read `main`.
 
-By hand, the way 0.2.2 to 0.2.4 were released:
+By hand, the way 0.2.2 to 0.2.5 were released:
 
 1. Set `MARKETING_VERSION`. When the engine host was rebuilt: `scripts/make-engine-inputs.sh`, upload the archive to a new pre-release `engine-inputs-<chain>`, update `sidestore/engine-inputs.env`.
 2. `scripts/package-ipa.sh device` on a Mac with Xcode 27; copy the result as `iBuilder-<version>.ipa` and write `iBuilder-<version>.ipa.sha256` beside it (`shasum -a 256`).

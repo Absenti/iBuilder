@@ -41,7 +41,7 @@ enum OverlayGamepadAction: Equatable {
     case setTab(OverlayGamepadTab)
     case cycleCounter(Int)
     case toggleConsoleMode
-    case togglePictureFill
+    case stepPictureMode(Int)
     case toggleLowLatency
     case stepSharpness(Int)
     case stepLiveShaders(Int)
@@ -181,7 +181,7 @@ struct OverlayGamepadState: Equatable {
             switch item {
             case .counterMode: return .cycleCounter(delta)
             case .consoleMode: return .toggleConsoleMode
-            case .pictureFill: return .togglePictureFill
+            case .pictureFill: return .stepPictureMode(delta)
             case .lowLatency: return .toggleLowLatency
             case .sharpness: return .stepSharpness(delta)
             case .liveShaders: return .stepLiveShaders(delta)
@@ -202,7 +202,7 @@ struct OverlayGamepadState: Equatable {
             switch item {
             case .counterMode: return .cycleCounter(1)
             case .consoleMode: return .toggleConsoleMode
-            case .pictureFill: return .togglePictureFill
+            case .pictureFill: return .stepPictureMode(1)
             case .lowLatency: return .toggleLowLatency
             case .sharpness: return .stepSharpness(1)
             case .liveShaders: return .stepLiveShaders(1)

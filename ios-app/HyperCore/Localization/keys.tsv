@@ -220,7 +220,7 @@ Localizable	150 %	150 %	-	neutral	Library/GameSettingsCard.swift:1387
 Localizable	16 ms	16 ms	-	translate	Library/GameSettingsCard.swift:1263
 Localizable	16:10	16:10	-	translate	Library/GameSettingsCard.swift:1333
 Localizable	16:9	16:9	-	translate	Library/GameSettingsCard.swift:962
-Localizable	16:9 : conserve toute l'image du jeu	16:9 : conserve toute l'image du jeu	-	translate	Build/PlayerView.swift:822
+Localizable	Toute l'image du jeu, avec des bandes si besoin	Toute l'image du jeu, avec des bandes si besoin	-	translate	Build/PlayerView.swift
 Localizable	16×	16×	-	neutral	Library/GameSettingsCard.swift:1231
 Localizable	19.5:9	19.5:9	-	translate	Library/GameSettingsCard.swift:1333
 Localizable	1×	1×	-	neutral	Library/GameSettingsCard.swift:1364
@@ -562,7 +562,7 @@ Localizable	Cadence de build	Cadence de build	-	translate	Settings/SettingsHome.
 Localizable	Cadence variable	Cadence variable	-	translate	Library/GameSettingsCard.swift:940
 Localizable	Cadence équilibrée, cache conservé et gouverneur thermique activés ; options expérimentales coupées.	Cadence équilibrée, cache conservé et gouverneur thermique activés ; options expérimentales coupées.	-	translate	Settings/SettingsHome.swift:263
 Localizable	Cadrage	Cadrage	-	translate	Build/PlayerView.swift:819
-Localizable	Cadrage (ajuster / remplir)	Cadrage (ajuster / remplir)	-	translate	Engine/HostCapabilities.swift:56
+Localizable	Cadrage (ajuster / remplir / étirer)	Cadrage (ajuster / remplir / étirer)	-	translate	Engine/HostCapabilities.swift:56
 Localizable	Cadrage de l'image	Cadrage de l'image	-	translate	Library/GameSettingsCard.swift:959
 Localizable	Calcul de la taille du paquet…	Calcul de la taille du paquet…	-	translate	Library/ExportSheet.swift:145
 Localizable	Calcul…	Calcul…	-	translate	Build/BuildView.swift:511
@@ -1101,7 +1101,7 @@ Localizable	Illisible	Illisible	-	translate	Settings/SettingsHome.swift:184
 Localizable	Image	Image	-	translate	Build/PlayerView.swift:649
 Localizable	Image %lld	Image %lld	%lld	translate	Library/GameGuideViews.swift:152
 Localizable	Image complète autonome copiée dans l'IPA (sans prod.keys).	Image complète autonome copiée dans l'IPA (sans prod.keys).	-	translate	Library/ExportSheet.swift:466
-Localizable	Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement.	Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement.	-	translate	Library/GameSettingsCard.swift:955
+Localizable	Image plus lumineuse sur un écran HDR. Activé par défaut. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement.	Image plus lumineuse sur un écran HDR. Activé par défaut. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement.	-	translate	Library/GameSettingsCard.swift
 Localizable	Images	Images	-	translate	Library/GameGuideViews.swift:107
 Localizable	Images par seconde	Images par seconde	-	translate	Library/GameSettingsCard.swift:936
 Localizable	Images par seconde (plafond)	Images par seconde (plafond)	-	translate	Engine/HostCapabilities.swift:63
@@ -1676,7 +1676,8 @@ Localizable	Plage complète (jeux délavés)	Plage complète (jeux délavés)	-	
 Localizable	Planifie automatiquement la pré-compilation Metal la nuit sur secteur quand l'%@ est froid.	Planifie automatiquement la pré-compilation Metal la nuit sur secteur quand l'%@ est froid.	%@	translate	Settings/SettingsHome.swift:378
 Localizable	Planifier la préparation des shaders	Planifier la préparation des shaders	-	translate	App/SiriShortcuts.swift:24
 Localizable	Planifié, mais la file de préparation est vide : ajoute un jeu depuis sa page.	Planifié, mais la file de préparation est vide : ajoute un jeu depuis sa page.	-	translate	App/SiriShortcuts.swift:36
-Localizable	Plein	Plein	-	translate	Build/PlayerView.swift:825
+Localizable	Étirée	Étirée	-	translate	Library/GameSettingsCard.swift
+Localizable	Étirer à l'écran	Étirer à l'écran	-	translate	Build/PlayerView.swift
 Localizable	Plein écran : remplit l'%@ (bords rognés)	Plein écran : remplit l'%@ (bords rognés)	%@	translate	Build/PlayerView.swift:821
 Localizable	Plus grand espace d'adresses	Plus grand espace d'adresses	-	translate	Settings/SettingsHome.swift:873
 Localizable	Plus grand trou : EVA non	Plus grand trou : EVA non	-	translate	Settings/SettingsHome.swift:178
@@ -2502,6 +2503,14 @@ Localizable	non	non	-	translate	Settings/SettingsHome.swift:869; Settings/Settin
 Localizable	non (absent du profil)	non (absent du profil)	-	translate	System/SigningInspector.swift:62
 Localizable	non concluant, à refaire	non concluant, à refaire	-	translate	System/FlagDoctor.swift:523
 Localizable	non importé (export seulement)	non importé (export seulement)	-	translate	System/SigningInspector.swift:349
+Localizable	oui, tant que le JIT est actif	oui, tant que le JIT est actif	-	translate	System/SigningInspector.swift
+Localizable	oui, sans certificat (%@)	oui, sans certificat (%@)	%@	translate	System/SigningInspector.swift
+Localizable	non : aucun certificat importé	non : aucun certificat importé	-	translate	System/SigningInspector.swift
+Localizable	non : certificat expiré	non : certificat expiré	-	translate	System/SigningInspector.swift
+Localizable	non : pas le certificat qui a signé l'app	non : pas le certificat qui a signé l'app	-	translate	System/SigningInspector.swift
+Localizable	non : certificat Distribution	non : certificat Distribution	-	translate	System/SigningInspector.swift
+Localizable	à confirmer en lançant un jeu	à confirmer en lançant un jeu	-	translate	System/SigningInspector.swift
+Localizable	Ces droits viennent du certificat qui a installé l'app. Dans LiveContainer, ce sont ceux de LiveContainer.	Ces droits viennent du certificat qui a installé l'app. Dans LiveContainer, ce sont ceux de LiveContainer.	-	translate	Player/PlayerSheets.swift
 Localizable	notes	notes	-	translate	Library/GameSheet.swift:1622
 Localizable	optimiser	optimiser	-	translate	Settings/SettingsView.swift:775
 Localizable	oui	oui	-	translate	Settings/SettingsHome.swift:869; Settings/SettingsHome.swift:870; Settings/SettingsView.swift:92
@@ -2682,7 +2691,7 @@ Localizable	Équil.	Équil.	-	translate	Library/GameSettingsCard.swift:945
 Localizable	Équilibré	Équilibré	-	translate	Library/GameSettingsCard.swift:1342; Library/GameSheet.swift:562; Settings/SettingsHome.swift:277
 Localizable	Étape 2 terminée	Étape 2 terminée	-	translate	Build/BuildScreen.swift:255
 Localizable	État	État	-	translate	Build/BuildToolsView.swift:277
-Localizable	Étend le ratio 16:9 natif vers un format plus large (expérimental, selon le jeu). Nécessite de reconstruire le jeu (étape 2).	Étend le ratio 16:9 natif vers un format plus large (expérimental, selon le jeu). Nécessite de reconstruire le jeu (étape 2).	-	translate	Library/GameSettingsCard.swift:1331
+Localizable	Le jeu montre plus de décor, à la forme choisie, au lieu du 16:9 (expérimental, selon le jeu). « Écran » prend la forme de cet iPad. Règle aussi le cadrage sur « Étirée » pour garder les bonnes proportions. Nécessite de reconstruire le jeu (étape 2).	Le jeu montre plus de décor, à la forme choisie, au lieu du 16:9 (expérimental, selon le jeu). « Écran » prend la forme de cet iPad. Règle aussi le cadrage sur « Étirée » pour garder les bonnes proportions. Nécessite de reconstruire le jeu (étape 2).	-	translate	Library/GameSettingsCard.swift
 Localizable	×0,5	×0,5	-	translate	Library/GameSettingsCard.swift:860
 Localizable	×1	×1	-	neutral	Library/GameSettingsCard.swift:860
 Localizable	×1 : la force voulue par le jeu.	×1 : la force voulue par le jeu.	-	translate	Library/GameSettingsCard.swift:859
@@ -2725,3 +2734,15 @@ InfoPlist	CFBundleDisplayName	iBuilderNX	-	translate	Support/Info.plist
 InfoPlist	CFBundleName	iBuilderNX	-	translate	Support/Info.plist
 InfoPlist	NSLocalNetworkUsageDescription	iBuilderNX utilise le réseau local pour le multijoueur local (trouver les autres joueurs sur le même Wi-Fi) et pour joindre le serveur de jeux HyperForge dont tu saisis l'adresse.	-	translate	Support/Info.plist
 InfoPlist	NSPhotoLibraryAddUsageDescription	iBuilderNX enregistre dans Photos les captures et vidéos que tu prends depuis le menu du jeu. Il ne lit pas ta photothèque.	-	translate	Support/Info.plist
+Localizable	« %@ » n'est plus le jeu actif : relance-le pour le préparer.	« %@ » n'est plus le jeu actif : relance-le pour le préparer.	%@	translate	Library/Shelf.swift:829
+Localizable	Ce fichier .p12 est invalide ou illisible : rien n'a été importé, ton certificat actuel est conservé.	Ce fichier .p12 est invalide ou illisible : rien n'a été importé, ton certificat actuel est conservé.	-	translate	System/SideStoreCertImport.swift:377
+Localizable	Écartement d'un build partiel en cours : réessaie dans un instant.	Écartement d'un build partiel en cours : réessaie dans un instant.	-	translate	Library/Shelf.swift:727
+Localizable	Un export IPA est en cours : attends sa fin avant de lancer un build.	Un export IPA est en cours : attends sa fin avant de lancer un build.	-	translate	Library/Shelf.swift:731
+Localizable	Le fichier externe « %@ » est introuvable : réimporte-le ou sélectionne-le à nouveau.	Le fichier externe « %@ » est introuvable : réimporte-le ou sélectionne-le à nouveau.	%@	translate	Library/Shelf.swift:750
+Localizable	La vérification des shaders du démarrage se termine encore : réessaie dans un instant.	La vérification des shaders du démarrage se termine encore : réessaie dans un instant.	-	translate	Library/Shelf.swift:774
+Localizable	Un export IPA est en cours : attends sa fin avant de lancer un jeu.	Un export IPA est en cours : attends sa fin avant de lancer un jeu.	-	translate	Library/Shelf.swift:778
+Localizable	Toute l'image sur tout l'écran, un peu déformée	Toute l'image sur tout l'écran, un peu déformée	-	translate	Build/PlayerView.swift
+Localizable	« Ajustée » : toute l'image, avec des bandes noires si l'écran n'a pas sa forme. « Remplie » : tout l'écran, les bords de l'image sont coupés. « Étirée » : toute l'image sur tout l'écran, un peu déformée. Se change aussi pendant la partie.	« Ajustée » : toute l'image, avec des bandes noires si l'écran n'a pas sa forme. « Remplie » : tout l'écran, les bords de l'image sont coupés. « Étirée » : toute l'image sur tout l'écran, un peu déformée. Se change aussi pendant la partie.	-	translate	Library/GameSettingsCard.swift
+Localizable	lit la forme de l'image du jeu	lit la forme de l'image du jeu	-	translate	Engine/HostCapabilities.swift
+Localizable	lit le cadrage courant	lit le cadrage courant	-	translate	Engine/HostCapabilities.swift
+Localizable	cadrage ajuster/remplir/étirer, en jeu	cadrage ajuster/remplir/étirer, en jeu	-	translate	Engine/HostCapabilities.swift

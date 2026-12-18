@@ -22,7 +22,7 @@ enum DLCStore {
 
     /// The paths of the list, as stored (relative to Documents when inside it).
     static func stored(_ id: String) -> [String] {
-        guard let text = try? String(contentsOf: listURL(id), encoding: .utf8) else { return [] }
+        guard let text = Engine.readCappedString(at: listURL(id), maxBytes: 1_048_576) else { return [] }
         return DLCListLogic.parse(text).active
     }
 

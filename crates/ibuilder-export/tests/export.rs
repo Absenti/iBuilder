@@ -888,6 +888,34 @@ fn a_symlink_in_the_app_is_kept_as_a_symlink() {
 /// The ZIP64 records with a low limit (a real 4 GiB archive is the ignored test below, and the real game's 4.6 GB IPA in the docs): sizes, offsets and
 /// the end records are written in their ZIP64 form for entries and an archive of a few hundred bytes, then read by this crate's reader and by the
 /// tools an installer uses (`unzip -t`, `bsdtar` = libarchive = what LiveContainer unpacks with, Python's `zipfile`) when they exist.
+/// iBuilderNX as a LiveContainer guest: what LiveContainer wrote into the app must not follow the game, whose IPA would then reuse iBuilderNX's data folder.
+#[test]
+fn live_container_files_stay_behind() {
+    let f = fixture("livecontainer", "sparse");
+    for n in [
+        "LCAppInfo.plist",
+        "LCAppIconLight.png",
+        "LCAppIconDark.png",
+        "HyperCore_LiveContainerPatchBackUp",
+        "PlugIns/X.appex/LCAppExtension.plist",
+    ] {
+        write(f.app.join(n), "lc");
+    }
+    let mut info = Value::parse(&fs::read(f.app.join("Info.plist")).unwrap()).unwrap();
+    for k in ["LCDataUUID", "LCBundleIdentifier", "LCPatchRevision"] {
+        info.set(k, Value::String("iBuilderNX".into()));
+    }
+    write(f.app.join("Info.plist"), info.to_xml());
+    let rep = run(&request(&f, Romfs::Reference), &Signing::Adhoc).unwrap();
+    let z = Zip::open(&rep.ipa);
+    for n in z.names() {
+        assert!(!n.contains("/LC") && !n.contains("LiveContainer"), "{n}");
+    }
+    let info = String::from_utf8_lossy(&z.read(&format!("{APP}Info.plist"))).into_owned();
+    assert!(!info.contains("<key>LC"), "{info}");
+    assert!(z.entries.contains_key(&format!("{APP}PkgInfo")));
+}
+
 #[test]
 fn zip64_records_with_a_low_limit_are_read_by_the_real_tools() {
     use ibuilder_export::zip::{Content, ZipWriter};

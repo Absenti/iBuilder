@@ -1235,3 +1235,27 @@ fn a_finished_build_with_a_kept_cache_keeps_its_split_and_the_next_build_reads_n
     build_shaders_on_device(&mut fx2.ctx).expect("a library");
     assert!(!fx2.p(&format!("shaders/{STID}.work")).exists());
 }
+
+#[test]
+fn continuation_is_refused_when_extract_belongs_to_another_game() {
+    let d = ibuilder_pipeline::testutil::TempDir::new("cont-owner");
+    let extract = d.join("extract");
+    fs::create_dir_all(&extract).unwrap();
+    // extract/ currently holds game B (0100BBBB00000000)
+    write(
+        extract.join("RomFS.img.id"),
+        r#"{"title":"0100BBBB00000000"}"#,
+    );
+
+    let mut ctx_a = ibuilder_pipeline::Ctx::builder(d.path()).build();
+    ctx_a.cfg.set("game", "GameA [0100AAAA00000000].nsp");
+    assert!(!ibuilder_pipeline::chain::continue_matches_extract(
+        &ctx_a, &extract
+    ));
+
+    let mut ctx_b = ibuilder_pipeline::Ctx::builder(d.path()).build();
+    ctx_b.cfg.set("game", "GameB [0100BBBB00000000].nsp");
+    assert!(ibuilder_pipeline::chain::continue_matches_extract(
+        &ctx_b, &extract
+    ));
+}

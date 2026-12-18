@@ -318,59 +318,86 @@ struct UpstreamConditionalGet {
         } else {
             expectedETag = nil
         }
+        final class TransferState: @unchecked Sendable {
+            let lock = NSLock()
+            var timedOut = false
+            var completed = false
+            var status: Int32 = -1
+            var failure = ""
+            var needsUnconditionalRetry = false
+        }
+        let state = TransferState()
         let done = DispatchSemaphore(value: 0)
-        var status: Int32 = -1
-        var failure = ""
-        var needsUnconditionalRetry = false
         let cache = self.cache
         let task = session.downloadTask(with: request) { tmp, response, error in
             defer { done.signal() }
+            state.lock.lock()
+            defer {
+                state.completed = true
+                state.lock.unlock()
+            }
+            if state.timedOut { return }
             if let error {
-                failure = error.localizedDescription
+                state.failure = error.localizedDescription
                 return
             }
             guard let http = response as? HTTPURLResponse else {
-                failure = "pas de réponse HTTP"
+                state.failure = "pas de réponse HTTP"
                 return
             }
             let out = URL(fileURLWithPath: outPath)
             if http.statusCode == 304 {
                 if let expectedETag,
                    cache.copyCachedBody(url: urlString, accept: accept, expectedETag: expectedETag, maxBytes: maxBytes, to: out) {
-                    status = 200
+                    state.status = 200
                     return
                 }
                 cache.purge(url: urlString, accept: accept)
-                needsUnconditionalRetry = true
+                state.needsUnconditionalRetry = true
                 return
             }
             guard let tmp else {
-                failure = "pas de réponse HTTP"
+                state.failure = "pas de réponse HTTP"
                 return
             }
             let size = (try? FileManager.default.attributesOfItem(atPath: tmp.path)[.size] as? NSNumber)?.int64Value ?? 0
             if size > maxBytes {
-                failure = "réponse de \(size) octets, plus que les \(maxBytes) attendus"
+                state.failure = "réponse de \(size) octets, plus que les \(maxBytes) attendus"
                 return
             }
-            try? FileManager.default.removeItem(at: out)
+            let fm = FileManager.default
             do {
-                try FileManager.default.moveItem(at: tmp, to: out)
+                if fm.fileExists(atPath: out.path) {
+                    _ = try fm.replaceItemAt(out, withItemAt: tmp)
+                } else {
+                    try fm.moveItem(at: tmp, to: out)
+                }
             } catch {
-                failure = "écriture de \(outPath) : \(error.localizedDescription)"
+                state.failure = "écriture de \(outPath) : \(error.localizedDescription)"
                 return
             }
             if http.statusCode == 200 {
                 cache.store(url: urlString, accept: accept, etag: http.value(forHTTPHeaderField: "ETag"), bodyFile: out)
             }
-            status = Int32(http.statusCode)
+            state.status = Int32(http.statusCode)
         }
         task.resume()
         if done.wait(timeout: .now() + timeout) == .timedOut {
-            task.cancel()
-            message = "délai dépassé"
-            return -1
+            state.lock.lock()
+            let alreadyDone = state.completed
+            if !alreadyDone { state.timedOut = true }
+            state.lock.unlock()
+            if !alreadyDone {
+                task.cancel()
+                message = "délai dépassé"
+                return -1
+            }
         }
+        state.lock.lock()
+        let status = state.status
+        let failure = state.failure
+        let needsUnconditionalRetry = state.needsUnconditionalRetry
+        state.lock.unlock()
         if needsUnconditionalRetry && allowConditional {
             return get(url: u, urlString: urlString, accept: accept, maxBytes: maxBytes, outPath: outPath, allowConditional: false, message: &message)
         }

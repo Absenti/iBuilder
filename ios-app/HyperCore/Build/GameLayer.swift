@@ -10,7 +10,9 @@ import MetalKit
 @MainActor
 enum GameLayerRegistry {
     private(set) static var layer: CAMetalLayer?
-    private static var retained = false
+    /// Every layer whose raw pointer has been handed to the C host stays strongly retained for the process lifetime,
+    /// so a failed boot followed by a fresh `GameMetalView` never leaves the host with a dangling pointer.
+    private static var retainedLayers: [CAMetalLayer] = []
 
     /// Which present path the run being booted asks for.  Set by the screen that starts the run,
     /// before `attach()`.  `A1 pillarbox` is the default and the recommended mode: MetalFX writes a
@@ -78,6 +80,10 @@ enum GameLayerRegistry {
         }
     }
 
+    /// The format the MetalFX plan is made for: the scaler works on the game's SDR image, and the HDR layer (RGBA16Float, the engine's `front_layer_hdr`) is only where the
+    /// final pass draws it: the plan stays the one the run was booted with.
+    private static func planFormat(_ layer: CAMetalLayer) -> MTLPixelFormat { layer.pixelFormat == .rgba16Float ? .bgra8Unorm : layer.pixelFormat }
+
     /// Recomputes the plan for the layer's current drawable and applies `framebufferOnly`.  Called
     /// once at attach and again on every layout, because a rotation changes the drawable and the
     /// 16:9 rectangle with it.
@@ -91,7 +97,7 @@ enum GameLayerRegistry {
         let w = max(Int(layer.drawableSize.width.rounded()), 1)
         let h = max(Int(layer.drawableSize.height.rounded()), 1)
         let p = MetalFXPlan.make(requested: requested, drawableW: w, drawableH: h,
-                                 drawableFormat: layer.pixelFormat)
+                                 drawableFormat: planFormat(layer))
         plan = p
         let want = p.framebufferOnly
         if layer.framebufferOnly != want {
@@ -128,15 +134,14 @@ enum GameLayerRegistry {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
         guard let layer else { return false }
-        if !retained {
-            Unmanaged.passRetained(layer)
-            retained = true
+        if !retainedLayers.contains(where: { $0 === layer }) {
+            retainedLayers.append(layer)
         }
         refresh(for: layer)
         let p = plan ?? MetalFXPlan.make(requested: .off,
                                         drawableW: Int(layer.drawableSize.width),
                                         drawableH: Int(layer.drawableSize.height),
-                                        drawableFormat: layer.pixelFormat)
+                                        drawableFormat: planFormat(layer))
         // One line per run, before the host gets the layer: the mode, the two rectangles the geometry
         // computes, and the layer property the mode implies (A1 keeps the cheaper YES).
         let g = p.geometry
@@ -157,6 +162,15 @@ final class GameMetalView: MTKView {
     /// 0: the drawable has the pixels of the screen the view is on.  An external display caps the picture's pixels across
     /// (`External/ExternalDisplay.swift`: 3840 with MetalFX, 1920 without: a 4K drawable on AirPlay measured black).
     var maxPixelWidth: CGFloat = 0 { didSet { if oldValue != maxPixelWidth { setNeedsLayout() } } }
+
+    /// 0: the drawable has the view's shape.  Else the image's own shape (width / height), stretched to the view by Core Animation (« Étirée »).
+    var stretchedAspect: CGFloat = 0 {
+        didSet {
+            guard oldValue != stretchedAspect else { return }
+            autoResizeDrawable = stretchedAspect <= 0
+            setNeedsLayout()
+        }
+    }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
@@ -179,7 +193,7 @@ final class GameMetalView: MTKView {
             scale = maxPixelWidth / bounds.width
             layer.contentsScale = scale
         }
-        layer.drawableSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        layer.drawableSize = PictureFitFallback.drawableSize(CGSize(width: bounds.width * scale, height: bounds.height * scale), aspect: stretchedAspect)
         // `framebufferOnly` follows the plan, not the view: YES in A1 (the scaler writes mfxOutTex and
         // the final pass samples it, so the drawable is only a render target) and NO in A2 (the scaler
         // writes the drawable itself).  Recomputing on layout also re-centres the 16:9 rectangle when

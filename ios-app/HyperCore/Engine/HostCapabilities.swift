@@ -53,7 +53,7 @@ enum HostCapabilities {
             switch self {
             case .counter: return String(localized: "Compteur à l'écran")
             case .consoleMode: return String(localized: "Mode console (portable / docké)")
-            case .pictureFit: return String(localized: "Cadrage (ajuster / remplir)")
+            case .pictureFit: return String(localized: "Cadrage (ajuster / remplir / étirer)")
             case .lowLatency: return String(localized: "Faible latence")
             case .sharpness: return String(localized: "Netteté")
             case .liveShaders: return String(localized: "Shaders à la volée")
@@ -141,6 +141,9 @@ enum HostCapabilities {
         case "dm_front_pad_create": return String(localized: "crée l'écran tactile au démarrage")
         case "dm_front_pad_layout": return String(localized: "place l'écran tactile au démarrage")
         case "dm_front_pad_layout_tv": return String(localized: "place l'écran tactile, variante TV")
+        case "dm_front_picture_aspect": return String(localized: "lit la forme de l'image du jeu")
+        case "dm_front_picture_mode_get": return String(localized: "lit le cadrage courant")
+        case "dm_front_picture_mode_set": return String(localized: "cadrage ajuster/remplir/étirer, en jeu")
         case "dm_front_set_layer": return String(localized: "la CAMetalLayer, une fois au démarrage")
         case "dm_front_set_picture_fit": return String(localized: "cadrage remplir/ajuster, en jeu")
         case "dm_front_tv_attached": return String(localized: "un écran externe est branché")
@@ -182,14 +185,41 @@ enum HostCapabilities {
     }
 }
 
-/// The picture's fill done by the app (the engine without `dm_front_set_picture_fit`): the engine centres a 16:9 image inside its drawable, so a
-/// drawable of the 16:9 shape that COVERS the screen fills it, its edges cropped by the screen.  Fit is the full screen (the engine pillarboxes).
-enum PictureFitFallback {
-    static let aspect: CGFloat = 16.0 / 9.0
+/// How the game's picture takes the screen: the `picture` row of settings.tsv; the raw value is the engine's (`dm_front_picture_mode_set`).
+enum PictureMode: Int32, CaseIterable {
+    case fit = 0, fill = 1, stretch = 2
 
-    /// The layer's frame for `bounds`: the bounds themselves for fit, a centred 16:9 rect covering them for fill.
-    static func frame(in bounds: CGRect, fill: Bool) -> CGRect {
-        guard fill, bounds.width > 0, bounds.height > 0 else { return bounds }
+    var row: String { ["fit", "fill", "stretch"][Int(rawValue)] }
+    init?(row: String) {
+        guard let m = Self.allCases.first(where: { $0.row == row }) else { return nil }
+        self = m
+    }
+    /// The next choice, round and round (a controller's left / right on the in-game row).
+    func stepped(_ delta: Int) -> PictureMode {
+        let n = Self.allCases.count
+        return Self.allCases[((Int(rawValue) + delta) % n + n) % n]
+    }
+}
+
+/// The picture's framing done by the app (the engine without `dm_front_set_picture_fit`): the engine centres the game's image inside its drawable, so a
+/// drawable of the image's shape that COVERS the screen fills it, its edges cropped by the screen.  Fit is the full screen (the engine pillarboxes).
+/// Stretch keeps the view full screen with a drawable of the image's shape: no bar in it, and Core Animation scales it to the screen.
+enum PictureFitFallback {
+    static let defaultAspect: CGFloat = 16.0 / 9.0
+
+    /// Stretch is for a screen held in landscape: upright, a 16:9 image would be three times too tall.
+    static func stretches(_ mode: PictureMode, in bounds: CGRect) -> Bool { mode == .stretch && bounds.width > bounds.height && bounds.height > 0 }
+
+    /// The drawable's size, in pixels, of a view of `size` pixels whose drawable keeps the image's shape (`aspect` 0: the view's own).
+    static func drawableSize(_ size: CGSize, aspect: CGFloat) -> CGSize {
+        guard aspect > 0, size.width > 0, size.height > 0 else { return size }
+        return size.width / size.height > aspect ? CGSize(width: (size.height * aspect).rounded(), height: size.height)
+                                                 : CGSize(width: size.width, height: (size.width / aspect).rounded())
+    }
+
+    /// The layer's frame for `bounds`: the bounds themselves for fit and stretch, a centred rect of the image's shape covering them for fill.
+    static func frame(in bounds: CGRect, mode: PictureMode, aspect: CGFloat = defaultAspect) -> CGRect {
+        guard mode == .fill, aspect > 0, bounds.width > 0, bounds.height > 0 else { return bounds }
         var w = bounds.width, h = bounds.height
         if w / h > aspect { h = w / aspect } else { w = h * aspect }
         return CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)

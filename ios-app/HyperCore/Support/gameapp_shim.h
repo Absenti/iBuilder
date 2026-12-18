@@ -49,6 +49,8 @@ int gameapp_gpu_bc_textures(void);
 
 /* The signing identity kept in the Keychain: 0 none, 1 present (*p12Len gets its size). */
 int gameapp_identity_status(size_t *p12Len);
+/* Where iOS lets a game start without a certificate: "jit", "trollstore", "mac"; "" everywhere else. */
+const char *gameapp_relaxed_signing_env(void);
 int gameapp_identity_store_bytes(const uint8_t *p12, size_t len, const char *passphrase);
 
 /* The game's CAMetalLayer, before the boot; and the whole chain the way the shim runs it itself

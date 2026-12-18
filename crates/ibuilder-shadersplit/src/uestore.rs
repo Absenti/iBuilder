@@ -283,7 +283,12 @@ impl Toc {
         // a damaged index can make the lists cycle (the Python would not end): bounded by every directory and file once per directory
         let mut budget =
             (dirs.len() as u64 + 1) * (files.len() as u64 + 1) + dirs.len() as u64 + 16;
+        let mut visited_dirs = std::collections::HashSet::new();
+        let mut path_bytes = 0usize;
         while let Some((d, at)) = todo.pop() {
+            if !visited_dirs.insert(d) {
+                return val(format!("{what}: its directory tree has a cycle"));
+            }
             let [name, child, sib, mut f] = *dirs
                 .get(d as usize)
                 .ok_or_else(|| UeErr::Other("IndexError: list index out of range".into()))?;
@@ -306,7 +311,12 @@ impl Toc {
                 let [nm, next, chunk] = *files
                     .get(f as usize)
                     .ok_or_else(|| UeErr::Other("IndexError: list index out of range".into()))?;
-                raw.push((chunk, format!("{here}{}", idx(&strs, nm)?)));
+                let full = format!("{here}{}", idx(&strs, nm)?);
+                path_bytes = path_bytes.saturating_add(full.len());
+                if path_bytes > crate::inflate::MAX_DECODED {
+                    return val(format!("{what}: directory listing exceeds memory budget"));
+                }
+                raw.push((chunk, full));
                 f = next;
             }
             budget = budget.saturating_sub(1);

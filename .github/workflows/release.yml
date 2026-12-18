@@ -132,7 +132,7 @@ jobs:
       - name: scripts/check-no-spawn.sh on the app inside the IPA
         run: |
           set -euo pipefail
-          [ -f scripts/check-no-spawn.sh ] || { echo "::warning::the tag $TAG has no scripts/check-no-spawn.sh"; exit 0; }
+          [ -f scripts/check-no-spawn.sh ] || { echo "::error::the tag $TAG has no scripts/check-no-spawn.sh"; exit 1; }
           app="$RUNNER_TEMP/app"; mkdir -p "$app"
           unzip -q "$IPA" -d "$app"
           bundles=("$app"/Payload/*.app)
@@ -170,7 +170,7 @@ jobs:
           # --update-permissions: the IPA (verified above) is the truth for its usage descriptions; AltStore refuses an install whose apps.json says otherwise
           python3 -I scripts/update-source.py --file apps.json \
             --tag "$TAG" --ipa "$IPA" --sha256 "$SHA256" --size "$SIZE" \
-            --from-url "$URL" --date "$PUBLISHED" --repo "$REPO" \
+            --from-url "$URL" --download --date "$PUBLISHED" --repo "$REPO" \
             --notes-file "$RUNNER_TEMP/notes.txt" --update-permissions
           python3 -I scripts/update-source.py --file apps.json --validate --require-versions
 

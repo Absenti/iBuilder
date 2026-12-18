@@ -282,8 +282,13 @@ enum AutoTuneLogic {
     /// `thermalPeak` / ProcessInfo.ThermalState raw values: 0 nominal, 1 fair, 2 serious, 3 critical.
     static func scaleDecision(current: Double?, thermalPeak: Int, nominalSeconds: Int, honoured: Bool) -> Double? {
         guard honoured else { return nil }
+        // under the ladder (40 %, 33 %): only the player sets such a size, so it is never raised, and there is no notch below to step to
+        if let c = current, let floor = scaleLadder.last, c < floor - 0.001 { return nil }
         let n = notch(for: current)
         if thermalPeak >= 1 {
+            if let c = current, c > scaleLadder[n] + 0.001 {
+                return scaleLadder[n]
+            }
             return n + 1 < scaleLadder.count ? scaleLadder[n + 1] : nil
         }
         if nominalSeconds >= coolSecondsToStepUp, current != nil, n > 0 {

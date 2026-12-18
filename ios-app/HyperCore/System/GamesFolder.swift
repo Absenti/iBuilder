@@ -292,8 +292,11 @@ final class GamesFolder: ObservableObject {
         case .success(let out):
             let fm = FileManager.default
             let made = out.made.map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")
-            if out.made.count == 1, out.sources.count == 1 {
-                Self.repointDLCLists(from: URL(fileURLWithPath: out.sources[0]), to: URL(fileURLWithPath: out.made[0]))
+            if out.made.count == 1 {
+                let target = URL(fileURLWithPath: out.made[0])
+                for source in out.sources {
+                    Self.repointDLCLists(from: URL(fileURLWithPath: source), to: target)
+                }
             }
             let rootPath = url.resolvingSymlinksInPath().standardizedFileURL.path
             for source in out.sources {

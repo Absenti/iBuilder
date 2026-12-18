@@ -378,6 +378,9 @@ pub fn fzlc_shaders(cx: &Ctx<'_>, src: &dyn Source, label: &str) -> Res<Vec<Shad
                 p.len()
             );
         }
+        if joined.len().saturating_add(p.len()) > crate::inflate::MAX_DECODED {
+            red!("{}", crate::inflate::cap_error(crate::inflate::MAX_DECODED));
+        }
         joined.extend_from_slice(&p);
         at = end;
     }

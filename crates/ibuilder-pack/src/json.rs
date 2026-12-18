@@ -308,7 +308,12 @@ impl std::error::Error for ParseError {}
 
 pub fn loads(text: &str) -> Result<Json, ParseError> {
     let b = text.as_bytes();
-    let mut p = Parser { b, i: 0, text };
+    let mut p = Parser {
+        b,
+        i: 0,
+        text,
+        depth: 0,
+    };
     p.ws();
     let v = p.value()?;
     p.ws();
@@ -322,6 +327,7 @@ struct Parser<'a> {
     b: &'a [u8],
     i: usize,
     text: &'a str,
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -345,10 +351,23 @@ impl Parser<'_> {
         }
     }
     fn value(&mut self) -> Result<Json, ParseError> {
+        if self.depth > 64 {
+            return Err(self.err("JSON nesting exceeds 64 levels"));
+        }
         match self.b.get(self.i) {
             None => Err(self.err("Expecting value")),
-            Some(b'{') => self.object(),
-            Some(b'[') => self.array(),
+            Some(b'{') => {
+                self.depth += 1;
+                let r = self.object();
+                self.depth -= 1;
+                r
+            }
+            Some(b'[') => {
+                self.depth += 1;
+                let r = self.array();
+                self.depth -= 1;
+                r
+            }
             Some(b'"') => Ok(Json::Str(self.string()?)),
             Some(b'n') => self.lit("null", Json::Null),
             Some(b't') => self.lit("true", Json::Bool(true)),

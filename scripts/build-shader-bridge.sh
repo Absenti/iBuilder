@@ -21,6 +21,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [ -f "$ROOT/scripts/local.env" ] && . "$ROOT/scripts/local.env"
 . "$ROOT/scripts/lib-engine-next.sh"
+. "$ROOT/scripts/lib-bridge-stamp.sh"
 if [ "$ENGINE_NEXT" = 1 ]; then
   ENGINE="${IBUILDER_ENGINE_DM:-$NEXT_ENGINE_TREE}"
 else
@@ -124,7 +125,7 @@ for RID in "${RIDS[@]}"; do
 
   DEST="$OUT/$([ "$RID" = ios-arm64 ] && echo device || echo simulator)"
   FW="$DEST/RyujinxShaderBridge.framework"
-  rm -rf "$FW"; mkdir -p "$FW"
+  rm -rf "$FW" "$DEST/.bridge-stamp"; mkdir -p "$FW"
   cp "$DYLIB" "$FW/RyujinxShaderBridge"
   chmod +x "$FW/RyujinxShaderBridge"
   cat > "$FW/Info.plist" <<'PLIST'
@@ -173,6 +174,7 @@ PLIST
     echo "exports          $(nm -gU "$FW/RyujinxShaderBridge" | grep -E ' _hc_ryujinx_translate| _hyper_shader_bridge_' | tr -s ' ' | paste -sd' ' -)"
   } > "$REPORT"
   cat "$REPORT" >&2
-  nm -gU "$FW/RyujinxShaderBridge" | grep -q ' _hc_ryujinx_translate$' || { echo "hc_ryujinx_translate is not exported" >&2; exit 1; }
+  nm -gU "$FW/RyujinxShaderBridge" | grep ' _hc_ryujinx_translate$' >/dev/null || { echo "hc_ryujinx_translate is not exported" >&2; exit 1; }
+  bridge_stamp "$ROOT" "$ENGINE" "$ENGINE_NEXT" > "$DEST/.bridge-stamp"   # last: only a verified framework is stamped
 done
 say "done: $OUT"

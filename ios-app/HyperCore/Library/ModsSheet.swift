@@ -71,7 +71,9 @@ struct ModsSheet: View {
             case .success(let url):
                 run(url)
             case .failure(let error):
-                report = (String(localized: "Non ajouté"), error.localizedDescription)
+                if (error as? CocoaError)?.code != .userCancelled {
+                    report = (String(localized: "Non ajouté"), error.localizedDescription)
+                }
             }
         }
         .alert(report?.title ?? "", isPresented: Binding(get: { report != nil }, set: { if !$0 { report = nil } })) {

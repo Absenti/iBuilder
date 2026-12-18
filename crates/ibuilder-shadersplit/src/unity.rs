@@ -145,8 +145,12 @@ pub fn bundle_files(d: &[u8]) -> Res<Vec<(String, Vec<u8>)>> {
     let mut q = 16usize;
     let nb = i32be(&info, q)?;
     q += 4;
-    let mut blocks = Vec::new();
-    for _ in 0..nb.max(0) {
+    let nb_count = nb.max(0) as usize;
+    if nb_count > info.len().saturating_sub(q) / 10 {
+        red!("ValueError: UnityFS block count {nb_count} exceeds block info size");
+    }
+    let mut blocks = Vec::with_capacity(nb_count);
+    for _ in 0..nb_count {
         let (u, c, f) = (
             u32be(&info, q)? as usize,
             u32be(&info, q + 4)? as usize,
@@ -157,8 +161,12 @@ pub fn bundle_files(d: &[u8]) -> Res<Vec<(String, Vec<u8>)>> {
     }
     let nn = i32be(&info, q)?;
     q += 4;
-    let mut nodes = Vec::new();
-    for _ in 0..nn.max(0) {
+    let nn_count = nn.max(0) as usize;
+    if nn_count > info.len().saturating_sub(q) / 21 {
+        red!("ValueError: UnityFS node count {nn_count} exceeds block info size");
+    }
+    let mut nodes = Vec::with_capacity(nn_count);
+    for _ in 0..nn_count {
         let (off, sz, _f) = (
             i64be(&info, q)?,
             i64be(&info, q + 8)?,

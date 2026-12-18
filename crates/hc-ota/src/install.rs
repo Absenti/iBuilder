@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::format::install_relative_path;
-use crate::manifest::{Manifest, installed_revision};
+use crate::manifest::{MAX_PROFILE_BYTES, Manifest, installed_revision};
 
 /// Ce que l'installation ferait (ou a fait) d'un profil.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,8 +123,19 @@ fn plan(manifest: &Manifest, games_dir: &Path) -> Result<Vec<PlanEntry>> {
     for profile in &manifest.profiles {
         let rel = install_relative_path(&profile.path)?;
         let dest = games_dir.join(&rel);
-        let existing = match fs::read(&dest) {
-            Ok(bytes) => Some(bytes),
+        let existing = match fs::metadata(&dest) {
+            Ok(md) => {
+                if md.len() > MAX_PROFILE_BYTES {
+                    return Err(Error::bad(format!(
+                        "profil installé {} trop volumineux ({} > {MAX_PROFILE_BYTES} octets)",
+                        dest.display(),
+                        md.len()
+                    )));
+                }
+                Some(fs::read(&dest).map_err(|e| {
+                    Error::io(format!("lecture du profil installé {}", dest.display()), e)
+                })?)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
                 return Err(Error::io(

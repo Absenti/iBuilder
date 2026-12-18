@@ -792,6 +792,11 @@ pub fn pack(args: &PackArgs) -> Result<PackOutcome, PackError> {
     let plist = fw_dir.join("Info.plist");
     if !plist.exists() {
         let min_os = manifest.get("min_os").and_then(Json::as_str).unwrap_or("");
+        if !min_os.is_empty()
+            && (min_os.len() > 32 || !min_os.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+        {
+            return die(format!("invalid min_os: {min_os:?}"));
+        }
         fs::write(&plist, min_info_plist(&framework_name, &title_id, min_os))
             .ctx(|| format!("writing {}", plist.display()))?;
     }

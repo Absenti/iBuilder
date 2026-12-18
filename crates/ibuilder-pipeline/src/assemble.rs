@@ -240,6 +240,11 @@ pub fn reassemble_from_flat(
     };
     // the folder aside keeps the framework's own name (the signer seals the folder as it is)
     let staging_root = fw_dir.with_file_name(".reassembly");
+    let prev_old = staging_root.join(format!("{}.old", fw_name.to_string_lossy()));
+    if !fw_dir.exists() && prev_old.exists() {
+        // Recover a framework moved aside if the process was killed between the two renames.
+        let _ = fs::rename(&prev_old, fw_dir);
+    }
     rmtree(&staging_root);
     let staged_dir = staging_root.join(fw_name);
     fs::create_dir_all(&staged_dir)

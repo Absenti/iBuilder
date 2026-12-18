@@ -45,15 +45,14 @@ pub fn run_capped(
     max_out: Option<usize>,
     cap: usize,
 ) -> Result<Inflated, String> {
-    let unlimited = max_out.is_none();
     // one byte more than the cap is asked for, to tell "fits exactly" from "passes it"
-    let max_out = if unlimited {
-        Some(cap.saturating_add(1))
-    } else {
-        max_out
+    let cap_plus_one = cap.saturating_add(1);
+    let effective_max = match max_out {
+        None => Some(cap_plus_one),
+        Some(m) => Some(m.min(cap_plus_one)),
     };
-    let r = run_limited(data, wrap, max_out)?;
-    if unlimited && r.out.len() > cap {
+    let r = run_limited(data, wrap, effective_max)?;
+    if r.out.len() > cap {
         return Err(cap_error(cap));
     }
     Ok(r)

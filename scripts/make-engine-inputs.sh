@@ -5,13 +5,14 @@
 #
 # What goes in (the next engine, IBUILDER_ENGINE_NEXT=1, the default of scripts/lib-engine-next.sh):
 #   host/host-prebuilt-loadable-ios.dylib             dist/host-next/ (scripts/build-host.sh device)
-#   frameworks/device/RyujinxShaderBridge.framework   dist/frameworks/device/ (scripts/build-shader-bridge.sh device)
+#   host/HOST-MANIFEST.txt                            dist/host-next/ (the patches the host was built from, which package-ipa.sh checks), without this machine's paths
+#   frameworks/device/RyujinxShaderBridge.framework   dist/frameworks/device/ (scripts/build-shader-bridge.sh device), and its .bridge-stamp (scripts/lib-bridge-stamp.sh)
 #   engine/dm/...                                     what scripts/bundle-data.sh reads from the patched tree (target/host-work-next/engine): dm/games, dm/host/*.c, dm/gfx/*.c,
-#                                                     dm/gfx/nvn/*.c + dmsh_chain.h, dm/gfx/vk/*.m
+#                                                     dm/gfx/nvn/*.c + dmsh_chain.h, dm/gfx/vk/*.m, and dm/gfx/tools/dmsh_xlate/Program.cs (an input of the bridge's stamp)
 #   font/                                             dist/font/ (the freely licensed stand-ins of scripts/make-free-fonts.py and their LICENSE)
 #   MANIFEST.txt                                      shader chain, sizes and sha256 of every file
 #
-# Checks before writing: the host's shader chain = the tree's dmsh_chain.h = scripts/rust-shader-chain.txt, and no file holds this machine's home directory (/Users/<name>).
+# Checks before writing: the host manifest names this host, the bridge's stamp is this checkout's, the host's shader chain = the tree's dmsh_chain.h = scripts/rust-shader-chain.txt, and no file holds this machine's home directory (/Users/<name>).
 # Prints the archive path and its sha256: put both in sidestore/engine-inputs.env and upload the archive to a release (docs/BUILDING.md, "IPA on GitHub").
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,6 +24,11 @@ FONTS="${FONT_STANDINS_DIR:-$ROOT/dist/font}"
 die() { echo "make-engine-inputs: FAIL: $*" >&2; exit 1; }
 
 [ -f "$HOST" ] || die "no $HOST (IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh device)"
+HOST_MANIFEST="$(dirname "$HOST")/HOST-MANIFEST.txt"
+[ -f "$HOST_MANIFEST" ] || die "no $HOST_MANIFEST (IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh device): package-ipa.sh refuses a host without it"
+HOST_SHA="$(shasum -a 256 < "$HOST" | cut -d' ' -f1)"
+grep -F "$HOST_SHA" "$HOST_MANIFEST" | grep -qvF "NOT built by this run" \
+  || die "$HOST_MANIFEST does not show $HOST as built by that run (missing or 'NOT built by this run'): run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh device"
 [ -d "$FW" ] || die "no $FW (scripts/build-shader-bridge.sh device)"
 [ -f "$TREE/dm/gfx/nvn/dmsh_chain.h" ] && [ -d "$TREE/dm/games" ] || die "no patched engine tree at $TREE"
 ls "$FONTS"/*.ttf >/dev/null 2>&1 || die "no fonts in $FONTS (scripts/make-free-fonts.py)"
@@ -33,12 +39,19 @@ RUST_CHAIN="$(grep -v '^#' "$ROOT/scripts/rust-shader-chain.txt" | head -1 | tr 
 [ -n "$HOST_CHAIN" ] && [ "$HOST_CHAIN" = "$TREE_CHAIN" ] && [ "$TREE_CHAIN" = "$RUST_CHAIN" ] \
   || die "shader chains differ: host ${HOST_CHAIN:-?}, tree ${TREE_CHAIN:-?}, rust-shader-chain.txt ${RUST_CHAIN:-?}"
 
+. "$ROOT/scripts/lib-bridge-stamp.sh"
+FW_STAMP="$(dirname "$FW")/.bridge-stamp"
+FW_WANT="$(bridge_stamp "$ROOT" "$TREE" 1)"
+[ -f "$FW_STAMP" ] && [ "$(cat "$FW_STAMP")" = "$FW_WANT" ] || die "$FW was not built from this checkout's sources (no $FW_STAMP, or a different one): run scripts/build-shader-bridge.sh device"
+
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/engine-inputs.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 S="$STAGE/engine-inputs"
 mkdir -p "$S/host" "$S/frameworks/device" "$S/engine/dm/host" "$S/engine/dm/gfx/nvn" "$S/engine/dm/gfx/vk" "$S/font"
 cp "$HOST" "$S/host/"
+sed -E 's#/Users/[^[:space:];)]*#<local path>#g' "$HOST_MANIFEST" > "$S/host/HOST-MANIFEST.txt"
 cp -R "$FW" "$S/frameworks/device/"
+cp "$FW_STAMP" "$S/frameworks/device/.bridge-stamp"
 find "$S/frameworks" -name .DS_Store -delete
 cp -R "$TREE/dm/games" "$S/engine/dm/games"
 # CARRIED_GAMES_DIR: the dm/games of a tested IPA (or the shipped tree's): every table it has that the next tree lacks is added (bundle-data.sh carries them from the shipped tree when
@@ -56,6 +69,9 @@ fi
 cp "$TREE/dm/host/"*.c "$S/engine/dm/host/" 2>/dev/null || true
 cp "$TREE/dm/gfx/"*.c "$S/engine/dm/gfx/" 2>/dev/null || true
 cp "$TREE/dm/gfx/nvn/"*.c "$TREE/dm/gfx/nvn/dmsh_chain.h" "$S/engine/dm/gfx/nvn/"
+if [ -f "$TREE/dm/gfx/tools/dmsh_xlate/Program.cs" ]; then
+  mkdir -p "$S/engine/dm/gfx/tools/dmsh_xlate"; cp "$TREE/dm/gfx/tools/dmsh_xlate/Program.cs" "$S/engine/dm/gfx/tools/dmsh_xlate/"
+fi
 cp "$TREE/dm/gfx/vk/"*.m "$S/engine/dm/gfx/vk/" 2>/dev/null || true
 cp "$FONTS"/*.ttf "$S/font/"
 for lic in "$FONTS"/LICENSE*; do [ -f "$lic" ] && cp "$lic" "$S/font/"; done
