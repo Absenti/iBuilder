@@ -53,8 +53,10 @@ pub fn none_marker_misses_layers(text: &str, version: &str) -> bool {
     version != "-" && !text.contains(&none_line(version))
 }
 
-/// The NVN split found nothing: try the layers. `Some(pack)` when the pack now holds a layer library; `None`: not a GL / Vulkan game, or its library could not be
-/// made (logged), and the caller writes the `.none` marker as before.
+/// The NVN split found nothing: try the layers.
+/// - `Ok(Some(pack))`: the pack now holds a layer library.
+/// - `Ok(None)`: not a GL / Vulkan game (caller may write `.none`).
+/// - `Err(why)`: transient/backend/filesystem failure (logged; caller must NOT write `.none`).
 #[allow(clippy::too_many_arguments)]
 pub fn try_layers(
     ctx: &Ctx,
@@ -71,18 +73,19 @@ pub fn try_layers(
     work: &Path,
     jobs: usize,
     pack: &Path,
-) -> Option<PathBuf> {
+) -> Result<Option<PathBuf>, String> {
     let version = backend.layer_version();
     if version == "-" {
-        return None;
+        return Ok(None);
     }
     let mut tmp = pack.as_os_str().to_owned();
     tmp.push(".part");
     let tmp = PathBuf::from(tmp);
     rmtree(&tmp);
     if let Err(e) = fs::create_dir_all(&tmp) {
-        ctx.log(&format!("stage 3 shaders: [RED] {}: {e}", tmp.display()));
-        return None;
+        let msg = format!("{}: {e}", tmp.display());
+        ctx.log(&format!("stage 3 shaders: [RED] {msg}"));
+        return Err(msg);
     }
     let lwork = work.join("layer");
     let req = LayerRequest {
@@ -101,14 +104,13 @@ pub fn try_layers(
         Ok(Some(r)) => r,
         Ok(None) => {
             rmtree(&tmp);
-            return None;
+            return Ok(None);
         }
         Err(e) => {
-            ctx.log(&format!(
-                "stage 3 shaders: [RED] the GL / Vulkan layer library could not be made: {e}"
-            ));
+            let msg = format!("the GL / Vulkan layer library could not be made: {e}");
+            ctx.log(&format!("stage 3 shaders: [RED] {msg}"));
             rmtree(&tmp);
-            return None;
+            return Err(msg);
         }
     };
     for l in &r.lines {
@@ -143,10 +145,9 @@ pub fn try_layers(
     let done = fs::write(tmp.join("pack.txt"), info).and_then(|_| install_pack(&tmp, pack));
     if let Err(e) = done {
         rmtree(&tmp);
-        ctx.log(&format!(
-            "stage 3 shaders: [RED] the layer pack could not be installed: {e}"
-        ));
-        return None;
+        let msg = format!("the layer pack could not be installed: {e}");
+        ctx.log(&format!("stage 3 shaders: [RED] {msg}"));
+        return Err(msg);
     }
     ctx.log(&format!(
         "stage 3 shaders: Documents/shaders/{tid} holds the game's {} layer library ({} shaders, Metal source{}): the host's {} layer reads it",
@@ -159,7 +160,7 @@ pub fn try_layers(
         },
         if r.api == "vk" { "Vulkan" } else { "GL" }
     ));
-    Some(pack.to_path_buf())
+    Ok(Some(pack.to_path_buf()))
 }
 
 #[cfg(test)]

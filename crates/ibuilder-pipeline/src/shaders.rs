@@ -309,6 +309,8 @@ pub enum SplitVerdict {
     Kept(Vec<(String, String)>),
     /// split again: why
     Stale(String),
+    /// probe could not run due to a transient I/O or RomFS preparation error: keep the existing library/marker untouched
+    Unavailable(String),
 }
 
 fn revs_of(t: &str) -> BTreeMap<String, u32> {
@@ -468,9 +470,9 @@ fn prepare_romfs_quiet(ctx: &Ctx) -> Result<Option<String>> {
 }
 
 /// [`prepare_romfs`] before a verdict may probe the RomFS (a library split before records existed), without a line on success (a verdict has no
-/// side effects worth a log line): a refusal leaves the probe failing, which splits the game again, where stage 3's own [`prepare_romfs`] stops by name
-fn prepare_romfs_for_verdict(ctx: &Ctx) {
-    let _ = prepare_romfs_quiet(ctx);
+/// side effects worth a log line): a transient failure returns `Err` so the caller does not mistake an unreadable RomFS for a stale library.
+fn prepare_romfs_for_verdict(ctx: &Ctx) -> Result<()> {
+    prepare_romfs_quiet(ctx).map(|_| ())
 }
 
 /// `split_verdict` of the game's library (`pack.txt`), or None when there is none or it was not made on this device (an imported pack is never second-guessed)
@@ -482,7 +484,9 @@ fn pack_verdict(ctx: &Ctx, tid: &str, pack: &Path) -> Option<SplitVerdict> {
     {
         return None;
     }
-    prepare_romfs_for_verdict(ctx);
+    if let Err(e) = prepare_romfs_for_verdict(ctx) {
+        return Some(SplitVerdict::Unavailable(e.to_string()));
+    }
     Some(split_verdict(
         ctx.adapters.shaders.as_deref(),
         &rows,
@@ -495,7 +499,9 @@ fn pack_verdict(ctx: &Ctx, tid: &str, pack: &Path) -> Option<SplitVerdict> {
 
 /// `split_verdict` of a no-shader marker's text
 fn marker_verdict(ctx: &Ctx, tid: &str, text: &str) -> SplitVerdict {
-    prepare_romfs_for_verdict(ctx);
+    if let Err(e) = prepare_romfs_for_verdict(ctx) {
+        return SplitVerdict::Unavailable(e.to_string());
+    }
     split_verdict(
         ctx.adapters.shaders.as_deref(),
         &marker_rows(text),
@@ -628,7 +634,7 @@ fn none_marker_stale_inputs(ctx: &Ctx, text: &str) -> Option<String> {
 
 /// Returns `true` when another game has an active paused work folder (`<other>.work/resume.json`, without `kept.split`)
 /// under `shader_packs`, so finishing this build does not wipe the shared shader cache that paused build still needs.
-fn other_paused_work_exists(shader_packs: &Path, own_tid: &str) -> bool {
+pub(crate) fn other_paused_work_exists(shader_packs: &Path, own_tid: &str) -> bool {
     let own = format!("{own_tid}.work");
     let Ok(rd) = fs::read_dir(shader_packs) else {
         return false;
@@ -1165,6 +1171,11 @@ fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> 
         let t = read_text(&none_marker).unwrap_or_default();
         match marker_verdict(ctx, &tid, &t) {
             SplitVerdict::Current => {}
+            SplitVerdict::Unavailable(why) => {
+                ctx.log(&format!(
+                    "stage 3 shaders: {tid} split check skipped ({why}) -- keeping existing marker"
+                ));
+            }
             SplitVerdict::Kept(rows) => {
                 ctx.log(&format!("stage 3 shaders: {tid} held no shader for an earlier split ({split_ver} now): no reader its files need changed since -- the marker is kept"));
                 let _ = write_atomic(&none_marker, with_record_rows(&t, &rows, ' ').as_bytes());
@@ -1211,6 +1222,11 @@ fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> 
     if can_rebuild {
         match pack_verdict(ctx, &tid, &pack) {
             None | Some(SplitVerdict::Current) => {}
+            Some(SplitVerdict::Unavailable(why)) => {
+                ctx.log(&format!(
+                    "stage 3 shaders: Documents/shaders/{tid}: split check skipped ({why}) -- keeping existing library"
+                ));
+            }
             Some(SplitVerdict::Kept(rows)) => {
                 ctx.log(&format!("stage 3 shaders: Documents/shaders/{tid}: the readers of the shader split changed since it was split, none its game needs -- kept"));
                 let txt = pack.join("pack.txt");
@@ -1693,12 +1709,23 @@ fn nvn_library(ctx: &mut Ctx, mode: ShaderBuildMode) -> Result<Option<PathBuf>> 
     let record = work_record_rows(&work); // which readers the game needed (the split's record): kept with the library or the marker
     if n == 0 {
         // GL / Vulkan (crate::layers): a game that draws through the host's GL or Vulkan layer compiles GLSL / SPIR-V at run time; its layer library is made instead
-        if let Some(p) = crate::layers::try_layers(
+        match crate::layers::try_layers(
             ctx, &backend, &gated, &tid, &chain, &romfs, &main_nso, &dlc, &dlc_sig, &split_ver,
             &record, &work, build_jobs, &pack,
         ) {
-            rmtree(&work);
-            return Ok(Some(p));
+            Ok(Some(p)) => {
+                rmtree(&work);
+                return Ok(Some(p));
+            }
+            Err(why) => {
+                // Transient/backend/install failure: do NOT write `.none` so the next run retries instead of permanently skipping GL/Vulkan.
+                ctx.log(&format!(
+                    "stage 3 shaders: GL / Vulkan layer build failed ({why}) -- not marking as shader-less so the next run retries"
+                ));
+                rmtree(&work);
+                return Ok(None);
+            }
+            Ok(None) => {}
         }
         ctx.log("stage 3 shaders: the game ships no shader this split reads (it may compile them at run time: a Mac capture is needed for such a game) -- nothing built");
         rmtree(&work); // the previous library with it
@@ -3088,7 +3115,8 @@ mod tests {
                 &d.path().join("work"),
                 1,
                 &pack,
-            );
+            )
+            .unwrap();
             assert_eq!(made.as_deref(), Some(pack.as_path()));
             assert_eq!(pack_air_emit(&pack), on);
             let txt = read_text(&pack.join("pack.txt")).unwrap();

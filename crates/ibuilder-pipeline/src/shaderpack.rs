@@ -97,9 +97,10 @@ pub enum LibraryState {
 pub fn library_state(ctx: &Ctx, tid: &str) -> LibraryState {
     let tid = tid.to_uppercase();
     let tar = format!("{tid}{SHADER_PACK_SUFFIX}");
-    if list_names(ctx.docs.root())
-        .iter()
-        .any(|n| n.eq_ignore_ascii_case(&tar))
+    if packs_are_the_apps(ctx)
+        && list_names(ctx.docs.root())
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&tar))
     {
         return LibraryState::TarWaiting;
     }
@@ -411,6 +412,9 @@ fn unpack_pack_tar(path: &Path, tid: &str, tmp: &Path, skeleton: bool) -> io::Re
 /// inside one `<id>/` folder; anything else refuses the whole pack (nothing is deleted on a refusal). Returns the ids installed.
 pub fn install_shader_packs(ctx: &Ctx) -> Vec<String> {
     let mut done = Vec::new();
+    if !packs_are_the_apps(ctx) {
+        return done;
+    }
     if ctx
         .cfg
         .get_or(crate::previous_engine::PREVIOUS_ENGINE_CFG, "0")
@@ -436,14 +440,12 @@ pub fn install_shader_packs(ctx: &Ctx) -> Vec<String> {
         let mut tmp_name = dest.as_os_str().to_owned();
         tmp_name.push(".part");
         let tmp = PathBuf::from(tmp_name);
-        // `Err((e, true))`: the archive itself is refused (corrupt or not a pack); `false`: a passing failure (disk full,
-        // the install's rename) that leaves the archive as it is for the next try
+        // `Err((e, true))`: the archive itself is refused (corrupt or not a pack, `InvalidData`); `false`: a passing or environmental failure
+        // (disk full, permission, read-only fs, transient I/O) that leaves the archive as it is for the next try.
         let result = (|| -> Result<(), (io::Error, bool)> {
             unpack_pack_tar(&path, &tid, &tmp, false).map_err(|e| {
-                let passing = e.kind() == io::ErrorKind::StorageFull
-                    || e.raw_os_error() == Some(libc::ENOSPC)
-                    || e.raw_os_error() == Some(libc::EDQUOT);
-                (e, !passing)
+                let corrupt = e.kind() == io::ErrorKind::InvalidData;
+                (e, corrupt)
             })?;
             crate::shaders::install_pack(&tmp, &dest).map_err(|e| (e, false))?; // the old pack stays until the new one is in its place (review r3 §4.6, r4 §4.1)
             Ok(())
@@ -1789,10 +1791,18 @@ pub fn shader_cache_folder(ctx: &Ctx, chain: &str, resuming: bool) -> Option<Pat
         ctx.log(&format!("shader cache: [RED] {} cannot be made ({e}): this build keeps its cache in its work folder", dir.display()));
         return None;
     }
+    let own_tid = ctx.title_id().unwrap_or_default();
+    let other_paused = crate::shaders::other_paused_work_exists(&ctx.shader_packs, &own_tid);
     for name in list_names(&dir) {
         let Some(why) = stale_cache_reason(&name, chain) else {
             continue;
         };
+        if other_paused {
+            ctx.log(&format!(
+                "shader cache: {name} kept for another paused build ({why})"
+            ));
+            continue;
+        }
         let path = dir.join(&name);
         // `remove_file` cannot remove a folder (and `remove_dir_all` follows no link: a symlink is a file here)
         let removed = if fs::symlink_metadata(&path)
@@ -1810,7 +1820,7 @@ pub fn shader_cache_folder(ctx: &Ctx, chain: &str, resuming: bool) -> Option<Pat
     }
     let limit = cache_limit_bytes(ctx) as f64;
     let have = folder_bytes(&dir);
-    if have as f64 > limit && cache_keep_effective(ctx) && !resuming {
+    if have as f64 > limit && cache_keep_effective(ctx) && !resuming && !other_paused {
         // a kept cache that outgrew its limit loses its least recently used entries, not all of them
         let st = prune_lru(&dir, limit as u64);
         ctx.log(&format!(
@@ -1820,11 +1830,16 @@ pub fn shader_cache_folder(ctx: &Ctx, chain: &str, resuming: bool) -> Option<Pat
             st.removed_files,
             gib_text(st.removed_bytes as f64)
         ));
-    } else if have as f64 > limit && resuming {
+    } else if have as f64 > limit && (resuming || other_paused) {
         ctx.log(&format!(
-            "shader cache: {} is over the {} limit, kept for now: this build resumes an interrupted one that left its shaders in it",
+            "shader cache: {} is over the {} limit, kept for now: {}",
             gib_text(have as f64),
-            gib_text(limit)
+            gib_text(limit),
+            if resuming {
+                "this build resumes an interrupted one that left its shaders in it"
+            } else {
+                "another paused build still needs its shaders in it"
+            }
         ));
     } else if have as f64 > limit {
         rmtree(&dir);
