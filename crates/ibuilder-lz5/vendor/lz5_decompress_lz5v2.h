@@ -81,9 +81,13 @@ FORCE_INLINE int LZ5_decompress_LZ5v2(
 
             /* copy literals */
             cpy = op + length;
-            if (unlikely(cpy > oend - WILDCOPYLENGTH || length > (size_t)(iend - ctx->literalsPtr) || (size_t)(iend - ctx->literalsPtr) - length < WILDCOPYLENGTH)) { LZ5_LOG_DECOMPRESS_LZ5v2("offset outside buffers\n"); goto _output_error; }   /* Error : offset outside buffers */
+            if (unlikely(cpy > oend - WILDCOPYLENGTH || length > (size_t)(iend - ctx->literalsPtr))) { LZ5_LOG_DECOMPRESS_LZ5v2("offset outside buffers\n"); goto _output_error; }   /* Error : offset outside buffers */
     #if 1
-            LZ5_wildCopy16(op, ctx->literalsPtr, cpy);
+            if (likely((size_t)(iend - ctx->literalsPtr) - length >= WILDCOPYLENGTH)) {
+                LZ5_wildCopy16(op, ctx->literalsPtr, cpy);
+            } else if (length > 0) {
+                memcpy(op, ctx->literalsPtr, length);
+            }
             op = cpy;
             ctx->literalsPtr += length; 
     #else

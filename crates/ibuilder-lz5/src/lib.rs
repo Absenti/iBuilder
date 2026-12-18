@@ -139,4 +139,44 @@ mod tests {
             let _ = decompress(&junk, 2048);
         }
     }
+
+    #[test]
+    fn round_trips_lz5v2_edge_sizes_and_real_like_blocks() {
+        // Exercise small blocks (1..=96), boundary sizes near WILDCOPYLENGTH (16), and larger
+        // compressible/incompressible/mixed blocks across LZ5v2 levels (20..29 and 40..49).
+        let mut sizes: Vec<usize> = (1..=96).collect();
+        sizes.extend([127, 128, 129, 255, 256, 511, 512, 1024, 4096, 16384]);
+
+        for &sz in &sizes {
+            // Pattern A: highly repetitive with a short unique tail (puts literal pointer close to iend)
+            let mut rep = vec![b'A'; sz];
+            for (i, b) in rep.iter_mut().enumerate() {
+                if i + 12 >= sz {
+                    *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+                } else if i % 23 == 0 {
+                    *b = b'B';
+                }
+            }
+            // Pattern B: structured shader-like text truncated at exact edge size
+            let mut text = Vec::with_capacity(sz);
+            let mut line = 0u32;
+            while text.len() < sz {
+                let s = format!(
+                    "vec4 c{line} = texture(u_tex, uv + vec2({}.0));\n",
+                    line % 7
+                );
+                let take = (sz - text.len()).min(s.len());
+                text.extend_from_slice(&s.as_bytes()[..take]);
+                line += 1;
+            }
+            for level in [20, 25, 29, 40, 45, 49] {
+                for (tag, data) in [("rep", &rep), ("text", &text)] {
+                    let c = compress(data, level);
+                    let got = decompress(&c, data.len())
+                        .unwrap_or_else(|e| panic!("lz5v2 {tag} sz={sz} level={level}: {e}"));
+                    assert_eq!(got, *data, "lz5v2 {tag} sz={sz} level={level}");
+                }
+            }
+        }
+    }
 }

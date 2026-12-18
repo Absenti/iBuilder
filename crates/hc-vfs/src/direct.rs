@@ -483,17 +483,27 @@ fn worker(
             rx.recv()
         };
         let Ok(b) = job else { break };
-        let start = b * block;
-        let n = block.min(len.saturating_sub(start)) as usize;
-        let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut buf = vec![0u8; n];
-            stream
-                .read_at(start, &mut buf)
-                .map(|_| buf)
-                .map_err(|e| e.to_string())
-        })) {
-            Ok(res) => res,
-            Err(_) => Err("worker panicked while decoding block".to_string()),
+        let r = match b.checked_mul(block) {
+            None => Err(format!("débordement d'offset pour le bloc {b}")),
+            Some(start) if start >= len => Err(format!(
+                "bloc {b} (0x{start:x}) hors de l'image ({len} octets)"
+            )),
+            Some(start) => match usize::try_from(block.min(len - start)) {
+                Err(_) => Err(format!("taille de bloc invalide pour le bloc {b}")),
+                Ok(n) => {
+                    let mut buf = Vec::new();
+                    match buf.try_reserve_exact(n) {
+                        Err(e) => Err(format!("allocation impossible ({n} octets): {e}")),
+                        Ok(()) => {
+                            buf.resize(n, 0);
+                            stream
+                                .read_at(start, &mut buf)
+                                .map(|_| buf)
+                                .map_err(|e| e.to_string())
+                        }
+                    }
+                }
+            },
         };
         shared.counters.decoded.fetch_add(1, Ordering::Relaxed);
         shared.insert(b, r);
@@ -740,7 +750,7 @@ impl DirectRomFs {
         while done < n {
             let at = off + done as u64;
             let first = at / self.block;
-            let last = ((off + n as u64 - 1) / self.block).min(first + window - 1);
+            let last = ((off + n as u64 - 1) / self.block).min(first.saturating_add(window - 1));
             if first == last {
                 let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(slot) = st.blocks.get_mut(&first) {
@@ -752,9 +762,22 @@ impl DirectRomFs {
                     c.hits.fetch_add(1, Ordering::Relaxed);
                     let data = Arc::clone(&slot.data);
                     drop(st);
-                    let bstart = first * self.block;
-                    let from = (at.max(bstart) - bstart) as usize;
-                    let take = (data.len() - from).min(n - done);
+                    let bstart = first.checked_mul(self.block).ok_or_else(|| {
+                        Error::Read(format!("débordement d'offset pour le bloc {first}"))
+                    })?;
+                    let from = usize::try_from(at.saturating_sub(bstart)).unwrap_or(usize::MAX);
+                    let avail = data.len().checked_sub(from).ok_or_else(|| {
+                        Error::Read(format!(
+                            "bloc {first} tronqué ({} octets, offset interne {from})",
+                            data.len()
+                        ))
+                    })?;
+                    let take = avail.min(n - done);
+                    if take == 0 {
+                        return Err(Error::Read(format!(
+                            "bloc {first} vide à l'offset 0x{at:x}"
+                        )));
+                    }
                     buf[done..done + take].copy_from_slice(&data[from..from + take]);
                     done += take;
                     continue;
@@ -763,9 +786,20 @@ impl DirectRomFs {
             let blocks = self.fetch(first, last)?;
             for (i, data) in blocks.iter().enumerate() {
                 let b = first + i as u64;
-                let bstart = b * self.block;
-                let from = (at.max(bstart) - bstart) as usize;
-                let take = (data.len() - from).min(n - done);
+                let bstart = b
+                    .checked_mul(self.block)
+                    .ok_or_else(|| Error::Read(format!("débordement d'offset pour le bloc {b}")))?;
+                let from = usize::try_from(at.saturating_sub(bstart)).unwrap_or(usize::MAX);
+                let avail = data.len().checked_sub(from).ok_or_else(|| {
+                    Error::Read(format!(
+                        "bloc {b} tronqué ({} octets, offset interne {from})",
+                        data.len()
+                    ))
+                })?;
+                let take = avail.min(n - done);
+                if take == 0 {
+                    return Err(Error::Read(format!("bloc {b} vide à l'offset 0x{at:x}")));
+                }
                 buf[done..done + take].copy_from_slice(&data[from..from + take]);
                 done += take;
                 if done == n {
@@ -784,7 +818,7 @@ impl DirectRomFs {
         if streak > 0 && self.readahead > 0 {
             let ra = readahead_for(streak, self.readahead);
             let next = end.div_ceil(self.block);
-            let stop = len.div_ceil(self.block).min(next + ra);
+            let stop = len.div_ceil(self.block).min(next.saturating_add(ra));
             let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
             let mut asked = Vec::new();
             for b in next..stop {
@@ -833,7 +867,7 @@ impl DirectRomFs {
                     }
                     return Err(Error::Read(format!(
                         "bloc {b} (0x{:x}): {e}",
-                        b * self.block
+                        b.saturating_mul(self.block)
                     )));
                 }
                 if let Some(s) = st.blocks.get_mut(&b) {

@@ -273,10 +273,63 @@ fn waiting_pack_tars(ctx: &Ctx) -> Vec<String> {
         .collect()
 }
 
-/// The title id a waiting pack's members all sit under, or why the install refuses the whole pack (nothing is deleted on a refusal): what `install_shader_packs` checks before it unpacks.
-fn pack_tar_id(name: &str, path: &Path) -> Result<String, String> {
-    let members = list_members(path)
-        .map_err(|e| format!("shader pack {name} could not be installed: {e}"))?;
+fn io_error_is_corrupt(e: &io::Error) -> bool {
+    // Any OS-level error (ENOSPC, EACCES, EROFS, EIO, ENOENT, ...) is environmental/transient,
+    // even when wrapped by the `tar` crate's `TarError` (whose `kind()` is `Other`).
+    if e.raw_os_error().is_some() {
+        return false;
+    }
+    if matches!(
+        e.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    ) {
+        return true;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = e.get_ref().map(|r| r as _);
+    while let Some(err) = cur {
+        if let Some(ioe) = err.downcast_ref::<io::Error>() {
+            if ioe.raw_os_error().is_some() {
+                return false;
+            }
+            if matches!(
+                ioe.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ) {
+                return true;
+            }
+        }
+        cur = err.source();
+    }
+    // `tar` 0.4 reports format/truncation errors (bad checksum, truncated block, size overflow,
+    // non-numeric header field) as `ErrorKind::Other` with no OS error in the chain.
+    e.kind() == io::ErrorKind::Other
+}
+
+fn quarantine_pack_tar(ctx: &Ctx, name: &str, path: &Path, reason: &str) {
+    let mut bad_name = path.as_os_str().to_owned();
+    bad_name.push(".bad");
+    let bad_path = PathBuf::from(bad_name);
+    let _ = fs::remove_file(&bad_path);
+    if fs::rename(path, &bad_path).is_ok() {
+        ctx.log(&format!(
+            "shader pack {name} could not be installed: {reason} (renamed to {name}.bad)"
+        ));
+    } else {
+        ctx.log(&format!(
+            "shader pack {name} could not be installed: {reason}"
+        ));
+    }
+}
+
+/// The title id a waiting pack's members all sit under, or why the install refuses the whole pack (`corrupt == true` when the archive itself is corrupt or truncated and should be quarantined; `false` on a layout refusal or transient I/O error).
+fn pack_tar_id(name: &str, path: &Path) -> Result<String, (String, bool)> {
+    let members = list_members(path).map_err(|e| {
+        let corrupt = io_error_is_corrupt(&e);
+        (
+            format!("shader pack {name} could not be installed: {e}"),
+            corrupt,
+        )
+    })?;
     let mut tops: Vec<String> = members
         .iter()
         .map(|m| m.name.split('/').next().unwrap_or("").to_string())
@@ -302,8 +355,11 @@ fn pack_tar_id(name: &str, path: &Path) -> Result<String, String> {
         } else {
             bad.iter().take(3).copied().collect::<Vec<_>>().join(", ")
         };
-        return Err(format!(
-            "shader pack {name} refused: its members must all sit in one <id>/ folder ({what})"
+        return Err((
+            format!(
+                "shader pack {name} refused: its members must all sit in one <id>/ folder ({what})"
+            ),
+            false,
         ));
     }
     let tid = tops[0].to_uppercase();
@@ -312,8 +368,11 @@ fn pack_tar_id(name: &str, path: &Path) -> Result<String, String> {
             .bytes()
             .all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c)))
     {
-        return Err(format!(
-            "shader pack {name} refused: its folder '{tid}' is not a title id (make it with tools/make_shader_pack.sh)"
+        return Err((
+            format!(
+                "shader pack {name} refused: its folder '{tid}' is not a title id (make it with tools/make_shader_pack.sh)"
+            ),
+            false,
         ));
     }
     Ok(tid)
@@ -391,9 +450,18 @@ fn unpack_pack_tar(path: &Path, tid: &str, tmp: &Path, skeleton: bool) -> io::Re
             fs::create_dir_all(p)?;
         }
         let remaining = max_bytes.saturating_sub(extracted_bytes);
+        let expected = e.header().size()?;
+        if expected > remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "shader pack entry '{rel_str}' claims {expected} bytes (exceeds remaining {remaining} bytes)"
+                ),
+            ));
+        }
         let mut out = fs::File::create(&target)?;
         let n = if skeleton && rel_str.starts_with("b-") {
-            e.header().size()?
+            expected
         } else {
             io::copy(&mut (&mut e as &mut dyn Read).take(remaining + 1), &mut out)?
         };
@@ -401,6 +469,12 @@ fn unpack_pack_tar(path: &Path, tid: &str, tmp: &Path, skeleton: bool) -> io::Re
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("shader pack exceeded its own size ({max_bytes} bytes) when unpacked"),
+            ));
+        }
+        if !skeleton && n != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("shader pack entry '{rel_str}' truncated ({n} of {expected} bytes)"),
             ));
         }
         extracted_bytes += n;
@@ -431,7 +505,11 @@ pub fn install_shader_packs(ctx: &Ctx) -> Vec<String> {
         let path = ctx.docs.join(&name);
         let tid = match pack_tar_id(&name, &path) {
             Ok(tid) => tid,
-            Err(why) => {
+            Err((why, true)) => {
+                quarantine_pack_tar(ctx, &name, &path, &why);
+                continue;
+            }
+            Err((why, false)) => {
                 ctx.log(&why);
                 continue;
             }
@@ -440,11 +518,11 @@ pub fn install_shader_packs(ctx: &Ctx) -> Vec<String> {
         let mut tmp_name = dest.as_os_str().to_owned();
         tmp_name.push(".part");
         let tmp = PathBuf::from(tmp_name);
-        // `Err((e, true))`: the archive itself is refused (corrupt or not a pack, `InvalidData`); `false`: a passing or environmental failure
+        // `Err((e, true))`: the archive itself is refused (corrupt, truncated, or not a pack: `InvalidData` / `UnexpectedEof`); `false`: a passing or environmental failure
         // (disk full, permission, read-only fs, transient I/O) that leaves the archive as it is for the next try.
         let result = (|| -> Result<(), (io::Error, bool)> {
             unpack_pack_tar(&path, &tid, &tmp, false).map_err(|e| {
-                let corrupt = e.kind() == io::ErrorKind::InvalidData;
+                let corrupt = io_error_is_corrupt(&e);
                 (e, corrupt)
             })?;
             crate::shaders::install_pack(&tmp, &dest).map_err(|e| (e, false))?; // the old pack stays until the new one is in its place (review r3 §4.6, r4 §4.1)
@@ -471,18 +549,7 @@ pub fn install_shader_packs(ctx: &Ctx) -> Vec<String> {
                 rmtree(&tmp); // a half-extracted `.part` is of no use to anyone and takes the room of the next try
                 // Quarantine the corrupt/refused archive so the app does not treat it as an installed pack
                 // and every subsequent build does not fail on it again.
-                let mut bad_name = path.as_os_str().to_owned();
-                bad_name.push(".bad");
-                let bad_path = PathBuf::from(bad_name);
-                let _ = fs::remove_file(&bad_path);
-                let quarantined = fs::rename(&path, &bad_path).is_ok();
-                if quarantined {
-                    ctx.log(&format!(
-                        "shader pack {name} could not be installed: {e} (renamed to {name}.bad)"
-                    ));
-                } else {
-                    ctx.log(&format!("shader pack {name} could not be installed: {e}"));
-                }
+                quarantine_pack_tar(ctx, &name, &path, &e.to_string());
             }
         }
     }
@@ -2352,6 +2419,54 @@ mod stale_cache_tests {
         )
         .unwrap();
         assert_eq!(crate::profile::pso_nowait_default(&ctx, tid), "0");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn truncated_pack_tar_is_quarantined_to_bad() {
+        let root =
+            std::env::temp_dir().join(format!("ibuilder-shaderpack-trunc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("Documents");
+        let bundle = root.join("Bundle");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&bundle).unwrap();
+
+        let tid = "0100000000010000";
+        let tar_path = docs.join(format!("{tid}{SHADER_PACK_SUFFIX}"));
+        {
+            let mut builder = tar::Builder::new(fs::File::create(&tar_path).unwrap());
+            let payload = vec![b'A'; 4096];
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, format!("{tid}/shader_map.tsv"), &payload[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        // Truncate inside the entry payload (header is 512 bytes, keep only 1024 bytes total).
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&tar_path)
+            .unwrap()
+            .set_len(1024)
+            .unwrap();
+
+        let ctx = Ctx::builder(&docs).bundle(&bundle).build();
+        let installed = install_shader_packs(&ctx);
+        assert!(installed.is_empty());
+        assert!(
+            !tar_path.exists(),
+            "truncated .shaders.tar must be quarantined"
+        );
+        let bad_path = docs.join(format!("{tid}{SHADER_PACK_SUFFIX}.bad"));
+        assert!(
+            bad_path.exists(),
+            "truncated .shaders.tar must be renamed to .bad"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
