@@ -19,6 +19,16 @@
       "category": "utilities",
       "versions": [
         {
+          "version": "0.2.6",
+          "buildVersion": "202612181150",
+          "date": "2026-12-18T12:34:56Z",
+          "localizedDescription": "> [!WARNING]\n> No game, firmware or key is included or downloaded. Use iBuilder only with games you own and the `prod.keys` dumped from your own console. Not affiliated with Nintendo or Apple.\n\n**New**\n- **Every version of a game on your NAS**: when a NAS holds several files of the same game (for example v0 and v1.4.1), the Library shows each one with its version. Before, only the first was shown, and picking the game could silently download the older file.\n- **Logs for early game crashes**: during the first 60 seconds of a game, the engine writes more details to the logs, to find why a game stops at startup.\n\n**Fixed**\n- **Games short of memory space on iOS (#56)**: a game that runs out of addresses keeps the memory region it really uses, and a very large shader image (over 4 GB, seen with Resident Evil 4) leaves room for the game's own memory. Ordinary games load as before.\n- **Missing shapes in some games**: a kind of polygon drawing (NVN type 9, seen with Pokémon Scarlet) is now drawn, and a time zone call no longer fills the log.\n\n**Do I have to rebuild my games?**\n- **From 0.2.3, 0.2.4 or 0.2.5**: no, a game already built should still start. The shader chain is the same (`802d58183c87`).\n- **Games exported as their own app**: export and install them again to get the fixes. They carry their own copy of the code.\n- **From 0.2.2 or older**: yes, once. Saves are kept.\n\nInstall it **over the current app, without deleting it**: deleting the app would also erase your games and saves.\n\n**Known limits**\n- Super Mario Odyssey (v0 and v1.4.1) was confirmed on an iPhone 15 Pro with a test build of the same engine. The Resident Evil 4 and Pokémon Scarlet fixes were tested on the Mac, not yet confirmed on a physical iPhone or iPad.\n- The first launch right after building a large game can stop with a memory error when the app runs without extended memory (for example in LiveContainer): close and reopen the app, then play.\n- This IPA was built on the maintainer's Mac (Xcode…",
+          "downloadURL": "https://github.com/Absenti/iBuilder/releases/download/v0.2.6/iBuilder-0.2.6.ipa",
+          "size": 112614912,
+          "sha256": "c2d4105a338a1bc3cdd1d042bd3346a7054ffce13980da4a5690c91e1c89a057",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.2.5",
           "buildVersion": "202612171115",
           "date": "2026-12-17T11:46:52Z",
@@ -106,16 +116,6 @@
           "downloadURL": "https://github.com/Absenti/iBuilder/releases/download/v0.1.2/GameApp-rust-20261122-144325-rust7d81008a.ipa",
           "size": 40854278,
           "sha256": "812162fa910190a3dfd52c90d27fbfd5c72e2b4a7a34abb5fc554bc49bbcc9f3",
-          "minOSVersion": "26.0"
-        },
-        {
-          "version": "0.1.1",
-          "buildVersion": "2",
-          "date": "2026-11-22T11:29:50Z",
-          "localizedDescription": "> [!WARNING]\n> No game, firmware or key is included or downloaded. Use iBuilder only with games you own and the `prod.keys` dumped from your own console. Not affiliated with Nintendo or Apple.\n\n**Fixes**\n- The first build of a game now waits for, and includes, its update and DLC (it could start while the update was still downloading)\n- A game's settings sheet no longer grows wider than the screen\n- The selected tab no longer draws its icon over its label\n- NAS listing: updates and DLC are classified and grouped under their game; a base game on the iPhone offers its update from the NAS\n- Review fixes (r5): NAS cover reads, free space never read as 0, warm-up wait bounded, discarding a paused rebuild keeps the working build, boot-loop guard on device, stricter no-spawn gate\n\n**Install**: SideStore source `https://raw.githubusercontent.com/Absenti/iBuilder/main/apps.json`, or the `.ipa` below. Bundle id `dev.ibuilder.app`, iOS 26+. Assets: the `.ipa`, its `.sha256`, and `.ipa.verify.tar.gz` (the verifier that checked it: 236 checks passed).",
-          "downloadURL": "https://github.com/Absenti/iBuilder/releases/download/v0.1.1/GameApp-rust-20261122-112359-ruste60b40aa.ipa",
-          "size": 40842032,
-          "sha256": "26df6758bd5580187771769967cf0fa83dac20a8b90dec7b948f8a33b79f0cf1",
           "minOSVersion": "26.0"
         }
       ],
