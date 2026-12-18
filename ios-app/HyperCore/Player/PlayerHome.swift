@@ -787,6 +787,9 @@ struct PlayerHome: View {
                             }
                             try? FileManager.default.removeItem(at: Engine.documents.appendingPathComponent("extract/RomFS.img.src"))
                         case .prodKeys:
+                            defer {
+                                if TempSweepLogic.isInTemp(readURL) { try? FileManager.default.removeItem(at: readURL) }
+                            }
                             let attrs = try FileManager.default.attributesOfItem(atPath: readURL.path)
                             let sz = (attrs[.size] as? NSNumber)?.int64Value ?? 0
                             guard sz > 0 && sz <= 262_144,

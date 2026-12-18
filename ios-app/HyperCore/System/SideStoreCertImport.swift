@@ -356,7 +356,10 @@ final class SideStoreCertImport: ObservableObject {
     nonisolated static func readPickedP12(at url: URL) async -> (Data?, String?) {
         await Task.detached { () -> (Data?, String?) in
             let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+                if TempSweepLogic.isInTemp(url) { try? FileManager.default.removeItem(at: url) }
+            }
             var err: NSError?
             var read: Data?
             var readError: Error?

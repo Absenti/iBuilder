@@ -2713,3 +2713,11 @@
 "lit la forme de l'image du jeu" = "게임 화면의 비율을 읽음";
 "lit le cadrage courant" = "현재 프레이밍을 읽음";
 "cadrage ajuster/remplir/étirer, en jeu" = "프레이밍 맞춤/채움/늘림, 게임 중";
+"%@ / %@ Go" = "%@ / %@ GB";
+"%@ Mo/s" = "%@ MB/s";
+"%lld / %lld Mo" = "%lld / %lld MB";
+"%lld Ko/s" = "%lld KB/s";
+"%lld h %@ rest." = "%lld시간 %@분 남음";
+"%lld min %lld rest." = "%lld분 %lld초 남음";
+"%lld min rest." = "%lld분 남음";
+"%lld s rest." = "%lld초 남음";

@@ -2728,3 +2728,11 @@
 "lit la forme de l'image du jeu" = "读取游戏画面的比例";
 "lit le cadrage courant" = "读取当前画面取景";
 "cadrage ajuster/remplir/étirer, en jeu" = "画面适应/填充/拉伸，游戏中";
+"%@ / %@ Go" = "%@ / %@ GB";
+"%@ Mo/s" = "%@ MB/s";
+"%lld / %lld Mo" = "%lld / %lld MB";
+"%lld Ko/s" = "%lld KB/s";
+"%lld h %@ rest." = "剩余 %lld 小时 %@ 分";
+"%lld min %lld rest." = "剩余 %lld 分 %lld 秒";
+"%lld min rest." = "剩余 %lld 分钟";
+"%lld s rest." = "剩余 %lld 秒";

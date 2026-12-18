@@ -8043,3 +8043,11 @@
 "lit la forme de l'image du jeu" = "lit la forme de l'image du jeu";
 "lit le cadrage courant" = "lit le cadrage courant";
 "cadrage ajuster/remplir/étirer, en jeu" = "cadrage ajuster/remplir/étirer, en jeu";
+"%@ / %@ Go" = "%@ / %@ Go";
+"%@ Mo/s" = "%@ Mo/s";
+"%lld / %lld Mo" = "%lld / %lld Mo";
+"%lld Ko/s" = "%lld Ko/s";
+"%lld h %@ rest." = "%lld h %@ rest.";
+"%lld min %lld rest." = "%lld min %lld rest.";
+"%lld min rest." = "%lld min rest.";
+"%lld s rest." = "%lld s rest.";

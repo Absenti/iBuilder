@@ -2728,3 +2728,11 @@
 "lit la forme de l'image du jeu" = "reads the shape of the game's picture";
 "lit le cadrage courant" = "reads the current framing";
 "cadrage ajuster/remplir/étirer, en jeu" = "fit/fill/stretch framing, in game";
+"%@ / %@ Go" = "%@ / %@ GB";
+"%@ Mo/s" = "%@ MB/s";
+"%lld / %lld Mo" = "%lld / %lld MB";
+"%lld Ko/s" = "%lld KB/s";
+"%lld h %@ rest." = "%lld h %@ left";
+"%lld min %lld rest." = "%lld min %lld left";
+"%lld min rest." = "%lld min left";
+"%lld s rest." = "%lld s left";

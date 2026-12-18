@@ -823,7 +823,7 @@ final class ChainRunner: ObservableObject {
                 // a refusal of the core (no extract/flat, a failed assembly) is in its last error, not in the run status: said, not « code 5 »
                 if rc != 0, msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { msg = String(cString: lastError) }
                 // kept as the game's slot before the run is over (nothing else may start meanwhile)
-                if rc == 0 { BuildSlots.captureActive() }
+                if rc == 0 { BuildSlots.captureAfterBuild() }
                 await MainActor.run {
                     if rc == 0 { ShaderPrep.shared.invalidatePlans() }
                     self.finishReassemble(rc: rc, text: rc == 0 ? String(localized: "hôte réassemblé") : String(localized: "échec réassemblage"),
@@ -969,7 +969,7 @@ final class ChainRunner: ObservableObject {
                     let updated = FrameworkCheck.removingExportOnlySignature(stamp)
                     try? updated.write(to: stampURL, atomically: true, encoding: .utf8)
                 }
-                BuildSlots.captureActive()
+                BuildSlots.captureAfterBuild()
                 await MainActor.run {
                     self.finishReassemble(rc: 0, text: String(localized: "jeu re-signé"),
                                           result: String(localized: "re-signature réussie"),
@@ -1031,7 +1031,10 @@ final class ChainRunner: ObservableObject {
     /// decided win.
     private func playDefaults(gameID: String?, taken: Set<String>) -> [(String, String)] {
         guard let gid = gameID, !gid.isEmpty else { return [] }
-        let named = taken.union(EnvFile.read().map(\.name))
+        let perGameEnv = EnvFile.read(at: Engine.gameDir(gid).appendingPathComponent("env.txt"))
+        let named = taken
+            .union(EnvFile.read().map(\.name))
+            .union(perGameEnv.map(\.name))
         let window = (GameLayerRegistry.layer?.delegate as? UIView)?.window?.bounds.size ?? UIScreen.main.bounds.size
         return GameSettingsFile.playDefaults(gid, window: window).filter { !named.contains($0.0) }
     }

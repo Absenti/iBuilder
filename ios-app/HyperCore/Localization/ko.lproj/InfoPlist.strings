@@ -3,3 +3,4 @@
 "CFBundleName" = "iBuilderNX";
 "NSLocalNetworkUsageDescription" = "iBuilderNX는 로컬 멀티플레이(같은 Wi-Fi의 다른 플레이어 찾기)와 입력한 주소의 HyperForge 게임 서버에 연결하기 위해 로컬 네트워크를 사용합니다.";
 "NSPhotoLibraryAddUsageDescription" = "iBuilderNX는 게임 메뉴에서 찍은 스크린샷과 비디오를 사진 앱에 저장합니다. 사진 보관함을 읽지 않습니다.";
+"NSBluetoothAlwaysUsageDescription" = "iBuilderNX는 Nintendo Switch 2 컨트롤러(Joy-Con 2 및 Pro Controller 2)를 연결하기 위해 Bluetooth를 사용합니다.";

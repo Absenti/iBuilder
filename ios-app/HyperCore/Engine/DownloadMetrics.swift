@@ -60,17 +60,17 @@ struct DownloadSpeedTracker {
 enum DownloadMetricsFormatter {
     static func formatSpeed(_ bytesPerSec: Double) -> String {
         guard bytesPerSec > 0 else { return "—" }
-        let mbPerSec = bytesPerSec / Double(1 << 20)
+        let mbPerSec = bytesPerSec / 1_000_000.0
         if mbPerSec >= 1.0 {
             let f = NumberFormatter()
             f.numberStyle = .decimal
             f.minimumFractionDigits = 1
             f.maximumFractionDigits = 1
             let num = f.string(from: NSNumber(value: mbPerSec)) ?? String(format: "%.1f", mbPerSec)
-            return "\(num) Mo/s"
+            return String(localized: "\(num) Mo/s")
         }
-        let kbPerSec = max(1, Int((bytesPerSec / 1024.0).rounded()))
-        return "\(kbPerSec) Ko/s"
+        let kbPerSec = max(1, Int((bytesPerSec / 1_000.0).rounded()))
+        return String(localized: "\(kbPerSec) Ko/s")
     }
 
     static func formatETA(_ seconds: Double?) -> String {
@@ -79,16 +79,19 @@ enum DownloadMetricsFormatter {
         }
         let totalSecs = Int(seconds.rounded(.up))
         if totalSecs < 60 {
-            return "\(totalSecs) s rest."
+            return String(localized: "\(totalSecs) s rest.")
         }
         let mins = totalSecs / 60
         let secs = totalSecs % 60
         if mins < 60 {
-            return secs > 0 ? "\(mins) min \(secs) rest." : "\(mins) min rest."
+            return secs > 0
+                ? String(localized: "\(mins) min \(secs) rest.")
+                : String(localized: "\(mins) min rest.")
         }
         let hours = mins / 60
         let remMins = mins % 60
-        return String(format: "%ld h %02ld rest.", hours, remMins)
+        let paddedMins = String(format: "%02ld", remMins)
+        return String(localized: "\(hours) h \(paddedMins) rest.")
     }
 
     static func formatTransferred(done: Int64, total: Int64) -> String {
@@ -109,11 +112,11 @@ enum DownloadMetricsFormatter {
             f.maximumFractionDigits = 1
             let dStr = f.string(from: NSNumber(value: doneGB)) ?? String(format: "%.1f", doneGB)
             let tStr = f.string(from: NSNumber(value: totalGB)) ?? String(format: "%.1f", totalGB)
-            return "\(dStr) / \(tStr) Go"
+            return String(localized: "\(dStr) / \(tStr) Go")
         }
         let doneMB = Int((Double(max(0, done)) / mb).rounded())
         let totalMB = max(1, Int((Double(total) / mb).rounded()))
-        return "\(doneMB) / \(totalMB) Mo"
+        return String(localized: "\(doneMB) / \(totalMB) Mo")
     }
 }
 

@@ -2746,3 +2746,12 @@ Localizable	« Ajustée » : toute l'image, avec des bandes noires si l'écran n
 Localizable	lit la forme de l'image du jeu	lit la forme de l'image du jeu	-	translate	Engine/HostCapabilities.swift
 Localizable	lit le cadrage courant	lit le cadrage courant	-	translate	Engine/HostCapabilities.swift
 Localizable	cadrage ajuster/remplir/étirer, en jeu	cadrage ajuster/remplir/étirer, en jeu	-	translate	Engine/HostCapabilities.swift
+InfoPlist	NSBluetoothAlwaysUsageDescription	iBuilderNX utilise le Bluetooth pour connecter les manettes Nintendo Switch 2 (Joy-Con 2 et Pro Controller 2).	-	translate	Support/Info.plist
+Localizable	%@ / %@ Go	%@ / %@ Go	%@ %@	translate	Engine/DownloadMetrics.swift
+Localizable	%@ Mo/s	%@ Mo/s	%@	translate	Engine/DownloadMetrics.swift
+Localizable	%lld / %lld Mo	%lld / %lld Mo	%lld %lld	translate	Engine/DownloadMetrics.swift
+Localizable	%lld Ko/s	%lld Ko/s	%lld	translate	Engine/DownloadMetrics.swift
+Localizable	%lld h %@ rest.	%lld h %@ rest.	%lld %@	translate	Engine/DownloadMetrics.swift
+Localizable	%lld min %lld rest.	%lld min %lld rest.	%lld %lld	translate	Engine/DownloadMetrics.swift
+Localizable	%lld min rest.	%lld min rest.	%lld	translate	Engine/DownloadMetrics.swift
+Localizable	%lld s rest.	%lld s rest.	%lld	translate	Engine/DownloadMetrics.swift

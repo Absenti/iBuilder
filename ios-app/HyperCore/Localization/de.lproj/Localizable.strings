@@ -2713,3 +2713,11 @@
 "lit la forme de l'image du jeu" = "liest die Form des Spielbilds";
 "lit le cadrage courant" = "liest den aktuellen Bildausschnitt";
 "cadrage ajuster/remplir/étirer, en jeu" = "Bildausschnitt anpassen/füllen/strecken, im Spiel";
+"%@ / %@ Go" = "%@ / %@ GB";
+"%@ Mo/s" = "%@ MB/s";
+"%lld / %lld Mo" = "%lld / %lld MB";
+"%lld Ko/s" = "%lld KB/s";
+"%lld h %@ rest." = "%lld Std. %@ übrig";
+"%lld min %lld rest." = "%lld Min. %lld übrig";
+"%lld min rest." = "%lld Min. übrig";
+"%lld s rest." = "%lld s übrig";
