@@ -841,7 +841,12 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
             int cond = cc_map[op1 & 3];
             if (dp) { emit_load_d(e, 16, vn); emit_load_d(e, 17, vm); }
             else    { emit_load_s(e, 16, vn); emit_load_s(e, 17, vm); }
+            // VSEL reads FPSCR.NZCV (what VCMP wrote), FCSEL reads NZCV: select on FPSCR's flags, then put CPSR's back
+            emit(e, a64_mrs_nzcv(REG_X25));
+            emit(e, a64_ldr_uimm(2, REG_X15, REG_CTX, ARM32_CTX_FPSCR_NZCV_OFF));
+            emit(e, a64_msr_nzcv(REG_X15));
             emit(e, 0x1E200C00u | ftype | (17u << 16) | ((uint32_t)cond << 12) | (16u << 5) | 18u); // FCSEL
+            emit(e, a64_msr_nzcv(REG_X25));
             if (dp) emit_store_d(e, vd, 18); else emit_store_s(e, vd, 18);
             return 1;
         }
