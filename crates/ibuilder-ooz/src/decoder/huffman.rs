@@ -328,12 +328,12 @@ pub fn reverse_portable(input: &[u64; 258]) -> [u8; 2048] {
     for offset in OFFSETS {
         let i = &input[offset / 8..];
         let t: [u8x16; 8] = std::array::from_fn(|j| bytemuck::cast(u64x2::splat(i[j * 32])));
-        let mut iter = t.chunks_exact(2).map(|c| u8x16::unpack_low(c[0], c[1]));
+        let mut iter = t.chunks_exact(2).map(|c| u8x16::interleave_low(c[0], c[1]));
         let t: [_; 4] = std::array::from_fn(|_| iter.next().unwrap_or_default());
         let mut iter = t.chunks_exact(2).map(|c| {
             [
-                u8x16::unpack_low(c[0], c[1]),
-                u8x16::unpack_high(c[0], c[1]),
+                u8x16::interleave_low(c[0], c[1]),
+                u8x16::interleave_high(c[0], c[1]),
             ]
         });
         let t: [_; 2] = std::array::from_fn(|_| iter.next().unwrap_or_default());
@@ -341,10 +341,10 @@ pub fn reverse_portable(input: &[u64; 258]) -> [u8; 2048] {
             .chunks_exact(2)
             .map(|c| {
                 [
-                    u8x16::unpack_low(c[0][0], c[1][0]),
-                    u8x16::unpack_low(c[0][1], c[1][1]),
-                    u8x16::unpack_high(c[0][0], c[1][0]),
-                    u8x16::unpack_high(c[0][1], c[1][1]),
+                    u8x16::interleave_low(c[0][0], c[1][0]),
+                    u8x16::interleave_low(c[0][1], c[1][1]),
+                    u8x16::interleave_high(c[0][0], c[1][0]),
+                    u8x16::interleave_high(c[0][1], c[1][1]),
                 ]
                 .map(bytemuck::cast::<_, u64x2>)
             })
