@@ -170,6 +170,10 @@ struct BuildToolsView: View {
                 Button {
                     // Any card the library lists: a .nup is read as nup=, a .nsp/.xci/.nsz as nsp= (the
                     // chain detects the container; DirectArchive mounts its RomFS when it is in Documents).
+                    if let why = ChainRunner.startBlocker {
+                        TopPresenter.alert(title: String(localized: "Lancer la chaîne"), message: why, actions: [.init(title: "OK", kind: .cancel)])
+                        return
+                    }
                     chain.start(game: game,
                                 container: input.map { URL(fileURLWithPath: $0.id) },
                                 external: choice?.external)

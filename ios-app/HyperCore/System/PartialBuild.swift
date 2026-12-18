@@ -20,6 +20,8 @@ enum PartialBuild {
 
     static var title: String { String(localized: "Écarter le build partiel") }
     static var keeps: String { String(localized: "Chaque shader terminé reste dans le cache de shaders (un nouveau build le réutilise) ; les réglages, sauvegardes, couverture et mods du jeu ne sont pas touchés. Le jeu redevient « pas construit ».") }
+    /// True while a background partial-build discard is deleting files in Documents.
+    private(set) static var isDiscarding = false
 
     static func offer(for item: ShelfItem, chain: ChainRunner, playing: Bool = false) -> Offer {
         switch item.state {
@@ -30,6 +32,12 @@ enum PartialBuild {
             if playing { return .refused(String(localized: "Un jeu tourne : écarte ce build quand il sera fermé.")) }
             return .offered
         default:
+            // After an app restart `pausedContainer` is empty, but the paused files on disk still block slot swaps.
+            if let tid = item.titleId?.uppercased(), BuildSlots.pausedOwner() == tid {
+                if chain.running { return .refused(String(localized: "Un autre build tourne : écarte celui-ci quand il sera terminé.")) }
+                if playing { return .refused(String(localized: "Un jeu tourne : écarte ce build quand il sera fermé.")) }
+                return .offered
+            }
             return .none
         }
     }
@@ -48,7 +56,7 @@ enum PartialBuild {
         let tid = item.titleId?.uppercased()
         // the extraction on disk is this build's unless its profile names another title
         var extractIsThis = true
-        if let tid, let text = try? String(contentsOf: docs.appendingPathComponent("profile.tsv"), encoding: .utf8),
+        if let tid, let text = Engine.readCappedString(at: docs.appendingPathComponent("profile.tsv"), maxBytes: 1_048_576),
            let line = text.split(separator: "\n").first(where: { $0.hasPrefix("title_id\t") }) {
             let other = line.split(separator: "\t").dropFirst().first.map { String($0).uppercased() } ?? ""
             extractIsThis = other.isEmpty || other == tid
@@ -137,10 +145,16 @@ enum PartialBuild {
 
     /// Asked again at the confirmation: a Reprendre may have started in the meantime.
     static func discard(_ item: ShelfItem, library: LibraryStore, chain: ChainRunner, queue: BuildQueue, done: @escaping (String) -> Void) {
-        guard !chain.running else { done(String(localized: "Le build n'est plus en pause : rien n'a été écarté.")); return }
+        guard !chain.running, !isDiscarding else { done(String(localized: "Le build n'est plus en pause : rien n'a été écarté.")); return }
         let p = plan(for: item)
         let continueFile = Engine.documents.appendingPathComponent("gameapp.continue")
         let name = item.name
+        // Clear pause state, resume note, and queue entry BEFORE background deletion so « Reprendre » cannot race with it.
+        isDiscarding = true
+        let file = item.fileName ?? item.external.map({ $0.name + "." + $0.kind.lowercased() })
+        if let file { queue.remove(file) }
+        chain.forgetPause()
+        if let file, ChainRunner.sameContainer(ResumeBuild.shared.note?.game, file) { ResumeBuild.shared.dismiss() }
         RunJournal.app("build partiel : écarte \(name) (\(p.folders.count) dossier(s), \(p.files.count) fichier(s))")
         Task {
             let freed = await Task.detached(priority: .utility) { () -> Int64 in
@@ -151,11 +165,7 @@ enum PartialBuild {
                 try? fm.removeItem(at: continueFile)
                 return n
             }.value
-            // the paused record goes, the queue's entry too: the game is « pas construit »
-            let file = item.fileName ?? item.external.map({ $0.name + "." + $0.kind.lowercased() })
-            if let file { queue.remove(file) }
-            chain.forgetPause()
-            if let file, ResumeBuild.shared.note?.game == file { ResumeBuild.shared.dismiss() }
+            isDiscarding = false
             library.refresh()
             let line = String(localized: "Build partiel de « \(name) » écarté : \(byteText(freed)) libérés.")
             RunJournal.app("build partiel écarté : \(name), \(byteText(freed)) libérés")

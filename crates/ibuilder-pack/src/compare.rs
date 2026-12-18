@@ -134,7 +134,10 @@ pub fn find_manifest(p: &Path) -> Result<PathBuf, String> {
                 if let Ok(rd) = fs::read_dir(d) {
                     for e in rd.flatten() {
                         let q = e.path();
-                        if q.is_dir() {
+                        let Ok(md) = fs::symlink_metadata(&q) else {
+                            continue;
+                        };
+                        if md.is_dir() {
                             rglob(&q, out);
                         } else if e.file_name() == "game.manifest.json" {
                             out.push(q);

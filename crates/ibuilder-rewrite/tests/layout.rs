@@ -205,6 +205,12 @@ fn the_rewrite_of_a_moved_module_is_the_pythons() {
                 assert_eq!(got, want, "{name}: the rewrite differs from the Python's");
                 same += 1;
             }
+            // the Python cannot read a header without its search table and stops; `fde::fde_table` reads the raw `.eh_frame` instead
+            (Some(line), Ok(r)) if *name == "eh" && **line == *"KeyError: 15" => {
+                let mut bin = Vec::new();
+                r.write_patched(&mut bin).unwrap();
+                assert!(bin.len() >= raw.len(), "{name}: a short module");
+            }
             (w, g) => panic!(
                 "{name}: the Python {:?}, the Rust {:?}",
                 w,

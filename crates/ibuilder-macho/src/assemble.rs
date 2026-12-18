@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 /// That range is the whole contract between the host's link line and this assembler, and it is read from the host, never assumed: the assembler grows `__TEXT` into it, then puts one rw
 /// segment per module after it, and refuses ([`Plan::new`]) a host whose segments overlap, a game whose pieces do not end below the lowest high segment, and an output whose segments
 /// would overlap. The addresses of the shipped host are `__DATA_CONST` 0x7fff0000 (0x10000 bytes) and `__DATA` 0x80000000; the next engine's host has a `__DATA_CONST` of 0x14000 bytes and
-/// is linked at 0x7ffc0000 (`scripts/lib-engine-next.sh`, `scripts/build-host.sh` `check_layout`). Nothing else depends on them: the engine's loader finds the game's pieces by section name.
+/// is linked at 0x2ff80000 (`scripts/lib-engine-next.sh`, `scripts/build-host.sh` `check_layout`). Nothing else depends on them: the engine's loader finds the game's pieces by section name.
 pub const HIGH_SEGMENTS: [&str; 2] = ["__DATA_CONST", "__DATA"];
 
 /// The first vm address two of `segs` share, as `(a, b)`: the names of the lower segment and of the one that starts before it ends. Segments of size 0 (`__PAGEZERO`) occupy nothing.
@@ -882,9 +882,15 @@ pub fn assemble_files(host: &Path, out: &Path, game: &Game, tag: &str) -> Result
         modules
             .iter()
             .flat_map(|m| {
-                [Some(&m.x0), Some(&m.w), Some(&m.x1), m.x2.as_ref()]
-                    .into_iter()
-                    .flatten()
+                [
+                    Some(&m.x0),
+                    Some(&m.w),
+                    Some(&m.x1),
+                    m.x2.as_ref(),
+                    m.arm32_ix.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
             })
             .filter_map(|p| match &p.data {
                 PieceData::File { path, .. } => Some(path.as_path()),

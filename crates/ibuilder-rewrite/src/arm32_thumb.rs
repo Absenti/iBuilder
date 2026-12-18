@@ -274,6 +274,17 @@ struct Decoded {
 }
 
 impl Decoded {
+    /// A call record. The record format has no condition for a call, so one inside an `IT` block (`it ne; blxne r3`) is preceded, at the
+    /// same pc, by a branch on the opposite condition to the next instruction: the call is skipped when its condition is false.
+    fn call(width: u8, cond: u32, rec: ThumbRecord) -> Self {
+        let mut d = Self::single(width, rec);
+        if cond != 14 {
+            let next = (rec[0] + u32::from(width)) | 1;
+            d.records.insert(0, [rec[0], 1, cond ^ 1, next]);
+        }
+        d
+    }
+
     fn single(width: u8, rec: ThumbRecord) -> Self {
         Self {
             width,
@@ -413,7 +424,7 @@ fn decode_thumb16(pc: usize, hw: u16, cond: u32, in_it: bool) -> Result<Decoded,
                     return Ok(d);
                 } else {
                     // BLX Rm -> kind 3
-                    return Ok(Decoded::single(2, [pc as u32, 3, 2, rm]));
+                    return Ok(Decoded::call(2, cond, [pc as u32, 3, 2, rm]));
                 }
             }
         }
@@ -703,46 +714,54 @@ fn decode_thumb32(
             let rt = (h2 >> 12) & 0xF;
             let rt2 = (h2 >> 8) & 0xF;
             let imm = (h2 & 0xFF) << 2;
-            // Match arm32_thumb.py:87-93: split non-writeback pre-indexed LDRD/STRD into 2x LDR/STR when strd or rt != rn.
-            if p == 1 && wb == 0 && (l == 0 || rt != rn) {
-                let off0 = if u == 1 { imm as i32 } else { -(imm as i32) };
-                let off1 = off0 + 4;
-                let mk = |reg: u32, off: i32| {
-                    let (ub, mag) = if off >= 0 {
-                        (1, off as u32)
-                    } else {
-                        (0, (-off) as u32)
-                    };
-                    arm_ldr_str_imm(cond, 1, ub, 0, 0, l, rn, reg, mag)
-                };
-                let pc_rel = u32::from(rn == 15);
-                return Ok(Decoded {
-                    width: 4,
-                    records: vec![
-                        [pc as u32, 0, pc_rel, mk(rt, off0)],
-                        [pc as u32, 0, pc_rel, mk(rt2, off1)],
-                    ],
-                    targets: Vec::new(),
-                    is_uncond_term: false,
-                    is_tbb_tbh: None,
-                    addw_pc: None,
-                    cmp_imm: None,
-                    sets_it: None,
-                });
+            // Split Thumb LDRD/STRD into two single-register LDR/STR accesses (plus optional base writeback),
+            // preserving rt2, full 10-bit immediate offset, and post-indexed addressing.
+            if wb == 1 && l == 1 && (rt == rn || rt2 == rn) {
+                return Err(format!(
+                    "LDRD writeback clobbering base register r{rn} at {pc:#x}"
+                ));
             }
-            // Fallback to ARM LDRD/STRD encoding
-            let op_bits = if l == 1 { 0b1101 } else { 0b1111 }; // D0/F0 -> s=1, h=0/1
-            let w = (cond << 28)
-                | (p << 24)
-                | (u << 23)
-                | (1 << 22)
-                | (wb << 21)
-                | (rn << 16)
-                | (rt << 12)
-                | (((imm >> 4) & 0xF) << 8)
-                | (op_bits << 4)
-                | (imm & 0xF);
-            return Ok(Decoded::single(4, [pc as u32, 0, u32::from(rn == 15), w]));
+            let off0 = if p == 1 {
+                if u == 1 { imm as i32 } else { -(imm as i32) }
+            } else {
+                0
+            };
+            let off1 = off0 + 4;
+            let mk = |reg: u32, off: i32| {
+                let (ub, mag) = if off >= 0 {
+                    (1, off as u32)
+                } else {
+                    (0, (-off) as u32)
+                };
+                arm_ldr_str_imm(cond, 1, ub, 0, 0, l, rn, reg, mag)
+            };
+            let pc_rel = u32::from(rn == 15);
+            let mut records = if l == 1 && rt == rn {
+                vec![
+                    [pc as u32, 0, pc_rel, mk(rt2, off1)],
+                    [pc as u32, 0, pc_rel, mk(rt, off0)],
+                ]
+            } else {
+                vec![
+                    [pc as u32, 0, pc_rel, mk(rt, off0)],
+                    [pc as u32, 0, pc_rel, mk(rt2, off1)],
+                ]
+            };
+            if wb == 1 && imm != 0 {
+                let op = if u == 1 { 0b0100 } else { 0b0010 }; // ADD / SUB
+                let op2_imm = (15u32 << 8) | ((imm >> 2) & 0xFF); // ror 30 == << 2
+                records.push([pc as u32, 0, 0, arm_dp_imm(cond, op, 0, rn, rn, op2_imm)]);
+            }
+            return Ok(Decoded {
+                width: 4,
+                records,
+                targets: Vec::new(),
+                is_uncond_term: false,
+                is_tbb_tbh: None,
+                addw_pc: None,
+                cmp_imm: None,
+                sets_it: None,
+            });
         }
 
         // Data-processing (shifted register): op2 in 0x20..0x3F
@@ -876,8 +895,11 @@ fn decode_thumb32(
                 };
                 let base_pc = if is_bl { pc + 4 } else { (pc + 4) & !3 };
                 let target = (base_pc as i64 + sign_extend(raw, 25) as i64) as usize;
-                let mut d =
-                    Decoded::single(4, [pc as u32, 2, 4, (target as u32) | u32::from(is_bl)]);
+                let mut d = Decoded::call(
+                    4,
+                    cond,
+                    [pc as u32, 2, 4, (target as u32) | u32::from(is_bl)],
+                );
                 if is_bl {
                     d.targets.push(target);
                 }
@@ -1418,5 +1440,62 @@ mod tests {
             [0x22, 0, 0, 0xE8BD_8000],
         ];
         assert_eq!(recs, want.concat());
+    }
+
+    fn records_of(halves: &[u16]) -> Vec<ThumbRecord> {
+        let mut text = 0xFA00_0002u32.to_le_bytes().to_vec(); // BLX 0x10
+        text.resize(0x10, 0);
+        for h in halves {
+            text.extend_from_slice(&h.to_le_bytes());
+        }
+        let out = lower_thumb_records(&text).unwrap();
+        out.as_chunks::<16>()
+            .0
+            .iter()
+            .map(|r| {
+                std::array::from_fn(|i| u32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap()))
+            })
+            .collect()
+    }
+
+    /// `if (cb) cb();` as GCC writes it: the call must be skipped when its condition is false, and the module must still translate.
+    #[test]
+    fn conditional_call_in_it_block_is_skipped_by_the_opposite_branch() {
+        // push {lr}; it ne; blxne r3; pop {pc}
+        let recs = records_of(&[0xB500, 0xBF18, 0x4798, 0xBD00]);
+        let at = recs.iter().position(|r| r[0] == 0x14).unwrap();
+        assert_eq!(
+            recs[at],
+            [0x14, 1, 0, 0x16 | 1],
+            "beq to the next instruction"
+        );
+        assert_eq!(recs[at + 1], [0x14, 3, 2, 3], "then the call");
+        assert_eq!(recs[at + 2][0], 0x16);
+
+        // push {lr}; it eq; bleq 0x10; pop {pc}
+        let recs = records_of(&[0xB500, 0xBF08, 0xF7FF, 0xFFFC, 0xBD00]);
+        let at = recs.iter().position(|r| r[0] == 0x14).unwrap();
+        assert_eq!(
+            recs[at],
+            [0x14, 1, 1, 0x18 | 1],
+            "bne to the next instruction"
+        );
+        assert_eq!(recs[at + 1], [0x14, 2, 4, 0x10 | 1], "then the call");
+
+        // push {lr}; blx r3; pop {pc}: an unconditional call keeps its one record
+        assert_eq!(records_of(&[0xB500, 0x4798, 0xBD00]).len(), 3);
+    }
+
+    #[test]
+    fn ldrd_post_index_splits() {
+        // PUSH {lr} (0xB500), LDRD R2, R3, [R0], #8 -> h1=0xE8F0 (p=0, u=1, wb=1, l=1, rn=0), h2=0x2302 (rt=2, rt2=3, imm8=2 -> 8), POP {pc} (0xBD00)
+        let mut text2 = 0xFA00_0002u32.to_le_bytes().to_vec();
+        text2.resize(0x10, 0);
+        for h in [0xB500u16, 0xE8F0u16, 0x2302u16, 0xBD00u16] {
+            text2.extend_from_slice(&h.to_le_bytes());
+        }
+        let out = lower_thumb_records(&text2).unwrap();
+        // Expect 1 for PUSH + 3 records for LDRD (LDR r2,[r0,#0]; LDR r3,[r0,#4]; ADD r0,r0,#8) + 1 for POP = 5 * 16 bytes
+        assert_eq!(out.len(), 5 * 16);
     }
 }

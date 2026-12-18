@@ -114,12 +114,20 @@ pub fn try_layers(
     for l in &r.lines {
         ctx.log(&format!("stage 3 shaders: {l}"));
     }
+    let romfs_fp = crate::shaders::file_fingerprint(romfs);
+    let main_fp = crate::shaders::file_fingerprint(main_nso);
     let mut info = format!(
         "game\t{tid}\nchain\t{chain}\nmade\ton this device, {}\nshaders\t{}\nsplit\t{split_ver}\ndlc\t{dlc_sig}\nlayer\t{} {version}\n",
         utc_now_iso(),
         r.shaders,
         r.api
     );
+    if romfs_fp != "-" {
+        info.push_str(&format!("romfs_fp\t{romfs_fp}\n"));
+    }
+    if main_fp != "-" {
+        info.push_str(&format!("main_fp\t{main_fp}\n"));
+    }
     // built with AIR wanted: recorded as the NVN packs record it, or `shaders::stale_air_emit` sets the pack aside at every run ("built without AIR")
     if req.air {
         info.push_str("air_emit\t1\n");

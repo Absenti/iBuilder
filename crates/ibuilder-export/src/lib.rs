@@ -415,11 +415,11 @@ pub fn sparse_aoc_images(docs: &Path, tid: &str) -> Result<Vec<PathBuf>> {
 
 fn walk(root: &Path) -> Result<Vec<(String, PathBuf, fs::Metadata)>> {
     fn rec(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf, fs::Metadata)>) -> Result<()> {
-        let mut names: Vec<_> = fs::read_dir(dir)
-            .map_err(io_err(format!("lecture de {}", dir.display())))?
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name())
-            .collect();
+        let mut names = Vec::new();
+        for entry in fs::read_dir(dir).map_err(io_err(format!("lecture de {}", dir.display())))? {
+            let e = entry.map_err(io_err(format!("lecture de {}", dir.display())))?;
+            names.push(e.file_name());
+        }
         names.sort();
         for n in names {
             let p = dir.join(&n);
@@ -478,6 +478,16 @@ fn short_bundle_name(name: &str) -> String {
         .to_string()
 }
 
+/// What LiveContainer adds to the app it installed (this one, when iBuilderNX is its guest). `LCAppInfo.plist` names the guest's data folder: an IPA that
+/// carried it would open in iBuilderNX's own Documents, over its games.
+fn is_live_container_file(rel: &str) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    matches!(
+        base,
+        "LCAppInfo.plist" | "LCAppExtension.plist" | "LCAppIconLight.png" | "LCAppIconDark.png"
+    ) || base.ends_with("_LiveContainerPatchBackUp")
+}
+
 /// The Info.plist of the player: the app's, with its own identity.
 fn player_info_plist(src: &Value, id: &str, name: &str, tid: &str, icons: bool) -> Value {
     let mut d = src.clone();
@@ -494,6 +504,14 @@ fn player_info_plist(src: &Value, id: &str, name: &str, tid: &str, icons: bool) 
         "UTImportedTypeDeclarations",
         "BGTaskSchedulerPermittedIdentifiers",
         "UIBackgroundModes",
+        // LiveContainer's own notes about the guest (see is_live_container_file)
+        "LCDataUUID",
+        "LCContainers",
+        "LCPatchRevision",
+        "LCTweakFolder",
+        "LCBundleIdentifier",
+        "LCBundleExecutable",
+        "LCOrignalBundleIdentifier",
     ] {
         d.remove(k);
     }
@@ -657,9 +675,18 @@ fn filtered_entitlements(raw: Option<Vec<u8>>, mask: Option<u32>) -> Vec<u8> {
     out.to_xml()
 }
 
+fn is_valid_title_id(tid: &str) -> bool {
+    tid.len() == 16 && tid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn plan(req: &Request<'_>) -> Result<Plan> {
     let docs = req.documents;
     let tid = req.title_id;
+    if !is_valid_title_id(tid) {
+        return Err(Error::Unsupported(format!(
+            "title_id invalide : {tid:?} (16 chiffres hexadécimaux attendus)"
+        )));
+    }
     let need = |p: PathBuf, what: &str| -> Result<PathBuf> {
         if p.exists() {
             Ok(p)
@@ -712,6 +739,7 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
             || rel.starts_with("SlotGames/")
             || rel.starts_with("Frameworks/DmGameProbe.framework/")
             || rel.ends_with(".DS_Store")
+            || is_live_container_file(rel)
             || (!req.keep_bridge && rel.starts_with("Frameworks/RyujinxShaderBridge.framework/"))
     };
     for (rel, path, md) in walk(req.app_bundle)? {
@@ -847,6 +875,17 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
         if rel == "DmGameProbe" || rel == "Info.plist" || rel.starts_with("_CodeSignature/") {
             continue;
         }
+        if md.file_type().is_symlink() {
+            let t = fs::read_link(&path).map_err(io_err(format!("lien {}", path.display())))?;
+            entries.push(Entry {
+                name: format!("{fw_name}{rel}"),
+                mode: 0o120755,
+                mtime: mtime_of(&md),
+                src: Src::Link(t.to_string_lossy().into_owned()),
+                size: 0,
+            });
+            continue;
+        }
         sizes.game += md.len();
         entries.push(Entry {
             name: format!("{fw_name}{rel}"),
@@ -920,6 +959,17 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
     let derived = docs.join("profile-derived").join(tid);
     if derived.is_dir() {
         for (rel, path, md) in walk(&derived)? {
+            if md.file_type().is_symlink() {
+                let t = fs::read_link(&path).map_err(io_err(format!("lien {}", path.display())))?;
+                entries.push(Entry {
+                    name: format!("{g}documents/profile-derived/{tid}/{rel}"),
+                    mode: 0o120755,
+                    mtime: mtime_of(&md),
+                    src: Src::Link(t.to_string_lossy().into_owned()),
+                    size: 0,
+                });
+                continue;
+            }
             sizes.game += md.len();
             entries.push(Entry {
                 name: format!("{g}documents/profile-derived/{tid}/{rel}"),
@@ -1009,6 +1059,17 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
         "les modules réécrits (extract/flat)",
     )?;
     for (rel, path, md) in walk(&flat)? {
+        if md.file_type().is_symlink() {
+            let t = fs::read_link(&path).map_err(io_err(format!("lien {}", path.display())))?;
+            entries.push(Entry {
+                name: format!("{g}extract/flat/{rel}"),
+                mode: 0o120755,
+                mtime: mtime_of(&md),
+                src: Src::Link(t.to_string_lossy().into_owned()),
+                size: 0,
+            });
+            continue;
+        }
         sizes.game += md.len();
         entries.push(Entry {
             name: format!("{g}extract/flat/{rel}"),
@@ -1234,7 +1295,19 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
 
     // -- the manifest
     let mut manifest = String::new();
-    let mut kv = |k: &str, v: &str| manifest.push_str(&format!("{k}\t{v}\n"));
+    let mut kv = |k: &str, v: &str| {
+        let clean: String = v
+            .chars()
+            .map(|c| {
+                if matches!(c, '\t' | '\n' | '\r') {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect();
+        manifest.push_str(&format!("{k}\t{clean}\n"));
+    };
     kv("format", "1");
     kv("title_id", tid);
     kv("name", req.game_name);
@@ -1763,11 +1836,12 @@ pub fn export(
             return Err(Error::Space { need, free });
         }
     }
-    let scratch = Scratch(req.out_dir.join(format!(
-        ".export-{}-{}",
-        std::process::id(),
-        req.title_id
-    )));
+    static EXPORT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = EXPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let scratch = Scratch(
+        req.out_dir
+            .join(format!(".export-{}-{}", std::process::id(), seq)),
+    );
     let _ = fs::remove_dir_all(&scratch.0);
     fs::create_dir_all(&scratch.0).map_err(io_err("scratch"))?;
 

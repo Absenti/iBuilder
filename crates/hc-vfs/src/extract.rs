@@ -2204,6 +2204,12 @@ fn cnmt_of(
     let Some(entry) = pfs.entries.iter().find(|e| e.name.ends_with(".cnmt")) else {
         return Ok(None);
     };
+    if entry.size < 0x20 {
+        return Err(Error::Bad(format!(
+            "{}: CNMT de {} octets, 32 attendus",
+            nca.r.name, entry.size
+        )));
+    }
     let first = reader.read_bytes(at as u64 + entry.offset, 0x20)?;
     let id = u64::from_le_bytes(first[0..8].try_into().unwrap());
     let version = u32::from_le_bytes(first[8..12].try_into().unwrap());

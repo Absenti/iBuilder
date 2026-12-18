@@ -603,7 +603,7 @@
 "16:9" = "16:9";
 
 /* Build/PlayerView.swift */
-"16:9 : conserve toute l'image du jeu" = "16:9 : conserve toute l'image du jeu";
+"Toute l'image du jeu, avec des bandes si besoin" = "Toute l'image du jeu, avec des bandes si besoin";
 
 /* Library/GameSettingsCard.swift */
 "19.5:9" = "19.5:9";
@@ -1551,7 +1551,7 @@
 "Cadrage" = "Cadrage";
 
 /* Engine/HostCapabilities.swift */
-"Cadrage (ajuster / remplir)" = "Cadrage (ajuster / remplir)";
+"Cadrage (ajuster / remplir / étirer)" = "Cadrage (ajuster / remplir / étirer)";
 
 /* Library/GameSettingsCard.swift */
 "Cadrage de l'image" = "Cadrage de l'image";
@@ -3164,7 +3164,7 @@
 "Image complète autonome copiée dans l'IPA (sans prod.keys)." = "Image complète autonome copiée dans l'IPA (sans prod.keys).";
 
 /* Library/GameSettingsCard.swift */
-"Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement." = "Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement.";
+"Image plus lumineuse sur un écran HDR. Activé par défaut. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement." = "Image plus lumineuse sur un écran HDR. Activé par défaut. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement.";
 
 /* Library/GameGuideViews.swift */
 "Images" = "Images";
@@ -4869,7 +4869,8 @@
 "Planifié, mais la file de préparation est vide : ajoute un jeu depuis sa page." = "Planifié, mais la file de préparation est vide : ajoute un jeu depuis sa page.";
 
 /* Build/PlayerView.swift */
-"Plein" = "Plein";
+"Étirée" = "Étirée";
+"Étirer à l'écran" = "Étirer à l'écran";
 
 /* Build/PlayerView.swift */
 "Plein écran : remplit l'%@ (bords rognés)" = "Plein écran : remplit l'%@ (bords rognés)";
@@ -7719,7 +7720,7 @@
 "État" = "État";
 
 /* Library/GameSettingsCard.swift */
-"Étend le ratio 16:9 natif vers un format plus large (expérimental, selon le jeu). Nécessite de reconstruire le jeu (étape 2)." = "Étend le ratio 16:9 natif vers un format plus large (expérimental, selon le jeu). Nécessite de reconstruire le jeu (étape 2).";
+"Le jeu montre plus de décor, à la forme choisie, au lieu du 16:9 (expérimental, selon le jeu). « Écran » prend la forme de cet iPad. Règle aussi le cadrage sur « Étirée » pour garder les bonnes proportions. Nécessite de reconstruire le jeu (étape 2)." = "Le jeu montre plus de décor, à la forme choisie, au lieu du 16:9 (expérimental, selon le jeu). « Écran » prend la forme de cet iPad. Règle aussi le cadrage sur « Étirée » pour garder les bonnes proportions. Nécessite de reconstruire le jeu (étape 2).";
 
 /* Library/GameSettingsCard.swift */
 "×0,5" = "×0,5";
@@ -8000,3 +8001,45 @@
 
 /* Engine/HostCapabilities.swift */
 "écrit la sauvegarde avant la suspension" = "écrit la sauvegarde avant la suspension";
+
+"oui, tant que le JIT est actif" = "oui, tant que le JIT est actif";
+
+"oui, sans certificat (%@)" = "oui, sans certificat (%@)";
+
+"non : aucun certificat importé" = "non : aucun certificat importé";
+
+"non : certificat expiré" = "non : certificat expiré";
+
+"non : pas le certificat qui a signé l'app" = "non : pas le certificat qui a signé l'app";
+
+"non : certificat Distribution" = "non : certificat Distribution";
+
+"à confirmer en lançant un jeu" = "à confirmer en lançant un jeu";
+
+"Ces droits viennent du certificat qui a installé l'app. Dans LiveContainer, ce sont ceux de LiveContainer." = "Ces droits viennent du certificat qui a installé l'app. Dans LiveContainer, ce sont ceux de LiveContainer.";
+
+/* Library/Shelf.swift:829 */
+"« %@ » n'est plus le jeu actif : relance-le pour le préparer." = "« %@ » n'est plus le jeu actif : relance-le pour le préparer.";
+
+/* System/SideStoreCertImport.swift:377 */
+"Ce fichier .p12 est invalide ou illisible : rien n'a été importé, ton certificat actuel est conservé." = "Ce fichier .p12 est invalide ou illisible : rien n'a été importé, ton certificat actuel est conservé.";
+
+/* Library/Shelf.swift:727 */
+"Écartement d'un build partiel en cours : réessaie dans un instant." = "Écartement d'un build partiel en cours : réessaie dans un instant.";
+
+/* Library/Shelf.swift:731 */
+"Un export IPA est en cours : attends sa fin avant de lancer un build." = "Un export IPA est en cours : attends sa fin avant de lancer un build.";
+
+/* Library/Shelf.swift:750 */
+"Le fichier externe « %@ » est introuvable : réimporte-le ou sélectionne-le à nouveau." = "Le fichier externe « %@ » est introuvable : réimporte-le ou sélectionne-le à nouveau.";
+
+/* Library/Shelf.swift:774 */
+"La vérification des shaders du démarrage se termine encore : réessaie dans un instant." = "La vérification des shaders du démarrage se termine encore : réessaie dans un instant.";
+
+/* Library/Shelf.swift:778 */
+"Un export IPA est en cours : attends sa fin avant de lancer un jeu." = "Un export IPA est en cours : attends sa fin avant de lancer un jeu.";
+"Toute l'image sur tout l'écran, un peu déformée" = "Toute l'image sur tout l'écran, un peu déformée";
+"« Ajustée » : toute l'image, avec des bandes noires si l'écran n'a pas sa forme. « Remplie » : tout l'écran, les bords de l'image sont coupés. « Étirée » : toute l'image sur tout l'écran, un peu déformée. Se change aussi pendant la partie." = "« Ajustée » : toute l'image, avec des bandes noires si l'écran n'a pas sa forme. « Remplie » : tout l'écran, les bords de l'image sont coupés. « Étirée » : toute l'image sur tout l'écran, un peu déformée. Se change aussi pendant la partie.";
+"lit la forme de l'image du jeu" = "lit la forme de l'image du jeu";
+"lit le cadrage courant" = "lit le cadrage courant";
+"cadrage ajuster/remplir/étirer, en jeu" = "cadrage ajuster/remplir/étirer, en jeu";

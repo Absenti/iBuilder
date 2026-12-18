@@ -78,6 +78,7 @@ const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
 const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
+const OP_RETURN: u16 = 253;
 const OP_DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
 
 // Decorations
@@ -538,6 +539,8 @@ pub fn try_direct_air_plan_with_partners(
     let mut cur_fn_start = 0usize;
     let mut has_control_flow = false;
     let mut has_discard = false;
+    let mut discard_count: usize = 0;
+    let mut return_count: usize = 0;
     let mut has_image_write = false;
     let mut has_atomic_global = false;
     let mut has_bitcast = false;
@@ -574,6 +577,10 @@ pub fn try_direct_air_plan_with_partners(
             }
             OP_KILL | OP_DEMOTE_TO_HELPER_INVOCATION => {
                 has_discard = true;
+                discard_count += 1;
+            }
+            OP_RETURN => {
+                return_count += 1;
             }
             OP_IMAGE_WRITE => {
                 has_image_write = true;
@@ -863,6 +870,10 @@ pub fn try_direct_air_plan_with_partners(
     }
 
     if has_atomic_global {
+        return None;
+    }
+    // Metal 4 discard_unify workaround (blend.rs): PS with 2+ discards and early returns must go through MSL
+    if stage == "ps" && discard_count >= 2 && return_count >= 2 {
         return None;
     }
     // VS conservative guards: must have control flow so raster_facts doesn't emit pos_attr/uv/affine,

@@ -121,17 +121,21 @@ pub fn heap_signals(log: &str, g: &Game) -> Result<BTreeMap<String, (String, Str
             );
         }
     }
-    let top: Vec<f64> = find_alias_tops(log);
-    let alias_gb = g.int("mem_alias")? as f64 / GIB as f64;
+    // the region the run had, not the profile's: `set_alias_size` gives a boot up to 48 GB where the profile says 4.375, and 12 GB used of 48 is not a full region
+    // (Pokémon Violet: capped to 1 GB after a good boot, the next one crashed on a pool with no storage)
+    let profile_gb = g.int("mem_alias")? as f64 / GIB as f64;
+    let full = find_alias_tops(log)
+        .into_iter()
+        .map(|(top, region)| (top, region.unwrap_or(profile_gb)))
+        .filter(|(top, region)| *top > region - 0.25)
+        .max_by(|a, b| a.0.total_cmp(&b.0));
     if req.is_empty()
         && !log.contains("[mem] heap ")
         && g.int_or("sys_resource", "0")? != 0
-        && !top.is_empty()
-        && top.iter().cloned().fold(f64::MIN, f64::max) > alias_gb - 0.25
+        && let Some((tmax, alias_gb)) = full
         && g.int("app_pool")? > HEAP_CHECK_STDALLOC
         && g.int_or("stdalloc_cap", "0")? == 0
     {
-        let tmax = top.iter().cloned().fold(f64::MIN, f64::max);
         out.insert(
             "stdalloc_cap".to_string(),
             (
@@ -203,25 +207,107 @@ fn find_hex_after(log: &str, prefix: &str) -> Vec<i128> {
     out
 }
 
-/// every `[mem] alias region mapped up to +<n.n> GB`
-fn find_alias_tops(log: &str) -> Vec<f64> {
+/// every `[mem] alias region mapped up to +<n.n> GB (alias region <n.n> GB)`: the top, and the size of the region that run had (`None` when the line does not say)
+fn find_alias_tops(log: &str) -> Vec<(f64, Option<f64>)> {
     const P: &str = "[mem] alias region mapped up to +";
+    const R: &str = " GB (alias region ";
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(i) = log[from..].find(P) {
         let s = from + i + P.len();
-        let num: String = log[s..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.')
-            .collect();
-        if log[s + num.len()..].starts_with(" GB")
+        let num = leading_number(&log[s..]);
+        let rest = &log[s + num.len()..];
+        if rest.starts_with(" GB")
             && let Ok(v) = num.parse::<f64>()
         {
-            out.push(v);
+            let region = rest
+                .strip_prefix(R)
+                .and_then(|r| leading_number(r).parse::<f64>().ok());
+            out.push((v, region));
         }
         from = s;
     }
     out
+}
+
+/// the digits and dots `s` starts with
+fn leading_number(s: &str) -> &str {
+    let end = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    &s[..end]
+}
+
+const STDALLOC_NOTE: &str = "# heap check (this device): stdalloc_cap ";
+
+/// What a `stdalloc_cap` note says it compared: (used up to, size of the region), in GB.
+fn cap_note_sizes(note: &str) -> Option<(f64, f64)> {
+    let (_, rest) = note.split_once("the alias region used up to +")?;
+    let top = leading_number(rest);
+    let region = leading_number(rest[top.len()..].strip_prefix(" GB of ")?);
+    Some((top.parse().ok()?, region.parse().ok()?))
+}
+
+/// Takes back a 1 GB `stdalloc_cap` the heap check set by comparing a run's alias region with the profile's size instead of the one the run had (versions up to 0.2.4): its
+/// note says more was used than the region holds, or the last boot had a larger region than the one compared, where that cap has no use. Only the value the heap check itself wrote goes, with its note: a cap from
+/// the game's table or set by hand stays. A cap still needed comes back with the next run that fills its region. True when it went.
+fn drop_mistaken_stdalloc_cap(ctx: &Ctx, tid: &str, run: &str) -> bool {
+    let pdir = ctx.docs.derived_dir(tid);
+    let gtsv = pdir.join("game.tsv");
+    let Ok(text) = read_text(&gtsv) else {
+        return false;
+    };
+    let notes: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with(STDALLOC_NOTE))
+        .collect();
+    let is_row = |l: &str| l.split('\t').next().unwrap_or("").trim() == "stdalloc_cap";
+    if notes.is_empty() {
+        return false;
+    }
+    let Ok(g) = Game::load(&pdir) else {
+        return false;
+    };
+    if g.int_or("stdalloc_cap", "0") != Ok(HEAP_CHECK_STDALLOC) {
+        return false;
+    }
+    let had = find_alias_tops(run)
+        .iter()
+        .filter_map(|(_, region)| *region)
+        .fold(0.0, f64::max);
+    let mistaken = notes
+        .iter()
+        .filter_map(|n| cap_note_sizes(n))
+        .any(|(top, region)| top > region || had > region + 0.25);
+    if !mistaken {
+        return false;
+    }
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.starts_with(STDALLOC_NOTE) && !is_row(l))
+        .collect();
+    if let Err(e) = write_atomic(&gtsv, (kept.join("\n") + "\n").as_bytes()) {
+        ctx.log(&format!(
+            "heap check: [RED] could not write {}: {e}",
+            gtsv.display()
+        ));
+        return false;
+    }
+    if let Err(e) = render_profile(ctx, &pdir, tid) {
+        // the table goes back as it was, so the next boot tries again: without its note nothing would
+        let back = write_atomic(&gtsv, text.as_bytes());
+        ctx.log(&format!(
+            "heap check: [RED] the profile could not be rendered without its stdalloc_cap: {e}{}",
+            if back.is_ok() {
+                ""
+            } else {
+                "; [RED] the table could not be put back"
+            }
+        ));
+        return false;
+    }
+    ctx.log("heap check: stdalloc_cap 0x40000000 removed: an earlier check set it by mistake (it compared the run with the profile's alias region, not the larger one the run had)");
+    true
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -383,8 +469,9 @@ pub fn apply_heap_check(ctx: &Ctx) -> BTreeMap<String, String> {
     let Some(tid) = ctx.title_id() else {
         return none;
     };
-    prune_orphan_derived_table(ctx);
     let run = last_guest_run(&ctx.docs.guest_log(), &tid);
+    drop_mistaken_stdalloc_cap(ctx, &tid, &run);
+    prune_orphan_derived_table(ctx);
     let src = table_dir(ctx, &tid);
     let (false, Some(src)) = (run.is_empty(), src) else {
         return none;

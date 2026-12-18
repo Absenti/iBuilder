@@ -6,7 +6,13 @@ use crate::error::{Failure, Res};
 use crate::red;
 use crate::scan_types::Shader;
 
-fn saber_sdc_blocks(d: &[u8], label: &str, combined: bool) -> Res<Vec<(usize, Vec<u8>)>> {
+/// The cache's blocks, decoded: at most `cap` bytes over all of them (`MAX_DECODED`; the tests use a small one)
+fn saber_sdc_blocks(
+    d: &[u8],
+    label: &str,
+    combined: bool,
+    cap: usize,
+) -> Res<Vec<(usize, Vec<u8>)>> {
     field_ok(d, 0, 12, label)?;
     let first = u32le(d, 0)? as usize;
     let second = u32le(d, 4)? as usize;
@@ -55,10 +61,18 @@ fn saber_sdc_blocks(d: &[u8], label: &str, combined: bool) -> Res<Vec<(usize, Ve
     };
 
     let mut out = Vec::with_capacity(streams.len());
+    let mut total_out = 0usize;
     for (offset, size, expected) in streams {
         let where_str = format!("{label} block at {offset:#x}");
-        let budget = expected
-            .unwrap_or_else(|| (1usize << 30).min((1usize << 20).max(size.saturating_mul(256))));
+        let remaining = cap.saturating_sub(total_out);
+        // a block that declares no size gets 256 times its stored bytes, less when memory allows less: that estimate passing the cap is no reason to refuse the block, a declared size is
+        let budget = match expected {
+            Some(declared) if declared > remaining => {
+                red!("{where_str}: {}", crate::inflate::cap_error(cap))
+            }
+            Some(declared) => declared,
+            None => (1usize << 20).max(size.saturating_mul(256)).min(remaining),
+        };
         let slice = &d[offset..offset + size];
         let body = if let Ok(z) =
             crate::inflate::run(slice, crate::inflate::Wrap::Zlib, Some(budget + 1))
@@ -71,6 +85,9 @@ fn saber_sdc_blocks(d: &[u8], label: &str, combined: bool) -> Res<Vec<(usize, Ve
         } else {
             let z = crate::zlibx::decompress(slice, Some(budget + 1))
                 .map_err(|e| Failure::Red(format!("{where_str}: invalid zlib stream ({e})")))?;
+            if z.out.len() > remaining {
+                red!("{where_str}: {}", crate::inflate::cap_error(cap));
+            }
             if !z.eof
                 || z.used != slice.len()
                 || z.out.len() > budget
@@ -80,6 +97,7 @@ fn saber_sdc_blocks(d: &[u8], label: &str, combined: bool) -> Res<Vec<(usize, Ve
             }
             z.out
         };
+        total_out = total_out.saturating_add(body.len());
         out.push((offset, body));
     }
     Ok(out)
@@ -88,7 +106,7 @@ fn saber_sdc_blocks(d: &[u8], label: &str, combined: bool) -> Res<Vec<(usize, Ve
 /// `saber_sdc_shaders(d, label, combined)`: byte-packed NVN stages preceded by 4 u64s `(0x20, nctl, ncode, pcode)`.
 pub fn saber_sdc_shaders(d: &[u8], label: &str, combined: bool) -> Res<Vec<Shader>> {
     let mut out = Vec::new();
-    for (block, body) in saber_sdc_blocks(d, label, combined)? {
+    for (block, body) in saber_sdc_blocks(d, label, combined, crate::inflate::MAX_DECODED)? {
         let mut end = 0usize;
         for c in find_all(&body, &CTL_MAGIC) {
             if c < end + 0x20 {
@@ -124,4 +142,83 @@ pub fn saber_sdc_shaders(d: &[u8], label: &str, combined: bool) -> Res<Vec<Shade
         red!("{label}: no NVN shader records in the cache");
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// An indexed cache (`common_nx64_*.sdc`) whose blocks are these contents, one zlib stream each
+    fn cache(blocks: &[&[u8]]) -> Vec<u8> {
+        let z: Vec<Vec<u8>> = blocks
+            .iter()
+            .map(|b| {
+                let mut e =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(1));
+                e.write_all(b).unwrap();
+                e.finish().unwrap()
+            })
+            .collect();
+        let stored: usize = z.iter().map(Vec::len).sum();
+        let mut d = Vec::new();
+        for v in [blocks.len(), 0, stored, 1] {
+            d.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+        for s in &z {
+            d.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            d.extend_from_slice(&0u32.to_le_bytes());
+        }
+        z.iter().for_each(|s| d.extend_from_slice(s));
+        d
+    }
+
+    fn red(r: Res<Vec<(usize, Vec<u8>)>>) -> String {
+        match r {
+            Err(Failure::Red(m)) => m,
+            Err(e) => panic!("not a red(): {e:?}"),
+            Ok(v) => panic!("{} blocks decoded", v.len()),
+        }
+    }
+
+    /// Each block's estimate (256 times its stored bytes, 1 MiB at least) passes what is left under the cap after the first; what they decode to does not
+    #[test]
+    fn blocks_are_judged_on_what_they_decode_to_not_on_their_estimate() {
+        let b = vec![7u8; 600 << 10];
+        let d = cache(&[&b, &b]);
+        let got = saber_sdc_blocks(&d, "/c.sdc", false, 1200 << 10).unwrap();
+        assert!(got.len() == 2 && got.iter().all(|(_, x)| *x == b));
+        let e = red(saber_sdc_blocks(&d, "/c.sdc", false, (1200 << 10) - 1));
+        assert!(e.contains(&format!("{}", (1200 << 10) - 1)), "{e}");
+    }
+
+    /// The same with the real cap: two blocks over 4 MiB stored were refused (256 x 4 MiB = the whole cap)
+    #[test]
+    fn two_blocks_over_4_mib_stored_are_decoded() {
+        let mut s = 1u64;
+        let b: Vec<u8> = (0..5usize << 20)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (s >> 56) as u8
+            })
+            .collect();
+        let d = cache(&[&b, &b]);
+        assert!(d.len() > 8 << 20);
+        let got = saber_sdc_blocks(&d, "/c.sdc", false, crate::inflate::MAX_DECODED).unwrap();
+        assert!(got.len() == 2 && got.iter().all(|(_, x)| *x == b));
+    }
+
+    /// A combined cache declares its size: over the cap, it is refused before it is decoded
+    #[test]
+    fn a_declared_size_over_the_cap_is_refused() {
+        let mut d = Vec::new();
+        for v in [20230112u32, 4, 1 << 20] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        d.extend_from_slice(&[0u8; 4]);
+        let e = red(saber_sdc_blocks(&d, "/c.sdc", true, 1 << 19));
+        assert!(e.contains("524288"), "{e}");
+    }
 }

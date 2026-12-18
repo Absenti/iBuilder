@@ -17,6 +17,8 @@ struct SettingsView: View {
     @State private var askingPassphrase = false
     @State private var identityStatus = ""
     @State private var identityTint: Color = Theme.dim
+    /// « Play in iBuilder » (`CertTeamCheck.playInApp`)
+    @State private var playInApp: (can: Bool?, label: String) = (nil, "")
     @State private var identityNote = ""
     @ObservedObject private var pickerLog = PickerLog.shared
     @ObservedObject private var sideStoreCert = SideStoreCertImport.shared
@@ -189,6 +191,11 @@ struct SettingsView: View {
                                     mono: true,
                                     tint: SigningInspector.current.hasIncreasedMemoryLimit == true ? Theme.ok
                                         : SigningInspector.current.hasIncreasedMemoryLimit == false ? Theme.warn : Theme.dim)
+                            InfoRow(label: Text(verbatim: "extended-virtual-addressing"),
+                                    value: SigningInspector.current.extendedAddressingSummary,
+                                    mono: true,
+                                    tint: SigningInspector.current.hasExtendedAddressing == true ? Theme.ok
+                                        : SigningInspector.current.hasExtendedAddressing == false ? Theme.warn : Theme.dim)
                             if let expiry = SigningInspector.current.expirationSummary {
                                 InfoRow(label: "Expiration du profil",
                                         value: expiry,
@@ -241,6 +248,8 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             SectionHeader(title: "Certificat", caption: "pour jouer dans l'app")
                             InfoRow(label: "Identité", value: identityStatus, mono: true, tint: identityTint)
+                            InfoRow(label: Text(verbatim: "Play in iBuilder"), value: playInApp.label, mono: true,
+                                    tint: playInApp.can == true ? Theme.ok : Theme.warn)
                             HStack(spacing: 8) {
                                 Button {
                                     pickingP12 = true
@@ -254,19 +263,21 @@ struct SettingsView: View {
                                 .buttonStyle(.plain)
                                 .disabled(readingP12)
                             }
-                            HStack(spacing: 8) {
-                                ForEach(CertStore.offered) { store in
-                                    Button {
-                                        sideStoreCert.openStore(store)
-                                    } label: {
-                                        Label("\(store.name) (1 tap)", systemImage: "arrow.down.app")
-                                            .font(.hyper(12, .semibold))
-                                            .lineLimit(1).minimumScaleFactor(0.7).padding(.horizontal, 6)
-                                            .frame(maxWidth: .infinity).padding(.vertical, 9)
-                                            .background(RoundedRectangle(cornerRadius: 12).fill(Theme.tint.opacity(0.22)))
-                                            .foregroundStyle(Theme.tint)
+                            if !SideStoreCertImport.runsInLiveContainer {
+                                HStack(spacing: 8) {
+                                    ForEach(CertStore.offered) { store in
+                                        Button {
+                                            sideStoreCert.openStore(store)
+                                        } label: {
+                                            Label("\(store.name) (1 tap)", systemImage: "arrow.down.app")
+                                                .font(.hyper(12, .semibold))
+                                                .lineLimit(1).minimumScaleFactor(0.7).padding(.horizontal, 6)
+                                                .frame(maxWidth: .infinity).padding(.vertical, 9)
+                                                .background(RoundedRectangle(cornerRadius: 12).fill(Theme.tint.opacity(0.22)))
+                                                .foregroundStyle(Theme.tint)
+                                        }
+                                        .buttonStyle(.plain)
                                     }
-                                    .buttonStyle(.plain)
                                 }
                             }
                             if SideStoreCertImport.runsInLiveContainer {
@@ -602,6 +613,7 @@ struct SettingsView: View {
         codedir    \(s.codeDirectoryIdentity ?? "-")
         mismatch   \(s.hasMismatch)  wildcard \(s.isWildcard)
         increased_memory \(s.increasedMemorySummary)
+        extended_addressing \(s.extendedAddressingSummary)
         prov_expiry \(s.expirationSummary ?? "-")
         mode       \((SigningInspector.current.hasMismatch || SigningInspector.current.isWildcard) ? "copie" : "sur place")
         keys       \(library.keysPresent)
@@ -956,8 +968,8 @@ struct SettingsView: View {
     private func readFacts() {
         var info = ibuilder_address_space()
         if ibuilder_address_space_info(&info) == 0 {
-            let eva = info.extended == 1 ? String(localized: "oui") : String(localized: "non")
-            let ram = info.increased_memory == 1 ? String(localized: "oui") : String(localized: "non")
+            let eva = SigningInspector.current.extendedAddressing(file: info.extended) == true ? String(localized: "oui") : String(localized: "non")
+            let ram = SigningInspector.current.increasedMemory(file: info.increased_memory) == true ? String(localized: "oui") : String(localized: "non")
             addressSpace = String(localized: "EVA \(eva) · RAM+ \(ram) · \(byteText(Int64(info.largest))) max")
         } else {
             addressSpace = String(localized: "indisponible ici")
@@ -967,11 +979,12 @@ struct SettingsView: View {
         var len: Int = 0
         let st = gameapp_identity_status(&len)
         // 0 = no identity, 1 = holding one (its size in len), < 0 = error.
+        let eval = CertTeamCheck.evaluate(identityPresent: st == 1, metadata: CertTeamCheck.loadMetadata())
+        playInApp = CertTeamCheck.playInApp(health: st < 0 ? .presentUnknown : eval.health, relaxedEnv: String(cString: gameapp_relaxed_signing_env()))
         if st < 0 {
             identityStatus = String(localized: "illisible")
             identityTint = Theme.warn
         } else {
-            let eval = CertTeamCheck.evaluate(identityPresent: st == 1, metadata: CertTeamCheck.loadMetadata())
             identityStatus = eval.label
             identityTint = eval.health.isHealthy ? Theme.ok : (eval.health.isProblem ? Theme.warn : Theme.dim)
         }

@@ -470,7 +470,10 @@ fn write_provisional(
     };
     l.extend(key("shader_groups", Some(&default_groups)));
     l.push(format!("shader_note\t{name} shaders"));
-    std::fs::write(pdir.join("game.tsv"), l.join("\n") + "\n")?;
+    let gtsv_path = pdir.join("game.tsv");
+    let gtsv_tmp = pdir.join("game.tsv.tmp");
+    std::fs::write(&gtsv_tmp, l.join("\n") + "\n")?;
+    std::fs::rename(&gtsv_tmp, &gtsv_path)?;
     for (n, text) in EMPTY_TABLES {
         if keep_tables && pdir.join(n).is_file() {
             continue;
@@ -679,7 +682,8 @@ pub fn derive(cfg: &DeriveConfig, log: &mut dyn FnMut(&str)) -> Result<PathBuf> 
     let mut stale = None;
     if let (Ok(old), Some(bid)) = (std::fs::read_to_string(&gtsv), main_build_id(&exefs)) {
         let builds = table_main_builds(&old);
-        if (!builds.is_empty() && !builds.iter().any(|b| b.eq_ignore_ascii_case(&bid)))
+        if builds.is_empty()
+            || !builds.iter().any(|b| b.eq_ignore_ascii_case(&bid))
             || is_aarch64 == game_tsv_is_arm32(&gtsv)
         {
             stale = Some((old, bid));

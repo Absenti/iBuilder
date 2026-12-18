@@ -90,8 +90,12 @@ if command -v xcodegen >/dev/null 2>&1; then
     REF="$WORK/ios-app/HyperCore.xcodeproj"
     DIRTY=0
     for f in project.pbxproj project.xcworkspace/contents.xcworkspacedata; do
-      [ -f "$PROJ/$f" ] || continue
       [ -f "$REF/$f" ] || continue
+      if [ ! -f "$PROJ/$f" ]; then
+        DIRTY=1
+        echo "FAIL manual-pbxproj: $PROJ/$f is missing (expected by \`xcodegen generate\`)"
+        continue
+      fi
       if ! cmp -s "$PROJ/$f" "$REF/$f"; then
         DIRTY=1
         echo "FAIL manual-pbxproj: $PROJ/$f differs from what \`xcodegen generate\` makes of $SPEC"

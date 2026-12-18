@@ -5,6 +5,7 @@
  * is what a .nup container (Switch 2 games, gameapp/nup_zstd.py) holds. This file and zstd's own decoder sources are
  * linked into ONE relocatable object whose only external symbols are the three below (tools/build_stdzstd.sh: ld -r
  * with an export list), so the two zstd's never meet at link time. */
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "zstd.h"
@@ -33,21 +34,36 @@ void gameapp_stdzstd_free(void *p)
 const char *gameapp_stdzstd_feed(void *p, const void *in, size_t len, char **out, size_t *out_len, int *eof)
 {
     stdzstd_stream *s = p;
-    size_t step = ZSTD_DStreamOutSize(), cap = len * 4 + step, used = 0;
+    enum { STDZSTD_MAX_OUT = 256u * 1024u * 1024u };
+    size_t step = ZSTD_DStreamOutSize();
+    size_t cap = (len > (STDZSTD_MAX_OUT - step) / 4) ? STDZSTD_MAX_OUT : (len * 4 + step);
+    size_t used = 0;
     char *buf = malloc(cap);
     *out = NULL; *out_len = 0; *eof = s->eof;
     if (!buf) return "zstd: no memory";
     ZSTD_inBuffer zin = { in, len, 0 };
     while (!s->eof) {
         if (cap - used < step) {
-            char *nb = realloc(buf, cap * 2);
+            if (cap >= STDZSTD_MAX_OUT || cap > SIZE_MAX / 2) {
+                free(buf);
+                return "zstd: output exceeds limit";
+            }
+            size_t next_cap = cap * 2;
+            if (next_cap > STDZSTD_MAX_OUT) next_cap = STDZSTD_MAX_OUT;
+            if (next_cap - used < step && used + step <= STDZSTD_MAX_OUT) next_cap = used + step;
+            if (next_cap <= cap) {
+                free(buf);
+                return "zstd: output exceeds limit";
+            }
+            char *nb = realloc(buf, next_cap);
             if (!nb) { free(buf); return "zstd: no memory"; }
-            buf = nb; cap *= 2;
+            buf = nb; cap = next_cap;
         }
         ZSTD_outBuffer zout = { buf + used, cap - used, 0 };
         size_t r = ZSTD_decompressStream(s->ds, &zout, &zin);
         if (ZSTD_isError(r)) { free(buf); return ZSTD_getErrorName(r); }
         used += zout.pos;
+        if (used > STDZSTD_MAX_OUT) { free(buf); return "zstd: output exceeds limit"; }
         if (r == 0) { s->eof = 1; break; }
         if (zin.pos == zin.size && zout.pos < zout.size) break;
     }

@@ -16,59 +16,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const SPIN_WIN: i64 = 512;
 
-// ---- Function boundaries (eh_frame_hdr) ----
+// ---- Function boundaries (eh_frame_hdr / .eh_frame) ----
 fn function_starts(img: &[u8], text_end: i64) -> Res<Vec<i64>> {
-    let g32 = |o: i64| -> Res<u32> {
-        img.get(o as usize..o as usize + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-            .ok_or_else(|| Fail::new("short read"))
-    };
-    let m0 = g32(4)? as i64;
-    if img.get(m0 as usize..m0 as usize + 4) != Some(b"MOD0") {
-        return Err(Fail::new("assert IMG[m0:m0 + 4] == b'MOD0'"));
-    }
-    let ehs = m0 + g32(m0 + 16)? as i32 as i64;
-    let rd = |o: i64, enc: u8| -> Res<(i64, i64)> {
-        let (fmt, app) = (enc & 0xF, enc & 0x70);
-        let (mut v, sz) = match fmt {
-            0x3 => (g32(o)? as i64, 4),
-            0xB => (g32(o)? as i32 as i64, 4),
-            0x4 => (
-                img.get(o as usize..o as usize + 8)
-                    .map(|b| u64::from_le_bytes(b.try_into().unwrap()) as i64)
-                    .ok_or_else(|| Fail::new("short read"))?,
-                8,
-            ),
-            _ => return Err(Fail::new(format!("KeyError: {fmt}"))),
-        };
-        if app == 0x10 {
-            v += o;
-        }
-        if app == 0x30 {
-            v += ehs;
-        }
-        Ok((v, sz))
-    };
-    let h = img
-        .get(ehs as usize..ehs as usize + 4)
-        .ok_or_else(|| Fail::new("short read"))?;
-    let (penc, cenc, tenc) = (h[1], h[2], h[3]);
-    let mut o = ehs + 4;
-    let (_, s) = rd(o, penc)?;
-    o += s;
-    let (nfde, s) = rd(o, cenc)?;
-    o += s;
-    let mut starts: Vec<i64> = Vec::new();
-    for _ in 0..nfde {
-        let (a, s) = rd(o, tenc)?;
-        o += s;
-        let (_, s) = rd(o, tenc)?;
-        o += s;
-        starts.push(a);
-    }
+    let mut starts: Vec<i64> = crate::fde::fde_table(img)
+        .map_err(Fail::new)?
+        .into_iter()
+        .map(|(a, _)| a)
+        .filter(|&x| x < text_end)
+        .collect();
     starts.sort();
     starts.dedup();
-    starts.retain(|&x| x < text_end);
     Ok(starts)
 }
 
@@ -1423,4 +1380,29 @@ fn emit_all(rw: &mut Rw, spin_cand: BTreeMap<i64, Vec<i64>>) -> Res<()> {
     crate::spin::run(rw, spin_cand)?;
     crate::mark("spin");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::function_starts;
+
+    fn put32(buf: &mut [u8], off: usize, v: u32) {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    #[test]
+    fn function_starts_accepts_omitted_eh_frame_hdr_table_and_requires_mod0() {
+        // Minimal image with MOD0 at 0x20 and eh_frame_hdr at 0x60 with omitted search table (cenc=0xff, tenc=0xff, penc=0xff)
+        let mut img = vec![0u8; 0x100];
+        put32(&mut img, 4, 0x20);
+        img[0x20..0x24].copy_from_slice(b"MOD0");
+        put32(&mut img, 0x20 + 16, 0x40); // eh_frame_hdr_start = 0x60
+        put32(&mut img, 0x20 + 20, 0x48); // eh_frame_hdr_end = 0x68
+        img[0x60..0x64].copy_from_slice(&[1, 0xff, 0xff, 0xff]);
+        assert_eq!(function_starts(&img, 0x100).unwrap(), Vec::<i64>::new());
+
+        // Missing MOD0 must still error
+        img[0x20..0x24].copy_from_slice(b"NOPE");
+        assert!(function_starts(&img, 0x100).is_err());
+    }
 }

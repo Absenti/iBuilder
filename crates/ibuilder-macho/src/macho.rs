@@ -226,6 +226,12 @@ pub fn parse(data: &[u8]) -> Result<(Header, Vec<LoadCmd>, Vec<Segment>)> {
             "{ncmds} load commands cannot fit in sizeofcmds {sizeofcmds}"
         )));
     }
+    if 32u64.saturating_add(u64::from(sizeofcmds)) > data.len() as u64 {
+        return Err(Error::invalid(format!(
+            "sizeofcmds {sizeofcmds} extends past Mach-O buffer ({} bytes)",
+            data.len()
+        )));
+    }
     let mut lcs = Vec::with_capacity(ncmds as usize);
     let mut off = 32usize;
     for i in 0..ncmds {
@@ -487,5 +493,23 @@ mod tests {
             h.extend_from_slice(&v.to_le_bytes());
         }
         assert!(parse(&h).is_err()); // sizeofcmds 8 but no commands
+    }
+
+    #[test]
+    fn parse_rejects_huge_ncmds_before_allocating() {
+        let mut h = Vec::new();
+        for v in [
+            MH_MAGIC_64,
+            CPU_TYPE_ARM64,
+            0,
+            MH_DYLIB,
+            u32::MAX / 8,
+            u32::MAX,
+            0,
+            0,
+        ] {
+            h.extend_from_slice(&v.to_le_bytes());
+        }
+        assert!(parse(&h).is_err());
     }
 }

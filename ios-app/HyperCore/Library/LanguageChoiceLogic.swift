@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// « Langue du jeu » (a game's settings) and « Langue de l'app » (Réglages).  Pure: in the logic tests.
@@ -88,11 +89,11 @@ enum GameLanguageLogic {
 /// (front_ios.m `front_layer_hdr`).  settings.tsv's `DM_HDR` row reaches the engine through `apply_game_settings` (a switch the game's launcher.json offers:
 /// the engine catalogue's row is `always`).
 ///
-/// WHY.  The host the app ships has had HDR output since 0.2.0 (an RGBA16Float extended-range layer on a screen with EDR headroom), but nothing in the app
-/// turned it on: every game ran SDR.
+/// HDR is on for every game unless the player turns it off: the game's own HDR when it renders one, else its picture shown as HDR (BT.2446).  On a screen without
+/// EDR headroom the engine keeps the SDR present whatever the mode.
 enum GameHDRLogic {
     static let key = "DM_HDR"
-    /// `0` Off (the engine's default) · `1` the BT.2446 inverse tone map: an SDR game shown brighter on an HDR screen · `2` the game's own HDR: vi reports
+    /// `0` Off · `1` the BT.2446 inverse tone map: an SDR game shown brighter on an HDR screen · `2` the game's own HDR: vi reports
     /// an HDR screen, so a game that renders HDR itself (Switch 2: Ocarina of Time, Mario Kart World) writes it; a game that never asks gets `1`'s picture
     static let off = "0", toneMap = "1", game = "2"
 
@@ -111,10 +112,13 @@ enum GameHDRLogic {
         return out
     }
 
-    /// The mode the game starts with: the player's when the game offers it, else Off.
+    /// The mode of a game the player chose nothing for: its own HDR when it has one, else the tone map.
+    static func defaultMode(modes: [String]) -> String { modes.contains(game) ? game : toneMap }
+
+    /// The mode the game starts with: the player's when the game offers it, else the default (a game that lost « du jeu » keeps an HDR picture).
     static func effective(chosen: String?, modes: [String]) -> String {
         if let c = chosen, modes.contains(c) { return c }
-        return off
+        return defaultMode(modes: modes)
     }
 
     /// Whether the screen can show more than SDR white (`UIScreen.potentialEDRHeadroom`): 1.0 on an LCD iPhone, where the engine keeps the SDR present anyway.
@@ -185,6 +189,38 @@ enum LauncherRowLogic {
     static func fpsTarget(fps: String?, rows: [String: LauncherRow]) -> String? {
         if let fps, fps != "auto" { return fps }
         return rows["DM_FPS_TARGET"]?.defaultValue
+    }
+}
+
+/// The shape of the picture a game draws when its build can follow the screen (`DM_SCREEN_ASPECT`: the games whose launcher.json offers the row).  The engine reads a
+/// NUMBER (width / height, from 0.85 to 16:9): « Écran » is worked out here, before the boot, from the window the game is shown in.
+enum ScreenShapeLogic {
+    static let key = "DM_SCREEN_ASPECT"
+
+    /// What the engine is given, or nil when the game has no such row.  `chosen` is the player's value (nil: the row's default).
+    /// An iPad's window (4:3, 1.43, 1.52…) gives its own ratio, in landscape whatever way the iPad is held at the start; a screen as wide as 16:9 or wider (iPhone, TV) gives
+    /// `0`, the game's 16:9.  « Portrait plein » on a phone held upright gives the 4:3 picture that fills its width.
+    static func engineValue(chosen: String?, row: LauncherRow?, window: CGSize) -> String? {
+        guard let row else { return nil }
+        let value = chosen.flatMap { row.values.contains($0) ? $0 : nil } ?? row.defaultValue ?? "0"
+        guard value == "auto" || value == "portrait-full" else { return value }
+        guard window.width > 0, window.height > 0 else { return "0" }
+        let ratio = Double(max(window.width, window.height) / min(window.width, window.height))
+        if ratio < 1.77 { return String(format: "%.3f", ratio) }
+        return value == "portrait-full" && window.height > window.width ? "1.333" : "0"
+    }
+
+    /// The screen's own ratio as « Format large » stores it (`2752:2064`), for a screen taller than 16:9 (an iPad); nil elsewhere, where the listed formats do.
+    static func widescreenValue(screen: CGSize) -> String? {
+        let long = Int(max(screen.width, screen.height).rounded()), short = Int(min(screen.width, screen.height).rounded())
+        guard short > 0, Double(long) / Double(short) < 1.7 else { return nil }
+        return "\(long):\(short)"
+    }
+
+    /// A « Format large » value written by `widescreenValue`: two sizes in pixels.
+    static func isScreenRatio(_ value: String) -> Bool {
+        let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+        return parts.count == 2 && parts.allSatisfy { (3...5).contains($0.count) && $0.allSatisfy { $0.isASCII && $0.isNumber } && !$0.hasPrefix("0") }
     }
 }
 

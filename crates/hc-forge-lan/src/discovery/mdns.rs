@@ -219,6 +219,21 @@ fn collect(
 ) {
     for r in &packet.records {
         let key = lower(&r.name);
+        if r.ttl == 0 {
+            match &r.rdata {
+                RData::Ptr(target) if name_eq(&r.name, SERVICE) => {
+                    partial.remove(&lower(target));
+                }
+                RData::Srv { .. } | RData::Txt(_) => {
+                    partial.remove(&key);
+                }
+                RData::A(_) => {
+                    a_records.remove(&key);
+                }
+                RData::Ptr(_) | RData::Other => {}
+            }
+            continue;
+        }
         match &r.rdata {
             RData::Ptr(target) => {
                 if name_eq(&r.name, SERVICE) {
@@ -806,5 +821,36 @@ mod tests {
         assert_eq!(got[0].0, "name");
         assert_eq!(got[0].1, "A = B");
         assert_eq!(got[1].1, "7");
+    }
+
+    #[test]
+    fn goodbye_packet_with_zero_ttl_removes_peer() {
+        let rec = Records {
+            instance: format!("Switch.{SERVICE}"),
+            host: "switch.local".into(),
+            port: 9999,
+            ip: Ipv4Addr::new(192, 168, 1, 42),
+            txt: vec![
+                ("name".into(), "Switch".into()),
+                ("version".into(), "1".into()),
+                ("caps".into(), "1".into()),
+            ],
+        };
+        let mut partial = BTreeMap::new();
+        let mut a_records = BTreeMap::new();
+        let announce = parse_packet(&rec.response(0, TTL)).unwrap();
+        collect(&announce, &mut partial, &mut a_records);
+        assert_eq!(partial.len(), 1);
+        assert_eq!(a_records.len(), 1);
+
+        let goodbye = parse_packet(&rec.response(0, 0)).unwrap();
+        collect(&goodbye, &mut partial, &mut a_records);
+        assert!(partial.is_empty(), "TTL=0 goodbye must remove peer");
+        assert!(a_records.is_empty(), "TTL=0 goodbye must remove A record");
+
+        // A standalone goodbye for an unseen peer must not add it
+        collect(&goodbye, &mut partial, &mut a_records);
+        assert!(partial.is_empty());
+        assert!(a_records.is_empty());
     }
 }

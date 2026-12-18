@@ -197,7 +197,7 @@
 "16 ms" = "16 ms";
 "16:10" = "16:10";
 "16:9" = "16:9";
-"16:9 : conserve toute l'image du jeu" = "16:9：ゲーム画面全体を維持";
+"Toute l'image du jeu, avec des bandes si besoin" = "ゲームの画像全体を表示（必要に応じて黒帯）";
 "19.5:9" = "19.5:9";
 "2 Go" = "2 GB";
 "2 niveaux" = "2 レベル";
@@ -492,7 +492,7 @@
 "Cadence variable" = "可変フレームレート";
 "Cadence équilibrée, cache conservé et gouverneur thermique activés ; options expérimentales coupées." = "バランス型のペース、キャッシュ保持、温度ガバナを有効にし、実験的オプションはオフにします。";
 "Cadrage" = "フレーミング";
-"Cadrage (ajuster / remplir)" = "フレーミング（フィット / フィル）";
+"Cadrage (ajuster / remplir / étirer)" = "フレーミング（フィット / フィル / 引き伸ばし）";
 "Cadrage de l'image" = "画像フレーミング";
 "Calcul de la taille du paquet…" = "パッケージサイズを計算中…";
 "Calcul…" = "計算中…";
@@ -1004,7 +1004,7 @@
 "Image" = "画像";
 "Image %lld" = "画像 %lld";
 "Image complète autonome copiée dans l'IPA (sans prod.keys)." = "自己完結した完全なイメージを IPA にコピーしました（prod.keys なし）。";
-"Image plus lumineuse sur un écran HDR. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement." = "HDR ディスプレイでより明るい画像にします。「自動」はゲームの画像を HDR に変換し、「ゲーム側」はゲーム自身が描画する HDR を使用します（対応するゲームのみ）。バッテリーの消費が少し増えます。次回の起動から適用されます。";
+"Image plus lumineuse sur un écran HDR. Activé par défaut. « Auto » convertit l'image du jeu en HDR ; « Du jeu » utilise le HDR que le jeu dessine lui-même (seulement les jeux qui le gèrent). Consomme un peu plus de batterie. S'applique au prochain lancement." = "HDR ディスプレイでより明るい画像にします。初期設定でオンです。「自動」はゲームの画像を HDR に変換し、「ゲーム側」はゲーム自身が描画する HDR を使用します（対応するゲームのみ）。バッテリーの消費が少し増えます。次回の起動から適用されます。";
 "Images" = "画像";
 "Images par seconde" = "フレームレート";
 "Images par seconde (plafond)" = "フレームレート（上限）";
@@ -1540,7 +1540,8 @@
 "Planifie automatiquement la pré-compilation Metal la nuit sur secteur quand l'%@ est froid." = "%@が冷えていて電源に接続されている夜間に、Metal のプリコンパイルを自動でスケジュールします。";
 "Planifier la préparation des shaders" = "シェーダ準備をスケジュール";
 "Planifié, mais la file de préparation est vide : ajoute un jeu depuis sa page." = "スケジュール済みですが、準備キューが空です：ゲームのページからゲームを追加してください。";
-"Plein" = "フル";
+"Étirée" = "引き伸ばし";
+"Étirer à l'écran" = "画面に合わせて引き伸ばす";
 "Plein écran : remplit l'%@ (bords rognés)" = "フルスクリーン：%@全体に表示（端は切り取り）";
 "Plus grand espace d'adresses" = "より大きなアドレス空間";
 "Plus grand trou : EVA non" = "最大の空き：EVA なし";
@@ -2450,7 +2451,7 @@
 "Équilibré" = "バランス";
 "Étape 2 terminée" = "ステージ2完了";
 "État" = "状態";
-"Étend le ratio 16:9 natif vers un format plus large (expérimental, selon le jeu). Nécessite de reconstruire le jeu (étape 2)." = "ネイティブの16:9アスペクト比をより横長の形式に拡張します（実験的、ゲームによります）。ゲームの再ビルドが必要です（ステージ2）。";
+"Le jeu montre plus de décor, à la forme choisie, au lieu du 16:9 (expérimental, selon le jeu). « Écran » prend la forme de cet iPad. Règle aussi le cadrage sur « Étirée » pour garder les bonnes proportions. Nécessite de reconstruire le jeu (étape 2)." = "16:9 の代わりに、選んだ形でより広い範囲を表示します（実験的、ゲームによります）。「画面」はこの iPad の形に合わせます。正しい比率を保つため、フレーミングも「引き伸ばし」になります。ゲームの再ビルドが必要です（ステージ2）。";
 "×0,5" = "×0.5";
 "×1 : la force voulue par le jeu." = "×1：ゲームが求める強さです。";
 "×1,5" = "×1.5";
@@ -2678,3 +2679,37 @@
 "met en pause ou reprend le préchauffage des pipelines" = "パイプラインの事前準備を一時停止または再開する";
 "couche NVN live, une fois" = "ライブ NVN レイヤ（一度）";
 "écrit la sauvegarde avant la suspension" = "停止前にセーブデータを書き込む";
+"oui, tant que le JIT est actif" = "はい（JIT が有効な間）";
+"oui, sans certificat (%@)" = "はい（証明書なし：%@）";
+"non : aucun certificat importé" = "いいえ：証明書が未インポート";
+"non : certificat expiré" = "いいえ：証明書の期限切れ";
+"non : pas le certificat qui a signé l'app" = "いいえ：アプリに署名した証明書ではありません";
+"non : certificat Distribution" = "いいえ：Distribution 証明書";
+"à confirmer en lançant un jeu" = "ゲームを起動して確認";
+"Ces droits viennent du certificat qui a installé l'app. Dans LiveContainer, ce sont ceux de LiveContainer." = "これらの権限は、アプリのインストールに使った証明書によるものです。LiveContainer 内では LiveContainer の権限になります。";
+
+/* Library/Shelf.swift:829 */
+"« %@ » n'est plus le jeu actif : relance-le pour le préparer." = "「%@」は現在のアクティブなゲームではありません。準備するためにもう一度起動してください。";
+
+/* System/SideStoreCertImport.swift:377 */
+"Ce fichier .p12 est invalide ou illisible : rien n'a été importé, ton certificat actuel est conservé." = "この .p12 ファイルは無効または読み取り不可です。何もインポートされず、現在の証明書が保持されます。";
+
+/* Library/Shelf.swift:727 */
+"Écartement d'un build partiel en cours : réessaie dans un instant." = "部分的なビルドを削除中です。少し待ってからもう一度お試しください。";
+
+/* Library/Shelf.swift:731 */
+"Un export IPA est en cours : attends sa fin avant de lancer un build." = "IPA のエクスポートが進行中です。完了してからビルドを開始してください。";
+
+/* Library/Shelf.swift:750 */
+"Le fichier externe « %@ » est introuvable : réimporte-le ou sélectionne-le à nouveau." = "外部ファイル「%@」が見つかりません。再インポートするかもう一度選択してください。";
+
+/* Library/Shelf.swift:774 */
+"La vérification des shaders du démarrage se termine encore : réessaie dans un instant." = "起動用シェーダーの確認がまだ終了していません。少し待ってからもう一度お試しください。";
+
+/* Library/Shelf.swift:778 */
+"Un export IPA est en cours : attends sa fin avant de lancer un jeu." = "IPA のエクスポートが進行中です。完了してからゲームを起動してください。";
+"Toute l'image sur tout l'écran, un peu déformée" = "画像全体を画面いっぱいに表示（少しゆがみます）";
+"« Ajustée » : toute l'image, avec des bandes noires si l'écran n'a pas sa forme. « Remplie » : tout l'écran, les bords de l'image sont coupés. « Étirée » : toute l'image sur tout l'écran, un peu déformée. Se change aussi pendant la partie." = "「フィット」：画像全体を表示し、画面の形が違う場合は黒帯が入ります。「塗りつぶし」：画面全体に表示し、画像の端は切れます。「引き伸ばし」：画像全体を画面いっぱいに表示し、少しゆがみます。プレイ中にも変更できます。";
+"lit la forme de l'image du jeu" = "ゲーム画像の形を読み取る";
+"lit le cadrage courant" = "現在のフレーミングを読み取る";
+"cadrage ajuster/remplir/étirer, en jeu" = "フレーミング（フィット/フィル/引き伸ばし）、ゲーム中";

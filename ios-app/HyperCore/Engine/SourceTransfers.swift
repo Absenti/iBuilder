@@ -341,12 +341,20 @@ final class UploadStore: ObservableObject {
         while true {
             if cancel.isSet { throw fail(SourceError(text: SourceError.cancelledText)) }
             let n = read(rfd, buf, cap)
-            if n < 0 { throw fail(SourceError(text: String(localized: "lecture interrompue (errno \(errno))"))) }
+            if n < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                throw fail(SourceError(text: String(localized: "lecture interrompue (errno \(err))")))
+            }
             if n == 0 { break }
             var off = 0
             while off < n {
                 let w = write(wfd, buf + off, n - off)
-                if w < 0 { throw fail(named(errno, part.lastPathComponent)) }
+                if w < 0 {
+                    let err = errno
+                    if err == EINTR { continue }
+                    throw fail(named(err, part.lastPathComponent))
+                }
                 off += w
             }
             done += Int64(n)

@@ -551,10 +551,20 @@ fn struct_dedup_outputs(sh: &Shared<'_>, key: &str, outputs: &mut [(String, Vec<
             continue;
         };
         let refl_digest: String = match refl.get(&format!("{stem}.json")) {
-            Some(j) => Sha256::digest(j)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
+            Some(j) => {
+                // Strip per-shader identity fields (`key`, `dm_ctl`) before hashing so structurally identical shaders can merge.
+                let canonical = serde_json::from_slice::<Value>(j).ok().and_then(|mut v| {
+                    let obj = v.as_object_mut()?;
+                    obj.remove("key");
+                    obj.remove("dm_ctl");
+                    Some(dumps(&v, &Opts::COMPACT_SORTED).into_bytes())
+                });
+                let bytes = canonical.as_deref().unwrap_or(j.as_slice());
+                Sha256::digest(bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect()
+            }
             None => "-".into(),
         };
         let k = format!(
@@ -2289,6 +2299,8 @@ fn air_ineligible_reason(
             // A pixel shader reading per-vertex inputs (post.rs per_vertex, `dm_pvN_V`): see is_air_eligible
             (b"vertex_value<", "msl:vertex_value"),
             (b"dm_pv", "msl:dm_pv"),
+            // Metal 4 discard_unify workaround (blend.rs): AIR path does not apply MSL-level discard unification
+            (b"dm_disc", "msl:dm_disc"),
         ];
         for &(pat, label) in MSL_PATTERNS {
             // a hull kernel's [[buffer(25)]] / [[buffer(27)]] are the engine's capture records and patch outputs
@@ -2747,6 +2759,11 @@ fn tess_lower_for_air(stage: &str, spv: &[u8], refl: Option<&Value>) -> Result<V
         }
         Ok(low)
     } else {
+        if let Some(mask) = t.get("md_mask").and_then(|v| v.as_u64())
+            && (mask & 0xf) != 0xf
+        {
+            return Err("ds:md_partial".into());
+        }
         let Some(md) = t
             .get("md")
             .and_then(|v| v.as_u64())

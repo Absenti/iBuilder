@@ -22,9 +22,14 @@ enum RunJournal {
 
     /// `bootOnly`: a game's boot (Play), not a build: the marker says `bootonly=1`, so a kill during play is judged as the game's end (the
     /// flag doctor, the engine host on trial) and never offered as a build to resume.
-    static func begin(game: String?, bootOnly: Bool = false) {
+    static func begin(game: String?, bootOnly: Bool = false, content: String? = nil) {
         let rc = ibuilder_begin_run(docs.path, game ?? "", bootOnly ? 1 : 0)
         if rc != 0 { app("le marqueur de run n'a pas pu être écrit (code \(rc))") }
+        if let content, !content.isEmpty,
+           let existing = try? String(contentsOf: marker, encoding: .utf8) {
+            let suffix = existing.hasSuffix("\n") ? "content=\(content)\n" : "\ncontent=\(content)\n"
+            try? (existing + suffix).write(to: marker, atomically: true, encoding: .utf8)
+        }
         app("run commencé (pid \(ProcessInfo.processInfo.processIdentifier))")
     }
 

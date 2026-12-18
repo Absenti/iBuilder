@@ -113,7 +113,16 @@ struct ExportPlanInfo: Equatable {
 final class IPAExport: ObservableObject {
     @Published private(set) var plan: ExportPlanInfo?
     @Published private(set) var planError: String?
-    @Published private(set) var running = false
+    /// Shared count of in-flight IPA exports so builds and plays never mutate Documents while an export copies it.
+    private static var activeExports = 0
+    static var isExporting: Bool { activeExports > 0 }
+
+    @Published private(set) var running = false {
+        didSet {
+            guard running != oldValue else { return }
+            Self.activeExports = max(0, Self.activeExports + (running ? 1 : -1))
+        }
+    }
     /// the game's slot is being swapped in so that the plan and the export read it (« Préparation du jeu… »)
     @Published private(set) var preparing = false
     @Published private(set) var phase = ""

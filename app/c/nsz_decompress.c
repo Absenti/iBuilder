@@ -278,9 +278,16 @@ int gameapp_nsz_to_nsp(const char *src, const char *dst, char *err, int errlen, 
     if (e == NULL || strs == NULL || raw == NULL || read_at(in, 16, raw, 0x18 * (size_t) n) != 0 || read_at(in, 16 + 0x18 * (uint64_t) n, strs, ssz) != 0) {
         free(raw); fail(err, errlen, "short PFS0 header"); goto done;
     }
+    size_t total_names = 0;
     for (uint32_t i = 0; i < n; i++) {
         e[i].offset = le64(raw + 0x18 * i); e[i].size = le64(raw + 0x18 * i + 8); e[i].name_off = le32(raw + 0x18 * i + 16);
         if (e[i].name_off >= ssz) { free(raw); fail(err, errlen, "PFS0 entry %u has no name", i); goto done; }
+        size_t avail = (size_t) (ssz - e[i].name_off);
+        size_t nlen = strnlen(strs + e[i].name_off, avail) + 1;
+        if (nlen > 4096 || total_names > (16u << 20) - nlen) {
+            free(raw); fail(err, errlen, "PFS0 output string table too large"); goto done;
+        }
+        total_names += nlen;
         e[i].name = strdup(strs + e[i].name_off);
         if (e[i].name == NULL) { free(raw); fail(err, errlen, "no memory"); goto done; }
         e[i].ncz = has_suffix(e[i].name, ".ncz");
@@ -300,9 +307,17 @@ int gameapp_nsz_to_nsp(const char *src, const char *dst, char *err, int errlen, 
     }
 
     /* The output header: same entries, .ncz renamed .nca, names padded so the data starts on 0x20. Sizes and offsets are
-     * written once every NCA has been rebuilt (they are only known then). */
+     * written once every NCA has been rebuilt (they are only known then).
+     * Guard against aliased name_off entries multiplying a 1 MiB string table across 4096 entries (4 GiB calloc / u32 wrap). */
     size_t names = 0;
-    for (uint32_t i = 0; i < n; i++) names += strlen(e[i].name) + 1;
+    for (uint32_t i = 0; i < n; i++) {
+        size_t nlen = strlen(e[i].name) + 1;
+        if (nlen > 4096 || names > (16u << 20) - nlen) {
+            fail(err, errlen, "PFS0 output string table too large");
+            goto done;
+        }
+        names += nlen;
+    }
     size_t hsize = 16 + 0x18 * (size_t) n + names;
     size_t padded = (hsize + 0x1f) & ~(size_t) 0x1f;
     hdr = calloc(1, padded);

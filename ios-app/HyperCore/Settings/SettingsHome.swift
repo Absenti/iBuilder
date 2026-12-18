@@ -47,6 +47,7 @@ struct SettingsHome: View {
     @State private var storage = StorageBar()
     /// the app language chosen in the « Langue » row (nil: « Système »), and whether the running app still shows another one
     @State private var identity = -1
+    @State private var identityGeneration = 0
     @State private var info = ibuilder_address_space()
     @State private var haveInfo = false
     @State private var confirmClear = false
@@ -76,14 +77,16 @@ struct SettingsHome: View {
                         }
                     }
                     SettingsSearchField(query: $query)
+                    // `AnyView`, here and in `found`: the nested type of the whole screen took more than the 1 MB stack an iPhone gives the main
+                    // thread (the simulator gives 8 MB), so the app crashed at launch in the Swift runtime. Keep each section erased.
                     if searching {
-                        searchResults
+                        AnyView(searchResults)
                     } else {
-                        tiles
-                        storageCard
-                        buildGroup
-                        sourcesCard
-                        diagnostics
+                        AnyView(tiles)
+                        AnyView(storageCard)
+                        AnyView(buildGroup)
+                        AnyView(sourcesCard)
+                        AnyView(diagnostics)
                     }
                     Text("Tes propres jeux et clés uniquement. Rien n'est inclus ni envoyé, sauf les sources NAS/iCloud que tu actives.")
                         .font(Theme.body(12)).foregroundStyle(Theme.dim)
@@ -116,7 +119,10 @@ struct SettingsHome: View {
             }
         }
         .onAppear { reload() }
-        .onReceive(NotificationCenter.default.publisher(for: .identityDidChange)) { _ in reload() }
+        .onReceive(NotificationCenter.default.publisher(for: .identityDidChange)) { _ in
+            identityGeneration &+= 1
+            reload()
+        }
         .onChange(of: isActive) { _, active in if active { reload() } }
         .onChange(of: showAdvanced) { _, shown in if !shown { advancedSection = nil; reload() } }
         .onChange(of: optimizeRequest.pending, initial: true) { _, asked in if asked { showAdvanced = true } }
@@ -160,6 +166,7 @@ struct SettingsHome: View {
         return LazyVGrid(columns: cols, spacing: 12) {
             tile(String(localized: "Clés"), "key.fill", library.keysPresent ? String(localized: "Importées") : String(localized: "Manquantes"), library.keysPresent ? Theme.ok : Theme.error,
                  library.keysPresent ? String(localized: "prod.keys, sur cet \(DeviceCompat.deviceWord) seulement") : String(localized: "Touche pour importer ton prod.keys")) { page = "cles" }
+            let _ = identityGeneration
             let profileWarn = SigningInspector.current.isExpired || SigningInspector.current.isExpiringSoon
             let certEval = CertTeamCheck.evaluate(identityPresent: identity == 1, metadata: CertTeamCheck.loadMetadata())
             let certTone: Color = (certEval.health.isProblem || profileWarn) ? Theme.warn : (certEval.health.isHealthy ? Theme.ok : Theme.muted)
@@ -184,11 +191,13 @@ struct SettingsHome: View {
             tile(String(localized: "Certificat"), "checkmark.seal.fill", certValue, certTone,
                  certNote) { showAdvanced = true }
             let availBytes = ibuilder_available_bytes()
-            tile(String(localized: "Mémoire étendue"), "memorychip.fill", haveInfo ? (info.increased_memory == 1 ? String(localized: "Oui") : String(localized: "Non")) : "—",
-                 haveInfo && info.increased_memory == 1 ? Theme.ok : Theme.warn,
+            let incMem = SigningInspector.current.increasedMemory(file: haveInfo ? info.increased_memory : -1)
+            let extVA = SigningInspector.current.extendedAddressing(file: haveInfo ? info.extended : -1)
+            tile(String(localized: "Mémoire étendue"), "memorychip.fill", incMem.map { $0 ? String(localized: "Oui") : String(localized: "Non") } ?? "—",
+                 incMem == true ? Theme.ok : Theme.warn,
                  availBytes > 0 ? String(localized: "Ce qu'iOS laisse au jeu : \(byteText(availBytes))") : String(localized: "Ce qu'iOS laisse au jeu")) { page = "cles" }
-            tile(String(localized: "Adressage étendu"), "gauge.with.dots.needle.67percent", haveInfo ? byteText(Int64(info.largest)) : "—", haveInfo && info.extended == 1 ? Theme.ok : Theme.accent,
-                 haveInfo ? (info.extended == 1 ? String(localized: "Plus grand trou : EVA oui") : String(localized: "Plus grand trou : EVA non")) : String(localized: "Indisponible ici")) { page = "cles" }
+            tile(String(localized: "Adressage étendu"), "gauge.with.dots.needle.67percent", haveInfo ? byteText(Int64(info.largest)) : "—", extVA == true ? Theme.ok : Theme.accent,
+                 haveInfo ? (extVA == true ? String(localized: "Plus grand trou : EVA oui") : String(localized: "Plus grand trou : EVA non")) : String(localized: "Indisponible ici")) { page = "cles" }
         }
     }
 
@@ -542,17 +551,19 @@ struct SettingsHome: View {
 
     /// A setting of the screen: always there without a search, else only when one of its texts matches.
     /// `names`: proper names it is also looked up by and that are not on its row, the same in every language.
-    @ViewBuilder private func found<V: View>(_ title: LocalizedStringKey, _ caption: LocalizedStringKey? = nil, _ more: LocalizedStringKey? = nil,
-                                             names: [String] = [], @ViewBuilder _ content: () -> V) -> some View {
+    /// Type-erased, so a list of rows stays a shallow type (see `body`).
+    private func found<V: View>(_ title: LocalizedStringKey, _ caption: LocalizedStringKey? = nil, _ more: LocalizedStringKey? = nil,
+                                names: [String] = [], @ViewBuilder _ content: () -> V) -> AnyView {
         if !searching {
-            content()
+            return AnyView(content())
         } else if SettingsSearchLogic.matches(query, texts: title.searchTexts + (caption?.searchTexts ?? []) + (more?.searchTexts ?? []) + names) {
-            VStack(spacing: 0) {
+            return AnyView(VStack(spacing: 0) {
                 content()
                 Hairline()
             }
-            .preference(key: SettingsMatchCount.self, value: 1)
+            .preference(key: SettingsMatchCount.self, value: 1))
         }
+        return AnyView(EmptyView())
     }
 
     /// A page or a card found by the search: one row that opens it.
@@ -973,8 +984,10 @@ struct KeysPage: View {
     @State private var info = ibuilder_address_space()
     @State private var haveInfo = false
     @State private var identity = 0
+    @State private var identityGeneration = 0
 
     var body: some View {
+        let _ = identityGeneration
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Clés et certificat").font(Theme.display(28, .bold)).foregroundStyle(Theme.text)
@@ -983,13 +996,17 @@ struct KeysPage: View {
                     let certEval = CertTeamCheck.evaluate(identityPresent: identity == 1, metadata: CertTeamCheck.loadMetadata())
                     let certDot: Mark = certEval.health.isHealthy ? .good : (certEval.health.isProblem ? .bad : .none)
                     check(certDot, Text("Certificat de signature"), certEval.label)
+                    let play = CertTeamCheck.playInApp(health: identity < 0 ? .presentUnknown : certEval.health, relaxedEnv: String(cString: gameapp_relaxed_signing_env()))
+                    check(play.can == true ? .good : (play.can == false ? .bad : .warn), Text(verbatim: "Play in iBuilder"), play.label)
                     if let exp = SigningInspector.current.expirationSummary {
                         check((SigningInspector.current.isExpired || SigningInspector.current.isExpiringSoon) ? .bad : .good,
                               Text("Expiration du profil"), exp)
                     }
-                    let incMem = (haveInfo && info.increased_memory == 1) || SigningInspector.current.hasIncreasedMemoryLimit == true
-                    check(incMem ? .good : .warn, Text("Mémoire augmentée"), incMem ? String(localized: "oui") : (haveInfo ? String(localized: "non") : SigningInspector.current.increasedMemorySummary))
-                    check(haveInfo && info.extended == 1 ? .good : .none, Text("Adressage étendu"), haveInfo ? (info.extended == 1 ? String(localized: "oui") : String(localized: "non")) : String(localized: "indisponible ici"))
+                    let signing = SigningInspector.current
+                    let incMem = signing.increasedMemory(file: haveInfo ? info.increased_memory : -1)
+                    let extVA = signing.extendedAddressing(file: haveInfo ? info.extended : -1)
+                    check(incMem == true ? .good : .warn, Text("Mémoire augmentée"), SigningInspector.Status.entitlementSummary(incMem))
+                    check(extVA == true ? .good : .warn, Text("Adressage étendu"), SigningInspector.Status.entitlementSummary(extVA))
                     let availBytes = ibuilder_available_bytes()
                     check(.none, Text("Plafond mémoire"), availBytes > 0 ? byteText(availBytes) : "—")
                     check(.none, Text("Plus grand espace d'adresses"), haveInfo ? byteText(Int64(info.largest)) : "—")
@@ -1026,6 +1043,7 @@ struct KeysPage: View {
         .onReceive(NotificationCenter.default.publisher(for: .identityDidChange)) { _ in
             var len = 0
             identity = Int(gameapp_identity_status(&len))
+            identityGeneration &+= 1
         }
         .safeFileImporter(isPresented: $importing, allowedContentTypes: [.data, .plainText]) { result in
             guard case .success(let url) = result else { return }

@@ -35,6 +35,7 @@
 #include <unistd.h>
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <Security/Security.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -43,9 +44,11 @@
 #include "ibuilder.h"
 #include "inapp_shim.h"   /* sign/inapp_shim.h -- the zsign adapter */
 #include "relaxed_signing.h"
+#include "host_profile.h"
 
 #if !TARGET_OS_SIMULATOR
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);   /* libproc.h is not in the iOS SDK */
 #endif
 
 /* ---- one line into Documents/gameapp.chain.log (one open per line: usable at any point of a launch) ----------------------------------------- */
@@ -205,37 +208,182 @@ static void provision_path(char *out, size_t n)
     }
 }
 
+/* The whole file in memory, or NULL (absent, empty, unreadable). */
+static uint8_t *file_copy(const char *path, size_t *len)
+{
+    *len = 0;
+    struct stat st;
+    if (path[0] == 0 || stat(path, &st) != 0 || st.st_size <= 0) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return NULL;
+    uint8_t *data = malloc((size_t) st.st_size);
+    if (data) *len = fread(data, 1, (size_t) st.st_size, f);
+    fclose(f);
+    if (*len == 0) { free(data); return NULL; }
+    return data;
+}
+
+static CFDictionaryRef plist_dict_copy(const uint8_t *xml, size_t len)
+{
+    CFDataRef data = xml ? CFDataCreate(NULL, xml, (CFIndex) len) : NULL;
+    if (data == NULL) return NULL;
+    CFPropertyListRef pl = CFPropertyListCreateWithData(NULL, data, 0, NULL, NULL);
+    CFRelease(data);
+    if (pl && CFGetTypeID(pl) != CFDictionaryGetTypeID()) { CFRelease(pl); pl = NULL; }
+    return (CFDictionaryRef) pl;
+}
+
+/* The process's own rights as the kernel holds them (XML plist, malloc'ed) and its team; NULL when it has no team (an ad hoc or simulator install). */
+static uint8_t *process_entitlements_copy(size_t *len, char *team, size_t team_cap)
+{
+    *len = 0; team[0] = 0;
+#if TARGET_OS_SIMULATOR
+    (void) team_cap;
+    return NULL;
+#else
+    size_t cap = 256u << 10;
+    uint8_t *buf = calloc(1, cap), *out = NULL;
+    if (buf == NULL) return NULL;
+    size_t n = 0;
+    const uint8_t *xml = csops(getpid(), CS_OPS_ENTITLEMENTS_BLOB, buf, cap) == 0 ? entitlements_blob_xml(buf, cap, &n) : NULL;
+    CFDictionaryRef d = plist_dict_copy(xml, n);
+    if (d) {
+        CFTypeRef t = CFDictionaryGetValue(d, CFSTR("com.apple.developer.team-identifier"));
+        if (t && CFGetTypeID(t) == CFStringGetTypeID() && !CFStringGetCString((CFStringRef) t, team, (CFIndex) team_cap, kCFStringEncodingUTF8)) team[0] = 0;
+        CFRelease(d);
+    }
+    if (team[0] != 0 && (out = malloc(n)) != NULL) { memcpy(out, xml, n); *len = n; }
+    free(buf);
+    return out;
+#endif
+}
+
+/* The profile's dict (public data: team, expiry, certificates), or NULL. */
+static CFDictionaryRef profile_dict_copy(const uint8_t *prov, size_t len)
+{
+    size_t n = 0;
+    const uint8_t *xml = profile_xml(prov, len, &n);
+    return plist_dict_copy(xml, n);
+}
+
+#if !TARGET_OS_SIMULATOR
+static int profile_has_team(const uint8_t *prov, size_t len, const char *team)
+{
+    CFDictionaryRef d = profile_dict_copy(prov, len);
+    CFTypeRef teams = d ? CFDictionaryGetValue(d, CFSTR("TeamIdentifier")) : NULL;
+    CFStringRef want = CFStringCreateWithCString(NULL, team, kCFStringEncodingUTF8);
+    int has = teams && want && CFGetTypeID(teams) == CFArrayGetTypeID()
+        && CFArrayContainsValue((CFArrayRef) teams, CFRangeMake(0, CFArrayGetCount((CFArrayRef) teams)), want);
+    if (want) CFRelease(want);
+    if (d) CFRelease(d);
+    return has;
+}
+
+/* LiveContainer's own bundle ("" elsewhere): +[NSBundle lcMainBundle] is private to it, so every step is checked. */
+static void live_container_profile_path(char *out, size_t n)
+{
+    out[0] = 0;
+    Class cls = objc_getClass("NSBundle");
+    SEL main_sel = sel_registerName("lcMainBundle"), path_sel = sel_registerName("bundlePath");
+    if (cls == Nil || !class_respondsToSelector(object_getClass((id) cls), main_sel)) return;
+    id bundle = ((id (*)(id, SEL)) objc_msgSend)((id) cls, main_sel);
+    if (bundle == nil || !class_respondsToSelector(object_getClass(bundle), path_sel)) return;
+    id path = ((id (*)(id, SEL)) objc_msgSend)(bundle, path_sel);
+    char dir[PATH_MAX];
+    if (path == nil || !CFStringGetCString((CFStringRef) path, dir, sizeof dir, kCFStringEncodingUTF8)) return;
+    int w = snprintf(out, n, "%s/embedded.mobileprovision", dir);
+    if (w < 0 || (size_t) w >= n) out[0] = 0;
+}
+#endif
+
+/* The profile iOS checks this process against: this bundle's, else (a LiveContainer guest has none) the one beside the executable the kernel started,
+ * when it is of the process's team. *from says which, for the log. NULL: none. */
+static uint8_t *signing_profile_copy(const char *team, size_t *len, const char **from)
+{
+    char path[PATH_MAX];
+    provision_path(path, sizeof path);
+    *from = "this bundle";
+    size_t bundleLen = 0;
+    uint8_t *bundleProv = file_copy(path, &bundleLen);
+#if !TARGET_OS_SIMULATOR
+    if (bundleProv != NULL && (team[0] == 0 || profile_has_team(bundleProv, bundleLen, team))) {
+        *len = bundleLen;
+        return bundleProv;
+    }
+    if (team[0] != 0) {
+        for (int i = 0; i < 2; i++) {
+            if (i == 0) {
+                char exe[4 * PATH_MAX] = {0};   /* PROC_PIDPATHINFO_MAXSIZE */
+                if (proc_pidpath(getpid(), exe, sizeof exe) <= 0 || host_profile_path(exe, path, sizeof path) != 0) continue;
+                *from = "the host app (process path)";
+            } else {
+                live_container_profile_path(path, sizeof path);
+                *from = "the host app (LiveContainer)";
+            }
+            uint8_t *prov = file_copy(path, len);
+            if (prov == NULL) continue;
+            if (profile_has_team(prov, *len, team)) {
+                free(bundleProv);
+                return prov;
+            }
+            logln("[gameapp] identity: the profile of %s is not of team %s: not used", *from, team);
+            free(prov);
+            *len = 0;
+        }
+    }
+    if (bundleProv != NULL) {
+        *from = "this bundle";
+        *len = bundleLen;
+        return bundleProv;
+    }
+    *len = 0;
+    return NULL;
+#else
+    (void) team;
+    *len = bundleLen;
+    return bundleProv;
+#endif
+}
+
+/* What decides whether iOS will accept the signature, in one line of public facts: the certificate's short fingerprint, and whether the profile lists it. */
+static void log_certificate(const uint8_t *p12, size_t p12Len, const char *pass, const uint8_t *prov, size_t provLen, const char *team)
+{
+    unsigned char der[16384];
+    int derLen = 0;
+    char err[256] = {0}, hex[9] = "?";
+    if (nxpocket_p12_certificate(p12, (int) p12Len, pass, der, (int) sizeof der, &derLen, err, (int) sizeof err) != 0) {
+        logln("[gameapp] identity: the certificate could not be read for the log: %s", err);
+        return;
+    }
+    unsigned char sha[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(der, (CC_LONG) derLen, sha);
+    snprintf(hex, sizeof hex, "%02x%02x%02x%02x", sha[0], sha[1], sha[2], sha[3]);
+    const char *listed = "no profile";
+    CFDictionaryRef d = prov ? profile_dict_copy(prov, provLen) : NULL;
+    CFTypeRef certs = d ? CFDictionaryGetValue(d, CFSTR("DeveloperCertificates")) : NULL;
+    CFDataRef mine = CFDataCreate(NULL, der, derLen);
+    if (prov) listed = "unknown";
+    if (mine && certs && CFGetTypeID(certs) == CFArrayGetTypeID())
+        listed = CFArrayContainsValue((CFArrayRef) certs, CFRangeMake(0, CFArrayGetCount((CFArrayRef) certs)), mine) ? "yes" : "NO (iOS will refuse the game)";
+    logln("[gameapp] identity: process team %s, certificate %s, listed in the profile: %s", team[0] ? team : "?", hex, listed);
+    if (mine) CFRelease(mine);
+    if (d) CFRelease(d);
+}
+
 static int export_cancel_cb(void *user)
 {
     (void) user;
     return ibuilder_export_is_cancelled();
 }
 
-/* The device identity path: optional embedded.mobileprovision + the Keychain .p12, both in memory (no secret file).
- * A framework does not need a provisioning profile (e.g. under LiveContainer, where the guest bundle has none): when
- * embedded.mobileprovision is absent, zsign signs with the .p12 alone and reads TeamId from the certificate's Subject OU.
- * rc: 0 signed, 11 unreadable profile or OOM, 12 no certificate, 13 the item carries no .p12, 14 the passphrase does not
- * fit the buffer or is not a string, 20 zsign refused, 21 cancelled. */
-static int device_identity_sign(const char *framework, const char *exe, const char *identifier)
+/* device_identity_sign once the profile or the entitlements are known: reads the .p12 and signs. */
+static int device_identity_sign_with(const char *framework, const char *exe, const char *identifier, const uint8_t *prov, size_t provLen,
+                                     const uint8_t *ent, size_t entLen, const char *team)
 {
-    char profPath[4096];
-    provision_path(profPath, sizeof profPath);
-    struct stat pst;
-    uint8_t *prov = NULL; size_t provLen = 0;
-    if (profPath[0] != 0 && stat(profPath, &pst) == 0) {
-        FILE *pf = fopen(profPath, "rb");
-        if (pf) { prov = malloc((size_t) pst.st_size); if (prov) provLen = fread(prov, 1, (size_t) pst.st_size, pf); fclose(pf); }
-        if (prov == NULL || provLen == 0) { free(prov); return 11; }
-        logln("[gameapp] identity: embedded.mobileprovision %zu bytes, in memory (never a file)", provLen);
-    } else {
-        logln("[gameapp] identity: no embedded.mobileprovision in bundle, signing framework with .p12 only");
-    }
-
     int where = 0;
     CFTypeRef item = identity_blob_copy(&where);
     if (item == NULL) {
         logln("[gameapp] identity: no certificate in the Keychain (nor in the protected file)");
-        free(prov);
         return 12;
     }
     if (where == 2) logln("[gameapp] identity: read from the protected file (this install's Keychain refused it)");
@@ -245,7 +393,6 @@ static int device_identity_sign(const char *framework, const char *exe, const ch
     if (blob == NULL) {
         logln("[gameapp] identity: no memory to read the certificate item (%ld bytes)", (long) blobLen);
         CFRelease(item);
-        free(prov);
         return 11;
     }
     CFDataGetBytes(data, CFRangeMake(0, blobLen), blob);
@@ -254,7 +401,7 @@ static int device_identity_sign(const char *framework, const char *exe, const ch
     if (blobData == NULL) {
         logln("[gameapp] identity: no memory to read the certificate item (%ld bytes)", (long) blobLen);
         memset(blob, 0, (size_t) blobLen);
-        free(blob); free(prov);
+        free(blob);
         return 11;
     }
     CFPropertyListRef pl = CFPropertyListCreateWithData(NULL, blobData, 0, NULL, NULL);
@@ -270,7 +417,7 @@ static int device_identity_sign(const char *framework, const char *exe, const ch
             logln("[gameapp] identity: the .p12's passphrase in the item is not a string: not signing with a wrong one");
             memset(pass, 0, sizeof pass);
             CFRelease(pl);
-            free(blob); free(prov);
+            free(blob);
             return 14;
         }
         /* A passphrase that does not fit the buffer (511 bytes of UTF-8) used to be handed over cut or empty, and zsign then said "wrong password" with no hint why: refuse, and say so. */
@@ -278,28 +425,58 @@ static int device_identity_sign(const char *framework, const char *exe, const ch
             logln("[gameapp] identity: the .p12's passphrase is longer than %zu bytes of UTF-8 (or cannot be converted): not signing with a wrong one", sizeof pass - 1);
             memset(pass, 0, sizeof pass);
             CFRelease(pl);
-            free(blob); free(prov);
+            free(blob);
             return 14;
         }
     }
     if (p12 == NULL || p12Len == 0) {
         if (pl) CFRelease(pl);
-        free(blob); free(prov);
+        free(blob);
         return 13;
     }
     logln("[gameapp] identity: .p12 read from the Keychain, %zu bytes, in memory only", p12Len);
 
+    log_certificate(p12, p12Len, pass, prov, provLen, team);
     char err[1024] = {0};
     int rc = nxpocket_zsign_sign_memory_cancellable(p12, (int) p12Len, pass, prov, (int) provLen,
-                                                    NULL, 0, framework, exe, identifier,
+                                                    ent, (int) entLen, framework, exe, identifier,
                                                     export_cancel_cb, NULL, err, (int) sizeof err);
     logln("[gameapp] nxpocket_zsign_sign_memory -> %d%s%s", rc, err[0] ? ": " : "", err);
     if (pl) CFRelease(pl);
     free(blob);
-    free(prov);
     memset(pass, 0, sizeof pass);
     if (rc == NXPOCKET_SIGN_CANCELLED) return 21;
     return rc == 0 ? 0 : 20;
+}
+
+/* The device identity path: a provisioning profile + the Keychain .p12, both in memory (no secret file).
+ * iOS loads a framework from outside the .app only when it carries the app's identifier AND the app's entitlements (probe 5C, inapp_shim.h), so the rights
+ * have to come from somewhere: this bundle's profile, the host app's one under LiveContainer (signing_profile_copy), or, with no profile to read, the
+ * process's own entitlements from the kernel. With none of them zsign signs with the .p12 alone, which only a relaxed environment accepts.
+ * rc: 0 signed, 11 unreadable profile or OOM, 12 no certificate, 13 the item carries no .p12, 14 the passphrase does not
+ * fit the buffer or is not a string, 20 zsign refused, 21 cancelled. */
+static int device_identity_sign(const char *framework, const char *exe, const char *identifier)
+{
+    char team[32] = {0}, profPath[4096];
+    size_t entLen = 0, provLen = 0;
+    const char *from = "";
+    uint8_t *ent = process_entitlements_copy(&entLen, team, sizeof team);
+    uint8_t *prov = signing_profile_copy(team, &provLen, &from);
+    struct stat pst;
+    provision_path(profPath, sizeof profPath);
+    if (prov == NULL && profPath[0] != 0 && stat(profPath, &pst) == 0) { free(ent); return 11; }
+    if (prov != NULL) {
+        free(ent); ent = NULL; entLen = 0;   /* the profile's own rights are written */
+        logln("[gameapp] identity: embedded.mobileprovision of %s, %zu bytes, in memory (never a file)", from, provLen);
+    } else if (ent != NULL) {
+        logln("[gameapp] identity: no embedded.mobileprovision, signing with this process's entitlements (%zu bytes)", entLen);
+    } else {
+        logln("[gameapp] identity: no embedded.mobileprovision and no entitlements to read, signing framework with .p12 only");
+    }
+    int rc = device_identity_sign_with(framework, exe, identifier, prov, provLen, ent, entLen, team);
+    free(ent);
+    free(prov);
+    return rc;
 }
 
 /* 0 = no item, 1 = an item holding a .p12 (+ passphrase). *p12Len, when asked for, is the .p12's size: the certificate itself is never read out here. */
@@ -432,6 +609,16 @@ static const char *detect_relaxed_signing_env(void)
 }
 #endif
 
+const char *gameapp_relaxed_signing_env(void)
+{
+#if TARGET_OS_SIMULATOR
+    return "";
+#else
+    const char *env = detect_relaxed_signing_env();
+    return env ? env : "";
+#endif
+}
+
 static int sign_cb(void *user, const char *framework_dir, const char *exe, char *mode, int mode_cap, char *identifier, int identifier_cap,
                    char *err, int err_cap)
 {
@@ -445,15 +632,27 @@ static int sign_cb(void *user, const char *framework_dir, const char *exe, char 
     }
     fill(identifier, identifier_cap, ident);
     if (err && err_cap > 0) err[0] = 0;
-    char prof[4096];
-    provision_path(prof, sizeof prof);
-    struct stat pst;
-    int has_prof = (prof[0] != 0 && stat(prof, &pst) == 0);
     int has_identity = (gameapp_identity_where() != 0);
     ibuilder_set_has_signing_cert(has_identity ? 1 : 0);
     if (has_identity) {
-        fill(mode, mode_cap, has_prof ? "device(zsign, in-memory .p12)" : "device(zsign, in-memory .p12, no profile)");
-        return device_identity_sign(framework_dir, exe, ident);
+        fill(mode, mode_cap, "device(zsign, in-memory .p12)");   /* where the rights come from is in the log */
+        int rc = device_identity_sign(framework_dir, exe, ident);
+#if !TARGET_OS_SIMULATOR
+        if (rc == 11 || rc == 13 || rc == 14 || rc == 20) {
+            const char *relaxed = detect_relaxed_signing_env();
+            if (relaxed != NULL) {
+                logln("[gameapp] identity sign failed (rc=%d), falling back to ad hoc in relaxed environment (%s)", rc, relaxed);
+                char m[128];
+                snprintf(m, sizeof m, "adhoc(zsign, cert fallback, relaxed: %s)", relaxed);
+                fill(mode, mode_cap, m);
+                char e[1024] = {0};
+                int arc = nxpocket_sign_adhoc_cancellable(framework_dir, exe, ident, export_cancel_cb, NULL, e, (int) sizeof e);
+                fill(err, err_cap, e);
+                return arc == NXPOCKET_SIGN_CANCELLED ? 21 : arc;
+            }
+        }
+#endif
+        return rc;
     }
 #if TARGET_OS_SIMULATOR
     fill(mode, mode_cap, "adhoc(zsign, no certificate)");
@@ -522,7 +721,7 @@ int gameapp_sign_adhoc(void *user, const char *framework_dir, const char *exe, c
 }
 
 /* "Sign again to play": a framework a build signed ad hoc because no .p12 was here (export only) is signed again with the identity the player has imported since, the way stage 4b
- * signs (device_identity_sign: optional embedded.mobileprovision + the Keychain .p12, in memory). No rebuild: the Mach-O, its Info.plist and its rewritten modules stay as they are. rc as
+ * signs (device_identity_sign: the profile + the Keychain .p12, in memory). No rebuild: the Mach-O, its Info.plist and its rewritten modules stay as they are. rc as
  * device_identity_sign: 0 signed, 11 unreadable, 12 no certificate, 13 no .p12, 14 the passphrase does not fit, 20 zsign refused, 21 cancelled. The app rewrites the stamp on 0. */
 int gameapp_sign_framework_again(const char *framework_dir, const char *exe)
 {

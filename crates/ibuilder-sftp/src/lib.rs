@@ -556,6 +556,7 @@ pub fn download(
         let cfg = russh_sftp::client::Config {
             max_packet_len: READ_PACKET,
             max_concurrent_reads: READ_WINDOW,
+            request_timeout_secs: 120,
             ..Default::default()
         };
         let (h, sftp) = session_with(login, cfg).await?;
