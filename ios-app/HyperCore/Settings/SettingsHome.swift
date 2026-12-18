@@ -1048,10 +1048,13 @@ struct KeysPage: View {
         .safeFileImporter(isPresented: $importing, allowedContentTypes: [.data, .plainText]) { result in
             guard case .success(let url) = result else { return }
             let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+                if TempSweepLogic.isInTemp(url) { try? FileManager.default.removeItem(at: url) }
+            }
             do {
-                let data = try Data(contentsOf: url)
-                guard String(decoding: data.prefix(200_000), as: UTF8.self).contains("master_key") else {
+                guard let data = Engine.readCappedData(at: url, maxBytes: 262_144),
+                      String(decoding: data, as: UTF8.self).contains("master_key") else {
                     message = String(localized: "Ce fichier ne ressemble pas à un prod.keys (aucune ligne master_key).")
                     return
                 }

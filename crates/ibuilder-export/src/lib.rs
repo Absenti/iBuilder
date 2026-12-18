@@ -504,6 +504,10 @@ fn player_info_plist(src: &Value, id: &str, name: &str, tid: &str, icons: bool) 
         "UTImportedTypeDeclarations",
         "BGTaskSchedulerPermittedIdentifiers",
         "UIBackgroundModes",
+        // Never expose the exported game's Documents folder, Bonjour discovery, or maintainer report email.
+        "UIFileSharingEnabled",
+        "NSBonjourServices",
+        "IBNXReportEmail",
         // LiveContainer's own notes about the guest (see is_live_container_file)
         "LCDataUUID",
         "LCContainers",
@@ -2199,9 +2203,21 @@ mod tests {
             "LSApplicationQueriesSchemes",
             Value::Array(vec![Value::String("sidestore".into())]),
         );
+        src.set("UIFileSharingEnabled", Value::Bool(true));
+        src.set(
+            "NSBonjourServices",
+            Value::Array(vec![Value::String("_ibuildernx._tcp".into())]),
+        );
+        src.set(
+            "IBNXReportEmail",
+            Value::String("maintainer@example.com".into()),
+        );
         let out = player_info_plist(&src, "dev.ibuildernx.game.0100", "Game", "0100", false);
         assert!(out.get("CFBundleURLTypes").is_none());
         assert!(out.get("LSApplicationQueriesSchemes").is_none());
+        assert!(out.get("UIFileSharingEnabled").is_none());
+        assert!(out.get("NSBonjourServices").is_none());
+        assert!(out.get("IBNXReportEmail").is_none());
     }
 
     #[test]

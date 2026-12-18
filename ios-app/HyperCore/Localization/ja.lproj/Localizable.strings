@@ -2713,3 +2713,11 @@
 "lit la forme de l'image du jeu" = "ゲーム画像の形を読み取る";
 "lit le cadrage courant" = "現在のフレーミングを読み取る";
 "cadrage ajuster/remplir/étirer, en jeu" = "フレーミング（フィット/フィル/引き伸ばし）、ゲーム中";
+"%@ / %@ Go" = "%@ / %@ GB";
+"%@ Mo/s" = "%@ MB/s";
+"%lld / %lld Mo" = "%lld / %lld MB";
+"%lld Ko/s" = "%lld KB/s";
+"%lld h %@ rest." = "残り %lld 時間 %@ 分";
+"%lld min %lld rest." = "残り %lld 分 %lld 秒";
+"%lld min rest." = "残り %lld 分";
+"%lld s rest." = "残り %lld 秒";

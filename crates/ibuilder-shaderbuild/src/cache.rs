@@ -576,6 +576,7 @@ impl Store {
     ) -> std::io::Result<()> {
         let p = crate::packcas::PackCas::open(cas, chain)?;
         p.set_limit(limit_bytes);
+        p.set_compress(self.keep);
         self.pack_cas = Some(Arc::new(p));
         Ok(())
     }

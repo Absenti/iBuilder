@@ -32,11 +32,13 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PACK_MAGIC: &[u8; 8] = b"DMSBCASP";
 const PACK_VERSION: u32 = 1;
+/// Uncompressed `DMSBCAS1` payload record: used when the cache is discarded at the end of the build (`shader_cache_keep=0`).
+const PACK_VERSION_RAW: u32 = 2;
 const IDX_MAGIC: &[u8; 8] = b"DMSBIDX2";
 const MAX_ENTRY_BYTES: usize = 64 << 20;
 /// the largest record (header + zstd frame) a pack may hold: a zstd frame of `MAX_ENTRY_BYTES` plus slack
@@ -180,6 +182,8 @@ pub struct PackCas {
     compactions: AtomicU64,
     /// 0 = the wall clock; a test sets it
     clock: AtomicU64,
+    /// true = zstd-compressed records (PACK_VERSION=1); false = raw uncompressed records (PACK_VERSION_RAW=2)
+    compress: AtomicBool,
     /// the index was rebuilt from the pack on open (it was missing, damaged or stale)
     rebuilt: bool,
 }
@@ -249,6 +253,7 @@ impl PackCas {
             idx_written: AtomicU64::new(0),
             compactions: AtomicU64::new(0),
             clock: AtomicU64::new(0),
+            compress: AtomicBool::new(true),
             rebuilt,
         };
         {
@@ -383,7 +388,7 @@ impl PackCas {
                 return corrupt("bad delta pack magic");
             }
             let ver = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-            if ver != PACK_VERSION {
+            if ver != PACK_VERSION && ver != PACK_VERSION_RAW {
                 return corrupt("bad delta pack version");
             }
             let dlen = u16::from_le_bytes(hdr[12..14].try_into().unwrap()) as usize;
@@ -577,6 +582,11 @@ impl PackCas {
     }
 
     /// Inserts `digest` and pins it atomically under the same lock before any auto-compaction can run.
+    /// Controls whether newly written records are zstd-compressed (`true`, default) or stored raw (`false`, for transient builds).
+    pub fn set_compress(&self, compress: bool) {
+        self.compress.store(compress, Ordering::Relaxed);
+    }
+
     pub fn put_pinned(
         &self,
         digest: &str,
@@ -601,8 +611,12 @@ impl PackCas {
             return corrupt("digest too long");
         }
         // compressed outside the lock: the workers do not wait for each other's zstd
-        let compressed = pack_frame(&payload)?;
-        let record = encode_record(digest, &compressed);
+        let record = if self.compress.load(Ordering::Relaxed) {
+            let compressed = pack_frame(&payload)?;
+            encode_record_version(PACK_VERSION, digest, &compressed)
+        } else {
+            encode_record_version(PACK_VERSION_RAW, digest, &payload)
+        };
         let now = self.now();
         let new_has_tables = entry_can_supply_tables(meta, files.iter().map(|(n, _)| n.as_str()));
         let mut st = self.inner.lock().unwrap();
@@ -847,15 +861,20 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn encode_record(digest: &str, compressed: &[u8]) -> Vec<u8> {
+    encode_record_version(PACK_VERSION, digest, compressed)
+}
+
+fn encode_record_version(version: u32, digest: &str, body: &[u8]) -> Vec<u8> {
     let db = digest.as_bytes();
-    let mut out = Vec::with_capacity(REC_FIXED + db.len() + compressed.len());
+    let mut out = Vec::with_capacity(REC_FIXED + db.len() + body.len());
     out.extend_from_slice(PACK_MAGIC);
-    out.extend_from_slice(&PACK_VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&(db.len() as u16).to_le_bytes());
     out.extend_from_slice(db);
-    out.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
-    out.extend_from_slice(compressed);
+    out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    out.extend_from_slice(body);
     out
 }
 
@@ -891,7 +910,8 @@ fn unpack_record_plain(want: &str, raw: &[u8]) -> Result<Vec<u8>, PackError> {
     if c.take(8, "short record")? != PACK_MAGIC {
         return corrupt("bad pack magic");
     }
-    if c.u32("short record")? != PACK_VERSION {
+    let ver = c.u32("short record")?;
+    if ver != PACK_VERSION && ver != PACK_VERSION_RAW {
         return corrupt("bad pack version");
     }
     let dlen = c.u16("short record")? as usize;
@@ -900,8 +920,14 @@ fn unpack_record_plain(want: &str, raw: &[u8]) -> Result<Vec<u8>, PackError> {
     }
     let clen = c.u64("truncated pack")?;
     let clen = usize::try_from(clen).map_err(|_| PackError::Corrupt("short zstd frame"))?;
-    let zbytes = c.take(clen, "short zstd frame")?;
-    crate::cache::unpack_frame(zbytes, MAX_ENTRY_BYTES)
+    let body = c.take(clen, "short zstd frame")?;
+    if ver == PACK_VERSION_RAW {
+        if body.len() > MAX_ENTRY_BYTES {
+            return corrupt("raw record exceeds max entry size");
+        }
+        return Ok(body.to_vec());
+    }
+    crate::cache::unpack_frame(body, MAX_ENTRY_BYTES)
         .map_err(|_| PackError::Corrupt("zstd frame does not decode"))
 }
 
@@ -986,7 +1012,8 @@ fn parse_record_at(file: &File, off: u64, file_len: u64, now: u64) -> Option<(St
     if file.read_exact_at(&mut hdr, off).is_err() || &hdr[..8] != PACK_MAGIC {
         return None;
     }
-    if u32::from_le_bytes(hdr[8..12].try_into().unwrap()) != PACK_VERSION {
+    let ver = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    if ver != PACK_VERSION && ver != PACK_VERSION_RAW {
         return None;
     }
     let dlen = u16::from_le_bytes(hdr[12..14].try_into().unwrap()) as usize;

@@ -531,6 +531,39 @@ fn xlate_dedup_hash(job: &serde_json::Map<String, Value>, code: &[u8]) -> [u8; 3
     h.finalize().into()
 }
 
+struct StructDedupCache {
+    entries: HashMap<String, Arc<Vec<u8>>>,
+    bytes: usize,
+}
+
+impl StructDedupCache {
+    const MAX_ENTRIES: usize = 4096;
+    const MAX_BYTES: usize = 48 * 1024 * 1024;
+
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&Arc<Vec<u8>>> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: String, data: Vec<u8>) {
+        if self.entries.contains_key(&key) || self.entries.len() >= Self::MAX_ENTRIES {
+            return;
+        }
+        let item_bytes = key.len() + data.len();
+        if self.bytes.saturating_add(item_bytes) > Self::MAX_BYTES {
+            return;
+        }
+        self.bytes += item_bytes;
+        self.entries.insert(key, Arc::new(data));
+    }
+}
+
 /// `struct_dedup`: each `.metal` output of `key` whose source is structurally identical (`specialize::structural_key`: whitespace and a consistent renaming of
 /// `_<digits>` only, comments kept) to one this build already finished under the same output suffix, AND whose reflection (`<stem>.json`, or none) is
 /// byte-identical to that one's, takes that one's bytes. Interchangeable by construction; identical bytes then share the library's dedup and Metal's compile cache.
@@ -579,7 +612,7 @@ fn struct_dedup_outputs(sh: &Shared<'_>, key: &str, outputs: &mut [(String, Vec<
             }
             Some(_) => {}
             None => {
-                map.insert(k, Arc::new(data.clone()));
+                map.insert(k, data.clone());
             }
         }
     }
@@ -617,8 +650,8 @@ struct Shared<'a> {
     air_side_fallback_reasons: Mutex<HashMap<String, (usize, String)>>,
     xlate_dedup: Mutex<XlateDedupCache>,
     xlate_dedup_hits: AtomicUsize,
-    /// `struct_dedup`: (shader-relative output name, structural key, reflection digest) -> the first source built with that key
-    struct_sources: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    /// `struct_dedup`: (shader-relative output name, structural key, reflection digest) -> the first source built with that key (bounded)
+    struct_sources: Mutex<StructDedupCache>,
     struct_dedup_hits: AtomicUsize,
     /// `fp16_relax`: the pixel-shader sources that had at least one temporary relaxed
     fp16_relaxed: AtomicUsize,
@@ -1815,7 +1848,7 @@ pub fn build(o: &BuildOptions, env: &BuildEnv) -> Result<BuildReport, String> {
         air_side_fallback_reasons: Mutex::new(HashMap::new()),
         xlate_dedup: Mutex::new(XlateDedupCache::new()),
         xlate_dedup_hits: AtomicUsize::new(0),
-        struct_sources: Mutex::new(HashMap::new()),
+        struct_sources: Mutex::new(StructDedupCache::new()),
         struct_dedup_hits: AtomicUsize::new(0),
         fp16_relaxed: AtomicUsize::new(0),
     };

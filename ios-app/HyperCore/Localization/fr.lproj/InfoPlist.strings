@@ -11,3 +11,4 @@
 
 /* Support/Info.plist */
 "NSPhotoLibraryAddUsageDescription" = "iBuilderNX enregistre dans Photos les captures et vidéos que tu prends depuis le menu du jeu. Il ne lit pas ta photothèque.";
+"NSBluetoothAlwaysUsageDescription" = "iBuilderNX utilise le Bluetooth pour connecter les manettes Nintendo Switch 2 (Joy-Con 2 et Pro Controller 2).";

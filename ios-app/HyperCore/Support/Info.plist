@@ -128,6 +128,9 @@
 	<!-- iOS asks once before an app talks to a device of the local network (a HyperForge server): this is the sentence it shows. -->
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>iBuilderNX utilise le réseau local pour le multijoueur local (trouver les autres joueurs sur le même Wi-Fi) et pour joindre le serveur de jeux HyperForge dont tu saisis l'adresse.</string>
+	<!-- Switch 2 controllers (Joy-Con 2 / Pro Controller 2 over BLE, DM_SW2): iOS refuses CoreBluetooth without this usage description. -->
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>iBuilderNX utilise le Bluetooth pour connecter les manettes Nintendo Switch 2 (Joy-Con 2 et Pro Controller 2).</string>
 	<!-- Local multiplayer (the game sheet's « Multijoueur local », DM_NETWORK=lan, engine-patches-next/0566): the engine's lan_discovery.m advertises and browses
 	     _http._tcp and checks each peer over HTTP (no multicast entitlement needed); iOS refuses a Bonjour browse of a type not listed here. -->
 	<key>NSBonjourServices</key>

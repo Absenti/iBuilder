@@ -274,6 +274,7 @@ pub fn do_rewrite(ctx: &mut Ctx) -> Result<PathBuf> {
         {
             let cached = read_text(&cache.join("key")).unwrap_or_default();
             if cached.trim() == key && rewrite_outputs_present(&cache.join("files"), m, is_arm32) {
+                rmtree(&sub);
                 link_tree(&cache.join("files"), &sub)
                     .map_err(|e| PipelineError::io(format!("link the cached rewrite of {m}"), e))?;
                 ctx.log(&format!(
@@ -282,6 +283,8 @@ pub fn do_rewrite(ctx: &mut Ctx) -> Result<PathBuf> {
                 continue;
             }
         }
+        // Clear `sub` before rewriting so any previously hard-linked cache files are unlinked instead of truncated in place.
+        rmtree(&sub);
         fs::create_dir_all(&sub)
             .map_err(|e| PipelineError::io(format!("create {}", sub.display()), e))?;
         // the rewrite must see the patched code: a patched copy replaces the module as input
