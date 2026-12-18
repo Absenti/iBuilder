@@ -1,0 +1,52 @@
+Subject: [PATCH] 0655: geometry-shader draws assemble NVN_DRAW_PRIMITIVE_POLYGON (9) as a fan
+
+0653 expands polygons on the plain draw paths, but a draw that runs a geometry
+shader assembles its primitives in nvn_geometry.h, where type 9 had no topology:
+it was dropped with "[RED] geometry primitive 9 exceeds the assembly path".
+A convex polygon assembles like a triangle fan, restart included.
+t_geometry checks that a polygon gives the fan's triangles.
+---
+diff --git a/dm/gfx/nvn/nvn_geometry.h b/dm/gfx/nvn/nvn_geometry.h
+--- a/dm/gfx/nvn/nvn_geometry.h
++++ b/dm/gfx/nvn/nvn_geometry.h
+@@ -10,7 +10,7 @@
+         case 0: return 0;
+         case 1: case 2: case 3: return 1;
+         case 10: case 11: return 2;
+-        case 4: case 5: case 6: case 7: return 3;
++        case 4: case 5: case 6: case 7: case 9: return 3;
+         case 12: return 4;
+         default: return -1;
+     }
+@@ -43,7 +43,7 @@
+             case 2: np = n > 1 ? n : 0; break;
+             case 3: np = n > 1 ? n - 1 : 0; break;
+             case 4: np = n / 3; break;
+-            case 5: case 6: np = n > 2 ? n - 2 : 0; break;
++            case 5: case 6: case 9: np = n > 2 ? n - 2 : 0; break;
+             case 7: np = n / 4 * 2; break;
+             case 10: np = n / 4; break;
+             case 11: np = n > 3 ? n - 3 : 0; break;
+@@ -60,7 +60,7 @@
+                 case 3: k[0] = i; k[1] = i+1; break;
+                 case 4: for (int c=0;c<3;c++) k[c]=3*i+c; break;
+                 case 5: k[0]=i+(i&1); k[1]=i+1-(i&1); k[2]=i+2; break;
+-                case 6: k[0]=0; k[1]=i+1; k[2]=i+2; break;
++                case 6: case 9: k[0]=0; k[1]=i+1; k[2]=i+2; break;   // 9: a convex polygon is a fan
+                 case 7: k[0]=4*(i/2); k[1]=k[0]+1+(i&1); k[2]=k[1]+1; break;
+                 case 10: for (int c=0;c<4;c++) k[c]=4*i+c; break;
+                 case 11: for (int c=0;c<4;c++) k[c]=i+c; break;
+
+diff --git a/dm/gfx/tests/t_geometry.m b/dm/gfx/tests/t_geometry.m
+--- a/dm/gfx/tests/t_geometry.m
++++ b/dm/gfx/tests/t_geometry.m
+@@ -36,6 +36,8 @@
+     uint32_t fan[]={10,11,12,10,12,13};
+     EXPECT("fan",6,nvn_geo_assemble(6,a,4,0,0,out,32));
+     EXPECT("fan order",0,memcmp(out,fan,sizeof fan));
++    EXPECT("polygon",6,nvn_geo_assemble(9,a,4,0,0,out,32));
++    EXPECT("polygon as a fan",0,memcmp(out,fan,sizeof fan));
+     uint32_t loop[]={10,11,11,12,12,10};
+     EXPECT("loop",6,nvn_geo_assemble(2,a,3,0,0,out,32));
+     EXPECT("loop closure",0,memcmp(out,loop,sizeof loop));
+
