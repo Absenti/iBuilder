@@ -153,6 +153,9 @@ fn which_synthetic_games_a_new_app_splits_again() {
             }
             SplitVerdict::Stale(why) => legacy_stale.push((name, why)),
             SplitVerdict::Current => panic!("{name}: the legacy revisions are not this build's"),
+            SplitVerdict::Unavailable(why) => {
+                panic!("{name}: the probe could not run on the fixture: {why}")
+            }
         }
     }
     let names: Vec<&str> = legacy_stale.iter().map(|(n, _)| n.as_str()).collect();
