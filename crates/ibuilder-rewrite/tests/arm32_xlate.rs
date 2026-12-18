@@ -326,3 +326,37 @@ fn arm32_refuses_truncated_and_invalid_inputs_cleanly() {
 
     let _ = fs::remove_dir_all(&work);
 }
+
+/// `vseleq.f32 s0, s1, s2` selects on FPSCR.NZCV (what VCMP set, kept at ctx+0x48), and FCSEL reads NZCV (the guest CPSR): the FCSEL
+/// must run on FPSCR's flags, with CPSR's saved before and put back after (review 2026-12-18, P3).
+#[test]
+fn vsel_selects_on_fpscr_flags_and_keeps_cpsr() {
+    let work = temp_dir("vsel");
+    let text: Vec<u8> = [0xFE00_0A81u32, 0xE12F_FF1E] // vseleq.f32 s0, s1, s2; bx lr
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let (tr, idx) = (work.join("t.tr"), work.join("t.idx"));
+    ibuilder_rewrite::arm32::translate_raw(&text, &tr, &idx).unwrap();
+    let code: Vec<u32> = fs::read(&tr)
+        .unwrap()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    let _ = fs::remove_dir_all(&work);
+    const FCSEL_S18_EQ: u32 = 0x1E31_0E12; // fcsel s18, s16, s17, eq
+    let at = code
+        .iter()
+        .position(|&w| w == FCSEL_S18_EQ)
+        .expect("the FCSEL");
+    assert_eq!(code[at - 3], 0xD53B_4219, "mrs x25, nzcv (save CPSR)");
+    assert_eq!(
+        code[at - 2] & 0xFFC0_001F,
+        0xB940_000F,
+        "ldr w15, [ctx, #FPSCR_NZCV]"
+    );
+    assert_eq!(code[at - 1], 0xD51B_420F, "msr nzcv, x15");
+    assert_eq!(code[at + 1], 0xD51B_4219, "msr nzcv, x25 (CPSR back)");
+}
