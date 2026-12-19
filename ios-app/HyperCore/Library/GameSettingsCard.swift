@@ -947,7 +947,7 @@ struct GameSettingsCard: View {
         found("Langue du jeu", key: GameLanguageLogic.key) { GameLanguagePicker(id: id) }
         row("Mode Auto", caption: "Mesure le GPU pendant la première minute de jeu puis choisit la cadence (60, 40 ou 30) ; baisse la taille de la 3D avant la surchauffe et la remonte au frais (jeux qui acceptent une taille de rendu). S'applique au lancement suivant.",
             key: "auto_tune", fallback: "0", [("0", "Non"), ("1", "Oui")])
-        AutoPlayRow(id: id)
+        if ExportedGame.isPlayer { AutoPlayRow(id: id) }
         row("Images par seconde", caption: fpsCaption, key: "fps", fallback: "auto",
             [("auto", "Du jeu"), ("30", "30")] + (GameSettingsFile.supports40(id) ? [("40", "40")] : []) + [("60", "60")])
         // DM_VARIABLE_STEP needs DM_FPS_TARGET=60 (the catalogue's `needs`): the row is there only at 60
@@ -1508,12 +1508,12 @@ struct GameSettingsCard: View {
 struct AutoPlayRow: View {
     let id: String
     @AppStorage("auto_play_game") private var autoPlayID = ""
-    /// in an exported app the game starts by itself unless this is set
-    @AppStorage("player_autoplay_off") private var playerOff = false
+    /// in an exported app the game starts by itself only when this is set (off by default)
+    @AppStorage("player_autoplay_on") private var playerOn = false
 
-    private var isOn: Bool { ExportedGame.isPlayer ? !playerOff : autoPlayID.uppercased() == id.uppercased() }
+    private var isOn: Bool { ExportedGame.isPlayer ? playerOn : autoPlayID.uppercased() == id.uppercased() }
     private func set(_ on: Bool) {
-        if ExportedGame.isPlayer { playerOff = !on } else { autoPlayID = on ? id : "" }
+        if ExportedGame.isPlayer { playerOn = on } else { autoPlayID = on ? id : "" }
     }
 
     var body: some View {
@@ -1524,7 +1524,7 @@ struct AutoPlayRow: View {
                 Text(verbatim: "Yes").tag(true)
             }
             .pickerStyle(.segmented)
-            Text(verbatim: ExportedGame.isPlayer ? "Starts this game by itself when the app opens." : "Starts this game by itself when iBuilder opens. Only one game can do this.")
+            Text(verbatim: ExportedGame.isPlayer ? "Starts this game by itself when the app opens (off by default)." : "Starts this game by itself when iBuilder opens. Only one game can do this.")
                 .font(Theme.body(12)).foregroundStyle(Theme.muted)
         }
     }
