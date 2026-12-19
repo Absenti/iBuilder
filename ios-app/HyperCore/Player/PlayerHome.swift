@@ -11,6 +11,7 @@ import GameController
 /// Nothing in this folder reads `GamesFolder`, `IncomingFileRouter` or `BuildQueue`, so a player never watches a folder for games;
 /// `SourceStore` holds at most the NAS its saves are sent to (`NASLink`, « NAS »), never a source of games.
 struct PlayerRoot: View {
+    private static var autoPlayDone = false
     @StateObject private var chain = ChainRunner()
     @State private var playing: GameEntry?
     @Environment(\.scenePhase) private var scenePhase
@@ -44,6 +45,20 @@ struct PlayerRoot: View {
                 }
             }
             .modifier(HeatAlert())
+            .task {
+                // the exported game starts by itself right after launch, once per launch
+                guard !Self.autoPlayDone, !UserDefaults.standard.bool(forKey: "player_autoplay_off"), let game = ExportedGame.entry else { return }
+                Self.autoPlayDone = true
+                let d = UserDefaults.standard
+                // the last automatic start never lived 20 s (a crash or a kill): not again this time, so the home screen stays reachable
+                if d.bool(forKey: "player_autoplay_unsafe") { d.set(false, forKey: "player_autoplay_unsafe"); return }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard playing == nil, !chain.running else { return }
+                d.set(true, forKey: "player_autoplay_unsafe")
+                start(game)
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                d.set(false, forKey: "player_autoplay_unsafe")
+            }
             .task {
                 // the NAS the export carries becomes the save backup target, then the saves not sent yet go (after the first paint)
                 NASLink.importBundledIfNeeded()
