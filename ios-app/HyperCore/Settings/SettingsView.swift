@@ -5,7 +5,6 @@ import Security
 struct SettingsView: View {
     /// the card to open on (its `.id`), from the search of the Réglages tab
     var openAt: String?
-    @AppStorage("auto_play_last") private var autoPlayLast = false
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var chain: ChainRunner
     @State private var addressSpace: String = "—"
@@ -72,7 +71,6 @@ struct SettingsView: View {
                                         ? (Engine.keyCount == 1 ? String(localized: "présent · 1 clé") : String(localized: "présent · \(Engine.keyCount) clés"))
                                         : String(localized: "manquant (dépose-le dans Documents)"),
                                     tint: library.keysPresent ? Theme.ok : Theme.warn)
-                            Toggle(isOn: $autoPlayLast) { Text(verbatim: "Auto-play the last game at launch") }
                             Button { Engine.openDocumentsInFiles() } label: { pill("Ouvrir Documents dans Fichiers") }
                                 .buttonStyle(.plain)
                         })
