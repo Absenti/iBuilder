@@ -29,6 +29,8 @@ enum LaunchRecovery {
 /// ambient cover-tinted stage glow, Outfit/DM Sans typography, pagination dots, and paired Détails + Play/Build/Download pills),
 /// or a crisp 1:1 square grid.
 struct LibraryView: View {
+    /// auto-play runs once per app launch, never again when the person comes back to the library
+    private static var autoPlayDone = false
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var chain: ChainRunner
     @EnvironmentObject private var sources: SourceStore
@@ -147,6 +149,15 @@ struct LibraryView: View {
         .onAppear { games.prepare(); library.refresh(); remoteCovers.scanLocalImports(library.imports) }
         .task {
             if let v = await LaunchRecovery.run(library: library, chain: chain, queue: queue, shelf: shelf) { previous = v }
+            // optional: start the game played last, once, right after launch (Settings > Application)
+            if !Self.autoPlayDone, !ExportedGame.isPlayer, UserDefaults.standard.bool(forKey: "auto_play_last") {
+                Self.autoPlayDone = true
+                try? await Task.sleep(nanoseconds: 2_500_000_000)   // let the library scan finish
+                let played = Shelf.sort(items.filter { $0.state == .built && $0.game != nil }, by: .recent)
+                if let last = played.first, UIPrefs.lastPlayedTimestamp(for: last.game?.id ?? last.titleId) > 0, !chain.running {
+                    shelf.play(last)
+                }
+            }
         }
         .confirmationDialog("Cette installation ne permet pas l'ouverture sur place", isPresented: $copyChoice, titleVisibility: .visible) {
             Button("Ouvrir le dossier Games (aucune copie)") { games.openInFiles() }
