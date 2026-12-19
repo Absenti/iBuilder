@@ -706,6 +706,10 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
             || rel == "Assets.car"
             || (rel.starts_with("AppIcon") && rel.ends_with(".png"))
             || rel == "embedded.mobileprovision"
+            // LiveContainer writes its own record and cached icon next to the app it hosts (LCAppInfo.plist, LCAppIconLight.png, ...):
+            // they are iBuilderNX's, not the game's, and LiveContainer would reuse them for the game (same id, same data folder, same icon)
+            || rel.starts_with("LCAppInfo")
+            || rel.starts_with("LCAppIcon")
             || rel.starts_with("_CodeSignature/")
             || rel.contains("/_CodeSignature/")
             || rel.starts_with(&format!("{FOLDER}/"))
