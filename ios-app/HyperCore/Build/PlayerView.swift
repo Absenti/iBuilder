@@ -1,6 +1,7 @@
 import SwiftUI
 import MetalKit
 import UniformTypeIdentifiers
+import GameController
 
 /// The game's surface.  It is a `CAMetalLayer` the engine draws into, handed over before the boot
 /// (`ibuilder_set_game_layer`); the layer is CFRetained for the whole session, as the host keeps the
@@ -78,15 +79,6 @@ struct PlayerView: View {
         a11yPrefs.reduceOverlayMotion ? nil : .snappy(duration: 0.2)
     }
 
-    @State private var triggerFaded = false
-
-    /// Follows the game's « In-game menu button » setting. 0.011 is invisible but still tappable.
-    private var triggerOpacity: Double {
-        let mode = getenv("DM_MENU_BUTTON").map { String(cString: $0) } ?? "dim"
-        if mode == "off" || (mode == "fade" && triggerFaded) { return 0.011 }
-        return 0.62
-    }
-
     var body: some View {
         ZStack {
             // the game's surface with the engine's touch gamepad over it and the way to an external display (External/GameScreen.swift)
@@ -127,42 +119,6 @@ struct PlayerView: View {
                         Spacer()
                     }
                     Spacer()
-                }
-            }
-
-            if !controls && failure == nil && !quitting {
-                GeometryReader { geo in
-                    VStack {
-                        HStack {
-                            Spacer()
-                            Button {
-                                refreshAmiiboState()
-                                withAnimation(overlayAnimation) { controls = true }
-                                gamepad.state.isOpen = true
-                            } label: {
-                                Image(systemName: "slider.horizontal.3")
-                                    .font(.system(size: 12, weight: .bold))
-                                    .foregroundStyle(Theme.text.opacity(0.9))
-                                    .frame(width: 44, height: 24)
-                                    .background(.ultraThinMaterial, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(Theme.line))
-                                    .opacity(triggerOpacity)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("player-drawer-trigger")
-                            .task {
-                                triggerFaded = false
-                                try? await Task.sleep(for: .seconds(3))
-                                guard !Task.isCancelled else { return }
-                                withAnimation(.easeOut(duration: 0.4)) { triggerFaded = true }
-                            }
-                            .padding(.top, max(6, geo.safeAreaInsets.top))
-                            Spacer()
-                        }
-                        Spacer()
-                    }
-                    .ignoresSafeArea()
                 }
             }
 
@@ -305,6 +261,22 @@ struct PlayerView: View {
             let next: ScreenCounterMode = (counterMode == .hud) ? .off : .hud
             counterMode = next
             InGameLiveBridge.setCounterMode(next, gameID: gameID)
+        }
+        .task {
+            // holding Start (Menu / Options / Plus) on a game controller for 1.5 s is the same as « Quit game »; the controller is only polled,
+            // so the game's own handling of the button is left alone
+            var heldFor = 0.0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                if quitting { heldFor = 0; continue }
+                let pressed = GCController.controllers().contains { $0.extendedGamepad?.buttonMenu.isPressed == true }
+                heldFor = pressed ? heldFor + 0.1 : 0
+                if heldFor >= 1.5 {
+                    quitting = true
+                    onQuit()
+                    return
+                }
+            }
         }
         .alert(Engine.quitAlertTitle, isPresented: $askQuit) {
             Button("Quitter", role: .destructive) {
