@@ -12,6 +12,16 @@ import GameController
 /// `SourceStore` holds at most the NAS its saves are sent to (`NASLink`, « NAS »), never a source of games.
 struct PlayerRoot: View {
     private static var autoPlayDone = false
+    /// off by default: « Auto-play at launch » in the game's settings turns it on, and the exported app then opens straight into its game (no home screen)
+    private static func wantsAutoPlay() -> Bool {
+        guard !autoPlayDone, ExportedGame.entry != nil else { return false }
+        let d = UserDefaults.standard
+        guard d.bool(forKey: "player_autoplay_on") else { return false }
+        // the last automatic start never lived 5 s (a crash or a kill): show the home screen this time, so it stays reachable
+        if d.bool(forKey: "player_autoplay_unsafe") { d.set(false, forKey: "player_autoplay_unsafe"); return false }
+        return true
+    }
+    @State private var skipHome = PlayerRoot.wantsAutoPlay()
     @StateObject private var chain = ChainRunner()
     @State private var playing: GameEntry?
     @Environment(\.scenePhase) private var scenePhase
@@ -19,7 +29,13 @@ struct PlayerRoot: View {
     @StateObject private var shaderPack = PlayerShaderPack()
 
     var body: some View {
-        PlayerHome(isPlaying: playing != nil, play: start)
+        Group {
+            if skipHome {
+                Color.black.ignoresSafeArea()   // no home screen: the game starts as soon as the app opens
+            } else {
+                PlayerHome(isPlaying: playing != nil, play: start)
+            }
+        }
             .environmentObject(chain)
             .environmentObject(shaderPack)
             .onChange(of: chain.running || playing != nil) { wasBusy, busy in
@@ -46,16 +62,16 @@ struct PlayerRoot: View {
             }
             .modifier(HeatAlert())
             .task {
-                // the exported game starts by itself right after launch, once per launch (only when the player turned it on: off by default)
-                guard !Self.autoPlayDone, UserDefaults.standard.bool(forKey: "player_autoplay_on"), let game = ExportedGame.entry else { return }
+                // the exported game starts by itself as soon as the app opens, once per launch
+                guard skipHome, !Self.autoPlayDone, let game = ExportedGame.entry else { return }
                 Self.autoPlayDone = true
                 let d = UserDefaults.standard
-                // the last automatic start never lived 20 s (a crash or a kill): not again this time, so the home screen stays reachable
-                if d.bool(forKey: "player_autoplay_unsafe") { d.set(false, forKey: "player_autoplay_unsafe"); return }
-                guard playing == nil, !chain.running else { return }
                 d.set(true, forKey: "player_autoplay_unsafe")
                 start(game)
-                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                // the start did not go through (shaders, files or keys missing): the home screen explains what is missing
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                if playing == nil, !chain.running { skipHome = false }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
                 d.set(false, forKey: "player_autoplay_unsafe")
             }
             .task {
@@ -63,6 +79,9 @@ struct PlayerRoot: View {
                 NASLink.importBundledIfNeeded()
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 AutoSaveSync.syncPlayerIfEnabled(busy: chain.running || playing != nil)
+            }
+            .onChange(of: playing != nil) { was, now in
+                if was && !now { skipHome = false }   // the game ended: the home screen comes back
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { AutoSaveSync.syncPlayerIfEnabled(busy: chain.running || playing != nil) }
