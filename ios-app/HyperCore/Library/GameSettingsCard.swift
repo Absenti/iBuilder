@@ -1508,7 +1508,7 @@ struct GameSettingsCard: View {
 struct AutoPlayRow: View {
     let id: String
     @AppStorage("auto_play_game") private var autoPlayID = ""
-    /// in an exported app the game starts by itself only when this is set (off by default)
+    /// in an exported app the game starts by itself, with no home screen, only when this is turned on (off by default)
     @AppStorage("player_autoplay_on") private var playerOn = false
 
     private var isOn: Bool { ExportedGame.isPlayer ? playerOn : autoPlayID.uppercased() == id.uppercased() }
@@ -1524,7 +1524,7 @@ struct AutoPlayRow: View {
                 Text(verbatim: "Yes").tag(true)
             }
             .pickerStyle(.segmented)
-            Text(verbatim: ExportedGame.isPlayer ? "Starts this game by itself when the app opens (off by default)." : "Starts this game by itself when iBuilder opens. Only one game can do this.")
+            Text(verbatim: ExportedGame.isPlayer ? "Opens straight into the game, with no home screen (off by default)." : "Starts this game by itself when iBuilder opens. Only one game can do this.")
                 .font(Theme.body(12)).foregroundStyle(Theme.muted)
         }
     }
