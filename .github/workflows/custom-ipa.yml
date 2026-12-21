@@ -37,6 +37,16 @@ jobs:
           mkdir -p dist/frameworks/device
           cp -R ipa/Payload/HyperCore.app/Frameworks/RyujinxShaderBridge.framework dist/frameworks/device/
 
+      - name: Allow the GameSir rumble protocol
+        run: |
+          python3 - <<'PY'
+          import plistlib
+          p = "ipa/Payload/HyperCore.app/Info.plist"
+          d = plistlib.load(open(p, "rb"))
+          d["UISupportedExternalAccessoryProtocols"] = ["com.xiaoji.M2boot"]
+          plistlib.dump(d, open(p, "wb"), fmt=plistlib.FMT_BINARY)
+          PY
+
       - name: Dependencies
         run: scripts/fetch-deps.sh device --app-only
 
