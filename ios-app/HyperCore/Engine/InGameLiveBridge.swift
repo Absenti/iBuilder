@@ -55,7 +55,7 @@ enum InGameLiveBridge {
         if defaults.object(forKey: "DMShowFPS") != nil {
             return defaults.bool(forKey: "DMShowFPS") ? .fps : .off
         }
-        return .fps
+        return .off   // the frame-rate counter is off unless asked for
     }
 
     static func setCounterMode(_ mode: ScreenCounterMode, gameID: String?) {
