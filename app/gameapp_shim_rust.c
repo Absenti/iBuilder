@@ -628,6 +628,17 @@ int gameapp_nup_icon_read(ibuilder_nup_read_fn read, void *ctx, uint64_t size, u
 static void *host_sym(const char *name) { return ibuilder_host_symbol(name); }
 static int host_loaded(void) { return host_sym("dm_host_probe_boot") != NULL; }
 
+/* The app's own rumble for a controller GameController gives no motor (GameSirRumble.m); weak, so the shim still links without it */
+extern void ibuilder_gamesir_rumble_start(void) __attribute__((weak_import));
+/* dm_haptics_apple_set_sink of the loaded host: a sink for one player's rumble (NULL gives the player back); 0 when the host has none */
+int gameapp_haptics_set_sink(int player, void (*sink)(const void *state))
+{
+    void (*set)(int, void (*)(const void *)) = (void (*)(int, void (*)(const void *))) host_sym("dm_haptics_apple_set_sink");
+    if (set == NULL) return 0;
+    set(player, sink);
+    return 1;
+}
+
 /* A retained UIView (the caller owns it), or NULL: the host is not loaded yet, or it is an older one with no gamepad (*why: 0 made, 1 not loaded yet, 2 no gamepad). */
 void *gameapp_pad_create(double width, double height, int *why)
 {
@@ -647,6 +658,7 @@ void *gameapp_pad_create(double width, double height, int *why)
     setenv("DM_SLIDERS_BUTTON", menu_was_set && menu_saved[0] ? menu_saved : "dim", 1);
     setenv("DM_MENU_BUTTON", "off", 1);
     void *pad = create(width, height);
+    if (pad != NULL && ibuilder_gamesir_rumble_start != NULL) ibuilder_gamesir_rumble_start();   /* GameSir G8+ MFi: rumble through ExternalAccessory (ios-app/HyperCore/Engine/GameSirRumble.m) */
     if (menu_was_set) setenv("DM_MENU_BUTTON", menu_saved, 1); else unsetenv("DM_MENU_BUTTON");   /* the next start sees the player's own value again */
     if (why) *why = pad != NULL ? 0 : 2;
     logln("[gameapp] touch gamepad %s", pad != NULL ? "created over the game view (the engine's DmGamepad.m)" : "NOT created");
