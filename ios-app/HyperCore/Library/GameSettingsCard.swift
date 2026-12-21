@@ -970,8 +970,12 @@ struct GameSettingsCard: View {
                 key: GameHDRLogic.key, fallback: GameHDRLogic.off,
                 hdrOptions)
         }
-        row("Cadrage de l'image", caption: inGame(.pictureFit), key: "picture", fallback: "fit", [("fit", "Ajustée"), ("fill", "Remplie")])
-        StretchRow()
+        boundRow(
+            "Cadrage de l'image",
+            caption: inGame(.pictureFit),
+            options: [("fit", "Ajustée"), ("fill", "Remplie"), ("stretch", "Stretch")],
+            selection: framingSelection
+        )
         engineRow("Forme de l'image", caption: "Le jeu dessine une image à la forme de l'écran au lieu du 16:9. Plus haute : plus de pixels, un peu plus de GPU et de chaleur. « Portrait plein » étend l'image en portrait jusqu'en haut de l'écran.",
                   env: "DM_SCREEN_ASPECT", rows: lr,
                   [("auto", "Écran"), ("portrait-full", "Portrait plein"), ("1.43", "1,43:1"), ("0", "16:9")])
@@ -1200,6 +1204,21 @@ struct GameSettingsCard: View {
                 .textCase(.uppercase)
                 .padding(.top, 4)
         }
+    }
+
+    /// « Cadrage de l'image »: Fit / Fill are the engine's `picture` setting; Stretch is Fit plus the app's own stretch of the game view (External/GameScreen.swift).
+    private var framingSelection: Binding<String> {
+        Binding(
+            get: {
+                if UserDefaults.standard.bool(forKey: "stretch_picture") { return "stretch" }
+                return GameSettingsFile.effective(id, "picture")?.value == "fill" ? "fill" : "fit"
+            },
+            set: { raw in
+                UserDefaults.standard.set(raw == "stretch", forKey: "stretch_picture")
+                GameSettingsFile.set(id, "picture", raw == "fill" ? "fill" : "fit")
+                refresh += 1
+            }
+        )
     }
 
     private var psoNoWaitSelection: Binding<String> {
@@ -1526,25 +1545,6 @@ struct AutoPlayRow: View {
             }
             .pickerStyle(.segmented)
             Text(verbatim: ExportedGame.isPlayer ? "Starts this game by itself when the app opens (off by default)." : "Starts this game by itself when iBuilder opens. Only one game can do this.")
-                .font(Theme.body(12)).foregroundStyle(Theme.muted)
-        }
-    }
-}
-
-
-/// « Stretch to fill screen »: the whole 16:9 picture is stretched to the screen's shape, nothing cropped (the app scales the game view; see External/GameScreen.swift).
-struct StretchRow: View {
-    @AppStorage("stretch_picture") private var stretch = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(verbatim: "Stretch to fill screen").font(Theme.body(14, .medium)).foregroundStyle(Theme.text)
-            Picker("", selection: $stretch) {
-                Text(verbatim: "No").tag(false)
-                Text(verbatim: "Yes").tag(true)
-            }
-            .pickerStyle(.segmented)
-            Text(verbatim: "Fills the whole screen without cropping, but the picture looks wider. Works with Fit, not with Fill.")
                 .font(Theme.body(12)).foregroundStyle(Theme.muted)
         }
     }
