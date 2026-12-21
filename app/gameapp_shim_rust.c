@@ -638,7 +638,16 @@ void *gameapp_pad_create(double width, double height, int *why)
         logln("[gameapp] this host has no dm_front_pad_create: no touch gamepad (an older host-prebuilt.dylib)");
         return NULL;
     }
+    /* The engine's own menu button (the gear) is never shown: the app's sliders button takes its place. The game's "In-game menu button" setting
+       (Dimmed / Auto / Hidden = dim / fade / off) is handed on as DM_SLIDERS_BUTTON, and the engine, which reads DM_MENU_BUTTON once while it builds the pad, is told "off". */
+    const char *menu_env = getenv("DM_MENU_BUTTON");
+    char menu_saved[32];
+    int menu_was_set = menu_env != NULL;
+    snprintf(menu_saved, sizeof menu_saved, "%s", menu_env ? menu_env : "");
+    setenv("DM_SLIDERS_BUTTON", menu_was_set && menu_saved[0] ? menu_saved : "dim", 1);
+    setenv("DM_MENU_BUTTON", "off", 1);
     void *pad = create(width, height);
+    if (menu_was_set) setenv("DM_MENU_BUTTON", menu_saved, 1); else unsetenv("DM_MENU_BUTTON");   /* the next start sees the player's own value again */
     if (why) *why = pad != NULL ? 0 : 2;
     logln("[gameapp] touch gamepad %s", pad != NULL ? "created over the game view (the engine's DmGamepad.m)" : "NOT created");
     return pad;
