@@ -947,6 +947,7 @@ struct GameSettingsCard: View {
         found("Langue du jeu", key: GameLanguageLogic.key) { GameLanguagePicker(id: id) }
         row("Mode Auto", caption: "Mesure le GPU pendant la première minute de jeu puis choisit la cadence (60, 40 ou 30) ; baisse la taille de la 3D avant la surchauffe et la remonte au frais (jeux qui acceptent une taille de rendu). S'applique au lancement suivant.",
             key: "auto_tune", fallback: "0", [("0", "Non"), ("1", "Oui")])
+        HoldStartQuitRow()
         if ExportedGame.isPlayer { AutoPlayRow(id: id) }
         row("Images par seconde", caption: fpsCaption, key: "fps", fallback: "auto",
             [("auto", "Du jeu"), ("30", "30")] + (GameSettingsFile.supports40(id) ? [("40", "40")] : []) + [("60", "60")])
@@ -1545,6 +1546,24 @@ struct AutoPlayRow: View {
             }
             .pickerStyle(.segmented)
             Text(verbatim: ExportedGame.isPlayer ? "Starts this game by itself when the app opens (off by default)." : "Starts this game by itself when iBuilder opens. Only one game can do this.")
+                .font(Theme.body(12)).foregroundStyle(Theme.muted)
+        }
+    }
+}
+
+/// « Hold Start to quit »: holding Start (Menu / Options / Plus) on a game controller for 1.5 s quits the game (see Build/PlayerView.swift). On by default.
+struct HoldStartQuitRow: View {
+    @AppStorage("hold_start_quit") private var on = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(verbatim: "Hold Start to quit").font(Theme.body(14, .medium)).foregroundStyle(Theme.text)
+            Picker("", selection: $on) {
+                Text(verbatim: "Off").tag(false)
+                Text(verbatim: "On").tag(true)
+            }
+            .pickerStyle(.segmented)
+            Text(verbatim: "Holding Start (Menu / Options / Plus) on a game controller for 1.5 seconds quits the game.")
                 .font(Theme.body(12)).foregroundStyle(Theme.muted)
         }
     }
