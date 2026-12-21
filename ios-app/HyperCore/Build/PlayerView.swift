@@ -65,7 +65,7 @@ struct PlayerView: View {
     /// The guide overlay (« Guide et carte ») is up over the game.
     @State private var guideOpen = false
     /// Unified on-screen counter (`Off | FPS | HUD`).
-    @State private var counterMode: ScreenCounterMode = .fps
+    @State private var counterMode: ScreenCounterMode = .off
     @StateObject private var screen = GameScreenModel()
     @StateObject private var gamepad = OverlayGamepadMonitor()
     @State private var savingCheckpoint = false
@@ -77,6 +77,11 @@ struct PlayerView: View {
 
     private var overlayAnimation: Animation? {
         a11yPrefs.reduceOverlayMotion ? nil : .snappy(duration: 0.2)
+    }
+
+    /// false when the game's « In-game menu button » setting is Hidden (`DM_MENU_BUTTON=off`): the engine draws no gear then
+    private var engineMenuButtonShown: Bool {
+        (getenv("DM_MENU_BUTTON").map { String(cString: $0) } ?? "dim") != "off"
     }
 
     var body: some View {
@@ -119,6 +124,38 @@ struct PlayerView: View {
                         Spacer()
                     }
                     Spacer()
+                }
+            }
+
+            if !controls && failure == nil && !quitting {
+                GeometryReader { geo in
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Button {
+                                refreshAmiiboState()
+                                withAnimation(overlayAnimation) { controls = true }
+                                gamepad.state.isOpen = true
+                            } label: {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundStyle(Theme.text.opacity(0.9))
+                                    .frame(width: 44, height: 24)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Theme.line))
+                                    .opacity(0.62)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("player-drawer-trigger")
+                            .padding(.top, max(6, geo.safeAreaInsets.top))
+                            // the engine's own menu button sits at the top centre, between the − and + buttons: this one goes to the right of them,
+                            // or takes its place at the top centre once that button is hidden (the game's « In-game menu button » setting: Hidden)
+                            .offset(x: engineMenuButtonShown ? 104 : 0)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .ignoresSafeArea()
                 }
             }
 
