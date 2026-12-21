@@ -79,9 +79,28 @@ struct PlayerView: View {
         a11yPrefs.reduceOverlayMotion ? nil : .snappy(duration: 0.2)
     }
 
-    /// false when the game's « In-game menu button » setting is Hidden (`DM_MENU_BUTTON=off`): the engine draws no gear then
-    private var engineMenuButtonShown: Bool {
-        (getenv("DM_MENU_BUTTON").map { String(cString: $0) } ?? "dim") != "off"
+    /// The engine's own menu button is never shown (the C shim hides it and passes its setting on): this sliders button takes the game's
+    /// « In-game menu button » setting, Dimmed / Auto (`fade`) / Hidden (`off`), and sits where the engine's gear was.
+    private var sliderMode: String { getenv("DM_SLIDERS_BUTTON").map { String(cString: $0) } ?? "dim" }
+    @State private var triggerRevealed = true
+    @State private var revealTask: Task<Void, Never>?
+    /// 0.011 is invisible but still tappable, so a hidden button never locks the menu away
+    private var triggerOpacity: Double {
+        switch sliderMode {
+        case "off": return 0.011
+        case "fade": return triggerRevealed ? 0.62 : 0.011
+        default: return 0.62
+        }
+    }
+    /// Auto: shown for 3 s after the game starts and after any touch, then gone
+    private func revealTrigger() {
+        withAnimation(.easeOut(duration: 0.2)) { triggerRevealed = true }
+        revealTask?.cancel()
+        revealTask = Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.4)) { triggerRevealed = false }
+        }
     }
 
     var body: some View {
@@ -143,14 +162,13 @@ struct PlayerView: View {
                                     .frame(width: 44, height: 24)
                                     .background(.ultraThinMaterial, in: Capsule())
                                     .overlay(Capsule().strokeBorder(Theme.line))
-                                    .opacity(0.62)
+                                    .opacity(triggerOpacity)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("player-drawer-trigger")
+                            .task { revealTrigger() }
                             .padding(.top, max(6, geo.safeAreaInsets.top))
-                            // the engine's own menu button sits at the top centre, between the − and + buttons: this one goes to the right of them,
-                            // or takes its place at the top centre once that button is hidden (the game's « In-game menu button » setting: Hidden)
-                            .offset(x: engineMenuButtonShown ? 104 : 0)
                             Spacer()
                         }
                         Spacer()
@@ -315,6 +333,7 @@ struct PlayerView: View {
                 }
             }
         }
+        .background(AnyTouchObserver { if sliderMode == "fade" { revealTrigger() } })
         .alert(Engine.quitAlertTitle, isPresented: $askQuit) {
             Button("Quitter", role: .destructive) {
                 quitting = true
@@ -1408,5 +1427,39 @@ private enum InGameMenuL10nKeys {
             // cheats_menu.m
             String(localized: "Cheats"),
         ]
+    }
+}
+
+/// Reports every touch on the screen without taking part in it: a recognizer on the window that never cancels or delays a touch (the game's pad keeps all of them).
+private struct AnyTouchObserver: UIViewRepresentable {
+    let onTouch: () -> Void
+    func makeUIView(context: Context) -> ObserverView {
+        let v = ObserverView()
+        v.isUserInteractionEnabled = false
+        v.onTouch = onTouch
+        return v
+    }
+    func updateUIView(_ v: ObserverView, context: Context) { v.onTouch = onTouch }
+
+    final class ObserverView: UIView, UIGestureRecognizerDelegate {
+        var onTouch: (() -> Void)?
+        private var recognizer: UILongPressGestureRecognizer?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if let r = recognizer { r.view?.removeGestureRecognizer(r); recognizer = nil }
+            guard let window else { return }
+            let r = UILongPressGestureRecognizer(target: self, action: #selector(fired(_:)))
+            r.minimumPressDuration = 0
+            r.cancelsTouchesInView = false
+            r.delaysTouchesBegan = false
+            r.delaysTouchesEnded = false
+            r.delegate = self
+            window.addGestureRecognizer(r)
+            recognizer = r
+        }
+        @objc private func fired(_ r: UILongPressGestureRecognizer) {
+            if r.state == .began { onTouch?() }
+        }
+        func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
     }
 }
