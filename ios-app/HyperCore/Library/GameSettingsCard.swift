@@ -971,10 +971,11 @@ struct GameSettingsCard: View {
                 hdrOptions)
         }
         row("Cadrage de l'image", caption: inGame(.pictureFit), key: "picture", fallback: "fit", [("fit", "Ajustée"), ("fill", "Remplie")])
+        StretchRow()
         engineRow("Forme de l'image", caption: "Le jeu dessine une image à la forme de l'écran au lieu du 16:9. Plus haute : plus de pixels, un peu plus de GPU et de chaleur. « Portrait plein » étend l'image en portrait jusqu'en haut de l'écran.",
                   env: "DM_SCREEN_ASPECT", rows: lr,
                   [("auto", "Écran"), ("portrait-full", "Portrait plein"), ("1.43", "1,43:1"), ("0", "16:9")])
-        row("Afficher les images par seconde", key: "show_fps", fallback: "1", [("0", "Non"), ("1", "Oui")])
+        row("Afficher les images par seconde", key: "show_fps", fallback: "0", [("0", "Non"), ("1", "Oui")])
         row("Vibrations (Haptics)", caption: inGame(.rumble),
             key: "phone_haptics", fallback: "1",
             [("1", "Activées"), ("0", "Coupées")])
@@ -1508,7 +1509,7 @@ struct GameSettingsCard: View {
 struct AutoPlayRow: View {
     let id: String
     @AppStorage("auto_play_game") private var autoPlayID = ""
-    /// in an exported app the game starts by itself, with no home screen, only when this is turned on (off by default)
+    /// in an exported app the game starts by itself only when this is set (off by default)
     @AppStorage("player_autoplay_on") private var playerOn = false
 
     private var isOn: Bool { ExportedGame.isPlayer ? playerOn : autoPlayID.uppercased() == id.uppercased() }
@@ -1524,7 +1525,26 @@ struct AutoPlayRow: View {
                 Text(verbatim: "Yes").tag(true)
             }
             .pickerStyle(.segmented)
-            Text(verbatim: ExportedGame.isPlayer ? "Opens straight into the game, with no home screen (off by default)." : "Starts this game by itself when iBuilder opens. Only one game can do this.")
+            Text(verbatim: ExportedGame.isPlayer ? "Starts this game by itself when the app opens (off by default)." : "Starts this game by itself when iBuilder opens. Only one game can do this.")
+                .font(Theme.body(12)).foregroundStyle(Theme.muted)
+        }
+    }
+}
+
+
+/// « Stretch to fill screen »: the whole 16:9 picture is stretched to the screen's shape, nothing cropped (the app scales the game view; see External/GameScreen.swift).
+struct StretchRow: View {
+    @AppStorage("stretch_picture") private var stretch = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(verbatim: "Stretch to fill screen").font(Theme.body(14, .medium)).foregroundStyle(Theme.text)
+            Picker("", selection: $stretch) {
+                Text(verbatim: "No").tag(false)
+                Text(verbatim: "Yes").tag(true)
+            }
+            .pickerStyle(.segmented)
+            Text(verbatim: "Fills the whole screen without cropping, but the picture looks wider. Works with Fit, not with Fill.")
                 .font(Theme.body(12)).foregroundStyle(Theme.muted)
         }
     }
