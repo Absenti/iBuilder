@@ -323,7 +323,8 @@ struct PlayerView: View {
             var heldFor = 0.0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 100_000_000)
-                if quitting { heldFor = 0; continue }
+                let d = UserDefaults.standard
+                if quitting || (d.object(forKey: "hold_start_quit") != nil && !d.bool(forKey: "hold_start_quit")) { heldFor = 0; continue }   // « Hold Start to quit » can be turned off
                 let pressed = GCController.controllers().contains { $0.extendedGamepad?.buttonMenu.isPressed == true }
                 heldFor = pressed ? heldFor + 0.1 : 0
                 if heldFor >= 1.5 {
