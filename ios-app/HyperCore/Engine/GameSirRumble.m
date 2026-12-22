@@ -8,10 +8,11 @@
 // The protocol and the packet are those of XeniOS (xenia hid/sdl/gamesir_g8_mfi_rumble_profile_ios.cc, ea_rumble_ios.mm; BSD licence, Ben Vanik / the Xenia project).
 // The app's Info.plist must list the protocol (UISupportedExternalAccessoryProtocols), or iOS refuses the session.
 
-@import Foundation;
-@import GameController;
-@import ExternalAccessory;
-@import UIKit;
+#import <Foundation/Foundation.h>
+#import <GameController/GameController.h>
+#import <ExternalAccessory/ExternalAccessory.h>
+#import <UIKit/UIKit.h>
+#include <stdatomic.h>
 
 typedef struct { float amplitude_low, frequency_low, amplitude_high, frequency_high; } IBVibration;
 typedef struct { int player; uint64_t epoch; IBVibration motor[2]; } IBHapticState;   // the engine's dm_haptic_state (hle_haptics.h)
@@ -101,7 +102,13 @@ enum { kIBPacketSize = 9 };
     if (_session) return YES;
     if (!_appActive) return NO;
     EAAccessory *a = [self accessory];
-    if (!a) { NSLog(@"[ibuilder] GameSir rumble: no G8+ MFi accessory with protocol %@ (the app's Info.plist must list it)", kIBProtocol); return NO; }
+    if (!a) {
+        NSLog(@"[ibuilder] GameSir rumble: no G8+ MFi accessory with protocol %@ (the app's Info.plist must list it); connected accessories: %lu", kIBProtocol,
+              (unsigned long)EAAccessoryManager.sharedAccessoryManager.connectedAccessories.count);
+        for (EAAccessory *x in EAAccessoryManager.sharedAccessoryManager.connectedAccessories)
+            NSLog(@"[ibuilder]   accessory '%@' manufacturer '%@' model '%@' protocols %@ connected %d", x.name, x.manufacturer, x.modelNumber, x.protocolStrings, x.connected);
+        return NO;
+    }
     EASession *s = [[EASession alloc] initWithAccessory:a forProtocol:kIBProtocol];
     if (!s.inputStream || !s.outputStream) { NSLog(@"[ibuilder] GameSir rumble: could not open a %@ session", kIBProtocol); return NO; }
     for (NSStream *st in @[s.inputStream, s.outputStream]) {
@@ -187,8 +194,14 @@ static uint8_t ib_level(float a, float b) {
 static void ib_sink(const void *state) {
     const IBHapticState *st = (const IBHapticState *)state;
     if (!st) return;
-    [[IBGameSirRumble shared] requestLeft:ib_level(st->motor[0].amplitude_low, st->motor[0].amplitude_high)
-                                    right:ib_level(st->motor[1].amplitude_low, st->motor[1].amplitude_high)];
+    uint8_t l = ib_level(st->motor[0].amplitude_low, st->motor[0].amplitude_high);
+    uint8_t r = ib_level(st->motor[1].amplitude_low, st->motor[1].amplitude_high);
+    // diagnostics: the first calls, then every change of level (the log shows whether the game's rumble reaches this sink at all)
+    static _Atomic int calls, last = -1;
+    int n = atomic_fetch_add(&calls, 1), now = (l << 8) | r;
+    if (n < 6 || atomic_exchange(&last, now) != now) NSLog(@"[ibuilder] GameSir rumble: sink call %d: left %d right %d (raw %.2f/%.2f %.2f/%.2f)", n, l, r,
+        st->motor[0].amplitude_low, st->motor[0].amplitude_high, st->motor[1].amplitude_low, st->motor[1].amplitude_high);
+    [[IBGameSirRumble shared] requestLeft:l right:r];
 }
 
 static BOOL ib_is_g8(GCController *c) {
@@ -214,6 +227,7 @@ static void ib_attach(GCController *c) {
 
 // Called by the shim each time the game's pad is made (the engine's rumble system exists by then)
 void ibuilder_gamesir_rumble_start(void) {
+    setenv("DM_RUMBLE_LOG", "1", 1);   // the engine then logs the rumble the game sends (hle_hid.c)
     dispatch_async(dispatch_get_main_queue(), ^{
         static dispatch_once_t once;
         dispatch_once(&once, ^{
