@@ -1524,8 +1524,7 @@ struct GameSettingsCard: View {
     }
 }
 
-
-/// « Auto-play at launch »: iBuilder starts this game by itself right after the app opens (one game at a time).
+/// « Auto-play at launch »: iBuilder starts this game by itself right after the app opens (one game at a time; in an exported app: that app's game). Drawn like the engine's rows.
 struct AutoPlayRow: View {
     let id: String
     @AppStorage("auto_play_game") private var autoPlayID = ""
@@ -1533,38 +1532,34 @@ struct AutoPlayRow: View {
     @AppStorage("player_autoplay_on") private var playerOn = false
 
     private var isOn: Bool { ExportedGame.isPlayer ? playerOn : autoPlayID.uppercased() == id.uppercased() }
-    private func set(_ on: Bool) {
-        if ExportedGame.isPlayer { playerOn = on } else { autoPlayID = on ? id : "" }
-    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(verbatim: "Auto-play at launch").font(Theme.body(14, .medium)).foregroundStyle(Theme.text)
-            Picker("", selection: Binding(get: { isOn }, set: { set($0) })) {
-                Text(verbatim: "No").tag(false)
-                Text(verbatim: "Yes").tag(true)
-            }
-            .pickerStyle(.segmented)
-            Text(verbatim: ExportedGame.isPlayer ? "Starts this game by itself when the app opens (off by default)." : "Starts this game by itself when iBuilder opens. Only one game can do this.")
-                .font(Theme.body(12)).foregroundStyle(Theme.muted)
-        }
+        Segmented(
+            label: "Auto-play at launch",
+            caption: ExportedGame.isPlayer
+                ? "Opens straight into the game when the app opens, with no home screen."
+                : "Starts this game by itself when iBuilder opens. Only one game can do this.",
+            options: [("no", "No"), ("yes", "Yes")],
+            selection: Binding(
+                get: { isOn ? "yes" : "no" },
+                set: { v in
+                    if ExportedGame.isPlayer { playerOn = v == "yes" } else { autoPlayID = v == "yes" ? id : "" }
+                }
+            )
+        )
     }
 }
 
-/// « Hold Start to quit »: holding Start (Menu / Options / Plus) on a game controller for 1.5 s quits the game (see Build/PlayerView.swift). On by default.
+/// « Hold Start to quit »: holding Start (Menu / Options / Plus) on a game controller for 1.5 s quits the game (see Build/PlayerView.swift). On by default. Drawn like the engine's rows.
 struct HoldStartQuitRow: View {
     @AppStorage("hold_start_quit") private var on = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(verbatim: "Hold Start to quit").font(Theme.body(14, .medium)).foregroundStyle(Theme.text)
-            Picker("", selection: $on) {
-                Text(verbatim: "Off").tag(false)
-                Text(verbatim: "On").tag(true)
-            }
-            .pickerStyle(.segmented)
-            Text(verbatim: "Holding Start (Menu / Options / Plus) on a game controller for 1.5 seconds quits the game.")
-                .font(Theme.body(12)).foregroundStyle(Theme.muted)
-        }
+        Segmented(
+            label: "Hold Start to quit",
+            caption: "Holding Start (Menu / Options / Plus) on a game controller for 1.5 seconds quits the game.",
+            options: [("off", "Off"), ("on", "On")],
+            selection: Binding(get: { on ? "on" : "off" }, set: { on = $0 == "on" })
+        )
     }
 }
