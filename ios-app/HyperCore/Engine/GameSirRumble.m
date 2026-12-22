@@ -27,6 +27,7 @@ enum { kIBPacketSize = 9 };
 @interface IBGameSirRumble : NSObject <NSStreamDelegate>
 + (instancetype)shared;
 - (void)requestLeft:(uint8_t)left right:(uint8_t)right;
+- (void)probeAndTestPulse;
 - (void)stopAndClose;
 @end
 
@@ -40,6 +41,7 @@ enum { kIBPacketSize = 9 };
     BOOL _isWriting, _hasQueued;
     uint8_t _queued[kIBPacketSize];
     uint8_t _lastLeft, _lastRight;
+    BOOL _didTestPulse;
 }
 
 + (instancetype)shared {
@@ -72,6 +74,28 @@ enum { kIBPacketSize = 9 };
     });
 }
 
+// Logs connected ExternalAccessory devices and sends a single gentle pulse on attach
+// so the USB-C rumble path is verified independently of whether the game has rumbled yet.
+- (void)probeAndTestPulse {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSArray<EAAccessory *> *list = EAAccessoryManager.sharedAccessoryManager.connectedAccessories;
+        NSLog(@"[ibuilder] GameSir rumble: probing ExternalAccessory (%lu connected)", (unsigned long)list.count);
+        for (EAAccessory *x in list) {
+            NSLog(@"[ibuilder]   accessory '%@' manufacturer '%@' model '%@' protocols %@ connected %d",
+                  x.name, x.manufacturer, x.modelNumber, x.protocolStrings, x.connected);
+        }
+        if (!self->_appActive || self->_didTestPulse) return;
+        if ([self open]) {
+            self->_didTestPulse = YES;
+            NSLog(@"[ibuilder] GameSir rumble: sending 150ms test pulse");
+            [self requestLeft:100 right:100];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self requestLeft:0 right:0];
+            });
+        }
+    });
+}
+
 - (void)encode:(uint8_t)l right:(uint8_t)r into:(uint8_t *)out {
     memset(out, 0, kIBPacketSize);
     out[0] = 0x04; out[1] = l; out[2] = 0x01; out[3] = r; out[4] = 0x01;
@@ -91,11 +115,19 @@ enum { kIBPacketSize = 9 };
 - (void)stopResend { [_resend invalidate]; _resend = nil; }
 
 - (EAAccessory *)accessory {
+    EAAccessory *fallback = nil;
     for (EAAccessory *a in EAAccessoryManager.sharedAccessoryManager.connectedAccessories) {
         if (!a.connected || ![a.protocolStrings containsObject:kIBProtocol]) continue;
-        if ([a.manufacturer caseInsensitiveCompare:@"GameSir"] == NSOrderedSame && [a.modelNumber caseInsensitiveCompare:@"G8+ MFi"] == NSOrderedSame) return a;
+        if ([a.manufacturer caseInsensitiveCompare:@"GameSir"] == NSOrderedSame && [a.modelNumber caseInsensitiveCompare:@"G8+ MFi"] == NSOrderedSame) {
+            return a;
+        }
+        if (!fallback) fallback = a;
     }
-    return nil;
+    if (fallback) {
+        NSLog(@"[ibuilder] GameSir rumble: using %@ accessory '%@' manufacturer '%@' model '%@'",
+              kIBProtocol, fallback.name, fallback.manufacturer, fallback.modelNumber);
+    }
+    return fallback;
 }
 
 - (BOOL)open {
@@ -113,7 +145,7 @@ enum { kIBPacketSize = 9 };
     if (!s.inputStream || !s.outputStream) { NSLog(@"[ibuilder] GameSir rumble: could not open a %@ session", kIBProtocol); return NO; }
     for (NSStream *st in @[s.inputStream, s.outputStream]) {
         st.delegate = self;
-        [st scheduleInRunLoop:NSRunLoop.mainRunLoop forMode:NSDefaultRunLoopMode];
+        [st scheduleInRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
         [st open];
     }
     _session = s;
@@ -128,7 +160,7 @@ enum { kIBPacketSize = 9 };
     for (NSStream *st in @[_session.inputStream, _session.outputStream]) {
         st.delegate = nil;
         [st close];
-        [st removeFromRunLoop:NSRunLoop.mainRunLoop forMode:NSDefaultRunLoopMode];
+        [st removeFromRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     }
     _session = nil;
 }
@@ -220,6 +252,7 @@ static void ib_attach(GCController *c) {
     if (gameapp_haptics_set_sink(p, ib_sink)) {
         ib_attached_player = p;
         NSLog(@"[ibuilder] GameSir rumble: '%@' player %d goes through ExternalAccessory", c.vendorName, p + 1);
+        [[IBGameSirRumble shared] probeAndTestPulse];
     } else {
         NSLog(@"[ibuilder] GameSir rumble: this host has no dm_haptics_apple_set_sink");
     }
