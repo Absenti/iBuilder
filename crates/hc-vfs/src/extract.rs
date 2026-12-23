@@ -3317,16 +3317,10 @@ pub struct Application {
     pub default: bool,
 }
 
-/// The name in a `control.nacp`: 16 entries of 0x300 bytes (name 0x200, publisher 0x100), American
-/// English first, then British English, then the first non-empty one.
+/// The name in a `control.nacp`, decoded through the shared reader in [`hc_core::nacp`]
+/// (supports Format0 uncompressed and Format1 compressed title tables).
 pub fn nacp_name(nacp: &[u8]) -> Option<String> {
-    let name = |i: usize| {
-        let e = nacp.get(i * 0x300..i * 0x300 + 0x200)?;
-        let end = e.iter().position(|&b| b == 0).unwrap_or(e.len());
-        let s = String::from_utf8_lossy(&e[..end]).trim().to_string();
-        (!s.is_empty()).then_some(s)
-    };
-    (0..16).find_map(name)
+    hc_core::nacp::display_title_from_bytes(nacp)
 }
 
 /// One small file of a control NCA's RomFS (`control.nacp`), `None` when it is not there.
@@ -7640,5 +7634,41 @@ mod ticket_and_bounds_tests {
         ));
         assert!(SectionReader::open(&f, &entry(0x1000, [0; 16]), section, &keys, None).is_ok());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn nacp_name_decodes_compressed_format1_and_rejects_corrupt_bytes() {
+        // Synthetic Format1 table (0x6000 bytes, entry 0 = "Compressed Sample") raw-deflated.
+        const Z: &[u8] = &[
+            237, 193, 193, 13, 0, 16, 16, 0, 48, 163, 216, 197, 8, 38, 144, 184, 31, 33, 236, 159,
+            152, 193, 191, 109, 89, 115, 159, 184, 55, 122, 174, 109, 238, 17, 9, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 248, 245, 0,
+        ];
+        for set_flag in [true, false] {
+            let mut f1 = vec![0u8; 0x4000];
+            f1[0..2].copy_from_slice(&(Z.len() as u16).to_le_bytes());
+            f1[2..2 + Z.len()].copy_from_slice(Z);
+            if set_flag {
+                f1[0x3215] = 1;
+            }
+            assert_eq!(
+                nacp_name(&f1).as_deref(),
+                Some("Compressed Sample"),
+                "set_flag={set_flag}"
+            );
+        }
+
+        let mut bad_format1 = vec![0u8; 0x4000];
+        let garbage = b"raw deflate \xff\xfe\x80\x81\x99 bytes!!!!!!!!";
+        bad_format1[0..2].copy_from_slice(&(garbage.len() as u16).to_le_bytes());
+        bad_format1[2..2 + garbage.len()].copy_from_slice(garbage);
+        bad_format1[0x3215] = 1;
+        assert_eq!(nacp_name(&bad_format1), None);
+
+        let title = b"Compressed Sample";
+        let mut f0 = vec![0u8; 0x4000];
+        f0[0..4].copy_from_slice(b"\xff\xfe\x80\x81");
+        f0[0x300..0x300 + title.len()].copy_from_slice(title);
+        assert_eq!(nacp_name(&f0).as_deref(), Some("Compressed Sample"));
     }
 }

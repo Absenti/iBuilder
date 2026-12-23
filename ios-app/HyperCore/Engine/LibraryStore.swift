@@ -121,9 +121,15 @@ final class LibraryStore: ObservableObject {
             guard id.count >= 8 || hasIdentity else { return nil }
             let iconURL = dir.appendingPathComponent("icon.jpg")
             let nameURL = dir.appendingPathComponent("name.txt")
-            let saved = (try? String(contentsOf: nameURL, encoding: .utf8))?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let name = (saved?.isEmpty == false ? saved : nil) ?? fallbackName(id: id, dir: dir) ?? id.uppercased()
+            let rawSaved = try? String(contentsOf: nameURL, encoding: .utf8)
+            let trimmedSaved = rawSaved?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let validSaved = GameTitleFormatter.validCachedTitle(rawSaved)
+            let savedWasCorrupt = trimmedSaved.map { !$0.isEmpty && GameTitleFormatter.isCorruptTitle($0) } ?? false
+            let recovered = validSaved == nil ? fallbackName(id: id, dir: dir) : nil
+            if savedWasCorrupt, let recovered, GameTitleFormatter.validCachedTitle(recovered) != nil {
+                try? recovered.write(to: nameURL, atomically: true, encoding: .utf8)
+            }
+            let name = validSaved ?? recovered ?? id.uppercased()
             let matchesBuiltId = builtId.map { id.caseInsensitiveCompare($0) == .orderedSame } ?? true
             let hasGameTsv = fm.fileExists(atPath: dir.appendingPathComponent("game.tsv").path)
             // Built = the game whose finished build is in Documents (`BuildSlots.isActive`: profile.tsv names it, the end-of-build
@@ -194,7 +200,7 @@ final class LibraryStore: ObservableObject {
             return rows.lazy.compactMap { r -> String? in
                 guard r.hasPrefix("name\t") else { return nil }
                 let v = r.dropFirst(5).split(separator: "\t").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-                return v.isEmpty || v.hasPrefix("#") ? nil : v
+                return v.isEmpty || v.hasPrefix("#") || GameTitleFormatter.isCorruptTitle(v) ? nil : v
             }.first
         }
         if let n = profileName(BuildSlots.slotDir(id).appendingPathComponent("profile.tsv")) { return n }

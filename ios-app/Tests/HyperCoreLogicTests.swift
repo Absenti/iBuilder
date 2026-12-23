@@ -1964,6 +1964,13 @@ func testGameTitleFormatter() {
         "Fast Fusion",
         "strips .xcz extension"
     )
+    check(GameTitleFormatter.isCorruptTitle("MS@\u{FFFD}garbled"), "U+FFFD marks cached title corrupt")
+    check(GameTitleFormatter.isCorruptTitle("bad\u{0007}title"), "control character marks cached title corrupt")
+    check(!GameTitleFormatter.isCorruptTitle("范例冒险：山谷回响"), "Chinese title is valid")
+    check(!GameTitleFormatter.isCorruptTitle("My Custom Name™"), "manual title is valid")
+    checkEqual(GameTitleFormatter.validCachedTitle("  范例冒险  \n"), "范例冒险", "valid cached title is trimmed")
+    checkEqual(GameTitleFormatter.validCachedTitle("MS@\u{FFFD}garbled"), nil, "corrupt cached title is rejected")
+    checkEqual(GameTitleFormatter.validCachedTitle("   \n"), nil, "empty cached title is rejected")
 }
 
 func testDownloadSpeedTrackerAndMetrics() {
