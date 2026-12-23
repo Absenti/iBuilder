@@ -305,6 +305,7 @@ final class ChainRunner: ObservableObject {
         ]
         let info = buildInfo
         lines.append("app_build=\(info["app_build"] ?? "dev")")
+        lines.append("title_langs=\(Engine.titleLanguages)")
         // the app's framework id with the active host folded in: a game built with another host is rebuilt (assembled and signed again, shaders kept)
         lines.append("framework_id=\(HostStore.frameworkId(base: info["framework_id"] ?? "dev"))")
         lines.append("shader_chain=\(info["shader_chain"] ?? "")")

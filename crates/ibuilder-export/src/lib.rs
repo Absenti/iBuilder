@@ -406,6 +406,8 @@ fn game_file_exported(rel: &str, md: &fs::Metadata) -> bool {
         // exported from where the boot reads it (`extract/`), see `plan`
         || first == ROMFS_DEFAULTS
         || rel == "env.txt.part"
+        // whose name `name.txt` is, for the library of this app: the exported one has the name it was exported with
+        || rel == "name.auto"
         || md.file_type().is_symlink())
 }
 

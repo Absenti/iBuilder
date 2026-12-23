@@ -112,7 +112,7 @@ enum StorageOptimizer {
             guard let c = container else { return }
             if let t = FolderScan.titleId(in: c) { keep.insert(t.uppercased()) }
             let name = Shelf.clean((c as NSString).deletingPathExtension)
-            if let g = games.first(where: { $0.name == name }) { keep.insert(g.id.uppercased()) }
+            if let g = games.first(where: { $0.isNamed(name) }) { keep.insert(g.id.uppercased()) }
         }
         add(chain.pausedContainer)
         if chain.running { add(chain.currentContainer) }

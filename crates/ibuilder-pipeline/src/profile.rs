@@ -1897,22 +1897,93 @@ pub fn save_game_icon(ctx: &Ctx) -> Option<PathBuf> {
     }
 }
 
-/// The game's display name from a `control.nacp`: the 16 language entries of 0x300 bytes each begin with a 0x200-byte NUL-padded UTF-8 title; American English (entry 0) wins, else the first
-/// entry that has one. `None` for a file that is missing, too short, or has no title. Control characters are dropped, so the name is one clean line.
+/// The title the app wrote in `name.txt`, on the first line, then the game's titles in the other languages. While both files say the same name, the name follows the app's language; once
+/// they differ, somebody chose the name and it stays. The other titles are what the app finds the game by when a file is only known by its name (`GameEntry.otherNames`).
+pub const AUTO_NAME_FILE: &str = "name.auto";
+
+/// The game's display name from a `control.nacp` ([`hc_core::nacp`]): American English, else the first language that has one. `None` for a file that is missing, damaged or has no title.
 pub fn nacp_title(path: &Path) -> Option<String> {
-    let b = fs::read(path).ok()?;
-    let one = |i: usize| -> Option<String> {
-        let at = i * 0x300;
-        let raw = b.get(at..at + 0x200)?;
-        let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
-        let s: String = String::from_utf8_lossy(&raw[..end])
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect();
-        let s = s.trim().to_string();
-        (!s.is_empty()).then_some(s)
+    hc_core::nacp::display_title_from_path(path)
+}
+
+/// `title_langs` of the config, and what the app gives [`refresh_game_name`]: BCP-47 codes, the preferred one first, between commas.
+fn languages(list: &str) -> Vec<&str> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Whether the app wrote the name `now` (trimmed), and not somebody. `auto`: the name `name.auto` says it wrote; without that file (0.2.7 made none) it is the title it would write today, or
+/// the one 0.2.7 read. Another title of the game is then somebody's choice. `own`: this `control.nacp` is surely this game's (it was just built, or it is its slot's); otherwise a name that is
+/// none of its titles is left alone.
+fn is_ours(now: &str, auto: Option<&str>, title: &str, nacp: &[u8], own: bool) -> bool {
+    let before = || hc_core::nacp::title_before_0_2_8(nacp).as_deref() == Some(now);
+    if now.is_empty() || hc_core::nacp::looks_corrupt_title(now) {
+        return own || before();
+    }
+    match auto {
+        Some(a) => a == now && (own || hc_core::nacp::display_titles(nacp).iter().any(|t| t == a)),
+        None => now == title || before(),
+    }
+}
+
+/// The text of `name.txt`: empty without the file, `None` when it is not UTF-8. The app only ever wrote UTF-8, so somebody made that one (saved by a PC in its own encoding).
+fn name_text(path: &Path) -> std::io::Result<Option<String>> {
+    match fs::read(path) {
+        Ok(b) => Ok(String::from_utf8(b).ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(String::new())),
+        Err(e) => Err(e),
+    }
+}
+
+/// Writes the game's title in the app's language in `dir` (`Documents/games/<id>`), with its other titles in `name.auto`, when `name.txt` is one the app wrote ([`is_ours`], `own` too).
+/// Returns the new name, `None` when it stays: it says it already, somebody chose it, or this `control.nacp` has no title.
+pub fn refresh_game_name(
+    dir: &Path,
+    nacp: &Path,
+    langs: &str,
+    own: bool,
+) -> std::io::Result<Option<String>> {
+    let Ok(nacp) = fs::read(nacp) else {
+        return Ok(None);
     };
-    (0..16).find_map(one)
+    let Some(title) = hc_core::nacp::display_title_for_languages(&nacp, &languages(langs)) else {
+        return Ok(None);
+    };
+    let (name_path, auto_path) = (dir.join("name.txt"), dir.join(AUTO_NAME_FILE));
+    let Some(now) = name_text(&name_path)? else {
+        return Ok(None);
+    };
+    let auto_text = read_text(&auto_path).ok();
+    let auto = auto_text
+        .as_deref()
+        .and_then(|t| t.lines().next())
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    if !is_ours(now.trim(), auto, &title, &nacp, own) {
+        return Ok(None);
+    }
+    let renamed = title != now.trim();
+    if renamed {
+        // killed in between, no `name.auto` is left: the new name is then still known as the app's, and the file is made by the next look
+        match fs::remove_file(&auto_path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        write_atomic(&name_path, title.as_bytes())?;
+    }
+    let mut lines = vec![title.clone()];
+    for t in hc_core::nacp::display_titles(&nacp) {
+        if !lines.contains(&t) {
+            lines.push(t);
+        }
+    }
+    let lines = lines.join("\n") + "\n";
+    if renamed || auto_text.as_deref() != Some(lines.as_str()) {
+        write_atomic(&auto_path, lines.as_bytes())?;
+    }
+    Ok(renamed.then_some(title))
 }
 
 /// The profile's `name` row (second column; a trailing `# comment` column is not part of it), or `None`.
@@ -1920,13 +1991,14 @@ fn profile_name(profile: &Path) -> Option<String> {
     let text = read_text(profile).ok()?;
     text.lines().find_map(|l| {
         let v = l.strip_prefix("name\t")?.split('\t').next()?.trim();
-        (!v.is_empty() && !v.starts_with('#')).then(|| v.to_string())
+        (!v.is_empty() && !v.starts_with('#') && !hc_core::nacp::looks_corrupt_title(v))
+            .then(|| v.to_string())
     })
 }
 
-/// `save_game_identity`: at the end of a successful build, `Documents/games/<id>/name.txt` (the game's display name: the control data's title, else the profile's `name` row) and
-/// `source.txt` (the base name of the container that was built: the config's `game`, else its `nup` / `nsp`), each written atomically, so the library can show the game by its name and
-/// attach the container file to it. A `name.txt` that is already there and not empty (a user's or a pack's) is never overwritten. Returns what was written, `(name.txt, source.txt)`.
+/// `save_game_identity`: at the end of a successful build, `Documents/games/<id>/name.txt` (the game's display name: the control data's title in the app's language, `title_langs`, else the
+/// profile's `name` row) and `source.txt` (the base name of the container that was built: the config's `game`, else its `nup` / `nsp`), each written atomically, so the library can show the
+/// game by its name and attach the container file to it. A `name.txt` somebody chose is never overwritten ([`refresh_game_name`]). Returns what was written, `(name.txt, source.txt)`.
 pub fn save_game_identity(ctx: &Ctx) -> (Option<PathBuf>, Option<PathBuf>) {
     let Some(tid) = ctx.title_id() else {
         return (None, None);
@@ -1945,19 +2017,33 @@ pub fn save_game_identity(ctx: &Ctx) -> (Option<PathBuf>, Option<PathBuf>) {
     };
     let mut name_written = None;
     let name_path = dir.join("name.txt");
-    let has_name = read_text(&name_path).is_ok_and(|t| !t.trim().is_empty());
-    if has_name {
-        ctx.log("game identity: name.txt is already there, kept");
-    } else {
-        let name = nacp_title(&Path::new(ctx.cfg.get_or("extract_out", "")).join("control.nacp"))
-            .or_else(|| profile_name(Path::new(ctx.cfg.get_or("profile", ""))));
-        if let Some(n) = name.map(|n| one_line(&n)).filter(|n| !n.is_empty()) {
-            match write_atomic(&name_path, n.as_bytes()) {
-                Ok(()) => {
-                    ctx.log(&format!("game identity: name.txt = {n}"));
-                    name_written = Some(name_path);
+    let nacp = Path::new(ctx.cfg.get_or("extract_out", "")).join("control.nacp");
+    match refresh_game_name(&dir, &nacp, ctx.cfg.get_or("title_langs", ""), true) {
+        Ok(Some(n)) => {
+            ctx.log(&format!("game identity: name.txt = {n}"));
+            name_written = Some(name_path);
+        }
+        Err(e) => ctx.log(&format!("game identity: name.txt not kept: {e}")),
+        Ok(None) => {
+            let kept = match name_text(&name_path) {
+                Ok(Some(now)) => {
+                    !now.trim().is_empty() && !hc_core::nacp::looks_corrupt_title(&now)
                 }
-                Err(e) => ctx.log(&format!("game identity: name.txt not kept: {e}")),
+                Ok(None) | Err(_) => true, // not UTF-8, or it cannot be read: somebody's file
+            };
+            if kept {
+                ctx.log("game identity: name.txt is already there, kept");
+            } else if let Some(n) = profile_name(Path::new(ctx.cfg.get_or("profile", "")))
+                .map(|n| one_line(&n))
+                .filter(|n| !n.is_empty())
+            {
+                match write_atomic(&name_path, n.as_bytes()) {
+                    Ok(()) => {
+                        ctx.log(&format!("game identity: name.txt = {n}"));
+                        name_written = Some(name_path);
+                    }
+                    Err(e) => ctx.log(&format!("game identity: name.txt not kept: {e}")),
+                }
             }
         }
     }

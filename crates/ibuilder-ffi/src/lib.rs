@@ -2388,6 +2388,41 @@ pub unsafe extern "C" fn ibuilder_flags_statuses(buf: *mut c_char, cap: c_int) -
     })
 }
 
+/// `ibuilder_refresh_game_name` (include/ibuilder.h): `ibuilder_pipeline::profile::refresh_game_name` for a game that was built earlier.
+///
+/// # Safety
+/// `game_dir`, `nacp_path` and a non-null `preferred_langs` are NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_refresh_game_name(
+    game_dir: *const c_char,
+    nacp_path: *const c_char,
+    preferred_langs: *const c_char,
+    own: c_int,
+) -> c_int {
+    guard(E_PANIC, || {
+        // SAFETY: NUL-terminated by contract.
+        let (Some(dir), Some(nacp)) = (unsafe { cstr(game_dir) }, unsafe { cstr(nacp_path) })
+        else {
+            return E_BAD_ARG;
+        };
+        // SAFETY: NULL or NUL-terminated by contract.
+        let langs = unsafe { cstr(preferred_langs) }.unwrap_or_default();
+        match ibuilder_pipeline::profile::refresh_game_name(
+            Path::new(&dir),
+            Path::new(&nacp),
+            &langs,
+            own != 0,
+        ) {
+            Ok(Some(_)) => 1,
+            Ok(None) => 0,
+            Err(e) => {
+                set_error(format!("{dir}/name.txt: {e}"));
+                E_IO
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3055,5 +3090,34 @@ mod tests {
                 "{name} is closed without a reason for the UI"
             );
         }
+    }
+
+    #[test]
+    fn a_game_built_earlier_gets_its_title_in_the_apps_language() {
+        let d = ibuilder_pipeline::testutil::TempDir::new("ffi-refresh-name");
+        let mut nacp = vec![0u8; 0x4000];
+        for (i, t) in [(0usize, "Sample Adventure"), (3, "Aventure")] {
+            nacp[i * 0x300..i * 0x300 + t.len()].copy_from_slice(t.as_bytes());
+        }
+        std::fs::write(d.join("control.nacp"), &nacp).unwrap();
+        std::fs::write(d.join("name.txt"), "Sample Adventure").unwrap();
+        let c = |p: std::path::PathBuf| CString::new(p.to_string_lossy().as_bytes()).unwrap();
+        let (dir, file, fr) = (
+            c(d.path().to_path_buf()),
+            c(d.join("control.nacp")),
+            CString::new("fr-FR,en").unwrap(),
+        );
+        let call = |a: *const c_char, b: *const c_char| unsafe {
+            ibuilder_refresh_game_name(a, b, fr.as_ptr(), 0)
+        };
+        assert_eq!(call(std::ptr::null(), file.as_ptr()), E_BAD_ARG);
+        assert_eq!(call(dir.as_ptr(), std::ptr::null()), E_BAD_ARG);
+        assert_eq!(call(dir.as_ptr(), c(d.join("missing")).as_ptr()), 0);
+        assert_eq!(call(dir.as_ptr(), file.as_ptr()), 1);
+        assert_eq!(
+            std::fs::read_to_string(d.join("name.txt")).unwrap(),
+            "Aventure"
+        );
+        assert_eq!(call(dir.as_ptr(), file.as_ptr()), 0);
     }
 }

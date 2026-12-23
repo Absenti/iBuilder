@@ -1183,6 +1183,7 @@ fn the_shaders_learned_in_play_travel() {
     ] {
         write(g.join(n), "x");
     }
+    write(g.parent().unwrap().join("name.auto"), "Titre\nTitle\n");
     let (_, names) = carried(&f, false);
     let has = |n: &str| names.contains(&format!("documents/games/{TID}/learned_shaders/{n}"));
     assert!(
@@ -1191,6 +1192,7 @@ fn the_shaders_learned_in_play_travel() {
             && has("raw/k.ctl")
             && has("raw/k.code")
     );
+    assert!(!names.iter().any(|n| n.ends_with("/name.auto")));
     assert!(
         !has("translating.txt") && !has("translator_first.txt") && !has("work/pkg/vs_live.bin")
     );

@@ -642,6 +642,17 @@ enum Engine {
         text { ibuilder_last_error($0, $1) }
     }
 
+    /// The game's title in the app's language, in its `name.txt`, when that name is one the app wrote (`ibuilder_refresh_game_name`).
+    /// `own`: that `control.nacp` is surely this game's.
+    nonisolated static func refreshGameName(dir: URL, nacp: URL, own: Bool) {
+        let rc = ibuilder_refresh_game_name(dir.path, nacp.path, titleLanguages, own ? 1 : 0)
+        if rc < 0 { RunJournal.app("nom du jeu \(dir.lastPathComponent) : non mis à jour (\(rc)) \(lastError())") }
+    }
+
+    /// The languages of the games' titles, the preferred one first: iOS's list, which starts with the language chosen for the app. Not the language the app's texts are in first: it is English
+    /// for a language the app does not have (Traditional Chinese, Polish), and the game's own title would never show.
+    nonisolated static var titleLanguages: String { (Locale.preferredLanguages + Bundle.main.preferredLocalizations).joined(separator: ",") }
+
     /// The player's Quit.  By default the host tears itself down in this process (`ibuilder_quit_game_in_process`: audio, graphics, the guest's threads and its
     /// address space) and the player is back in the app: `onBackInApp` runs on the main actor once that is done.  The old way, the process ends
     /// (`quitGameGracefully`), when the player asked for it (Réglages › « Fermer l'app en quittant un jeu »), when this host has no teardown or no game is running

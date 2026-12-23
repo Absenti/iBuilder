@@ -36,6 +36,7 @@ struct PadLibrary: View {
             if q.isEmpty { return true }
             return item.name.localizedCaseInsensitiveContains(q)
                 || (item.titleId?.localizedCaseInsensitiveContains(q) ?? false)
+                || (item.game?.otherNames.contains { $0.localizedCaseInsensitiveContains(q) } ?? false)
         }
         return Shelf.sort(filtered, by: sortMode)
     }

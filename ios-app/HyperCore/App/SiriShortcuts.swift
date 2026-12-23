@@ -49,8 +49,7 @@ struct ExportActiveGameIntent: AppIntent {
         let name: String? = await Task.detached(priority: .utility) { () -> String? in
             guard let id = IPAExport.exportableGameId() else { return nil }
             let text = try? String(contentsOf: Engine.gameDir(id).appendingPathComponent("name.txt"), encoding: .utf8)
-            let n = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return n.isEmpty ? id : n
+            return GameTitleFormatter.validCachedTitle(text) ?? id
         }.value
         if let name {
             return .result(dialog: "« \(name) » est prêt à être exporté en IPA dans iBuilderNX.")

@@ -2029,6 +2029,27 @@ func testGameTitleFormatter() {
         "Fast Fusion",
         "strips .xcz extension"
     )
+    check(GameTitleFormatter.isCorruptTitle("MS@\u{FFFD}garbled"), "the replacement character marks a misread title")
+    for name in ["范例冒险：山谷回响", "My Custom Name™", "Mon jeu 👨‍👩‍👧", "Super\u{00AD}Sample", "می\u{200C}خواهم", "FIFA\u{200E}", "Deux\nlignes"] {
+        checkEqual(GameTitleFormatter.validCachedTitle(name), name, "a name somebody can choose is kept")
+    }
+    checkEqual(GameTitleFormatter.validCachedTitle("  范例冒险  \n"), "范例冒险", "valid cached title is trimmed")
+    checkEqual(GameTitleFormatter.validCachedTitle("MS@\u{FFFD}garbled"), nil, "corrupt cached title is rejected")
+    checkEqual(GameTitleFormatter.validCachedTitle("   \n"), nil, "empty cached title is rejected")
+    checkEqual(GameTitleFormatter.otherTitles(auto: "Aventure\nAdventure\n范例\n"), ["Adventure", "范例"], "name.auto: the title the app wrote, then the others")
+    checkEqual(GameTitleFormatter.otherTitles(auto: nil), [], "a game built before has none")
+    // a library in another language: the files known by their name, the search and the pauses still find the game; the language asked for is the phone's
+    let shelf = hyperCoreSource("HyperCore/Library/Shelf.swift")
+    checkEqual(shelf.components(separatedBy: "g.isNamed(").count, 6, "an import, a file opened in place and a remote one are matched by every title of the game")
+    check(hyperCoreSource("HyperCore/System/StorageOptimizer.swift").contains("$0.isNamed(name)"), "a paused build is recognized by every title")
+    check(hyperCoreSource("HyperCore/Library/LibraryView.swift").contains("item.game?.otherNames.contains"), "the search knows the other titles")
+    check(hyperCoreSource("HyperCore/Engine/Engine.swift").contains("(Locale.preferredLanguages + Bundle.main.preferredLocalizations)"), "the phone's languages first")
+    check(hyperCoreSource("HyperCore/Engine/ChainRunner.swift").contains("title_langs=\\(Engine.titleLanguages)"), "a build is told the same languages")
+    let store = hyperCoreSource("HyperCore/Engine/LibraryStore.swift")
+    check(store.contains("if !isPlayer, let nacp = controlNacp(id: id) { titlesRead.once(id) {"), "read once per launch, never in an exported app")
+    check(store.contains("lock.withLock { if seen.insert(id).inserted { look() } }"), "a scan that runs beside waits for the name instead of reading the old one")
+    check(store.contains("guard BuildSlots.isActive(id), let url = file(Engine.documents)"), "the control data in Documents counts only for a finished build: during another game's it is that one's")
+    check(shelf.contains("|\\($0.otherNames.count)|"), "the shelf is made again when the other titles of a game arrive")
 }
 
 func testDownloadSpeedTrackerAndMetrics() {
@@ -6313,6 +6334,29 @@ enum HyperCoreLogicTests {
         check(named[0].shortName(collectionName: "Super Mario 3D All-Stars") == "", "program 0 matching collection name -> empty shortName (Menu)")
         check(named[1].shortName(collectionName: "Super Mario 3D All-Stars") == "Super Mario 64", "program 1 strips collection prefix")
         check(named[2].shortName(collectionName: "Super Mario 3D All-Stars") == "Super Mario Sunshine", "program 2 strips collection prefix")
+        // the library calls the collection by its title in another language
+        check(named[0].shortName(collectionName: "スーパーマリオ 3Dコレクション") == "", "program 0 is still the menu")
+        check(named[1].shortName(collectionName: "スーパーマリオ 3Dコレクション") == "Super Mario 64", "the prefix is the one of the programs' own names")
+
+        // a program with no table is called by its own control.nacp, whose titles newer games compress
+        let packedDocs = root.appendingPathComponent("compressed", isDirectory: true)
+        let program = packedDocs.appendingPathComponent("extract/program/1", isDirectory: true)
+        try! FileManager.default.createDirectory(at: program, withIntermediateDirectories: true)
+        try! "0\tDM_X=1\n1\tDM_X=1\n".write(to: packedDocs.appendingPathComponent("extract/programs.tsv"), atomically: true, encoding: .utf8)
+        func programName(_ nacp: Data) -> String? {
+            try! nacp.write(to: program.appendingPathComponent("control.nacp"))
+            return ProgramSwitch.programs(forTitleID: "0100AAAA00000000", documentsDir: packedDocs, activeOwner: "0100AAAA00000000", bundleDir: nil).first { $0.index == 1 }?.name
+        }
+        var table = Data(count: 0x6000)
+        table.replaceSubrange(0x300..<0x300 + 9, with: Data("Adventure".utf8))
+        let packed = try! (table as NSData).compressed(using: .zlib) as Data
+        var nacp = Data([UInt8(packed.count & 0xFF), UInt8(packed.count >> 8)]) + packed
+        nacp.append(Data(count: 0x4000 - nacp.count))
+        nacp[0x3215] = 1
+        checkEqual(programName(nacp), "Adventure", "a compressed title table is read")
+        nacp.replaceSubrange(2..<40, with: Data(repeating: 0x41, count: 38))
+        checkEqual(programName(nacp), nil, "a damaged one gives no name, not its bytes")
+        checkEqual(programName(Data(table.prefix(0x3000)) + Data(count: 0x1000)), "Adventure", "a plain one as before")
     }
 
     static func testCompanionDownloadScheduler() {

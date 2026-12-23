@@ -37,6 +37,21 @@ enum GameTitleFormatter {
         return nil
     }
 
+    /// A cached title (`name.txt`) that is a misread title table: it has the replacement character, which nobody types. Nothing else counts (`hc_core::nacp::looks_corrupt_title`): emoji
+    /// joiners, invisible marks and line breaks are in names people wrote.
+    static func isCorruptTitle(_ s: String) -> Bool { s.unicodeScalars.contains("\u{FFFD}") }
+
+    /// The cached title without the spaces around it; nil when it is empty or misread.
+    static func validCachedTitle(_ raw: String?) -> String? {
+        guard let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty, !isCorruptTitle(t) else { return nil }
+        return t
+    }
+
+    /// The game's titles in the other languages: `name.auto` after its first line, which is the title the app wrote (`ibuilder_pipeline::profile::AUTO_NAME_FILE`).
+    static func otherTitles(auto: String?) -> [String] {
+        (auto ?? "").split(whereSeparator: \.isNewline).dropFirst().map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
     /// Extracts a dotted version tag such as `"v4.0.0"` or `"v1.2"` from a raw filename/title.
     /// Raw integer build numbers like `[v0]` or `[v65536]` are ignored.
     static func extractVersion(_ raw: String) -> String? {

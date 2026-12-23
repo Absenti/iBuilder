@@ -15,6 +15,10 @@ struct GameEntry: Identifiable, Hashable {
     var slotPreviousEngineNote: String?
     /// …and its library is of another shader chain than this app's: « Réassembler le moteur » cannot move it, only a rebuild.
     var slotPreviousEngineOtherChain = false
+    /// Its titles in the other languages (`name.auto`): a file known by its name only is often called by the English one.
+    var otherNames: [String] = []
+
+    func isNamed(_ s: String) -> Bool { ([name] + otherNames).contains { $0.caseInsensitiveCompare(s) == .orderedSame } }
 
     var flagsCount: Int { flags.nonzeroBitCount }
 }
@@ -137,9 +141,9 @@ final class LibraryStore: ObservableObject {
             guard !isDumpImport(dir, gamesDir: Engine.gamesDir) else { return nil }
             let iconURL = dir.appendingPathComponent("icon.jpg")
             let nameURL = dir.appendingPathComponent("name.txt")
-            let saved = (try? String(contentsOf: nameURL, encoding: .utf8))?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let name = (saved?.isEmpty == false ? saved : nil) ?? fallbackName(id: id, dir: dir) ?? id.uppercased()
+            // once per launch, which is when the app's language can change; a build writes the name of its own game
+            if !isPlayer, let nacp = controlNacp(id: id) { titlesRead.once(id) { Engine.refreshGameName(dir: dir, nacp: nacp.url, own: nacp.own) } }
+            let name = GameTitleFormatter.validCachedTitle(try? String(contentsOf: nameURL, encoding: .utf8)) ?? fallbackName(id: id, dir: dir) ?? id.uppercased()
             let matchesBuiltId = builtId.map { id.caseInsensitiveCompare($0) == .orderedSame } ?? true
             let hasGameTsv = fm.fileExists(atPath: dir.appendingPathComponent("game.tsv").path)
             // Built = the game whose finished build is in Documents (`BuildSlots.isActive`: profile.tsv names it, the end-of-build
@@ -194,9 +198,30 @@ final class LibraryStore: ObservableObject {
                 inSlot: slotBuilt,
                 slotStaleReason: slotStale,
                 slotPreviousEngineNote: slotPrevious,
-                slotPreviousEngineOtherChain: slotOtherChain)
+                slotPreviousEngineOtherChain: slotOtherChain,
+                otherNames: GameTitleFormatter.otherTitles(auto: try? String(contentsOf: dir.appendingPathComponent("name.auto"), encoding: .utf8)))
         }
         .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// The games whose title was looked at in this launch. The look is made under the lock: several scans run together at launch and only the last one is shown, which must read the names after it.
+    private final class Once: @unchecked Sendable {
+        private let lock = NSLock()
+        private var seen: Set<String> = []
+        func once(_ id: String, _ look: () -> Void) { lock.withLock { if seen.insert(id).inserted { look() } } }
+    }
+    private nonisolated static let titlesRead = Once()
+
+    /// The `control.nacp` kept with the game's build: its slot's (`own`: surely this game's), or the one in Documents while the game is the active one. Not when Documents only names the game:
+    /// the one there is another's from the first stage of that one's build, until it ends.
+    nonisolated static func controlNacp(id: String) -> (url: URL, own: Bool)? {
+        func file(_ dir: URL) -> URL? {
+            let url = dir.appendingPathComponent("extract/control.nacp")
+            return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        }
+        if let url = file(BuildSlots.slotDir(id)) { return (url, true) }
+        guard BuildSlots.isActive(id), let url = file(Engine.documents) else { return nil }
+        return (url, false)
     }
 
     /// A game folder with no name.txt (lost, or a folder older than it) is still called by its name, not its id: the `name` row of the profile.tsv that built it
@@ -210,7 +235,7 @@ final class LibraryStore: ObservableObject {
             return rows.lazy.compactMap { r -> String? in
                 guard r.hasPrefix("name\t") else { return nil }
                 let v = r.dropFirst(5).split(separator: "\t").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-                return v.isEmpty || v.hasPrefix("#") ? nil : v
+                return v.isEmpty || v.hasPrefix("#") || GameTitleFormatter.isCorruptTitle(v) ? nil : v
             }.first
         }
         if let n = profileName(BuildSlots.slotDir(id).appendingPathComponent("profile.tsv")) { return n }

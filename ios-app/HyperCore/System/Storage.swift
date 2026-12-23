@@ -214,9 +214,8 @@ enum Storage {
     nonisolated private static func gameName(for titleID: String, docs: URL) -> String {
         let tid = titleID.uppercased()
         let nameFile = docs.appendingPathComponent("games").appendingPathComponent(tid).appendingPathComponent("name.txt")
-        if let txt = try? String(contentsOf: nameFile, encoding: .utf8)
-            .split(whereSeparator: \.isNewline).first.map({ String($0).trimmingCharacters(in: .whitespacesAndNewlines) }),
-           !txt.isEmpty {
+        if let first = try? String(contentsOf: nameFile, encoding: .utf8).split(whereSeparator: \.isNewline).first,
+           let txt = GameTitleFormatter.validCachedTitle(String(first)) {
             return txt
         }
         // no build yet (a cancelled one leaves files under the id): the name its file has in the library
@@ -850,10 +849,11 @@ enum Saves {
                 let isGameFolder = fm.fileExists(atPath: nameURL.path) || (tid.count == 16 && tid.allSatisfy(\.isHexDigit))
                 guard isGameFolder else { return nil }
             }
-            let name = (try? String(contentsOf: nameURL, encoding: .utf8))?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = GameTitleFormatter.validCachedTitle(
+                try? String(contentsOf: nameURL, encoding: .utf8)
+            )
             return Entry(id: tid,
-                         name: (name?.isEmpty == false ? name! : tid.uppercased()),
+                         name: name ?? tid.uppercased(),
                          bytes: hasActiveSave ? liveSaveBytes(tid, user: active) : 0,
                          date: hasActiveSave ? liveSaveDate(tid, user: active) : nil,
                          hasSave: hasActiveSave, user: active)
@@ -1469,8 +1469,9 @@ enum Saves {
         let resolvedName: String
         if let g = trimmedGame, !g.isEmpty {
             resolvedName = g
-        } else if let txt = try? String(contentsOf: Engine.gameDir(titleID).appendingPathComponent("name.txt"), encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines), !txt.isEmpty {
+        } else if let txt = GameTitleFormatter.validCachedTitle(
+            try? String(contentsOf: Engine.gameDir(titleID).appendingPathComponent("name.txt"), encoding: .utf8)
+        ) {
             resolvedName = txt
         } else {
             resolvedName = titleID
