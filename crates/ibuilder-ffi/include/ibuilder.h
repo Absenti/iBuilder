@@ -731,6 +731,11 @@ int ibuilder_shader_pack_sync_key(const char *documents_dir, const char *title_i
 /* Inspect an unpacked console dump or Switch 2 KaiDump folder (`base/`, `updates/<ver>/`, `dlc/`, flat `exefs/`+`romfs/`, or `game_switch1/`+`game_switch2/`).
  * Writes `key=value\n` lines (`title_id`, `updates`, `dlc_count`, `kaidump`) into `buf` (usual buf/cap protocol: returns length needed >= 0) or `IBUILDER_E_IO` / `IBUILDER_E_BAD_ARG` if not a dump. */
 int ibuilder_dump_inspect(const char *dump_dir, char *buf, int cap);
+/* Writes in game_dir (Documents/games/<TID>) the game's title for the app's language, read from `nacp_path` (a control.nacp, plain or compressed titles), when name.txt is one the app wrote:
+ * a name somebody chose stays (name.auto tells them apart). own: 1 when that control.nacp is surely this game's (the one in its slot); 0 when it may be another's: a name that is none of its
+ * titles then stays too. preferred_langs: BCP-47 codes between commas, the preferred one first (NULL or empty: American English). Returns 1 when name.txt changed, 0 when it stays,
+ * IBUILDER_E_BAD_ARG, IBUILDER_E_IO. */
+int ibuilder_refresh_game_name(const char *game_dir, const char *nacp_path, const char *preferred_langs, int own);
 
 #ifdef __cplusplus
 }

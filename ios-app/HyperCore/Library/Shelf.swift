@@ -525,7 +525,7 @@ final class Shelf: ObservableObject {
 
     func items(library: LibraryStore, sources: SourceStore, chain: ChainRunner, queue: BuildQueue) -> [ShelfItem] {
         let hidden = UIPrefs.hidden
-        let gamesKey = library.games.map { "\($0.id)|\($0.built)|\($0.name)|\($0.flags)|\($0.inSlot)|\($0.slotStaleReason ?? "")|\($0.icon?.count ?? 0)" }
+        let gamesKey = library.games.map { "\($0.id)|\($0.built)|\($0.name)|\($0.otherNames.count)|\($0.flags)|\($0.inSlot)|\($0.slotStaleReason ?? "")|\($0.icon?.count ?? 0)" }
         let importsKey = library.imports.map { "\($0.id)|\($0.size)|\($0.titleId ?? "")|\($0.icon?.count ?? 0)" }
         let externalsKey = library.externals.map { "\($0.id)|\($0.size)|\($0.titleId ?? "")" }
         let dKey = "\(gamesKey.joined(separator: ";"))#\(importsKey.joined(separator: ";"))#\(externalsKey.joined(separator: ";"))#\(chain.buildRunning)#\(prefsVersion)"
@@ -624,7 +624,7 @@ final class Shelf: ObservableObject {
             for want in [2, 1] {
                 if let e = baseImports.first(where: { fastTie($0, to: g) == want }) { return e }
             }
-            return baseImports.first { Self.tid(of: $0) == nil && $0.name.caseInsensitiveCompare(g.name) == .orderedSame }
+            return baseImports.first { Self.tid(of: $0) == nil && g.isNamed($0.name) }
         }
         func fileOf(_ e: ImportEntry) -> String { fileByImportId[e.id] ?? URL(fileURLWithPath: e.id).lastPathComponent }
         /// a built game opened in place (no import): its bookmark, by title id, then by name (only when title id is unknown). Without it the built game had no container: « Build » after an
@@ -633,7 +633,7 @@ final class Shelf: ObservableObject {
             if let e = baseExternals.first(where: { Self.tid(of: $0)?.caseInsensitiveCompare(g.id) == .orderedSame }) { return e }
             return baseExternals.first {
                 Self.tid(of: $0) == nil
-                    && (Self.clean($0.name).caseInsensitiveCompare(g.name) == .orderedSame || $0.name.caseInsensitiveCompare(g.name) == .orderedSame)
+                    && (g.isNamed(Self.clean($0.name)) || g.isNamed($0.name))
             }
         }
         /// a built game whose local file was removed, when a base copy still sits on a NAS source:
@@ -662,8 +662,7 @@ final class Shelf: ObservableObject {
             }
             // by name only for a file whose title ID is unknown: one with another ID is another game (another region's release), not this one
             return untitledBaseRemotes.first {
-                Self.clean($0.display).caseInsensitiveCompare(g.name) == .orderedSame
-                    || Self.clean($0.name).caseInsensitiveCompare(g.name) == .orderedSame
+                g.isNamed(Self.clean($0.display)) || g.isNamed(Self.clean($0.name))
             }
         }
 

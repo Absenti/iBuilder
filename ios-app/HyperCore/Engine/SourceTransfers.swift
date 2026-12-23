@@ -95,9 +95,9 @@ final class UploadStore: ObservableObject {
     /// for account 1, and `SaveBackups/<Game> [<title id>] (user<N>)/...` for accounts 2..8 so multi-account
     /// uploads never collide with account 1 (R10-15).
     static func components(for snap: Saves.Snapshot) -> [String] {
-        let name = (try? String(contentsOf: Engine.gameDir(snap.titleID).appendingPathComponent("name.txt"), encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let game = name.isEmpty ? snap.titleID : name
+        let game = GameTitleFormatter.validCachedTitle(
+            try? String(contentsOf: Engine.gameDir(snap.titleID).appendingPathComponent("name.txt"), encoding: .utf8)
+        ) ?? snap.titleID
         let slot = Saves.owner(of: snap)
         let folder = slot > 1 ? "\(game) [\(snap.titleID)] (user\(slot))" : "\(game) [\(snap.titleID)]"
         let f = DateFormatter()

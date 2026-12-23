@@ -3585,237 +3585,10 @@ pub struct Application {
     pub default: bool,
 }
 
-/// Inflate a raw deflate stream (RFC 1951); `Some` only when the stream reaches its final block
-/// within `max_out` bytes of output. Mirrors `dm/tools/nacp.py` / `ibuilder-profile/src/nacp.rs`.
-fn inflate_raw(input: &[u8], max_out: usize) -> Option<Vec<u8>> {
-    struct Bits<'a> {
-        d: &'a [u8],
-        pos: usize,
-        bit: u32,
-        cnt: u32,
-    }
-    impl Bits<'_> {
-        fn need(&mut self, n: u32) -> Option<u32> {
-            while self.cnt < n {
-                let b = *self.d.get(self.pos)? as u32;
-                self.pos += 1;
-                self.bit |= b << self.cnt;
-                self.cnt += 8;
-            }
-            let v = self.bit & ((1u32 << n) - 1);
-            self.bit >>= n;
-            self.cnt -= n;
-            Some(v)
-        }
-    }
-    struct Huff {
-        count: [u16; 16],
-        symbol: Vec<u16>,
-    }
-    fn build(lengths: &[u8]) -> Option<Huff> {
-        let mut count = [0u16; 16];
-        for &l in lengths {
-            count[l as usize] += 1;
-        }
-        let mut left: i32 = 1;
-        for &n in &count[1..16] {
-            left <<= 1;
-            left -= n as i32;
-            if left < 0 {
-                return None;
-            }
-        }
-        let mut offs = [0u16; 16];
-        for len in 1..15 {
-            offs[len + 1] = offs[len] + count[len];
-        }
-        let mut symbol = vec![0u16; lengths.len()];
-        for (s, &l) in lengths.iter().enumerate() {
-            if l != 0 {
-                symbol[offs[l as usize] as usize] = s as u16;
-                offs[l as usize] += 1;
-            }
-        }
-        Some(Huff { count, symbol })
-    }
-    fn decode(b: &mut Bits, h: &Huff) -> Option<u16> {
-        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
-        for len in 1..16 {
-            code |= b.need(1)? as i32;
-            let count = h.count[len] as i32;
-            if code - count < first {
-                return h.symbol.get((index + (code - first)) as usize).copied();
-            }
-            index += count;
-            first += count;
-            first <<= 1;
-            code <<= 1;
-        }
-        None
-    }
-    const LBASE: [u16; 29] = [
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-        131, 163, 195, 227, 258,
-    ];
-    const LEXT: [u8; 29] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-    ];
-    const DBASE: [u16; 30] = [
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-    ];
-    const DEXT: [u8; 30] = [
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-        13, 13,
-    ];
-    fn codes(b: &mut Bits, out: &mut Vec<u8>, max: usize, lit: &Huff, dist: &Huff) -> Option<()> {
-        loop {
-            let sym = decode(b, lit)?;
-            if sym < 256 {
-                if out.len() >= max {
-                    return None;
-                }
-                out.push(sym as u8);
-            } else if sym == 256 {
-                return Some(());
-            } else {
-                let s = (sym - 257) as usize;
-                if s >= 29 {
-                    return None;
-                }
-                let len = LBASE[s] as usize + b.need(LEXT[s] as u32)? as usize;
-                let ds = decode(b, dist)? as usize;
-                if ds >= 30 {
-                    return None;
-                }
-                let d = DBASE[ds] as usize + b.need(DEXT[ds] as u32)? as usize;
-                if d > out.len() || out.len() + len > max {
-                    return None;
-                }
-                for _ in 0..len {
-                    let c = out[out.len() - d];
-                    out.push(c);
-                }
-            }
-        }
-    }
-
-    let mut b = Bits {
-        d: input,
-        pos: 0,
-        bit: 0,
-        cnt: 0,
-    };
-    let mut out = Vec::new();
-    loop {
-        let last = b.need(1)?;
-        match b.need(2)? {
-            0 => {
-                b.bit = 0;
-                b.cnt = 0;
-                let len =
-                    u16::from_le_bytes(input.get(b.pos..b.pos + 2)?.try_into().ok()?) as usize;
-                let nlen =
-                    u16::from_le_bytes(input.get(b.pos + 2..b.pos + 4)?.try_into().ok()?) as usize;
-                if len != (!nlen & 0xffff) {
-                    return None;
-                }
-                b.pos += 4;
-                if out.len() + len > max_out {
-                    return None;
-                }
-                out.extend_from_slice(input.get(b.pos..b.pos + len)?);
-                b.pos += len;
-            }
-            1 => {
-                let mut l = [8u8; 288];
-                l[144..256].fill(9);
-                l[256..280].fill(7);
-                let lit = build(&l)?;
-                let dist = build(&[5u8; 30])?;
-                codes(&mut b, &mut out, max_out, &lit, &dist)?;
-            }
-            2 => {
-                let nlen = b.need(5)? as usize + 257;
-                let ndist = b.need(5)? as usize + 1;
-                let ncode = b.need(4)? as usize + 4;
-                if nlen > 286 || ndist > 30 {
-                    return None;
-                }
-                const ORDER: [usize; 19] = [
-                    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-                ];
-                let mut lengths = [0u8; 320];
-                for &o in ORDER.iter().take(ncode) {
-                    lengths[o] = b.need(3)? as u8;
-                }
-                let lencode = build(&lengths[..19])?;
-                let mut idx = 0;
-                let mut ll = [0u8; 320];
-                while idx < nlen + ndist {
-                    let sym = decode(&mut b, &lencode)?;
-                    if sym < 16 {
-                        ll[idx] = sym as u8;
-                        idx += 1;
-                    } else {
-                        let (val, rep) = match sym {
-                            16 => {
-                                if idx == 0 {
-                                    return None;
-                                }
-                                (ll[idx - 1], 3 + b.need(2)? as usize)
-                            }
-                            17 => (0, 3 + b.need(3)? as usize),
-                            _ => (0, 11 + b.need(7)? as usize),
-                        };
-                        if idx + rep > nlen + ndist {
-                            return None;
-                        }
-                        ll[idx..idx + rep].fill(val);
-                        idx += rep;
-                    }
-                }
-                if ll[256] == 0 {
-                    return None;
-                }
-                let lit = build(&ll[..nlen])?;
-                let dist = build(&ll[nlen..nlen + ndist])?;
-                codes(&mut b, &mut out, max_out, &lit, &dist)?;
-            }
-            _ => return None,
-        }
-        if last == 1 {
-            return Some(out);
-        }
-    }
-}
-
-/// The name in a `control.nacp`: 16 entries of 0x300 bytes (name 0x200, publisher 0x100), or 32
-/// entries when compressed with a u16 LE length + raw deflate inflating to 0x6000 bytes (newer
-/// SDKs such as Super Mario Bros. Wonder 1.2.1), American English first, then the first non-empty.
+/// The name in a `control.nacp`, decoded through the shared reader in [`hc_core::nacp`]
+/// (supports Format0 uncompressed and Format1 compressed title tables).
 pub fn nacp_name(nacp: &[u8]) -> Option<String> {
-    let mut inflated = None;
-    if nacp.len() >= 2 {
-        let size = u16::from_le_bytes([nacp[0], nacp[1]]) as usize;
-        if size > 0
-            && size <= 0x2ffe
-            && let Some(z) = inflate_raw(&nacp[2..(2 + size).min(nacp.len())], 0x6000 + 1)
-            && z.len() == 0x6000
-        {
-            inflated = Some(z);
-        }
-    }
-    let (table, count) = match inflated.as_deref() {
-        Some(z) => (z, 32usize),
-        None => (nacp, 16usize),
-    };
-    let name = |i: usize| {
-        let e = table.get(i * 0x300..i * 0x300 + 0x200)?;
-        let end = e.iter().position(|&b| b == 0).unwrap_or(e.len());
-        let s = String::from_utf8_lossy(&e[..end]).trim().to_string();
-        (!s.is_empty()).then_some(s)
-    };
-    (0..count).find_map(name)
+    hc_core::nacp::display_title_from_bytes(nacp)
 }
 
 /// One small file of a control NCA's RomFS (`control.nacp`), `None` when it is not there.
@@ -7499,7 +7272,7 @@ mod tests {
         // First verify inflate_raw on a stored stream directly:
         let stored_z = deflate_stored(b"hello world");
         assert_eq!(
-            inflate_raw(&stored_z, 64).as_deref(),
+            hc_core::nacp::inflate_raw(&stored_z, 64).as_deref(),
             Some(&b"hello world"[..])
         );
 
@@ -7580,7 +7353,10 @@ mod tests {
 
         let z = compress_zero_padded(b"Super Mario Bros. Wonder", 0x6000);
         assert!(z.len() <= 0x2ffe);
-        assert_eq!(inflate_raw(&z, 0x6001).unwrap().len(), 0x6000);
+        assert_eq!(
+            hc_core::nacp::inflate_raw(&z, 0x6001).unwrap().len(),
+            0x6000
+        );
         let mut comp_nacp = vec![0u8; 0x4000];
         comp_nacp[0..2].copy_from_slice(&(z.len() as u16).to_le_bytes());
         comp_nacp[2..2 + z.len()].copy_from_slice(&z);
@@ -9739,5 +9515,41 @@ base Program 0100999900000001
         let _ = fs::remove_file(&nsp_path);
         let _ = fs::remove_dir_all(&out_no_html);
         let _ = fs::remove_dir_all(&out_with_html);
+    }
+
+    #[test]
+    fn nacp_name_decodes_compressed_format1_and_rejects_corrupt_bytes() {
+        // Synthetic Format1 table (0x6000 bytes, entry 0 = "Compressed Sample") raw-deflated.
+        const Z: &[u8] = &[
+            237, 193, 193, 13, 0, 16, 16, 0, 48, 163, 216, 197, 8, 38, 144, 184, 31, 33, 236, 159,
+            152, 193, 191, 109, 89, 115, 159, 184, 55, 122, 174, 109, 238, 17, 9, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 248, 245, 0,
+        ];
+        for set_flag in [true, false] {
+            let mut f1 = vec![0u8; 0x4000];
+            f1[0..2].copy_from_slice(&(Z.len() as u16).to_le_bytes());
+            f1[2..2 + Z.len()].copy_from_slice(Z);
+            if set_flag {
+                f1[0x3215] = 1;
+            }
+            assert_eq!(
+                nacp_name(&f1).as_deref(),
+                Some("Compressed Sample"),
+                "set_flag={set_flag}"
+            );
+        }
+
+        let mut bad_format1 = vec![0u8; 0x4000];
+        let garbage = b"raw deflate \xff\xfe\x80\x81\x99 bytes!!!!!!!!";
+        bad_format1[0..2].copy_from_slice(&(garbage.len() as u16).to_le_bytes());
+        bad_format1[2..2 + garbage.len()].copy_from_slice(garbage);
+        bad_format1[0x3215] = 1;
+        assert_eq!(nacp_name(&bad_format1), None);
+
+        let title = b"Compressed Sample";
+        let mut f0 = vec![0u8; 0x4000];
+        f0[0..4].copy_from_slice(b"\xff\xfe\x80\x81");
+        f0[0x300..0x300 + title.len()].copy_from_slice(title);
+        assert_eq!(nacp_name(&f0).as_deref(), Some("Compressed Sample"));
     }
 }
