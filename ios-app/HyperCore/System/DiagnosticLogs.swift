@@ -219,9 +219,9 @@ enum AirReportStore {
 
     private static func gameTitle(for titleID: String, docs: URL) -> String {
         let nameFile = docs.appendingPathComponent("games/\(titleID)/name.txt")
-        if let raw = try? String(contentsOf: nameFile, encoding: .utf8) {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { return trimmed }
+        if let raw = try? String(contentsOf: nameFile, encoding: .utf8),
+           let clean = GameTitleFormatter.validCachedTitle(raw) {
+            return clean
         }
         return titleID
     }

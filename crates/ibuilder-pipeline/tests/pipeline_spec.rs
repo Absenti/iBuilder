@@ -1629,6 +1629,26 @@ fn nacp_with(titles: &[(usize, &str)]) -> Vec<u8> {
     b
 }
 
+fn nacp_compressed(titles: &[(usize, &str)], set_flag: bool) -> Vec<u8> {
+    use flate2::{Compression, write::DeflateEncoder};
+    use std::io::Write;
+    let mut table = vec![0u8; 0x6000];
+    for (i, t) in titles {
+        table[i * 0x300..i * 0x300 + t.len()].copy_from_slice(t.as_bytes());
+    }
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(&table).unwrap();
+    let z = enc.finish().unwrap();
+    assert!(z.len() <= 0x2FFE);
+    let mut b = vec![0u8; 0x4000];
+    b[0..2].copy_from_slice(&(z.len() as u16).to_le_bytes());
+    b[2..2 + z.len()].copy_from_slice(&z);
+    if set_flag {
+        b[0x3215] = 1;
+    }
+    b
+}
+
 #[test]
 fn the_nacp_title_is_american_english_else_the_first_language_that_has_one() {
     let d = ibuilder_pipeline::testutil::TempDir::new("nacp-title");
@@ -1646,6 +1666,93 @@ fn the_nacp_title_is_american_english_else_the_first_language_that_has_one() {
     fs::write(&p, b"short").unwrap();
     assert_eq!(nacp_title(&p), None);
     assert_eq!(nacp_title(&d.join("missing")), None);
+}
+
+#[test]
+fn nacp_title_decodes_format1_compressed_and_rejects_corrupt_or_invalid_utf8() {
+    let d = ibuilder_pipeline::testutil::TempDir::new("nacp-title-compressed");
+    let p = d.join("control.nacp");
+    let entries = [
+        (0, "Sample Adventure: Echoes of the Valley"),
+        (2, "サンプルアドベンチャー 谷の響き"),
+        (13, "範例冒險：山谷迴響"),
+        (14, "范例冒险：山谷回响"),
+        (16, "Przykładowa Przygoda"),
+    ];
+    for set_flag in [true, false] {
+        fs::write(&p, nacp_compressed(&entries, set_flag)).unwrap();
+        assert_eq!(
+            nacp_title(&p).as_deref(),
+            Some("Sample Adventure: Echoes of the Valley"),
+            "set_flag={set_flag}"
+        );
+    }
+    // Corrupt Format1 flagged as compressed fails closed (no U+FFFD garbage).
+    let mut bad = vec![0u8; 0x4000];
+    let garbage = b"Not deflated \xff\xfe\x80\x81\x99garbage!!!!";
+    bad[0..2].copy_from_slice(&(garbage.len() as u16).to_le_bytes());
+    bad[2..2 + garbage.len()].copy_from_slice(garbage);
+    bad[0x3215] = 1;
+    fs::write(&p, &bad).unwrap();
+    assert_eq!(nacp_title(&p), None);
+
+    // Invalid UTF-8 and literal U+FFFD in earlier entries fall back to later valid entries.
+    let mut mixed = vec![0u8; 0x4000];
+    mixed[0..4].copy_from_slice(b"\xff\xfe\x80\x81");
+    let rep = "Bad \u{FFFD} Name";
+    mixed[0x300..0x300 + rep.len()].copy_from_slice(rep.as_bytes());
+    let ok = "Valid Entry";
+    mixed[0x600..0x600 + ok.len()].copy_from_slice(ok.as_bytes());
+    fs::write(&p, &mixed).unwrap();
+    assert_eq!(nacp_title(&p).as_deref(), Some("Valid Entry"));
+}
+
+#[test]
+fn save_game_identity_repairs_corrupt_name_txt_without_overwriting_valid_names() {
+    let mut fx = Fx::new();
+    fx.profile(&format!("title_id\t{TID}\nname\tProfile Fallback\n"));
+    fx.set_cfg("extract_out", &fx.p("extract").to_string_lossy());
+    fx.set_cfg("game", "Sample.nsp");
+    write(
+        fx.p("extract/control.nacp"),
+        nacp_compressed(
+            &[
+                (0, "Sample Adventure: Echoes of the Valley"),
+                (14, "范例冒险：山谷回响"),
+            ],
+            true,
+        ),
+    );
+    let name = fx.p(&format!("games/{TID}/name.txt"));
+    // Previously cached garbled name.txt (U+FFFD from compressed bytes) is repaired.
+    write(&name, "MS@\u{FFFD}garbled");
+    let (n, _) = save_game_identity(&fx.ctx);
+    assert!(n.is_some());
+    assert_eq!(
+        fs::read_to_string(&name).unwrap(),
+        "Sample Adventure: Echoes of the Valley"
+    );
+    // Corrupt name.txt with no valid replacement is not overwritten with garbage.
+    let mut bad_nacp = vec![0u8; 0x4000];
+    bad_nacp[0x3215] = 1;
+    write(fx.p("extract/control.nacp"), bad_nacp);
+    fx.profile(&format!("title_id\t{TID}\n"));
+    write(&name, "corrupt\u{FFFD}leftover");
+    let (n, _) = save_game_identity(&fx.ctx);
+    assert!(n.is_none());
+    assert_eq!(
+        fs::read_to_string(&name).unwrap(),
+        "corrupt\u{FFFD}leftover"
+    );
+    // Valid manual name (Chinese, English, emoji, trademark) is preserved unconditionally.
+    write(&name, "我的自定义名称™");
+    write(
+        fx.p("extract/control.nacp"),
+        nacp_compressed(&[(0, "Other Title")], true),
+    );
+    let (n, _) = save_game_identity(&fx.ctx);
+    assert!(n.is_none());
+    assert_eq!(fs::read_to_string(&name).unwrap(), "我的自定义名称™");
 }
 
 #[test]

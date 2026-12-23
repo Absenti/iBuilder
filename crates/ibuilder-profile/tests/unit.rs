@@ -562,6 +562,38 @@ fn nacp_name_and_version() {
 }
 
 #[test]
+fn nacp_format1_compressed_and_fail_closed() {
+    use flate2::{Compression, write::DeflateEncoder};
+    use ibuilder_profile::nacp;
+    use std::io::Write;
+    let d = tmp("nacp-format1");
+    let p = d.join("control.nacp");
+    let mut table = vec![0u8; 0x6000];
+    let en = "Sample Adventure";
+    let zh = "范例冒险";
+    table[0..en.len()].copy_from_slice(en.as_bytes());
+    table[14 * 0x300..14 * 0x300 + zh.len()].copy_from_slice(zh.as_bytes());
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(&table).unwrap();
+    let z = enc.finish().unwrap();
+    let mut b = vec![0u8; 0x4000];
+    b[0..2].copy_from_slice(&(z.len() as u16).to_le_bytes());
+    b[2..2 + z.len()].copy_from_slice(&z);
+    b[0x3215] = 1;
+    fs::write(&p, &b).unwrap();
+    assert_eq!(nacp::name(&p).unwrap(), en);
+    assert_eq!(nacp::titles(&p).unwrap()[14].as_deref(), Some(zh));
+
+    // Corrupt payload with TitlesDataFormat = 1 must return empty, never raw deflate bytes.
+    let mut bad = vec![0u8; 0x4000];
+    bad[0..2].copy_from_slice(&20u16.to_le_bytes());
+    bad[2..22].copy_from_slice(b"NotCompressedAscii!!");
+    bad[0x3215] = 1;
+    fs::write(&p, &bad).unwrap();
+    assert_eq!(nacp::name(&p).unwrap(), "");
+}
+
+#[test]
 fn romfs_listing_from_a_dmromfs1_image() {
     use ibuilder_profile::romfs::romfs_for_each;
     let d = tmp("romfs");

@@ -1274,22 +1274,12 @@ pub fn save_game_icon(ctx: &Ctx) -> Option<PathBuf> {
     }
 }
 
-/// The game's display name from a `control.nacp`: the 16 language entries of 0x300 bytes each begin with a 0x200-byte NUL-padded UTF-8 title; American English (entry 0) wins, else the first
-/// entry that has one. `None` for a file that is missing, too short, or has no title. Control characters are dropped, so the name is one clean line.
+/// The game's display name from a `control.nacp`, decoded through the shared reader in
+/// [`hc_core::nacp`] (supports both legacy uncompressed Format0 and compressed Format1 tables).
+/// American English (entry 0) wins, else the first valid entry. `None` for a file that is missing,
+/// too short, damaged, or has no valid title.
 pub fn nacp_title(path: &Path) -> Option<String> {
-    let b = fs::read(path).ok()?;
-    let one = |i: usize| -> Option<String> {
-        let at = i * 0x300;
-        let raw = b.get(at..at + 0x200)?;
-        let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
-        let s: String = String::from_utf8_lossy(&raw[..end])
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect();
-        let s = s.trim().to_string();
-        (!s.is_empty()).then_some(s)
-    };
-    (0..16).find_map(one)
+    hc_core::nacp::display_title_from_path(path)
 }
 
 /// The profile's `name` row (second column; a trailing `# comment` column is not part of it), or `None`.
@@ -1297,13 +1287,15 @@ fn profile_name(profile: &Path) -> Option<String> {
     let text = read_text(profile).ok()?;
     text.lines().find_map(|l| {
         let v = l.strip_prefix("name\t")?.split('\t').next()?.trim();
-        (!v.is_empty() && !v.starts_with('#')).then(|| v.to_string())
+        (!v.is_empty() && !v.starts_with('#') && !hc_core::nacp::looks_corrupt_title(v))
+            .then(|| v.to_string())
     })
 }
 
 /// `save_game_identity`: at the end of a successful build, `Documents/games/<id>/name.txt` (the game's display name: the control data's title, else the profile's `name` row) and
 /// `source.txt` (the base name of the container that was built: the config's `game`, else its `nup` / `nsp`), each written atomically, so the library can show the game by its name and
-/// attach the container file to it. A `name.txt` that is already there and not empty (a user's or a pack's) is never overwritten. Returns what was written, `(name.txt, source.txt)`.
+/// attach the container file to it. A valid, non-empty `name.txt` (a user's or a pack's) is never overwritten; an empty or clearly corrupt one (containing `U+FFFD` or control characters)
+/// is replaced when a clean title is available. Returns what was written, `(name.txt, source.txt)`.
 pub fn save_game_identity(ctx: &Ctx) -> (Option<PathBuf>, Option<PathBuf>) {
     let Some(tid) = ctx.title_id() else {
         return (None, None);
@@ -1322,20 +1314,33 @@ pub fn save_game_identity(ctx: &Ctx) -> (Option<PathBuf>, Option<PathBuf>) {
     };
     let mut name_written = None;
     let name_path = dir.join("name.txt");
-    let has_name = read_text(&name_path).is_ok_and(|t| !t.trim().is_empty());
-    if has_name {
+    let existing = read_text(&name_path).ok();
+    let existing_trimmed = existing.as_deref().map(str::trim).unwrap_or("");
+    let existing_corrupt =
+        !existing_trimmed.is_empty() && hc_core::nacp::looks_corrupt_title(existing_trimmed);
+    let keep_name = !existing_trimmed.is_empty() && !existing_corrupt;
+    if keep_name {
         ctx.log("game identity: name.txt is already there, kept");
     } else {
         let name = nacp_title(&Path::new(ctx.cfg.get_or("extract_out", "")).join("control.nacp"))
             .or_else(|| profile_name(Path::new(ctx.cfg.get_or("profile", ""))));
-        if let Some(n) = name.map(|n| one_line(&n)).filter(|n| !n.is_empty()) {
+        if let Some(n) = name
+            .map(|n| one_line(&n))
+            .filter(|n| hc_core::nacp::valid_cached_title(n).is_some())
+        {
             match write_atomic(&name_path, n.as_bytes()) {
                 Ok(()) => {
-                    ctx.log(&format!("game identity: name.txt = {n}"));
+                    if existing_corrupt {
+                        ctx.log(&format!("game identity: corrupt name.txt repaired = {n}"));
+                    } else {
+                        ctx.log(&format!("game identity: name.txt = {n}"));
+                    }
                     name_written = Some(name_path);
                 }
                 Err(e) => ctx.log(&format!("game identity: name.txt not kept: {e}")),
             }
+        } else if existing_corrupt {
+            ctx.log("game identity: name.txt looks corrupt, no valid replacement found");
         }
     }
     let mut source_written = None;

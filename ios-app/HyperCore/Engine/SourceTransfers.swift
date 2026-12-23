@@ -93,9 +93,9 @@ final class UploadStore: ObservableObject {
     /// The path of a save backup under a source: `SaveBackups/<Game> [<title id>]/<date> <origin> (<device>).zip`.  The device is in the
     /// file name (the NAS listing reads one level of subfolders), so two devices never overwrite each other (`SaveSyncLogic`).
     static func components(for snap: Saves.Snapshot) -> [String] {
-        let name = (try? String(contentsOf: Engine.gameDir(snap.titleID).appendingPathComponent("name.txt"), encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let game = name.isEmpty ? snap.titleID : name
+        let game = GameTitleFormatter.validCachedTitle(
+            try? String(contentsOf: Engine.gameDir(snap.titleID).appendingPathComponent("name.txt"), encoding: .utf8)
+        ) ?? snap.titleID
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd HH.mm.ss"

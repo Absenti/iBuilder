@@ -27,6 +27,7 @@ pub mod crc;
 pub mod dead10cc;
 pub mod decisions;
 pub mod error;
+pub mod nacp;
 pub mod path;
 pub mod seed;
 pub mod text;
